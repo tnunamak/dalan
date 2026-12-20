@@ -344,7 +344,8 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
           ...(abandoned?.count?{abandoned_uploads:abandoned}:{})};
       } catch(error) {
         if(!error.code)throw error;
-        seen={ok:false,code:error.code,message:error.message};
+        seen={ok:false,code:error.code,message:error.message,
+          ...(error.code==='restore_unverified'&&error.reason==='admission_snapshot_unverified'?{reason:error.reason}:{})};
       }
       return {...plan,witness:seen};
     }

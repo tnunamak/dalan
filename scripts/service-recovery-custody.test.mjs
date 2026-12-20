@@ -183,7 +183,7 @@ function legacyFixture(t) {
   backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
   const key=snapshotKey(readOwnerKey(h.db)), plain=path.join(h.home,'plain.db');
   const header=openSealed(h.copy,key,plain);
-  assert.equal(header.config_manifest_version,3,'new backups remain v3');
+  assert.equal(header.config_manifest_version,4,'new backups use the runtime-aware v4 manifest');
   assert.equal(plan(h).witness.ok,true);
   const mode=file=>String(fs.statSync(file).mode&0o777);
   const generation=createHmac('sha256',key).update('dalan-recovery-config-v2\0')
@@ -192,10 +192,25 @@ function legacyFixture(t) {
   const legacy=(copy,configGeneration=generation)=>sealFile(plain,copy,key,{
     ...header,config_manifest_version:2,config_generation:configGeneration,
   });
+  // Historical v3 byte-bound a flat policy with entry framing but no inode
+  // or timestamps in a content record. Build it independently of the verifier.
+  const v3Generation=createHmac('sha256',key).update('dalan-recovery-config-v3\0')
+    .update(JSON.stringify(['directory','',mode(h.config)])+'\0')
+    .update(JSON.stringify(['content',name,String(bytes.length),mode(policy)])+'\0')
+    .update(bytes).digest('hex');
+  const v3=copy=>sealFile(plain,copy,key,{...header,config_manifest_version:3,config_generation:v3Generation});
   const copy=path.join(h.home,'legacy.bak');
   legacy(copy);
-  return {...h,copy,policy,legacy};
+  return {...h,copy,policy,legacy,v3};
 }
+
+test('a historical v3 backup still verifies against its original exact configuration',t=>{
+  const h=legacyFixture(t), copy=path.join(h.home,'historical-v3.bak');
+  h.v3(copy);
+  assert.equal(plan({...h,copy}).witness.ok,true);
+  privateFile(h.policy,'{"fixture":2}');
+  assert.equal(plan({...h,copy}).witness.code,'restore_config_unverified');
+});
 
 test('an unchanged flat v2 backup still restores in place after upgrade',t=>{
   const h=legacyFixture(t);

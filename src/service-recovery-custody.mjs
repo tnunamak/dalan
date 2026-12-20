@@ -120,7 +120,10 @@ export function recoveryConfigGeneration(config, key, version=RECOVERY_CONFIG_MA
         try {
           const before=fs.fstatSync(fd,{bigint:true});
           if(!sameStat(before,expected)||!dirCompare(initial,stat(dir))||!rootCompare(root,stat(config)))throw unreadable();
-          record('content',rel,size,mode,...(runtimeAware?identityFields(expected):[]));
+          // Policy files are bound by bytes and mode. Stat checks above and
+          // below still reject replacement during the read, but an editor
+          // save that leaves the same effective policy is not config motion.
+          record('content',rel,size,mode);
           let count=0n;
           for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
           if(count!==before.size||!sameStat(before,fs.fstatSync(fd,{bigint:true})))throw unreadable();

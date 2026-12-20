@@ -26,6 +26,86 @@ const privateFile=(file,bytes)=>fs.writeFileSync(file,bytes,{mode:0o600});
 const preview=(h,file)=>restoreDatabase(h.dbFile,file,h);
 const stagedPath=h=>path.join(path.dirname(h.dbFile),'.service-recovery-work','candidate');
 
+test('an identical policy rewrite, touch and atomic editor replacement keep the proof valid',t=>{
+  const h=home(t), policy=path.join(h.configRoot,'checks.json'), text='{"fixture":1}';
+  privateFile(policy,text);
+  const copy=backupDatabase(h.dbFile,h);
+  privateFile(policy,text);
+  const later=new Date(Date.now()+5000);
+  fs.utimesSync(policy,later,later);
+  assert.equal(preview(h,copy.path).witness.ok,true,'same inode and bytes, different metadata');
+  privateFile(policy+'.next',text);
+  fs.renameSync(policy+'.next',policy);
+  assert.equal(preview(h,copy.path).witness.ok,true,'same content and mode from an atomic editor save');
+  privateFile(policy,'{"fixture":2}');
+  assert.equal(preview(h,copy.path).witness.code,'restore_config_unverified');
+  privateFile(policy,text);
+  assert.equal(preview(h,copy.path).witness.ok,true,'the original bytes are sufficient again');
+});
+
+test('AS lifetime-lock writes and WAL companions are runtime-only, but a new main inode is not',t=>{
+  const h=home(t), file=path.join(h.configRoot,'as-owner.sqlite');
+  privateFile(file,'');
+  let sql=new DatabaseSync(file);
+  try {
+    sql.exec('CREATE TABLE activity(x INTEGER)');
+    const copy=backupDatabase(h.dbFile,h);
+    sql.exec('PRAGMA journal_mode=WAL; INSERT INTO activity VALUES (1)');
+    assert.ok(fs.existsSync(file+'-wal'));
+    assert.ok(fs.existsSync(file+'-shm'));
+    assert.equal(preview(h,copy.path).witness.ok,true);
+    sql.close();sql=null;
+    assert.equal(fs.existsSync(file+'-wal'),false);
+    assert.equal(fs.existsSync(file+'-shm'),false);
+    assert.equal(preview(h,copy.path).witness.ok,true);
+    privateFile(file+'.next',fs.readFileSync(file));
+    fs.renameSync(file+'.next',file);
+    assert.equal(preview(h,copy.path).witness.code,'restore_config_unverified');
+  } finally {sql?.close();}
+});
+
+test('a successful preview followed by configuration movement stays held until a new proof',t=>{
+  const h=home(t);
+  const policy=path.join(h.configRoot,'checks.json');
+  privateFile(policy,'{}');
+  let staged, moved=false;
+  assert.throws(()=>verifyServiceRecoveryPoint(h,{preview:(db,file,options)=>{
+    const observed=restoreDatabase(db,file,options);
+    assert.equal(observed.witness.ok,true);
+    staged=file;
+    if(!moved){moved=true;privateFile(policy,'{ }');}
+    return observed;
+  }}),/verified-state change during preview/);
+  assert.ok(fs.existsSync(staged));
+  const prior=fs.readFileSync(staged);
+  const proof=verifyServiceRecoveryPoint(h);
+  assert.notEqual(path.basename(proof.file),path.basename(staged));
+  assert.deepEqual(fs.readFileSync(path.join(path.dirname(h.dbFile),path.basename(staged))),prior);
+});
+
+test('an exact signed superseded backup is retained and a newer qualifying backup is reused',t=>{
+  const h=home(t);
+  let staged, next;
+  assert.throws(()=>verifyServiceRecoveryPoint(h,{preview:(db,file,options)=>{
+    staged=file;
+    const store=new Store(h.dbFile,{allowDefaultHomeMigration:true,upgradeSnapshot:{configDir:h.configRoot}});
+    try {
+      const clocks=store.settlement.drain();
+      if(clocks.status==='unverified'&&store.settlement.readClock().reason==='anchor_missing') {
+        store.settlement.attestClock('isolated supersession fixture');store.settlement.drain();
+      }
+      store.submit({schema_version:1,request_id:'recovery-motion-later',brief:'fixture',
+        inputs:[],expected_output:'text',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
+    } finally {store.db.close();}
+    next=backupDatabase(h.dbFile,{...h,now:Date.now()-5000}).path;
+    return restoreDatabase(db,file,options);
+  }}),/newer witnessed backup/);
+  const prior=fs.readFileSync(staged);
+  const proof=verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('reuse the newer qualifying point')});
+  assert.equal(proof.file,next);
+  assert.deepEqual(fs.readFileSync(path.join(path.dirname(h.dbFile),path.basename(staged))),prior);
+});
+
 test('running AS SQLite writes do not invalidate the exact config in a backup preview',t=>{
   const h=home(t);
   const file=path.join(h.configRoot,'as.sqlite');

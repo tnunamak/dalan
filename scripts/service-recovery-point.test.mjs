@@ -99,7 +99,7 @@ test('startup replaces the manifest-less recovery gap and reuses the verified po
   const source=backupDatabase(h.dbFile,h).path,plain=path.join(h.home,'plain.db');
   const key=snapshotKey(readOwnerKey(h.dbFile));
   const {config_manifest_version,config_generation,backup_scope,...old}=openSealed(source,key,plain);
-  assert.equal(config_manifest_version,3);
+  assert.equal(config_manifest_version,4);
   fs.unlinkSync(source);
   sealFile(plain,source,key,old); key.fill(0);
   assert.equal(restoreDatabase(h.dbFile,source,h).witness.code,'restore_config_unverified');
@@ -115,7 +115,7 @@ test('startup replaces the manifest-less recovery gap and reuses the verified po
   const copies=listCopies(h.dbFile,supported);
   assert.equal(copies.length,2);
   const created=copies.find(copy=>copy.path!==source);
-  assert.equal(readSealedHeader(created.path).header.config_manifest_version,3);
+  assert.equal(readSealedHeader(created.path).header.config_manifest_version,4);
   assert.equal(restoreDatabase(h.dbFile,created.path,h).witness.ok,true);
   const again=createRecoveryPointGate(h,{required:true,canCheck:()=>true,
     check:()=>verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('a qualifying copy must be reused')})});

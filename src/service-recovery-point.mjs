@@ -122,7 +122,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(!plan.witness.ok){
         if(header.config_generation&&plan.witness.code==='restore_config_unverified')
           throw moved('an owner configuration change',file,before);
-        if(plan.witness.code==='admission_snapshot_unverified'){
+        if(plan.witness.code==='restore_unverified'&&plan.witness.reason==='admission_snapshot_unverified'){
           // Only a signed record of these validated bytes can explain a
           // supersession. Missing evidence or an unrelated digest stays held.
           const homeId=homeIdOf(dbFile);
