@@ -1,4 +1,4 @@
-import {provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
+import {assertBridgeDatabaseOpen, provisionEmptyBridgeDatabase, restoreRecoveryRequired} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -761,9 +761,26 @@ async function installServiceLocked(o, seams) {
     return row;
   };
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
-    provisionEmptyBridgeDatabase(path.join(bindingData,'bridge.db'),{managedHome:o.home});
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, install_store: 'pending', ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
     requireRecordedPlan = requireRecordedHome = requireRecordedOwner = true;
+  }
+  const dbFile = path.join(bindingData, 'bridge.db');
+  if (!homeScope.hasReceipt || previous?.install_store === 'pending') {
+    // A pending first install has never selected a package or started units.
+    // Do not treat a legacy receipt or a previously initialized home as permission to recreate data.
+    if (hasCurrent || readStoredServiceOwner(bindingData) !== null) throw restoreRecoveryRequired();
+    const pendingStore = checkedReceipt();
+    if (pendingStore.install_store !== 'pending' || pendingStore.install_phase !== 'prepared') throw restoreRecoveryRequired();
+    const configFd = fs.openSync(configDir, 'r');
+    try {
+      fs.fsyncSync(configFd);
+      (seams.provisionStore ?? provisionEmptyBridgeDatabase)(dbFile, { managedHome: o.home });
+      assertBridgeDatabaseOpen(dbFile, { managedHome: o.home });
+      writeServiceReceipt(receiptFile, `${JSON.stringify({ ...pendingStore, install_store: 'initialized' }, null, 2)}\n`);
+      fs.fsyncSync(configFd); // Never start or select a package before this is durable.
+    } finally { fs.closeSync(configFd); }
+  } else if (previous?.install_store === 'initialized') {
+    assertBridgeDatabaseOpen(dbFile, { managedHome: o.home });
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
     // Added workers: record the new set and its plan digest, so the checks below match the inspected plan.
