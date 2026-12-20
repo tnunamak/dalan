@@ -198,6 +198,8 @@ const selectedDataDir = defaultPath(home,'.local/share/dot-bridge');
 const managedLaunch=path.resolve(process.argv[1]??'')===path.join(home,'current','src','server.mjs');
 // Inspect the resolved destination before the existing storage check or any writes.
 const {receipt:managedInstall,data:dataDir}=inspectManagedServiceStartup(home,configDir,selectedDataDir,{managedLaunch});
+if(managedInstall?.install_store==='pending')
+  throw Object.assign(new Error('The first Dalan install has not finished initializing its Store. Rerun the same service install.'),{code:'service_store_initialization_pending'});
 let bridgeDb=path.join(dataDir,'bridge.db');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
 // Clients derive short socket names from the configured path, not its symlink target.
