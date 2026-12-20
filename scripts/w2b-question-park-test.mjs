@@ -116,6 +116,41 @@ test('a park is not a lease expiry: a job allowed one expiry still waits for its
   assert.equal(claim(store, 'x1', 'run-b').parked_answer.answer, 'Answer');
 });
 
+test('a fenced-drop cap preserves a parked owner question and resumes counting after the answer', () => {
+  const { store, clock } = open();
+  store.limits.maxFencedClaimDropsPerJob = 1;
+  const cappedRows = id => store.db.prepare("SELECT count(*) n FROM stop_unproved_holds WHERE request_id=? AND resolution='epoch_fenced_no_outside_effect'").get(id).n;
+  submit(store, 'cap-park');
+  const first = claim(store, 'cap-park');
+  ask(store, 'cap-park', first, 'q1');
+  store.sweepStaleLeases(20);
+  assert.equal(cappedRows('cap-park'), 1, 'the parked epoch reached the cap');
+  assert.equal(report(store, 'cap-park'), undefined, 'abandon must preserve the question');
+  store.sweepStaleLeases(20);
+  assert.equal(report(store, 'cap-park'), undefined, 'the queued sweep must preserve the question');
+  assert.equal(park(store, 'cap-park').state, 'parked');
+  assert.equal(code(refusal(() => claim(store, 'cap-park', 'run-b'))), 'job_parked');
+  assert.ok(!pendingIds(store).includes('cap-park'));
+
+  answer(store, 'cap-park', 'q1', 'Answer');
+  store.sweepStaleLeases(20);
+  assert.ok(pendingIds(store).includes('cap-park'), 'the successor must still be offered at the cap');
+  const second = claim(store, 'cap-park', 'run-b');
+  assert.equal(second.epoch, first.epoch + 1);
+  assert.equal(store.consumeAnswer('cap-park', second.claim_id, 'q1').answer, 'Answer');
+  clock.t += 6 * HOUR;
+  store.sweepStaleLeases(20);
+  assert.equal(cappedRows('cap-park'), 2, 'a later ordinary drop is counted');
+  assert.match(report(store, 'cap-park')?.summary ?? '', /^fenced_claim_drop_limit:/);
+
+  submit(store, 'cap-ordinary');
+  claim(store, 'cap-ordinary');
+  clock.t += 6 * HOUR;
+  store.sweepStaleLeases(20);
+  assert.equal(cappedRows('cap-ordinary'), 1);
+  assert.match(report(store, 'cap-ordinary')?.summary ?? '', /^fenced_claim_drop_limit:/);
+});
+
 test('a run reads its answer before it asks again', () => {
   const { store } = open();
   submit(store, 'r1');
