@@ -201,6 +201,16 @@ const worktrees=path.join(root,'worktrees'), artifacts=path.join(root,'artifacts
 // Callers match `error`, not the prose. Same JSON-in-message shape as review_mode_read_only.
 export const workspaceAuthorityError=(code,message)=>Object.assign(new Error(JSON.stringify({error:code,message})),{code});
 const coded=workspaceAuthorityError;
+export function ownerVerificationAuthority({stillOpen,stillPermitted,candidateMatches,verifyCandidate=()=>true,definitionMatches}) {
+  const currentRefusal=()=>!stillOpen()?'verification_no_longer_open':!stillPermitted()?'check_not_allowlisted':
+    !candidateMatches()?'candidate_changed':null;
+  const assertCurrentAuthority=()=>{
+    const refusal=currentRefusal()??(!verifyCandidate()?'candidate_changed':!definitionMatches()?'verification_definition_changed':null);
+    if(refusal)throw workspaceAuthorityError(refusal,refusal);
+  };
+  return {assertCurrentAuthority,beforeLaunch:assertCurrentAuthority,cancelled:()=>currentRefusal()!==null};
+}
+const ownerLaunchRefusals=new Set(['verification_no_longer_open','check_not_allowlisted','candidate_changed','verification_definition_changed']);
 // A skip reason stored as evidence and shown to the caller is a stable code, never a raw error: git and fs errors carry absolute
 // paths, and coded errors carry a JSON body. Short plain messages without path or JSON characters pass through.
 export const checkSkipReason=error=>{
@@ -2653,20 +2663,27 @@ export class Workspace {
           try {mask=sensitiveMasks(materialized_path,frozen.repo,scratch);} catch(error) {return typedRefusal(error);}
           const maskReason=ownerVerificationMaskReason(mask);
           if(maskReason) return notRun(maskReason);
-          const cancelled=()=>!stillOpen()||!stillPermitted(check_id)||
-            readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest;
+          const authority=ownerVerificationAuthority({
+            stillOpen,stillPermitted:()=>stillPermitted(check_id),
+            candidateMatches:()=>readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest===candidate.tree_digest,
+            verifyCandidate:()=>recheckDelegatedCandidate(materializedCandidates,candidate).ok,
+            definitionMatches:()=>{
+              const current=hostCheckAuthorization(frozen.repo,check_id,spec,this.store.assignmentMetadata(requestId).assignment);
+              return !current.refusal&&matchesFrozenDefinition(frozen,check_id,current.spec);
+            },
+          });
           const budgets=parseHostBudget(spec.host_budget);
           // Prepare the environment as the ordinary host check does: the owner's setup command runs on the base commit's
           // files (never the candidate's), and toolchains outside /usr are bound. Nothing from the candidate runs before this.
           let environment;
           try {
             if(!stillOpen()) return notRun('verification_no_longer_open');
-            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
+            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,...authority,planDigest:frozen.checkDigests[check_id]});
           } catch(error) {
             // Nothing launched: the sandbox could not be shown to hide the publisher credential and the owner home.
             if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);
             // A typed refusal names its own cause and fix, so it is not called a setup failure (v3 Amendment 3 items 2 and 5).
-            if(OWNER_PREPARATION_REFUSALS.has(error?.code)) return notRun(error.code);
+            if(ownerLaunchRefusals.has(error?.code)||OWNER_PREPARATION_REFUSALS.has(error?.code)) return notRun(error.code);
             keepOutput('setup',Buffer.from(String(error?.message??error)),Math.min(spec.output_bytes??budgets.output_bytes,budgets.output_bytes));
             return notRun(/\(budget exceeded: wall\)/.test(String(error?.message))?'dependency_preparation_timed_out':'dependency_preparation_failed');
           }
@@ -2684,8 +2701,11 @@ export class Workspace {
             if(!stillOpen()) return notRun('verification_no_longer_open');
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
-              repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
-          } catch(error) {return typedRefusal(error);}
+              repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,...authority});
+          } catch(error) {
+            if(ownerLaunchRefusals.has(error?.code)) { if(!error.hostInvoked)delete facts.host_stop; return notRun(error.code); }
+            return typedRefusal(error);
+          }
           if(hosted.notStarted===true||hosted.check_busy===true||hosted.error==='check_busy') delete facts.host_stop;
           else if(hosted.stop?.verified===true) facts.host_stop='verified';
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
