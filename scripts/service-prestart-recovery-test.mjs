@@ -140,6 +140,68 @@ for (const phase of ['committed','switched','prepared']) test(`authoritative ${p
 });
 
 
+for (const phase of ['committed','switched','prepared']) {
+  test(`managed ${phase} recovery starts with its confirmed decision when fallback removal must retry`, async t=>{
+    const home=fixture(t), backup=path.join(home,'update-backup'), snapshot=path.join(backup,'snapshot');
+    const journal=path.join(home,'update-transaction.json'), current=path.join(home,'current');
+    const oldRepo=path.join(home,'old'), newRepo=path.join(home,'new');
+    const selected=phase==='committed'?newRepo:oldRepo, version=phase==='committed'?'1.0.1':'1.0.0';
+    fs.mkdirSync(selected);
+    fs.symlinkSync(selected,current);
+    fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
+    fs.writeFileSync(path.join(snapshot,'leftover'),'fixture');
+    const confirmed=JSON.stringify({home,phase,snapshot,oldRepo,oldVersion:'1.0.0',unitFile:null,
+      fence_release:version,cleanup_confirmed:true,oldReceipt:{home,schema_version:1,unit:'fixture',platform:'darwin'},oldCatalogs:{}});
+    fs.writeFileSync(journal,confirmed,{mode:0o600});
+    const rm=fs.rmSync, warnings=[];
+    let attempts=0;
+    try {
+      fs.rmSync=(target,options)=>{
+        if(target===backup) { attempts++; throw new Error('fixture fallback failure'); }
+        return rm(target,options);
+      };
+      const first=await serviceMain(['recover','--home',home,'--quiet'],{err:message=>warnings.push(message)});
+      assert.equal(attempts,1);
+      assert.equal(first.outcome,'recovered');
+      assert.match(first.cleanup_warning,/fallback cleanup.*later start/i);
+      assert.deepEqual(warnings,[first.cleanup_warning]);
+      assert.equal(fs.readFileSync(journal,'utf8'),confirmed);
+      assert.equal(fs.existsSync(path.join(snapshot,'leftover')),true);
+      assert.equal(fs.realpathSync(current),selected);
+      checkUpdateFence({home,version});
+      assert.throws(()=>checkUpdateFence({home,version:version==='1.0.0'?'1.0.1':'1.0.0'}),/update_fence_mismatch/);
+    } finally { fs.rmSync=rm; }
+    const next=await serviceMain(['recover','--home',home,'--quiet'],{err:message=>warnings.push(message)});
+    assert.equal(next.outcome,'recovered');
+    assert.equal(next.cleanup_warning,undefined);
+    assert.equal(warnings.length,1);
+    assert.equal(fs.existsSync(journal),false);
+    assert.equal(fs.existsSync(backup),false);
+    assert.equal(fs.realpathSync(current),selected);
+  });
+}
+
+test('managed recovery still holds an unconfirmed switched snapshot that cannot be verified', async t=>{
+  const home=fixture(t), backup=path.join(home,'update-backup'), snapshot=path.join(backup,'snapshot');
+  const journal=path.join(home,'update-transaction.json'), current=path.join(home,'current');
+  const oldRepo=path.join(home,'old'), newRepo=path.join(home,'new');
+  fs.mkdirSync(newRepo);
+  fs.symlinkSync(newRepo,current);
+  fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(snapshot,'leftover'),'fixture');
+  const unconfirmed=JSON.stringify({home,phase:'switched',snapshot,oldRepo,oldVersion:'1.0.0',unitFile:null,
+    fence_release:'1.0.1',oldReceipt:{home,schema_version:1,unit:'fixture',platform:'darwin'},oldCatalogs:{}});
+  fs.writeFileSync(journal,unconfirmed,{mode:0o600});
+  const warnings=[];
+  const result=await serviceMain(['recover','--home',home,'--quiet'],{err:message=>warnings.push(message)});
+  assert.equal(result.outcome,'held');
+  assert.equal(result.cleanup_warning,undefined);
+  assert.match(warnings[0],/recovery is held/i);
+  assert.equal(fs.readFileSync(journal,'utf8'),unconfirmed);
+  assert.equal(fs.existsSync(path.join(snapshot,'leftover')),true);
+  assert.equal(fs.realpathSync(current),newRepo);
+});
+
 test('recovery cleans only recognizable private saved-read scratch under the update lock', t => {
   const home = fixture(t), backup = path.join(home, 'update-backup');
   fs.mkdirSync(backup, { mode: 0o700 });
