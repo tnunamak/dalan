@@ -156,7 +156,7 @@ test('an implementation read still leaves acceptance to an explicit decision', t
 test('the HTTP get, a non-consumer get and the jobs listing show accepted by rule, and a non-consumer read records nothing', async () => {
   const ids = { mine: 'req_dd5_h_mine_0001', other: 'req_dd5_h_other_001' };
   const home = fresh('http');
-  const dir = path.join(home, '.local/share/dalan'); fs.mkdirSync(dir, { recursive: true });
+  const dir = path.join(home, '.local/share/dalan'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, 'bridge.db');
   const prepared = new Store(file); for (const id of Object.values(ids)) seed(prepared, id); prepared.db.close();
   const env = { ...process.env, HOME: home, NO_COLOR: '1', DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };

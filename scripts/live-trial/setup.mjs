@@ -10,7 +10,9 @@ import { writeAtomic } from '../../src/as-files.mjs';
 import { terminalSafe } from '../../src/terminal-safe.mjs';
 import { exposureRecord } from './exposure.mjs';
 import { randomUUID } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+// A test-HTTP trial (the dry run) names its process a fixture runtime; a real trial never sets testHttp.
+const FIXTURE_NODE_OPTIONS=`--import=${JSON.stringify(fileURLToPath(new URL('../../src/test-support/fixture-consumer-preload.mjs',import.meta.url)))}`;
 import {
   assertLoopbackListener,
   bridgeSecret,
@@ -92,7 +94,7 @@ function bridgeEnvironment(home, port, testHttp, runId) {
     DOT_BRIDGE_AUTH_MODE: 'builtin',
     DOT_BRIDGE_LIVE_TRIAL_ID: runId,
     NODE_ENV: testHttp ? 'test' : 'production',
-    ...(testHttp ? { DOT_BRIDGE_TEST_OAUTH: '1' } : {}),
+    ...(testHttp ? { DOT_BRIDGE_TEST_OAUTH: '1', NODE_OPTIONS: FIXTURE_NODE_OPTIONS } : {}),
   };
 }
 
@@ -135,7 +137,7 @@ async function main() {
 
     const initEnv = {
       NODE_ENV: testHttp ? 'test' : 'production',
-      ...(testHttp ? { DOT_BRIDGE_TEST_OAUTH: '1' } : {}),
+      ...(testHttp ? { DOT_BRIDGE_TEST_OAUTH: '1', NODE_OPTIONS: FIXTURE_NODE_OPTIONS } : {}),
     };
     safeCommand(home, ['as-init', '--public-url', publicUrl, '--json'], initEnv);
 

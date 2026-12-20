@@ -1,16 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isArtifactStagingName } from './artifact-durable-write.mjs';
 import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 
-// v3 Amendment 5 item 2 (W2a-61): the owner's deletion of a job. It removes the result and artifact bytes at once, whatever the
-// retention floor or any W2 promise says, and leaves a tombstone so a later read gets the typed `deleted` refusal and never an
-// empty success. A later owner revocation must call removeJobBytes: it is the one place that takes the bytes away.
+// v3 Amendment 5 item 2 (W2a-61): owner deletion immediately revokes access regardless of retention or W2 promises.
+// Tombstones preserve typed deletion and track physical cleanup when that can be verified.
 export function migrateJobDeletion(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS job_deletions(request_id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL, status_before TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS job_deleted_artifacts(artifact_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, path TEXT);`);
-  // path is the file still to be unlinked; NULL once it is gone. A table made before the column existed gets it here.
-  if(!db.prepare('PRAGMA table_info(job_deleted_artifacts)').all().some(c=>c.name==='path'))db.exec('ALTER TABLE job_deleted_artifacts ADD COLUMN path TEXT');
+    CREATE TABLE IF NOT EXISTS job_deleted_artifacts(artifact_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, path TEXT, generation TEXT);`);
+  // A legacy path without generation evidence remains a locator, never unlink authority.
+  const columns=db.prepare('PRAGMA table_info(job_deleted_artifacts)').all();
+  for(const name of ['path','generation']) if(!columns.some(c=>c.name===name))
+    db.exec(`ALTER TABLE job_deleted_artifacts ADD COLUMN ${name} TEXT`);
   // The candidate remains immutable except for one-way erasure after a job tombstone.
   if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_candidates'").get()) db.exec(`
     CREATE TRIGGER IF NOT EXISTS integration_candidates_only_tombstone_erase
@@ -49,14 +51,18 @@ export function migrateDeletedCandidateCleanup(db) {
 export const jobDeletion=(db,id)=>db.prepare('SELECT request_id,deleted_at FROM job_deletions WHERE request_id=?').get(id)??null;
 export const deletedArtifactJob=(db,artifactId)=>db.prepare('SELECT request_id FROM job_deleted_artifacts WHERE artifact_id=?').get(artifactId)?.request_id??null;
 
-export const deletedError=id=>Object.assign(new Error(`job ${id} was deleted by its owner; its result and artifacts are gone`),{code:'deleted'});
+export const deletedError=id=>Object.assign(new Error(`job ${id} was deleted by its owner; its result and artifacts are no longer accessible`),{code:'deleted'});
 
 /** Inside the caller's transaction: forget every stored result byte of the job (the report text, the artifact rows, the queued
  *  notification text) and return the artifact ids; their file paths are in the tombstone for unlinkTombstonedFiles to remove once the transaction commits. */
-export function removeJobBytesInTransaction(db,id) {
+export function removeJobBytesInTransaction(db,id,{root=null,io=fs}={}) {
   if(!db.isTransaction)throw Object.assign(new Error('transaction_required'),{code:'transaction_required'});
   const artifacts=db.prepare('SELECT id,path FROM artifacts WHERE request_id=?').all(id);
-  for(const row of artifacts)db.prepare('INSERT OR IGNORE INTO job_deleted_artifacts(artifact_id,request_id,path) VALUES(?,?,?)').run(row.id,id,row.path);
+  const tombstone=db.prepare('INSERT OR IGNORE INTO job_deleted_artifacts(artifact_id,request_id,path,generation) VALUES(?,?,?,?)');
+  for(const row of artifacts) {
+    const generation=observeArtifactCleanup(root,row.id,row.path,io)?.generation??null;
+    tombstone.run(row.id,id,row.path,generation);
+  }
   db.prepare('DELETE FROM artifacts WHERE request_id=?').run(id);
   db.prepare("UPDATE reports SET summary='',result='',workspace_evidence=NULL WHERE request_id=?").run(id);
   db.prepare('UPDATE notifications SET body=NULL,argv=NULL WHERE request_id=?').run(id);
@@ -77,31 +83,122 @@ export function removeJobBytesInTransaction(db,id) {
   // The receipts body keeps input identities, the frozen plan and check hashes; the verification leg keeps its check results.
   db.prepare("UPDATE delegated_result_receipts SET body='{}' WHERE request_id=?").run(id);
   db.prepare("UPDATE delegated_result_obligations SET receipt=NULL WHERE request_id=? AND kind='verification'").run(id);
+  db.prepare('DELETE FROM delegated_verification_attempts WHERE request_id=?').run(id);
   return artifacts.map(row=>row.id);
 }
 
-const syncDir=dir=>{ const fd=fs.openSync(dir,'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } };
-const inside=(root,file)=>{ const rel=path.relative(root,file); return rel!==''&&!rel.startsWith('..')&&!path.isAbsolute(rel); };
+const held=()=>Object.assign(new Error('artifact_cleanup_identity_unverified'),{code:'artifact_cleanup_identity_unverified'});
+const idPattern=/^art_[a-zA-Z0-9_-]{8,128}$/;
+const objectIdentity=stat=>{
+  const tuple=[stat.dev,stat.ino,stat.birthtimeNs];
+  if(tuple.some(v=>typeof v!=='bigint'))throw held();
+  return tuple.join(':');
+};
+const fileIdentity=stat=>{
+  if(!stat.isFile()||stat.nlink!==1n) throw held();
+  const tuple=[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs,stat.birthtimeNs];
+  if(tuple.some(v=>typeof v!=='bigint'))throw held();
+  return tuple.join(':');
+};
+function exactChild(root,id,file) {
+  return typeof root==='string'&&path.isAbsolute(root)&&idPattern.test(id)&&file===path.join(root,id);
+}
+function lookup(io,file) {
+  try { return io.lstatSync(file,{bigint:true}); }
+  catch(error) { if(error.code==='ENOENT')return null; throw error; }
+}
+function withArtifactRoot(io,root,use) {
+  // Node lacks a portable unlinkat; do not fall back to deleting a pathname
+  // when a descriptor-relative name cannot be verified.
+  if(process.platform!=='linux'||io.realpathSync(root)!==root) throw held();
+  const fd=io.openSync(root,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
+  try {
+    const anchor=`/proc/self/fd/${fd}`;
+    const st=io.fstatSync(fd,{bigint:true}), identity=objectIdentity(st);
+    if(!st.isDirectory()||st.uid!==BigInt(process.getuid())||(st.mode&0o077n)!==0n) throw held();
+    const check=()=>{
+      if(io.realpathSync(root)!==root||objectIdentity(io.lstatSync(root,{bigint:true}))!==identity||
+          objectIdentity(io.lstatSync(anchor+'/.',{bigint:true}))!==identity) throw held();
+    };
+    check();
+    return use({fd,anchor,identity,check});
+  } finally { io.closeSync(fd); }
+}
+export function observeArtifactCleanup(root,id,file,io=fs) {
+  if(!exactChild(root,id,file))return null;
+  try {
+    return withArtifactRoot(io,root,({anchor,identity,check})=>{
+      const current=lookup(io,path.join(anchor,id));
+      check();
+      return {generation:JSON.stringify({root,rootIdentity:identity,fileIdentity:current?fileIdentity(current):null}),
+        size:current?.size??null, modifiedNs:current?.mtimeNs??null};
+    });
+  } catch { return null; } // logical deletion can proceed; the path stays held for the operator
+}
 
-/** Unlink tombstoned files, then fsync each directory touched and clear the tombstone paths that are gone. With `root`, a path
- *  outside it (lexically, or through a symlinked directory) is never touched and stays listed as refused. The files go after the
- *  commit, so a crash in between leaves the tombstone path for this retry. A file that cannot be removed is reported. */
-export function unlinkTombstonedFiles(db,{root=null,rm=fs.rmSync,sync=syncDir,ids=null}={}) {
-  const rows=db.prepare('SELECT artifact_id,path FROM job_deleted_artifacts WHERE path IS NOT NULL').all().filter(r=>!ids||ids.includes(r.artifact_id));
-  const realRoot=root?(()=>{ try { return fs.realpathSync(root); } catch { return path.resolve(root); } })():null;
-  const result={removed:0,failed:[],refused:[]}, dirs=new Set(), done=[];
+// A pending tombstone owns this locator until it confirms cleanup. Generic
+// retention must not promote a new observation into authority for that path.
+export const pendingArtifactDeletion=db=>db.prepare('SELECT 1 FROM job_deleted_artifacts WHERE path IS NOT NULL AND (artifact_id=? OR path=?) LIMIT 1');
+
+export function retireArtifactGeneration(root,id,file,generation,io=fs) {
+  if(!exactChild(root,id,file)||typeof generation!=='string') return false;
+  let proof;
+  try { proof=JSON.parse(generation); } catch { return false; }
+  if(proof?.root!==root||!/^\d+:\d+:-?\d+$/.test(proof.rootIdentity)||
+      (proof.fileIdentity!==null&&!/^\d+:\d+:\d+:-?\d+:-?\d+:-?\d+$/.test(proof.fileIdentity))) return false;
+  return withArtifactRoot(io,root,({fd,anchor,identity,check})=>{
+    if(identity!==proof.rootIdentity) return false;
+    const target=path.join(anchor,id), current=lookup(io,target);
+    if(current&&fileIdentity(current)!==proof.fileIdentity) return false;
+    check();
+    if(current)io.unlinkSync(target);
+    io.fsyncSync(fd);
+    check();
+    if(lookup(io,target)) throw held();
+    return true;
+  });
+}
+
+// A staging name is bridge-private and has never been indexed. Its same-pass
+// observation and removal share the cooperating writer lock and pinned root.
+export function retireAgedArtifactStage(root,name,oldestAllowedNs,io=fs) {
+  if(!isArtifactStagingName(name)||typeof oldestAllowedNs!=='bigint') return false;
+  return withArtifactRoot(io,root,({fd,anchor,check})=>{
+    const target=path.join(anchor,name), observed=lookup(io,target);
+    if(!observed||observed.mtimeNs>oldestAllowedNs) return false;
+    const generation=fileIdentity(observed);
+    check();
+    const current=lookup(io,target);
+    if(!current||fileIdentity(current)!==generation) return false;
+    io.unlinkSync(target);
+    io.fsyncSync(fd);
+    check();
+    return true;
+  });
+}
+
+/** Process only exact, durable tombstones. A missing entry is evidence only
+ * under its original pinned root. The SQLite writer lock excludes cooperating
+ * artifact writers until the unlink, directory sync and exact acknowledgment. */
+export function unlinkTombstonedFiles(db,{root=null,io=fs,ids=null}={}) {
+  const rows=db.prepare('SELECT artifact_id,path,generation FROM job_deleted_artifacts WHERE path IS NOT NULL').all().filter(r=>!ids||ids.includes(r.artifact_id));
+  const result={removed:0,failed:[],refused:[]};
+  const stillPending=db.prepare('SELECT 1 FROM job_deleted_artifacts WHERE artifact_id=? AND path=? AND generation=?');
+  const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+  const clear=db.prepare('UPDATE job_deleted_artifacts SET path=NULL WHERE artifact_id=? AND path=? AND generation=?');
   for(const row of rows) {
-    const file=path.resolve(row.path);
-    if(root) {
-      let parent; try { parent=fs.realpathSync(path.dirname(file)); } catch(error) { if(error.code!=='ENOENT')throw error; parent=null; }
-      if(!inside(path.resolve(root),file)||parent!==null&&!inside(realRoot,path.join(parent,path.basename(file)))) { result.refused.push(row.path); continue; }
-    }
-    try { rm(file,{force:true}); } catch(error) { result.failed.push({path:row.path,code:error.code??null}); continue; }
-    dirs.add(path.dirname(file)); done.push(row.artifact_id); result.removed++;
+    try {
+      if(db.isTransaction)throw held();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const removed=!!stillPending.get(row.artifact_id,row.path,row.generation)&&
+          !indexed.get(row.artifact_id,row.path)&&retireArtifactGeneration(root,row.artifact_id,row.path,row.generation,io);
+        if(removed&&clear.run(row.artifact_id,row.path,row.generation).changes!==1)throw held();
+        db.exec('COMMIT');
+        if(removed)result.removed++; else result.refused.push(row.path);
+      } catch(error) { if(db.isTransaction)db.exec('ROLLBACK'); throw error; }
+    } catch(error) { result.failed.push({path:row.path,code:error.code??null}); }
   }
-  for(const dir of dirs) try { sync(dir); } catch(error) { if(error.code!=='ENOENT')result.failed.push({path:dir,code:error.code??null}); }
-  const clear=db.prepare('UPDATE job_deleted_artifacts SET path=NULL WHERE artifact_id=?');
-  for(const id of done)clear.run(id);
   return result;
 }
 

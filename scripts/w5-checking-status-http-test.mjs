@@ -33,7 +33,7 @@ const setCheck = (file, state) => { const s = new Store(file); try {
 
 test('a finished job reads as checking, and its completion is held, until its owner check settles', async () => {
   const home = path.join(tmp, 'home'), dir = path.join(home, '.local/share/dalan'), file = path.join(dir, 'bridge.db');
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); fs.chmodSync(dir, 0o700);
   const prepared = new Store(file); finishedCheckedJob(prepared); prepared.db.close();
   const env = { ...process.env, HOME: home, DALAN_HOST_CHECK_UNIT_SUFFIX:'w5resultgatehttp', NO_COLOR: '1', DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1',
     DALAN_BIND_HOST: '127.0.0.1', DALAN_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };

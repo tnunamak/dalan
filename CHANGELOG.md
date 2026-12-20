@@ -2,6 +2,25 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.93
+
+Dalan no longer holds new work while it checks a backup, and an owner gets a clearer, safer bridge. This release also fixes the 0.9.92 known issue: a retry after a rolled-back update now says how to repair the install instead of rolling back again.
+
+### Before you update
+
+- **Database.** The database moves from schema 90 to 92 on first start. Dalan saves an encrypted copy first: `bridge.db.update-pre-v90-…bak` when the updater installs this release, or `bridge.db.pre-v90-…bak` on a first start without the updater. 0.9.92 and earlier refuse the upgraded database. To go back, stop the service and run `dalan restore` with that copy.
+- **After a rolled-back update.** If a 0.9.90 updater rolled back by restoring copies of the config and data folders, the next start refuses and names the repair. Stop the service and run `dalan service install --home <home> --repair-restored-home --confirm-same-home`, then retry the update.
+
+### Changes
+
+- **Backup check.** Status and `dalan status` show whether the backup check is verified, still checking or not yet verified, and why. The check no longer holds new work, the updater or a restore.
+- **Privacy.** Worker reads show only a job's status unless the worker holds the live job. Private files and folders keep owner-only permissions.
+- **Honest delivery.** A failed or uncertain send is reported as uncertain rather than as a success or a plain failure. A dry-run notice to T3 is never counted as delivered.
+- **Records.** Backups say plainly when they are not complete. Deleting a job keeps its record of what was deleted. Answers, corrections and questions replay without duplicating.
+- **Interrupted work.** Work that was cut off by an update or restore says what to do next, and a store from a newer version is never opened by an older one.
+- **Install and update.** You can retry a first install interrupted before its database is created; an existing database is never replaced. An interruption while cleaning up a finished update or rollback no longer leaves Dalan unable to start.
+- **Retry cap.** Dalan stops retrying an ordinary assignment after three fenced drops, including drops where earlier workers may still have acted outside Dalan. The result lists the reasons and any such warnings. Set `max_fenced_claim_drops_per_job` (1–100) in the owner’s `limits.json` to change the cap. Protocol jobs and pull-queue work orders keep their separate recovery and terminal rules; this cap does not apply to them.
+
 ## 0.9.92
 
 An existing managed install that updates from 0.9.90 now keeps serving. 0.9.91 refused to start such an install until someone reran `dalan service install`, so an automatic update rolled back and its workers went offline. Use 0.9.92 instead of 0.9.91; everything in the 0.9.91 notes below still applies.

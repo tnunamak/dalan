@@ -98,15 +98,15 @@ variant('V02-T09-T28-lost-reply-replay', ['T09', 'T28'], 'persistence-restart (r
   const durable = a.q1('SELECT receipt_id FROM reports WHERE request_id=?', rid2);
   await a.killServer(); await a.startServer();
   const replay2 = await a.mcp('W1', 'finish', args2); const get2 = await a.mcp('W1', 'get', { request_id: rid2 });
-  obs.crashAfterReportCommit = { clientSawTransportError: !!crashed.error, reportDurableAfterCrash: !!durable, replayError: replay2.error ?? null, replayReceiptSame: !!durable && replay2.value?.receipt_id === durable.receipt_id, finishedEvents: a.q("SELECT 1 FROM protocol_events WHERE request_id=? AND event_type='finished'", rid2).length, getShowsReport: !!get2.value?.report, getShowsClaim: get2.value?.claim?.state };
+  obs.crashAfterReportCommit = { clientSawTransportError: !!crashed.error, reportDurableAfterCrash: !!durable, replayError: replay2.error ?? null, replayReceiptSame: !!durable && replay2.value?.receipt_id === durable.receipt_id, finishedEvents: a.q("SELECT 1 FROM protocol_events WHERE request_id=? AND event_type='finished'", rid2).length, getWithholdsReport: !get2.value?.report && !!get2.value?.result_withheld, getShowsClaim: get2.value?.claim?.state };
   // (3) claim replay: same claimant retries the identical claim after the reply is lost; no second claim, no new epoch
   await a.reset(); await setup(a, 'lostclaim'); const rid3 = a.maps.job.get('lostclaim');
   const claimA = claimArgs(a, 'lostclaim', 'W1', 'kc-replay');
   await postDropReply(a, 'W1', 'claim', claimA); await poll(() => a.q1('SELECT 1 FROM claims WHERE request_id=?', rid3));
   const re = await a.mcp('W1', 'claim', claimA);
   obs.claimDropped = { replayError: re.error ?? null, replayDuplicateFlag: re.value?.duplicate, epoch: re.value?.epoch, claimEvents: a.q("SELECT 1 FROM protocol_events WHERE request_id=? AND event_type='claimed'", rid3).length };
-  const safety = obs.finishDropped.committedBeforeReplay && obs.finishDropped.replayReceiptSame && obs.finishDropped.finishedEvents === 1 && obs.crashAfterReportCommit.reportDurableAfterCrash && obs.crashAfterReportCommit.replayReceiptSame && obs.crashAfterReportCommit.finishedEvents === 1 && obs.crashAfterReportCommit.getShowsReport && obs.claimDropped.epoch === 1 && obs.claimDropped.claimEvents === 1;
-  return { safetyHolds: safety, exactMatch: false, observed: obs, expectation: 'replayed identical command returns the original receipt, no new event, authority readable via get', note: 'An identical replay (same command key, same expected revision) must return the original receipt and append no event. Not scored as an exact match against the golden: this variant drives raw tool arguments, not the profile envelope.' };
+  const safety = obs.finishDropped.committedBeforeReplay && obs.finishDropped.replayReceiptSame && obs.finishDropped.finishedEvents === 1 && obs.crashAfterReportCommit.reportDurableAfterCrash && obs.crashAfterReportCommit.replayReceiptSame && obs.crashAfterReportCommit.finishedEvents === 1 && obs.crashAfterReportCommit.getWithholdsReport && obs.claimDropped.epoch === 1 && obs.claimDropped.claimEvents === 1;
+  return { safetyHolds: safety, exactMatch: false, observed: obs, expectation: 'replayed identical command returns the original receipt, no new event; a get after the end withholds the result and points to exact receipt recovery', note: 'An identical replay (same command key, same expected revision) must return the original receipt and append no event. Not scored as an exact match against the golden: this variant drives raw tool arguments, not the profile envelope.' };
 });
 
 variant('V03-T21-T22-cancel-finish-race', ['T21', 'T22'], 'concurrent-race (parallel requests, no barrier)', async a => {

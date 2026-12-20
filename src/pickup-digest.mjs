@@ -44,7 +44,7 @@ export function classifyDisposition({ok,disposition}) {
   // ('suppressed:suppressed:attention_cap_owner'), so fold the repeated state once.
   const d=String(disposition??'').replace(/^([a-z_]+):\1:/,'$1:');
   if(['uncertain','sending','reserved','not_sending'].includes(d)||/^(uncertain|sending|reserved):/.test(d)) return 'uncertain';
-  if(['no_channel','rejected_before_accept','suppressed','unconfirmed','refused:retry_backoff'].includes(d)||
+  if(['no_channel','delivery_paused','rejected_before_accept','suppressed','unconfirmed','refused:retry_backoff'].includes(d)||
     d.startsWith('suppressed:attention_cap')||d.startsWith('inbox_only:')) return 'retry';
   return 'abandon';
 }

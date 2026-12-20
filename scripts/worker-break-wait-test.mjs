@@ -152,7 +152,7 @@ for (const active of [true, 'absent', null]) {
     assert.notEqual(store.admissionAnswer('dot','read-only','normal').worker_state,'break');
     const legacyOpen=store.db.prepare('SELECT id FROM worker_breaks WHERE until IS NULL').get();
     assert.equal(legacyOpen,undefined,'older bridge query cannot mistake the sibling hold for a primary hold');
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,92);
     store.setBreak('primary new hold');
     store.recordWorkerCall('secondary-fixture','list_pending','lark');
     assert.equal(store.holdingBreak('lark'),null);
@@ -220,8 +220,13 @@ const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
   const saved={pending:{rid:'live',work_id:'live',notes:[]},completed:[],builds:[]};
   const state={id:'test',pending:{rid:stale?'stale':'live'},generation:0};
   let marker=null,backendCancels=0,logs=[];
+  const intents=new Map(),locator={
+    read:rid=>intents.get(rid)??null,
+    async begin(rid,make,guard){if(!guard())return null;const handle={rid,intent:make(intents.get(rid)?.intent),operation:'fixture-operation-'+rid};intents.set(rid,handle);return handle;},
+    async remove(handle,guard){if(!guard())return false;return intents.delete(handle.rid);},
+  };
   const run=new Function('seams',`
-    const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
+    const {readSession,lockSession,cancellationFile,cancellationLocator,writeJsonPrivate,readJsonPrivate,
       currentTurn,fs,log,publishPending,readRowOrThrow,resultTextWithAdvice,terminalEventId,trackBuild,call,sleep,parsePrompt}=seams;
     const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue', WORKER='dot';
     const isContinuation = text => text.trim().replace(/\s+/g, ' ') === CONTINUE_PROMPT;
@@ -230,6 +235,8 @@ const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
     return {cancelYieldedSession, replay: typeof completedReplay==='function' ? completedReplay : null};
   `)({
     parsePrompt,readSession:()=>saved,lockSession:async()=>({release(){}}),cancellationFile:()=>'/fixture.cancel',
+    // The durable cancellation record: one exact intent per job, replaced or removed only while its guard still holds.
+    cancellationLocator:()=>locator,
     writeJsonPrivate:(_file,value)=>{marker=value;},readJsonPrivate:()=>marker,
     currentTurn:(s,ctl)=>s.ctl===ctl,fs:{rmSync(){marker=null;}},log:msg=>logs.push(msg),
     publishPending(s,ctl){saved.pending=s.pending=ctl.pending;saved.completed=s.completed;saved.cancelledRid=s.cancelledRid;},
@@ -286,6 +293,12 @@ for (const failFirst of [false, true]) {
   const run=runInNewContext(withdrawalHelpers+source.slice(start,end+2)+'\n({cancelPending, withdrawSavedCancellation})',{
     currentTurn:(s,c)=>s.ctl===c, publishPending(s,c){saved.pending=c.pending;saved.cancelledRid=s.cancelledRid;},
     cancellationFile:()=>'/test.cancel', writeJsonPrivate(_file,value){intent=value;},
+    // The durable cancellation record: one exact intent per job; the `intent` variable stands for its stored value.
+    cancellationLocator:()=>({
+      read:rid=>intent&&intent.rid===rid?{intent,operation:'fixture-operation'}:null,
+      async begin(rid,make,guard){if(!guard())return null;intent=make(intent&&intent.rid===rid?intent:undefined);return {rid,intent,operation:'fixture-operation'};},
+      async remove(_handle,guard){if(!guard())return false;intent=null;return true;},
+    }),
     readJsonPrivate:()=>intent, fs:{rmSync(){intent=null;}},
     readRowOrThrow:async()=>({status:'claimed'}), sleep:()=>new Promise(()=>{}),
     CANCEL_BUDGET_MS:1000, CANCEL_GRACE_MS:2000, log(){}, retryWithdrawal(){retries++;},

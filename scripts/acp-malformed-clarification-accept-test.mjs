@@ -1,3 +1,4 @@
+import { withAnswerReceipt, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -19,18 +20,18 @@ try {
   const posts = [];
   const call = async (route, id, options) => {
     assert.equal(id, rid);
-    if (route.startsWith('/questions?')) return { questions: [question] };
+    if (route.startsWith('/questions?')) return { request_id:rid, questions: [question] };
     assert.equal(route, '/answer');
     assert.equal(options.method, 'POST');
     posts.push(options.payload);
     question.answer = options.payload.text ?? options.payload.answer;
     question.answered_at = new Date().toISOString();
-    return { ok: true };
+    return withAnswerReceipt({request_id:rid,question_id:question.question_id,answered:true},options.payload);
   };
   const handler = compileFunction('let elicitationUnsupported = false;\n' + src.slice(start, end) + '\nreturn handleQuestions;',
-    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions'])(
+    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions','ownerQuestionReadback'])(
     path, { stateDir }, call, async () => row, readJournal, journalPath, answerThroughJournal,
-    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions);
+    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions,ownerQuestionReadback);
   const responses = [{ action: 'accept', content: { answer: '   ' } }, { action: 'accept', content: { answer: 'valid' } }];
   const client = { request: async () => responses.shift() };
   const ctl = { pending: { rid } };

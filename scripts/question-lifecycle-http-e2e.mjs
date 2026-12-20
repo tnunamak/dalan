@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { Store } from '../src/store.mjs';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 
-const adapter=new DotBridgeAdapter();
+const adapter=new DotBridgeAdapter({serverEnv:{DALAN_QUESTION_REMINDER_MINUTES:'1',CONFORMANCE_ADVANCE_MONOTONIC:'1'}});
 const payload=id=>({schema_version:1,request_id:id,brief:'question HTTP fixture',inputs:[],expected_output:'one answer',execution_scope:'read-only'});
 const tool=(worker,name,id,grant,extra={})=>adapter.mcp(worker,name,{request_id:id,claim_id:grant.claim_id,...extra});
 async function job(name) {
@@ -31,7 +31,8 @@ try {
   const {id,cap,grant}=await job('question_http');
   let result=await tool('W1','ask_question',id,grant,{question_id:'Q',text:'Which option?'});assert(result.value);
   assert.equal(adapter.q('SELECT count(*) n FROM job_questions WHERE request_id=?',id)[0].n,1);
-  result=await adapter.mcp('W1','get',{request_id:id});assert.equal(result.value.questions[0].question_id,'Q');assert(!('claim_id' in result.value.questions[0]));assert(!('subject' in result.value.questions[0]));
+  // The asking run's grant ended when its question parked, so its get is status-only: no question record, claim or subject.
+  result=await adapter.mcp('W1','get',{request_id:id});assert.equal(result.value.questions,undefined);assert.equal(result.value.report,null);assert(!JSON.stringify(result.value).includes('claim_id'));
   const before=noMutation(id);
   const answerRoute='/answer', wrongAnswer={id,question_id:'Q',text:'wrong capability'};
   const wrongOwner=await adapter.admin('POST',answerRoute,wrongAnswer,'incorrect');
@@ -149,6 +150,17 @@ try {
     assert.ok((await workerCall('ask_question',{question_id:'STDIO',text:'Choose the fictional label.'})).value);
     const waiting=await ok('dalan_wait',{request_id:stdioId,timeout_seconds:1});
     assert.equal(waiting.status,'question');
+    assert.equal(waiting.waiting_on_answer.question_id,'STDIO');
+    assert.deepEqual(waiting.waiting_on_answers.map(q=>q.question_id),['STDIO']);
+    const status=await ok('dalan_result',{request_id:stdioId});
+    assert.deepEqual(status.waiting_on_answers.map(q=>q.question_id),['STDIO']);
+    const summary=spawnSync(process.execPath,['bin/dalan.mjs','get',stdioId],{
+      cwd:path.resolve(new URL('..',import.meta.url).pathname),
+      env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_CONSUMER:'owner-digest',DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
+      encoding:'utf8',timeout:30000,
+    });
+    assert.equal(summary.status,0,summary.stderr);
+    assert.match(summary.stdout,/waiting on your answer since .*STDIO/);
     const listed=await ok('dalan_questions',{id:stdioId});
     assert.equal(listed.questions[0].question_id,'STDIO');
     assert.equal(listed.questions[0].text,'Choose the fictional label.');
@@ -199,8 +211,10 @@ try {
     assert.equal(Object.hasOwn(noted,'text'),false,'the write acknowledgement need not repeat the note text');
     const pending=(await adapter.mcp('W1','list_pending',{})).value;
     assert.ok(pending.attention.some(x=>x.request_id===stdioId));
+    // After a rotation a request ID alone does not name the holder, so the worker's get is status-only; the owner reads the note.
     const read=await adapter.mcp('W1','get',{request_id:stdioId});
-    assert.ok(read.value?.owner_notes?.some(x=>x.text===noteText),read.error??'the existing worker sees its owner note');
+    assert.ok(read.value&&read.value.owner_notes===undefined&&read.value.report===null,read.error??'a rotated-epoch get by request ID alone is status-only');
+    assert.ok((await ok('dalan_result',{request_id:stdioId})).owner_notes?.some(x=>x.text===noteText),'the owner sees the note');
 
     const correctedId='req_stdio_question_corrected';
     const correction=await ok('dalan_correct',{revises:stdioId,assignment:{...payload(correctedId),brief:'Use fictional label B.'},execution:'none'});
@@ -209,6 +223,23 @@ try {
     assert.equal(record.status,'claimed','ordinary correction does not cancel or replace the active claim');
     assert.equal(record.revised_by?.request_id,correctedId);
     assert.ok(record.owner_notes.some(x=>x.text.includes(correctedId)),'the old worker can read the correction note');
+    // The earlier synthetic webhook is not part of this fixture; close it before allowing scheduler dispatch.
+    const cleanupStore=new Store(adapter.dbFile);
+    try { cleanupStore.unsubscribe(subscriber); } finally { cleanupStore.db.close(); }
+    // A separate lease can lapse during the clock advance without affecting the earlier handoff.
+    const reminderId='req_stdio_due_reminder';
+    assert.equal((await ok('dalan_submit',{assignment:payload(reminderId),execution:'none'})).request_id,reminderId);
+    const reminderGrant=(await adapter.mcp('W1','claim',{request_id:reminderId,claimant:'stdio-reminder-worker',lease_ms:60_000})).value;
+    assert.ok(reminderGrant?.claim_id);
+    assert.ok((await tool('W1','ask_question',reminderId,reminderGrant,{question_id:'DUE',text:'Choose another fictional label.'})).value);
+    await adapter.control({op:'advance',to:adapter.now+60_001});
+    // The controlled advance also clears the reminder's monotonic throttle.
+    await adapter.tick();
+    const reminders=adapter.q("SELECT id,kind FROM notifications WHERE request_id=? AND json_extract(body,'$.question_reminder')=1",reminderId);
+    assert.equal(reminders.length,1,'the production maintenance sweep enqueues the due reminder');
+    assert.equal(reminders[0].kind,'wait','an inbox-only fixture never makes an outbound send');
+    assert.deepEqual((await ok('dalan_result',{request_id:reminderId})).waiting_on_answers.map(q=>q.question_id),['DUE']);
+
     console.log('PASS ordinary stdio question, answer, queued wake, progress, authorized note and correction');
   } finally {
     channel.close();

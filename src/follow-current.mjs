@@ -12,11 +12,13 @@ const recovery = 'Run "dalan doctor --readiness" in the same environment to read
 
 // The entry script to hand over to, or null to stay in this package. `ownBin` is this package's bin/dalan.mjs; `argv` is the
 // command line after the script. An explicit --home names a home other than the default one, so this package runs it.
-export function followTarget({ ownBin, env = process.env, argv = [] }) {
+export function followTarget({ ownBin, env = process.env, argv = [], readHome = readDefaultHome }) {
   if (env.DALAN_NO_FOLLOW === '1' || env.DALAN_FOLLOWED === '1') return null;
+  // An independent trial selects its own home; don't consult a remembered service.
+  if(argv[0]==='try'&&!env.DALAN_HOME)return null;
   const separator = argv.indexOf('--');
   const options = separator === -1 ? argv : argv.slice(0, separator);
-  const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readDefaultHome(env);
+  const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readHome(env);
   if (!home) return null;
   // An explicit --home naming the selected (default) home still follows current; only a different home stays in this package.
   let explicitHome;

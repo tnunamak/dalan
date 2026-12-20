@@ -45,7 +45,7 @@ test('a check open past the limit settles as not run; a check inside the limit s
     assert.deepEqual(settled, ['w5-stuck-old']);
     const old = leg(store.db, 'w5-stuck-old');
     assert.equal(old.state, 'unresolved', 'a check that never reported is not a failed worker');
-    assert.deepEqual(JSON.parse(old.receipt), { state: 'not_run', reason: 'verification_timed_out', stop_verified: null });
+    assert.deepEqual(JSON.parse(old.receipt), { state: 'not_run', reason: 'verification_timed_out', stop_verified: null, dispatch_state: 'dispatch_not_recorded' });
     assert.equal(store.verificationSettling('w5-stuck-old'), false, 'the result is readable again');
     assert.equal(leg(store.db, 'w5-stuck-new').state, 'open', 'a check inside the limit keeps running');
     assert.equal(store.verificationSettling('w5-stuck-new'), true);
@@ -80,7 +80,7 @@ test('one tick settles at most 100 overdue checks: 101 due give 100 now and 1 ne
 test('the running bridge ends a check that never reports, and the job then reads as finished', async () => {
   const id = 'w5-stuck-http';
   const home = path.join(tmp, 'home'), dir = path.join(home, '.local/share/dalan'), file = path.join(dir, 'bridge.db');
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const prepared = new Store(file); finishedCheckedJob(prepared, id); prepared.db.close();
   const env = { ...process.env, HOME: home, NO_COLOR: '1', DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1',
     DALAN_BIND_HOST: '127.0.0.1', DALAN_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
@@ -106,7 +106,7 @@ test('the running bridge ends a check that never reports, and the job then reads
     for (let i = 0; i < 40 && seen === 'checking'; i++) { await new Promise(r => setTimeout(r, 500)); seen = await status(); }
     assert.equal(seen, 'finished', 'a check that never reports does not hide the result for good');
     const r = new Store(file); try {
-      assert.deepEqual(JSON.parse(leg(r.db, id).receipt), { state: 'not_run', reason: 'verification_timed_out', stop_verified: null });
+      assert.deepEqual(JSON.parse(leg(r.db, id).receipt), { state: 'not_run', reason: 'verification_timed_out', stop_verified: null, dispatch_state: 'dispatch_not_recorded' });
     } finally { r.db.close(); }
   } finally {
     await new Promise(resolve => { service.once('exit', resolve); service.kill('SIGTERM'); setTimeout(() => service.kill('SIGKILL'), 3000).unref(); });

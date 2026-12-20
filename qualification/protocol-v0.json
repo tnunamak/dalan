@@ -9,7 +9,7 @@
     "worker_host_ref": "bridge-hosted isolated OAuth protocol fixture; not a live hosted worker",
     "protocol": "protocol-v0",
     "sdk": null,
-    "catalog_fingerprint": "b6c1b395208ea5bcd789758f4e0ddc848083ac94ed992470689b2054d595fc7c"
+    "catalog_fingerprint": "dbe3f15b8e2644d7a42c4bab47e31065892b7db3abf598684840e3dd329d7ea9"
   },
   "roles": [
     "worker"

@@ -7,6 +7,58 @@ const live=f=>f.auth.liveConnectionIds('dot');
 const db=f=>f.store.db;
 
 // Setup that must succeed before any refusal is meaningful.
+test('ordinary fenced drops retry below the limit and end visibly across restart',t=>{
+  const f=fixture(t),id='req_fenced_drop_limit';
+  f.submit(id);
+  for(let n=1;n<=3;n++){
+    const grant=f.claim(id,`run-${n}`,`acq-${n}`);
+    assert.equal(grant.epoch,n);
+    f.clock(11); // The fixture's claim lease is 10ms.
+    const ended=f.store.abandon(id,{actor:'system',reason:'lease_expired'});
+    assert.equal(ended.status,n<3?'queued':'finished');
+    if(n===1)f.restart();
+  }
+  const s=stateOf(db(f),id);
+  assert.equal(s.assignment.status,'finished');
+  assert.equal(s.reports.length,1);
+  assert.equal(s.reports[0].outcome,'failed');
+  assert.match(s.reports[0].summary,/3 fenced claim drops/);
+  for(let n=1;n<=3;n++)assert.match(s.reports[0].result,new RegExp(`Epoch ${n}: lease_expired`));
+  assert.ok(!f.store.listPending('dot',{withMessages:false}).some(row=>row.request_id===id));
+  assert.equal(f.store.leaseRecoveryStatus().by_worker.dot.fenced_claim_drops_7d,3);
+});
+
+test('a fence with residual outside effects still spends the ordinary job cap',t=>{
+  const f=fixture(t,{unmediatedEffects:true}),id='req_fenced_residual';
+  f.submit(id);
+  for(let n=1;n<=3;n++){
+    f.claim(id,`run-${n}`,`acq-${n}`);
+    f.clock(11);
+    assert.equal(f.store.abandon(id,{actor:'system',reason:'lease_expired'}).status,n<3?'queued':'finished');
+  }
+  assert.match(stateOf(db(f),id).reports[0].result,/may still have acted outside Dalan/);
+  const stats=f.store.leaseRecoveryStatus().by_worker.dot;
+  assert.equal(stats.fenced_claim_drops_7d,3);
+  assert.equal(stats.fenced_releases_with_residual_7d,3);
+});
+
+for(const route of ['sweep','exact claim']) test(`a queued ordinary job at the lowered cap is terminal via ${route}`,t=>{
+  const f=fixture(t),id='req_queued_lowered_fenced_cap';
+  f.submit(id);
+  f.claim(id,'first','first');
+  f.clock(11);
+  assert.equal(f.store.abandon(id,{actor:'system',reason:'lease_expired'}).status,'queued');
+  assert.ok(f.store.listPending('dot',{withMessages:false}).some(row=>row.request_id===id));
+  f.store.limits.maxFencedClaimDropsPerJob=1;
+  assert.ok(!f.store.listPending('dot',{withMessages:false}).some(row=>row.request_id===id));
+  if(route==='sweep')f.store.sweepStaleLeases();
+  else assert.throws(()=>f.claim(id,'second','second'),{code:'fenced_claim_drop_limit'});
+  const s=stateOf(db(f),id);
+  assert.equal(s.claims[0].epoch,1);
+  assert.equal(s.assignment.status,'finished');
+  assert.match(s.reports[0].summary,/after 1 fenced claim drops/);
+});
+
 function queued(f,id=ID) {
   f.submit(id);
   const s=stateOf(db(f),id);

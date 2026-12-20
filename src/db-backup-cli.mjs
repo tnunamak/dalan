@@ -44,6 +44,7 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     const warnings = witnessInsideHome(chosenWitness, bridgeHome)
       ? [`Warning: the witness folder ${chosenWitness} is inside the bridge home ${bridgeHome}, where a restore can overwrite it. Point DALAN_WITNESS_DIR at a folder outside the home.`] : [];
     warnings.push(...(copy.backup_retention.warnings??[]));
+    if(copy.witness_prune_pending)warnings.push('The new checkpoint was recorded, but older checkpoint cleanup is pending.');
     const retention = copy.backup_retention.deleted.map(item=>'deleted: '+item.path+' ('+item.bytes+' bytes)').join('\n');
     const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${chosenWitness} (generation ${copy.witness_generation}); a restore needs it.`;
     const retentionText = retention ? '\n'+retention+'\nbytes freed: '+copy.backup_retention.bytes_freed : '';

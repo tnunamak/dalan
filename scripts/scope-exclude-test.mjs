@@ -14,6 +14,7 @@ import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { isSensitiveRepoPath, matchesCredentialPathTerm, narrowScope, validateSubmission, scanGit, withoutBridgeSuffix } from '../src/submission-policy.mjs';
 import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource, withholdExcludedPaths } from '../src/workspace.mjs';
+import { descriptorPath, openAnchoredDirectory, openAnchoredChild, openAnchoredEntry } from '../src/confined-descriptor.mjs';
 import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 
 const files = ['codex-rs/app-server/src/lib.rs', 'codex-rs/app-server/src/auth_recovery_policy.yaml', 'codex-rs/app-server/schema/ChatgptAuthTokensRefreshParams.json', 'codex-rs/app-server/schema/Other.json', 'codex-rs/core/src/main.rs', 'codex-rs/core/.env', 'README.md', 'docs/guide.md'];
@@ -101,7 +102,7 @@ await test('paged reads and listings reapply canonical owner policy to an existi
   const functions=source.slice(source.indexOf('export const canonicalPath='),source.indexOf('function patchPaths('))
     .replaceAll(/^export /gm,'');
   const {scopeOf,requireScope,guardedFiles}=runInNewContext(functions+'\n({scopeOf,requireScope,guardedFiles})',{
-    fs,path,isSensitiveRepoPath,matchesCredentialPathTerm,
+    fs,path,isSensitiveRepoPath,matchesCredentialPathTerm,descriptorPath,openAnchoredDirectory,openAnchoredChild,openAnchoredEntry,
     sensitivePolicyPaths:()=>({paths:['project/Restrictéd'],error:null}),
   });
   const scope=scopeOf({paged_read_scope:true,scope_paths:[allowed,withdrawn]});
@@ -689,7 +690,7 @@ try {
   const receiptFor = rid => join(root, 'receipts', createHash('sha256').update(rid).digest('hex') + '.json');
   assert.ok(!fs.existsSync(receiptFor(id)), 'a refused submit kept its local receipt');
   const logLines = () => fs.readFileSync(join(home, '.local/state/dalan/requests.jsonl'), 'utf8').split('\n').filter(l => l.includes('"submit_rejected"')).map(l => JSON.parse(l));
-  assert.ok(logLines().some(l => l.request_id === id && /hard sensitive path exclusion: web\/credentials\.json/.test(l.reason) && l.status === 400), 'refusal not logged: ' + JSON.stringify(logLines()));
+  assert.ok(logLines().some(l => l.request_id === id && l.reason_codes?.includes('sensitive_path_hard')&&!JSON.stringify(l).includes('web/credentials.json') && l.status === 400), 'refusal not logged: ' + JSON.stringify(logLines()));
   // a corrected retry under the same request ID is accepted even when an old receipt survives (written by an older CLI)
   { const rid = `req_${randomUUID()}`, bad = { ...JSON.parse(body), request_id: rid, brief: 'Read the web app and docs/missing-dir/x.md.' };
     fs.mkdirSync(join(root, 'receipts'), { recursive: true });
@@ -700,7 +701,7 @@ try {
     const changed = await cli(['submit', '--stdin', '--json'], JSON.stringify({ ...bad, brief: 'Something else.', scope_paths: ['web/app.js'] }));
     assert.equal(changed.code, 1); assert.match(changed.out + changed.err, /request_id conflict with local receipt/); }
   { const r = await cli(['rejections', '--json']); assert.equal(r.code, 0, r.err); const j = JSON.parse(r.out);
-    assert.ok(j.refused >= 1 && j.accepted >= 1 && j.classes.some(c => c.reason === 'hard sensitive path exclusion'), 'rejections summary: ' + r.out); }
+    assert.ok(j.refused >= 1 && j.accepted >= 1 && j.classes.some(c => c.reason === 'sensitive_path_hard'), 'rejections summary: ' + r.out); }
   const first = await cli(['submit', '--stdin', '--json', '--exclude-sensitive'], body);
   assert.equal(first.code, 0, first.err); const result = JSON.parse(first.out);
   assert.deepEqual(result.scope_paths, ['web/app.js', 'web/ok']);

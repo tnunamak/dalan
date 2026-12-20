@@ -2,12 +2,14 @@
 // Each label is set by the one function that reads its source, so a weaker source can never be shown as a stronger one:
 // bridge_verified from the bridge's delegated result, forge_ci from the forge for the exact published head SHA,
 // worker_attested from the worker's own runs. not_run carries every reason with its fix.
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { ghEnv } from './gh-env.mjs';
+import { FORGE_OBSERVATION_CONTRACT_VERSION } from './contract-versions.mjs';
 import { redactSinkText } from './redaction.mjs';
+import { normalizeForgeObservation } from './forge-observation.mjs';
 
 // Same file and line format as the materialize audit log of PR #945, so both write one record.
 export const PUBLICATION_LOG = 'materialize-audit.jsonl';
@@ -15,7 +17,7 @@ export const PUBLICATION_LOG = 'materialize-audit.jsonl';
 export const FORGE_START_GRACE_MS = 10 * 60 * 1000;
 const repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, sha40 = /^[a-f0-9]{40}$/, sha256 = /^[a-f0-9]{64}$/;
 const text = (value, max = 200) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, max) : null;
-const prNumber = (url, repo) => { const prefix = 'https://github.com/' + repo.toLowerCase() + '/pull/', tail = String(url).toLowerCase().startsWith(prefix) ? String(url).slice(prefix.length) : '';
+export const prNumber = (url, repo) => { const prefix = 'https://github.com/' + repo.toLowerCase() + '/pull/', tail = String(url).toLowerCase().startsWith(prefix) ? String(url).slice(prefix.length) : '';
   return /^[1-9]\d{0,9}$/.test(tail) ? Number(tail) : null; };
 const githubUrl = value => typeof value === 'string' && /^https:\/\/github\.com\/[^\s]{1,400}$/.test(value) ? value : null;
 
@@ -61,7 +63,7 @@ function forgeApi(route, { gh, timeoutMs }) {
   const r = spawnSync(gh, ['api', '-H', 'Accept: application/vnd.github+json', route], { env: { ...ghEnv(), GH_HOST: 'github.com' },
     encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.error || r.status !== 0) {
-    const said = redactSinkText(String(r.stderr || r.error?.message || '').trim()).replace(/\s+/g, ' ').slice(-300);
+    const said = redactSinkText(String(r.stderr || r.error?.message || '').trim()).replace(/\s+/g, ' ').slice(0, 300);
     throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' failed' + (said ? ': ' + said : '')), { code: 'forge_ci_unreadable' });
   }
   try { return JSON.parse(r.stdout); }
@@ -69,9 +71,32 @@ function forgeApi(route, { gh, timeoutMs }) {
 }
 
 // Two reads by commit SHA with the requester's own gh.
+// Keep route diagnostics out of the evidence payload.
+const forgeReadFailures = new WeakMap();
 export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
-  const api = route => forgeApi(route, { gh, timeoutMs });
-  return { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=all&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+  const failures = [];
+  const api = route => {
+    try { return forgeApi(route, { gh, timeoutMs }); }
+    catch (error) { failures.push(error); return null; }
+  };
+  const both = { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=all&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+  if (failures.length===2) throw failures[0];
+  if (failures.length===1) forgeReadFailures.set(both,text(redactSinkText(failures[0].message),450));
+  return both;
+}
+
+// Abortable owner follow: never outlive the poll or hold its deadline with
+// synchronous subprocess work. The checked repo/head come from the owner ledger.
+export async function readForgeChecksBounded({repo,headSha,signal,gh=process.env.DALAN_GH||'gh'}) {
+  const api=route=>new Promise((resolve,reject)=>{
+    execFile(gh,['api','-H','Accept: application/vnd.github+json',route],
+      {env:{...ghEnv(),GH_HOST:'github.com'},encoding:'utf8',timeout:9500,signal,killSignal:'SIGKILL',maxBuffer:8*1024*1024},
+      (error,stdout)=>{if(error)return reject(error);try{resolve(JSON.parse(stdout));}catch(error){reject(error);}});
+  });
+  const checks=await api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`);
+  signal?.throwIfAborted();
+  const status=await api(`repos/${repo}/commits/${headSha}/status?per_page=100`);
+  return {checkRuns:checks,status};
 }
 
 // Where the published branch is now (v3:480: a link is today's observation, not the published candidate). Returns the head SHA.
@@ -110,11 +135,27 @@ function statusRetryKey(row) {
   return actor!==null&&typeof row?.context==='string'&&row.context.length>0
     ? JSON.stringify(['status',actor,row.context]) : null;
 }
-// The forge's answer for one commit. Only entries that name this exact SHA count; everything else is ignored, never reused.
-export function forgeVerdict({ checkRuns, status }, { publication, now = Date.now() }) {
+const RUN_STATES = new Set(['queued','in_progress','waiting','requested','pending','completed']);
+const CONCLUSIONS = new Set(['success','neutral','skipped','stale','failure','cancelled','timed_out','action_required','startup_failure']);
+const STATUS_STATES = new Set(['pending','success','failure','error']);
+function incompletePage(payload, rows, valid, exact, label) {
+  if (!Array.isArray(rows)||!Number.isSafeInteger(payload?.total_count)||payload.total_count<rows.length) return `malformed ${label} response`;
+  if (payload.total_count>rows.length) return `more than ${rows.length} ${label}; Dalan read only the first page`;
+  if (valid.length!==rows.length) return `malformed entries in ${label} response`;
+  if (!exact.length && valid.length) return `the ${label} response contained no rows for the published head`;
+  return null;
+}
+// Success, pending and none require both complete sources on the published commit.
+export function forgeVerdict(sources, { publication, now = Date.now() }) {
+  const { checkRuns, status } = sources;
   const headSha = publication.head_sha;
-  const runs = Array.isArray(checkRuns?.check_runs) ? checkRuns.check_runs.filter(run => run?.head_sha === headSha) : [];
-  const statuses = status?.sha === headSha && Array.isArray(status.statuses) ? status.statuses : [];
+  const runRows = checkRuns?.check_runs, statusRows = status?.statuses;
+  const validRuns = Array.isArray(runRows) ? runRows.filter(run => typeof run?.head_sha==='string' && sha40.test(run.head_sha) && text(run.name) &&
+    RUN_STATES.has(run.status) && (run.status==='completed'?CONCLUSIONS.has(run.conclusion):run.conclusion==null)) : [];
+  const validStatuses = Array.isArray(statusRows) ? statusRows.filter(row => row && text(row.context) &&
+    STATUS_STATES.has(row.state) && (!Object.hasOwn(row,'sha')||typeof row.sha==='string'&&sha40.test(row.sha))) : [];
+  const runs = validRuns.filter(run => run.head_sha===headSha);
+  const statuses = status?.sha===headSha ? validStatuses.filter(row=>!Object.hasOwn(row,'sha')||row.sha===headSha) : [];
   const checks = [
     ...runs.map(run => ({ retryKey:checkRetryKey(run), attemptId:forgeId(run.id), name: text(run.name), kind: 'check_run', conclusion: text(run.conclusion, 40), url: githubUrl(run.html_url),
       state: run.status !== 'completed' ? 'pending' : PASSED.has(run.conclusion) ? 'passed' : SKIPPED.has(run.conclusion) ? 'skipped' : 'failed' })),
@@ -141,14 +182,13 @@ export function forgeVerdict({ checkRuns, status }, { publication, now = Date.no
     if (rank[check.state] < rank[prior.state]) { prior.state = check.state; prior.conclusion = check.conclusion; prior.url = check.url; }
   }
   checks.length = 0; checks.push(...grouped);
-  const incompleteRuns = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
-  const incompleteStatuses = status?.sha === headSha && Number.isSafeInteger(status?.total_count) && status.total_count > statuses.length;
-  const incomplete = incompleteRuns || incompleteStatuses;
+  const incomplete = forgeReadFailures.get(sources) ?? incompletePage(checkRuns,runRows,validRuns,runs,'check runs') ??
+    (status?.sha!==headSha?'the combined status did not identify the published head':incompletePage(status,statusRows,validStatuses,statuses,'statuses'));
   const has = state => checks.some(check => check.state === state);
   const state = has('failed') ? 'failed' : incomplete ? null : has('pending') ? 'pending' : has('passed') ? 'passed' : null;
   const base = { head_sha: headSha, pr_url: publication.pr_url, repo: publication.repo, observed_at: new Date(now).toISOString() };
   if (state) return { entry: { label: 'forge_ci', state, by: `${publication.repo} CI on ${headSha.slice(0, 12)} (${publication.pr_url})`, ...base, checks } };
-  if (incomplete) return { reason: 'forge_ci_unreadable', detail: incompleteRuns ? `more than ${checkRuns.check_runs?.length ?? 0} check runs; Dalan read only the first page` : `more than ${statuses.length} statuses; Dalan read only the first page`, ...base };
+  if (incomplete) return { reason: 'forge_ci_unreadable', detail: incomplete, ...base };
   const age = now - Date.parse(publication.at);
   // Nothing has reported yet on a fresh draft: CI may not have started. Say pending, not "no CI".
   if (!checks.length && Number.isFinite(age) && age >= 0 && age < FORGE_START_GRACE_MS)
@@ -274,9 +314,37 @@ function workerEntry(job) {
 export const jobRepo = job => { const repo = job?.assignment?.inputs?.[0]?.github_repo; return typeof repo === 'string' && repoPattern.test(repo) ? repo : null; };
 export const jobPatchSha256 = job => { const sha = job?.report?.workspace_evidence?.patch_artifact?.sha256; return sha256.test(sha ?? '') ? sha : null; };
 
+// Convert the exact forge verdict, not a caller-supplied assurance label.
+export function observationFromVerdict(publication,verdict,now=Date.now()) {
+  const observed=verdict?.entry??verdict;
+  if(!observed||observed.head_sha!==publication.head_sha||observed.pr_url!==publication.pr_url)
+    return null;
+  const state=verdict.entry?.state??(verdict.reason==='forge_ci_none'?'none':verdict.reason==='forge_ci_unreadable'?'unreadable':null);
+  if(!['passed','failed','pending','none','unreadable'].includes(state))return null;
+  const checks=verdict.entry?.checks??[];
+  // Bounded storage must never truncate a pass into existence. If a full
+  // set exceeds the recording contract, do not emit a partial observation.
+  if(!Array.isArray(checks)||checks.length>100)return null;
+  return {contract_version:FORGE_OBSERVATION_CONTRACT_VERSION,request_id:publication.request_id,
+    patch_sha256:publication.patch_sha256,repo:publication.repo,head_sha:publication.head_sha,pr_url:publication.pr_url,
+    state,checks,reason:verdict.reason??(state==='pending'?'forge_ci_pending':null),
+    observed_at:observed.observed_at??new Date(now).toISOString()};
+}
+
+// Only pass an observation projected from the Store after binding it to the
+// server's current owner publication. Never use a report payload as this input.
+export function storedForgeEntry(row,job) {
+  if(!row||job?.status!=='finished'||row.patch_sha256!==jobPatchSha256(job)||
+     row.repo!==jobRepo(job)||!sha40.test(row.head_sha??'')||prNumber(row.pr_url,row.repo)===null)return null;
+  const base={head_sha:row.head_sha,pr_url:row.pr_url,repo:row.repo,observed_at:row.observed_at,recorded_at:row.recorded_at};
+  if(['passed','failed','pending'].includes(row.state))return {entry:{label:'forge_ci',state:row.state,
+    by:`${row.repo} CI on ${row.head_sha.slice(0,12)} (${row.pr_url})`,...base,checks:row.checks}};
+  return {reason:row.reason,...base};
+}
+
 const pickForge = forge => Object.fromEntries(['detail', 'head_sha', 'pr_url'].filter(key => forge[key]).map(key => [key, forge[key]]));
 /** The answer for one finished job. forge is the result of forgeVerdict, or {reason} when no forge read applies. */
-export function verificationEvidence(job, { forge = null, repo = jobRepo(job), publication = null } = {}) {
+export function verificationEvidence(job, { forge = null, repo = jobRepo(job), publication = null, recordedForge = null } = {}) {
   const id = job?.request_id ?? 'ID';
   const delegated=job?.report?.delegated_result;
   const verification=delegated?.verification??null;
@@ -295,6 +363,8 @@ export function verificationEvidence(job, { forge = null, repo = jobRepo(job), p
       reasons:[{reason:'verification_pending',fix:[`Owner verification has not settled. Check the job later with dalan get ${id}.`]}],
       evidence:bridge?[bridge]:[]};
   }
+  forge ??= storedForgeEntry(recordedForge,job);
+  // The published head is always the verified candidate (a moved base is never rebased), so the bridge's verdict is this head's.
   const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
   const decisive = evidence.find(entry => entry.label === 'bridge_verified')
     ?? evidence.find(entry => entry.label === 'forge_ci');
@@ -324,6 +394,75 @@ export function verificationSummary(view) {
   const reasons=(view.reasons??[]).map(r=>r.reason);
   if(!sources.length&&reasons.length===1&&reasons[0]==='no_change_to_check')return 'no change to check';
   return [...(sources.length?sources:[view.label]),...(reasons.length?[`(${reasons.join(', ')})`]:[])].join('; ');
+}
+
+// Legacy local evidence is permitted only when the bridge lacks this read
+// capability. A negotiated negative answer or a denied/uncertain read is not
+// permission to use an unrelated local publication as the current one.
+const forgeRouteUnavailable='forge_observation_route_unavailable';
+export function forgeObservationHttpErrorFields(status,value) {
+  return status===404&&value?.code===forgeRouteUnavailable?{code:forgeRouteUnavailable}:{};
+}
+export function forgeObservationRouteMissing(error) {
+  return error?.http_status===404&&error?.code===forgeRouteUnavailable;
+}
+const recordObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const canonicalTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value))
+  && new Date(Date.parse(value)).toISOString() === value;
+const invalidOwnerReply = (code='forge_observation_response_invalid') =>
+  Object.assign(new Error(code), {code});
+
+// Validate the fenced projection before showing evidence or observing CI.
+export function decodeOwnerForgeEvidence(reply,job) {
+  if(!recordObject(reply)||!Object.hasOwn(reply,'generation_fence'))throw invalidOwnerReply();
+  if(reply.generation_fence!==1)throw invalidOwnerReply('forge_observation_version_unsupported');
+  const {binding,current}=reply;
+  const lastAttempt=Object.hasOwn(reply,'last_attempt')?reply.last_attempt:null;
+  if(binding===null&&current===null&&lastAttempt===null)return {binding:null,current:null};
+  const repo=jobRepo(job),patch=jobPatchSha256(job);
+  if(!recordObject(binding)||job?.status!=='finished'||binding.job_status!=='finished'||
+    typeof job.request_id!=='string'||!job.request_id||binding.request_id!==job.request_id||
+    !repo||binding.repo!==repo||!patch||binding.patch_sha256!==patch||
+    typeof binding.head_sha!=='string'||!sha40.test(binding.head_sha)||
+    typeof binding.pr_url!=='string'||!binding.pr_url.startsWith('https://github.com/'+repo+'/pull/')||
+    prNumber(binding.pr_url,repo)===null||typeof binding.branch!=='string'||!binding.branch.trim()||
+    !Number.isSafeInteger(binding.generation)||binding.generation<1||!canonicalTime(binding.published_at))
+    throw invalidOwnerReply();
+  const decodeRow = row => {
+    if(row===null)return null;
+    if(!recordObject(row)||!canonicalTime(row.recorded_at)||!canonicalTime(row.observed_at)||
+      !Object.hasOwn(row,'reason')||(row.reason!==null&&typeof row.reason!=='string')||
+      !['repo','patch_sha256','head_sha','pr_url'].every(key=>row[key]===binding[key]))
+      throw invalidOwnerReply();
+    try {
+      const {state,checks,reason,observed_at}=normalizeForgeObservation({
+        contract_version:FORGE_OBSERVATION_CONTRACT_VERSION,request_id:binding.request_id,
+        patch_sha256:row.patch_sha256,repo:row.repo,head_sha:row.head_sha,pr_url:row.pr_url,
+        state:row.state,checks:row.checks,reason:row.reason,observed_at:row.observed_at},
+      binding,Date.parse(row.recorded_at));
+      return {state,checks,reason,observed_at,recorded_at:row.recorded_at,
+        patch_sha256:row.patch_sha256,repo:row.repo,head_sha:row.head_sha,pr_url:row.pr_url};
+    } catch { throw invalidOwnerReply(); }
+  };
+  if(decodeRow(lastAttempt)!==null&&current===null)throw invalidOwnerReply();
+  return {binding,current:decodeRow(current)};
+}
+
+export async function resolveOwnerJobVerification(job,{readOwnerEvidence, fallback=readJobVerification}={}) {
+  if(job?.status!=='finished'||!jobPatchSha256(job)||!jobRepo(job)||typeof readOwnerEvidence!=='function')return fallback(job);
+  let reply;
+  try {reply=await readOwnerEvidence(job.request_id);}
+  catch(error) {
+    if(forgeObservationRouteMissing(error))return fallback(job);
+    return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
+  }
+  try {
+    const {binding,current}=decodeOwnerForgeEvidence(reply,job);
+    if(binding===null)return verificationEvidence(job,{forge:{reason:'not_published'}});
+    return verificationEvidence(job,{recordedForge:current});
+  } catch {
+    return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
+  }
 }
 
 /** CLI entry: bind to the local publication record, read the forge for that SHA, and answer. Never throws. */

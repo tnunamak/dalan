@@ -63,8 +63,8 @@ test('dry-run logs, send failures, and reconciliation omit private text', async 
   const argv = ['fixture-thread'];
   const store = { get: () => row, paused: () => false };
   const dry = createT3Destination({ w2Wake: openT3Gate, store, env: { DALAN_T3_DRY_RUN: '1' }, callT3: noSend, log: entry => logs.push(entry) });
-  assert.equal((await dry.send(blocker, { started, argv })).state, 'delivered');
-  assert.deepEqual(logs, [{ kind: 't3_dry_run', event_id: blocker.id, state: 'delivered' }]);
+  assert.equal((await dry.send(blocker, { started, argv })).state, 'preview');
+  assert.deepEqual(logs, [{ kind: 't3_dry_run', event_id: blocker.id, state: 'preview' }]);
 
   const backendFailure = async () => { throw new Error('private fixture diagnostic'); };
   const destination = createT3Destination({ w2Wake: openT3Gate, store, env: {}, quiet: () => null, inspectThread: async () => ({ state: 'active' }),

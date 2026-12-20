@@ -48,7 +48,7 @@ let service,readDb,hasStoredAssignment;
 try {
   fs.mkdirSync(path.join(home,'bin'),{recursive:true});
   fs.writeFileSync(path.join(home,'bin','gh'),'#!/bin/sh\necho "unexpected gh call" >&2\nexit 1\n',{mode:0o755});
-  fs.mkdirSync(path.join(home,'.local/share/dot-bridge'),{recursive:true});
+  fs.mkdirSync(path.join(home,'.local/share/dot-bridge'),{recursive:true,mode:0o700});
   fs.mkdirSync(env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,{recursive:true});
   git(['init',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE]);
   git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'config','user.name','Fixture']);git(['-C',env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE,'config','user.email','fixture@example.test']);

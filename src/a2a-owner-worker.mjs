@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {Role} from '@a2a-js/sdk';
-import {bindStoreA2aWorker,createApprovedA2aClient} from './a2a-worker-adapter.mjs';
+import {bindStoreA2aWorker,createApprovedA2aClient,hasBoundA2aTask,readBoundA2aCancel} from './a2a-worker-adapter.mjs';
 
 const fail=code=>{throw Object.assign(Error(code),{code});};
 const validId=x=>typeof x==='string'&&/^[-A-Za-z0-9_.:]{1,160}$/.test(x);
@@ -48,15 +48,20 @@ export function createA2aOwnerWorker({store,config,authenticatedFetch,connection
     return current?.revision===approval.revision&&current.policy?.allowed===true;
   }
   let binding;
-  return async function ownerWorkerStep({requestId,ownerCapability,action,operationId,questionId}) {
+  function exactContext(requestId,active) {
+    const claim=store.db.prepare("SELECT * FROM claims WHERE request_id=?").get(requestId);
+    if(!claim||(active&&claim.state!=='active')||claim.subject!==config.subject||claim.worker!==config.worker||claim.connection_id!==config.connection_id)
+      return null;
+    return {request_id:requestId,claim_id:claim.claim_id,epoch:claim.epoch,destination_id:route.id,
+      destination_revision:claim.destination_revision,deadline_ms:active?store.leaseDeadlineClockMs(claim):null,
+      subject:config.subject,worker:config.worker,connection_id:config.connection_id};
+  }
+  async function ownerWorkerStep({requestId,ownerCapability,action,operationId,questionId,inspectCancelReplay=true}) {
     store.owner(requestId,ownerCapability);
     // Existing per-job disclosure approval and a live current grant are
     // required before the configured SDK can make any outbound call.
-    const claim=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(requestId);
-    if(!claim||claim.subject!==config.subject||claim.worker!==config.worker||claim.connection_id!==config.connection_id)fail('a2a_claim_or_destination_unavailable');
-    const ctx={request_id:requestId,claim_id:claim.claim_id,epoch:claim.epoch,destination_id:route.id,
-      destination_revision:claim.destination_revision,deadline_ms:store.leaseDeadlineClockMs(claim),
-      subject:config.subject,worker:config.worker,connection_id:config.connection_id};
+    const ctx=exactContext(requestId,true);
+    if(!ctx)fail('a2a_claim_or_destination_unavailable');
     if(!authorizeDestination(ctx))fail('a2a_claim_or_destination_unavailable');
     clientPromise??=createApprovedA2aClient({...config.card,supportedInterfaces:supported},{endpoint:endpoint.href,authenticatedFetch});
     const client=await clientPromise;
@@ -96,8 +101,20 @@ export function createA2aOwnerWorker({store,config,authenticatedFetch,connection
         if(!q?.answered_at||typeof q.answer!=='string'||(q.purpose??'clarification')!=='clarification')fail('a2a_question_binding_mismatch');
         return binding.answer(ctx,'answer_'+stable(questionId),questionId,q.answer);
       }
-      case 'cancel':return binding.cancel(ctx);
+      case 'cancel':return binding.cancel(ctx,{inspectReplay:inspectCancelReplay});
       default:fail('a2a_invalid_action');
     }
+  }
+  ownerWorkerStep.cancelBeforeWithdrawal=async({requestId,ownerCapability})=>{
+    const ctx=exactContext(requestId,true);
+    if(!ctx||!hasBoundA2aTask(store.db,route.id,ctx))return null;
+    // Only the existing ordinary owner withdrawal invokes this, with its
+    // exact active claim still valid. No new offer, inspect or automatic loop.
+    return ownerWorkerStep({requestId,ownerCapability,action:'cancel',inspectCancelReplay:false});
   };
+  ownerWorkerStep.readCancellation=requestId=>{
+    const ctx=exactContext(requestId,false);
+    return ctx?readBoundA2aCancel(store.db,route.id,ctx):null;
+  };
+  return ownerWorkerStep;
 }

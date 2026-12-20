@@ -422,6 +422,15 @@ function verifyArchives(parsed, read) {
   return verified;
 }
 
+// A syntactically safe link still needs admission against workspace globs or an existing importer.
+function workspaceLinkTarget(link) {
+  if(link.kind !== 'link' || path.posix.isAbsolute(link.target) || link.target.includes('\\')) return null;
+  const target=path.posix.normalize(path.posix.join(link.importer,link.target));
+  return target==='.'||safeImporter(target)?target:null;
+}
+const manifestDirectories = parsed => [...new Set([...parsed.importers,...parsed.links.map(workspaceLinkTarget)])]
+  .filter(name=>name!==null&&name!=='.').sort();
+
 // One admission model for the pinned offer and the actual checkout. read returns exact file bytes or null.
 function inspectPnpm(read) {
   const lock = read('pnpm-lock.yaml');
@@ -442,8 +451,7 @@ function inspectPnpm(read) {
   const { workspace, globs, error: yamlReason } = parseWorkspaceYaml(workspaceYaml?.toString('utf8') ?? '');
   if (yamlReason) return { unsupported: yamlReason };
   for (const link of parsed.links) {
-    const target = link.kind === 'link' && !path.posix.isAbsolute(link.target) && !link.target.includes('\\')
-      ? path.posix.normalize(path.posix.join(link.importer, link.target)) : null;
+    const target = workspaceLinkTarget(link);
     if (!target || !(importers.has(target) || (safeImporter(target) && inWorkspaceGlobs(globs, target)))) return { unsupported: 'link or file dependencies that are not workspace packages are unsupported' };
   }
   for (const name of SETTINGS_FILES) if (read(name)) return { unsupported: 'a repository ' + name + ' is unsupported' };
@@ -471,7 +479,7 @@ export function pnpmInputFiles(lock) {
   if (parsed.error) throw failure('dependencies_unsupported', parsed.error);
   if (!parsed.importers.includes('.') || parsed.importers.some(name => name !== '.' && !safeImporter(name)))
     throw failure('dependencies_unsupported', 'an importer path is unsupported');
-  return [...new Set(['pnpm-lock.yaml', 'package.json', 'pnpm-workspace.yaml', ...parsed.importers.filter(name => name !== '.').map(name => name + '/package.json'), ...parsed.archives.keys()])].sort();
+  return [...new Set(['pnpm-lock.yaml', 'package.json', 'pnpm-workspace.yaml', ...manifestDirectories(parsed).map(name => name + '/package.json'), ...parsed.archives.keys()])].sort();
 }
 
 function inputs(source, env = process.env, versionTimeoutMs = 5000) {
@@ -520,7 +528,8 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   });
   const importers = [...new Set(parsed.importers.filter(name => name !== '.'))].sort();
   const files = new Map();
-  for (const name of importers) {
+  const manifests = manifestDirectories(parsed);
+  for (const name of manifests) {
     const dir = path.join(root, name);
     // A missing importer directory is an invalid input like a missing manifest, not an untyped crash.
     let real;
@@ -537,7 +546,7 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   if (reported !== pinned) throw failure('dependencies_unsupported', "the host's pnpm (" + (reported ?? 'missing') + ') is not the pinned packageManager pnpm@' + pinned);
   const linkable = [...new Set([...importers, ...workspaceDirectories(root, input.globs)])].sort();
   const runtime = { node: process.version, pnpm: pinned, platform: process.platform, arch: process.arch };
-  const identity = { kind: 'pnpm', lock_sha256: hash(lock), manifest_sha256: hash(manifest), workspace_yaml_sha256: hash(workspaceYaml), workspaces: Object.fromEntries(importers.map(name => [name, hash(files.get(name))])), runtime };
+  const identity = { kind: 'pnpm', lock_sha256: hash(lock), manifest_sha256: hash(manifest), workspace_yaml_sha256: hash(workspaceYaml), workspaces: Object.fromEntries(manifests.map(name => [name, hash(files.get(name))])), runtime };
   if (archives.size) identity.local_files = Object.fromEntries([...archives].map(([name, bytes]) => [name, hash(bytes)]));
   const key = hash(JSON.stringify({ kind: 'pnpm', runtime, manifest_sha256: identity.manifest_sha256, workspace_yaml_sha256: identity.workspace_yaml_sha256, workspaces: identity.workspaces, local_files: identity.local_files }));
   return { root, lock, manifest, workspaceYaml, hasWorkspaceYaml: input.workspaceYaml !== null, files, archives, importers, linkable, identity, key, pinned };

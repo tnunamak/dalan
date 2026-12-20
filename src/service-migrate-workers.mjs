@@ -1,6 +1,8 @@
 // Import policy into a NEW home. Source loaders are read-only: no jobs, connections or keys carry over.
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { loadCapacity } from './projects.mjs';
 import { loadEffectiveOwnerWorkers, parseWorkers, updateWorkerRepoPolicy, workerRepoMigrationFile } from './workers.mjs';
@@ -83,6 +85,11 @@ function reenrollmentIntent(files, workers) {
   };
 }
 
+function assertUnoccupied(home) {
+  try { fs.lstatSync(home); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  throw Object.assign(new Error(`EEXIST: migration destination already exists: ${home}`), { code: 'EEXIST' });
+}
+
 export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers = [] }) {
   if (!home || !Array.isArray(sources) || !sources.length) throw new Error('--home and at least one --source workers.json are required');
   if (!Array.isArray(sourceDbs) || !Array.isArray(workspaceWorkers)) throw new Error('sourceDbs and workspaceWorkers must be arrays');
@@ -147,22 +154,35 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
       ...(droppedLimitKeys.size ? [`Limits settings not carried over: ${[...droppedLimitKeys].sort().join(', ')}; re-apply them in the new home limits.json if still wanted.`] : []),
     ],
   };
-  // mkdir without recursive fails for any existing destination, including symlinks and empty homes.
-  fs.mkdirSync(path.dirname(home), { recursive: true, mode: 0o700 });
-  fs.mkdirSync(home, { mode: 0o700 });
-  const config = path.join(home, '.config/dalan');
-  const workersFile = path.join(config, 'workers.json');
-  const manifestFile = path.join(config, 'service-migration.json');
-  const limitsFile = limits ? path.join(config, 'limits.json') : null;
+  const parent = path.dirname(home);
+  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  assertUnoccupied(home);
+  const key = createHash('sha256').update(path.basename(home)).digest('hex');
+  // Stable per destination, in the parent shared by cooperating importers. The kernel
+  // releases the SQLite lock if the process dies; never unlink/recreate its inode.
+  const release = acquirePrivateLock(path.join(parent, `.dalan-migrate-${key}.sqlite`), 'another worker migration is already running');
+  const relativeConfig = path.join('.config', 'dalan');
+  const workersFile = path.join(home, relativeConfig, 'workers.json');
+  const manifestFile = path.join(home, relativeConfig, 'service-migration.json');
+  const limitsFile = limits ? path.join(home, relativeConfig, 'limits.json') : null;
+  let stage;
   try {
+    assertUnoccupied(home);
+    stage = fs.mkdtempSync(path.join(parent, '.dalan-migrate-stage-'));
+    const config = path.join(stage, relativeConfig);
+    const stagedWorkers = path.join(config, 'workers.json');
     fs.mkdirSync(config, { recursive: true, mode: 0o700 });
-    if (limits) fs.writeFileSync(limitsFile, JSON.stringify(limits, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    fs.writeFileSync(workersFile, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    for (const [name, repos] of grants) for (const repo of repos) updateWorkerRepoPolicy(workersFile, name, 'allow', repo);
-    fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-  } catch (error) {
-    fs.rmSync(home, { recursive: true, force: true });
-    throw error;
+    if (limits) fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify(limits, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(stagedWorkers, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    for (const [name, repos] of grants) for (const repo of repos) updateWorkerRepoPolicy(stagedWorkers, name, 'allow', repo);
+    fs.writeFileSync(path.join(config, 'service-migration.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    // Generic rename may replace an empty directory. The check plus the lock
+    // excludes cooperating writers, not arbitrary processes writing the parent.
+    assertUnoccupied(home);
+    fs.renameSync(stage, home);
+    stage = undefined;
+  } finally {
+    try { if (stage) fs.rmSync(stage, { recursive: true, force: true }); } finally { release(); }
   }
   return { home, workers_file: workersFile, migration_manifest: manifestFile, limits, limits_file: limitsFile,
     workers: [...grants].map(([worker, repos]) => ({ worker, repos, workspaceAllowed: workers[worker].workspaceAllowed })),

@@ -97,6 +97,42 @@ export function scopedIdempotencyKey(key, context = {}) {
 // A wait's partial read needs at least this much of the budget left to be worth starting.
 const PARTIAL_READ_MIN_MS=1000, PARTIAL_READ_MAX_MS=20000;
 
+// Resolve the bridge's runtime before any protected command, and repeat the live grant at readback.
+export async function runT3ReadGranted(name,args,grants,{environment,callT3:call,deny=()=>{throw new Error('tool unavailable');}}) {
+  const listing=name==='t3_thread_list', empty=()=>compactThreadList({});
+  if(!grants().size) return listing?empty():deny();
+  let env;
+  try { env=await environment(); } catch { return listing?empty():deny(); }
+  if(typeof env!=='string'||!env) return listing?empty():deny();
+  const allowed=()=>grants().get(env);
+  if(listing) {
+    if(!allowed()?.size) return empty();
+    let data;
+    try { data=await call([...listArgs({status:args.status,workspace_mode:args.workspaceMode}),'--expected-environment',env]); }
+    catch(error) { if(error?.t3ErrorCode==='T3_AUDIENCE_CHANGED') return empty(); throw error; }
+    const threads=allowed();
+    if(data?.runtime?.environmentId!==env||!threads?.size) return empty();
+    const projects=new Map((data.projects??[]).map(p=>[p.id,p]));
+    return compactThreadList({projects:data.projects,threads:(data.threads??[]).filter(t=>threads.has(t.id)
+      &&(!args.projectId||t.projectId===args.projectId)&&(!args.cwd||projects.get(t.projectId)?.workspaceRoot===args.cwd))});
+  }
+  const denyRead=()=>{try { return deny(); } catch(error) { error.t3ReadDenied=true; throw error; }};
+  const authorize=()=>{if(!allowed()?.has(args.threadId)) denyRead();};
+  const checkedCall=async(argv,input,options)=>{
+    authorize();
+    let data;
+    try { data=await call([...argv,'--expected-environment',env],input,options); }
+    catch(error) { if(['T3_AUDIENCE_CHANGED','THREAD_NOT_FOUND'].includes(error?.t3ErrorCode)) denyRead(); throw error; }
+    authorize();
+    if(data?.runtime?.environmentId!==env||data?.thread?.id!==args.threadId) denyRead();
+    return data;
+  };
+  authorize();
+  const result=await runT3Tool(name,args,{},{callT3:checkedCall});
+  authorize();
+  return result;
+}
+
 // `deps` lets a test stand in for the T3 call and the monotonic clock.
 export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monotonicMs=()=>performance.now()}={}) {
   switch(name) {
@@ -135,7 +171,7 @@ export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monot
         if(left<PARTIAL_READ_MIN_MS) partialError='no time was left in the wait budget for a partial read';
         else try {
           partial=await call(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:Math.floor(Math.min(PARTIAL_READ_MAX_MS,left))});
-        } catch(readError) { partialError=readError.message??String(readError); }
+        } catch(readError) { if(readError.t3ReadDenied) throw readError; partialError=readError.message??String(readError); }
         return withIds({still_running:true,timeout_seconds:budgetMs/1000,partial,...(partialError?{partial_error:partialError}:{}),error:error.message});
       }
     }

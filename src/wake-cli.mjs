@@ -1,4 +1,5 @@
 // `dalan wake` (the owner's switch, and the SessionStart hook's record) and `dalan resume-run` (the runner the bridge starts).
+import {parsedCommandOptions} from './cli-options.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -34,55 +35,65 @@ const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_ho
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
 const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
 const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
+function requireWakeChange(result, action) {
+  if(result?.ok===true) return result;
+  const code=typeof result?.reason==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(result.reason)
+    ?result.reason:'bridge_refused';
+  const message=action==='policy'&&code==='invalid_time_zone'?POLICY_USAGE
+    :action==='policy'&&code==='invalid_cap'?'wake policy cap must be a positive whole number'
+    :`wake ${action} was refused (${code})`;
+  throw Object.assign(new Error(message),{code,local_code:code});
+}
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
 
 /** `dalan wake on|off|status|pair|depair|policy|present|w24|record`. Everything but `record` asks the bridge, which holds the
  *  owner's switch, policy and paired installation in its Store. `request(path,method,body)` reaches the owner routes. */
 export async function wakeCommand(args,{dataDir,env=process.env,request}) {
-  const [action,...rest]=args.filter(a=>a!=='--json');
-  const value=flag=>{ const i=rest.indexOf(flag); return i<0?undefined:rest[i+1]; };
+  const parsed=parsedCommandOptions('wake',args);
+  parsed.assertRequiredValues();
+  const [action,...rest]=parsed.tokens.filter(token=>token!=='--json');
+  const value=flag=>parsed.has(flag)?parsed.value(flag):undefined;
+  const onlyJson=parsed.unknown.length===0&&parsed.controls.every(flag=>flag==='--json');
   const ask=(path,method='POST',body={})=>request(`/w2/wake/${path}`,method,method==='GET'?null:body);
   if(action==='on'||action==='off') {
     const harness=value('--harness')??'claude';
     if(harness!=='claude') throw new Error('only --harness claude can be woken');
     if(action==='on') {
-      const result=await ask('on','POST',{clarify:rest.includes('--clarify')});
+      const result=await ask('on','POST',{clarify:parsed.has('--clarify')});
       if(!result?.ok) throw unavailable(result?.reason??'bridge_refused',result?.fix,result?.detail);
     } else await ask('off');
     return {...wakeStatus(await ask('status','GET')),harness,changed:action,
       note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
   }
-  if(action==='status'&&!rest.length) return wakeStatus(await ask('status','GET'));
-  if(action==='pair') return ask('pair','POST',{isolation:value('--isolation')??'isolated-account'});
+  if(action==='status'&&onlyJson&&parsed.positionals.length===1) return wakeStatus(await ask('status','GET'));
+  if(action==='pair') return requireWakeChange(await ask('pair','POST',{isolation:value('--isolation')??'isolated-account'}),'pair');
   if(action==='depair') return ask('depair');
   if(action==='policy') {
     const zone=value('--zone');
-    const hasQuiet=rest.includes('--quiet'), requirePresence=rest.includes('--presence-required'), noPresence=rest.includes('--no-presence-required');
-    if((rest.includes('--zone')&&!zone)||(hasQuiet&&value('--quiet')===undefined)||(requirePresence&&noPresence)) throw new Error(POLICY_USAGE);
+    const hasQuiet=parsed.has('--quiet'), requirePresence=parsed.has('--presence-required'), noPresence=parsed.has('--no-presence-required');
+    if((parsed.has('--zone')&&!zone)||(hasQuiet&&value('--quiet')===undefined)||(requirePresence&&noPresence)) throw new Error(POLICY_USAGE);
     // Omitted cap fields retain their previously sealed values.
     const caps={};
     for(const [flag,cap] of Object.entries(CAP_FLAGS)) {
-      if(!rest.includes(flag)) continue;
+      if(!parsed.has(flag)) continue;
       const text=value(flag);
       if(typeof text!=='string'||!/^[1-9][0-9]{0,8}$/.test(text))
-        throw Object.assign(new Error(`invalid_cap: ${flag} needs a positive whole number, got ${text===undefined?'nothing':JSON.stringify(text)}`),{code:'invalid_cap',fix:POLICY_USAGE});
+        throw Object.assign(new Error(`invalid_cap: ${flag} needs a positive whole number, got ${text===undefined?'nothing':JSON.stringify(text)}`),{code:'invalid_cap',local_code:'invalid_cap',fix:[POLICY_USAGE]});
       caps[cap]=Number(text);
     }
     if(!zone&&!hasQuiet&&!requirePresence&&!noPresence&&!Object.keys(caps).length) throw new Error(POLICY_USAGE);
     const result=await ask('policy','POST',{...(zone?{time_zone:zone}:{}),...(hasQuiet?{quiet:quietIntervals(value('--quiet'))}:{}),
       ...(requirePresence||noPresence?{presence_required:requirePresence}:{}),...(Object.keys(caps).length?{caps}:{})});
-    if(result?.ok===false&&result.reason==='invalid_time_zone') throw new Error(POLICY_USAGE);
-    if(result?.ok===false&&result.reason==='invalid_cap') throw Object.assign(new Error(`invalid_cap: ${result.cap??'cap'} must be a positive whole number`),{code:'invalid_cap',fix:POLICY_USAGE});
-    return result;
+    return requireWakeChange(result,'policy');
   }
   if(action==='w24') {
     // The owner records a passing W2.4 run for one part; the bridge binds it to its running release and host-receipt protocol.
     const [sub,part]=rest;
-    if(sub==='status'&&rest.length===1) return ask('w24','GET');
+    if(sub==='status'&&onlyJson&&parsed.positionals.length===2) return ask('w24','GET');
     const evidence=value('--evidence');
     if(sub!=='record'||!part||part.startsWith('--')||!evidence) throw new Error(W24_USAGE);
-    const result=await ask('w24','POST',{part,evidence_ref:evidence,...(rest.includes('--clarify')?{route:'harness:claude:clarify'}:{})});
+    const result=await ask('w24','POST',{part,evidence_ref:evidence,...(parsed.has('--clarify')?{route:'harness:claude:clarify'}:{})});
     if(!result?.ok) throw Object.assign(new Error(`${result?.reason??'bridge_refused'}: ${result?.detail??'the bridge did not record the W2.4 pass'}`),{code:result?.reason??'bridge_refused'});
     return result;
   }

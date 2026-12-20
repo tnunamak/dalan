@@ -30,7 +30,7 @@ let service;
 try {
   fs.mkdirSync(path.join(home, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(home, 'bin', 'gh'), '#!/bin/sh\necho "unexpected gh call" >&2\nexit 1\n', { mode: 0o755 });
-  fs.mkdirSync(path.join(home, '.local/share/dot-bridge'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.local/share/dot-bridge'),{recursive:true,mode:0o700});
   fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true});
   fs.writeFileSync(path.join(home,'.config/dot-bridge/workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:["test/fixture"]}}}),{mode:0o600});
   fs.mkdirSync(fixture, { recursive: true });
@@ -156,10 +156,11 @@ try {
       assert.deepEqual(bad.body.supported_versions,[1,2],JSON.stringify(bad.body));
       assert.deepEqual(rows(),before,'unsupported version preview must not store anything');
     }
-    for(const malformed of [{...assignment(),expected_output:undefined},{...assignment(),execution_scope:null}]) {
+    // A null execution scope is a malformed submission control (submit-controls row); a missing expected output stays a schema error.
+    for(const [malformed,code] of [[{...assignment(),expected_output:undefined},'invalid_schema'],[{...assignment(),execution_scope:null},'invalid_submit_controls']]) {
       const before=rows(),bad=await admin('/submit-preview',{delivery:'none',assignment:malformed,owner_token:'malformed-owner'});
       assert.equal(bad.body.verdict,'reject',JSON.stringify(bad.body));
-      assert.equal(bad.body.reasons[0].code,'invalid_schema',JSON.stringify(bad.body));
+      assert.equal(bad.body.reasons[0].code,code,JSON.stringify(bad.body));
       assert.deepEqual(rows(),before,'invalid schema preview must not store anything');
     }
     const bad = await verdictOf({ ...assignment(), expected_output: undefined }); assert.equal(bad.code, 2); assert.equal(bad.out.reasons[0].code, 'invalid_schema',JSON.stringify(bad.out));

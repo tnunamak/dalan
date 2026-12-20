@@ -31,7 +31,7 @@ if(args.includes('fail-thread')) { console.error('stub failure'); process.exit(2
 let body='';
 process.stdin.on('data', chunk => body += chunk);
 process.stdin.on('end', () => {
-  let data={argv:args,stdin:body};
+  let data={argv:args,stdin:body,runtime:{environmentId:'fixture-environment'}};
   if(args.includes('projects') && args.includes('list')) data={...data,projects:[{id:'project-1',workspaceRoot:'/repo/project-1',title:'Project 1'}]};
   else if(args.includes('create')) data={...data,project:{id:'project-1'},thread:{id:'thread-created',projectId:'project-1',latestRun:{runId:'run-created'}}};
   else if(args.includes('send')) data={...data,thread:{id:args[args.indexOf('--thread')+1],projectId:'project-1'},message:{messageId:'message-1'}};
@@ -42,7 +42,13 @@ process.stdin.on('end', () => {
   console.log(JSON.stringify({ok:true,data}));
 });
 `, {mode: 0o755});
-const env = {...process.env,DALAN_ENABLE_T3_TOOLS:'1', HOME: home, DALAN_LEGACY_PROFILE: '1', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_PORT: '0', DALAN_T3CODE_BIN: stub, T3CODE_HOME: path.join(home, '.t3-unused')};
+const env = {...process.env,DALAN_ENABLE_T3_TOOLS:'1', HOME: home, DALAN_LEGACY_PROFILE: '1', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_PORT: '0', DALAN_T3CODE_BIN: stub, T3CODE_HOME: path.join(home, '.t3')};
+// A granted T3 read first asks the local T3 for its environment id, so the fixture answers that descriptor.
+const t3Descriptor = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({orchestrationProtocolVersion: 2, serverVersion: '0.0.0-fixture', environmentId: 'fixture-environment'})); });
+await new Promise(resolve => t3Descriptor.listen(0, '127.0.0.1', resolve));
+const t3Origin = `http://127.0.0.1:${t3Descriptor.address().port}`;
+fs.mkdirSync(path.join(home, '.t3/userdata'), {recursive: true});
+fs.writeFileSync(path.join(home, '.t3/userdata/server-runtime.json'), JSON.stringify({version: 1, origin: t3Origin, serverVersion: '0.0.0-fixture'}));
 let child;
 function token(scope) {
   const head = Buffer.from(JSON.stringify({alg: 'RS256', kid: 'test'})).toString('base64url');
@@ -75,6 +81,8 @@ try {
   // One standing approval per worker and tool is live at a time, so each send is approved right before it is made.
   const approve=(request_id,thread)=>registry.grant('t3_thread_send','dot',{version:1,request_id,thread_id:thread,
     environment_id:fixtureEnvironment,arguments:sendArgs[thread]},{for:'10m'});
+  // A worker's T3 reads need the owner's grant, and only reach threads under its own live claims.
+  for (const tool of ['t3_thread_list', 't3_thread_read', 't3_thread_wait']) registry.grant(tool, 'dot', null);
   const allowed = await call('dot-bridge.read', secret, 't3_thread_list', {});
   assert.equal(allowed.isError, false);
   assert.deepEqual(JSON.parse(allowed.content[0].text), {threads:[],total:0,shown:0,truncated:false,projects:[],hint:'narrow with projectId or cwd; full paging after a catalog update'}, 'compact empty list');
@@ -112,5 +120,6 @@ try {
 } finally {
   if (child) { child.kill('SIGTERM'); await new Promise(resolve => child.once('exit', resolve)); }
   await new Promise(resolve => jwks.close(resolve));
+  await new Promise(resolve => t3Descriptor.close(resolve));
   fs.rmSync(home, {recursive: true, force: true});
 }

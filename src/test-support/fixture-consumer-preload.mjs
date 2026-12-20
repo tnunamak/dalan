@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
+Object.defineProperty(globalThis,Symbol.for('dalan.fixture.runtime'),{value:true});
+
 // Tests commonly spawn Git in disposable repositories. An inherited repository
 // override beats their working directory, and a global write must stay disposable.
 for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_COMMON_DIR','GIT_PREFIX',

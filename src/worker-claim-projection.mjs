@@ -13,3 +13,7 @@ const projectStopUnproved=value=>{
 };
 export const projectWorkerClaim=claim=>({...Object.fromEntries(fields.filter(key=>Object.hasOwn(claim,key)).map(key=>[key,claim[key]])),...(Object.hasOwn(claim,'stop_unproved')?{stop_unproved:projectStopUnproved(claim.stop_unproved)}:{})});
 export const runCapFields=row=>row.run_cap_deadline_at?{run_cap_deadline_at:row.run_cap_deadline_at}:{};
+
+// Hand-back disposition and work evidence are owner diagnostics, not worker lifecycle fields.
+export const projectWorkerLifecycle=events=>events.map(
+  ({end_context,end_context_source,work_observation,...event})=>event);

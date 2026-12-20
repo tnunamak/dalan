@@ -8,9 +8,15 @@ import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 export function formatGetSummary(job, { id, cli }) {
   const state = job.status ?? 'unknown';
   const report = job.report ?? null;
-  const lines = [`Job ${id}: ${state}`];
+  const waiting = job.waiting_on_answers ?? (job.waiting_on_answer ? [job.waiting_on_answer] : []);
+  const lines = [`Job ${id}: ${waiting[0]?.message ?? state}`, ...waiting.slice(1).map(q => `  ${q.message}`)];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
+  if (job.attempts?.list?.length) {
+    lines.push(`Attempts (${job.attempts.list.length} of at most ${job.attempts.cap}):`);
+    for (const a of job.attempts.list) lines.push(`  ${a.number}. ${a.worker}: ${a.stage}${a.expired ? ' (expired, not proved stopped)' : ''}${a.end_reason ? `, ended ${a.end_reason}${a.tool ? ` (${a.tool})` : ''}` : ''}`);
+    if (job.attempts.outcome === 'tool_unavailable') lines.push(`  No attempt left: verified workers were ${job.attempts.verified_workers?.join(', ') || 'none'}`);
+  }
   if (job.timing?.first_substantive_at) lines.push(`Work started: ${job.timing.first_substantive_at}`);
   else if (job.timing) lines.push('Work started: unknown (no start receipt observed)');
   if (job.timing?.ended_at) lines.push(`Job ended: ${job.timing.ended_at}`);
@@ -39,7 +45,7 @@ export function formatGetSummary(job, { id, cli }) {
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
-  if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
+  if (!waiting.length && asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
@@ -48,6 +54,8 @@ export function formatGetSummary(job, { id, cli }) {
   const partial = partialPatch(job);
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
   const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
+    : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
+      : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
     : state === 'cancelled' ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);

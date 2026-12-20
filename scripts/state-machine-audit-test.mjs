@@ -101,7 +101,7 @@ test('C2: committed finish retry survives expiry and reopen without granting new
 test('C2: MCP returns the committed receipt after reopening beyond the lease',async t=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-finish-mcp-'));
   const env=fixtureEnv(home,{DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1'});
-  const data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(data,{recursive:true});
+  const data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(data,{recursive:true,mode:0o700});
   // Commit at an injected earlier clock, then reopen the real MCP service after the deadline.
   const store=new Store(path.join(data,'bridge.db'),{now:()=>Date.now()-2*3600000});
   const id='req_finished_mcp';store.submit(payload(id),{mode:'none'},null,'owner');

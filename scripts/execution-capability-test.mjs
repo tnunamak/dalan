@@ -61,7 +61,7 @@ async function withServer({ port, workersFile, hideBwrap }, fn) {
   const home = makeHome(), fixture = path.join(home, 'fixture');
   const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, ...(hideBwrap ? { DOT_BRIDGE_TEST_HIDE_BWRAP: '1' } : {}) };
   const git = (...args) => { const r = spawnSync('git', ['-C', fixture, ...args], { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
-  fs.mkdirSync(path.join(home, '.local/share/dot-bridge'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.local/share/dot-bridge'),{recursive:true,mode:0o700});
   fs.mkdirSync(fixture, { recursive: true });
   git('init'); git('config', 'user.name', 'F'); git('config', 'user.email', 'f@example.test');
   fs.mkdirSync(path.join(fixture, 'src')); fs.writeFileSync(path.join(fixture, 'src/a.js'), 'export const a=1;\n');
@@ -116,7 +116,7 @@ await withServer({ port: 0 }, async ({ submit, task, row, admin, home }) => {
     assert.equal(other.code, 400); assert.match(other.body.error, /request_id conflict/);
   }
   assert.equal((await submit(task(), { execution: 'bogus' })).code, 400);
-  assert.match((await submit(task(), { execution: 'bogus' })).body.error, /invalid execution/);
+  assert.match((await submit(task(), { execution: 'bogus' })).body.error, /invalid execution|execution: must be none, worker or host/);
 
   // Required capabilities are checked against the executor or adapter; unknown is refused.
   const refuse = async (extra, pattern) => { const t = task(), r = await submit(t, extra); assert.equal(r.code, 400, JSON.stringify(r)); assert.match(r.body.error, pattern); assert.equal(row(t.request_id), undefined, 'a refused submit stores no row'); };

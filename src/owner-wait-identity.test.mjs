@@ -19,8 +19,8 @@ test('the authenticated wait serializer joins original request and sealed receip
   const delegated_result={verification:{state:'not_run'},landing:{state:'not_requested'},obligations:[]};
   let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed',delegated_result}};
   let checking=false;
-  const context={store:{get:id=>{assert.equal(id,request);return row;},verificationSettling:()=>checking,requesterResultStatus:(_id,status)=>checking&&status==='finished'?'checking':status,failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'})},
-    verificationFields:()=>({}),requesterWaitDisposition,buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],request,
+  const context={store:{get:id=>{assert.equal(id,request);return row;},verificationSettling:()=>checking,requesterResultStatus:(_id,status)=>checking&&status==='finished'?'checking':status,failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'}),ownerQuestionFields:()=>({})},
+    verificationFields:()=>({}),requesterWaitDisposition,buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],artifactHostProjection:{},request,
     hostCheckSummary:(id,report)=>{assert.equal(id,request);assert.equal(report,row.report);return {checks:[],checks_summary:'fixture checks'};}};
   const project=()=>runInNewContext(source.slice(i,j)+'\nwaitSummary(request)',context);
   checking=true;

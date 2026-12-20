@@ -20,12 +20,12 @@ function fixture(t,threadId) {
   const dir=mkdtempSync(join(tmpdir(),'dalan-attention-'));
   const ledger=new NotifyLedger(join(dir,'notify.db'));
   const calls=[],logs=[];
-  let reply={written:true};
+  let reply={written:true}, paused=false, available=()=>true;
   const led=ledgerFor(db);
   const create=id=>(bindOwnerAttention(db,led.effects,id),ownerAttention({...led,db,threadId:id,ledger,log:x=>logs.push(x),sanitize:(title,message)=>({title,message}),
-    stamp:()=>new Date().toISOString(),send:async args=>{calls.push(args);if(reply instanceof Error)throw reply;return reply;}}));
+    stamp:()=>new Date().toISOString(),available:()=>available(),paused:()=>paused,send:async args=>{calls.push(args);if(reply instanceof Error)throw reply;return reply;}}));
   t.after(()=>{ledger.close();db.close();rmSync(dir,{recursive:true,force:true});});
-  return {create,calls,logs,route:create(threadId),reply:x=>{reply=x;}};
+  return {create,calls,logs,availability:fn=>{available=fn;},pause:value=>{paused=value;},route:create(threadId),reply:x=>{reply=x;}};
 }
 test('missing destination logs, stays unresolved, and never tries a fallback',async t=>{
   const h=fixture(t,null);
@@ -59,4 +59,44 @@ test('refusals and missing receipts never become successful alerts or worker not
   assert.deepEqual(await h.route.notify('dot','fixture','new-key'),{notified:true});
   assert.deepEqual(await h.route.notify('dot','fixture','new-key'),{notified:true});
   assert.equal(h.calls.length,3);
+});
+
+test('paused direct notices never dispatch or spend an attention reservation and remain retryable',async t=>{
+  const h=fixture(t,'lead-thread');
+  h.pause(true);
+  assert.deepEqual(await h.route.alertResult('Attention','fixture','paused-alert'),{ok:false,disposition:'delivery_paused'});
+  await assert.rejects(h.route.notify('dot','fixture','paused-note'),{notifyReason:'delivery_paused',notifyOutcome:'not_accepted'});
+  assert.equal(h.route.status().items.length,0);
+  assert.equal(h.calls.length,0);
+  h.pause(false);
+  assert.equal(await h.route.alert('Attention','fixture','paused-alert'),true);
+  assert.deepEqual(await h.route.notify('dot','fixture','paused-note'),{notified:true});
+  h.pause(true);
+  // Reading old receipts (including an exact notify replay) is not a new send.
+  assert.equal(await h.route.alert('Attention','fixture','paused-alert'),true);
+  assert.deepEqual(await h.route.notify('dot','fixture','paused-note'),{notified:true});
+  assert.equal(h.route.status().items.length,2);
+  assert.equal(h.calls.length,2);
+});
+test('a pause after notify began but before the ledger runs prevents its send',async t=>{
+  const h=fixture(t,'lead-thread');
+  const pending=h.route.notify('dot','fixture','held-note');
+  h.pause(true);
+  await assert.rejects(pending,{notifyReason:'delivery_paused',notifyOutcome:'not_accepted'});
+  assert.equal(h.calls.length,0);
+  h.pause(false);
+  assert.deepEqual(await h.route.notify('dot','fixture','held-note'),{notified:true});
+  assert.equal(h.calls.length,1);
+});
+
+test('a pause detected at the last transport boundary settles as a definite non-send',async t=>{
+  const h=fixture(t,'lead-thread');
+  let reads=0;
+  h.availability(()=>{if(++reads===2) h.pause(true);return true;});
+  assert.deepEqual(await h.route.alertResult('Attention','fixture','late-pause'),{ok:false,disposition:'delivery_paused',notAccepted:true});
+  assert.equal(h.calls.length,0);
+  assert.deepEqual(h.route.status().items.map(x=>x.state),['unresolved']);
+  h.pause(false);
+  assert.equal(await h.route.alert('Attention','fixture','late-pause'),true);
+  assert.equal(h.calls.length,1);
 });

@@ -178,17 +178,19 @@ export const strongest = reasons => reasons.reduce((v, r) => rank[r.verdict] > r
 // A `blocking` defer is a host that cannot run the job at all (no executor, unmet check prerequisite): it always refuses, and
 // --queue-anyway does not apply, because a queued job would only fail later.
 const publicReason = ({ verdict, retry, blocking, ...r }) => ({ ...r, acceptable: acceptabilityOf(r.code) });
-function inputShape(inputs=[]) {
-  const repositoryPins=[];
+function repositoryPins(inputs=[]) {
+  const pins=[];
   for(const input of listOf(inputs)) {
     if(!input||typeof input!=='object'||typeof input.github_repo!=='string'||!/^[-A-Za-z0-9_.]+\/[-A-Za-z0-9_.]+$/.test(input.github_repo)) continue;
     const pin={github_repo:input.github_repo};
     for(const key of ['base_sha','head_sha']) if(typeof input[key]==='string'&&/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(input[key])) pin[key]=input[key];
-    repositoryPins.push(pin);
-    if(repositoryPins.length===20) break;
+    pins.push(pin);
   }
+  return pins;
+}
+function inputShape(inputs=[]) {
   const values=listOf(inputs);
-  return {count:values.length,repository_pin_count:values.filter(x=>x&&typeof x==='object'&&typeof x.github_repo==='string').length,repository_pins:repositoryPins};
+  return {count:values.length,repository_pin_count:values.filter(x=>x&&typeof x==='object'&&typeof x.github_repo==='string').length,repository_pins:repositoryPins(values).slice(0,20)};
 }
 function safeRepositoryPaths(value=[]) {
   const list=Array.isArray(value)?value:[];
@@ -274,8 +276,9 @@ export async function compileWorkOrder(request, deps) {
   if (payload && !reasons.length) {
     try { deps.admitExecution(payload, request); } catch (error) { fail(error); }
   }
+  let policy = null;
   if (payload && !reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {
-    try { expanded = await deps.validate(payload, { warnings }); } catch (error) { expanded=error.expandedPayload??null; fail(error); }
+    try { expanded = await deps.validate(payload, { warnings, onPolicy: value => { policy = value; } }); } catch (error) { expanded=error.expandedPayload??null; fail(error); }
   }
   // The input rule admission applies (Store.submitInTransaction), so a preview cannot disagree with it. It runs after the
   // checks above, so a secret, a missing pin or a short SHA keeps its own more specific refusal.
@@ -323,6 +326,9 @@ export async function compileWorkOrder(request, deps) {
     } : null,
     valid_until: requested ? { value: requested, source: 'requester' } : dv ? { value: dv.valid_until, source: dv.source??(dv.valid_until?'queue_p90':'insufficient_history'), window_ms: dv.window_ms??null, p90_ms: dv.p90_ms, samples: dv.samples, min_samples: dv.min_samples??null, factor: dv.factor, floor_ms: dv.floor_ms, cap_ms: dv.cap_ms, worker: dv.worker, kind: dv.kind, window_days: dv.window_days, expired_lower_bounds: dv.expired_lower_bounds } : { value: null, source: invalidOrder ? 'suppressed_invalid_order' : request.priority === 'background' ? 'suppressed_background' : state?.paused ? 'suppressed_paused' : state?.worker_break ? 'suppressed_usage_break' : 'insufficient_history' },
     warnings,
+    // Pure admission draft: only the submit route persists it (dry-run writes nothing). Requested scope is
+    // the pre-render assignment; effective is expanded ?? payload, shaped like normalized_scope.
+    admission: admissionDraft(request, effective, verdict, reasons, policy, now),
     ...(readiness ? { check_readiness: readiness } : {}),
     ...(verdict === 'defer' ? { retry_after_seconds: retryAfter ?? 300 } : {}),
   };
@@ -336,6 +342,75 @@ export async function compileWorkOrder(request, deps) {
   return result;
 }
 
+const REWRITE_RULES = Object.freeze(['path_normalized','sensitive_excluded','scope_defaulted_to_repository','scope_narrowed','scope_added','brief_allowlist_appended']);
+function admissionDraft(request, effective, verdict, reasons, policy, now) {
+  const req=request.assignment??{};
+  const pathFields=['scope_paths','output_paths','read_paths','read_list'];
+  const shapes=(assignment, fields)=>Object.fromEntries(fields.map(field=>[field,safeRepositoryPaths(assignment?.[field])]));
+  const paths=entries=>Object.fromEntries(Object.entries(entries).map(([field,shape])=>[field,shape.paths]));
+  const requestedShapes=shapes(req,pathFields), effectiveShapes=shapes(effective,[...pathFields,'scope_excluded']);
+  const requested=paths(requestedShapes), eff=paths(effectiveShapes);
+  const full=(assignment,fields)=>Object.fromEntries(fields.map(field=>[field,listOf(assignment?.[field]).filter(path=>typeof path==='string')]));
+  const requestedFull=full(req,pathFields), effectiveFull=full(effective,[...pathFields,'scope_excluded']);
+  const reqSet=new Set(pathFields.flatMap(field=>requestedFull[field]));
+  const effSet=new Set(pathFields.flatMap(field=>effectiveFull[field]));
+  const roleDiff=(before,after,key=value=>value,show=values=>safeRepositoryPaths(values).paths)=>{
+    const left=new Map(before.map(value=>[key(value),value])), right=new Map(after.map(value=>[key(value),value]));
+    const added=[...right].filter(([k])=>!left.has(k)).map(([,value])=>value);
+    const removed=[...left].filter(([k])=>!right.has(k)).map(([,value])=>value);
+    const shownAdded=show(added), shownRemoved=show(removed);
+    return {added:shownAdded,removed:shownRemoved,unchanged_count:left.size-removed.length,
+      omitted:{added:added.length-shownAdded.length,removed:removed.length-shownRemoved.length}};
+  };
+  const byRole=Object.fromEntries(pathFields.map(field=>[field,roleDiff(
+    requestedFull[field].filter(p=>field!=='scope_paths'||p!=='.'),
+    effectiveFull[field].filter(p=>field!=='scope_paths'||p!=='.'))]));
+  byRole.root_paths=roleDiff(requestedFull.scope_paths.filter(p=>p==='.'),effectiveFull.scope_paths.filter(p=>p==='.'));
+  byRole.inputs=roleDiff(repositoryPins(req.inputs),repositoryPins(effective?.inputs),value=>JSON.stringify(value),values=>values.slice(0,20));
+  const omitted=shapes=>Object.values(shapes).reduce((sum,shape)=>sum+shape.omitted,0);
+  const excluded=new Set(effectiveFull.scope_excluded);
+  const allAdded=[...effSet].filter(p=>!reqSet.has(p));
+  const allRemoved=[...reqSet].filter(p=>!effSet.has(p));
+  const added=safeRepositoryPaths(allAdded).paths;
+  const removed=safeRepositoryPaths(allRemoved).paths
+    .map(p=>({path:p,rule:excluded.has(p)?'sensitive_excluded':'scope_narrowed'}));
+  const rewritten=[];
+  if(req.scope_paths===undefined&&req.read_paths===undefined&&eff.scope_paths.length)
+    rewritten.push({from:null,to:eff.scope_paths[0],rule:'scope_defaulted_to_repository'});
+  for(const p of added) if(!rewritten.some(r=>r.to===p)) rewritten.push({from:null,to:p,rule:'scope_added'});
+  for(const p of removed) rewritten.push({from:p.path,to:null,rule:p.rule});
+  return {verdict,disposition:'not_stored',
+    reasons:reasons.map(r=>({verdict:r.verdict,...publicReason(r)})),
+    requested_scope:requested,effective_scope:eff,
+    scope_diff:{requested,effective:eff,added,removed:removed.map(r=>r.path),rewritten,by_role:byRole,
+      unchanged_count:[...reqSet].filter(p=>effSet.has(p)).length,
+      omitted:{requested:omitted(requestedShapes),effective:omitted(effectiveShapes),
+        added:allAdded.length-added.length,removed:allRemoved.length-removed.length}},
+    policy_version:policy?.version??null,policy_digest:policy?.digest??null,
+    assignment_schema_version:Number.isSafeInteger(req.schema_version)?req.schema_version:null,
+    evaluated_at:new Date(now()).toISOString()};
+}
+// The preview's work-order contract is public. The internal admission draft is not.
+export function projectWorkOrderPreview(order, forecast, audience='requester') {
+  if(!order) return {verdict:'admissible',reasons:[],duplicate:true,...(forecast?{admission:forecast}:{})};
+  const {admission,verdict:decision,reasons,bytes,normalized_scope,valid_until,warnings,check_readiness,retry_after_seconds}=order;
+  const preview={verdict:decision,reasons,bytes,normalized_scope,valid_until,warnings,
+    ...(check_readiness?{check_readiness}:{}),...(retry_after_seconds?{retry_after_seconds}:{})};
+  if(!admission) return {...preview,...(forecast?{admission:forecast}:{})};
+  if(audience==='owner') return {...preview,admission:{...forecast,...admission}};
+  const {verdict,disposition,assignment_schema_version,evaluated_at}=admission;
+  const diff=admission.scope_diff;
+  // A requester can see its scope changes and the existing top-level verdict details,
+  // but not the private policy identity or the internal reasons and exclusion rules.
+  const effective=diff?.effective;
+  const scope_diff=diff?{
+    requested:diff.requested,effective:effective?{scope_paths:effective.scope_paths,output_paths:effective.output_paths,
+      read_paths:effective.read_paths,read_list:effective.read_list}:null,
+    added:diff.added,removed:diff.removed,unchanged_count:diff.unchanged_count,omitted:diff.omitted,by_role:diff.by_role,
+  }:null;
+  return {...preview,admission:{...forecast,verdict,disposition,assignment_schema_version,evaluated_at,scope_diff}};
+}
+export { REWRITE_RULES };
 // Text for a human: `dalan submit` prints this on stderr when the verdict is not admissible.
 export function formatVerdict(order) {
   const lines = [`verdict: ${order.verdict}`];
@@ -347,6 +422,7 @@ export function formatVerdict(order) {
   const b = order.bytes;
   const a = b?.after_expansion;
   if (b) lines.push(`  bytes: brief ${fmt(b.brief)}${a ? ` -> ${fmt(a.brief)} after expansion` : ''} (limit ${fmt(b.limits.brief)}); instructions ${fmt(b.instructions)}${a ? ` -> ${fmt(a.instructions)}` : ''} (limit ${fmt(b.limits.instructions)})`);
+  const d=order.admission?.scope_diff; if(d&&(d.added.length||d.removed.length)) lines.push(`  scope diff: +${d.added.length} -${d.removed.length} (${d.unchanged_count} unchanged)`);
   if (order.retry_after_seconds) lines.push(`  retry after about ${order.retry_after_seconds}s`);
   if (order.valid_until?.value) lines.push(`  valid_until: ${order.valid_until.value} (${order.valid_until.source})`);
   else if(order.valid_until?.source==='insufficient_history') lines.push(`  valid_until: no default (${order.valid_until.samples??'unknown'}/${order.valid_until.min_samples??'?'} queue samples; insufficient history)`);

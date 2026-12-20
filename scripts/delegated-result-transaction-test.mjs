@@ -120,13 +120,15 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
   const {delegated_result,check_evidence_scope,...before}=f.store.get(id).report;
   // The migration is additive; remove exactly its objects to recreate a v78
   // database with an existing report, claim, notification and lifecycle.
-  f.store.db.exec(`DROP TRIGGER delegated_result_delivery_state_guard; DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
+  // The attempt tables reference the obligation table and arrived after v78, so they go first.
+  f.store.db.exec(`DROP TABLE IF EXISTS delegated_verification_attempt_runs; DROP TABLE IF EXISTS delegated_verification_attempts;
+    DROP TRIGGER delegated_result_delivery_state_guard; DROP TRIGGER delegated_result_delivery_state; DROP TABLE delegated_result_obligations;
     DROP TABLE delegated_result_receipts; DROP TABLE delegated_results;
     DROP TABLE frozen_requirements;
     ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,92);
     assert.equal(JSON.stringify(rawReport()),reportBefore);
     assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
     assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));

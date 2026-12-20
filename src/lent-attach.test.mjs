@@ -197,7 +197,7 @@ test('submit --tool attaches a read-only archive snapshot without starting a run
     assert.equal(read.chunk, text);
     assert.equal(read.sha256, sha256);
     assert.equal(read.next_offset, null);
-    assert.match((await s.call('call_tool_write', { ...args, idempotency_key:'wrong-class' })).text, /wrong class/i);
+    assert.match((await s.call('call_tool_write', { ...args, idempotency_key:'wrong-class' })).text, /wrong[ _]class/i);
     await s.call('finish', { request_id, claim_id:claimed.claim_id, outcome:'completed', result:'receipt read' });
     const ended = await s.call('call_tool_read', args);
     assert.equal(ended.isError, true);

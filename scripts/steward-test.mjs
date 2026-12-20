@@ -315,7 +315,10 @@ test('a job that is not eligible is fetched once, not on every pass', async () =
   assert.deepEqual(w.calls.materialize, []);
   assert.equal(w.record.get('ineligible:job-readonly-1').action, 'ineligible');
   // The scan asks for jobs from 48 hours before publish_since.
-  assert.equal(w.calls.scan[0].sinceMs, Date.parse('2026-12-01T00:00:00Z') - 48 * 3600 * 1000);
+  // The scan is no longer bounded by a submit-time lead (cmp92-steward-trio): publish_since is judged on the job's own finish time,
+  // and a job that finished before it is recorded as ineligible with that evidence.
+  assert.equal(w.calls.scan[0].sinceMs, undefined);
+  assert.equal(JSON.parse(w.record.get('ineligible:job-early-1').detail).reason, 'finished_before_publish_since');
   // A reason that depends on the policy is forgotten when the policy changes; the others stay.
   w.policy = { ...policyOf({ [REPO]: repoEntry(), 'acme/quiet': repoEntry() }), policy_sha256: 'policy-2' };
   await w.pass();
@@ -366,22 +369,26 @@ test('a job that finishes after more than 80 newer submissions is still publishe
   const ops = { ...createStewardOps({ home: directory, receipts: directory, request, receiptFor: () => ({ token: 't' }) }, { policy }),
     materialize: async ({ id }) => { published.push(id); return { published: true, pr_url: `https://github.com/${REPO}/pull/${published.length}`, verified_head_sha: sha(id) }; } };
   const record = openRecord(scratch('record'));
-  const pass = () => runStewardPass({ policy, record, ops, now: () => new Date('2026-12-14T00:00:00Z') });
-  // Nothing has finished: one scan, one owner-states call, no job is fetched.
+  let at = Date.parse('2026-12-14T00:00:00Z');
+  const pass = () => runStewardPass({ policy, record, ops, now: () => new Date(at) });
+  const advance = () => { at += 15 * 60_000; };
+  // Nothing has finished: one scan, two bounded owner-state pages, no job is fetched.
   await pass();
-  assert.deepEqual(batches, [130]);
+  assert.deepEqual(batches, [125, 5]);
   assert.deepEqual(fetched, []);
   // The oldest job finishes last, after 129 newer ones were submitted.
   states.set(ids[0], 'finished');
+  advance();
   await pass();
   assert.deepEqual(published, [ids[0]]);
   assert.deepEqual(fetched, [ids[0]]);
-  // Settled, it drops out of the scan: the next pass asks about 129 receipts and fetches nothing.
+  // Settled, it drops out of the scan: the next pass honors pending observation cooldown and fetches nothing.
   await pass();
-  assert.deepEqual(batches, [130, 130, 129]);
+  assert.deepEqual(batches, [125, 5, 125, 5]);
   assert.deepEqual(fetched, [ids[0]]);
   // Many finish at once and each is fetched about once.
   for (const id of ids.slice(1, 11)) states.set(id, 'finished');
+  advance();
   await pass();
   await pass();
   assert.deepEqual([...published].sort(), ids.slice(0, 11));
@@ -1138,7 +1145,7 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   const batches = [];
   const request = async (route, method, payload) => {
     batches.push(payload.items.length);
-    return { states: payload.items.map(item => item.id === ids[1] ? { request_id: item.id, error: 'not_owned' } : { request_id: item.id, status: 'claimed' }) };
+    return { states: payload.items.map(item => item.id === ids[1] ? { request_id: item.id, error: 'not_owned', classification: 'owner_denial_v1' } : { request_id: item.id, status: 'claimed' }) };
   };
   const deps = { home, root: home, receipts: directory, request, receiptFor: () => ({ token: 't' }) };
   const gh = fakeGh([{ match: [], stdout: [] }]);
@@ -1149,7 +1156,7 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   const second = await gh.use(() => stewardCommand(['tick', '--json'], deps));
   assert.equal(second.exitCode, 0);
   assert.deepEqual(second.result.errors, []);
-  assert.deepEqual(batches, [3, 2], 'the second pass does not ask about it again');
+  assert.deepEqual(batches, [3], 'authoritative denial stays settled and claimed siblings cool down');
   const dataDir = path.join(home, '.local/share/dot-bridge/steward');
   const record = openRecord(dataDir, { readOnly: true });
   const note = JSON.parse(record.get(`ineligible:${ids[1]}`).detail);
@@ -1542,7 +1549,7 @@ test('a sealed patch becomes a commit kept in the clone; nothing is written to t
   const previous = process.env.DALAN_GIT; process.env.DALAN_GIT = gitLog(commands);
   try {
     const refsBefore = git(bare, 'for-each-ref');
-    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
+    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, originalAssignment: { execution_scope: 'implementation', scope_paths: ['a.txt', 'zzz.txt'] }, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
     const first = buildFixCommit(input);
     assert.equal(first.ready, true);
     assert.equal(git(clone, 'rev-parse', `refs/dalan/fix-ready/${first.sha}`), first.sha, 'the commit is kept under a local ref');
@@ -1579,7 +1586,7 @@ test('a fix for a branch that moved is stale and is not built over it', () => {
   git(other, 'add', '.'); git(other, 'commit', '-qm', 'theirs');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-stale-1');
   const moved = git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1');
-  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } });
+  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, originalAssignment: { execution_scope: 'implementation', scope_paths: ['a.txt'] }, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } });
   assert.deepEqual(result, { stale: true });
   assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1'), moved);
 });
@@ -1589,7 +1596,7 @@ test('a sealed patch that does not apply, changes nothing or carries a secret is
   const base = git(clone, 'rev-parse', 'HEAD');
   git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-refuse-1`);
   // The publisher is judged first now (R-079), so a patch refusal below needs one that is usable.
-  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
+  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, originalAssignment: { execution_scope: 'implementation', scope_paths: ['a.txt', 'zzz.txt', 'k.txt'] }, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
   const bad = Buffer.from('diff --git a/zzz.txt b/zzz.txt\n--- a/zzz.txt\n+++ b/zzz.txt\n@@ -1 +1 @@\n-nothing\n+something\n');
   assert.throws(() => buildFixCommit({ ...input, patchBytes: bad }), /does not apply/);
   assert.throws(() => buildFixCommit({ ...input, branch: 'main', patchBytes: bad }), /dalan branch/);
@@ -2256,4 +2263,143 @@ test('legacy receipt with inconsistent stage and pull request url is a mismatch,
   assert.equal(result.counts.needs_owner,1);
   assert.notEqual(w.record.get('publish:'+id).state,'terminal');
   assert.ok(result.actions.some(row=>row.result.includes('publication_receipt_mismatch')));
+});
+
+test('composed steward stages a late malformed page before fresh publication or receipt observations', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  for (let n = 0; n < 126; n++) w.addJob(finishedJob('job-stage-' + n));
+  let pages = 0;
+  w.ops.statuses = (items, options) => ownerStatuses(async () => ({
+    states: ++pages === 1 ? items.map(({id}) => ({request_id:id,status:'finished'})) : null,
+  }), items, options);
+  const result = await w.pass();
+  assert.equal(pages, 2);
+  assert.equal(w.calls.materialize.length, 0);
+  assert.deepEqual(w.rows(), []);
+  assert.equal(result.errors[0]?.code, 'owner_state_invalid_response');
+  w.record.close();
+});
+
+test('composed steward preserves legacy denial on filtered scan and settles exact finish evidence', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.record.note('ineligible:job-legacy', 'job-legacy', 'ineligible', JSON.stringify({reason:'owner_state_error: not_owned'}));
+  w.record.note('observe-publish:job-legacy', 'job-legacy', 'publish_observation', JSON.stringify({retry_at:'2026-12-15T00:00:00Z'}));
+  w.addJob(finishedJob('job-legacy'));
+  w.addJob(finishedJob('job-window', {at:'2026-11-29T00:00:00Z'}));
+  w.ops.statuses = items => items.map(({id}) => ({id,status:'finished',finished_at:w.jobs.get(id).report.created_at}));
+  await w.pass();
+  assert.ok(w.record.get('ineligible:job-legacy'));
+  assert.deepEqual(w.calls.getJob, []);
+  assert.equal(JSON.parse(w.record.get('ineligible:job-window').detail).finishedAt, Date.parse('2026-11-29T00:00:00Z'));
+  w.policy.policy_sha256 = 'unrelated-change';
+  await w.pass();
+  assert.deepEqual(w.calls.getJob, []);
+  w.record.close();
+});
+
+test('composed steward preserves the actual legacy scope settlement clock before a new intent', () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const key = 'apply:clock', intent = {key,object:'acme/widget#1',action:'apply_fix'};
+  w.record.begin(intent);
+  const at = w.clock.getTime();
+  w.record.settle(key, 'retry', JSON.stringify({reason:'steward_fix_scope_retry',scope_retries:1}), {resetAttempts:true});
+  w.advance(60 * 60_000);
+  const resumed = w.record.begin(intent);
+  assert.equal(JSON.parse(resumed.detail).scope_retry_at, at);
+  assert.equal(resumed.attempts, 1);
+  w.record.close();
+});
+
+test('grant edits may recheck unreadable scope without charging it more than hourly', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-scope-grant-edits', { checks: [check('unit')] });
+  await w.pass();
+  const fixId = jobId('fix', head), key = `apply:${fixId}`;
+  w.finishFix(fixId, head);
+  let tries = 0;
+  w.ops.buildFix = async () => { tries++; throw Object.assign(new Error('fixture scope read'), { local_code: 'steward_fix_scope_retry' }); };
+  await w.pass();
+  const first = JSON.parse(w.record.get(key).detail).scope_retry_at;
+  for (let i = 0; i < 25; i++) {
+    w.grant = 'changed-' + i;
+    await w.pass();
+    assert.equal(w.record.get(key).state, 'retry');
+    assert.equal(JSON.parse(w.record.get(key).detail).scope_retries, 1);
+  }
+  w.advance(3600000);
+  await w.pass();
+  assert.equal(JSON.parse(w.record.get(key).detail).scope_retry_at, first + 3600000);
+  assert.equal(JSON.parse(w.record.get(key).detail).scope_retries, 2);
+  assert.equal(tries, 27);
+});
+
+test('a scope that stays unreadable escalates to the owner after a bounded number of retries', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-scope-permanent', { checks: [check('unit')] });
+  await w.pass();
+  const fixId = jobId('fix', head);
+  w.finishFix(fixId, head);
+  let tries = 0;
+  w.ops.buildFix = async () => { tries++; throw Object.assign(new Error('scope fixture unreadable'), { local_code: 'steward_fix_scope_retry' }); };
+  let last;
+  for (let i = 1; i <= 24; i++) {
+    last = await w.pass();
+    if (i < 24) {
+      assert.equal(w.record.get(`apply:${fixId}`).state, 'retry', `failure ${i} still waits`);
+      assert.equal(JSON.parse(w.record.get(`apply:${fixId}`).detail).scope_retries, i);
+      w.advance(3600001);
+    }
+  }
+  assert.equal(tries, 24);
+  assert.equal(w.record.get(`apply:${fixId}`).state, 'terminal', 'bounded retries end instead of hourly forever');
+  const detail = JSON.parse(w.record.get(`apply:${fixId}`).detail);
+  assert.equal(detail.reason, 'steward_fix_scope_retry');
+  assert.match(detail.message, /24.*scope fixture unreadable/);
+  assert.equal(last.counts.needs_owner, 1);
+  assert.ok(last.actions.some(item => item.action === 'needs_owner' && /scope fixture unreadable/.test(item.result)));
+  assert.ok(last.errors.some(item => /scope fixture unreadable/.test(item.message)), 'recorded error');
+  assert.equal(w.record.get(`pr:${REPO}#1`).detail, 'needs_owner');
+  w.advance(3600001);
+  await w.pass();
+  assert.equal(tries, 24, 'no further hourly retry after escalation');
+});
+
+test('legacy scope retry keeps its settlement time across an interrupted intent', async () => {
+  for (const elapsed of [3599999, 3600000]) {
+    const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) }, start: '2026-12-14T00:00:00.123Z' });
+    const head = await publishAndWatch(w, 'job-legacy-scope-clock', { checks: [check('unit')] });
+    await w.pass();
+    const fixId = jobId('fix', head), key = `apply:${fixId}`;
+    const intent = { key, object: REPO + '#1', action: 'apply_fix', input: fixId };
+    w.finishFix(fixId, head);
+    const settledAt = w.clock.getTime();
+    w.record.begin(intent);
+    w.record.settle(key, 'retry', JSON.stringify({ reason: 'steward_fix_scope_retry', scope_retries: 1, apply_errors: 3 }), { resetAttempts: true });
+    w.advance(900000);
+    const interrupted = w.record.begin(intent);
+    assert.equal(interrupted.state, 'intent');
+    assert.equal(Date.parse(interrupted.updated_at), settledAt + 900000);
+    w.record.close();
+    w.record = openRecord(w.dir, { now: () => w.clock });
+    w.advance(elapsed - 900000);
+    w.ops.buildFix = async () => { throw Object.assign(new Error('fixture scope read'), { local_code: 'steward_fix_scope_retry' }); };
+    await w.pass();
+    const row = w.record.get(key), detail = JSON.parse(row.detail);
+    const charged = elapsed === 3600000;
+    assert.equal(row.state, 'retry');
+    assert.equal(row.attempts, 0);
+    assert.deepEqual([detail.scope_retries, detail.scope_retry_at, detail.apply_errors],
+      [charged ? 2 : 1, charged ? settledAt + elapsed : settledAt, 3]);
+    w.record.close();
+  }
+});
+
+
+test('composed steward checks allowed and disallowed fix outputs against the original scope', async () => {
+  const { assertStewardFixPaths } = await import('../src/steward-git.mjs');
+  assert.equal(typeof assertStewardFixPaths, 'function');
+  const original = {execution_scope:'implementation',scope_paths:['src']};
+  assert.doesNotThrow(() => assertStewardFixPaths(original, ['src/main.js'], new Set()));
+  assert.throws(() => assertStewardFixPaths(original, ['docs/guide.md'], new Set()), {local_code:'steward_fix_outside_scope'});
+  assert.throws(() => assertStewardFixPaths(null, ['src/main.js'], new Set()), {local_code:'steward_fix_scope_unverified'});
 });

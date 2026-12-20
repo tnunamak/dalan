@@ -50,7 +50,7 @@ const free={held:null};
   assert.ok(option >= 0 && optionEnd > option && start >= 0 && boundary > start);
   const readLimits = args => runInNewContext(source.slice(option, optionEnd) + '\n' +
     source.slice(start, boundary) + '\nreturn limits;\n}\nwaitDrained', {
-    args, producerId: () => 'fixture-producer', process: { env: {} },
+    args, parsedArgs: null, producerId: () => 'fixture-producer', process: { env: {} },
     fs: { mkdirSync: () => assert.fail('limit parsing reached side effects') },
   })();
   const defaults = await readLimits([]);

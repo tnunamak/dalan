@@ -26,6 +26,11 @@ export function finishUnknownFieldError(field) {
 // Internal commit fence, never a serialized result field.
 export const FINISH_ATTACHMENT_COMMIT_FENCE=Symbol('finish attachment commit fence');
 export const FINISH_ATTACHMENT_LIMITS=Object.freeze({count:64,perFileBytes:8*1024*1024,totalBytes:64*1024*1024});
+export function invalidFinishOutcome() {
+  return new FinishResultInputError('invalid_finish_outcome',
+    'Use completed, blocked, or failed for an ordinary finish. No result was stored by this call.',
+    {callError:true});
+}
 export function finishAttachmentUnavailable() {
   return new FinishResultInputError('finish_attachment_unavailable',
     'A declared upload could not be verified for this finish. No report was stored. Check the attachment and call finish again with the same claim_id.');

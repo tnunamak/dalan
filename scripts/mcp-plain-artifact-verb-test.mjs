@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {execFile, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {writeFile} from 'node:fs/promises';
+import {mkdir,writeFile} from 'node:fs/promises';
+import {defaultPath} from '../src/paths.mjs';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {test} from 'node:test';
@@ -46,13 +47,15 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     assert.equal(submitted.request_id,work,JSON.stringify(submitted));
     const bytes=Buffer.from('V2-25-PLAIN-ARTIFACT\n'),sha256=createHash('sha256').update(bytes).digest('hex');
     const big=Buffer.alloc(512*1024+1,0x61),bigSha=createHash('sha256').update(big).digest('hex');
-    await writeFile(join(h.home,'small.txt'),bytes);await writeFile(join(h.home,'big.txt'),big);
+    // Sealed bytes are only served from the bridge's own artifact directory, under the artifact id.
+    const artifactDir=join(defaultPath(h.home,'.tmp/dot-bridge'),'artifacts');await mkdir(artifactDir,{recursive:true,mode:0o700});
+    await writeFile(join(artifactDir,'art_fixture_plain'),bytes,{mode:0o600});await writeFile(join(artifactDir,'art_fixture_large'),big,{mode:0o600});
     const claim=await h.tool('claim',{request_id:work,claimant:'fixture runner'});
     assert.ok(claim.claim_id,claim.error);
     h.inspect(s=>{
       const add=s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,?,?,1,?)`);
-      add.run('art_fixture_plain',work,claim.claim_id,'upload',join(h.home,'small.txt'),bytes.length,sha256,s.stamp());
-      add.run('art_fixture_large',work,claim.claim_id,'upload',join(h.home,'big.txt'),big.length,bigSha,s.stamp());
+      add.run('art_fixture_plain',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_plain'),bytes.length,sha256,s.stamp());
+      add.run('art_fixture_large',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_large'),big.length,bigSha,s.stamp());
       s.finish(work,claim.claim_id,'completed','Done','Fixture result.','local-principal',{artifacts:[{id:'art_fixture_plain'},{id:'art_fixture_large'}]});
     });
     const r=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_plain'});

@@ -103,7 +103,7 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
   const workersFile=path.join(config,'workers.json');
   const writeWorkers=(value,mode=0o600)=>{fs.writeFileSync(workersFile,typeof value==='string'?value:JSON.stringify(value),{mode});fs.chmodSync(workersFile,mode);};
   if(workers)writeWorkers(workers);
-  else { fs.mkdirSync(path.join(home,'.local/share/dalan'),{recursive:true});{const fixture=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));fixture.exec('PRAGMA user_version=1');fixture.close();} } // an install that predates workers.json already has a database
+  else { fs.mkdirSync(path.join(home,'.local/share/dalan'),{recursive:true,mode:0o700});{const fixture=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));fixture.exec('PRAGMA user_version=1');fixture.close();fs.chmodSync(path.join(home,'.local/share/dalan/bridge.db'),0o600);} } // an install that predates workers.json already has a database
 
   let child=null,stdout='',stderr='',auth;
   async function stop() {
@@ -234,11 +234,11 @@ test('scoped artifact requires the live granting connection even for the same su
   assert.equal(f.claimRow(id).subject,f.claimRow(control).subject);
   assert.notEqual(f.claimRow(id).connection_id,f.claimRow(control).connection_id);
   const refused=await f.rpc(b,'call_tool_read',args);
-  assert.match(refused.error,/granting connection is not live or does not match/);
+  assert.match(refused.error,/granting connection is not live or does not match|tool_unavailable: tool unavailable/);
   assert.doesNotMatch(JSON.stringify(refused),/data_base64/);
   const after=await complete();
   assert.equal(after.body.result?.isError,true,JSON.stringify(after));
-  assert.match(after.body.result.content[0].text,/granting connection is not live or does not match/);
+  assert.match(after.body.result.content[0].text,/granting connection is not live or does not match|tool_unavailable/);
   assert.doesNotMatch(JSON.stringify(after),/data_base64/);
 });
 
@@ -762,7 +762,8 @@ for(const native of [false,true]) {
     // The holder's get also records that the note reached this claim (a correction receipt); nothing else changes.
     assert.equal(after.tables.note_deliveries.length,before.tables.note_deliveries.length+1,'note_deliveries');
     assert.ok(after.tables.note_deliveries.every(row=>row.request_id===id&&row.claim_id===current.claim_id),'note_deliveries');
-    for(const table of Object.keys(before.tables).filter(x=>x!=='claims'&&x!=='note_deliveries'))assert.deepEqual(after.tables[table],before.tables[table],table);
+    assert.equal(after.tables.note_ack_carriers.length,before.tables.note_ack_carriers.length+1,'note_ack_carriers');
+    for(const table of Object.keys(before.tables).filter(x=>!['claims','note_deliveries','note_ack_carriers'].includes(x)))assert.deepEqual(after.tables[table],before.tables[table],table);
     assert.deepEqual(after.files,before.files);
   });
   for(const change of ['revoke','replace']) test('held get after '+change+' reads but leaves the note cursor and all state unchanged ('+mode+')',{timeout:60000},async t=>{

@@ -12,6 +12,8 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
+import { withAnswerReceipt } from '../src/answer-owner-receipt.mjs';
+const exactAnswer = envelope => withAnswerReceipt({request_id:envelope.id,question_id:envelope.question_id,answered:true},envelope);
 import * as answerJournal from '../src/answer-journal.mjs';
 import { answerThroughJournal, prepare, send, reconcile, journalPath, AnswerJournalError, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 
@@ -97,7 +99,8 @@ const revisionOf = id => adapter.q('SELECT revision FROM claim_command_revisions
 // content must be identical; the key order is the server's own and is the only byte difference.
 const sortKeys = value => Array.isArray(value) ? value.map(sortKeys) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, sortKeys(value[k])])) : value;
 const canonicalJson = value => JSON.stringify(sortKeys(value));
-const sameReply = (replay, original) => { assert.equal(canonicalJson(JSON.parse(replay)), canonicalJson(JSON.parse(original)), 'the replay returns the original receipt'); assert.equal(replay, canonicalJson(JSON.parse(replay)), 'a replay is served as canonical JSON'); };
+const sameReply = (replay, original) => { assert.equal(canonicalJson(JSON.parse(replay)), canonicalJson(JSON.parse(original)), 'the replay returns the original receipt'); // The exact-answer correlation stamp is appended to the stored receipt after it is read, so canonical order covers the receipt itself.
+  const {answer_receipt: _stamp, ...stored} = JSON.parse(replay); assert.equal(JSON.stringify(stored), canonicalJson(stored), 'a replay is served as canonical JSON'); };
 const sameBytes = (a, b, why) => assert.equal(Buffer.compare(Buffer.from(a), Buffer.from(b)), 0, why);
 
 try {
@@ -311,7 +314,7 @@ try {
     assert(journalPath(unitDir, base.job, base.questionId).endsWith('req_unit_job_1.answers/Q%3A1%2Ea.json'));
     const timeout = Object.assign(new Error('admin request timed out after 30000 ms'), { kind: 'transport', code: 'ETIMEDOUT' });
     let calls = 0;
-    const done = await answerThroughJournal({ ...base, readRevision: async () => assert.fail('resume must not read the revision'), post: async e => { if (calls++ === 0) throw timeout; assert.equal(e.expected_revision, 7); return { request_id: base.job, answered: true }; }, readQuestion: async () => undefined });
+    const done = await answerThroughJournal({ ...base, readRevision: async () => assert.fail('resume must not read the revision'), post: async e => { if (calls++ === 0) throw timeout; assert.equal(e.expected_revision, 7); return exactAnswer(e); }, readQuestion: async () => undefined });
     assert.equal(done.answered, true); assert.equal(calls, 2);
 
     const tombstone = Object.assign(new Error('TOMBSTONE'), { kind: 'http', http_status: 400 });
@@ -325,7 +328,7 @@ try {
     }
     assert(!fs.existsSync(journalPath(unitDir, base.job, 'Q3')), 'invalid input leaves no journal');
     const multibyte = 'é'.repeat(2048); // 4096 bytes exactly
-    assert.equal((await answerThroughJournal({ ...base, questionId: 'Q4', text: multibyte, readRevision: async () => 1, post: async () => ({ answered: true }), readQuestion: async () => undefined })).answered, true);
+    assert.equal((await answerThroughJournal({ ...base, questionId: 'Q4', text: multibyte, readRevision: async () => 1, post: async envelope => exactAnswer(envelope), readQuestion: async () => undefined })).answered, true);
     await assert.rejects(answerThroughJournal({ ...base, questionId: 'Q5', text: multibyte + 'x', readRevision: async () => 1, post: async () => assert.fail('over 4096 bytes'), readQuestion: async () => undefined }), e => e.code === 'invalid_answer');
     fs.writeFileSync(journalPath(unitDir, base.job, 'Q4'), '{"v":1,');
     await assert.rejects(answerThroughJournal({ ...base, questionId: 'Q4', text: multibyte, readRevision: async () => assert.fail('corrupt journal is not replaced'), post: async () => assert.fail('no send'), readQuestion: async () => undefined }), e => e.code === 'answer_journal_corrupt');
@@ -442,7 +445,7 @@ try {
     assert.match(path.basename(bounded.file), /^~[a-f0-9]{64}\.json$/u);
     assert.equal((await save(long)).file, bounded.file);
     assert.notEqual(journalPath(unitDir, job, '.'.repeat(128)), bounded.file);
-    await send(bounded, { post: async () => ({ answered: true }) });
+    await send(bounded, { post: async envelope => exactAnswer(envelope) });
     assert.equal(JSON.parse(fs.readFileSync(bounded.file, 'utf8')).text, undefined);
 
     const file = journalPath(unitDir, job, 'flush');
@@ -466,7 +469,7 @@ try {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'answer-publish-'));
     try {
       const prepared = await prepare(job, 'Q1', 'fixture', {receiptsDir: dir, readRevision: async () => 1});
-      const deps = {post: async () => ({answered: true})};
+      const deps = {post: async envelope => exactAnswer(envelope)};
       const rename = fs.renameSync;
       fs.renameSync = () => { throw Object.assign(new Error('synthetic rename refusal'), {code: 'EIO'}); };
       try { await assert.rejects(send(prepared, deps), /synthetic rename refusal/); }

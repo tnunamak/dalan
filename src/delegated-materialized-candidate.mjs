@@ -146,8 +146,117 @@ function remove(root,dir) {
  * No report or landing side effect is performed here. A failed Git stage is
  * a candidate-none fact; a finish adapter may still record the worker report.
  */
+// The raw NUL form cannot confuse a newline, quote or path delimiter for a
+// second record. No rename inference: the deletion side forces full fallback.
+export function parseMaterializedChangeList(raw,regularOids) {
+  if(!Buffer.isBuffer(raw)||raw.length===0||raw.length>1024*1024||raw.at(-1)!==0)return null;
+  const text=raw.toString('utf8');
+  if(!Buffer.from(text).equals(raw))return null;
+  const fields=text.slice(0,-1).split('\0'), changes=[], seen=new Set();
+  if(fields.length%2!==0||fields.length>4096)return null;
+  for(let i=0;i<fields.length;i+=2){
+    const meta=/^:([0-7]{6}) ([0-7]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([A-Z])$/.exec(fields[i]);
+    const path=fields[i+1];
+    if(!meta||!path||seen.has(path))return null;
+    seen.add(path);
+    const [,oldMode,newMode,oldOid,newOid,status]=meta;
+    const zero='0'.repeat(40), regular=/^100(?:644|755)$/;
+    const kind=status==='A'&&oldMode==='000000'&&oldOid===zero&&regular.test(newMode)&&newOid!==zero?'added_regular'
+      :status==='M'&&oldMode===newMode&&regular.test(newMode)&&oldOid!==zero&&newOid!==zero&&oldOid!==newOid?'modified_regular'
+      :'unsupported';
+    if(kind!=='unsupported'&&regularOids) {
+      if(oldOid!==zero) regularOids.add(oldOid);
+      regularOids.add(newOid);
+    }
+    changes.push({kind,path});
+  }
+  return changes;
+}
+
+// Exact, bounded Git blob bytes are positive text evidence. Mode bits and
+// diff attributes can label binary blobs as regular/text, so neither suffices.
+export function materializedBlobsAreText(raw, oids) {
+  if(!Buffer.isBuffer(raw)) return false;
+  let at=0;
+  for(const oid of oids) {
+    const end=raw.indexOf(10,at);
+    if(end<0 || end-at>80) return false;
+    const header=raw.subarray(at,end).toString('ascii').split(' ');
+    if(header.length!==3||header[0]!==oid||header[1]!=='blob'||!/^\d{1,7}$/.test(header[2])) return false;
+    const size=Number(header[2]), next=end+1+size;
+    if(next>=raw.length||raw[next]!==10) return false;
+    const bytes=raw.subarray(end+1,next), decoded=bytes.toString('utf8');
+    if(/%PDF-[0-9]+\.[0-9]+/.test(decoded.slice(0,1024))) return false;
+    if(!Buffer.from(decoded).equals(bytes)||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)) return false;
+    at=next+1;
+  }
+  return at===raw.length;
+}
+
+// Require an exact, warning-free record for every path from each frozen tree.
+// In particular, never substitute the checkout's attribute view if Git cannot
+// resolve an ancestor or the installed Git predates pinned attribute reads.
+function allowFrozenAttributes(raw,paths) {
+  if(!Buffer.isBuffer(raw)||raw.at(-1)!==0) return false;
+  const text=raw.toString('utf8');
+  if(!Buffer.from(text).equals(raw)) return false;
+  const fields=text.slice(0,-1).split('\0');
+  if(fields.length!==paths.length*9) return false;
+  let at=0;
+  for(const path of paths) for(const key of ['binary','diff','text']) {
+    if(fields[at++]!==path || fields[at++]!==key) return false;
+    const value=fields[at++];
+    const benign=key==='binary'?['unspecified','unset']:key==='diff'?['unspecified','set']:['unspecified','set','auto'];
+    if(!benign.includes(value)) return false;
+  }
+  return true;
+}
+function allNumstatText(raw,paths) {
+  if(!Buffer.isBuffer(raw)||raw.at(-1)!==0) return false;
+  const text=raw.toString('utf8');
+  if(!Buffer.from(text).equals(raw)) return false;
+  const expected=new Set(paths);
+  for(const line of text.slice(0,-1).split('\0')) {
+    const match=/^\d+\t\d+\t(.+)$/.exec(line);
+    if(!match||!expected.delete(match[1])) return false;
+  }
+  return expected.size===0;
+}
+
+export function captureMaterializedChanges(directory,base,tree,planRevision,run=spawnSync) {
+  if(typeof planRevision!=='string'||!/^[-A-Za-z0-9_.:]{1,128}$/.test(planRevision)) return null;
+  try {
+    if(!sha1(base)||!sha1(tree)) return null;
+    const deadline=performance.now()+3000;
+    const options={cwd:directory,maxBuffer:1024*1024,
+      env:gitEnv({PATH:process.env.PATH??'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'})};
+    const git=(args,{input}={})=>{
+      const remaining=Math.floor(deadline-performance.now());
+      if(remaining<=0)return null;
+      const result=run('git',['-c','protocol.allow=never','-c','core.autocrlf=false',...args],
+        {...options,input,timeout:Math.min(1500,remaining),killSignal:'SIGKILL'});
+      return result.status===0&&!result.error&&!result.stderr?.length&&performance.now()<=deadline?result.stdout:null;
+    };
+    const raw=git(['diff-tree','--raw','--no-renames','--no-commit-id','--no-abbrev','-r','-z',base,tree,'--']);
+    const oids=new Set(), changes=parseMaterializedChangeList(raw,oids);
+    if(!changes || changes.some(change=>change.kind==='unsupported')) return changes;
+    const paths=changes.map(change=>change.path);
+    if(paths.some(path=>path.split('/').some(part=>part==='.'||part==='..'||!(/^[A-Za-z0-9_.@+-]+$/).test(part))))return null;
+    const blobs=git(['cat-file','--batch'],{input:[...oids].join('\n')+'\n'});
+    if(!materializedBlobsAreText(blobs,oids)) return null;
+    for(const source of new Set([base,tree])) {
+      const attrs=git(['check-attr','--source='+source,'-z','--stdin','binary','diff','text'],{input:paths.join('\0')+'\0'});
+      if(!allowFrozenAttributes(attrs,paths))return null;
+      const stats=git(['--attr-source='+source,'diff-tree','--numstat','--no-textconv','--no-ext-diff',
+        '--no-renames','--no-commit-id','-r','-z',base,tree,'--']);
+      if(!allNumstatText(stats,paths))return null;
+    }
+    return changes;
+  } catch { return null; }
+}
+
 export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, request_id,
-  report_id, base_sha, patch_sha256, patch, directory_name, created_at=new Date().toISOString() }) {
+  report_id, base_sha, patch_sha256, patch, directory_name, areaCoverageRevision, created_at=new Date().toISOString() }) {
   if(!label(request_id)||!label(report_id)||!sha1(base_sha)||!sha256(patch_sha256)||
     !Buffer.isBuffer(patch)||patch.length===0||patch.length>SEALED_PATCH_MAX_BYTES||
     createHash('sha256').update(patch).digest('hex')!==patch_sha256)
@@ -182,10 +291,12 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
       return fail('patch_does_not_apply');
     const git_tree=runGit(directory,['write-tree']);
     if(!sha1(git_tree)) return fail('candidate_tree_unavailable');
+    const changes=captureMaterializedChanges(directory,base_sha,git_tree,areaCoverageRevision);
     const executionInput={};
     const tree_digest=digestTree(directory,base_sha,git_tree,executionInput);
     return {candidate:Object.freeze({request_id,report_id,base_sha,patch_sha256,tree_digest,git_tree,
-      execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at}),reason:null};
+      execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at,
+      ...(changes?{changed_path_receipt:{request_id,report_id,base:base_sha,tree:git_tree,tree_digest,patch_sha256,complete:true,planRevision:areaCoverageRevision,changes}}:{})}),reason:null};
   } catch {
     return fail('candidate_materialization_failed');
   }

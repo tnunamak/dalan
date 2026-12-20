@@ -14,9 +14,9 @@ const minute=60000;
 let now=START;
 const stores=new Set();
 const HOLD=2*minute;
-let holds={};
+let holds={},startWindows={};
 const open=name=>{
-  const s=new Store(join(dir,name+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1,workerPostStartHoldMs:holds}});
+  const s=new Store(join(dir,name+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1,workerPostStartHoldMs:holds,workerStartWindowMs:startWindows}});
   stores.add(s);return s;
 };
 const close=s=>{s.db.close();stores.delete(s);};
@@ -31,6 +31,16 @@ const claimed=name=>{
 const lane=s=>s.freeLanes('subject','dot',1,1);
 
 try {
+  {
+    const id='restart-unstarted-fenced';
+    startWindows={dot:minute};
+    let s=claimed(id);
+    now=START+2*minute;close(s);s=open(id);
+    assert.deepEqual(s.sweepStaleLeases(),[id],'a prior-boot untouched fenced claim uses its start window, not its working lease');
+    assert.equal(lane(s),1);
+    close(s);
+    startWindows={};
+  }
   holds={dot:HOLD};
   { // The 14:34Z case: restart 5 minutes into the lease. The lease ends at +8; the old hold kept the lane until +13.
     const id='restart-before-deadline';

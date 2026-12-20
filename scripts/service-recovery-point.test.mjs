@@ -8,6 +8,26 @@ import {Store,SUPPORTED_SCHEMA_VERSION as supported} from '../src/store.mjs';
 import {backupDatabase,listCopies,restoreDatabase} from '../src/db-backup.mjs';
 import {openSealed,readOwnerKey,readSealedHeader,sealFile,snapshotKey} from '../src/upgrade-snapshot.mjs';
 import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint} from '../src/service-recovery-point.mjs';
+import * as recoveryPoint from '../src/service-recovery-point.mjs';
+import {formatStatusSummary} from '../src/status-summary.mjs';
+
+test('large Store gets enough time for a preview over the old 120-second ceiling',async t=>{
+  const h=setup(t);
+  const sized=path.join(h.data,'sized.db');
+  fs.closeSync(fs.openSync(sized,'wx',0o600));
+  fs.truncateSync(sized,2*1024**3);
+  fs.writeFileSync(sized+'-wal','');
+  fs.truncateSync(sized+'-wal',64*1024**2);
+  const requiredMs=280_000;
+  const fakeChild=(_program,_argv,options,done)=>{
+    assert.ok(options.timeout>requiredMs && options.timeout<=1_800_000);
+    assert.equal(options.killSignal,'SIGKILL');
+    const error=options.timeout<requiredMs?new Error('simulated child deadline'):null;
+    done(error,JSON.stringify({fixture:'slow preview finished'}),'');
+  };
+  assert.deepEqual(await recoveryPoint.runIsolatedRecoveryCheck({...h,dbFile:sized},fakeChild),
+    {fixture:'slow preview finished'});
+});
 
 function setup(t) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-recovery-point-'));
@@ -19,6 +39,136 @@ function setup(t) {
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
   return {home,data,dbFile,configRoot,witnessRoot,supported};
 }
+
+test('report-only checking and failed verification do not refuse real fixture intake',async t=>{
+  const h=setup(t), timers=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:()=>{throw new Error('fixture disk unavailable');}}),
+    schedule:(fn,ms)=>timers.push({fn,ms})});
+  assert.equal(gate.status().state,'checking');
+  assert.equal(gate.status().enforced,false);
+  assert.ok(gate.status().reason);
+  const store=new Store(h.dbFile);
+  const submit=id=>{
+    gate.assertOpen();
+    assert.equal(gate.blocked(),false,'executor/HTTP recovery refusal stays absent');
+    store.submit({schema_version:1,request_id:id,brief:'fixture',inputs:[],
+      expected_output:'text',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
+    assert.ok(store.hasAssignment(id));
+  };
+  try {
+    const clock=store.settlement.drain();
+    if(clock.status==='unverified'&&store.settlement.readClock().reason==='anchor_missing') {
+      store.settlement.attestClock('report-only fixture');store.settlement.drain();
+    }
+    submit('report-only-checking');
+    await gate.attempt();
+    assert.equal(gate.status().state,'held');
+    assert.equal(gate.status().enforced,false);
+    assert.ok(gate.status().reason);
+    assert.doesNotMatch(gate.status().message,/new work is on hold/i);
+    assert.equal(timers[0].ms,6*60*60*1000);
+    submit('report-only-held');
+  } finally {store.db.close();}
+});
+
+test('a report-only verified check still reports its exact backup',async t=>{
+  const h=setup(t);
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:verifyServiceRecoveryPoint});
+  await gate.attempt();
+  const status=gate.status();
+  assert.equal(status.state,'verified');
+  assert.equal(status.enforced,false);
+  assert.ok(status.backup);
+  assert.equal(status.reason,null);
+});
+
+test('report-only retries survive a restart and retain the single unresolved candidate',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  let now=Date.now(), staged, runs=0;
+  const attempt=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now,
+    backup:(file,options)=>{
+      const made=backupDatabase(file,options);
+      runs++;staged=made.path;
+      fs.writeFileSync(path.join(h.configRoot,'limits.json'),'{}',{mode:0o600});
+      return made;
+    }});
+  assert.throws(attempt,/retained|kept|not verified/i);
+  const prior=fs.readFileSync(staged);
+  assert.throws(attempt,/cooldown/i);
+  assert.equal(runs,1);
+  now+=6*60*60*1000+1;
+  assert.throws(attempt,/retained|kept|not verified/i);
+  assert.equal(runs,1);
+  assert.deepEqual(fs.readdirSync(stage),[path.basename(staged)]);
+  assert.deepEqual(fs.readFileSync(staged),prior);
+});
+
+test('human status prints one useful report-only line and does not call it a hold',()=>{
+  const checking={state:'checking',enforced:false,reason:'Checking the backup.'};
+  const held={state:'held',enforced:false,reason:'The backup could not be verified.'};
+  for(const recovery_point of [checking,held]){
+    const matches=formatStatusSummary({recovery_point}).split('\n').filter(line=>line.startsWith('Backup check:'));
+    assert.deepEqual(matches,[`Backup check: not yet verified (report only; new work is not held): ${recovery_point.reason}`]);
+  }
+  assert.doesNotMatch(formatStatusSummary({recovery_point:{state:'verified',enforced:false}}),/Backup check:/);
+  assert.match(formatStatusSummary({recovery_point:{code:'recovery_point_unverified',message:'Existing enforcing message'}}),/Existing enforcing message/);
+});
+
+
+
+test('a sealer temporary does not hide a retained recovery point or get removed',t=>{
+  const h=setup(t), retained=backupDatabase(h.dbFile,h).path;
+  const stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const temp=path.join(stage,`bridge.db.backup-20261219T041500Z.bak.snapshot-${process.pid}-0123456789abcdef.tmp`);
+  const live=fs.openSync(temp,'wx',0o600);
+  try {
+    fs.writeSync(live,'partial');
+    const proof=verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('reuse the retained backup')});
+    assert.equal(proof.file,retained);
+    fs.writeSync(live,' next chunk');
+    assert.equal(fs.readFileSync(temp,'utf8'),'partial next chunk');
+  } finally { fs.closeSync(live); }
+  const proof=verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('reuse the retained backup')});
+  assert.equal(proof.file,retained,'a closed leftover also does not hold admission');
+  const unrelated=path.join(stage,'bridge.db.backup-20261219T041500Z.bak.snapshot-1-not-the-writer.tmp');
+  fs.writeFileSync(unrelated,'unknown',{mode:0o600});
+  assert.throws(()=>verifyServiceRecoveryPoint(h),error=>
+    error.code==='recovery_point_unverified'&&error.message.includes(unrelated));
+  assert.equal(fs.readFileSync(unrelated,'utf8'),'unknown');
+});
+test('admission reports an abandoned unsealed upload without vouching for its bytes',t=>{
+  const h=setup(t);
+  const original=new Store(h.dbFile);
+  const id='abandoned-recovery-upload-job';
+  original.submit({schema_version:1,request_id:id,brief:'unfinished upload',inputs:[],
+    expected_output:'findings',execution_scope:'read-only'},{mode:'none'},'','owner');
+  original.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at) VALUES(?,?,?,?,?,?,0,?)")
+    .run('abandoned-recovery-upload',id,'no-longer-active','upload',path.join(h.home,'absent.body'),24,new Date().toISOString());
+  original.db.close();
+  const point=backupDatabase(h.dbFile,h).path;
+  const proof=restoreDatabase(h.dbFile,point,{...h,verifyAdmissionSnapshot:true});
+  assert.equal(proof.witness.ok,true);
+  assert.deepEqual(proof.witness.abandoned_uploads,{count:1,ids:['abandoned-recovery-upload']});
+  assert.equal(restoreDatabase(h.dbFile,point,h).witness.code,'restore_artifact_unverified','in-place validation is unchanged');
+});
+
+test('admission checks the authenticated snapshot while actual restore refuses newer work',t=>{
+  const h=setup(t);
+  const original=new Store(h.dbFile);
+  const point=backupDatabase(h.dbFile,h).path;
+  original.submit({schema_version:1,request_id:'later-recovery-work',brief:'arrived during preview',
+    inputs:[],expected_output:'findings',execution_scope:'read-only'},{mode:'none'},'','owner');
+  original.db.close();
+  assert.equal(restoreDatabase(h.dbFile,point,h).witness.ok,false,'do not authorize replacement of a newer Store');
+  const admission=restoreDatabase(h.dbFile,point,{...h,verifyAdmissionSnapshot:true});
+  assert.equal(admission.witness.ok,true);
+  assert.equal(admission.applied,false);
+  fs.writeFileSync(path.join(h.configRoot,'service-install.json'),'{"fixture":false}');
+  assert.equal(restoreDatabase(h.dbFile,point,{...h,verifyAdmissionSnapshot:true}).witness.code,'restore_config_unverified');
+});
 
 test('startup replaces the manifest-less recovery gap and reuses the verified point on restart',async t=>{
   const h=setup(t);

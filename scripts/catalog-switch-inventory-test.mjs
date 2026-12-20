@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { inventory } from '../src/catalog-switch-inventory.mjs';
 import { prepare, send, journalPath } from '../src/answer-journal.mjs';
+import { answerReceiptProof } from '../src/answer-owner-receipt.mjs';
 
 // scripts/question-lifecycle-test.mjs#job: use a real Store, no server or network.
 const root = fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir(), 'catalog-inventory-'));
@@ -81,7 +82,7 @@ try {
   await assert.rejects(send(attempt, { post: async () => { throw Object.assign(new Error('fixture unavailable'), { local_code: 'unknown_request' }); } }), { code: 'answer_state_unknown' });
   assert.deepEqual(snapshot().unknown_sends, [{ job: id, question_id: 'Q:1', state: 'unknown' }]);
   assert.equal(snapshot().safe_to_switch, false, 'unknown send blocks even with no open jobs/questions');
-  await send(attempt, { post: async () => ({ answered: true }) }); // Local deterministic dependency, not a server.
+  await send(attempt, { post: async envelope => ({ answered: true, request_id: id, question_id: 'Q:1', answer_receipt: answerReceiptProof(envelope) }) }); // Local deterministic dependency, not a server.
   assert.deepEqual(snapshot(), empty, 'all finished and committed');
 
   const longId = 'Q' + ':'.repeat(127);
@@ -89,7 +90,7 @@ try {
   assert.match(path.basename(longAttempt.file), /^~[a-f0-9]{64}\.json$/u);
   assert.deepEqual(snapshot().unknown_sends, [{ job: id, question_id: longId, state: 'prepared' }]);
   assert.equal(snapshot().safe_to_switch, false, 'a prepared long question blocks switching');
-  await send(longAttempt, { post: async () => ({ answered: true }) });
+  await send(longAttempt, { post: async envelope => ({ answered: true, request_id: id, question_id: longId, answer_receipt: answerReceiptProof(envelope) }) });
   assert.deepEqual(snapshot(), empty, 'a committed long question does not block an otherwise safe switch');
   const mismatchedName = journalPath(receiptsDir, id, 'Z' + ':'.repeat(127));
   fs.renameSync(longAttempt.file, mismatchedName);

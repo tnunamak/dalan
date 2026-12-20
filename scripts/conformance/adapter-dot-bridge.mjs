@@ -47,7 +47,8 @@ export const ERROR_MAP = [
   // 06f5e6c1 (W2b-17): an answer to a question whose grant is gone (lost lease or replaced grant) is the plain stale_question refusal.
   [/^This question is no longer open for answers\.$/, 'STALE_EPOCH'],
   [/^TERMINAL:/, 'TERMINAL'],
-  [/^revision_conflict$/, 'REVISION'],
+  // A typed owner problem keeps its code and appends the fixed detail (owner-http-problems.mjs).
+  [/^revision_conflict(?:: The requested revision is no longer current\.)?$/, 'REVISION'],
   [/^command_conflict$|^mutation_conflict$|^result_conflict$/, 'KEY_CONFLICT'],
   [/^binding_mismatch$/, 'BINDING'],
   [/^artifact_binding_mismatch$/, 'UNSEALED'],

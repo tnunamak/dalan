@@ -229,6 +229,8 @@
   "node --test src/worker-rewake.test.mjs src/batch-acquisition.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs": 1.4,
   "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs": 1.4,
   "node --test src/worker-run-cap.test.mjs": 0.5,
+  "node --test scripts/same-job-attempt-core.test.mjs": 0.3,
+  "node --test src/same-job-attempts.test.mjs": 3.2,
   "node --test src/worker-starvation.test.mjs": 0.5,
   "node scripts/acp-crash-points-e2e.mjs": 3.2,
   "node scripts/acp-e2e.mjs": 47.7,

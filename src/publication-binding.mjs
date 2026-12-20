@@ -39,6 +39,8 @@ export const PUBLICATION_SCAN_RULES_VERSION = 'dalan-publication-text-scan-v1';
 // reserve. It is not part of the ref hash: the ref names an intent, the binding says what the intent was read against.
 // `target` is the first read of the publication target under the publisher login (src/publication-target.mjs).
 export function buildPublicationBinding({ repo, baseRef, baseOid, target, policyRevision, baseAdvance, qualification, publisher, outgoingDigest, scanEpoch, outgoing }) {
+  if(![target?.repo_id,target?.owner_id].every(id=>Number.isSafeInteger(id)&&id>0))
+    throw Object.assign(new Error('Publication needs exact safe repository and owner IDs.'),{code:'namespace_unavailable'});
   const base = { repo_id: target.repo_id, owner_id: target.owner_id, ref: baseRef, oid: baseOid };
   return {
     schema: 'dalan.publication_binding.v1',

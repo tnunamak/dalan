@@ -40,7 +40,8 @@ try {
   assert.deepEqual(settled?.request_ids,['req_boot_settles']);
   const held=entries.filter(e=>e.kind==='worker_authority_revoked_held');
   assert.deepEqual(held.map(e=>[e.request_id,e.worker]),[['req_boot_held','gone']]);
-  assert.match(held[0].error,/fixture cancel refused/);
+  assert.equal(held[0].error,undefined,'the exception text stays out of the request log');
+  assert.equal(held[0].error_class,'settlement_unavailable');
 
   // The server still answers after the boot that met the bad row.
   assert.ok((await adapter.admin('GET','/get?id=req_boot_kept')).value||true);

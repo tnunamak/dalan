@@ -29,7 +29,8 @@ function fixture(t) {
 test('legacy worker and thread grants do not authorize an effect; read grants stay separate',async t=>{
   const {store,registry,dispatch,calls}=fixture(t);
   await assert.rejects(()=>dispatch(),denied);
-  assert.deepEqual([...registry.t3Threads('t3_thread_read',principal)],[thread]);
+  // Granted threads are keyed by the environment they were claimed in, so a grant never crosses T3 environments.
+  assert.deepEqual([...registry.t3Threads('t3_thread_read',principal)].map(([env,threads])=>[env,[...threads]]),[[environment,[thread]]]);
   store.db.prepare('INSERT OR REPLACE INTO tool_grants(tool,worker,granted_at,scope) VALUES (?,?,?,?)')
     .run(tool,'dot',store.stamp(),JSON.stringify({threads:[thread]}));
   await assert.rejects(()=>dispatch(),denied);

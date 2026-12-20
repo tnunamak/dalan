@@ -135,7 +135,7 @@ test('C2: artifact-bearing MCP finish retry survives real retention cleanup',asy
   const issuer=`http://127.0.0.1:${jwks.address().port}/realm`,audience='https://fixture.example';
   fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true});
   fs.writeFileSync(path.join(home,'.config/dot-bridge/oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`,{mode:0o600});
-  const data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(data,{recursive:true});
+  const data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(data,{recursive:true,mode:0o700});
   const store=new Store(path.join(data,'bridge.db'),{now:()=>Date.now()-15*86400000});t.after(()=>store.db.close());
   const id='req_artifact_retry',artifact='art_fixture_retention';
   const dir=path.join(workspaceRoot(home,env),'artifacts'),file=path.join(dir,artifact);

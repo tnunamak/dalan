@@ -10,7 +10,7 @@ import { createT3Destination, messageFor } from '../src/destinations/t3.mjs';
 import * as t3 from '../src/t3.mjs';
 import * as transport from '../src/t3-transport.mjs';
 // The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
-const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:(_key,outcome,options)=>outcome==='rejected'?{ok:true,rejectionSettled:true,retry:options.retry}:{ok:true}};
 
 const passed=[], failed=[];
 // Every row runs, so one failure does not hide the next.
@@ -49,13 +49,13 @@ await row('M-004: a worker summary with line breaks and an instruction arrives a
   assert.deepEqual(sends,[message]);
 });
 
-await row('M-077: a typed failure before dispatch is retried as pending, then ends uncertain at the bound',async()=>{
+await row('M-077: a typed failure before dispatch is retried as pending, then terminalizes only after the exact rejection at the bound',async()=>{
   const before=new transport.T3PreDispatchError('T3 auth session issue failed');
   assert.equal(before.code,'T3_PRE_DISPATCH');
   let {result}=await send({callT3:async()=>{ throw before; }});
   assert.deepEqual(result,{state:'pending',reason:'T3 failed before dispatch (attempt 1/8), will retry',sendStarted:true});
   ({result}=await send({callT3:async()=>{ throw before; },attempts:7}));
-  assert.deepEqual(result,{state:'uncertain',reason:'T3 failed before dispatch for 8 attempts',sendStarted:true});
+  assert.deepEqual(result,{state:'suppressed',reason:'T3 did not accept delivery; retry exhausted. The result remains in the inbox.',sendStarted:true});
   ({result}=await send({callT3:async()=>{ throw new Error('T3 closed before dispatch response'); }}));
   assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true},'an untyped failure may follow dispatch');
   // A child-reported code alone is not evidence for the stable-ID delivery path.

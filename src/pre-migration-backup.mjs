@@ -1,3 +1,4 @@
+import {witnessCopyFailure} from './witness-write-outcome.mjs';
 import { RECOVERY_CONFIG_MANIFEST_VERSION, recoveryConfigGeneration } from './service-recovery-custody.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -77,6 +78,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
   let dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}${tag}.bak`);
   for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}${tag}.bak`);
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
+  let witnessing=false;
   const witnesses=()=>witnessRoot??defaultWitnessRoot(filename,{adopt:true});
   try {
     const config_generation=recoveryConfigGeneration(configRoot,key);
@@ -89,10 +91,18 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw new Error('owner configuration changed during the snapshot');
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
+    witnessing=true;
     writeWitness(witnesses(), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
-    if(['witness_unavailable','owner_key_required','snapshot_publication_unconfirmed'].includes(error.code))
+    if(witnessing) {
+      const failure=witnessCopyFailure(error,dest,()=>fs.unlinkSync(dest));
+      failure.message+=' The database was not upgraded.';
+      throw failure;
+    }
+    if(error.code==='snapshot_publication_unconfirmed')
       throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded. Existing copies were kept; verify custody before using them.`),{code:error.code});
+    if (error.code!=='EEXIST') try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
+    if (error.code === 'witness_unavailable' || error.code === 'owner_key_required') throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`), { code: error.code });
     throw new Error(`pre_upgrade_backup_failed: could not copy the database (schema ${oldVersion}) to ${dest} before upgrading it, so it was not upgraded: ${error.message}. Free disk space in ${dir} or make it writable, then start again.`);
   } finally {
     discardScratch(scratch);

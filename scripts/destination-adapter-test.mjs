@@ -114,7 +114,7 @@ const items={
 const watchRow=(over={})=>baseRow({status:'claimed',watch:{state:'fired',notification_id:'evt_watch'},...over});
 
 // One scenario: rows[i] is what store.get returns on its i-th call (last repeats); inspect/quiet likewise per call.
-async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false,ackLedger=null}) {
+async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false,ackLedger=null,refusalSettlement=null}) {
   const seen={settled:[],claims:0,gets:0,order:[],inspects:[],quietCalls:0,quieted:[],held:[],notified:[],sends:[],sendOptions:[],logs:[],exits:[]};
   const pick=(list,i)=>list[Math.min(i,list.length-1)];
   const store={
@@ -126,7 +126,7 @@ async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:
   };
   const destination=createT3Destination({ w2Wake:{
     claimThread:(...args)=>{seen.claims++;return openT3Gate.claimThread(...args);},
-    settleThread:(_key,outcome,options)=>{seen.settled.push({outcome,options});return {ok:true};},
+    settleThread:(_key,outcome,options)=>{seen.settled.push({outcome,options});return outcome==='rejected'?refusalSettlement??{ok:true,retry:options.retry,rejectionSettled:true}:{ok:true};},
   }, store,ackLedger,
     inspectThread:async(t,e)=>{ const step=pick(inspect,seen.inspects.length); seen.inspects.push([t,e]); seen.order.push('inspect'); if(pauseOnSecondInspect&&seen.inspects.length===2) seen.pauseRaised=true; if(step instanceof Error) throw step; return step; },
     callT3:async(argv,input,options)=>{ seen.sends.push([argv,input]); seen.sendOptions.push(options); seen.order.push('send'); return send(argv,input); },
@@ -286,15 +286,15 @@ await row('watch on finished / superseded request → suppressed "request resolv
     assert.deepEqual(result,{state:'suppressed',reason:'request resolved',sendStarted:false}); assert.equal(seen.inspects.length,0); expectNoSend(seen);
   }
 });
-await row('dry run → delivered, t3_dry_run log with event ID and state, no inspect or send',async()=>{
+await row('dry run → preview (never delivered), t3_dry_run log with event ID and state, no inspect or send',async()=>{
   for(const kind of ['t3','blocker']) {
     const {result,seen}=await run({kind,dryRun:true});
-    assert.deepEqual(result,{state:'delivered',reason:'',sendStarted:false});
-    assert.deepEqual(seen.logs,[{kind:'t3_dry_run',event_id:items[kind].id,state:'delivered'}]);
+    assert.deepEqual(result,{state:'preview',reason:'T3 fixture dry run; nothing sent',sendStarted:false});
+    assert.deepEqual(seen.logs,[{kind:'t3_dry_run',event_id:items[kind].id,state:'preview'}]);
     assert.equal(seen.inspects.length,0); expectNoSend(seen);
   }
 });
-await row('dry run + crash hook → exit(72)',async()=>{ const {seen}=await run({dryRun:true,crash:true}); assert.deepEqual(seen.exits,[72]); });
+await row('dry run + crash hook → no exit: a preview sends nothing, so the after-send hook never fires',async()=>{ const {seen}=await run({dryRun:true,crash:true}); assert.deepEqual(seen.exits,[]); });
 await row('quiet after first inspect → quietDelivery + notify, pending, one inspect',async()=>{
   for(const reason of ['assignment delivery muted','protected T3 destination','delivery policy unavailable: boom']) {
     const {result,seen}=await run({quiet:[reason]});
@@ -352,7 +352,12 @@ await row('question wake sends through the stable-ID path; result wake does too;
   for(const [kind,stable] of [['blocker',true],['t3',true],['watch',false]]) {
     const {result,seen}=await run({kind,rows:[kind==='watch'?watchRow():baseRow(kind==='blocker'?{status:'claimed'}:{})]});
     assert.equal(result.state,'delivered');
-    if(stable) assert.deepEqual(seen.sendOptions[0],{resultDelivery:{threadId:thread,environmentId:environment,jobId:rid,effectId:items[kind].id}},kind);
+    if(stable) {
+      // The stable-ID path also carries the pre-send guard that can still refuse the frame.
+      const {transportOptions,...delivery}=seen.sendOptions[0].resultDelivery;
+      assert.equal(typeof transportOptions?.beforeSend,'function',kind);
+      assert.deepEqual({resultDelivery:delivery},{resultDelivery:{threadId:thread,environmentId:environment,jobId:rid,effectId:items[kind].id}},kind);
+    }
     else assert.equal(seen.sendOptions[0],undefined,kind);
   }
 });
@@ -528,10 +533,16 @@ await row('pre-accept auth rejection below max → pending, will retry',async()=
   assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
   assert.equal((await run({send:authError,attempts:1,maxRetry:3})).result.reason,'pre-accept auth rejection (attempt 2/3), will retry');
 });
-await row('pre-accept auth rejection at max → uncertain, persisted',async()=>{
+await row('checked pre-dispatch exhaustion suppresses with the durable rejection',async()=>{
   const {result}=await run({send:authError,attempts:7});
-  assert.deepEqual(result,{state:'uncertain',reason:'pre-accept auth rejection persisted for 8 attempts',sendStarted:true});
-  assert.equal((await run({send:authError,attempts:9})).result.reason,'pre-accept auth rejection persisted for 10 attempts');
+  assert.deepEqual(result,{state:'suppressed',reason:'T3 did not accept delivery; retry exhausted. The result remains in the inbox.',sendStarted:true});
+  assert.equal((await run({send:authError,attempts:9})).result.state,'suppressed');
+});
+await row('an unsuccessful rejection CAS or absent retry approval cannot schedule or close a send',async()=>{
+  for(const refusalSettlement of [{ok:false},{ok:true},{ok:true,retry:false}]) {
+    assert.deepEqual((await run({send:authError,refusalSettlement})).result,
+      {state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true});
+  }
 });
 await row('other send error → uncertain with a safe reason',async()=>{
   const {result,seen}=await run({send:async()=>{ throw new Error('T3 command timeout after 15000ms'); }});

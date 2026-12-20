@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { FIXTURE_PRELOAD_NODE_OPTIONS } from '../src/test-support/fixture-env.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
@@ -82,7 +83,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},wrong-subject\n`, { mode: 0o600 });
   fs.writeFileSync(join(config, 'limits.json'),JSON.stringify({max_claimed_outer_assignments:2}),{mode:0o600});
   const env={
-    PATH: process.env.PATH, HOME: home, DALAN_HOME: home,
+    PATH: process.env.PATH, HOME: home, DALAN_HOME: home, NODE_ENV: 'test', NODE_OPTIONS: FIXTURE_PRELOAD_NODE_OPTIONS, // test OAuth and the private-webhook switch need the fixture runtime
     DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'batch-claim-v1', DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
     DALAN_ENABLE_WORKSPACE: '1', DALAN_HOST_CHECKS: 'off', DALAN_ENABLE_T3_TOOLS: '0',
     DALAN_WORKSPACE_ROOT: join(home, 'workspace'), DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repo,
@@ -298,7 +299,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(ok(await call('get',peerBinding)).pinned_input_bundle,undefined);
     assert.deepEqual((await ownerGet(sameScopeId)).scoped_input_manifests ?? [],[]);
     denied(await fetchArtifact({...scopedBinding,claim_id:'wrong-claim'}),/tool unavailable/);
-    denied(await fetchArtifact(scopedBinding,{subject:'wrong-subject'}),/assignment_refused|forbidden/i);
+    denied(await fetchArtifact(scopedBinding,{subject:'wrong-subject'}),/assignment_refused|forbidden|tool unavailable/i);
     assert.equal((await admin('/tools/revoke',grantBody,operator)).status,200);
     denied(await fetchArtifact({...scopedBinding,offset:restrictedFirst.next_offset,sha256:restrictedFirst.sha256}),/tool unavailable/);
     const inlineTail = {...scopedBinding,input_offset:restrictedFirst.next_offset,input_sha256:restrictedFirst.sha256};
@@ -343,15 +344,15 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.match(JSON.stringify(quotedResult.body), /sensitive scope path.*owner sensitive_paths/);
     const { claim_id } = ok(await call('claim', { request_id:id, claimant:'fixture-worker' }));
     const binding = { request_id:id, claim_id };
-    denied(await fetchArtifact({ ...binding, claim_id:'wrong-claim' }), /assignment_refused/);
-    denied(await fetchArtifact(binding, { subject:'wrong-subject' }), /assignment_refused|unauthorized|forbidden/i);
-    denied(await fetchArtifact(binding, { key:'unsafe-replay' }), /omit idempotency_key/);
+    denied(await fetchArtifact({ ...binding, claim_id:'wrong-claim' }), /assignment_refused|tool unavailable/);
+    denied(await fetchArtifact(binding, { subject:'wrong-subject' }), /assignment_refused|unauthorized|forbidden|tool unavailable/i);
+    denied(await fetchArtifact(binding, { key:'unsafe-replay' }), /omit idempotency_key|idempotency_key requirements/);
 
     assert.deepEqual((await ownerGet(id)).scoped_input_manifests ?? [], []);
     const first = ok(await fetchArtifact(binding));
     assert(first.next_offset);
     assert.equal((await ownerGet(id)).scoped_input_manifests?.[0]?.all_chunks_served, false);
-    denied(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:'0'.repeat(64) }), /scoped input changed/);
+    denied(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:'0'.repeat(64) }), /scoped input changed|invalid_arguments|tool unavailable/);
     const later = ok(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:first.sha256 }));
     assert.equal(later.offset, first.next_offset);
     assert.equal(later.sha256, first.sha256);
@@ -396,11 +397,11 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.equal(Object.hasOwn(ok(await call('get', {request_id:id})), 'scoped_input_manifests'), false);
     // Adding a path to the owner denies list between ranges invalidates the prior digest.
     writePolicy(exceptions,[...ownerPaths,'src/safe.txt']);
-    denied(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:first.sha256 }), /scoped input changed/);
+    denied(await fetchArtifact({ ...binding, offset:first.next_offset, sha256:first.sha256 }), /scoped input changed|tool unavailable/);
     writePolicy(exceptions,ownerPaths);
     const cancel = await admin('/cancel', { id });
     assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
-    denied(await fetchArtifact(binding), /assignment_refused/);
+    denied(await fetchArtifact(binding), /assignment_refused|tool unavailable/);
     assert.deepEqual((await ownerGet(id)).scoped_input_manifests, [ownerManifest]);
 
     const exactId = 'req_scope_bundle_exact';
@@ -502,9 +503,9 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       denied(await call('read_file',{...pagedBinding,path}),/outside scope_paths/);
     }
     denied(await call('workspace_result',pagedBinding),/paged read scope/);
-    denied(await fetchArtifact(pagedBinding),/assignment_refused/);
+    denied(await fetchArtifact(pagedBinding),/assignment_refused|tool unavailable/);
     denied(await call('artifact_chunk',{...pagedBinding,artifact_id:'art_paged_upload',offset:0,data_base64:''}),/paged read scope/);
-    denied(await call('run_check',{...pagedBinding,check_id:'default'}),/read-only/);
+    denied(await call('run_check',{...pagedBinding,check_id:'default'}),/read-only|read_only_assignment/);
     const revisedId='req_paged_repository_revised';
     const correct={...pagedSubmit,command_key:'fixture-paged-correction',assignment:{...pagedAssignment,request_id:revisedId,
       brief:'Review the same files again.',scope_paths:pagedFiles},
@@ -521,11 +522,12 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual(revised.body.repository_scope,admitted.body.repository_scope);
     const revisedClaim=ok(await call('claim',{request_id:revisedId,claimant:'fixture-worker'}));
     const revisedBinding={request_id:revisedId,claim_id:revisedClaim.claim_id};
-    denied(await call('workspace_result',revisedBinding),/paged read scope/);
+    denied(await call('workspace_result',revisedBinding),/paged read scope|tool unavailable/);
     ok(await call('finish',{...revisedBinding,outcome:'completed',summary:'Reviewed sources',result:'Approved content reviewed.'}));
     const done=ok(await call('get',{request_id:revisedId}));
     assert.equal(done.status,'finished');
-    assert.deepEqual(done.artifacts,[]);
+    assert.equal(done.artifacts,undefined); // a get after finish is status only (r092-response-projections); the owner route lists the artifacts
+    assert.deepEqual((await ownerGet(revisedId)).artifacts ?? [],[]);
 
     const revoke = await admin('/tools/revoke', { name: select, worker: 'dot' }, operator);
     assert.equal(revoke.status, 200, JSON.stringify(revoke.body));

@@ -17,7 +17,7 @@ import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
-import { planConfigMigrations, applyConfigMigrations } from './config-migrations.mjs';
+import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
@@ -147,18 +147,22 @@ function copyTree(src, dst) {
     fs.chmodSync(dst, st.mode & 0o777);
   } else { fs.copyFileSync(src, dst); fs.chmodSync(dst, st.mode & 0o777); }
 }
-export function replaceTree(src, dst, { copy = copyTree } = {}) {
-  assertRestoreTreeClear(dst);
-  return withRestoreTreeNamespace(dst,()=>replaceTreeUnderNamespace(src,dst,copy));
+export function replaceTree(src, dst, { copy = copyTree, beforeAside, allowResidue = [], retainReplaced=false } = {}) {
+  assertRestoreTreeClear(dst,fs,{allow:allowResidue});
+  return withRestoreTreeNamespace(dst,()=>replaceTreeUnderNamespace(src,dst,copy,beforeAside,allowResidue,retainReplaced));
 }
-function replaceTreeUnderNamespace(src,dst,copy) {
-  assertRestoreTreeClear(dst);
+function replaceTreeUnderNamespace(src,dst,copy,beforeAside,allowResidue,retainReplaced) {
+  assertRestoreTreeClear(dst,fs,{allow:allowResidue});
   if (!present(src)) {
     const aside=dst+'.previous-'+randomUUID();
-    if(activateRestoredTree({destination:dst,aside,staging:null}))fs.rmSync(aside,{recursive:true,force:true});
+    if(activateRestoredTree({destination:dst,aside,staging:null})) {
+      if(retainReplaced)return aside;
+      fs.rmSync(aside,{recursive:true,force:true});
+    }
     return;
   }
   const staging = dst + '.restore-' + process.pid;
+  if(allowResidue.includes(path.basename(staging))) fs.rmSync(staging, { recursive: true, force: true }); // this process's own stale copy
   try {
     copy(src, staging);
   } catch (error) {
@@ -166,17 +170,23 @@ function replaceTreeUnderNamespace(src,dst,copy) {
     throw error;
   }
   const aside=dst+'.previous-'+randomUUID();
-  if(activateRestoredTree({destination:dst,aside,staging}))fs.rmSync(aside,{recursive:true,force:true});
+  const previous=fs.lstatSync(dst,{throwIfNoEntry:false});
+  if(previous) beforeAside?.(dst,aside,previous);
+  if(activateRestoredTree({destination:dst,aside,staging})) {
+    if(retainReplaced)return aside;
+    fs.rmSync(aside,{recursive:true,force:true});
+  }
 }
 const SNAPSHOT_ROOTS = ['.config', '.local'];
-function snapshotInventory(root, roots) {
+function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,excluded=null,leafRoots=false}={}) {
   const entries = [], buffer = Buffer.alloc(128 * 1024);
-  const visit = rel => {
-    const file = path.join(root, rel), stat = fs.lstatSync(file), mode = stat.mode & 0o777;
+  const visit = (rel,file) => {
+    if(rel===excluded)return;
+    const stat = fs.lstatSync(file), mode = stat.mode & 0o777;
     if (stat.isSymbolicLink()) { entries.push({ path: rel, type: 'link', target: fs.readlinkSync(file) }); return; }
     if (stat.isDirectory()) {
       entries.push({ path: rel, type: 'directory', mode });
-      for (const name of fs.readdirSync(file).sort()) visit(path.join(rel, name));
+      for (const name of fs.readdirSync(file).sort()) visit(path.join(rel, name), path.join(file, name));
       return;
     }
     if (!stat.isFile()) fail('transaction snapshot contains a non-regular entry');
@@ -195,10 +205,10 @@ function snapshotInventory(root, roots) {
       entries.push({ path: rel, type: 'file', mode, bytes, sha256: hash.digest('hex') });
     } finally { fs.closeSync(fd); }
   };
-  for (const item of SNAPSHOT_ROOTS) {
-    const info = fs.lstatSync(path.join(root, item), { throwIfNoEntry: false });
-    if (!!info !== roots[item] || (info && !info.isDirectory())) fail(`transaction snapshot root is missing or invalid: ${item}`);
-    if (info) visit(item);
+  for (const item of paths ? Object.keys(paths) : rootNames) {
+    const file=paths?.[item]??path.join(root,item), info=fs.lstatSync(file,{throwIfNoEntry:false});
+    if ((!leafRoots && !!info !== roots[item]) || (info && !leafRoots && !info.isDirectory())) fail(`transaction snapshot root is missing or invalid: ${item}`);
+    if (info) visit(item,file);
   }
   return entries;
 }
@@ -356,8 +366,18 @@ function readJournal(home) {
       !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed', 'forward_retaining'].includes(tx.phase)) fail('invalid interrupted update transaction');
   if (tx.unitFile !== (oldReceipt.unit && oldReceipt.platform !== 'darwin' ? unitPath(oldReceipt, home) : null) || !tx.oldCatalogs || typeof tx.oldCatalogs !== 'object') fail('update transaction control data is invalid');
   if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
+  if(Object.hasOwn(tx,'cleanup_confirmed')&&(tx.cleanup_confirmed!==true||tx.phase==='forward_retaining'))
+    throw restoreRecoveryRequired();
   if(tx.phase==='forward_retaining'&&(!KEPT_FORWARD.has(tx.forward_refusal)||typeof tx.candidate!=='string'||
       typeof tx.fence_release!=='string'||!tx.fence_release))throw restoreRecoveryRequired();
+  if(Object.hasOwn(tx,'rollback_retention')) {
+    const r=tx.rollback_retention;
+    if(tx.phase!=='switched'||tx.fence_release!==tx.oldVersion||!r||
+        typeof r.aside!=='string'||!/^\.config\.previous-[0-9a-f-]{36}$/.test(r.aside)||
+        !Array.isArray(r.identity)||r.identity.length!==2||!r.identity.every(value=>typeof value==='string'&&/^\d+$/.test(value))||
+        (r.selective!==null&&(typeof r.selective!=='string'||!/^[0-9a-f]{64}$/.test(r.selective))))
+      throw rollbackRetentionHold();
+  }
   return { file, tx };
 }
 // Going back to the saved state must not drop jobs, claims, results or other owner facts committed since the snapshot (docs/design/target-architecture-v3.md,
@@ -485,7 +505,7 @@ function refuseWitnessAtReplacedRoot(home, witness = witnessRootFor(home)) {
 // again as it was, the fence is left naming the release that was running, and the pending update is closed as a forward repair: the journal and the
 // saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
 function rollbackRefusal(home, tx) {
-  try { refuseRollbackPastNewRows(home, tx); refuseWitnessAtReplacedRoot(home); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
+  try { assertRollbackConfig(home,tx); refuseRollbackPastNewRows(home, tx); refuseWitnessAtReplacedRoot(home); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
 }
 // What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
 // answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
@@ -499,18 +519,197 @@ async function serviceStateSentence(probe, home, running, { control, restartIfDo
 // A refused rollback leaves the candidate selected, so the install receipt must name it, exactly as a commit does: the next update expects the running
 // release to match `receipt.repo`, and the unit file the switch rewrote must match the recorded managed entries. The live service-catalog.json names the
 // candidate too and is removed. Returns a sentence when the receipt could not be moved forward; the refusal stands either way.
-function adoptCandidate(home, tx) {
+function configInventory(dir, excluded=null) {
+  const name=path.basename(dir);
+  if(!present(dir))return [];
+  const rows=snapshotInventory(path.dirname(dir),{[name]:true},null,{rootNames:[name],excluded:excluded?path.join(name,excluded):null});
+  return rows.filter(x=>x.path!==name).map(x=>({...x,path:path.relative(name,x.path)}));
+}
+export function configWriterPostimage(text,mode=0o600) {
+  return {bytes:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex'),mode};
+}
+function recordConfigPostimage(home,tx,rel,text) {
+  const next={...tx.config_postimages,[rel]:configWriterPostimage(text)};
+  atomic(path.join(home,'update-transaction.json'),JSON.stringify({...tx,config_postimages:next}));
+  // Publication must have returned successfully before this map is authoritative.
+  tx.config_postimages=next;
+}
+function matchesConfigPostimage(entry,post) {
+  return entry?.type==='file'&&!!post&&entry.bytes===post.bytes&&entry.sha256===post.sha256&&entry.mode===post.mode;
+}
+export function changedRollbackConfig(saved,displaced,postimages={}) {
+  const before=new Map(saved.map(row=>[row.path,row]));
+  return displaced.filter(row=>row.type!=='directory'&&canonical(before.get(row.path))!==canonical(row)&&
+    !matchesConfigPostimage(row,Object.hasOwn(postimages,row.path)?postimages[row.path]:null));
+}
+function verifiedConfigLeaf(base,rel) {
+  for(const directory of [base,path.join(base,path.dirname(rel))]) {
+    const entry=present(directory);
+    if(!entry)return undefined;
+    if(!entry.isDirectory()||entry.isSymbolicLink())throw new Error('configuration directory is not verified');
+  }
+  // Use the checked snapshot reader without walking the rest of the config tree.
+  const rows=snapshotInventory(base,{[rel]:true},null,{rootNames:[rel],leafRoots:true});
+  return rows[0];
+}
+function copyChangedConfigFile(source,dst,mode) {
+  const src=fs.openSync(source,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
   try {
-    if (!tx.candidate) return '';
-    const { file, value } = readReceipt(home);
-    const version = JSON.parse(fs.readFileSync(path.join(tx.candidate, 'package.json'), 'utf8')).version;
-    value.repo = tx.candidate; value.version = version;
-    if (tx.candidate_integrity) value.release_integrity = tx.candidate_integrity; else delete value.release_integrity;
-    recordManifest(value, tx.unitFile, home);
-    atomic(file, JSON.stringify(value));
-    fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
-    return '';
-  } catch (error) { return ` The install record could not be moved to the release selected now (${String(error.message).slice(0, 200)}); run \`dalan service install\` again before the next update.`; }
+    const original=fs.fstatSync(src);
+    if(!original.isFile())throw new Error('configuration source is not regular');
+    const fd=fs.openSync(dst,'wx',mode);
+    try {
+      fs.fchmodSync(fd,mode);
+      let offset=0;
+      const buffer=Buffer.alloc(128*1024);
+      while(offset<original.size) {
+        const n=fs.readSync(src,buffer,0,Math.min(buffer.length,original.size-offset),offset);
+        if(n<=0)throw new Error('configuration source changed during copy');
+        for(let at=0;at<n;) {
+          const written=fs.writeSync(fd,buffer,at,n-at);
+          if(written<=0)throw new Error('configuration copy made no progress');
+          at+=written;
+        }
+        offset+=n;
+      }
+      const actual=fs.fstatSync(src);
+      if(actual.size!==offset||actual.mtimeMs!==original.mtimeMs||actual.ctimeMs!==original.ctimeMs)
+        throw new Error('configuration source changed during copy');
+    } finally {fs.closeSync(fd);}
+  } finally {fs.closeSync(src);}
+}
+
+function rollbackRetentionHold(cause) {
+  const error=restoreRecoveryRequired(cause);
+  error.message='restore_recovery_required: Rollback configuration retention is not confirmed. Leave the active update journal and all displaced and fallback copies unchanged; retry service recovery after correcting the storage problem.';
+  return error;
+}
+function rollbackConfigIdentity(file) {
+  const st=fs.lstatSync(file,{bigint:true});
+  if(!st.isDirectory())throw rollbackRetentionHold();
+  return [String(st.dev),String(st.ino)];
+}
+function rollbackConfigDigest(rows) {
+  return createHash('sha256').update(canonical(rows)).digest('hex');
+}
+function preserveRollbackConfig(home,tx,aside,witness) {
+  if(!aside)return null;
+  const base=path.join(home,'.config'), relative=path.relative(canonicalPath(base),canonicalPath(witness));
+  const excluded=relative&&!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative)?relative:null;
+  try {
+    let displaced, changed;
+    try { displaced=configInventory(aside,excluded); changed=changedRollbackConfig(configInventory(path.join(tx.snapshot,'.config'),excluded),displaced,tx.config_postimages); }
+    catch { changed=null; }
+    if(changed?.length===0&&canonical(displaced)===canonical(configInventory(aside,excluded))) {
+      fs.rmSync(aside,{recursive:true,force:true});return null;
+    }
+    const identity=rollbackConfigIdentity(aside);
+    const selective=changed?.length&&changed.every(row=>row.type==='file')?rollbackConfigDigest(changed):null;
+    const retaining={...tx,fence_release:tx.oldVersion,rollback_retention:{aside:path.basename(aside),identity,selective,excluded}};
+    // The archive locates the fallback by this journal inode. This is the only
+    // write to its contents, and it precedes the first archive link.
+    atomic(path.join(home,'update-transaction.json'),JSON.stringify(retaining));
+    return finishRollbackConfigRetention(home,retaining,{changed,displaced});
+  } catch(error) { throw rollbackRetentionHold(error); }
+}
+
+function finishRollbackConfigRetention(home,tx,initial=null) {
+  const {aside:name,identity,selective,excluded}=tx.rollback_retention;
+  const aside=path.join(home,name);
+  let noticePath;
+  const outputDigest=output=>rollbackConfigDigest(configInventory(output).filter(row=>row.type!=='directory'));
+  try {
+    const kept=archiveQualifiedUpdateFallback(home,tx,({kept,syncTree,syncDirectory})=>{
+      const output=path.join(kept,'changed-config'), fallback=path.join(kept,'changed-config.replaced');
+      const exact=file=>canonical(rollbackConfigIdentity(file))===canonical(identity);
+      if(present(fallback)) {
+        if(present(aside)||!exact(fallback))throw rollbackRetentionHold();
+        syncTree(fallback);syncDirectory(kept);syncDirectory(home);
+        noticePath=fallback;return;
+      }
+      if(!present(aside)) {
+        // A previous invocation could delete the duplicate only after the
+        // complete, inventoried selective copy and archive were confirmed.
+        if(!selective||outputDigest(output)!==selective)throw rollbackRetentionHold();
+        syncTree(output);syncDirectory(kept);noticePath=output;return;
+      }
+      if(!exact(aside))throw rollbackRetentionHold();
+      if(initial&&selective)try {
+        fs.mkdirSync(output,{mode:0o700});
+        for(const row of initial.changed) {
+          const source=path.join(aside,row.path), dst=path.join(output,row.path);
+          privateDir(path.dirname(dst));copyChangedConfigFile(source,dst,row.mode);
+        }
+        if(outputDigest(output)!==selective)throw rollbackRetentionHold();
+        syncTree(output);syncDirectory(kept);
+        if(canonical(initial.displaced)!==canonical(configInventory(aside,excluded)))throw rollbackRetentionHold();
+        noticePath=output;return;
+      } catch { /* The exact original remains the source of truth. */ }
+      fs.renameSync(aside,fallback);
+      syncTree(fallback);syncDirectory(kept);syncDirectory(home);
+      noticePath=fallback;
+    },{retireJournal:false});
+    if(present(aside)) {
+      if(!initial||canonical(rollbackConfigIdentity(aside))!==canonical(identity)||
+          canonical(initial.displaced)!==canonical(configInventory(aside,excluded)))throw rollbackRetentionHold();
+      const retired=path.join(kept,'changed-config.original-retirement');
+      if(present(retired))throw rollbackRetentionHold();
+      fs.renameSync(aside,retired);
+      // Original retirement takes place only after confirming the durable
+      // selective copy; a crash leaves a duplicate inside the kept directory
+      // rather than a sibling that would block future namespace recovery.
+      try {fs.rmSync(retired,{recursive:true,force:true});}catch { /* Only a redundant copy remains. */ }
+    }
+    // Separate success here from retiring the journal in the existing caller.
+    // A crash before retirement can re-prove the same archived material.
+    const dir=fs.openSync(home,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+    try {fs.fsyncSync(dir);}finally{fs.closeSync(dir);}
+    return `Configuration files changed during the update were kept in ${noticePath}; compare them with the restored files.`;
+  } catch(error) {throw rollbackRetentionHold(error);}
+}
+
+export function adoptCandidate(home, tx, {
+  io=fs, leaf=verifiedConfigLeaf, receiptFor=readReceipt, saveManifest=recordManifest,
+  savePostimage=recordConfigPostimage, writeAtomic=atomic, exists=present,
+}={}) {
+  if(!tx.candidate)return '';
+  const receipt=path.join('dot-bridge','service-install.json');
+  const catalog=path.join('dot-bridge','service-catalog.json');
+  const root=path.join(home,'.config');
+  const saved=path.join(tx.snapshot,'.config');
+  const unchanged=[];
+  try {
+    const before=leaf(saved,receipt), current=leaf(root,receipt);
+    if(!matchesConfigPostimage(current,tx.config_postimages?.[receipt])&&!matchesConfigPostimage(current,before))
+      throw new Error('receipt not an observed updater or pre-update revision');
+    const {file,value}=receiptFor(home);
+    const version=JSON.parse(io.readFileSync(path.join(tx.candidate,'package.json'),'utf8')).version;
+    const alreadyAdopted=matchesConfigPostimage(current,tx.config_postimages?.[receipt])&&
+      value.repo===tx.candidate&&value.version===version&&
+      canonical(value.release_integrity)===canonical(tx.candidate_integrity||undefined);
+    if(!alreadyAdopted) {
+      // A retained backup is joined to this journal by inode, not by JSON.
+      // Once retention has linked the journal, never replace that locator.
+      const journal=io.lstatSync(path.join(home,'update-transaction.json'));
+      if(journal.nlink!==1||!exists(path.dirname(tx.snapshot)))throw new Error('receipt adoption is not confirmed before fallback retention');
+      value.repo=tx.candidate;
+      value.version=version;
+      if(tx.candidate_integrity)value.release_integrity=tx.candidate_integrity;else delete value.release_integrity;
+      saveManifest(value,tx.unitFile,home);
+      const text=JSON.stringify(value);
+      savePostimage(home,tx,receipt,text);
+      if(canonical(leaf(root,receipt))!==canonical(current))throw new Error('receipt changed during adoption');
+      writeAtomic(file,text);
+    }
+  } catch { unchanged.push('service-install.json'); }
+  try {
+    const current=leaf(root,catalog);
+    if(current) {
+      if(matchesConfigPostimage(current,tx.config_postimages?.[catalog]))io.rmSync(path.join(root,catalog),{force:true});
+      else unchanged.push('service-catalog.json');
+    }
+  } catch { unchanged.push('service-catalog.json'); }
+  return unchanged.length ? ` Dalan did not confirm updating ${unchanged.join(' and ')}; run \`dalan service install\` again before the next update.` : '';
 }
 function keepForward(home,tx,refusal,state='') {
   const active=readJournal(home);
@@ -541,13 +740,66 @@ function finishForwardRetention(home,tx,refusal,state='') {
   refusal.kept=kept;
   return refusal;
 }
+const configAsideRecord = tx => path.join(path.dirname(tx.snapshot),'config-rollback-aside.json');
+const asideFingerprint = (home,dir) => createHash('sha256')
+  .update(JSON.stringify(snapshotInventory(home,{'.config':true},{'.config':dir}))).digest('hex');
+// Persist the exact tree we are about to move. An absent live directory
+// alone does not prove that rollback moved it, nor which aside is ours.
+function rememberConfigAside(home,tx,live,aside,stat) {
+  assertConfigRollbackImages({home,snapshot:tx.snapshot,fromVersion:tx.oldVersion,toVersion:tx.config_migration_target});
+  const child=path.basename(defaultPath(home,'.config/dot-bridge'));
+  const fingerprint=asideFingerprint(home,live);
+  atomic(configAsideRecord(tx),JSON.stringify({name:path.basename(aside),child,dev:stat.dev,ino:stat.ino,fingerprint}));
+}
+function interruptedConfigDir(home,tx) {
+  if(fs.lstatSync(path.join(home,'.config'),{throwIfNoEntry:false}))return undefined;
+  const record=configAsideRecord(tx), marker=fs.lstatSync(record,{throwIfNoEntry:false});
+  if(!marker)return undefined; // Old journals cannot prove that an arbitrary aside belongs to them.
+  const stale=()=>Object.assign(new Error('Interrupted config rollback cannot verify the parked configuration. It was left intact.'),{code:'config_migration_stale'});
+  try {
+    if(!marker.isFile()||(marker.mode&0o777)!==0o600||marker.size>4096)throw stale();
+    const {name,child,dev,ino,fingerprint}=JSON.parse(fs.readFileSync(record,'utf8'));
+    if(!/^\.config\.previous-[a-f0-9-]{36}$/.test(name)||!['dalan','dot-bridge'].includes(child))throw stale();
+    const aside=path.join(home,name), stat=fs.lstatSync(aside);
+    if(!stat.isDirectory()||stat.dev!==dev||stat.ino!==ino||asideFingerprint(home,aside)!==fingerprint)throw stale();
+    // Use only for comparison; the parked tree remains untouched, even on successful recovery.
+    return path.join(aside,child);
+  } catch { throw stale(); }
+}
+const stableConfigVersion=version=>typeof version==='string'&&/^\d+\.\d+\.\d+$/.test(version);
+function assertRollbackConfig(home,tx) {
+  let target=tx.config_migration_target;
+  // Old journals did not name the crossing. Prefer the exact candidate or its
+  // preserved fence; if neither is available, check all known guarded images.
+  // The fallback is a config comparison ceiling, never a release selector.
+  if(!stableConfigVersion(target)&&tx.candidate)try {
+    target=JSON.parse(fs.readFileSync(path.join(tx.candidate,'package.json'),'utf8')).version;
+  }catch {}
+  if(!stableConfigVersion(target)&&tx.fence_release!==tx.oldVersion)target=tx.fence_release;
+  if(!stableConfigVersion(target))target=CONFIG_MIGRATIONS.map(m=>m.to).sort(compareVersions).at(-1);
+  if(target)assertConfigRollbackImages({home,snapshot:tx.snapshot,fromVersion:tx.oldVersion,toVersion:target,liveConfigDir:interruptedConfigDir(home,tx)});
+  return target;
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
+  // Infer a legacy config target from the prior candidate/fence before switching
+  // the fence. Persist both decisions together, before selecting the old release.
+  const target=assertRollbackConfig(home,tx);
+  const inferred=!tx.config_migration_target&&stableConfigVersion(target)&&
+    planConfigMigrations({home:tx.snapshot,fromVersion:tx.oldVersion,toVersion:target}).length;
   refuseRollbackPastNewRows(home, tx);
-  for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item));
+  // An interrupted config rollback's own verified aside is the one parked tree this recovery may proceed past.
+  const parkedConfig=interruptedConfigDir(home,tx), allowConfigResidue=parkedConfig?[path.basename(path.dirname(parkedConfig)),'.config.restore-'+process.pid]:[];
+  for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item),fs,{allow:item==='.config'?allowConfigResidue:[]});
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
+  const rollback={...tx,fence_release:tx.oldVersion,...(inferred?{config_migration_target:target}:{})};
+  atomic(path.join(home,'update-transaction.json'),JSON.stringify(rollback));
+  Object.assign(tx,rollback);
+  // The fence now names the old release. Look again after it is down: a database that turned unreadable or newer
+  // between the first look and the fence is refused here, before any file is replaced, and closes as a forward repair.
+  refuseRollbackPastNewRows(home, tx);
   select(home, tx.oldRepo);
   try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
   catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
@@ -558,25 +810,49 @@ function restoreFiles(home, tx) {
   // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
   const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
   if (keep && !leftover) fs.renameSync(witness, parked);
-  try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
+  let displacedConfig;
+  try {
+    displacedConfig=replaceTree(path.join(tx.snapshot,'.config'),path.join(home,'.config'),
+      {allowResidue:allowConfigResidue,retainReplaced:true,...(tx.config_migration_target?{beforeAside:(live,aside,stat)=>rememberConfigAside(home,tx,live,aside,stat)}:{})});
+    replaceTree(path.join(tx.snapshot,'.local'),path.join(home,'.local'));
+  }
   finally {
     if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
   }
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
+  return preserveRollbackConfig(home,tx,displacedConfig,witness);
 }
-function discardJournal(home, tx) {
-  fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
-  fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
+function discardJournal(home, tx, { warnOnFallbackRemoval = false } = {}) {
+  const journal = path.join(home, 'update-transaction.json');
+  // Commit the decision before destroying its fallback. A restart with this
+  // journal may finish cleanup, but must never replay a restore from the
+  // partially removed snapshot. Only call after the selected state is safe.
+  if (!tx.cleanup_confirmed) atomic(journal, JSON.stringify({ ...tx, cleanup_confirmed: true }));
+  try {
+    fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
+  } catch (error) {
+    if (!warnOnFallbackRemoval) throw error;
+    // The decision is already confirmed; retain its journal so the next
+    // managed start can retry removal, not replay recovery.
+    return 'Update fallback cleanup did not finish. The selected release can start; a later start will retry cleanup.';
+  }
+  const dir=fs.openSync(home,'r');
+  try {
+    fs.fsyncSync(dir); // The fallback must stay gone before the journal can disappear.
+    fs.rmSync(journal, { force: true });
+    fs.fsyncSync(dir);
+  } finally { fs.closeSync(dir); }
 }
 // A committed update whose retention gate did not complete keeps its fallback outside the
 // one writable transaction slot. The next update cannot overwrite it and this is not a restore.
 export function archiveCommittedUpdateFallback(home) {
   const journal=readJournal(home);
-  if(journal?.tx.phase!=='committed')throw restoreRecoveryRequired();
+  if(journal?.tx.phase!=='committed'||journal.tx.cleanup_confirmed)throw restoreRecoveryRequired();
   return archiveQualifiedUpdateFallback(home,journal.tx);
 }
-function archiveQualifiedUpdateFallback(home,tx) {
+function archiveQualifiedUpdateFallback(home,tx,retainExtra,options={}) {
   return retainUpdateFallback(home,{
+    ...options,retainExtra,
     name:()=>{
       const suffix=new Date().toISOString().replace(/[-:.]/g,'').slice(0,15);
       for(let n=process.pid;;n++){
@@ -588,7 +864,15 @@ function archiveQualifiedUpdateFallback(home,tx) {
   });
 }
 
-function restoreFromJournal(home, tx) {
+function restoreFromJournal(home, tx, { automatic = false } = {}) {
+  const cleanup = { warnOnFallbackRemoval: automatic && (tx.cleanup_confirmed === true || tx.phase === 'committed') };
+  if (tx.cleanup_confirmed) return discardJournal(home, tx, cleanup) ?? null;
+  if(tx.rollback_retention) {
+    const notice=finishRollbackConfigRetention(home,tx);
+    discardJournal(home,tx);
+    console.error(notice);
+    return null;
+  }
   if(tx.phase==='forward_retaining') {
     const refusal=Object.assign(new Error('Rollback was refused; the selected release was preserved.'),{code:tx.forward_refusal});
     return {forward:finishForwardRetention(home,tx,refusal)};
@@ -598,16 +882,14 @@ function restoreFromJournal(home, tx) {
       const kept=archiveCommittedUpdateFallback(home);
       return kept?'Retention was not confirmed; transaction fallback kept at '+kept:null;
     }
-    fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
-    try { fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true }); }
-    catch { return 'backup cleanup failed after recovering a committed update'; }
-    return null;
+    return discardJournal(home, tx, cleanup) ?? null;
   }
   if (tx.phase === 'switched') {
     validateSnapshot(tx);
     const refusal = rollbackRefusal(home, tx);
     if (refusal) return { forward: keepForward(home, tx, refusal, 'The service starts on the release selected now.') };
-    restoreFiles(home, tx);
+    const notice=restoreFiles(home, tx);
+    if(notice)console.error(notice);
   }
   discardJournal(home, tx);
 }
@@ -624,11 +906,11 @@ export function recoverService({ home, automatic = false }) {
     const hasJournal=!!present(journalFile);
     let candidate;
     if(hasJournal)try { candidate=readJournal(home); } catch { /* preserve normal validation and automatic retry accounting */ }
-    if(candidate?.tx.phase==='switched')assertRollbackDataCovered(home,candidate.tx);
+    if(candidate?.tx.phase==='switched'&&!candidate.tx.rollback_retention&&!candidate.tx.cleanup_confirmed)assertRollbackDataCovered(home,candidate.tx);
     // Writing the attempt marker would recreate the active path after a
     // custody move and obscure the exact retained-name restart proof.
-    const archiveOnly=candidate?.tx.phase==='forward_retaining'||candidate?.tx.phase==='committed'&&Object.hasOwn(candidate.tx,'backup_migration');
-    if(automatic&&hasJournal&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
+    const archiveOnly=candidate?.tx.rollback_retention||candidate?.tx.phase==='forward_retaining'||candidate?.tx.phase==='committed'&&Object.hasOwn(candidate.tx,'backup_migration');
+    if(automatic&&hasJournal&&!candidate?.tx.cleanup_confirmed&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
     removeStaleSavedReads(home);
     if(!hasJournal) {
       if(activeFallbackHoldsData(home))throw restoreRecoveryRequired();
@@ -636,7 +918,7 @@ export function recoverService({ home, automatic = false }) {
     }
     const journal=readJournal(home);
     if (!journal) return { outcome:'nothing_pending' };
-    const warning = restoreFromJournal(home, journal.tx);
+    const warning = restoreFromJournal(home, journal.tx, { automatic });
     if (warning?.forward) return { outcome: 'rolled_forward', code: warning.forward.code, message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } catch (error) {
@@ -672,6 +954,15 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     return;
   }
   const { tx } = journal, oldReceipt = tx.oldReceipt;
+  if (tx.cleanup_confirmed) return restoreFromJournal(home, tx);
+  if(tx.rollback_retention) {
+    const notice=finishRollbackConfigRetention(home,tx);
+    await control(oldReceipt,'daemon-reload');await control(oldReceipt,'restart');
+    const live=await probeReady(probe,home,{...oldReceipt,repo:tx.oldRepo},healthTimeoutMs);
+    if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
+    outcome.receipt=rollbackReceipt({home,repo:tx.oldRepo,receipt:oldReceipt,live,databaseRestored:true});
+    discardJournal(home,tx);return notice;
+  }
   if(tx.phase==='forward_retaining')return restoreFromJournal(home,tx).forward.message;
   if (tx.phase === 'committed') return restoreFromJournal(home, tx);
   if (tx.phase === 'prepared') {
@@ -696,9 +987,8 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
       outcome.receipt.refusal = { code: forward.code, message: forward.message, kept: forward.kept };
       return forward.message;
     }
-    // The old release is about to serve again: the fence must name it before it starts.
-    atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
-    try { restoreFiles(home, tx); }
+    let configNotice;
+    try { configNotice=restoreFiles(home, tx); }
     catch (error) {
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
       throw error;
@@ -707,6 +997,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
     outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: true });
+    if(configNotice){discardJournal(home,tx);return configNotice;}
   }
   discardJournal(home, tx);
 }
@@ -1032,11 +1323,15 @@ export async function updateService({ home, check = false, yes = false, retry = 
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
       if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
-      tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+      tx.phase = 'switched'; tx.fence_release = r.version;
+      if(configPlan.length) tx.config_migration_target = r.version;
+      atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       // The old service has stopped and the saved copy holds the files as they were, so a rollback puts them back too.
       let configMigrations = [];
-      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now() }); phase = 'switch'; }
-      atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
+      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now(), updateLockHeld:true, expectedHome:tx.snapshot }); phase = 'switch'; }
+      const catalogText=JSON.stringify({ version:r.version,catalogs:tested.catalogs });
+      recordConfigPostimage(home,tx,path.join('dot-bridge','service-catalog.json'),catalogText);
+      atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'),catalogText);
       select(home, candidate);
       // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
       // without touching unrelated harness settings. Do not move the final update commit before health verification.
@@ -1053,7 +1348,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
       recordManifest(receipt, unitFile, home);
       receipt.storage_observation = storageObservationRecord(storage); // storage_class is the owner's declaration; only install writes it
-      atomic(receiptFile, JSON.stringify(receipt));
+      const receiptText=JSON.stringify(receipt);
+      recordConfigPostimage(home,tx,path.join('dot-bridge','service-install.json'),receiptText);
+      atomic(receiptFile,receiptText);
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
       const committedTx = { ...tx, phase: 'committed' };
       try { atomic(path.join(home, 'update-transaction.json'), JSON.stringify(committedTx)); }
@@ -1085,13 +1382,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
           result.backup_retention=backupRetention;
           cleanupWarnings.push(...(backupRetention.warnings??[]));
         }
-        fs.rmSync(path.join(home,'update-transaction.json'),{force:true});
-        fs.rmSync(txDir,{recursive:true,force:true});
+        discardJournal(home, committedTx);
       } catch(error) {
         result.backup_retention_code=error.code??'update_backup_retention_unavailable';
         cleanupWarnings.push('Post-update backup cleanup was not confirmed: '+error.message+'.');
         try {
-          if(fs.existsSync(path.join(home,'update-transaction.json'))) {
+          const pendingCleanup=readJournal(home)?.tx;
+          if(pendingCleanup&&!pendingCleanup.cleanup_confirmed) {
             const kept=archiveCommittedUpdateFallback(home);
             if(kept){result.kept=kept;cleanupWarnings.push('The transaction fallback is kept in '+kept+'.');}
           }
@@ -1118,7 +1415,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
-      let rollbackError, databaseRestored = false, readback, restoreNote;
+      let rollbackError, databaseRestored = false, readback, restoreNote, configNotice;
       try {
         if (tx.phase === 'switched') {
           assertRollbackDataCovered(home,tx);
@@ -1135,11 +1432,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
             throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
           }
         }
-        // The old release is about to serve again: the fence must name it before it starts.
-        if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
-          try { restoreFiles(home, tx); }
+          try { configNotice=restoreFiles(home, tx); }
           catch (restoreError) {
             // The live database became unreadable or newer after the refusal checks above: restoreFiles refuses before
             // touching anything, so this is the same forward repair as a refusal there, not a failed rollback. The fence
@@ -1160,19 +1455,20 @@ export async function updateService({ home, check = false, yes = false, retry = 
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
         readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
-        fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
+        discardJournal(home, { ...tx, fence_release: oldVersion });
       } catch (e) { rollbackError = e; }
       if (rollbackError) {
         if([uncoveredDataCode,'restore_recovery_required',UPDATE_CLEANUP_UNCONFIRMED].includes(rollbackError.code)) {
           rollbackError.rollback_receipt=rollbackReceipt({home,repo:oldRepo,receipt,live:readback,databaseRestored,drain,restoreNote});
           throw rollbackError;
         }
-        const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`);
+        const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}${configNotice?' '+configNotice:''}`);
         // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
         if (KEPT_FORWARD.has(rollbackError.code) && rollbackError.kept) Object.assign(e, { updateOutcome: rollbackError.code, detail: rollbackError.message, kept: rollbackError.kept });
         else e.updateOutcome = 'rollback_failed';
         e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e;
       }
+      if(configNotice)error.message+=' '+configNotice;
       error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
       error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote });
       throw error;
@@ -1253,6 +1549,10 @@ function pendingUpdateStatus(home, receipt) {
   return { ...pending, updater_running: running, ...(held ? { recovery_held: true } : {}), remedy };
 }
 function keptRemedy(home, kept) {
+  for(const retained of ['changed-config.replaced','changed-config']) {
+    const dir=path.join(kept,retained);
+    if(present(dir)?.isDirectory())return `Configuration files changed during the update were kept in ${dir}; compare them with the restored files.`;
+  }
   const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));
   try {
     const savedJournal=path.join(kept,'update-transaction.json');

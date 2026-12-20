@@ -34,7 +34,7 @@ export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRec
   if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
   const held = automaticRecoveryHeld(home, text);
   const open = held || journal.phase !== 'prepared' && journal.phase !== 'committed';
-  if (!held && (journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
+  if (!held && (journal.phase === 'prepared' || journal.phase === 'switched' || journal.cleanup_confirmed === true) && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
   return open;
 }
 
@@ -51,7 +51,9 @@ function recoverable(home, journal) {
     !!journal.oldCatalogs && typeof journal.oldCatalogs === 'object' &&
     typeof journal.snapshot === 'string' && path.join(real(path.dirname(journal.snapshot)), path.basename(journal.snapshot)) === path.join(own, 'update-backup', 'snapshot') &&
     // Undoing a switch needs the complete saved copy; without it recovery refuses, and a restart would only repeat the refusal.
-    (journal.phase !== 'switched' || fs.existsSync(path.join(journal.snapshot, '.snapshot-complete.json')));
+    (journal.phase !== 'switched' || journal.cleanup_confirmed === true || fs.existsSync(path.join(journal.snapshot, '.snapshot-complete.json')) ||
+      (typeof journal.keep_forward?.name==='string'&&KEPT.test(journal.keep_forward.name)&&
+        fs.existsSync(path.join(own,journal.keep_forward.name,'update-backup','snapshot','.snapshot-complete.json'))));
 }
 
 // Probing the lock opens a small SQLite file, so a home is probed at most this often.
@@ -65,9 +67,11 @@ function handOnIfAbandoned(home, onAbandoned, now) {
   try { release = acquireUpdateLock(home); } catch { return; } // a running updater, or a lock that cannot be judged: leave it
   // Holding the lock: no updater can start, and one that finished just now has removed or settled its journal.
   try {
-    let phase, text, mtime;
-    try { const file = path.join(home, JOURNAL); text = fs.readFileSync(file, 'utf8'); mtime = fs.statSync(file).mtimeMs; phase = JSON.parse(text)?.phase; } catch { return; }
-    if ((phase === 'prepared' || phase === 'switched') && markRecoveryAttempt(home, text, mtime)) onAbandoned(home, phase);
+    let journal, text, mtime;
+    try { const file = path.join(home, JOURNAL); text = fs.readFileSync(file, 'utf8'); mtime = fs.statSync(file).mtimeMs; journal = JSON.parse(text); } catch { return; }
+    const phase=journal?.phase;
+    const cleanup=phase==='committed'&&journal.cleanup_confirmed===true;
+    if ((phase==='prepared'||phase==='switched'||cleanup) && recoverable(home,journal) && markRecoveryAttempt(home,text,mtime)) onAbandoned(home,phase);
   } finally { release(); }
 }
 // Recovery is handed over once per journal. `recoverable` only checks what it can see before the work starts, so a later refusal

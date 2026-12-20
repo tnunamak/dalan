@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Hosted workers at their lane cap: silence expiry (worker_claim_silence_ms), fair requeue (fair_requeue), the repeat-expiry stop
-// (max_claim_expiries_per_job), the retired adaptive_lanes refusal and the logged request path of a failed file read. Store level, injected clock.
+// (max_claim_expiries_per_job), the retired adaptive_lanes refusal and the diagnostic class of a failed file read. Store level, injected clock.
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {mkdtempSync,writeFileSync,chmodSync,rmSync} from 'node:fs';
@@ -49,7 +49,7 @@ try {
     assert.equal(s.recordSuccessfulClaimWork('worked',worked.claim_id,SUBJECT,W),true,'fixture records successful work');
     at(8.9);assert.deepEqual(s.sweepStaleLeases(),[],'inside the silence limit nothing expires');
     at(9);
-    assert.deepEqual(s.sweepStaleLeases(),['quiet','polled'],'quiet and get-only claims expire; the worked claim stays');
+    assert.deepEqual(s.sweepStaleLeases().sort(),['polled','quiet'],'quiet and get-only claims expire; the worked claim stays'); // jobs made at the same instant have no promised order
     assert.equal(status(s,'quiet'),'queued','the silent claim is requeued exactly as after a lease expiry');
     assert.equal(status(s,'polled'),'queued','a get does not renew under R-19');
     assert.match(reasons(s,'quiet')[0],/^silent: /,'the lifecycle reason is its own: silent');
@@ -59,7 +59,8 @@ try {
     at(13.9);assert.deepEqual(s.sweepStaleLeases(),[],'work 8.9 minutes ago keeps the claim');
     at(14);assert.deepEqual(s.sweepStaleLeases(),['worked'],'the worked claim expires once its work stops for the limit');
     assert.match(reasons(s,'worked')[0],/^silent: /,'the worked claim also expires as silent');
-    const again=claim(s,'quiet');
+    // The two jobs expired at the same instant, so either may lead the queue; claim whichever does.
+    const again=claim(s,order(s).find(id=>id==='quiet'||id==='polled'));
     assert.equal(again.epoch,2,'a silent claim can be claimed again at once');
     assert.throws(()=>s.progress('polled',polled.claim_id,'late',SUBJECT,false,W),/lease_expired|claim/,'a late call from the expired session is refused');
     pass('silence expiry: quiet and get-only claims expire, worked claim stays until its work stops, reason is silent, reclaim works');
@@ -146,7 +147,7 @@ try {
     assert.deepEqual(order(s),[],'the job is not offered again');
     assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='hopeless' AND type='completed'").get().n,1);
     // Absent limit: the same job keeps coming back, as today.
-    const open2=open('lost-absent',{workerClaimSilenceMs:{[W]:SILENCE}});
+    const open2=open('lost-absent',{workerClaimSilenceMs:{[W]:SILENCE},maxFencedClaimDropsPerJob:100}); // the subject here is the absent repeat-expiry limit, not the fenced-drop limit
     at(0);submit(open2,'again');
     for(let n=0;n<4;n++){claim(open2,'again');at(10*(n+1));assert.deepEqual(open2.sweepStaleLeases(),['again']);assert.equal(status(open2,'again'),'queued');}
     // A job that finishes between expiries is not failed by earlier expiries once it has a report.
@@ -271,7 +272,7 @@ try {
     pass('a throwing after-commit effect is contained');
   }
 
-  // E. The requested path is logged, never returned.
+  // E. The failed-request path remains private.
   {
     const entries=[];
     const run=(tool,args,text,isError=true)=>{
@@ -283,14 +284,13 @@ try {
       return entries.at(-1);
     };
     const args={request_id:'request-12345678',claim_id:'claim_x',path:'src/missing/file.mjs'};
-    assert.equal(run('read_file',args,'file not found').requested_path,'src/missing/file.mjs');
-    assert.equal(run('list_files',{...args,path:'../etc'},'path outside scope_paths: ../etc').requested_path,'../etc');
-    assert.equal(run('read_file',args,'something else broke').requested_path,undefined,'only the two path errors log the path');
-    assert.equal(run('read_file',args,'file contents',false).requested_path,undefined,'a successful read logs no path');
-    assert.equal(run('get',args,'file not found').requested_path,undefined,'other tools never log a path');
-    const secret='ghp_'+'Q'.repeat(36);
-    assert.doesNotMatch(String(run('read_file',{...args,path:`dir/${secret}`},'file not found').requested_path),/ghp_/,'a credential-shaped path is redacted');
-    pass('read_file and list_files path errors log the requested path in the request log only');
+    assert.equal(run('read_file',args,'file not found').tool_error_class,'file_not_found');
+    assert.equal(run('list_files',{...args,path:'../etc'},'path outside scope_paths: ../etc').tool_error_class,'path_outside_scope');
+    assert.equal(run('read_file',args,'something else broke').tool_error_class,'tool_failed');
+    assert.equal(run('read_file',args,'file contents',false).tool_error_class,null);
+    assert.equal(run('get',args,'file not found').tool_error_class,'tool_failed');
+    assert.doesNotMatch(JSON.stringify(entries),/src\/missing|\.\.\/etc|file contents|something else broke/);
+    pass('read and list errors log an actionable class without the requested path or response');
   }
 } finally {
   for(const s of stores) { try { s.db.close(); } catch {} }

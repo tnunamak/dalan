@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { writeAtomic } from './as-files.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { defaultPath } from './paths.mjs';
+import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
 
 export const PASS_PERIOD_SECONDS = 300;
 export const stewardDir = home => defaultPath(home, '.local/share/dot-bridge', 'steward');
@@ -63,18 +64,26 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
     // Write the intent before the effect. A payload, once stored, is kept as first written: a retry resends those bytes. A row in
     // `retry` becomes an intent again and counts the attempt. So does a row still in `intent`: its earlier attempt never settled
     // (the pass died), and a loop of such deaths must reach the same caps as a loop of errors. A settled row stays as it is.
+    // Carry the legacy scope charge time into the intent atomically, before changing its only timestamp.
     begin({ key, object, action, input, payload = null }) {
       const at = stamp();
       db.prepare(`INSERT INTO actions(key,object,action,input_sha,state,detail,payload,attempts,created_at,updated_at) VALUES(?,?,?,?,'intent',NULL,?,1,?,?)
-        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, payload=COALESCE(actions.payload, excluded.payload), updated_at=excluded.updated_at WHERE state IN ('retry','intent')`)
+        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, payload=COALESCE(actions.payload, excluded.payload),
+          detail=CASE WHEN actions.action='apply_fix' AND actions.state='retry' AND json_valid(actions.detail) THEN
+            CASE WHEN json_extract(actions.detail,'$.reason')='steward_fix_scope_retry'
+              AND json_type(actions.detail,'$.scope_retries')='integer' AND json_extract(actions.detail,'$.scope_retries')>0
+              AND COALESCE(json_type(actions.detail,'$.scope_retry_at'),'null') NOT IN ('integer','real')
+              THEN json_set(actions.detail,'$.scope_retry_at',CAST(round(unixepoch(actions.updated_at,'subsec')*1000) AS INTEGER))
+              ELSE actions.detail END ELSE actions.detail END,
+          updated_at=excluded.updated_at WHERE state IN ('retry','intent')`)
         .run(key, object, action, input === undefined ? null : sha256(input), payload, at, at);
       return get(key);
     },
-    settle(key, state, detail = null) {
-      db.prepare('UPDATE actions SET state=?, detail=?, updated_at=? WHERE key=?').run(state, detail === null ? null : String(detail), stamp(), key);
+    settle(key, state, detail = null, { resetAttempts = false } = {}) {
+      // One statement: a stopped pass cannot leave a retry row carrying attempts its reason should not spend.
+      const reset = resetAttempts ? ', attempts=0' : '';
+      db.prepare(`UPDATE actions SET state=?, detail=?, updated_at=?${reset} WHERE key=?`).run(state, detail === null ? null : String(detail), stamp(), key);
     },
-    // A refusal that waits for the owner or the policy to change is not a failed attempt: it starts the count again.
-    resetAttempts(key) { db.prepare('UPDATE actions SET attempts=0 WHERE key=?').run(key); },
     // Observations the steward makes without an effect (a pull request's current state). Not an intent.
     note(key, object, action, detail) {
       const at = stamp();
@@ -91,10 +100,19 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
     pushedFor: (repo, pr) => db.prepare('SELECT sha FROM pushed WHERE repo=? AND pr=?').all(repo.toLowerCase(), pr).map(row => row.sha),
     // Jobs the steward never needs to fetch again: published or refused for good, or found unable to ever publish. An
     // `ineligible` note that depends on the policy (the repository was not published) counts only under the policy it was made under.
-    settledPublishIds: policySha => {
+    settledPublishIds: (policySha, { legacyOwnerDenials, evidenceStillApplies = () => false } = {}) => {
       const ids = new Set();
       for (const row of db.prepare("SELECT key FROM actions WHERE key LIKE 'publish:%' AND state IN ('done','terminal')").all()) ids.add(row.key.slice('publish:'.length));
-      for (const row of db.prepare(`SELECT key FROM actions WHERE key LIKE 'ineligible:%' AND (json_extract(detail,'$.policy') IS NULL OR json_extract(detail,'$.policy')=?)`).all(policySha)) ids.add(row.key.slice('ineligible:'.length));
+      const rows = db.prepare(`SELECT key, detail, json_extract(detail,'$.reason') reason, json_extract(detail,'$.policy') policy,
+        json_extract(detail,'$.classification') classification FROM actions WHERE key LIKE 'ineligible:%'`).all();
+      for (const { key, reason, policy, classification, detail } of rows) {
+        const id = key.slice('ineligible:'.length);
+        if (reason === 'owner_state_error: not_owned') {
+          if (classification === OWNER_DENIAL_CLASSIFICATION) ids.add(id);
+          else if (legacyOwnerDenials && !ids.has(id)) legacyOwnerDenials.add(id);
+          else if (!legacyOwnerDenials && (policy == null || policy === policySha)) ids.add(id);
+        } else if (!String(reason ?? '').startsWith('owner_state_error:') && (policy == null || policy === policySha || evidenceStillApplies(JSON.parse(detail)))) ids.add(id);
+      }
       return ids;
     },
     stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action<>'pr_state' GROUP BY state").all().map(row => [row.state, row.n])),

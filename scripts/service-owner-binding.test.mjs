@@ -20,6 +20,47 @@ function fixture(t) {
   };
   return {root,home};
 }
+test('explicit stopped-home repair restores only a corroborated legacy rollback at the recorded path',async t=>{
+  const {root,home}=fixture(t),a=home('restored'),b=home('copied');
+  const repo=path.join(root,'old-release');
+  fs.mkdirSync(repo,{mode:0o700});
+  fs.writeFileSync(path.join(repo,'package.json'),JSON.stringify({version:'0.9.90'}));
+  const file=path.join(a.config,'service-install.json');
+  const evidence=path.join(a.home,'update-result.json');
+  const legacy={schema_version:1,home:a.home,unit:'fixture',install_home_sha256:binding.serviceHomeDirectoryDigest(a.home,a.config)};
+  fs.writeFileSync(file,JSON.stringify(legacy),{mode:0o600});
+  fs.writeFileSync(path.join(a.config,'operator.key'),keyA+'\n',{mode:0o600});
+  const original=path.join(root,'original-config');
+  fs.renameSync(a.config,original);
+  fs.cpSync(original,a.config,{recursive:true});
+  fs.symlinkSync(repo,path.join(a.home,'current'));
+  const before=fs.readFileSync(file,'utf8');
+  const {serviceMain}=await import('../src/service.mjs');
+  const repair=(h,confirm=true)=>serviceMain(['install','--home',h,'--repair-restored-home',
+    ...(confirm?['--confirm-same-home']:[])],{out:()=>{}});
+  await assert.rejects(repair(a.home),/verified rollback record/);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+  const rollback={outcome:'rolled_back',rollback_receipt:{serving:{version:'0.9.90'},
+    artifact:{repo},executable:{current_link:repo,package_version:'0.9.90'},store:{database_restored:true}}};
+  fs.writeFileSync(evidence,JSON.stringify(rollback),{mode:0o600});
+  assert.throws(()=>binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true}),
+    e=>e.code==='service_owner_pin_required' && e.message.includes('--repair-restored-home --confirm-same-home'));
+  for(const name of ['operator.key','service-install.json'])
+    fs.copyFileSync(path.join(a.config,name),path.join(b.config,name));
+  fs.copyFileSync(evidence,path.join(b.home,'update-result.json'));
+  fs.symlinkSync(repo,path.join(b.home,'current'));
+  await assert.rejects(repair(b.home),/recorded service home/);
+  assert.equal(fs.readFileSync(path.join(b.config,'service-install.json'),'utf8'),before);
+  await assert.rejects(repair(a.home,false),/--confirm-same-home/);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+  await repair(a.home);
+  const updated=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.deepEqual(updated,{...legacy,install_home_sha256:binding.serviceHomeDirectoryDigest(a.home,a.config)});
+  assert.equal(binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true}).owner_pin_pending,true);
+  assert.equal(binding.readStoredServiceOwner(a.data),null);
+  assert.equal(JSON.parse(fs.readFileSync(evidence,'utf8')).outcome,'rolled_back');
+});
+
 test('managed home stays pinned to its original operator, not the operating system user',t=>{
   const {home}=fixture(t),a=home('a'),b=home('b');
   const receipt=pinned(a,keyA);
@@ -146,6 +187,41 @@ test('a start re-records a pin that an older updater dropped from the receipt, b
   fs.writeFileSync(path.join(a.data,'service-owner-binding'),'0'.repeat(64)+'\n',{mode:0o600});
   assert.throws(start,{code:'service_owner_pin_required'});
   assert.equal(fs.readFileSync(file,'utf8'),text);
+});
+
+test('serving repairs only the exact interrupted owner and key publish pair',t=>{
+  const {home}=fixture(t),a=home('interrupted-publish');
+  const file=path.join(a.config,'service-install.json'), key=path.join(a.config,'operator.key');
+  const ownerFile=path.join(a.data,'service-owner-binding');
+  fs.writeFileSync(key,keyA+'\n',{mode:0o600});
+  const old={schema_version:1,home:a.home,unit:'fixture'};
+  fs.writeFileSync(file,JSON.stringify(old),{mode:0o600});
+  const inspect=()=>binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true});
+  const pinned=binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,inspect().receipt);
+  const owner=binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,pinned);
+  fs.writeFileSync(file,JSON.stringify(old));
+  const keyTemp=key+'.123.abcdef012345.tmp',ownerTemp=ownerFile+'.456.fedcba543210.tmp';
+  fs.linkSync(key,keyTemp);fs.linkSync(ownerFile,ownerTemp);
+  const before=fs.readFileSync(file,'utf8');
+  assert.equal(inspect().owner_pin_pending,true);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+  assert.equal(fs.statSync(key).nlink,2);
+  assert.equal(fs.statSync(ownerFile).nlink,2);
+  const repair=()=>binding.repairInterruptedManagedOwnerPublish(a.home,a.config,a.data,inspect().receipt);
+  repair();
+  assert.equal(fs.existsSync(keyTemp),false);
+  assert.equal(fs.existsSync(ownerTemp),false);
+  assert.equal(binding.readServiceOperatorKey(a.config),keyA);
+  assert.equal(binding.readStoredServiceOwner(a.data),owner);
+  assert.equal(binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,inspect().receipt).install_owner_sha256,owner);
+  fs.writeFileSync(file,JSON.stringify(old));
+  for (const foreign of [ownerFile+'.different',path.join(a.config,path.basename(ownerTemp))]) {
+    fs.linkSync(ownerFile,foreign);
+    assert.throws(repair,{code:'service_owner_pin_required'});
+    assert.equal(fs.existsSync(foreign),true);
+    assert.equal(fs.statSync(ownerFile).nlink,2);
+    fs.unlinkSync(foreign);
+  }
 });
 
 test('legacy startup cannot establish new ownership if the old home proof is absent or differs',t=>{

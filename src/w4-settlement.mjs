@@ -1,3 +1,4 @@
+import { terminalBatchSlotOutcomeSql } from './w4-batch-slot.mjs';
 // W4.1 on the running bridge: every admitted job gets one settlement envelope in the transaction that admits it, and
 // the envelope reaches exactly one typed end. A normal end (finish, cancel, expiry) settles it in the same transaction
 // through a trigger; otherwise the deadline drain settles it at its original hard deadline. One bad job record is
@@ -47,6 +48,9 @@ export const SETTLEMENT_KINDS = Object.freeze(['job', 'clarification', 'proposal
 // M-514 (v3:327): each admitted job reserves room for its possible blocked transitions (one clarification and one
 // uncertain-effect reconcile) against the same capacity bound, so admission is refused instead of a later transition.
 export const RESERVED_TRANSITIONS_PER_JOB = 2;
+// A batch slot for an admitted job is that job's claim, which its base unit already pays for: it
+// takes neither new occupancy nor any of the two reserved units, so the reserve still guarantees
+// both transitions. A slot for a job not yet admitted follows normal admission and counts whole.
 const RESERVED_TRANSITION_KINDS = "('clarification','effect_reconcile')";
 // Typed ends named by v3 W4 (lines 224, 237) plus the normal job ends.
 export const SETTLEMENT_OUTCOMES = Object.freeze(['completed', 'failed', 'blocked', 'finished', 'cancelled', 'expired',
@@ -82,6 +86,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS settlement_job ON settlement_envelopes(request
 CREATE INDEX IF NOT EXISTS settlement_request ON settlement_envelopes(request_id);
 CREATE INDEX IF NOT EXISTS settlement_due ON settlement_envelopes(tenant,state,due_ms,seq);
 CREATE INDEX IF NOT EXISTS settlement_relationship ON settlement_envelopes(tenant,relationship,state);
+CREATE INDEX IF NOT EXISTS settlement_batch_admitted ON settlement_envelopes(due_source,admitted_at) WHERE kind='batch_slot';
 CREATE TABLE IF NOT EXISTS settlement_faults(
   seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, obligation_id TEXT NOT NULL, request_id TEXT, incident_id TEXT NOT NULL UNIQUE,
   repair_class TEXT NOT NULL CHECK(repair_class IN ('job_record_unreadable','disposition_refused','kind_unsupported')),
@@ -107,6 +112,11 @@ BEGIN
       ELSE COALESCE((SELECT outcome FROM reports WHERE request_id=NEW.request_id AND late=0
         AND outcome IN ('completed','failed','blocked') ORDER BY created_at DESC LIMIT 1),'finished') END
   WHERE kind='job' AND request_id=NEW.request_id AND state='open';
+  -- Settle the slot before it can escape the job's base-unit accounting.
+  -- Use the durable grant-plan receipt, even after the job was regranted.
+  UPDATE settlement_envelopes SET state='settled', settled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    outcome=${terminalBatchSlotOutcomeSql('settlement_envelopes.obligation_id','NEW.request_id')}
+  WHERE kind='batch_slot' AND request_id=NEW.request_id AND state IN ('open','isolated');
 END;
 -- No foreign key: with foreign_keys=ON, a table-rebuild migration's DROP TABLE assignments would cascade-delete every
 -- envelope. A purged job (retention) removes its envelopes through this trigger instead.
@@ -124,6 +134,21 @@ END;`;
 // and its terminal writes still settle envelopes through the trigger.
 export function migrateSettlement(db) {
   db.exec(schema);
+  // CREATE TRIGGER IF NOT EXISTS retains an installed trigger. Replace the
+  // old form once, atomically, so an upgrade uses the durable slot plan too.
+  const terminal = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='settlement_terminal'").get();
+  if (terminal && !terminal.sql.includes('claim_batch_v1_')) {
+    db.exec('SAVEPOINT migrate_settlement_terminal');
+    try {
+      db.exec('DROP TRIGGER settlement_terminal');
+      db.exec(schema.match(/CREATE TRIGGER IF NOT EXISTS settlement_terminal[\s\S]*?\nEND;/)[0]);
+      db.exec('RELEASE migrate_settlement_terminal');
+    } catch (err) {
+      db.exec('ROLLBACK TO migrate_settlement_terminal');
+      db.exec('RELEASE migrate_settlement_terminal');
+      throw err;
+    }
+  }
   // Columns added after the first release. Envelopes and receipts written before them keep NULL here.
   for (const [table, column] of [['settlement_envelopes', 'payload_digest'], ['settlement_repair_receipts', 'proof']])
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
@@ -166,6 +191,7 @@ const typed = (code, detail, extra = {}) =>
 export function limitsSettlement(limits = {}) {
   const out = {};
   if (limits.settlementCapacity !== undefined) out.capacity = limits.settlementCapacity;
+  if (limits.settlementRelationshipCapacity !== undefined) out.relationshipCapacity = limits.settlementRelationshipCapacity;
   if (limits.settlementHorizonMs !== undefined) out.horizonMs = limits.settlementHorizonMs;
   return out;
 }
@@ -204,11 +230,16 @@ export function createSettlement(store, options = {}) {
   // Opening a reserved-kind obligation for that job consumes room, leaving the weighted total unchanged.
   const occupancy = (relationship = null) => {
     const rel = relationship === null ? '' : ' AND relationship=?';
+    // Weighted = open/isolated envelopes, minus batch slots of admitted jobs (their base unit
+    // already pays for the claim), plus each open job's still-unused reserved transition room.
+    const params = relationship === null ? [LOCAL_TENANT, LOCAL_TENANT, LOCAL_TENANT]
+      : [LOCAL_TENANT, relationship, LOCAL_TENANT, relationship, LOCAL_TENANT, relationship];
     return db.prepare(`SELECT count(*) n, sum(state='isolated') isolated,
-      count(*) + coalesce((SELECT sum(max(0, ${RESERVED_TRANSITIONS_PER_JOB} - (SELECT count(*) FROM settlement_envelopes t
+      count(*) - (SELECT count(*) FROM settlement_envelopes s WHERE s.tenant=? AND s.kind='batch_slot' AND s.state IN ('open','isolated')${rel.replace('relationship','s.relationship')} AND EXISTS(SELECT 1 FROM settlement_envelopes j2 WHERE j2.kind='job' AND j2.request_id=s.request_id AND j2.state IN ('open','isolated')))
+      + coalesce((SELECT sum(max(0, ${RESERVED_TRANSITIONS_PER_JOB} - (SELECT count(*) FROM settlement_envelopes t
         WHERE t.request_id=j.request_id AND t.kind IN ${RESERVED_TRANSITION_KINDS} AND t.state IN ('open','isolated'))))
         FROM settlement_envelopes j WHERE j.tenant=? AND j.kind='job' AND j.state IN ('open','isolated')${rel.replace('relationship','j.relationship')}),0) weighted
-      FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated')${rel}`).get(...(relationship===null?[LOCAL_TENANT,LOCAL_TENANT]:[LOCAL_TENANT,relationship,LOCAL_TENANT,relationship]));
+      FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated')${rel}`).get(...params);
   };
 
   function insert(fields, dueSource) {
@@ -226,6 +257,15 @@ export function createSettlement(store, options = {}) {
     // Only an admission seals the stored record: a backfilled or claim-time envelope never saw the original, and
     // sealing whatever is stored now could seal damage.
     payload_digest: dueSource === 'admission' && assignment.payload !== undefined ? digestOf(assignment.payload) : null }, dueSource);
+  // Use the same ceiling for ordinary and atomic batch admissions. A cap
+  // reduction limits new work only; existing obligations don't move.
+  function relationshipCapacity() {
+    if (cfg.relationshipCapacity !== undefined) return Math.min(cfg.relationshipCapacity, cfg.capacity);
+    const multi = db.prepare('SELECT 1 FROM relationships WHERE ended_at IS NULL LIMIT 1 OFFSET 1').get();
+    const oneJob = 1 + RESERVED_TRANSITIONS_PER_JOB;
+    // Small tenants cannot reserve room for two jobs; preserve their one-job path.
+    return multi && cfg.capacity >= 2 * oneJob ? Math.max(oneJob, cfg.capacity - oneJob) : cfg.capacity;
+  }
   // Capacity is charged for every open or isolated envelope of any kind (v3 W4.1 occupancy).
   function charge(relationship, units = 1) {
     const own = occupancy();
@@ -234,7 +274,8 @@ export function createSettlement(store, options = {}) {
       throw typed('settlement_capacity_full', `This bridge already holds ${own.weighted} of ${cfg.capacity} open obligations (including reserved blocked-transition room)${held ? `, ${held} of them held for repair after a settlement fault` : ''}.`,
         { subreason: held ? 'repair_held_capacity' : null, data: { code: 'settlement_capacity_full', subreason: held ? 'repair_held_capacity' : null } });
     }
-    const capR = Math.min(cfg.relationshipCapacity ?? cfg.capacity, cfg.capacity);
+    if (relationship === 'direct') return;
+    const capR = relationshipCapacity();
     if (occupancy(relationship).weighted + units > capR) throw typed('settlement_capacity_full', `This worker relationship already holds ${capR} open obligations.`, { scope: 'relationship', data: { code: 'settlement_capacity_full', scope: 'relationship' } });
   }
 
@@ -310,19 +351,28 @@ export function createSettlement(store, options = {}) {
     const a = prior;
     if (!a) throw new Error('job record missing');
     JSON.parse(a.payload);
+    // The job envelope settling ends its undecided batch slots in the same transaction (the
+    // terminal trigger does this on a status change; these paths settle the envelope without
+    // one, or before one). A slot paid by the job's base unit must not become a whole unit.
+    const settleSlots = () => db.prepare(`UPDATE settlement_envelopes SET state='settled',settled_at=?,
+      outcome=${terminalBatchSlotOutcomeSql('settlement_envelopes.obligation_id','settlement_envelopes.request_id')}
+      WHERE kind='batch_slot' AND request_id=? AND state IN ('open','isolated')`).run(store.stamp(), e.request_id);
     const custom = (a.status === 'queued' || a.status === 'claimed') ? jobDeadlineHooks.map(h => h(e, a)).find(Boolean) : null;
     if (custom) {
       settle(custom.outcome);
       custom.end();
+      settleSlots();
       noteEnded();
     } else if (a.status === 'queued' || a.status === 'claimed') {
       // Mark the typed end first; the cancel's own terminal trigger then finds nothing open to overwrite.
       settle(a.status === 'queued' ? 'capacity_timeout' : 'execution_unknown');
       store.cancelInTransaction(e.request_id, 'settlement_deadline', 'system');
+      settleSlots();
       noteEnded();
     } else if (a.status === 'finished' || a.status === 'cancelled') {
       // Already ended under another path: a reread, not a fault.
       settle(a.status === 'cancelled' ? (a.cancelled_reason === 'expired' ? 'expired' : 'cancelled') : 'finished');
+      settleSlots();
     } else throw new Error(`unknown job state ${a.status}`);
   }
   // One due envelope through its normal, retry or fault transition, in the caller's transaction. Pushes ended job ids.
@@ -475,10 +525,21 @@ export function createSettlement(store, options = {}) {
         due = Math.min(dueMs, job?.due_ms ?? Infinity);
         // v3 W4.1: once d is proved reached, no new row enters ahead of the target.
         if (deadlineGate(due, 'admits no new obligation until it is')) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
-        // A clarification of an admitted job uses room reserved at admission; only excess obligations charge anew.
+        // A batch slot of an admitted job is its claim, paid by the job's base unit: it charges
+        // neither new occupancy nor a reserved unit. A clarification or reconcile of an admitted
+        // job uses room reserved at admission; only excess obligations charge anew. A slot for a
+        // job not yet admitted (no open/isolated job envelope) charges normally.
+        const admittedSlot = kind === 'batch_slot' && job && (job.state === 'open' || job.state === 'isolated');
+        // One exempt slot per admitted job: a job can be claimed once, so a second open slot
+        // would be an unbounded exempt envelope. Refuse it; the open slot's plan sealing or
+        // drain deadline ends it, and a later batch can then reserve its own.
+        if (admittedSlot && db.prepare("SELECT 1 FROM settlement_envelopes WHERE kind='batch_slot' AND request_id=? AND state IN ('open','isolated') AND obligation_id<>?").get(requestId, obligationId)) {
+          throw typed('settlement_capacity_full', `Job ${requestId} already has an open batch slot, so no second slot was reserved for it.`,
+            { subreason: 'batch_slot_already_open', data: { code: 'settlement_capacity_full', subreason: 'batch_slot_already_open' } });
+        }
         const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile')
           ? db.prepare(`SELECT count(*) n FROM settlement_envelopes WHERE request_id=? AND kind IN ${RESERVED_TRANSITION_KINDS} AND state IN ('open','isolated')`).get(requestId).n : Infinity;
-        if (reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship);
+        if (!admittedSlot && reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship, 1);
       }
       const e = insert({ kind, obligation_id: obligationId, request_id: requestId, owner_hash: job?.owner_hash ?? ownerHash,
         relationship: job?.relationship ?? relationship, due_ms: due }, backfill ? 'backfill' : 'admission');
@@ -773,6 +834,7 @@ export function createSettlement(store, options = {}) {
     },
     // Weighted occupancy (open envelopes plus unused reserved transition room) for callers that must pre-check a multi-slot reservation.
     weightedOccupancy: relationship => occupancy(relationship ?? null).weighted,
+    relationshipCapacity,
     status() {
       const own = occupancy();
       const m = meta();

@@ -1,4 +1,5 @@
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
+import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
 import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
@@ -6,6 +7,8 @@ export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, as
 // Safe requester presentation, not a grant or proof that a mutation did not run.
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
+  admission_deferred:['admission','The bridge deferred the offer; this attempt did not queue work.','Check worker readiness after any supplied interval before deciding whether to offer the work.'],
+  t3_metadata_timeout:['admission','The destination could not be verified before the bridge queued any work.','Check that the original destination can be verified before offering the work.'],
   missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
   missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],
   pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','No job was created. Pin a base_sha that exists in the repository and is available to the approved worker. Do not substitute another revision.'],
@@ -42,6 +45,11 @@ const facts = new Map(Object.entries({
   continuing_worker_conflict:['admission','This continuing job already has a worker.','Keep the original subagent and work identities; use the worker already bound to this continuing job.'],
   worker_paused:['activation','The worker is paused.','Wait for the worker to resume or deliberately choose an eligible route.'],
   worker_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
+  usage_cap:['activation','The worker hit its usage cap.','Wait for the usage allowance to reset before starting more work.'],
+  provider_refusal:['runner','The execution provider refused the work.','Read the reported refusal. The same work should not be routed around the refusal.'],
+  guardian_denied:['runner','A safety review denied the work.','Read the reported denial. The same work should not be routed around the denial.'],
+  transport_error:['runner','The worker connection failed while running the work.','Check the worker connection and the original job state before planning further work.'],
+  adapter_error:['runner','The worker adapter failed while running the work.','Check the worker adapter and the original job state before planning further work.'],
   usage_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
   queue_depth:['activation','The requested admission threshold was reached.','Wait for the queue to drain before offering work.'],
   queue_full:['activation','The requested queue has no room for this submission.','Wait for capacity, then verify the original request before retrying.'],
@@ -89,8 +97,9 @@ const facts = new Map(Object.entries({
   principal_unverified:['activation','The caller does not name one verified worker credential.','Connect the worker with its own credential (`dalan connect start --worker NAME`), then poll again.'],
   settlement_deadline:['activation','The job reached its settlement deadline before it finished.','Read its outcome with `dalan get ID`; submit a new job if the work is still needed.'],
   capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
+  stale_question:['activation','This question is no longer open for answers.','Read current questions and answer the active question, if one is open.'],
   confirmation_required:['admission','This job is outside the worker relationship\'s standing scope, so the owner must confirm the exact preview before it is admitted.','Show the preview to the owner. They confirm with `dalan approve ID --revision DIGEST`; then submit the same request again. No job exists until then.'],
-  confirmation_stale:['admission','The preview changed or expired before the owner confirmed it, so nothing was admitted.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],
+  confirmation_stale:['admission','The confirmation is no longer current.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],
   confirmation_declined:['admission','The owner declined this exact job, so no job was created.','Change the job, or ask the owner; the owner is not asked about this exact job a second time.'],
   relationship_not_found:['admission','No relationship with that ID exists.','Run `dalan relationships` to see the current ones; `dalan worker allow` or `dalan connect start --worker NAME` creates one.'],
   relationship_ended:['admission','The relationship for this worker has ended.','Run `dalan connect start --worker NAME` and approve the pairing to pair this worker again under a new relationship.'],
@@ -161,8 +170,8 @@ export function lifecycleAdvice(row) {
   if(row?.status==='worker_break')codes.push('worker_break');
   if(row?.status==='blocker')codes.push('worker_blocked');
   // Text inference is not authority. Only observed transitions or the actual report classification drive advice.
-  if(row?.failure_type_source==='bridge_observed_transition'||row?.failure_type_source==='worker_reported_outcome')
-    codes.push(row.failure_type);
+  if(row?.failure_type_source==='bridge_observed_transition'||row?.failure_type_source==='worker_reported_outcome'||row?.failure_type_source==='worker_reported_structured')
+    codes.push(row.failure_type_source==='worker_reported_outcome'&&row.failure_type==='provider_refusal'?'provider_refused':row.failure_type);
   if(row?.report?.outcome==='refused_by_provider'||row?.outcome==='refused_by_provider')codes.push('provider_refused');
   if(Array.isArray(row?.delivery)) {
     const states=row.delivery.filter(x=>['result','t3','wait'].includes(x?.kind)).map(x=>x.state);
@@ -214,6 +223,8 @@ export function definiteAcceptanceCheckError(error) {
   return {code:item.code,cause_code:item.code,...(verdict?{verdict}:{}),field,request_certainty:'declined',acceptance_check:detail,
     error:`${field} must contain named owner check IDs, not commands or free text.`,requester_advice:[item]};
 }
+export const safeDeferHint=value=>Number.isSafeInteger(value)&&value>=60&&value<=3600?value:undefined;
+
 function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   const acceptanceCheck=definiteAcceptanceCheckError(error);
   if(acceptanceCheck) return acceptanceCheck;
@@ -237,6 +248,16 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     return {code:error.code,cause_code:error.code,request_certainty:'declined',
       error:'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.'};
   }
+  if(error?.kind==='http'&&error.action==='submit'&&error.request_certainty==='declined') {
+    const metadata=error.http_status===503&&error.code==='t3_metadata_timeout';
+    const deferred=error.http_status===409&&error.code==='admission_deferred'&&error.verdict==='defer';
+    if(metadata||deferred) {
+      const item=adviceFor(error.code);
+      const hint=deferred?safeDeferHint(error.retry_after_seconds):undefined;
+      return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,
+        requester_advice:[item],...(deferred?{verdict:'defer'}:{}),...(hint===undefined?{}:{retry_after_seconds:hint})};
+    }
+  }
   const advice=adviceFromVerdict(error);
   const access=error?.owner_access_unavailable===true||
     [401,403,404].includes(error?.http_status)||
@@ -246,11 +267,21 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     return {code:item.code,cause_code:item.code,request_certainty:mutationSent?'unconfirmed':'not_sent',
       error:item.cause,requester_advice:[item]};
   }
+  if(error?.kind==='http'&&['stale_question','confirmation_required','confirmation_stale','confirmation_declined'].includes(error.code)
+      &&ownerActionProblem(error.code,{status:error.http_status})) {
+    const item=adviceFor(error.code);
+    if(error.request_certainty==='declined') return {code:item.code,cause_code:item.code,request_certainty:'declined',
+      error:item.cause,requester_advice:[item]};
+    if(mutationSent) {
+      const recover=adviceFor('owner_result_unconfirmed');
+      return {code:recover.code,cause_code:item.code,request_certainty:'unconfirmed',error:recover.cause,requester_advice:[recover]};
+    }
+  }
   // A 400/422 carrying that exact refusal is a definite decline: no job was
   // created. A 409, 5xx or transport error proves no such thing and keeps
   // the unconfirmed handling below (typed 409 defer advice included).
   if(error?.kind==='http'&&[400,422].includes(error.http_status)&&
-      error.request_certainty!=='unconfirmed'&&isPinnedInputRefusal(error)) {
+      error.request_certainty==='declined'&&isPinnedInputRefusal(error)) {
     const item=adviceFor('missing_inputs');
     return {code:'owner_request_refused',cause_code:item.code,verdict:'clarify',field:'inputs',
       request_certainty:'declined',error:item.cause,requester_advice:[item]};
@@ -267,13 +298,17 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
       request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   if(advice.length) {
-    const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
+    const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
     const uncertain=mutationSent&&!definite;
-    return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
-      ...(!uncertain&&advice[0].excluded_path?{
+    if(uncertain) {
+      const item=adviceFor('owner_result_unconfirmed');
+      return {code:item.code,cause_code:item.code,request_certainty:'unconfirmed',error:item.cause,requester_advice:[item]};
+    }
+    return {code:'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      ...(advice[0].excluded_path?{
         ...(advice[0].field?{field:advice[0].field}:{}),excluded_path:advice[0].excluded_path}:{}),
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
-      error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
+      error:advice[0].cause,requester_advice:advice};
   }
   // A definite HTTP refusal (the bridge answered and said nothing was stored) is
   // not uncertain, even when it names no reason this requester knows.

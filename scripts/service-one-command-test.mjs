@@ -659,5 +659,12 @@ try {
     assert.equal(run(['--version', '--home', path.join(real.userHome, 'other')]).stdout, ownVersion, 'an explicit --home stays in this package');
     assert.equal(run(['--version', `--home=${path.join(real.userHome, 'other')}`]).stdout, ownVersion, 'an explicit --home= stays in this package');
   }
+  // Trials without an explicit bridge home never consult a remembered service.
+  {
+    const env={}, ownBin='/fixture/global/dalan.mjs';
+    const readHome=()=>{throw new Error('recorded service is unavailable');};
+    assert.equal(followTarget({ownBin,env,argv:['try'],readHome}),null);
+    assert.throws(()=>followTarget({ownBin,env,argv:['status'],readHome}),/recorded service is unavailable/);
+  }
   console.log('service-one-command-test: ok');
 } finally { if (!process.env.KEEP) fs.rmSync(root, { recursive: true, force: true }); }

@@ -44,14 +44,16 @@ for(const protocol of [false,true]) {
     assert.equal(deferred.deferred,true);
     assert.equal(deferred.status,'claimed');
     assert.equal(deferred.terminal,false);
+    // The deferred reply carries the bare note; only get supplies revision_seq and kind, the fields note_acks need.
     assert.deepEqual(deferred.owner_notes,[note]);
-    assert.match(deferred.guidance,/read the assignment.*finish again/i);
+    const workerNotes=[{...note,revision_seq:1,kind:'note'}];
+    assert.match(deferred.guidance,/read the assignment.*finish again|Call get with this exact claim_id.*finish again/i);
     assert.equal(deferred.receipt_id,undefined);
     assert.deepEqual(reports(),[]);
     assert.deepEqual(await finish(),deferred);
 
     const read=await mcp('get',{});
-    assert.deepEqual(read.owner_notes,[note]);
+    assert.deepEqual(read.owner_notes,workerNotes);
     const receipt=await finish();
     assert.ok(receipt.receipt_id);
     assert.equal(receipt.terminal,true);

@@ -268,11 +268,12 @@ test('native continuing offer and follow advertise the full assignment and refus
       assignment:{...original,execution_scope:'unknown'}})],{requesterWork:route});
   for(const reply of invalid){
     assert.equal(reply.result.isError,true);
-    assert.equal(reply.result.structuredContent.code,'invalid_work_assignment');
     assert.equal(reply.result.structuredContent.request_certainty,'not_sent');
-    assert.match(reply.result.structuredContent.error,/execution_scope/);
   }
-  assert.match(invalid[0].result.structuredContent.error,/schema_version.*expected_output.*execution_scope/);
+  assert.equal(invalid[0].result.structuredContent.code,'assignment_version_unsupported');
+  assert.match(invalid[0].result.structuredContent.fix,/Send schema_version 2/);
+  assert.match(invalid[1].result.structuredContent.code,/^(invalid_work_assignment|invalid_submit_controls)$/); // an unknown execution_scope is a malformed submit control (submit-controls row)
+  assert.match(invalid[1].result.structuredContent.error,/execution_scope/);
   assert.equal(creds,0);assert.equal(captures,0);assert.deepEqual(calls,[]);
   const full=await stdio([action(4,'dalan_work_offer',{assignment:original})],{requesterWork:route});
   const submits=()=>calls.filter(c=>c.endpoint==="/submit");

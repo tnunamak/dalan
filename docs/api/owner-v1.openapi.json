@@ -10,8 +10,8 @@
     "/owner/v1/status": {
       "get": {
         "operationId": "ownerStatus",
-        "description": "Advisory bridge status, no new authority.",
-        "responses": {"200": {"$ref":"#/components/responses/OwnerJson"}, "default":{"$ref":"#/components/responses/OwnerProblem"}}
+        "description": "Advisory bridge status, no new authority. The owner_attention.budget counters cover the rolling 24-hour reservation window: accepted_alerts_24h means host acceptance, not that a person saw the notice; cap_suppressed_24h counts occurrences whose newest revision is still cap-suppressed. The budget bindings distinguish bridge alerts from worker notes without exposing destinations. interrupts_24h is a deprecated alias for accepted_alerts_24h for one compatibility window.",
+        "responses": {"200": {"$ref":"#/components/responses/OwnerStatus"}, "default":{"$ref":"#/components/responses/OwnerProblem"}}
       }
     },
     "/owner/v1/job": {
@@ -93,8 +93,17 @@
         "command_key":{"type":"string","minLength":1,"maxLength":128},
         "assignment":{"type":"object","required":["schema_version","request_id","brief","inputs","expected_output","execution_scope"],
           "properties":{"schema_version":{"type":"integer","enum":[1,2],"description":"Accepted versions are listed in supported_assignment_versions on GET /status. Any other value is refused with code assignment_version_unsupported."},"request_id":{"$ref":"#/components/schemas/JobId"},"brief":{"type":"string"},
-            "inputs":{"type":"array","items":{"type":"object"}},"expected_output":{"type":"string"},"execution_scope":{"type":"string"}}}}}}}}},
+            "inputs":{"type":"array","items":{"type":"object"}},"expected_output":{"type":"string"},"execution_scope":{"type":"string"},
+            "attempts":{"type":"object","additionalProperties":false,"description":"Optional requester restrictions on same-job hand-over. These do not enable the feature or select the initial worker.",
+              "properties":{"pin":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,31}$","description":"Named worker pin; prevents hand-over. Select the initial worker separately."},
+                "opt_out":{"type":"boolean","description":"True prevents hand-over for this assignment."}}}}}}}}}}},
     "responses":{
+      "OwnerStatus":{"description":"Advisory owner status.","content":{"application/json":{"schema":{"type":"object","properties":{
+        "owner_attention":{"type":"object","properties":{"budget":{"type":["object","null"],"properties":{
+          "accepted_alerts_24h":{"type":["integer","null"],"minimum":0,"description":"Alerts accepted by the host in the rolling 24-hour window; null when unknown."},
+          "interrupts_24h":{"type":["integer","null"],"minimum":0,"deprecated":true,"description":"Use accepted_alerts_24h. This alias always matches it, including zero and null, for one compatibility window."}
+        }}}}
+      }}}}},
       "OwnerJson":{"description":"The corresponding existing owner result or non-mutating preview verdict.","content":{"application/json":{"schema":{"type":"object"}}}},
       "OwnerProblem":{"description":"Fixed safe request, unavailable resource, wrong method, or unavailable service problem.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}}},
       "OwnerAdmissionDeferred":{"description":"Definitive admission deferral: this submit attempt did not queue work.","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/AdmissionDeferred"}}}}

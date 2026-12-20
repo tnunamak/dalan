@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { loadCapacity } from '../src/projects.mjs';
 import { commandHelp } from '../src/cli-help.mjs';
@@ -261,13 +262,57 @@ try {
   // A write failure after home creation must clean up the entire new home.
   const failedHome = path.join(root, 'capacity-write-failure'), write = fs.writeFileSync;
   fs.writeFileSync = function(file, ...args) {
-    if (file === path.join(failedHome, '.config/dalan/limits.json')) throw new Error('injected limits write failure');
+    if (typeof file==='string' && file.endsWith('/.config/dalan/limits.json')) throw new Error('injected limits write failure');
     return write.call(this, file, ...args);
   };
   try { assert.throws(() => migrateWorkers({ home: failedHome, sources: [eight] }), /injected limits write failure/); }
   finally { fs.writeFileSync = write; }
   assert.equal(fs.existsSync(failedHome), false);
   console.log('PASS capacity migration: carried 8, absent, equal sources, conflicting, invalid value/JSON/mode, default and cleanup');
+  // Kill only the disposable child after the first staged file, before the final directory publish.
+  const crashHome=path.join(root,'interrupted-migration');
+  const child=spawnSync(process.execPath,['--input-type=module','-e',`
+    import fs from 'node:fs';
+    import {migrateWorkers} from './src/service-migrate-workers.mjs';
+    const write=fs.writeFileSync;
+    fs.writeFileSync=function(file,...args) {
+      const result=write.call(this,file,...args);
+      if(typeof file==='string'&&file.endsWith('/.config/dalan/limits.json'))process.kill(process.pid,'SIGKILL');
+      return result;
+    };
+    migrateWorkers({home:process.argv[1],sources:[process.argv[2]]});
+  `,crashHome,eight],{cwd:new URL('../',import.meta.url),encoding:'utf8'});
+  assert.equal(child.signal,'SIGKILL',child.stderr);
+  assert.equal(fs.existsSync(crashHome),false,'interruption must not leave a partial destination');
+  const resumed=migrateWorkers({home:crashHome,sources:[eight]});
+  assert.equal(loadCapacity(resumed.limits_file),8);
+  assert.equal(JSON.parse(fs.readFileSync(resumed.migration_manifest,'utf8')).authoritative,false);
+  const emptyHome=path.join(root,'existing-empty-migration');
+  fs.mkdirSync(emptyHome);
+  const initialInode=fs.lstatSync(emptyHome).ino;
+  assert.throws(()=>migrateWorkers({home:emptyHome,sources:[eight]}),{code:'EEXIST'});
+  assert.equal(fs.lstatSync(emptyHome).ino,initialInode);
+  assert.deepEqual(fs.readdirSync(emptyHome),[]);
+  const racingHome=path.join(root,'cooperating-migration');
+  let loser;
+  fs.writeFileSync=function(file,...args) {
+    const result=write.call(this,file,...args);
+    if (!loser&&typeof file==='string'&&file.endsWith('/.config/dalan/limits.json')) {
+      loser=spawnSync(process.execPath,['--input-type=module','-e',`
+        import {migrateWorkers} from './src/service-migrate-workers.mjs';
+        try { migrateWorkers({home:process.argv[1],sources:[process.argv[2]]}); }
+        catch(error) { console.error(error.message); process.exit(47); }
+      `,racingHome,eight],{cwd:new URL('../',import.meta.url),encoding:'utf8'});
+      assert.equal(fs.existsSync(racingHome),false,'a competing migration cannot publish while this one stages');
+    }
+    return result;
+  };
+  try { migrateWorkers({home:racingHome,sources:[eight]}); }
+  finally { fs.writeFileSync=write; }
+  assert.equal(loser?.status,47,loser?.stderr);
+  assert.match(loser.stderr,/another worker migration is already running/);
+  console.log('PASS interrupted migration retries without adopting or replacing an existing destination');
+
   const a = path.join(root, 'a.json'), b = path.join(root, 'b.json');
   save(a, { workers: { alpha: { connections: [{ issuer: 'https://old.test', subject: 'old-subject', client_id: 'old-client' }], capabilities: ['t3'], repos: ['acme/alpha'], destination: { provider: 'Example', operator: 'Example operator' } } }, default_execution: 'host' });
   save(b, { workers: { beta: { repos: ['acme/beta'], guidance: 'resume' }, 'gamma': { repos: [] }, 'delta': { repos: [] } } });

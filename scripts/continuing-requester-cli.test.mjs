@@ -91,8 +91,11 @@ test('selected local text through actual stdio and owner socket survives replay 
     const artifactId='art_fixture_document';
     const artifactBytes=Buffer.from('A complete example deliverable.\n');
     const artifactDigest=createHash('sha256').update(artifactBytes).digest('hex');
-    const artifactFile=join(h.home,'sealed-fixture.txt');
-    await writeFile(artifactFile,artifactBytes);
+    // Sealed bytes are only served from the bridge's own artifact directory, under the artifact id.
+    const artifactDir=join(defaultPath(h.home,'.tmp/dot-bridge'),'artifacts');
+    await mkdir(artifactDir,{recursive:true,mode:0o700});
+    const artifactFile=join(artifactDir,artifactId);
+    await writeFile(artifactFile,artifactBytes,{mode:0o600});
     const claim=await h.tool('claim',{request_id:first,claimant:'fixture runner'});
     assert.ok(claim.claim_id,claim.error);
     const worker=await h.get(first);

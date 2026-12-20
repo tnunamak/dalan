@@ -134,9 +134,12 @@ async function main() {
     await h.wakeOn({caps:{chain:2,binding24h:64,owner24h:64}});
     const counts={cancelled:0,finished:0},cancelledIds=new Set(),finishedIds=new Set(),finishedFixtures=new Map();
     async function check(f,claim,cancelled,report) {
-      const row=await h.get(f.id),notices=(await h.ownerGet(f)).delivery.filter(n=>n.kind==='t3');
-      assert.equal(Object.hasOwn(row.claim,'claim_id'),false,'worker get exposes claim_id');
-      assert.equal(Object.hasOwn(row.claim.activity,'acquisition_id'),false,'worker get exposes acquisition_id');
+      // The worker's own read of a cancelled or finished job is status only; the facts below come from the owner's read of it.
+      const workerRow=await h.get(f.id),row=await h.ownerGet(f),notices=row.delivery.filter(n=>n.kind==='t3');
+      // A cancelled or finished job's worker get is status only (no claim at all); a live holder's claim never shows its capabilities.
+      assert.equal(Object.hasOwn(workerRow.claim??{},'claim_id'),false,'worker get exposes claim_id');
+      assert.equal(Object.hasOwn(workerRow.claim?.activity??{},'acquisition_id'),false,'worker get exposes acquisition_id');
+      assert.equal(workerRow.report,null,'worker get of an ended job carries no report');
       assert.equal((await h.ownerGet(f)).claim.claim_id,claim.claim_id,'owner get changed claim identity');
       assert.equal(row.compute_stopped,false);
       const args={request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'race',result:'retained result'};

@@ -1,4 +1,4 @@
-import {provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
+import {assertBridgeDatabaseOpen, provisionEmptyBridgeDatabase, restoreRecoveryRequired} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
-import { managedServiceDataPath, matchesStoredServiceHome, serviceHomeDirectoryDigest, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
+import { managedServiceDataPath, matchesStoredServiceHome, serviceHomeDirectoryDigest, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner, restoredHomeRebindHint, rebindStoppedLegacyRollback } from './service-home-binding.mjs';
 import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
@@ -337,7 +337,7 @@ function checkHomeScope(home, configDir, o, workers) {
     if (!existing) fail(`service receipt changed during install preflight: ${receiptFile}`);
     const homeBinding = serviceHomeDirectoryDigest(home, configDir);
     if (!homeBinding || !matchesStoredServiceHome(existing, homeBinding)) {
-      fail('this is no longer the inspected service home; refusing to change its install record');
+      fail(restoredHomeRebindHint(o.home,configDir,defaultPath(o.home,'.local/share/dot-bridge'),existing) ?? 'this is no longer the inspected service home; refusing to change its install record');
     }
     const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),existing);
     if (Object.hasOwn(existing,'install_owner_sha256')||readStoredServiceOwner(data)!==null)
@@ -761,9 +761,26 @@ async function installServiceLocked(o, seams) {
     return row;
   };
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
-    provisionEmptyBridgeDatabase(path.join(bindingData,'bridge.db'),{managedHome:o.home});
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, install_store: 'pending', ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
     requireRecordedPlan = requireRecordedHome = requireRecordedOwner = true;
+  }
+  const dbFile = path.join(bindingData, 'bridge.db');
+  if (!homeScope.hasReceipt || previous?.install_store === 'pending') {
+    // A pending first install has never selected a package or started units.
+    // Do not treat a legacy receipt or a previously initialized home as permission to recreate data.
+    if (hasCurrent || readStoredServiceOwner(bindingData) !== null) throw restoreRecoveryRequired();
+    const pendingStore = checkedReceipt();
+    if (pendingStore.install_store !== 'pending' || pendingStore.install_phase !== 'prepared') throw restoreRecoveryRequired();
+    const configFd = fs.openSync(configDir, 'r');
+    try {
+      fs.fsyncSync(configFd);
+      (seams.provisionStore ?? provisionEmptyBridgeDatabase)(dbFile, { managedHome: o.home });
+      assertBridgeDatabaseOpen(dbFile, { managedHome: o.home });
+      writeServiceReceipt(receiptFile, `${JSON.stringify({ ...pendingStore, install_store: 'initialized' }, null, 2)}\n`);
+      fs.fsyncSync(configFd); // Never start or select a package before this is durable.
+    } finally { fs.closeSync(configFd); }
+  } else if (previous?.install_store === 'initialized') {
+    assertBridgeDatabaseOpen(dbFile, { managedHome: o.home });
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
     // Added workers: record the new set and its plan digest, so the checks below match the inspected plan.
@@ -1093,6 +1110,16 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action !== 'install') fail('use dalan service install, uninstall, update, auto-update, workspace, steward, status, recover or migrate-workers');
+  if(args.includes('--repair-restored-home')) {
+    const parsed=parseArgs(args,{values:['--home'],flags:['--repair-restored-home','--confirm-same-home']});
+    const home=parsed['--home'];
+    if(parsed._.length || typeof home!=='string' || !path.isAbsolute(home) || !SAFE_PATH.test(home))
+      fail('Use dalan service install --home ABSOLUTE_PATH --repair-restored-home --confirm-same-home');
+    if(!parsed['--confirm-same-home'])fail('Confirm this is the original stopped home by passing --confirm-same-home.');
+    const result=rebindStoppedLegacyRollback(home,defaultPath(home,'.config/dot-bridge'),defaultPath(home,'.local/share/dot-bridge'));
+    (seams.out??console.log)('Restored home binding repaired. The service was not started and its release, keys and routes were not changed.');
+    return result;
+  }
   const o = parseOptions(args, seams.env ?? process.env);
   if (o.help) return serviceMain(['help'], seams);
   const out0 = seams.out ?? console.log;

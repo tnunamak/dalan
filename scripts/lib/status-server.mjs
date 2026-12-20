@@ -20,7 +20,9 @@ export function diskHome(prefix, { requireDisk = false } = {}) {
   const base = os.tmpdir();
   if (requireDisk && fs.statfsSync(base).type === TMPFS_MAGIC)
     throw new Error(`${base} is RAM-backed (tmpfs); set TMPDIR to a disk-backed directory for the ${prefix} fixture`);
-  const home = fs.mkdtempSync(path.join(base, prefix));
+  // Canonicalize: where the temp dir is a symlink (the bridge check sandbox mounts it under another prefix), the bridge
+  // records the resolved database path in the spy log, so the test must name the same file the spy saw.
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(base, prefix)));
   process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => process.exit(1));
   return home;
@@ -32,7 +34,7 @@ export const dataDir = home => path.join(home, '.local/share/dot-bridge');
 /** Write a two-worker config so the status route takes its per-worker branches. */
 export function prepareHome(home) {
   const config = path.join(home, '.config/dot-bridge');
-  fs.mkdirSync(dataDir(home), { recursive: true });
+  fs.mkdirSync(dataDir(home), { recursive: true, mode: 0o700 });
   fs.mkdirSync(config, { recursive: true });
   const connection = subject => ({ connections: [{ issuer: 'https://fixture.invalid', subject, client_id: 'fixture' }], repos: ['test/fixture'] });
   fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ default_execution: 'host',

@@ -11,7 +11,7 @@ import { updateService, serviceStatus, recoverService, snapshotMarker, replaceTr
 import * as updateModule from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
-import { serviceRestartCommand } from '../src/service.mjs';
+import { serviceMain, serviceRestartCommand } from '../src/service.mjs';
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-')));
 const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
@@ -141,7 +141,7 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   return { candidate, oldReceipt };
 }
 
-async function testCommittedRecoveryWarning() {
+async function testCommittedRecoveryCleanupFailure() {
   const arm = (f) => {
     const { candidate } = interruptedSwitch(f);
     const marker = path.join(f.home, 'update-transaction.json');
@@ -149,7 +149,7 @@ async function testCommittedRecoveryWarning() {
     fs.writeFileSync(marker, JSON.stringify({ ...journal, phase: 'committed' }));
     return { candidate, marker, backup: path.join(f.home, 'update-backup') };
   };
-  for (const automatic of [false, true]) {
+  for (const mode of ['manual', 'update', 'managed-start']) {
     const f = fixture();
     const { candidate, marker, backup } = arm(f);
     const originalRm = fs.rmSync;
@@ -157,18 +157,32 @@ async function testCommittedRecoveryWarning() {
       if (target === backup) throw new Error('fixture cleanup detail');
       return originalRm(target, options);
     };
+    // The cleanup decision is journaled before the fallback is removed. A failed removal is
+    // surfaced, keeps the confirmed journal, and never rolls back the selected release.
     try {
-      const result = automatic
-        ? await updateService({ home: f.home }, f.seams)
-        : recoverService({ home: f.home });
-      assert.equal(result.outcome, automatic ? 'up_to_date' : 'recovered');
-      assert.equal(result.cleanup_warning, 'backup cleanup failed after recovering a committed update');
+      if (mode === 'managed-start') {
+        const warnings = [];
+        const result = await serviceMain(['recover', '--home', f.home, '--quiet'], {err: message => warnings.push(message)});
+        assert.equal(result.outcome, 'recovered', 'the managed pre-start condition must admit the selected release');
+        assert.match(result.cleanup_warning, /fallback cleanup.*later start/i);
+        assert.deepEqual(warnings, [result.cleanup_warning]);
+        assert.doesNotMatch(warnings[0], /fixture cleanup detail/);
+      } else {
+        await assert.rejects(async () => mode === 'update'
+          ? await updateService({ home: f.home }, f.seams)
+          : recoverService({ home: f.home }), /fixture cleanup detail/);
+      }
+      assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).cleanup_confirmed, true);
       assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
-      assert.equal(fs.existsSync(marker), false);
       assert.equal(fs.existsSync(backup), true);
       assert.deepEqual(f.events, []);
-      if (automatic) assert.equal(serviceStatus({ home: f.home }).last_result.cleanup_warning, result.cleanup_warning);
     } finally { fs.rmSync = originalRm; }
+    // The next start finishes the cleanup without restoring anything.
+    assert.equal(recoverService({ home: f.home, automatic: mode === 'managed-start' }).outcome, 'recovered');
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(fs.existsSync(backup), false);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
+    assert.deepEqual(f.events, []);
   }
 }
 
@@ -220,7 +234,6 @@ function testReplaceTree() {
 
 try {
   testReplaceTree();
-  await testCommittedRecoveryWarning();
   {
     const f = fixture(), file = path.join(f.home, 'update-result.json');
     const status = () => serviceStatus({ home: f.home }).last_result;
@@ -661,6 +674,8 @@ try {
   }
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 
+test('committed recovery warns and admits managed start while snapshot removal is deferred', testCommittedRecoveryCleanupFailure);
+
 // A candidate's elapsed startup budget must not depend on time of day.
 async function candidateClockAdjustment(phase) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-probe-clock-'));
@@ -1012,4 +1027,89 @@ test('update reports an enrolled requester marketplace skipped after the owner e
   assert.match(r.cleanup_warning,/requester integration refresh skipped: codex\/dalan-local \(registration_changed\)/);
   assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
   assert.equal(fs.readFileSync(config,'utf8'),edited);
+});
+for (const mode of ['owner-edit','no-drift','copy-refused']) {
+  test(`failed update keeps changed config without changing rollback (${mode})`,async()=>{
+    const f=fixture(), local=path.join('dot-bridge','owner-fixture.json');
+    const dir=path.join(f.home,'.config'), file=path.join(dir,local);
+    const before='fixture pre-update value', edited='fixture changed value';
+    fs.writeFileSync(file,before,{mode:0o640});
+    const originalProbe=f.seams.probeService, mkdir=fs.mkdirSync;
+    let changed=false, forced=false;
+    f.seams.probeService=async(home,receipt,options)=>{
+      const result=await originalProbe(home,receipt,options);
+      if(result.version!=='0.7.0')return result;
+      if(!changed){changed=true;if(mode!=='no-drift')fs.writeFileSync(file,edited);}
+      return {...result,version:'fixture-unhealthy'};
+    };
+    if(mode==='copy-refused')fs.mkdirSync=function(target,...args){
+      if(path.basename(String(target))==='changed-config'){
+        forced=true;throw Object.assign(new Error('fixture retained copy refused'),{code:'EIO'});
+      }
+      return mkdir.call(this,target,...args);
+    };
+    try {
+      await assert.rejects(updateService({home:f.home},f.seams),error=>{
+        assert.equal(error.updateOutcome,'rolled_back');
+        const note=error.message.match(/Configuration files changed during the update were kept in (.*); compare them with the restored files\./);
+        if(mode==='no-drift'){assert.equal(note,null);return true;}
+        assert.ok(note);
+        const output=note[1];
+        assert.equal(path.basename(output),mode==='copy-refused'?'changed-config.replaced':'changed-config');
+        assert.equal(fs.readFileSync(path.join(output,local),'utf8'),edited);
+        assert.equal(fs.statSync(path.join(output,local)).mode&0o777,fs.statSync(file).mode&0o777);
+        if(mode==='owner-edit'){
+          assert.equal(fs.statSync(output).mode&0o777,0o700);
+          assert.equal(fs.existsSync(path.join(output,'dot-bridge','service-catalog.json')),false);
+        }
+        return true;
+      });
+    } finally {fs.mkdirSync=mkdir;}
+    assert.equal(changed,true);
+    assert.equal(forced,mode==='copy-refused');
+    assert.equal(fs.readFileSync(file,'utf8'),before);
+    assert.equal(fs.realpathSync(path.join(f.home,'current')),fs.realpathSync(f.repo));
+  });
+}
+
+test('rollback retains custody across an indeterminate archive move and next recovery',async()=>{
+  const f=fixture(),leaf=path.join('dot-bridge','rollback-owner-test.json');
+  const file=path.join(f.home,'.config',leaf);
+  const before='old owner fixture', edited='new owner fixture';
+  fs.writeFileSync(file,before,{mode:0o640});
+  const probe=f.seams.probeService,rename=fs.renameSync;
+  let editedOnce=false,failed=false;
+  f.seams.probeService=async(...args)=>{
+    const result=await probe(...args);
+    if(result.version!=='0.7.0')return result;
+    if(!editedOnce){editedOnce=true;fs.writeFileSync(file,edited);}
+    return {...result,version:'fixture-unhealthy'};
+  };
+  fs.renameSync=function(source,destination,...args){
+    if(!failed&&source===path.join(f.home,'update-backup')&&path.basename(path.dirname(destination)).startsWith('update-backup.kept-')){
+      failed=true;throw Object.assign(new Error('fixture archive rename failed'),{code:'EIO'});
+    }
+    return rename.call(this,source,destination,...args);
+  };
+  try {
+    await assert.rejects(updateService({home:f.home},f.seams),error=>{
+      assert.equal(error.code,'restore_recovery_required');
+      assert.match(error.message,/retention is not confirmed/);
+      assert.doesNotMatch(error.message,/were kept/);
+      return true;
+    });
+  } finally {fs.renameSync=rename;}
+  assert.equal(failed,true);
+  const journal=path.join(f.home,'update-transaction.json');
+  const pending=JSON.parse(fs.readFileSync(journal,'utf8'));
+  assert.ok(fs.existsSync(pending.snapshot));
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+  assert.equal(fs.readFileSync(path.join(f.home,pending.rollback_retention.aside,leaf),'utf8'),edited);
+  assert.equal(recoverService({home:f.home}).outcome,'recovered');
+  assert.equal(fs.existsSync(journal),false);
+  const archives=fs.readdirSync(f.home).filter(name=>name.startsWith('update-backup.kept-'));
+  const retained=archives.map(name=>path.join(f.home,name,'changed-config.replaced',leaf)).filter(p=>fs.existsSync(p));
+  assert.equal(retained.length,1);
+  assert.equal(fs.readFileSync(retained[0],'utf8'),edited);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
 });

@@ -123,3 +123,62 @@ test('content or mixed refusal retains the original provider notice and stays te
  assert.equal(saved.report.summary,content);
  assert.equal(saved.report.result,execution);
 });
+
+test('unknown ordinary finish outcomes are typed and leave the active grant untouched',t=>{
+ const badOutcome='unknown_fixture_outcome';
+ for(const outcome of [badOutcome,undefined,null,42]) {
+  const {s,id,c}=fixture(t);
+  const getClaim=()=>s.db.prepare('SELECT * FROM claims WHERE claim_id=?').get(c);
+  const before=getClaim(), events=s.get(id).lifecycle_events, notices=s.get(id).delivery;
+  let checkedWithdrawal=false,checkedFreshGrant=false,captured=false;
+  const apply=s.applyFacadeWithdrawal.bind(s);
+  s.applyFacadeWithdrawal=(...args)=>{checkedWithdrawal=true;return apply(...args);};
+  const hold=s.holdExpiredForHolder.bind(s);
+  s.holdExpiredForHolder=(...args)=>{checkedFreshGrant=true;return hold(...args);};
+  assert.throws(()=>s.finish(id,c,outcome,'Fixture summary','Fixture result','local-principal',null,'dot',null,
+    ()=>{captured=true;return null;}),error=>{
+   const frame=finishResultWorkerReply(error);
+   assert.equal(error.code,'invalid_finish_outcome');
+   assert.equal(frame?.isError,true);
+   assert.equal(frame.structuredContent.terminal,false);
+   assert.equal(frame.structuredContent.retry_same_claim,true);
+   assert.doesNotMatch(error.message,/unknown_fixture_outcome/);
+   return true;
+  });
+  assert.equal(checkedWithdrawal,false);
+  assert.equal(checkedFreshGrant,false);
+  assert.equal(captured,false);
+  assert.equal(s.get(id).status,'claimed');
+  assert.equal(s.get(id).report,null);
+  assert.deepEqual(s.get(id).lifecycle_events,events);
+  assert.deepEqual(s.get(id).delivery,notices);
+  assert.deepEqual(getClaim(),before);
+  const receipt=s.finish(id,c,'completed','Fixture summary','Fixture result');
+  assert.deepEqual(s.finish(id,c,'completed','Fixture summary','Fixture result'),{...receipt,duplicate:true});
+ }
+});
+
+test('an exact legacy receipt still replays, but a different unknown outcome cannot be accepted or stored',t=>{
+ const {s,id,c}=fixture(t);
+ const text='Fixture result', oldOutcome='legacy_fixture_outcome';
+ const receipt=s.finish(id,c,'completed','Fixture summary',text);
+ // Represent an old database that accepted this outcome before the new validation.
+ s.db.prepare('UPDATE reports SET outcome=? WHERE receipt_id=?').run(oldOutcome,receipt.receipt_id);
+ s.db.prepare("UPDATE delegated_results SET fields=json_remove(fields,'$._busy_finish_replay') WHERE report_id=?").run(receipt.receipt_id);
+ s.applyFacadeWithdrawal=()=>assert.fail('an unsupported outcome must not mutate a withdrawal');
+ const before=s.get(id);
+ assert.deepEqual(s.finish(id,c,oldOutcome,'Fixture summary',text),{...receipt,duplicate:true});
+ assert.throws(()=>s.finish(id,c,'another_fixture_outcome','Fixture summary',text),{code:'invalid_finish_outcome'});
+ assert.throws(()=>s.finish(id,c,oldOutcome,'Fixture summary','Different result'),{code:'invalid_finish_outcome'});
+ assert.equal(s.get(id).report.outcome,oldOutcome);
+ assert.deepEqual(s.get(id),before);
+});
+
+test('explicit typed provider refusal remains terminal and replays exactly',t=>{
+ const {s,id,c}=fixture(t);
+ const summary='Provider refusal', result='The provider declined the fixture.';
+ const receipt=s.finish(id,c,'refused_by_provider',summary,result);
+ assert.equal(receipt.terminal,true);
+ assert.equal(s.get(id).report.outcome,'refused_by_provider');
+ assert.deepEqual(s.finish(id,c,'refused_by_provider',summary,result),{...receipt,duplicate:true});
+});

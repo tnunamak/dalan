@@ -84,7 +84,9 @@ function inspect(file) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const held = new Set();
-process.once('exit', () => { for (const release of [...held]) release(); });
+// Registered on the first held lock, so importing this module stays inert.
+let exitHook = false;
+const releaseHeldAtExit = () => { for (const release of [...held]) release(); };
 
 function createExclusive(file, record) {
   const staged = `${file}.write-${randomBytes(12).toString('hex')}`;
@@ -171,6 +173,7 @@ export async function acquireLock(file, { attempts = 8, guardWaitMs = 2000 } = {
         }
       };
       held.add(release);
+      if (!exitHook) { exitHook = true; process.once('exit', releaseHeldAtExit); }
       return { token, release };
     }
     const seen = inspect(file);

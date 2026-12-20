@@ -19,6 +19,17 @@ export class T3PreDispatchAuthError extends T3PreDispatchError {
   constructor(message) { super(message); this.code = 'T3_PRE_DISPATCH_AUTH'; }
 }
 
+// Created only by the local synchronous check before a WebSocket frame.
+export class T3DispatchFenceRefused extends T3PreDispatchError {
+  constructor() {
+    super('T3 delivery authority was not confirmed before sending a frame');
+    this.code='T3_DISPATCH_FENCE_REFUSED';
+  }
+}
+export function assertT3BeforeFrame(beforeSend) {
+  if(beforeSend!==undefined&&beforeSend()!==true)throw new T3DispatchFenceRefused();
+}
+
 export function resultDeliveryIds(jobId, effectId) {
   if (typeof jobId !== 'string' || !jobId || typeof effectId !== 'string' || !effectId) {
     throw new Error('T3 result delivery requires job and effect IDs');
@@ -111,7 +122,7 @@ export function dispatchMode(projection) {
   return { type: 'start_immediately' };
 }
 
-export function rpcRequest(url, tag, payload) {
+export function rpcRequest(url, tag, payload, {beforeSend}={}) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     socket.binaryType = 'arraybuffer';
@@ -125,7 +136,14 @@ export function rpcRequest(url, tag, payload) {
       socket.close();
       error ? reject(error) : resolve(value);
     };
-    socket.addEventListener('open', () => socket.send(JSON.stringify({ _tag: 'Request', id: requestId, tag, payload, headers: [] })));
+    socket.addEventListener('open', () => {
+      if(done)return;
+      try {
+        const frame=JSON.stringify({ _tag: 'Request', id: requestId, tag, payload, headers: [] });
+        assertT3BeforeFrame(beforeSend);
+        socket.send(frame);
+      } catch(error) { finish(error); }
+    });
     socket.addEventListener('message', event => {
       try {
         const messages = JSON.parse(typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data));
@@ -158,7 +176,7 @@ export async function dispatchWithSession(origin, token, threadId, message, ids,
     text: message, attachments: [], createdBy: 'user', creationSource: 'web',
     dispatchMode: options.dispatchMode ?? dispatchMode(projection),
   };
-  return rpcRequest(wsUrl, 'orchestration.dispatchCommand', command);
+  return rpcRequest(wsUrl, 'orchestration.dispatchCommand', command,{beforeSend:options.beforeSend});
 }
 
 export async function dispatchT3Result(threadId, environmentId, jobId, effectId, message, options = {}) {

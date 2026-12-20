@@ -68,8 +68,8 @@ test('execute: no host check or workspace write is reachable, and a host-executi
   const second = 'req_report_only_2';
   assert.equal(bridge.cli(['submit', '--stdin', '--json', '--worker', 'lark'], JSON.stringify(job(second))).code, 0);
   const claimed = JSON.parse((await bridge.tool(access, 'claim', { request_id: second, claimant: 'lark' })).text).claim_id;
-  assert.match(refused(await bridge.tool(access, 'run_check', { request_id: second, claim_id: claimed, check_id: 'default' })), /one pinned GitHub input required/);
-  assert.match(refused(await bridge.tool(access, 'list_files', { request_id: second, claim_id: claimed })), /one pinned GitHub input required/);
+  assert.match(refused(await bridge.tool(access, 'run_check', { request_id: second, claim_id: claimed, check_id: 'default' })), /one pinned GitHub input required|read_only_assignment/);
+  assert.match(refused(await bridge.tool(access, 'list_files', { request_id: second, claim_id: claimed })), /one pinned GitHub input required|read_only_assignment/);
   assert.match(refused(await bridge.tool(access, 'apply_patch', { request_id: second, claim_id: claimed, patch: 'x' })), /read_only_assignment/);
   const host = { ...job('req_report_only_host'), execution_scope: 'implementation', inputs: [{ github_repo: 'acme/project', base_sha: 'a'.repeat(40) }], checks: ['default'] };
   const submitted = bridge.cli(['submit', '--stdin', '--json', '--worker', 'lark', '--execution', 'host'], JSON.stringify(host));

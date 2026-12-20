@@ -58,7 +58,11 @@ try {
   assert(liveClaim.value,JSON.stringify(liveClaim));
   assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',mixed.assignment.request_id)[0].relationship_id,mixedOptions.relationships.beta);
   const preview=await a.admin('POST','/submit-preview',{...mixed,assignment:{...mixed.assignment,request_id:'req_routed_preview'}});
-  assert.equal(preview.value?.verdict,'admissible',JSON.stringify(preview));
+  assert.equal(preview.value?.verdict,'defer',JSON.stringify(preview));
+  assert.equal(preview.value.preview.status,'conditional');
+  assert.equal(preview.value.dry_run,true);
+  assert.equal(preview.value.stored,false);
+  assert.deepEqual(preview.value.preview.unchecked,['bridge_open','recovery_point_open','destination_approval','repository_readiness']);
   assert.deepEqual(preview.value.excluded_workers,['alpha']);
   assert.equal(a.q('SELECT count(*) n FROM policy_work_orders WHERE request_id=?','req_routed_preview')[0].n,0);
   assert.match((await a.admin('POST','/submit',{...body('req_routed_explicit'),relationship_id:rel})).error,/routing/);

@@ -1,4 +1,4 @@
-import { readEnv } from './env.mjs';
+import { fixtureRuntimeEnabled, readEnv } from './env.mjs';
 import { parseJsonBody, safeDiagnostic } from './diagnostic.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -27,8 +27,14 @@ const executable=file=>{ try { fs.accessSync(file,fs.constants.X_OK); return fs.
 export const t3CliPath=fileURLToPath(new URL('./t3-cli.mjs',import.meta.url));
 // The one place that decides which program answers the adapter's T3 commands. A fixture override in test or dry-run mode must
 // name one executable file.
-export function t3Bin() {
-  const configured=(process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1')?readEnv('DALAN_T3CODE_BIN'):null;
+export function t3Bin(env=process.env) {
+  const configured=readEnv('DALAN_T3CODE_BIN',env);
+  if(!fixtureRuntimeEnabled(env)) {
+    if(configured||readEnv('DALAN_T3_DRY_RUN',env)==='1') {
+      throw Object.assign(new Error('T3 fixture overrides require the test preload.'),{code:'DALAN_T3_FIXTURE_ONLY'});
+    }
+    return t3CliPath;
+  }
   if(!configured) return t3CliPath;
   if(!path.isAbsolute(configured)||!executable(configured))
     throw Object.assign(new Error('The configured T3 CLI must be an absolute path to an executable file.'),{code:'DALAN_T3_INVALID_BINARY'});

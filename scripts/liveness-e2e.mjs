@@ -190,7 +190,7 @@ try {
     assert(!received.some(x=>x.body.startsWith('stale_claims:')),'stale claims paged before 30 observed minutes');
     now+=30*MIN;await checkAlerts(s,()=>{},pager);await checkAlerts(s,()=>{},pager);
     const stale=received.filter(x=>x.body.startsWith('stale_claims:'));
-    assert(stale.length===1&&/idle up to 80 min \(1 of 2 slots claimed\)/.test(stale[0].body),'stale_claims alert: '+stale[0]?.body);
+    assert(stale.length===1&&/observed for up to 80 min \(1 of 2 slots claimed\)/.test(stale[0].body),'stale_claims alert: '+stale[0]?.body);
     // Test note alerts on a fresh grant; a3's persisted lease expired during the stale-claim scenario.
     s.submit(payload('denial'),'t','e','owner');
     const claim=s.claim('denial','dot','local-principal',2).claim_id;
@@ -198,13 +198,13 @@ try {
     const logged=[],logTo=entry=>logged.push(entry);
     await checkAlerts(s,logTo,pager);await checkAlerts(s,logTo,pager);
     assert(!received.some(x=>x.body.startsWith('denial_mentioned:')),'denial_mentioned paged ntfy; it must be log-only');
-    const denial=logged.filter(x=>x.kind==='alert'&&x.message.startsWith('denial_mentioned:'));
+    const denial=logged.filter(x=>x.kind==='alert'&&x.alert_class==='denial_mentioned');
     assert(denial.length===1,'denial alert not deduplicated');
-    const quoted=denial[0].message.match(/"([^"]*)"/)[1];
-    assert(quoted.length<=80&&!/ghp_abc|Bearer eyJ/.test(denial[0].message),'denial alert leaks token or exceeds 80 chars: '+denial[0].message);
+    // The local log carries only the closed alert class: no quoted worker text, so no token or long text can leak.
+    assert(Object.keys(denial[0]).sort().join()==='alert_class,kind,matched_count'&&!/ghp_abc|Bearer eyJ/.test(JSON.stringify(denial[0])),'denial alert leaks worker text: '+JSON.stringify(denial[0]));
     s.progress('denial',claim,'routine update, nothing to see','local-principal');
     await checkAlerts(s,logTo,pager);
-    assert(logged.filter(x=>x.kind==='alert'&&x.message.startsWith('denial_mentioned:')).length===1,'benign note raised denial alert');
+    assert(logged.filter(x=>x.kind==='alert'&&x.alert_class==='denial_mentioned').length===1,'benign note raised denial alert');
     // Alert notes have no generic hex rule: a commit hash stays readable.
     assert(redactNote('0123456789abcdef'.repeat(2) + '0123 ok')==='0123456789abcdef'.repeat(2) + '0123 ok','hex changed');
     s.db.close();

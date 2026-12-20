@@ -22,7 +22,8 @@ const dbFile = join(dataDir(home), 'bridge.db');
 buildStatusCostFixture(dbFile, { shape: { ...LIVE_SHAPE, finished: 200, cancelled: 40, payloadBytes: 200, resultBytes: 100, wakes: 500,
   pickupDeadlines: 60, startDeadlines: 60, pickupEpisodes: 10 } });
 
-const bridge = await startStatusBridge(home, { extraEnv: { STATUS_SPY_IDLE: '1' } });
+// A fixture dry run never releases held wakes, so the held-wake timer is observed with the dry run off.
+const bridge = await startStatusBridge(home, { extraEnv: { STATUS_SPY_IDLE: '1', DOT_BRIDGE_T3_DRY_RUN: '0' } });
 let idle;
 try {
   await bridge.idle({ reset: true, maintenance: STARTUP_CYCLES });

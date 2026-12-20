@@ -66,3 +66,25 @@ dalan follow SUBAGENT_ID FIRST_REQUEST_ID --file fix-job.json --json
 
 The predecessor must be a finished job from this bridge home. `--follows` records the link only. Put what the next job needs in its brief, or use `--after` with `--pass-result` to have Dalan add it. `dalan get` on the new job shows the link under `follows`.
 
+
+
+## Settlement capacity by worker relationship
+
+The bridge's owner limits live in the service home's limits.json. The
+settlement_capacity setting is a ceiling in weighted units, not a count of
+worker slots. An ordinary job uses three units: one for the job and two
+reserved for later settlement steps.
+
+The optional settlement_relationship_capacity sets the ceiling for any one
+relationship, across ordinary admissions and batch reservations. It must be
+an integer of at least three and at most settlement_capacity minus three.
+An invalid setting is refused as invalid_settlement_relationship_capacity.
+With multiple enrolled relationships and no explicit ceiling, the default
+leaves three units outside any one relationship's ceiling. With one enrolled
+relationship or none, omitting the key keeps the full tenant ceiling.
+Capacity below six cannot fit one job for each of two relationships.
+
+This is a ceiling, not reserved capacity for every relationship. Other work
+may still fill the tenant. A new cap or enrollment limits new intake without
+moving or cancelling existing obligations. A batch that cannot fit is refused
+as settlement_capacity_full without reserving part of it.

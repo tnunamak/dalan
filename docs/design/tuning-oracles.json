@@ -27,6 +27,12 @@
   },
   {
    "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.maxFencedClaimDropsPerJob",
+   "value": 3,
+   "oracle": "scripts/claim-statechart-test.mjs#ordinary fenced drops retry below the limit and end visibly across restart"
+  },
+  {
+   "file": "src/store.mjs",
    "name": "defaultRedeliveryLimits.silenceMs",
    "value": 1200000,
    "oracle": "baseline-pre-v3"

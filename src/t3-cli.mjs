@@ -176,7 +176,7 @@ async function t3Json(command, args, input) {
 
 async function readThread(s, threadId, flags) {
   const projection = await bounded(s, threadId);
-  if (!projection) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
+  if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==threadId) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
   const messages = threadMessages(projection, { detail: flags.detail, turns: count(flags.turns), maxChars: count(flags['max-chars']) });
   const shownRuns = new Set(messages.map(message => message.runId));
   return { thread: { ...threadMetadata(projection), messages, view: { omittedTurns: Math.max(0, byOrdinal(projection.runs).length - shownRuns.size) } }, runtime: { environmentId: s.environmentId } };
@@ -250,7 +250,7 @@ export async function run(argv, stdin = readStdin) {
       return { thread: projection ? threadMetadata(projection) : null, runtime: { environmentId: s.environmentId } };
     });
   }
-  if (key === 'threads read') return withSession(s => readThread(s, flags.thread, flags));
+  if (key === 'threads read') return withSession(s => readThread(s, flags.thread, flags),flags['expected-environment']);
   if (key === 'threads send') {
     const selection = modelSelection(flags, 'threads send');
     const idempotencyKey = flags['idempotency-key'];
@@ -331,13 +331,13 @@ export async function run(argv, stdin = readStdin) {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
         const projection = await bounded(s, flags.thread);
-        if (!projection) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
+        if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==flags.thread) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
         const busy = byOrdinal(projection.runs).some(run => activeStatuses.has(run.status) || run.status === 'queued');
         if (!busy) return readThread(s, flags.thread, { ...flags, turns: flags.turns ?? '1' });
         if (Date.now() >= deadline) throw new T3CliError('THREAD_WAIT_TIMEOUT', `thread still running after ${timeoutMs / 1000} s`);
         await new Promise(resolve => setTimeout(resolve, Math.min(2000, Math.max(0, deadline - Date.now()))));
       }
-    });
+    },flags['expected-environment']);
   }
   if (key === 'threads list') {
     // The server's shell snapshot holds every thread's summary in one read. Rows are cut to the fields Dalan shows, newest first.
@@ -364,7 +364,7 @@ export async function run(argv, stdin = readStdin) {
         archivedAt: t.archivedAt ?? null, settledAt: t.settledAt ?? null,
       }));
       return { threads, total: rows.length, truncated: rows.length > threads.length, projects: all.map(project => ({ id: project.id, title: project.title ?? null, workspaceRoot: project.workspaceRoot ?? null })), runtime: { environmentId: s.environmentId } };
-    });
+    },flags['expected-environment']);
   }
   if (key === 'threads set') throw new T3CliError('T3_UNSUPPORTED', 'threads set: changing a thread\'s provider, model or modes has no equivalent on the supported T3 surface; pass --provider/--model on the next send instead');
   throw new T3CliError('T3_USAGE', `unknown command: ${[group, verb].filter(Boolean).join(' ') || '(none)'}`);

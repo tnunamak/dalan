@@ -171,3 +171,17 @@ test('W2a-51: a report larger than one chunk is served in pieces of at most 256 
   assert.ok(Buffer.concat(parts).equals(bytes));
   assert.throws(()=>serve(1000),/invalid W2 report projection/,'an offset inside a chunk is refused');
 });
+
+// A host that cannot verify confined descriptors serves no W2 report bytes either; the receipt does not bypass that gate.
+test('the receipt-authorized W2 report byte path stops at the confined-descriptor gate before any read',async()=>{
+  const {serveW2ReportProjection}=await import('../src/w2-owner-inbox.mjs');
+  const bytes=Buffer.from('fixture report'), sha256=createHash('sha256').update(bytes).digest('hex');
+  let reads=0, written=false;
+  const store={readW2Report:()=>{reads++;return bytes;}};
+  const parameters=new URLSearchParams({id:'art_w2_gate_report',w2_job:'w2-gate-job-x',w2_receipt:'rgate',w2_size:String(bytes.length),w2_sha256:sha256,w2_offset:'0'});
+  const res={writeHead:()=>{written=true;},end:()=>{written=true;}};
+  assert.throws(()=>serveW2ReportProjection({store,method:'GET',owner:'owner',parameters,res,
+    authorizeBytes:()=>{throw Object.assign(new Error('confined descriptors unavailable'),{code:'confined_workspace_unavailable'});}}),
+    {code:'confined_workspace_unavailable'});
+  assert.equal(reads,0);assert.equal(written,false);
+});

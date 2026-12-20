@@ -672,3 +672,37 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
 }
 
 console.log('service installer: PASS');
+
+test('a pending first Store is retryable but an initialized missing Store is refused', async t => {
+  const fixture = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-install-store-')));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const home = path.join(fixture, 'home');
+  const testEnv = { ...process.env, HOME: fixture, XDG_CONFIG_HOME: path.join(fixture, '.config') };
+  const receipt = defaultPath(home, '.config/dot-bridge', 'service-install.json');
+  const db = defaultPath(home, '.local/share/dot-bridge', 'bridge.db');
+  let starts=0;
+  const installer = overrides => install({
+    home, origin: 'https://install.example.test', target: '127.0.0.1:8790', port: 8790, workers: ['dot'],
+  }, {
+    env:testEnv, platform:'linux', repo:'/opt/dalan', node:'/usr/bin/node',
+    spawn:(command,args)=>{
+      if(command==='systemctl'&&args.some(arg=>arg==='--now'||arg==='start'||arg==='restart')) starts++;
+      return { status:0, stdout:'', stderr:'' };
+    },
+    waitForSocket:async()=>{ assert.ok(fs.existsSync(db)); return true; }, ...overrides,
+  });
+  await assert.rejects(installer({provisionStore:()=>{
+    assert.equal(JSON.parse(fs.readFileSync(receipt,'utf8')).install_store,'pending');
+    throw new Error('fixture interruption before Store creation');
+  }}),/fixture interruption/);
+  assert.equal(starts,0);
+  assert.equal(fs.existsSync(db),false);
+  assert.equal((await installer()).started,true);
+  assert.equal(JSON.parse(fs.readFileSync(receipt,'utf8')).install_store,'initialized');
+  const priorStarts=starts;
+  fs.unlinkSync(db);
+  await assert.rejects(installer(),{code:'restore_recovery_required'});
+  assert.equal(fs.existsSync(db),false);
+  assert.equal(starts,priorStarts);
+});
+

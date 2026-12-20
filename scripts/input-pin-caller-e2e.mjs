@@ -41,7 +41,8 @@ const cliSubmit = (name, body) => {
 let service, client;
 try {
   fs.mkdirSync(path.join(home, 'bin'), { recursive: true });
-  fs.writeFileSync(path.join(home, 'bin', 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  // The fixture runtime scrubs inherited Git config (the url rewrite below), so the stub answers the commit lookup from the disposable repository.
+  fs.writeFileSync(path.join(home, 'bin', 'gh'), `#!/bin/sh\ncase "$2" in repos/test/fixture/commits/*) exec git -C ${JSON.stringify(fixture)} rev-parse --verify --quiet "\${2##*/}^{commit}";; esac\nexit 1\n`, { mode: 0o755 });
   fs.mkdirSync(path.join(home, '.config/dot-bridge'), { recursive: true });
   fs.writeFileSync(path.join(home, '.config/dot-bridge/workers.json'), JSON.stringify({ default_execution: 'none',
     workers: { dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], repos: ['test/fixture'] } } }), { mode: 0o600 });
