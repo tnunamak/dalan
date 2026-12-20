@@ -292,7 +292,8 @@ export function submitIntentDigest(identity,delivery,environmentId,review,priori
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
 export const ADAPTIVE_LANES_RETIRED='adaptive_lanes is retired: Dalan v3 adopts no per-worker inferred capacity as an authority (v3:41). Remove it from limits.json or set every worker to false; use worker_max_claims for a fixed cap.';
-const defaultRedeliveryLimits={dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:DEFAULT_WORKER_SILENCE_MS,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerStartWindowMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
+const DEFAULT_MAX_FENCED_CLAIM_DROPS = 3;
+const defaultRedeliveryLimits={maxFencedClaimDropsPerJob:DEFAULT_MAX_FENCED_CLAIM_DROPS,dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:DEFAULT_WORKER_SILENCE_MS,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerStartWindowMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const RUN_DEADLINE_MARK=' (run deadline)';
 const HOUR=3600000, iso=ms=>new Date(ms).toISOString();
 const MINUTE=60000;
@@ -428,6 +429,9 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const maxClaimExpiriesPerJob=value.max_claim_expiries_per_job??null;
   if(maxClaimExpiriesPerJob!==null&&(!Number.isSafeInteger(maxClaimExpiriesPerJob)||maxClaimExpiriesPerJob<1||maxClaimExpiriesPerJob>100))
     throw new Error('invalid max_claim_expiries_per_job');
+  const maxFencedClaimDropsPerJob=value.max_fenced_claim_drops_per_job??DEFAULT_MAX_FENCED_CLAIM_DROPS;
+  if(!Number.isSafeInteger(maxFencedClaimDropsPerJob)||maxFencedClaimDropsPerJob<1||maxFencedClaimDropsPerJob>100)
+    throw new Error('invalid max_fenced_claim_drops_per_job');
   // adaptive_lanes is retired: a worker's lane count learned from expiries and finishes is inferred capacity, and v3:41 adopts
   // no per-worker inferred capacity as an authority (v3:43 defers adaptive control constants). An empty or all-false map
   // still loads so existing limits files keep working; turning it on is refused.
@@ -537,7 +541,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw Object.assign(new Error(`invalid settlement_capacity: ${settlementCapacity} is below the minimum of ${minSettlementCapacity}. Each job holds 1 slot for itself and ${RESERVED_TRANSITIONS_PER_JOB} reserved for its blocked transitions, so a smaller capacity would refuse every submit as settlement_capacity_full.`), { code: 'invalid_settlement_capacity' });
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {maxFencedClaimDropsPerJob,...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -4286,6 +4290,23 @@ export class Store {
     const count=this.claimExpiries(id);
     return count>=max?{count,max}:null;
   }
+  fencedClaimDropLimit(id,old) {
+    if(this.isProtocolJob(id)||this.pullQueue.row(id)||this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return null;
+    const max=this.limits.maxFencedClaimDropsPerJob??DEFAULT_MAX_FENCED_CLAIM_DROPS;
+    const rows=this.db.prepare(`SELECT epoch,reason FROM stop_unproved_holds WHERE request_id=?
+      AND resolution='epoch_fenced_no_outside_effect' AND residual IS NULL ORDER BY epoch,claim_id`).all(id);
+    if(rows.length<max)return null;
+    const summary=`fenced_claim_drop_limit: Dalan closed this job after ${rows.length} fenced claim drops without reported outside effects (configured limit ${max})`;
+    const details=rows.map(r=>`- Epoch ${r.epoch}: ${Store.clipBytes(redactOutput(String(r.reason)),400).replace(/\s+/g,' ')}`);
+    const at=this.stamp();
+    this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason='fenced_claim_drop_limit' WHERE request_id=? AND state='active'").run(at,id);
+    this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
+    const receipt_id=this.systemTerminalReportInTransaction(id,old,'failed',summary,[summary,'','Recorded reasons:',...details].join('\n'),'fenced_claim_drop_limit');
+    return {request_id:id,count:rows.length,max,receipt_id};
+  }
+  fencedClaimDropError(id,info) {
+    return Object.assign(new Error(JSON.stringify({error:'fenced_claim_drop_limit',message:`Dalan stopped offering ${id} after ${info.count} fenced claim drops. Read its terminal report for each reason.`,...info})),{code:'fenced_claim_drop_limit'});
+  }
   // Ends the job as a failed report from the bridge, through the same tables and delivery as a worker's finish: a report row, a
   // completed lifecycle event, the result notification and the delegated result. What the worker left behind stays in the report:
   // its last progress notes and the artifacts it uploaded or sealed.
@@ -4537,6 +4558,8 @@ export class Store {
     const since=new Date(this.nowMs()-7*86_400_000).toISOString();
     const counts=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
       WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NOT NULL AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
+    const safeDrops=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
+      WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NULL AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
     const held=new Map(this.db.prepare('SELECT worker,count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL GROUP BY worker').all().map(r=>[r.worker,r.n]));
     const releases=new Map(this.db.prepare(`SELECT worker,release_kind,count(*) n FROM voluntary_release_receipts
       WHERE released_at>=? AND release_kind IS NOT NULL GROUP BY worker,release_kind`).all(since)
@@ -4556,6 +4579,7 @@ export class Store {
         handback_without_progress_7d:releases.get(JSON.stringify([worker,'handback_without_progress']))??0,
         held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
           note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
+        fenced_claim_drops_7d:safeDrops.get(worker)?.n??0,last_fenced_claim_drop_at:safeDrops.get(worker)?.last??null,
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
     }))};
   }
@@ -7113,6 +7137,7 @@ export class Store {
     })));
     // The scan cursor committed above; the caller sees scan-in-progress, not "no work".
     if(claim?.w1_scan_in_progress) throw scanInProgressError(id,claim.w1_scan_in_progress);
+    if(claim?.fenced_claim_drop_limit) throw this.fencedClaimDropError(id,claim.fenced_claim_drop_limit);
     if(claim?.lease_expired_repeatedly) throw new Error(JSON.stringify({error:'lease_expired_repeatedly',message:`Assignment ${id} ended: its claim lease expired ${claim.lease_expired_repeatedly.count} times without a finish, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
     const parkedAnswer=claim?.claim_id&&Number.isSafeInteger(claim.epoch)?parkedAnswerForClaim(this.db,id,claim.epoch):null;
     return nonterminalOutcome(id,{...claim,...(parkedAnswer?{parked_answer:parkedAnswer}:{}),...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
@@ -7275,6 +7300,8 @@ export class Store {
       this.lifecycle(id,'abandoned','system',why,old);
       this.recordFencedRecovery(old,why,`worker:${subject}`);
       this.laneFreed();
+      const fenced=this.fencedClaimDropLimit(id,old);
+      if(fenced)return {fenced_claim_drop_limit:fenced};
       // The job's last allowed lease expiry was this one: end it as a failure instead of granting it again.
       const lost=!unstarted&&!capped&&!ownerHeld&&!why.startsWith('unworked:')&&!this.hardDeadlineReached(old)?this.repeatedExpiry(id):null;
       if(lost) {
@@ -7321,6 +7348,8 @@ export class Store {
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
     this.recordFencedRecovery(old,this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
+    const fenced=this.fencedClaimDropLimit(id,old);
+    if(fenced){this.laneFreed();return {fenced_claim_drop_limit:fenced};}
     const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs,runCap);
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
     this.markBatchGrant(id,acquisitionId,batchMode);
@@ -7358,6 +7387,7 @@ export class Store {
   resume(id,subject='local-principal',connectionId=null) {
     const outcome=this.resumeOutcome(id,subject,connectionId);
     if(outcome?.w1_scan_in_progress) throw scanInProgressError(id,outcome.w1_scan_in_progress);
+    if(outcome?.fenced_claim_drop_limit) throw this.fencedClaimDropError(id,outcome.fenced_claim_drop_limit);
     return outcome;
   }
   resumeOutcome(id,subject,connectionId) { return this.destinationOutcome(this.transaction(() => {
@@ -7390,7 +7420,11 @@ export class Store {
     // new tail sequence through the ordinary chooser, like the same case on the claim route. A live lease is held work, not a fresh grant.
     const w1Resume=expiredWithoutProof?this.w1TakeoverGateInTransaction(a,old.worker,{}):null;
     if(w1Resume?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Resume.w1_scan}};
-    if(expiredWithoutProof) this.recordFencedRecovery(old,this.ownerAbandonReason(id,old.claim_id)??this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
+    if(expiredWithoutProof) {
+      this.recordFencedRecovery(old,this.ownerAbandonReason(id,old.claim_id)??this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
+      const fenced=this.fencedClaimDropLimit(id,old);
+      if(fenced){this.laneFreed();return {fenced_claim_drop_limit:fenced};}
+    }
     const {claimId}=this.startNextEpoch(old,old.claimant,old.acquisition_id,this.claimLeaseMs(old),connectionId??old.connection_id,old.run_timeout_ms??null);
     this.w1CommitInTransaction(w1Resume,id); // resume cannot ask for a lease or an acquisition, so the epoch keeps the ones the worker was granted (its exact retry of a lost reply still matches)
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch:old.epoch+1});
@@ -7482,6 +7516,9 @@ export class Store {
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
+    const fenced=this.fencedClaimDropLimit(id,old);
+    if(fenced){this.laneFreed();return {...fenced,status:'finished',failed:'fenced_claim_drop_limit',
+      abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};}
     if(expired&&!unstarted&&!capped&&!ownerHeld&&!reason.startsWith('unworked:')) {
       const lost=this.hardDeadlineReached(old)?null:this.repeatedExpiry(id);
       if(lost) {
