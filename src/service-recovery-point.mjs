@@ -218,10 +218,13 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new'].includes(error.code)) throw error;
       }
       if(proof)return publish(file,proof);
-      if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} was kept; it did not verify.`);
       // Only a never-published, unqualified file in this check's private stage is removed.
+      // A stop during sealing leaves exactly such a partial file; keeping it would
+      // wedge every later report-only check until an operator deleted it.
       fs.unlinkSync(file);
       syncDirectory(staged);
+      // Report-only makes at most one several-GB copy per attempt: the next copy waits for the next check.
+      if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} did not verify and was removed; the next check makes a new one.`);
       return null;
     };
     const names=fs.readdirSync(staged).sort();

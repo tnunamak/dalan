@@ -52,23 +52,32 @@ test('report-only still verifies and reports a real retained backup',async t=>{
   assert.equal(gate.status().reason,null);
 });
 
-test('report-only cooldown persists across callers and existing incomplete staging is kept',t=>{
+test('report-only cooldown persists across callers and an unverified staged copy is removed, one copy per attempt',t=>{
   const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
-  let now=Date.now(),staged,runs=0;
+  let now=Date.now(),runs=0;
   const check=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now,backup:(file,options)=>{
     const made=backupDatabase(file,options);
-    runs++;staged=made.path;
-    fs.writeFileSync(path.join(h.configRoot,'limits.json'),'{}',{mode:0o600});
+    runs++;
+    fs.writeFileSync(path.join(h.configRoot,'limits.json'),JSON.stringify({run:runs}),{mode:0o600});
     return made;
   }});
-  assert.throws(check,/kept|not verify/i);
+  assert.throws(check,/removed/i);
+  assert.deepEqual(fs.readdirSync(stage),[],'the unverified staged copy is not left to wedge later checks');
   assert.throws(check,/six-hour cooldown/i);
-  const before=fs.readFileSync(staged);
-  now+=6*60*60*1000+1;
-  assert.throws(check,/kept|not verify/i);
   assert.equal(runs,1);
-  assert.deepEqual(fs.readdirSync(stage),[path.basename(staged)]);
-  assert.deepEqual(fs.readFileSync(staged),before);
+  now+=6*60*60*1000+1;
+  assert.throws(check,/removed/i);
+  assert.equal(runs,2,'one copy per attempt, after the cooldown');
+});
+
+test('report-only removes a partial staged copy left by a stopped check', t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const partial=path.join(stage,'bridge.db.backup-20261220-000000.bak');
+  fs.writeFileSync(partial,'partial seal cut off by SIGKILL',{mode:0o600});
+  assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:()=>assert.fail('no second copy in the same attempt')}),/removed/i);
+  assert.equal(fs.existsSync(partial),false);
+  assert.ok(verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>Date.now()+7*60*60*1000}).file,'the next check after the cooldown verifies a fresh copy');
 });
 
 function setup(t) {
