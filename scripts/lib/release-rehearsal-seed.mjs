@@ -26,6 +26,9 @@ try {
     args[28] = 'owner-digest';
     args[29] = 'Keep the report as rehearsal history.';
     store.submit(...args);
+    const assignment = store.db.prepare('SELECT consumer, action FROM assignments WHERE request_id=?').get(id);
+    assert.equal(assignment?.consumer,'owner-digest','seeded consumer (Store.submit positional contract changed)');
+    assert.equal(assignment?.action,'Keep the report as rehearsal history.','seeded action (Store.submit positional contract changed)');
     const grant = store.claim(id, 'rehearsal-history', 'local-principal', 6);
     assert.ok(grant.claim_id, 'fixture needs an ordinary granted claim');
     const bytes = Buffer.from('Invented report artifact for historical job ' + index + '\n');
