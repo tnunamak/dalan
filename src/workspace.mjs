@@ -199,7 +199,8 @@ const payloadRepo=payload=>{try{return JSON.parse(payload).inputs?.[0]?.github_r
 const worktrees=path.join(root,'worktrees'), artifacts=path.join(root,'artifacts'), caches=path.join(root,'caches'), sharedNpm=path.join(caches,'shared','npm');
 // Scoped, calm errors for a workspace that is closed to this claim. Each names the request and says only that request is affected.
 // Callers match `error`, not the prose. Same JSON-in-message shape as review_mode_read_only.
-const coded=(error,message)=>new Error(JSON.stringify({error,message}));
+export const workspaceAuthorityError=(code,message)=>Object.assign(new Error(JSON.stringify({error:code,message})),{code});
+const coded=workspaceAuthorityError;
 // A skip reason stored as evidence and shown to the caller is a stable code, never a raw error: git and fs errors carry absolute
 // paths, and coded errors carry a JSON body. Short plain messages without path or JSON characters pass through.
 export const checkSkipReason=error=>{
@@ -2044,10 +2045,11 @@ export class Workspace {
         // The companion refusal comes before any setup (v3 Amendment 3 item 2), and host dependency preparation is setup too.
         // prepareEnvironment verifies it again and builds the receipt.
         verifyCompanionBinding({approved:ownerAuthorization.spec?.companion??null,baseSha:input.base_sha,readBlob:name=>baseBlob(dir,input.base_sha,name)});
-        const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
+        const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId,assertCurrentAuthority});
+        assertCurrentAuthority();
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
         environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
-          cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
+          assertCurrentAuthority,cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
         if(finishFacts&&environment.companion) finishFacts.companion=environment.companion;
@@ -2060,6 +2062,7 @@ export class Workspace {
       }
       assertCurrentAuthority();
       const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+        beforeLaunch:assertCurrentAuthority,
         onStarted:phase=>{
           if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
@@ -2394,7 +2397,7 @@ export class Workspace {
   // pinned base commit's package.json and lockfile (the owner's trust decision: the repository and check are allowlisted),
   // an absent entry is built once here instead of failing every check with an owner-only recovery command. A changed
   // manifest or lock is the worker's own input, so it is never installed here: the check fails as before.
-  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null}={}) {
+  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null,assertCurrentAuthority=()=>{}}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
@@ -2429,7 +2432,9 @@ export class Workspace {
       } catch(error) {return error.code==='dependencies_unprepared';}
     };
     const prepare=async fn=>{
+      assertCurrentAuthority();
       const entry=await fn(dir);
+      assertCurrentAuthority();
       prepared=true;
       try {afterBridgePreparation(entry,repo,{...retention,mayEvict});}
       catch { /* a failed best-effort sweep must not fail a prepared check */ }
@@ -2457,6 +2462,8 @@ export class Workspace {
   prepareOwnerSetup(options) { return preparePreparedEnv(options); }
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
     const {repo=null,budgets,maskPaths=[],cancelled}=options;
+    const assertCurrentAuthority=options.assertCurrentAuthority??(()=>{});
+    assertCurrentAuthority();
     // Recheck the digest before touching the base or preparing anything.
     // planDigest audit: the only caller passing a frozen digest is owner verification, with
     // frozen.checkDigests[check_id] -- fingerprint(normalizeOwnerCheck(spec) minus
@@ -2485,12 +2492,14 @@ export class Workspace {
         :`${code}: could not confirm that ${file} matches the base commit; restore it to the base commit's bytes and run the check again`),{code});
     }
     const exportBase=destination=>{
+      assertCurrentAuthority();
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,companionMount,
+    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:options=>runHostBudget({...options,beforeLaunch:assertCurrentAuthority}),cancelled,masks:maskPaths,companionMount,
       companion:verified?{repo:verified.receipt.repo,path:verified.receipt.path,digest:verified.receipt.digest}:null,
       maskPaths:source=>maskPaths.filter(name=>inspectMaskEntry(source,name)!==null)});
+    assertCurrentAuthority();
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...receipt(prepared),...(companion?{companion,companionMount}:{})};
   }
   async runConfined(requestId,dir,command,spec,options={}) {
@@ -2507,7 +2516,7 @@ export class Workspace {
     });
   }
 
-  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,singleAttempt=false}={}) {
+  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,beforeLaunch,singleAttempt=false}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.assignmentMetadata(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.assignmentMetadata(requestId).assignment));
@@ -2534,7 +2543,7 @@ export class Workspace {
         throw new Error('first_party_build_authority_changed');
     }
     return runHostBudget({dir,budgets,singleAttempt,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
-      onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
+      beforeLaunch,onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
 

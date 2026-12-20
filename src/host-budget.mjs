@@ -148,7 +148,13 @@ export async function runHostBudget(options) {
   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, companionMount = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+// Authority is checked synchronously at the actual native launch seam.
+export function guardedHostLaunch(beforeLaunch, launch) {
+  beforeLaunch?.();
+  return launch();
+}
+
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, companionMount = null, toolchain = null, cancelled = () => false, beforeLaunch, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
@@ -247,7 +253,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   if (oomKilledAt !== undefined && now() - oomKilledAt < HOST_CHECK_OOM_RETRY_DELAY_MS) return deferredOomReservation({ unit, budgets, killedAt: oomKilledAt, at: now() });
   const args = ['--user', '--quiet', '--wait', '--pipe', '--collect', `--unit=${unit}`, ...properties.map(p => `--property=${p}`), '--', process.execPath, service];
   const started=performance.now();
-  const child = spawn('/usr/bin/systemd-run', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = guardedHostLaunch(beforeLaunch,()=>spawn('/usr/bin/systemd-run', args, { stdio: ['pipe', 'pipe', 'pipe'] }));
   onSpawned();
   child.stdin.write(serialized+'\n'+(maskManifest.pages.length?maskManifest.pages.join('\n')+'\n':''));
   let buffer = '', message = null, stopped = null, pid = null, stderr = '', invalidResponse = false;
