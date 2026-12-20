@@ -3,13 +3,20 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { join, resolve } from 'node:path';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const home = await mkdtemp(join(tmpdir(), 'dalan-bridge-fake-'));
+const clock = join(home, 'clock');
+const ack = join(home, 'tick-ack');
+const base = Date.now();
+await Promise.all([writeFile(clock, '0'), writeFile(ack, '0')]);
+const deliveries = new EventEmitter();
 const threadId = '00000000-0000-4000-8000-000000000001';
 let port;
 const children = new Set();
@@ -23,6 +30,8 @@ const env = {
   DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
   DOT_BRIDGE_PORT: '0',
   PATH: `${join(home, 'bin')}:${fixtureEnv(home).PATH}`,
+  CONFORMANCE_CLOCK_FILE: clock, CONFORMANCE_TICK_ACK_FILE: ack, CONFORMANCE_BASE_MS: String(base),
+  CONFORMANCE_PRINT_TICK_ACK: '1',
   NODE_ENV: 'test', DALAN_T3CODE_BIN: join(home, 'bin', 't3code'), T3CODE_HOME: join(home, '.t3-unused')
 };
 
@@ -75,28 +84,33 @@ if (args.includes('send')) {
 `, { mode: 0o755 });
 }
 
-async function waitFor(predicate, label) {
-  const start = Date.now();
-  while (Date.now() - start < 7000) {
-    if (await predicate()) return;
-    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
-  }
-  throw new Error(`timed out waiting for ${label}`);
+async function tick(child) {
+  await writeFile(clock, String(Date.now() - base));
+  const acknowledged = once(child, 'fixtureSchedulerTick');
+  assert(child.kill('SIGUSR2'), 'fixture service could not run a scheduler tick');
+  await Promise.race([acknowledged, once(AbortSignal.timeout(7000), 'abort').then(() => { throw new Error('scheduler tick not acknowledged'); })]);
 }
 
 async function startService() {
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  // The new child starts its own acknowledgement sequence at zero.
+  await writeFile(ack, '0');
+  const child = spawn(process.execPath, ['--import', './scripts/conformance/clock-preload.mjs', 'src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child);
   process.once('exit', () => child.kill('SIGTERM')); // never leave a test server running if the process dies early
   child.once('exit', () => children.delete(child));
-  let ready = false, output = '';
-  child.stdout.setEncoding('utf8').on('data', (chunk) => {
-    output += chunk;
-    const match=output.match(/MCP listening on 127\.0\.0\.1:(\d+)/);
-    if(match){port=Number(match[1]);ready=true;}
+  const ready = new Promise(resolveReady => {
+    createInterface({input:child.stdout}).on('line', line => {
+      if (line === 'fixture scheduler tick acknowledged') child.emit('fixtureSchedulerTick');
+      const match=line.match(/MCP listening on 127\.0\.0\.1:(\d+)/);
+      if (match) { port=Number(match[1]); resolveReady(); }
+    });
   });
   child.stderr.setEncoding('utf8').on('data', (chunk) => process.stderr.write(chunk));
-  await waitFor(() => ready, 'service');
+  await Promise.race([
+    ready,
+    once(child, 'exit').then(() => { throw new Error('fixture service exited before listening'); }),
+    once(AbortSignal.timeout(7000), 'abort').then(() => { throw new Error('fixture service did not listen'); }),
+  ]);
   return child;
 }
 
@@ -141,6 +155,7 @@ async function main() {
       return;
     }
     received.push({ headers: req.headers, data });
+    deliveries.emit('assignment');
     res.writeHead(204).end();
   });
   await new Promise((resolveListen) => webhook.listen(0, '127.0.0.1', resolveListen));
@@ -171,7 +186,11 @@ async function main() {
   assert(JSON.parse(reorderedSubmit.stdout).duplicate === true, 'property order changed request identity');
   const conflictingSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', threadId, '--stdin', '--consumer', 'owner-digest', '--allow-main', '--json'], JSON.stringify({ ...payload, brief: 'changed objective' }));
   assert(conflictingSubmit.code !== 0 && conflictingSubmit.stderr.includes('conflict'), 'changed duplicate submit was accepted');
-  await waitFor(() => received.length === 1, 'assignment event');
+  await tick(service);
+  if (received.length === 0) {
+    await Promise.race([once(deliveries, 'assignment'), once(AbortSignal.timeout(7000), 'abort').then(() => { throw new Error('assignment event not received'); })]);
+  }
+  assert(received.length === 1, 'expected one assignment event');
   assert(received[0].data.name === 'assignment.available' && received[0].data.data.request_id === requestId, 'wrong event payload');
   log('PASS submit duplicate and signed event');
 
@@ -232,7 +251,7 @@ async function main() {
   log('PASS claim progress finish duplicates');
 
   // A T3 dry run is never a delivery: the owner notice is not drained, nothing is attempted, and nothing reads as delivered.
-  await new Promise((resolveWait) => setTimeout(resolveWait, 1500));
+  await tick(service);
   {
     const get = await run([process.execPath, 'bin/dalan.mjs', 'get', requestId, '--json']);
     const t3Items = JSON.parse(get.stdout).delivery.filter((item) => item.kind === 't3');

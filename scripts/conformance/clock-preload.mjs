@@ -28,6 +28,13 @@ class FakeDate extends RealDate {
 globalThis.Date = FakeDate;
 Object.defineProperty(globalThis,Symbol.for('dalan.fixture.clock'),{value:fakeNow});
 
+// Opt in when the fixture needs to advance both wall-clock due dates and monotonic throttles.
+// Real timers, and all other conformance fixtures, retain their normal behavior.
+if (process.env.CONFORMANCE_ADVANCE_MONOTONIC === '1') {
+  const monotonicNow = performance.now.bind(performance);
+  Object.defineProperty(performance, 'now', { value: () => monotonicNow() + (fakeNow() - base) });
+}
+
 const realSetInterval = globalThis.setInterval;
 const drains = [];
 globalThis.setInterval = function patchedSetInterval(fn, ms, ...rest) {
@@ -37,5 +44,9 @@ globalThis.setInterval = function patchedSetInterval(fn, ms, ...rest) {
 let acked = 0;
 process.on('SIGUSR2', async () => {
   try { for (const fn of drains) await fn(); }
-  finally { acked += 1; fs.writeFileSync(ackFile, String(acked)); }
+  finally {
+    acked += 1;
+    fs.writeFileSync(ackFile, String(acked));
+    if (process.env.CONFORMANCE_PRINT_TICK_ACK === '1') console.log('fixture scheduler tick acknowledged');
+  }
 });

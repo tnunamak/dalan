@@ -31,7 +31,7 @@ test('pin input list includes a linked workspace manifest without its own import
 });
 
 test('a warm linked manifest must still match the check’s pinned base',async t=>{
-  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'pnpm-linked-pin-')));
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(),'.tmp','pnpm-linked-pin-')));
   const repo=path.join(root,'repo'), home=path.join(root,'home');
   const savedHome=process.env.HOME, original=childProcess.spawnSync;
   let seed=true;
@@ -90,7 +90,8 @@ test('a warm linked manifest must still match the check’s pinned base',async t
 });
 
 test('warm npm and Go trees still require complete pinned inputs',async t=>{
-  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'npm-go-warm-pin-')));
+  // The cache guard checks every ancestor, so the runner's shared TMPDIR is not a valid fixture home.
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(),'.tmp','npm-go-warm-pin-')));
   const home=path.join(root,'home'), npm=path.join(root,'npm'), go=path.join(root,'go'), goNoSum=path.join(root,'go-no-sum'), cli=path.join(root,'npm-cli.js');
   const saved={home:process.env.HOME,npm:process.env.npm_execpath}, original=childProcess.spawnSync;
   let seed=true, installs=0;
