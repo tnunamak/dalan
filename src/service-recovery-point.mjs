@@ -122,6 +122,17 @@ function reserveReportCheck(root,now) {
   return file;
 }
 
+// A report-only check never adds a second several-GB copy while an earlier
+// published copy is still kept unverified: each six-hour retry would otherwise
+// leave one more copy beside the database until the disk fills.
+function refuseWhileKeptCopyUnverified(root,parent) {
+  let kept=null;
+  try { kept=JSON.parse(fs.readFileSync(path.join(root,'last-publish-note.json'),'utf8'))?.file; } catch { return; }
+  if(typeof kept!=='string'||kept!==path.basename(kept))return;
+  if(!fs.lstatSync(path.join(parent,kept),{throwIfNoEntry:false})?.isFile())return;
+  throw operatorError(`The backup ${path.join(parent,kept)} from an earlier check is kept but has not verified, so the report-only check will not make another copy. Remove that file or run \`dalan backup\` to make a new one.`);
+}
+
 export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,preview=restoreDatabase,now=Date.now}={}) {
   const {dbFile,configRoot,witnessRoot,supported,reportOnly=false}=options;
   const parent=path.dirname(dbFile), root=path.join(parent,'.service-recovery-work');
@@ -239,6 +250,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(!copy.openable||!copy.encrypted)continue;
       try { const proof=certify(copy.path); if(proof)return accept(proof); } catch { /* leave all retained copies untouched */ }
     }
+    if(reportOnly)refuseWhileKeptCopyUnverified(root,parent);
     const name=`${path.basename(dbFile)}.backup-${stampOf(now())}.bak`;
     const out=path.join(staged,name);
     const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
@@ -312,7 +324,9 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
     if(!canCheck()){retry(enforced?250:30_000);return null;}
     flight=Promise.resolve().then(()=>check(enforced?options:{...options,reportOnly:true})).then(proof=>{
       if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
-      set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file)});
+      set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file),
+        // Report-only does not recheck after this; the time says how old the proof is.
+        verified_at:new Date().toISOString()});
     }).catch(error=>{
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
       const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):REPORT_ONLY_RETRY_MS;

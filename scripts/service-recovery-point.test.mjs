@@ -255,6 +255,24 @@ test('a published copy that fails the post-publish recheck is kept with a record
   assert.equal(listCopies(h.dbFile,supported).length,1,'repeated checks do not accumulate copies');
 });
 
+test('report-only never makes another copy while an earlier published copy is kept unverified', t=>{
+  const h=setup(t);
+  let previews=0, now=Date.parse('2026-12-20T00:00:00Z');
+  const failRecheck={now:()=>now,preview:(db,file,options)=>{
+    previews++;
+    if(previews>1)return {witness:{ok:false,generation:0}};
+    return restoreDatabase(db,file,options);
+  }};
+  assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},failRecheck),error=>/kept/.test(error.message));
+  const kept=listCopies(h.dbFile,supported);
+  assert.equal(kept.length,1);
+  now+=7*60*60*1000;
+  assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now,
+    preview:()=>({witness:{ok:false,generation:0}}),backup:()=>assert.fail('no second copy while one is kept unverified')}),
+    error=>error.message.includes(kept[0].path)&&/will not make another copy/.test(error.message));
+  assert.equal(listCopies(h.dbFile,supported).length,1,'retries do not accumulate copies');
+});
+
 test('publishing content identical to an existing copy reuses it instead of adding another', t=>{
   const h=setup(t);
   const first=verifyServiceRecoveryPoint(h);
