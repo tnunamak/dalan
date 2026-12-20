@@ -674,7 +674,7 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
 console.log('service installer: PASS');
 
 test('a pending first Store is retryable but an initialized missing Store is refused', async t => {
-  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-install-store-'));
+  const fixture = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-install-store-')));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
   const home = path.join(fixture, 'home');
   const testEnv = { ...process.env, HOME: fixture, XDG_CONFIG_HOME: path.join(fixture, '.config') };
@@ -685,7 +685,10 @@ test('a pending first Store is retryable but an initialized missing Store is ref
     home, origin: 'https://install.example.test', target: '127.0.0.1:8790', port: 8790, workers: ['dot'],
   }, {
     env:testEnv, platform:'linux', repo:'/opt/dalan', node:'/usr/bin/node',
-    spawn:()=>{ starts++; return { status:0, stdout:'', stderr:'' }; },
+    spawn:(command,args)=>{
+      if(command==='systemctl'&&args.some(arg=>arg==='--now'||arg==='start'||arg==='restart')) starts++;
+      return { status:0, stdout:'', stderr:'' };
+    },
     waitForSocket:async()=>{ assert.ok(fs.existsSync(db)); return true; }, ...overrides,
   });
   await assert.rejects(installer({provisionStore:()=>{
