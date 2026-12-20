@@ -65,9 +65,11 @@ function handOnIfAbandoned(home, onAbandoned, now) {
   try { release = acquireUpdateLock(home); } catch { return; } // a running updater, or a lock that cannot be judged: leave it
   // Holding the lock: no updater can start, and one that finished just now has removed or settled its journal.
   try {
-    let phase, text, mtime;
-    try { const file = path.join(home, JOURNAL); text = fs.readFileSync(file, 'utf8'); mtime = fs.statSync(file).mtimeMs; phase = JSON.parse(text)?.phase; } catch { return; }
-    if ((phase === 'prepared' || phase === 'switched') && markRecoveryAttempt(home, text, mtime)) onAbandoned(home, phase);
+    let journal, text, mtime;
+    try { const file = path.join(home, JOURNAL); text = fs.readFileSync(file, 'utf8'); mtime = fs.statSync(file).mtimeMs; journal = JSON.parse(text); } catch { return; }
+    const phase=journal?.phase;
+    const cleanup=phase==='committed'&&journal.cleanup_confirmed===true;
+    if ((phase==='prepared'||phase==='switched'||cleanup) && recoverable(home,journal) && markRecoveryAttempt(home,text,mtime)) onAbandoned(home,phase);
   } finally { release(); }
 }
 // Recovery is handed over once per journal. `recoverable` only checks what it can see before the work starts, so a later refusal
