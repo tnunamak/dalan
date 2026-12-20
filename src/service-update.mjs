@@ -356,6 +356,8 @@ function readJournal(home) {
       !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed', 'forward_retaining'].includes(tx.phase)) fail('invalid interrupted update transaction');
   if (tx.unitFile !== (oldReceipt.unit && oldReceipt.platform !== 'darwin' ? unitPath(oldReceipt, home) : null) || !tx.oldCatalogs || typeof tx.oldCatalogs !== 'object') fail('update transaction control data is invalid');
   if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
+  if(Object.hasOwn(tx,'cleanup_confirmed')&&(tx.cleanup_confirmed!==true||tx.phase==='forward_retaining'))
+    throw restoreRecoveryRequired();
   if(tx.phase==='forward_retaining'&&(!KEPT_FORWARD.has(tx.forward_refusal)||typeof tx.candidate!=='string'||
       typeof tx.fence_release!=='string'||!tx.fence_release))throw restoreRecoveryRequired();
   return { file, tx };
@@ -565,14 +567,24 @@ function restoreFiles(home, tx) {
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
 }
 function discardJournal(home, tx) {
-  fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
+  const journal = path.join(home, 'update-transaction.json');
+  // Commit the decision before destroying its fallback. A restart with this
+  // journal may finish cleanup, but must never replay a restore from the
+  // partially removed snapshot. Only call after the selected state is safe.
+  if (!tx.cleanup_confirmed) atomic(journal, JSON.stringify({ ...tx, cleanup_confirmed: true }));
   fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
+  const dir=fs.openSync(home,'r');
+  try {
+    fs.fsyncSync(dir); // The fallback must stay gone before the journal can disappear.
+    fs.rmSync(journal, { force: true });
+    fs.fsyncSync(dir);
+  } finally { fs.closeSync(dir); }
 }
 // A committed update whose retention gate did not complete keeps its fallback outside the
 // one writable transaction slot. The next update cannot overwrite it and this is not a restore.
 export function archiveCommittedUpdateFallback(home) {
   const journal=readJournal(home);
-  if(journal?.tx.phase!=='committed')throw restoreRecoveryRequired();
+  if(journal?.tx.phase!=='committed'||journal.tx.cleanup_confirmed)throw restoreRecoveryRequired();
   return archiveQualifiedUpdateFallback(home,journal.tx);
 }
 function archiveQualifiedUpdateFallback(home,tx) {
@@ -589,6 +601,7 @@ function archiveQualifiedUpdateFallback(home,tx) {
 }
 
 function restoreFromJournal(home, tx) {
+  if (tx.cleanup_confirmed) { discardJournal(home, tx); return null; }
   if(tx.phase==='forward_retaining') {
     const refusal=Object.assign(new Error('Rollback was refused; the selected release was preserved.'),{code:tx.forward_refusal});
     return {forward:finishForwardRetention(home,tx,refusal)};
@@ -598,9 +611,7 @@ function restoreFromJournal(home, tx) {
       const kept=archiveCommittedUpdateFallback(home);
       return kept?'Retention was not confirmed; transaction fallback kept at '+kept:null;
     }
-    fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
-    try { fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true }); }
-    catch { return 'backup cleanup failed after recovering a committed update'; }
+    discardJournal(home, tx);
     return null;
   }
   if (tx.phase === 'switched') {
@@ -624,11 +635,11 @@ export function recoverService({ home, automatic = false }) {
     const hasJournal=!!present(journalFile);
     let candidate;
     if(hasJournal)try { candidate=readJournal(home); } catch { /* preserve normal validation and automatic retry accounting */ }
-    if(candidate?.tx.phase==='switched')assertRollbackDataCovered(home,candidate.tx);
+    if(candidate?.tx.phase==='switched'&&!candidate.tx.cleanup_confirmed)assertRollbackDataCovered(home,candidate.tx);
     // Writing the attempt marker would recreate the active path after a
     // custody move and obscure the exact retained-name restart proof.
     const archiveOnly=candidate?.tx.phase==='forward_retaining'||candidate?.tx.phase==='committed'&&Object.hasOwn(candidate.tx,'backup_migration');
-    if(automatic&&hasJournal&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
+    if(automatic&&hasJournal&&!candidate?.tx.cleanup_confirmed&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
     removeStaleSavedReads(home);
     if(!hasJournal) {
       if(activeFallbackHoldsData(home))throw restoreRecoveryRequired();
@@ -672,6 +683,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     return;
   }
   const { tx } = journal, oldReceipt = tx.oldReceipt;
+  if (tx.cleanup_confirmed) return restoreFromJournal(home, tx);
   if(tx.phase==='forward_retaining')return restoreFromJournal(home,tx).forward.message;
   if (tx.phase === 'committed') return restoreFromJournal(home, tx);
   if (tx.phase === 'prepared') {
@@ -1085,13 +1097,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
           result.backup_retention=backupRetention;
           cleanupWarnings.push(...(backupRetention.warnings??[]));
         }
-        fs.rmSync(path.join(home,'update-transaction.json'),{force:true});
-        fs.rmSync(txDir,{recursive:true,force:true});
+        discardJournal(home, committedTx);
       } catch(error) {
         result.backup_retention_code=error.code??'update_backup_retention_unavailable';
         cleanupWarnings.push('Post-update backup cleanup was not confirmed: '+error.message+'.');
         try {
-          if(fs.existsSync(path.join(home,'update-transaction.json'))) {
+          const pendingCleanup=readJournal(home)?.tx;
+          if(pendingCleanup&&!pendingCleanup.cleanup_confirmed) {
             const kept=archiveCommittedUpdateFallback(home);
             if(kept){result.kept=kept;cleanupWarnings.push('The transaction fallback is kept in '+kept+'.');}
           }
@@ -1160,7 +1172,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
         readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
-        fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
+        discardJournal(home, { ...tx, fence_release: oldVersion });
       } catch (e) { rollbackError = e; }
       if (rollbackError) {
         if([uncoveredDataCode,'restore_recovery_required',UPDATE_CLEANUP_UNCONFIRMED].includes(rollbackError.code)) {
