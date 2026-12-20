@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { Store } from '../src/store.mjs';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 
-const adapter=new DotBridgeAdapter({serverEnv:{DALAN_QUESTION_REMINDER_MINUTES:'1'}});
+const adapter=new DotBridgeAdapter({serverEnv:{DALAN_QUESTION_REMINDER_MINUTES:'1',CONFORMANCE_ADVANCE_MONOTONIC:'1'}});
 const payload=id=>({schema_version:1,request_id:id,brief:'question HTTP fixture',inputs:[],expected_output:'one answer',execution_scope:'read-only'});
 const tool=(worker,name,id,grant,extra={})=>adapter.mcp(worker,name,{request_id:id,claim_id:grant.claim_id,...extra});
 async function job(name) {
@@ -233,8 +233,7 @@ try {
     assert.ok(reminderGrant?.claim_id);
     assert.ok((await tool('W1','ask_question',reminderId,reminderGrant,{question_id:'DUE',text:'Choose another fictional label.'})).value);
     await adapter.control({op:'advance',to:adapter.now+60_001});
-    // The reminder sweep runs at most once per 5 real seconds, whatever the controlled clock says.
-    await new Promise(resolve=>setTimeout(resolve,5_200));
+    // The controlled advance also clears the reminder's monotonic throttle.
     await adapter.tick();
     const reminders=adapter.q("SELECT id,kind FROM notifications WHERE request_id=? AND json_extract(body,'$.question_reminder')=1",reminderId);
     assert.equal(reminders.length,1,'the production maintenance sweep enqueues the due reminder');
