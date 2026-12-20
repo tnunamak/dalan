@@ -88,13 +88,19 @@ try {
       requests.push({ websocket: true, rpc });
       dispatchCount++;
       const prior = records.get(rpc.payload.commandId);
-      const receipt = prior ?? { sequence: 700 + dispatchCount };
+      const receipt = prior ?? { sequence: 700 + dispatchCount, commandId: rpc.payload.commandId,
+        messageId: rpc.payload.messageId, threadId: rpc.payload.threadId, accepted: true };
       records.set(rpc.payload.commandId, receipt);
       if (dispatchCount === 1) { socket.destroy(); return; }
       // T3 sends binary JSON frames. A client that leaves binaryType at "blob" cannot decode with TextDecoder.
-      const body = Buffer.from(JSON.stringify({ _tag: 'Exit', requestId: '1', exit: { _tag: 'Success', value: receipt } }));
-      const frame = Buffer.concat([Buffer.from([0x82, body.length]), body]);
-      socket.write(frame);
+      let wireReceipt=receipt;
+      if (/^receipt-negative:/.test(rpc.payload.text)) {
+        const mode=rpc.payload.text.slice('receipt-negative:'.length);
+        wireReceipt=mode==='legacy'?{sequence:receipt.sequence}:{...receipt,[mode]:mode==='accepted'?false:'not-this-request'};
+      }
+      const body = Buffer.from(JSON.stringify({ _tag: 'Exit', requestId: '1', exit: { _tag: 'Success', value: wireReceipt } }));
+      const header=body.length<126?Buffer.from([0x82,body.length]):Buffer.from([0x82,126,body.length>>8,body.length&0xff]);
+      socket.write(Buffer.concat([header,body]));
     });
   });
   server.listen(0, '127.0.0.1');
@@ -112,7 +118,7 @@ try {
   const firstTicketRequest = requests.find(x => x.pathname === '/api/auth/websocket-ticket');
   assert.equal(firstTicketRequest?.method, 'POST', 'T3 requires POST /api/auth/websocket-ticket');
   const result = await dispatchT3Result('thread-fixture', 'fixture-env', 'job-fixture', 'effect-fixture', 'job result');
-  assert.deepEqual(result, { sequence: 701 });
+  assert.deepEqual(result, { sequence: 701, ...ids, threadId: 'thread-fixture', accepted: true });
   assert.equal(dispatchCount, 2);
   assert.equal(ticketCount, 2);
   assert.equal(records.size, 1);
@@ -145,6 +151,16 @@ try {
   const finalAuthCalls=(await readFile(callsPath,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   assert.equal(finalAuthCalls.filter(args=>args[0]==='auth'&&args[2]==='issue').length,5);
   assert.equal(finalAuthCalls.filter(args=>args[0]==='auth'&&args[2]==='revoke').length,5,'pre-dispatch refusals still revoke each temporary session');
+  refusedPath=null;
+  for (const mode of ['commandId','messageId','threadId','accepted','legacy']) {
+    const before=dispatchCount;
+    await assert.rejects(dispatchT3Result('thread-fixture','fixture-env','job-fixture',`effect-${mode}`,`receipt-negative:${mode}`),error=>{
+      assert.equal(preAcceptAuthRejection(error),false);
+      assert.equal(error.code,'T3_DISPATCH_UNCONFIRMED');
+      return true;
+    });
+    assert.equal(dispatchCount,before+1,`${mode}: do not resend an ambiguous effect`);
+  }
   console.log('transport protocol regression passed');
 } finally {
   for (const socket of sockets) socket.destroy();

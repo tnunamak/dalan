@@ -62,7 +62,8 @@ server.on('upgrade', (req, socket) => {
     dispatched.push({ tag: rpc.tag, command: rpc.payload });
     // The message joins the thread, so the bridge can find its event marker on a later read.
     messages.push({ id: rpc.payload.messageId, role: 'user', runId: `run:${thread}:1`, text: rpc.payload.text });
-    const body = Buffer.from(JSON.stringify({ _tag: 'Exit', requestId: rpc.id, exit: { _tag: 'Success', value: { sequence: dispatched.length } } }));
+    const receipt = { sequence: dispatched.length, commandId: rpc.payload.commandId, messageId: rpc.payload.messageId, threadId: thread, accepted: true };
+    const body = Buffer.from(JSON.stringify({ _tag: 'Exit', requestId: rpc.id, exit: { _tag: 'Success', value: receipt } }));
     const header = body.length < 126 ? Buffer.from([0x82, body.length]) : Buffer.from([0x82, 126, body.length >> 8, body.length & 0xff]);
     socket.write(Buffer.concat([header, body]));
   });

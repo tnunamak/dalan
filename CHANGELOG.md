@@ -2,6 +2,10 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+Dalan confirms a T3 delivery only when T3 confirms the exact message and thread. An unclear reply does not send the message again.
+
 ## 0.9.92
 
 An existing managed install that updates from 0.9.90 now keeps serving. 0.9.91 refused to start such an install until someone reran `dalan service install`, so an automatic update rolled back and its workers went offline. Use 0.9.92 instead of 0.9.91; everything in the 0.9.91 notes below still applies.

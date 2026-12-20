@@ -158,7 +158,14 @@ export async function dispatchWithSession(origin, token, threadId, message, ids,
     text: message, attachments: [], createdBy: 'user', creationSource: 'web',
     dispatchMode: options.dispatchMode ?? dispatchMode(projection),
   };
-  return rpcRequest(wsUrl, 'orchestration.dispatchCommand', command);
+  const receipt = await rpcRequest(wsUrl, 'orchestration.dispatchCommand', command);
+  // Transport success is not acceptance unless the result binds this effect.
+  if (receipt?.accepted !== true || receipt.commandId !== command.commandId ||
+      receipt.messageId !== command.messageId || receipt.threadId !== command.threadId) {
+    // The send already happened. This is not a pre-dispatch failure.
+    throw Object.assign(new Error('T3 returned no matching dispatch acceptance receipt'), { code: 'T3_DISPATCH_UNCONFIRMED' });
+  }
+  return receipt;
 }
 
 export async function dispatchT3Result(threadId, environmentId, jobId, effectId, message, options = {}) {
