@@ -214,7 +214,7 @@ test('an exact stale CLI receipt remains stale and leaves no plaintext in the sa
   const job='req_w2b_stale_client',questionId='Q',text='Synthetic answer that was not applied';
   const stale={request_id:job,question_id:questionId,disposition:'stale'};
   let posts=0;
-  const options={receiptsDir:root,job,questionId,text,readRevision:async()=>null,post:async envelope=>{posts++;return {...stale,answer_receipt:answerReceiptProof(envelope)};}};
+  const options={receiptsDir:root,job,questionId,text,returnStale:true,readRevision:async()=>null,post:async envelope=>{posts++;return {...stale,answer_receipt:answerReceiptProof(envelope)};}};
   assert.deepEqual(await answerThroughJournal(options),stale);
   assert.deepEqual(await answerThroughJournal(options),stale);
   assert.equal(posts,1);
