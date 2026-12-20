@@ -38,6 +38,19 @@ export function assertManagedSchemaUnfenced(home) {
   if (managedSchemaFenceActive(home)) throw managedSchemaHoldError();
 }
 
+// Only the restart lifecycle calls this. Its observer is the process's monotonic
+// schema hold latch, not an ordinary restart state and never a request flag.
+// A hold first seen between connections re-seals them through that observer
+// before this function can return success or allow the caller to mutate state.
+export function reopenRestartConnections(connections,isSchemaHeld) {
+  if(isSchemaHeld())throw managedSchemaHoldError();
+  for(const db of connections){
+    if(isSchemaHeld())throw managedSchemaHoldError();
+    db.exec('PRAGMA query_only=OFF');
+  }
+  if(isSchemaHeld())throw managedSchemaHoldError();
+}
+
 // The current user-systemd/current-package and same-UID launchd layouts do not have an
 // independently qualified custodian. Do not promote package/unit metadata, platform, PID,
 // owner JSON, or an environment variable into proof that an older binary cannot write.

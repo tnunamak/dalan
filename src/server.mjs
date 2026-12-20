@@ -52,7 +52,7 @@ import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import {fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv, t3DeliveryDryRun} from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
-import { managedSchemaFenceActive, managedSchemaHoldError } from './managed-schema-fence.mjs';
+import { managedSchemaFenceActive, managedSchemaHoldError, reopenRestartConnections } from './managed-schema-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
@@ -356,7 +356,9 @@ const protectSchemaWrites=db=>{
 };
 const quiescing=()=>schemaHeld()||restartPhase!=='open';
 const sealing=()=>schemaHeld()||restartPhase==='sealing'||restartPhase==='sealed';
+const refuseSchemaHold=res=>json(res,503,{code:'update_in_progress',error:managedSchemaHoldError().message,retryable:true,request_certainty:'declined'});
 const pinOffers=createPinOfferReadiness();
+if(schemaHeld())throw managedSchemaHoldError();
 bridgeDb=checkPrivateBridgeDb(dataDir); // no create: provisionEmptyBridgeDatabase owns first-start creation
 const bridgeWitness=witnessRootFor(home,{adopt:true});
 // Placed after the start-up checks that can refuse (authentication, worker configuration) so a refused start creates nothing.
@@ -755,12 +757,14 @@ for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?
 let as=null;
 if(builtinMode) {
   const { createAs } = await import('./as.mjs');
+  if(schemaHeld())throw managedSchemaHoldError();
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttpAllowed,loopback,workerNames:()=>[...workers.workers.keys()],
     workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
   protectSchemaWrites(as.store.db);
+  if(schemaHeld())throw managedSchemaHoldError();
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
@@ -2349,7 +2353,7 @@ function ownsCommittedSubmission(body) {
 }
 function quiesceStatus() {
   const counts={admitted_in_flight:admittedInFlight,delivery_in_flight:delivering?1:0,...store.quiesceCounts()};
-  if(restartPhase==='sealing'&&!counts.admitted_in_flight&&!counts.delivery_in_flight&&!counts.host_checks_unverified) {
+  if(!schemaHeld()&&restartPhase==='sealing'&&!counts.admitted_in_flight&&!counts.delivery_in_flight&&!counts.host_checks_unverified) {
     // Defense in depth for delayed callbacks. The installer still stops this process before copying state.
     store.db.exec('PRAGMA query_only=ON');
     as?.store.db.exec('PRAGMA query_only=ON');
@@ -2367,6 +2371,7 @@ async function trackRestartEffect(run) {
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
+  if(schemaHeld())throw managedSchemaHoldError();
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
     !(restartPhase==='draining'&&drainingHeldTools.has(name)))) {
     throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
@@ -3147,7 +3152,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
-    if(schemaHeld()||updateWindowOpen()) return refuseDuringUpdate(res);
+    if(schemaHeld())return refuseSchemaHold(res);
+    if(updateWindowOpen()) return refuseDuringUpdate(res);
     if(sealing()&&req.url!==publicPath)return json(res,503,quiesceProblem());
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
@@ -3326,7 +3332,10 @@ const adminServer=http.createServer(async(req,res)=>{
 
     // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
     const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
-    if((schemaHeld()||updateWindowOpen())&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
+    if(!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot){
+      if(schemaHeld())return refuseSchemaHold(res);
+      if(updateWindowOpen())return refuseDuringUpdate(res);
+    }
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
     const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
@@ -4506,18 +4515,19 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,store.backfillObjectives(body.tuples,{dryRun:body.dry_run===true}));
     }
     if(url.pathname==='/quiesce'&&(req.method==='GET'||req.method==='POST')) {
+      if(schemaHeld())return refuseSchemaHold(res);
       adminOperator(req);
       if(req.method==='POST') {
         if(typeof body.on!=='boolean')return json(res,400,{error:'on must be a boolean'});
         if(body.phase!==undefined&&(!body.on||!['draining','sealed'].includes(body.phase)))return json(res,400,{error:'invalid quiesce phase'});
-        if(sealing()&&body.on&&body.phase==='draining')return json(res,409,{error:'restart snapshot barrier is already closing'});
-        if(sealing()&&body.on)return json(res,200,quiesceStatus());
-        // Clear the old eligibility at entry too: an interrupted quiesce may never receive an off call.
-        if(restartPhase==='sealed') {
-          store.db.exec('PRAGMA query_only=OFF');
-          as?.store.db.exec('PRAGMA query_only=OFF');
-        }
-        if(body.on!==quiescing())store.restartSkipClock({releaseReservations:body.on});
+        if(sealing()&&body.on&&body.phase==='draining')return schemaHeld()?refuseSchemaHold(res):json(res,409,{error:'restart snapshot barrier is already closing'});
+        if(sealing()&&body.on)return schemaHeld()?refuseSchemaHold(res):json(res,200,quiesceStatus());
+        // A restart seal may be opened only while the separate durable schema hold is absent.
+        if(restartPhase==='sealed')reopenRestartConnections(schemaWriteConnections,schemaHeld);
+        const prior=quiescing();
+        if(schemaHeld())return refuseSchemaHold(res);
+        if(body.on!==prior)store.restartSkipClock({releaseReservations:body.on});
+        if(schemaHeld())return refuseSchemaHold(res);
         restartPhase=!body.on?'open':body.phase==='sealed'?'sealing':body.phase??'legacy';
       }
       return json(res,200,quiesceStatus());
@@ -4710,6 +4720,7 @@ const adminServer=http.createServer(async(req,res)=>{
     json(res,404,{error:'not found'});
   } catch(e) {
     if(e.code==='confined_workspace_unavailable')return json(res,503,{code:e.code,error:e.message});
+    if(e.code==='update_in_progress')return refuseSchemaHold(res);
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {

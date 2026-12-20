@@ -14,6 +14,13 @@ import { Store } from '../src/store.mjs';
 
 const repo=path.resolve(import.meta.dirname,'..');
 const prelude=`
+import { DatabaseSync } from 'node:sqlite';
+const inspected=new Set(), execute=DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec=function(sql){
+  const result=execute.call(this,sql);
+  if(typeof sql==='string'&&sql.startsWith('PRAGMA query_only='))inspected.add(this);
+  return result;
+};
 const SetInterval=globalThis.setInterval, SetTimeout=globalThis.setTimeout, callbacks=new Map();
 globalThis.setTimeout=(fn,ms,...args)=>{
   if(String(fn).includes('waiters.get(requestId)!==waiter'))queueMicrotask(()=>process.send({event:'owner-waiter-attached'}));
@@ -26,7 +33,8 @@ globalThis.setInterval=(fn,ms,...args)=>{
   return {unref(){return this;}};
 };
 let elapsed=0;
-process.on('message',({advance,id})=>{
+process.on('message',({advance,id,inspect})=>{
+  if(inspect){process.send({id,modes:[...inspected].map(db=>db.prepare('PRAGMA query_only').get().query_only)});return;}
   for(const [name,{fn,ms,args}] of callbacks)
     for(let next=(Math.floor(elapsed/ms)+1)*ms;next<=elapsed+advance;next+=ms)fn(...args);
   elapsed+=advance;
@@ -55,7 +63,7 @@ function serviceReady(server){
   });
 }
 
-test('real server admits both timed sweeps and owner delivery only before the durable schema hold', {timeout:40000}, async t=>{
+test('real server preserves unheld quiesce behavior and refuses held reopen, sweeps and delivery', {timeout:40000}, async t=>{
   const home=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'dalan-background-hold-'));
   const data=path.join(home,'.local/share/dot-bridge'), config=path.join(home,'.config/dot-bridge');
   const route='a'.repeat(64); // Synthetic loopback fixture only.
@@ -105,6 +113,33 @@ test('real server admits both timed sweeps and owner delivery only before the du
       req.on('error',()=>resolve(0));
     });
   }
+  const operator=fs.readFileSync(path.join(config,'operator.key'),'utf8').trim();
+  function quiesce(body){
+    return new Promise((resolve,reject)=>{
+      const bytes=JSON.stringify(body);
+      const req=http.request({socketPath:sock,path:'/quiesce',method:'POST',
+        headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes),'x-operator-key':operator}},
+        res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>{
+          try{resolve({status:res.statusCode,body:JSON.parse(text)});}catch(e){reject(e);}
+        });});
+      req.on('error',reject);req.end(bytes);
+    });
+  }
+  const modes=async()=>{
+    const id=randomUUID();
+    const reply=messageWhere(server.child,value=>value?.id===id,'both write connections');
+    server.child.send({id,inspect:true});
+    return (await reply).modes;
+  };
+  const ordinarySeal=await quiesce({on:true,phase:'sealed'});
+  assert.equal(ordinarySeal.status,200);
+  assert.equal(ordinarySeal.body.phase,'sealed');
+  assert.deepEqual(await modes(),[1,1]);
+  const ordinaryOff=await quiesce({on:false});
+  assert.equal(ordinaryOff.status,200);
+  assert.equal(ordinaryOff.body.phase,'open');
+  assert.deepEqual(await modes(),[0,0]);
+
   async function seed(tag){
     const request_id='req_schema_gate_'+tag, effect='effect_'+tag;
     const job={schema_version:1,request_id,brief:'synthetic schema hold fixture',inputs:[],expected_output:'a result',execution_scope:'read-only'};
@@ -157,12 +192,21 @@ test('real server admits both timed sweeps and owner delivery only before the du
 
   const held=await seed('held');
   const initial=state(held);
+  const sealed=await quiesce({on:true,phase:'sealed'});
+  assert.equal(sealed.status,200);
+  assert.equal(sealed.body.phase,'sealed');
+  assert.deepEqual(await modes(),[1,1]);
   const lock=acquireUpdateLock(home);
   try {
     writeManagedSchemaHoldUnderLock(home,{V:1,id:'c'.repeat(32),phase:'freeze-requested',sequence:1,
       oldGeneration:'1'.repeat(64),candidate:'2'.repeat(64)},lock);
   } finally { lock(); }
   const cookie=db.prepare('PRAGMA data_version').get().data_version;
+  const refused=await quiesce({on:false});
+  assert.equal(refused.status,503);
+  assert.equal(refused.body.code,'update_in_progress');
+  assert.deepEqual(await modes(),[1,1],'both real write connections stay query-only');
+  assert.equal(db.prepare('PRAGMA data_version').get().data_version,cookie,'held unquiesce does not write');
   await tick();
   assert.deepEqual(state(held),initial,'neither sweep may change its durable row while held');
   assert.equal(db.prepare('PRAGMA data_version').get().data_version,cookie,'no concurrent Store write after hold');
