@@ -8,7 +8,7 @@ Dalan no longer holds new work while it checks a backup, and an owner gets a cle
 
 ### Before you update
 
-- **Database.** The database moves from schema 90 to 92 on first start. Dalan saves an encrypted copy first (`bridge.db.pre-v90-…bak`). 0.9.92 and earlier refuse the upgraded database. To go back, stop the service and run `dalan restore` with that copy.
+- **Database.** The database moves from schema 90 to 92 on first start. Dalan saves an encrypted copy first: `bridge.db.update-pre-v90-…bak` when the updater installs this release, or `bridge.db.pre-v90-…bak` on a first start without the updater. 0.9.92 and earlier refuse the upgraded database. To go back, stop the service and run `dalan restore` with that copy.
 - **After a rolled-back update.** If a 0.9.90 updater rolled back by restoring copies of the config and data folders, the next start refuses and names the repair. Stop the service and run `dalan service install --home <home> --repair-restored-home --confirm-same-home`, then retry the update.
 
 ### Changes
