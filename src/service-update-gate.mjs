@@ -34,7 +34,7 @@ export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRec
   if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
   const held = automaticRecoveryHeld(home, text);
   const open = held || journal.phase !== 'prepared' && journal.phase !== 'committed';
-  if (!held && (journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
+  if (!held && (journal.phase === 'prepared' || journal.phase === 'switched' || journal.cleanup_confirmed === true) && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
   return open;
 }
 
@@ -51,7 +51,7 @@ function recoverable(home, journal) {
     !!journal.oldCatalogs && typeof journal.oldCatalogs === 'object' &&
     typeof journal.snapshot === 'string' && path.join(real(path.dirname(journal.snapshot)), path.basename(journal.snapshot)) === path.join(own, 'update-backup', 'snapshot') &&
     // Undoing a switch needs the complete saved copy; without it recovery refuses, and a restart would only repeat the refusal.
-    (journal.phase !== 'switched' || fs.existsSync(path.join(journal.snapshot, '.snapshot-complete.json')) ||
+    (journal.phase !== 'switched' || journal.cleanup_confirmed === true || fs.existsSync(path.join(journal.snapshot, '.snapshot-complete.json')) ||
       (typeof journal.keep_forward?.name==='string'&&KEPT.test(journal.keep_forward.name)&&
         fs.existsSync(path.join(own,journal.keep_forward.name,'update-backup','snapshot','.snapshot-complete.json'))));
 }

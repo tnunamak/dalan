@@ -8,6 +8,8 @@ An interrupted backup no longer stops Dalan from verifying a good backup and acc
 
 You can retry a first install interrupted before its database is created. An existing database is never replaced.
 
+An interruption while cleaning up a finished update or rollback no longer leaves Dalan unable to start.
+
 ## 0.9.92
 
 An existing managed install that updates from 0.9.90 now keeps serving. 0.9.91 refused to start such an install until someone reran `dalan service install`, so an automatic update rolled back and its workers went offline. Use 0.9.92 instead of 0.9.91; everything in the 0.9.91 notes below still applies.

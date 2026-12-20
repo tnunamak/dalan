@@ -30,6 +30,33 @@ test('a failed automatic pre-start recovery leaves a held journal and does not r
   assert.throws(() => recoverService({ home }), /invalid interrupted update transaction/);
 });
 
+test('a verified cleanup can resume after the fallback is partly or entirely gone', t => {
+  for (const phase of ['committed', 'switched']) {
+    for (const residue of ['partial-snapshot', 'journal-only']) {
+      const home=fixture(t), snapshot=path.join(home,'update-backup','snapshot');
+      const journal=path.join(home,'update-transaction.json');
+      const selected=path.join(home,phase==='committed'?'new':'old');
+      fs.mkdirSync(selected);
+      fs.symlinkSync(selected,path.join(home,'current'));
+      if(residue==='partial-snapshot') {
+        fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
+        fs.writeFileSync(path.join(snapshot,'partly-removed'),'fixture');
+      }
+      fs.writeFileSync(journal,JSON.stringify({home,phase,snapshot,cleanup_confirmed:true,backup_migration:null,
+        oldReceipt:{home,schema_version:1,unit:'fixture',platform:'darwin'},unitFile:null,
+        oldRepo:path.join(home,'old'),oldVersion:'fixture-old',oldCatalogs:{}}),{mode:0o600});
+      assert.equal(recoverService({home,automatic:true}).outcome,'recovered');
+      assert.equal(fs.existsSync(journal),false);
+      assert.equal(fs.existsSync(snapshot),false);
+      assert.equal(fs.realpathSync(path.join(home,'current')),selected);
+    }
+  }
+  const unrelated=fixture(t), snapshot=path.join(unrelated,'update-backup','snapshot');
+  fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
+  assert.equal(recoverService({home:unrelated,automatic:true}).outcome,'held');
+  assert.equal(fs.existsSync(snapshot),true);
+});
+
 test('recovery cleans only recognizable private saved-read scratch under the update lock', t => {
   const home = fixture(t), backup = path.join(home, 'update-backup');
   fs.mkdirSync(backup, { mode: 0o700 });
