@@ -4526,7 +4526,9 @@ export class Store {
   maxFencedClaimDrops() { return this.limits.maxFencedClaimDropsPerJob??DEFAULT_MAX_FENCED_CLAIM_DROPS; }
   // Only ordinary assignments use this terminal-report route. Protocol and
   // pull-queue jobs remain governed by their own terminal-state contracts.
-  queuedFencedCapSql() { return `NOT EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id)
+  // An answered park must stay eligible for the successor that consumes its answer.
+  queuedFencedCapSql() { return `NOT ${OPEN_PARK_SQL('assignments')}
+      AND NOT EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id)
       AND NOT EXISTS(SELECT 1 FROM policy_work_orders wo WHERE wo.child_request_id=assignments.request_id)
       AND EXISTS(SELECT 1 FROM claims c WHERE c.request_id=assignments.request_id AND c.state='abandoned')
       AND (SELECT count(*) FROM stop_unproved_holds h WHERE h.request_id=assignments.request_id
@@ -4545,6 +4547,10 @@ export class Store {
   }
   fencedClaimDropLimit(id,old) {
     if(this.isProtocolJob(id)||this.pullQueue.row(id)||this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return null;
+    const park=openPark(this.db,id);
+    // The owner question survives release of its asking epoch. The answer may
+    // still be waiting for a successor; drops of that successor count normally.
+    if(park?.state==='parked'||(park?.state==='input_ready'&&old.epoch<=park.epoch)) return null;
     const max=this.maxFencedClaimDrops();
     const rows=this.db.prepare(`SELECT epoch,reason,residual FROM stop_unproved_holds WHERE request_id=?
       AND resolution='epoch_fenced_no_outside_effect' ORDER BY epoch,claim_id`).all(id);
