@@ -176,7 +176,8 @@ test('managed startup keeps canonical data aliases; its verified receipt is not 
   assert.equal(binding.bindManagedServiceOwner(f.home,f.config,alias,binding.readServiceOperatorKey(f.config,{startup:true}),checked.receipt),f.receipt.install_owner_sha256);
   const source=fs.readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
   assert.match(source,/readServiceOperatorKey\(configDir,\{startup:true\}\)/);
-  assert.match(source,/bindManagedServiceOwner\([^\n]*\.\.\.inspected\.receipt/);
+  // The owner binds the receipt it inspected, or the one it pinned at start; it is never re-read in compatibility mode.
+  assert.match(source,/: inspected\.receipt;\s*operatorKey=readServiceOperatorKey\(configDir,\{startup:true\}\);\s*managedOwner=bindManagedServiceOwner\([^\n]*\.\.\.current/);
   assert.doesNotMatch(source,/readManagedInstallReceipt\(configDir,selectedDataDir\)/);
 });
 
