@@ -4290,14 +4290,34 @@ export class Store {
     const count=this.claimExpiries(id);
     return count>=max?{count,max}:null;
   }
+  maxFencedClaimDrops() { return this.limits.maxFencedClaimDropsPerJob??DEFAULT_MAX_FENCED_CLAIM_DROPS; }
+  // Only ordinary assignments use this terminal-report route. Protocol and
+  // pull-queue jobs remain governed by their own terminal-state contracts.
+  queuedFencedCapSql() { return `NOT EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id)
+      AND NOT EXISTS(SELECT 1 FROM policy_work_orders wo WHERE wo.child_request_id=assignments.request_id)
+      AND EXISTS(SELECT 1 FROM claims c WHERE c.request_id=assignments.request_id AND c.state='abandoned')
+      AND (SELECT count(*) FROM stop_unproved_holds h WHERE h.request_id=assignments.request_id
+        AND h.resolution='epoch_fenced_no_outside_effect')>=?`; }
+  sweepQueuedFencedCap(limit) {
+    const rows=this.db.prepare(`SELECT c.* FROM assignments JOIN claims c USING(request_id)
+      WHERE assignments.status='queued' AND (${this.queuedFencedCapSql()})
+      ORDER BY assignments.created_at,assignments.request_id LIMIT ?`).all(this.maxFencedClaimDrops(),limit);
+    if(!rows.length) return;
+    this.transaction(()=>{
+      for(const old of rows) {
+        const current=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=? AND c.state='abandoned' AND a.status='queued'").get(old.request_id,old.claim_id);
+        if(current)this.fencedClaimDropLimit(current.request_id,current);
+      }
+    });
+  }
   fencedClaimDropLimit(id,old) {
     if(this.isProtocolJob(id)||this.pullQueue.row(id)||this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return null;
-    const max=this.limits.maxFencedClaimDropsPerJob??DEFAULT_MAX_FENCED_CLAIM_DROPS;
-    const rows=this.db.prepare(`SELECT epoch,reason FROM stop_unproved_holds WHERE request_id=?
-      AND resolution='epoch_fenced_no_outside_effect' AND residual IS NULL ORDER BY epoch,claim_id`).all(id);
+    const max=this.maxFencedClaimDrops();
+    const rows=this.db.prepare(`SELECT epoch,reason,residual FROM stop_unproved_holds WHERE request_id=?
+      AND resolution='epoch_fenced_no_outside_effect' ORDER BY epoch,claim_id`).all(id);
     if(rows.length<max)return null;
-    const summary=`fenced_claim_drop_limit: Dalan closed this job after ${rows.length} fenced claim drops without reported outside effects (configured limit ${max})`;
-    const details=rows.map(r=>`- Epoch ${r.epoch}: ${Store.clipBytes(redactOutput(String(r.reason)),400).replace(/\s+/g,' ')}`);
+    const summary=`fenced_claim_drop_limit: Dalan closed this job after ${rows.length} fenced claim drops (configured limit ${max})`;
+    const details=rows.map(r=>`- Epoch ${r.epoch}: ${Store.clipBytes(redactOutput(String(r.reason)),400).replace(/\s+/g,' ')}${r.residual?' (the earlier worker may still have acted outside Dalan; stop and external effects were not proved)':''}`);
     const at=this.stamp();
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason='fenced_claim_drop_limit' WHERE request_id=? AND state='active'").run(at,id);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
@@ -4558,8 +4578,8 @@ export class Store {
     const since=new Date(this.nowMs()-7*86_400_000).toISOString();
     const counts=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
       WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NOT NULL AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
-    const safeDrops=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
-      WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NULL AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
+    const allDrops=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
+      WHERE resolution='epoch_fenced_no_outside_effect' AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
     const held=new Map(this.db.prepare('SELECT worker,count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL GROUP BY worker').all().map(r=>[r.worker,r.n]));
     const releases=new Map(this.db.prepare(`SELECT worker,release_kind,count(*) n FROM voluntary_release_receipts
       WHERE released_at>=? AND release_kind IS NOT NULL GROUP BY worker,release_kind`).all(since)
@@ -4579,7 +4599,7 @@ export class Store {
         handback_without_progress_7d:releases.get(JSON.stringify([worker,'handback_without_progress']))??0,
         held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
           note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
-        fenced_claim_drops_7d:safeDrops.get(worker)?.n??0,last_fenced_claim_drop_at:safeDrops.get(worker)?.last??null,
+        fenced_claim_drops_7d:allDrops.get(worker)?.n??0,last_fenced_claim_drop_at:allDrops.get(worker)?.last??null,
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
     }))};
   }
@@ -6819,8 +6839,8 @@ export class Store {
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
     const stream=batchReadyLimit!==null;
-    const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
-    const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
+    const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT (${this.queuedFencedCapSql()}) AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
+    const bindings=[this.maxFencedClaimDrops(),...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
     // W1-19: after the legacy cutover a queued legacy job gets no fresh grant in either W1 mode, so it is not offered either
     // (with the switch off nothing else filtered it: it was listed, then refused with legacy_admission_closed on every poll).
     const legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
@@ -7218,6 +7238,10 @@ export class Store {
     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(old&&old.worker!==worker) throw new Error('invalid claim');
     this.assertLiveConnection(id,worker,connectionId);
+    if(a.status==='queued'&&old?.state==='abandoned') {
+      const fenced=this.fencedClaimDropLimit(id,old);
+      if(fenced)return {fenced_claim_drop_limit:fenced};
+    }
     if(a.status==='queued'&&this.handbackReserved(id,commitGeneration(subject,connectionId),subject))
       throw Object.assign(new Error('handback_held: this job is briefly reserved for its prior authorized holder'),{code:'handback_held'});
     this.assertAttachmentRecipientQualified(id);
@@ -8730,6 +8754,7 @@ export class Store {
     const done=[];
     // v3 W1.3: an untrusted clock freezes release; nothing expires early and nothing is resurrected.
     if(!this.clockAllowsRelease()) return done;
+    if(!handoffsOnly)this.sweepQueuedFencedCap(limit);
     const stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
       p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
       LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
