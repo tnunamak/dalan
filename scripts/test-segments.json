@@ -972,5 +972,6 @@
   "node --test scripts/prepared-pnpm-linked-inputs-test.mjs scripts/delegated-pnpm-cache-proof-test.mjs",
   "node --test src/dry-run-truth.test.mjs",
   "node --test src/cli-explicit-refusals.test.mjs",
-  "node --test scripts/failure-type-predecessor-test.mjs"
+  "node --test scripts/failure-type-predecessor-test.mjs",
+  "node --test scripts/submission-policy-root-keys.test.mjs"
 ]

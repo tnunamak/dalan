@@ -3,6 +3,7 @@ import {isSessionNoticeConsumer} from './consumer.mjs';
 import {ownerAccessError} from './requester-advice.mjs';
 import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
 import {W2_RETURN_MODES,ARTIFACT_BROKEN_RECOVERY} from './w2-return-journal.mjs';
+import {W2_ARCHIVE_PLATFORM_UNSUPPORTED,W2_ARCHIVE_PLATFORM_MESSAGE} from './w2-artifact-retention.mjs';
 
 // Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
 const jobPath='/owner/v1/job';
@@ -158,7 +159,14 @@ export function serveW2ReportProjection({store,method,parameters,owner,res,autho
   authorizeBytes();
   let bytes;
   try { bytes=store.readW2Report(requestId,owner,{receiptId,artifactId,size,sha256}); }
-  catch(error) { if(error?.owner_access_unavailable!==true)throw error; }
+  catch(error) {
+    if(error?.code===W2_ARCHIVE_PLATFORM_UNSUPPORTED) {
+      res.writeHead(501,{'content-type':'application/json','cache-control':'no-store'});
+      res.end(JSON.stringify({code:W2_ARCHIVE_PLATFORM_UNSUPPORTED,error:W2_ARCHIVE_PLATFORM_MESSAGE}));
+      return true;
+    }
+    if(error?.owner_access_unavailable!==true)throw error;
+  }
   if(!bytes)throw ownerAccessError('W2 report unavailable for this receipt');
   const chunk=bytes.subarray(offset,offset+W2_REPORT_CHUNK_BYTES);
   res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store',

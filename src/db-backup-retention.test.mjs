@@ -10,7 +10,7 @@ import {dbBackupCommand} from './db-backup-cli.mjs';
 import {backupBeforeMigration} from './pre-migration-backup.mjs';
 import {snapshotKey} from './upgrade-snapshot.mjs';
 import {backupKeep,makeManagedBackup,retainVerifiedUpdateBackup} from './db-backup-retention.mjs';
-import {archiveCommittedUpdateFallback} from './service-update.mjs';
+import {archiveCommittedUpdateFallback,snapshotMarker} from './service-update.mjs';
 import {pendingBackupMigration} from './service-update-gate.mjs';
 import {historyState,issuerGeneration,homeIdOf,writeWitness} from "./restore-witness.mjs";
 
@@ -131,10 +131,15 @@ test('the committed transaction fallback moves aside without restoring or overwr
   const active=path.join(root,'update-backup'), snapshot=path.join(active,'snapshot');
   fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
   fs.writeFileSync(path.join(snapshot,'inert-fallback'),'saved data');
+  // The archive step re-reads the closed update's journal and checks the sealed snapshot, so the fixture holds both in full.
+  for(const name of ['.config','.local'])fs.mkdirSync(path.join(snapshot,name),{mode:0o700});
+  fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':true})));
   const file=path.join(root,'update-transaction.json'), plan=migration('a');
-  fs.writeFileSync(file,JSON.stringify({home:root,phase:'switched',backup_migration:plan}),{mode:0o600});
+  const journal=phase=>JSON.stringify({home:root,phase,backup_migration:plan,snapshot,oldRepo:path.join(root,'old'),oldVersion:'0.0.1',
+    unitFile:null,oldCatalogs:{},oldReceipt:{home:root,schema_version:1,unit:'fixture-unit',platform:'darwin'}});
+  fs.writeFileSync(file,journal('switched'),{mode:0o600});
   assert.deepEqual(pendingBackupMigration(root),plan);
-  fs.writeFileSync(file,JSON.stringify({home:root,phase:'committed',backup_migration:plan}));
+  fs.writeFileSync(file,journal('committed'));
   assert.equal(pendingBackupMigration(root),null);
   const kept=archiveCommittedUpdateFallback(root);
   assert.ok(!fs.existsSync(file),'active journal was retired only after the archive existed');

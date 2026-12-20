@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {exactOwnerArtifact,normalizeW2Horizon,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
+import {exactOwnerArtifact,normalizeW2Horizon,readAnchoredOwnerArchive,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
 import {parseW2SubmitConsent,assertW2SubmitReceipt} from './w2-submit-consent.mjs';
 import {migrateJobDeletion} from './job-delete.mjs';
 import {ORDINARY_RETENTION_DAYS} from './ordinary-retention.mjs';
@@ -330,7 +330,7 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
 }
 
 /** Exact original-owner archive read after Store authorization; never substitute a legacy artifact or report. */
-export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
+export function readW2Archive(db,id,reference,{at,reader=readAnchoredOwnerArchive,now=()=>at}={}) {
   if(!reference||!epochMs(at)||verificationOpen(db,id))return null;
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
@@ -345,7 +345,7 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   if(cutoff===null||at<terminal.occurred_ms||at>=cutoff)return null;
   const ref={kind:'owner-report',artifact_id:artifactId,size,sha256};
   const candidate=exactOwnerArtifact(db,id,ref);
-  const bytes=readVerifiedOwnerBytes(candidate,reader);
+  const bytes=readVerifiedOwnerBytes(candidate,reader,{reportUnsupported:true});
   if(!bytes||!sameArtifactBinding(candidate,exactOwnerArtifact(db,id,ref))||verificationOpen(db,id))return null;
   const checkedAt=now();
   return epochMs(checkedAt)&&checkedAt>=at&&checkedAt<cutoff?bytes:null;

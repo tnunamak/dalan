@@ -147,6 +147,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
               url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code)||
               url.pathname==='/artifact'&&[ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(value.code)||
               url.pathname==='/cancel-if-queued'&&res.statusCode===409&&value.code==='withdrawal_key_conflict')?{code:value.code}:{},
+            responseType==='w2-report'&&url.pathname==='/artifact'&&res.statusCode===501&&value.code==='w2_archive_platform_unsupported'
+              ?{code:value.code,retryable:false}:{},
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             admissionRefusal,

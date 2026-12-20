@@ -100,12 +100,13 @@ test('canonical cannot be inferred from prior sidecars, whole-tree residues or u
   assert.throws(()=>assertBridgeDatabaseOpen(db,{allowPristine:true,io:clean.io}),{code:'restore_recovery_required'});
 });
 test('fake whole-tree activation leaves both generations after uncertain movement',()=>{
-  const tree='/fake/.local', previous='/fake/.local.previous-05ca929b-66d2-4da3-b442-91f9351ad414', pending='/fake/.local.restore-123';
-  for(const fault of [0,1])for(const landed of [false,true]){
-    const f=syntheticFs([['/fake','dir'],[tree,'old'],[pending,'new']],{fault,landed});
-    assert.throws(()=>activateRestoredTree({destination:tree,aside:previous,staging:pending,io:f.io}),{code:'restore_recovery_required'});
-    assert.deepEqual([...f.nodes.values()].sort(),['dir','new','old']);
-  }
+  for(const failure of ['move:/fixture/.local.previous-fixture','move:/fixture/.local'])
+    for(const afterMove of [false,true]) {
+      const f=updateIo({failure,afterMove});
+      assert.throws(()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:f.stage,io:f.io}),{code:'restore_recovery_required'});
+      assert.equal([...f.nodes.keys()].filter(name=>name.endsWith('/old')).length,1);
+      assert.equal([...f.nodes.keys()].filter(name=>name.endsWith('/new')).length,1);
+    }
 });
 
 test('only explicit first provisioning opens an empty canonical slot',t=>{
@@ -295,4 +296,238 @@ test('an external link recorded in the saved tree is not a local snapshot of the
   assert.throws(()=>recoverService({home}),{code:'restore_managed_data_uncovered'});
   assert.equal(fs.readlinkSync(saved),external);
   assert.deepEqual(JSON.parse(fs.readFileSync(journal,'utf8')),tx);
+});
+
+test('restore writer fence trusts only typed SQLite errors and holds the private stage on failure',()=>{
+  const source=fs.readFileSync(new URL('./db-backup.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('function takeFence('),end=source.indexOf('// The copy as a plain file',start);
+  assert(start>=0&&end>start);
+  const compile=new Function('acquireSubscriptionStorage','present','withBridgeDatabaseNamespace','assertManagedRestoreCoverage',
+    'openExistingBridgeDatabase','restoreRecoveryRequired','fail',source.slice(start,end)+
+    '\nreturn {takeFence, takeFenceOrHoldStage:typeof takeFenceOrHoldStage==="function"?takeFenceOrHoldStage:null};');
+  const fixture=(phase,error)=>{
+    const calls=[];
+    const failIf=point=>{calls.push(point);if(phase===point)throw error;};
+    const api=compile(()=>{failIf('acquire');return {release:()=>calls.push('release')};},()=>({isFile:()=>true}),
+      (_file,fn)=>fn(),()=>{},()=>{
+        failIf('open');
+        return {exec(sql){failIf(sql.startsWith('PRAGMA')?'pragma':sql==='BEGIN IMMEDIATE'?'begin':'rollback');},
+          close:()=>calls.push('close')};
+      },()=>Object.assign(new Error('fixture recovery hold'),{code:'restore_recovery_required'}),
+      (code,message)=>Object.assign(new Error(message),{code}));
+    return {...api,calls};
+  };
+  const typed=errcode=>Object.assign(new Error('opaque fixture detail'),{errcode});
+  const codes=[
+    ['open',typed(14),'restore_fence_unavailable'],
+    ['pragma',typed(13),'restore_fence_unavailable'],
+    ['begin',typed(6),'restore_fence_busy'],
+    ['begin',typed(261),'restore_fence_busy'], // SQLITE_BUSY extended result
+    ['begin',typed(262),'restore_fence_busy'], // SQLITE_LOCKED extended result
+    ['begin',new Error('opaque fixture locked prose'),'restore_fence_unavailable'],
+    ['acquire',new Error('opaque fixture detail'),'restore_fence_unavailable'],
+  ];
+  for(const [phase,error,code] of codes) {
+    const f=fixture(phase,error);
+    assert.throws(()=>f.takeFence('/fixture/bridge.db',10),e=>e.code===code&&!e.message.includes('opaque fixture'));
+    const hold=fixture(phase,error);
+    let retained=false;
+    assert.equal(typeof hold.takeFenceOrHoldStage,'function');
+    // A clear busy answer changed nothing, so its staged copy is discarded; only an unrecognised failure keeps the stage.
+    const keeps=code==='restore_fence_unavailable';
+    assert.throws(()=>hold.takeFenceOrHoldStage(()=>hold.takeFence('/fixture/bridge.db',10),()=>{retained=true;}),
+      e=>e.code===code&&/staged copy was retained/.test(e.message)===keeps);
+    assert.equal(retained,keeps);
+    assert.equal(hold.calls.filter(value=>value==='release').length,phase==='acquire'?0:1);
+    assert.equal(hold.calls.filter(value=>value==='close').length,['begin','pragma'].includes(phase)?1:0);
+  }
+  const good=fixture(null,null);
+  const fence=good.takeFenceOrHoldStage(()=>good.takeFence('/fixture/bridge.db',10),()=>assert.fail('valid fence must not retain stage'));
+  assert.deepEqual(good.calls,['acquire','open','pragma','begin']);
+  fence.release();
+  assert.deepEqual(good.calls.slice(-3),['rollback','close','release']);
+  assert.match(source,/takeFenceOrHoldStage\(\(\)=>takeFence\(dbFile, fenceWaitMs, managedHome\),\(\)=>\{keepStage=true;\}\)/);
+});
+
+function updateIo({failure,failureOccurrence=1,afterMove=false,missing=false,explicitKept=false,changeAfterSync=false}={}) {
+  const H='/fixture', active=H+'/update-backup', journal=H+'/update-transaction.json';
+  const K=H+'/update-backup.kept-20261219T121314-7', A=K+'/update-backup', J=K+'/update-transaction.json';
+  const dest=H+'/.local', prev=H+'/.local.previous-fixture', stage=H+'/.local.restore-7';
+  const nodes=new Map(),steps=[]; let index=0;
+  const add=(name,kind,ino=++index)=>nodes.set(name,{kind,ino});
+  add(H,'dir'); add(journal,'file'); add(dest,'dir'); add(dest+'/old','file'); add(stage,'dir');
+  add(stage+'/sub','dir'); add(stage+'/sub/new','file'); add(stage+'/link','link');
+  if(!missing&&!explicitKept) {add(active,'dir'); add(active+'/snapshot','dir');add(active+'/snapshot/data','file');}
+  if(explicitKept){add(K,'dir');add(A,'dir');add(A+'/snapshot','dir');add(A+'/snapshot/data','file');nodes.set(J,nodes.get(journal));}
+  const stat=name=>{
+    const node=nodes.get(name); if(!node)throw err('ENOENT');
+    return {dev:1n,ino:BigInt(node.ino),size:1n,mode:node.kind==='dir'?0o700n:0o600n,uid:BigInt(process.getuid()),
+      mtimeNs:1n,ctimeNs:1n,isFile:()=>node.kind==='file',isDirectory:()=>node.kind==='dir',isSymbolicLink:()=>node.kind==='link'};
+  };
+  let failSeen=0;
+  const log=key=>{steps.push(key);return key===failure&&++failSeen===failureOccurrence;};
+  const io={
+    lstatSync:stat,fstatSync:stat,openSync(name){stat(name);return name;},closeSync(){},
+    fsyncSync(name){
+      if(log('sync:'+name))throw err('EIO');
+      if(changeAfterSync&&name===H&&nodes.has(prev))add(dest,'dir');
+    },
+    readdirSync(name){stat(name);return [...nodes.keys()].filter(p=>p!==name&&path.dirname(p)===name).map(p=>path.basename(p));},
+    mkdirSync(name){if(log('mkdir:'+name))throw err('EIO');if(nodes.has(name))throw err('EEXIST');add(name,'dir');},
+    linkSync(from,to){stat(from);if(log('link:'+to))throw err('EIO');if(nodes.has(to))throw err('EEXIST');nodes.set(to,nodes.get(from));},
+    renameSync(from,to){
+      stat(from); const fail=log('move:'+to);
+      if(fail&&!afterMove)throw err('EIO');
+      for(const [name,node] of [...nodes])if(name===from||name.startsWith(from+'/')){nodes.set(to+name.slice(from.length),node);nodes.delete(name);}
+      if(fail)throw err('EIO');
+    },
+    unlinkSync(name){stat(name); if(log('unlink:'+name))throw err('EIO'); nodes.delete(name);},
+  };
+  return {io,nodes,steps,H,active,journal,K,A,J,dest,prev,stage};
+}
+const archiveFake=async f=>(await import('./restore-start-fence.mjs')).retainCommittedUpdateFallback(f.H,{
+  io:f.io,name:()=>path.basename(f.K),verify:root=>assert.ok(f.nodes.has(root+'/snapshot/data')),
+});
+
+test('update custody archive verifies and syncs retained fallback and both namespaces before retiring journal',async()=>{
+  const f=updateIo();
+  assert.equal(await archiveFake(f),f.K);
+  assert(!f.nodes.has(f.journal));
+  assert(f.nodes.has(f.J)); assert(f.nodes.has(f.A+'/snapshot/data'));
+  const retire=f.steps.indexOf('unlink:'+f.journal);
+  for(const wanted of [f.J,f.A+'/snapshot/data',f.A+'/snapshot',f.A,f.K,f.H])
+    assert(f.steps.slice(0,retire).includes('sync:'+wanted),wanted);
+  const repeat=updateIo({explicitKept:true});
+  assert.equal(await archiveFake(repeat),repeat.K);
+  assert(!repeat.nodes.has(repeat.journal));
+});
+
+test('update custody archive keeps the active journal on uncertain rename, sync, or missing prior proof',async()=>{
+  for(const opts of [{missing:true},{failure:'move:/fixture/update-backup.kept-20261219T121314-7/update-backup',afterMove:true},
+    {failure:'sync:/fixture/update-backup.kept-20261219T121314-7'}, {failure:'sync:/fixture'}]){
+    const f=updateIo(opts);
+    await assert.rejects(()=>archiveFake(f),{code:'restore_recovery_required'});
+    assert(f.nodes.has(f.journal));
+    assert(!f.steps.includes('unlink:'+f.journal));
+  }
+});
+
+test('update custody tree fsyncs files then directories before activation and holds prior on uncertain parent sync',()=>{
+  for(const opts of [{},{failure:'sync:/fixture'},{failure:'sync:/fixture/.local.restore-7/sub/new'}]){
+    const f=updateIo(opts);
+    const run=()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:f.stage,io:f.io});
+    if(opts.failure)assert.throws(run,{code:'restore_recovery_required'});else assert.equal(run(),true);
+    const file=f.steps.indexOf('sync:'+f.stage+'/sub/new'),sub=f.steps.indexOf('sync:'+f.stage+'/sub'),root=f.steps.indexOf('sync:'+f.stage);
+    if(opts.failure?.endsWith('/new')){assert(f.nodes.has(f.dest+'/old'));assert.equal(f.steps.some(step=>step.startsWith('move:')),false);}
+    else {assert(file>=0&&file<sub&&sub<root&&root<f.steps.indexOf('move:'+f.prev)); assert(f.nodes.has(f.prev+'/old'));}
+    assert(!f.steps.includes('sync:'+f.stage+'/link'),'symlink target was not opened');
+  }
+});
+
+test('update custody refuses a changed published tree and preserves the prior identity',()=>{
+  const f=updateIo({changeAfterSync:true});
+  assert.throws(()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:f.stage,io:f.io}),
+    {code:'restore_recovery_required'});
+  assert(f.nodes.has(f.prev+'/old'));
+});
+
+test('update custody absence activates only after retaining the old tree and syncing the parent',()=>{
+  const f=updateIo({failure:'sync:/fixture'});
+  assert.throws(()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:null,io:f.io}),
+    {code:'restore_recovery_required'});
+  assert(f.nodes.has(f.prev+'/old'));
+  assert(!f.nodes.has(f.dest));
+});
+
+function updateSourceSeam(file,start,end,symbol,deps) {
+  const source=fs.readFileSync(new URL(file,import.meta.url),'utf8');
+  const begin=source.indexOf(start),finish=source.indexOf(end,begin);
+  assert(begin>=0&&finish>begin);
+  return Function(...Object.keys(deps),source.slice(begin,finish+(symbol==='checkUpdateFence'?2:0)).replace(/^export /m,'')+'\nreturn '+symbol+';')(...Object.values(deps));
+}
+const cleanupUnconfirmed='update_cleanup_unconfirmed';
+
+test('forward custody establishes typed durable intent before moving either name and resumes without rollback',()=>{
+  const home='/fixture',tx={phase:'switched',snapshot:home+'/update-backup/snapshot',candidate:'/fixture-release'};
+  const steps=[];
+  let journal={file:home+'/update-transaction.json',tx};
+  const refusal={code:'rollback_unverified',message:'rollback refused'};
+  const deps={
+    fs:{realpathSync:()=>tx.candidate,readFileSync:()=>'{"version":"next"}'},
+    path,readJournal:()=>journal,KEPT_FORWARD:new Set([refusal.code]),restoreRecoveryRequired:()=>err('restore_recovery_required'),
+    atomic(file,body){assert.equal(file,journal.file);journal={file,tx:JSON.parse(body)};steps.push('intent');},
+    adoptCandidate(){assert.equal(journal.tx.phase,'forward_retaining');steps.push('adopt');return '';},
+    archiveQualifiedUpdateFallback(_home,record){assert.equal(record.forward_refusal,refusal.code);steps.push('retain');throw err('EIO');},
+  };
+  const keep=updateSourceSeam('./service-update.mjs','function keepForward','\n// Put the old','keepForward',deps);
+  assert.throws(()=>keep(home,tx,refusal),{code:'EIO'});
+  assert.deepEqual(steps,['intent','adopt','retain']);
+  assert.equal(journal.tx.fence_release,'next');
+  const resume=updateSourceSeam('./service-update.mjs','function restoreFromJournal','\n// Run at service start','restoreFromJournal',{
+    ...deps,finishForwardRetention(_home,record,reason){assert.equal(record.phase,'forward_retaining');assert.equal(reason.code,refusal.code);return {kept:'/fixture/verified'};},
+  });
+  assert.deepEqual(resume(home,journal.tx),{forward:{kept:'/fixture/verified'}});
+});
+
+test('forward custody holds the exact active record through all pre-retirement interruptions',async()=>{
+  const model=updateIo();
+  for(const failure of ['mkdir:'+model.K,'link:'+model.J,'sync:'+model.J,'sync:'+model.K,'sync:'+model.H,
+    'move:'+model.A,'sync:'+model.A+'/snapshot/data','sync:'+model.A+'/snapshot','sync:'+model.A]) {
+    const f=updateIo({failure,afterMove:true});
+    const marker=f.nodes.get(f.journal);
+    await assert.rejects(()=>archiveFake(f),{code:'restore_recovery_required'});
+    assert.equal(f.nodes.get(f.journal),marker);
+    assert(f.nodes.has(f.active+'/snapshot/data')||f.nodes.has(f.A+'/snapshot/data'));
+  }
+  const renamed=updateIo({failure:'move:'+model.A,afterMove:true});
+  await assert.rejects(()=>archiveFake(renamed),{code:'restore_recovery_required'});
+  const retry={...renamed,io:{...renamed.io,renameSync(){assert.fail('restart must use the retained name');}}};
+  assert.equal(await archiveFake(retry),renamed.K);
+});
+
+test('forward custody distinguishes irreversible retained proof from unconfirmed journal retirement',async()=>{
+  const model=updateIo();
+  for(const [failure,failureOccurrence] of [['unlink:'+model.journal,1],['sync:'+model.H,3]]) {
+    const f=updateIo({failure,failureOccurrence});
+    await assert.rejects(()=>archiveFake(f),error=>error.code===cleanupUnconfirmed&&
+      error.kept===f.K&&error.fallback_retained===true&&error.journalUnlinked===failure.startsWith('sync:'));
+    assert(f.nodes.has(f.J)); assert(f.nodes.has(f.A+'/snapshot/data'));
+    assert.equal(f.nodes.has(f.journal),failure.startsWith('unlink'));
+  }
+});
+
+test('forward custody automatic restart does not recreate a moved fallback or hide cleanup uncertainty',()=>{
+  const home='/fixture',journalFile=home+'/update-transaction.json';
+  const names=new Set([journalFile]);
+  const run=updateSourceSeam('./service-update.mjs','export function recoverService','\n// What the owner','recoverService',{
+    path,fs:{existsSync:name=>names.has(name)},present:name=>names.has(name),resolveHome:value=>value,
+    acquireUpdateLock:()=>()=>{},readJournal:()=>({tx:{phase:'forward_retaining'}}),
+    beginAutomaticRecovery(){assert.fail('must not manufacture the active fallback directory');},removeStaleSavedReads:()=>{},
+    restoreFromJournal(){names.delete(journalFile);throw Object.assign(err(cleanupUnconfirmed),{kept:home+'/verified',journalUnlinked:true});},
+    UPDATE_CLEANUP_UNCONFIRMED:cleanupUnconfirmed,uncoveredDataCode:'restore_managed_data_uncovered',
+  });
+  const result=run({home,automatic:true});
+  assert.equal(result.code,cleanupUnconfirmed);
+  assert.equal(result.fallback_retained,true);
+  assert.equal(result.kept,home+'/verified');
+});
+
+test('forward custody preserves typed recovery holds across the update result boundary',()=>{
+  const failed=updateSourceSeam('./service-update.mjs','function failedUpdate','\nexport async function updateService','failedUpdate',{
+    UPDATE_CLEANUP_UNCONFIRMED:cleanupUnconfirmed,uncoveredDataCode:'restore_managed_data_uncovered',
+    UPDATE_FAILURES:new Set(),NOT_STARTED:new Set(),KEPT_FORWARD:new Set(),
+  });
+  const held=Object.assign(err('restore_recovery_required'),{rollback_receipt:{store:{database_restored:null}}});
+  assert.deepEqual(failed(held,'rollback'),{outcome:held.code,code:held.code,phase:'rollback',
+    message:held.message,rollback_receipt:held.rollback_receipt});
+});
+
+test('forward custody fences the candidate and treats missing forward release as unreadable',()=>{
+  let journal={phase:'forward_retaining',fence_release:'next'};
+  const check=updateSourceSeam('./update-fence.mjs','const PHASES','\n}', 'checkUpdateFence',
+    {path,fs:{readFileSync:()=>JSON.stringify(journal)}});
+  assert.doesNotThrow(()=>check({home:'/fixture',version:'next'}));
+  assert.throws(()=>check({home:'/fixture',version:'old'}),/update_fence_mismatch/);
+  journal={phase:'forward_retaining'};
+  assert.throws(()=>check({home:'/fixture',version:'old'}),/update_fence_unreadable/);
 });

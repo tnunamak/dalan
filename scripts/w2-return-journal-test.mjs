@@ -1054,3 +1054,213 @@ test('short byte horizon keeps separate 30-day metadata floor and owner/relation
   assert.match(journal.w2ReturnStatement(record),/metadata and receipt wait at least 30 days/);
   assert.throws(()=>f.db.prepare('UPDATE w2_return_binding SET owner_hash=? WHERE request_id=?').run('other',job),/w2_return_binding_immutable/);
 });
+
+test('W2 archive bytes require the retained directory descriptors before reading', {skip:process.platform!=='linux'}, async t=>{
+  const fs=(await import('node:fs')).default;
+  const root='/fixture-retention', leaf=root+'/artifacts/'+artifact.artifact_id;
+  const originalRoot=process.env.DALAN_WORKSPACE_ROOT;
+  process.env.DALAN_WORKSPACE_ROOT=root;
+  t.after(()=>{
+    if(originalRoot===undefined)delete process.env.DALAN_WORKSPACE_ROOT;
+    else process.env.DALAN_WORKSPACE_ROOT=originalRoot;
+  });
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  f.db.prepare('UPDATE artifacts SET path=? WHERE id=?').run(leaf,artifact.artifact_id);
+  const pinned={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  let linked=true,anchorsAvailable=true,twoLinks=false,reads=0,openCalls=0;
+  const live=new Set(),opens=[];
+  const paths=new Map([['/',11],['/proc/self/fd/11/fixture-retention',12],
+    ['/proc/self/fd/12/artifacts',13],['/proc/self/fd/13/'+artifact.artifact_id,14],[leaf,14]]);
+  t.mock.method(fs,'openSync',(name,flags)=>{
+    openCalls++;
+    assert.ok(paths.has(name),'only fixture path lookups are allowed');
+    const child=/^\/proc\/self\/fd\/(\d+)\//u.exec(name);
+    if(child)assert.ok(live.has(Number(child[1])),'the parent directory stays pinned through lookup');
+    const fd=paths.get(name);
+    if(fd<14) {
+      assert.equal(flags & fs.constants.O_DIRECTORY,fs.constants.O_DIRECTORY);
+      assert.equal(flags & fs.constants.O_NOFOLLOW,fs.constants.O_NOFOLLOW);
+    }
+    opens.push(name);
+    if(!anchorsAvailable&&child)throw Object.assign(new Error('fixture descriptor path unavailable'),{code:'ENOENT'});
+    live.add(fd);return fd;
+  });
+  t.mock.method(fs,'fstatSync',fd=>{
+    assert.ok(live.has(fd));
+    return {isDirectory:()=>fd<14&&!(fd===13&&linked),isSymbolicLink:()=>fd===13&&linked,
+      isFile:()=>fd===14,nlink:fd===14&&twoLinks?2:1,size:body.length};
+  });
+  t.mock.method(fs,'readSync',(fd,out,offset,length,position)=>{
+    assert.ok(live.has(fd));assert.equal(fd,14);reads++;
+    return body.copy(out,offset,position,position+length);
+  });
+  t.mock.method(fs,'closeSync',fd=>assert.ok(live.delete(fd),'all descriptors close exactly once'));
+
+  const read=(reference=pinned)=>journal.readW2Archive(f.db,job,reference,{at:now});
+  assert.equal(read({...pinned,receiptId:'incorrect-fixture-receipt'}),null);
+  assert.deepEqual(opens,[],'receipt qualification precedes all descriptor opens');
+  assert.equal(read(),null,'an unqualified directory never provides an archive');
+  assert.equal(reads,0);
+  assert.equal(live.size,0);
+
+  linked=false;
+  assert.deepEqual(read(),body,'receipt-authorized fixture returns the exact digest-bound bytes');
+  assert.equal(opens.includes(leaf),false,'the stored absolute path was never used to open the file');
+  assert.equal(reads,1);
+  assert.equal(live.size,0);
+
+  twoLinks=true;
+  assert.equal(read(),null,'a report file with a second hard link is refused before any byte read');
+  assert.equal(reads,1);
+  assert.equal(live.size,0);
+  twoLinks=false;
+
+  anchorsAvailable=false;
+  assert.equal(read(),null,'no absolute fallback when the descriptor facility is unavailable');
+  assert.equal(reads,1);
+  assert.equal(live.size,0);
+
+  f.db.prepare('UPDATE artifacts SET path=? WHERE id=?').run(root+'/artifacts/art_other_fictional',artifact.artifact_id);
+  const before=openCalls;
+  assert.equal(read(),null);
+  assert.equal(openCalls,before,'the persisted path does not select an alternate leaf');
+});
+
+test('exact W2 archive refuses an unsupported platform before any byte open and gives owner-only guidance',async t=>{
+  const fs=(await import('node:fs')).default;
+  const {readAnchoredOwnerArchive,proveW2WakeArchive}=await import('../src/w2-artifact-retention.mjs');
+  const {serveW2ReportProjection,readW2ReportViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerAccessError}=await import('../src/requester-advice.mjs');
+  const http=(await import('node:http')).default;
+  const {EventEmitter}=await import('node:events');
+  const {adminRequest,transient}=await import('../src/admin-http-client.mjs');
+  const root='/fixture-w2-archive-root', prior=process.env.DALAN_WORKSPACE_ROOT;
+  process.env.DALAN_WORKSPACE_ROOT=root;
+  t.after(()=>{if(prior===undefined)delete process.env.DALAN_WORKSPACE_ROOT;else process.env.DALAN_WORKSPACE_ROOT=prior;});
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  f.db.prepare('UPDATE artifacts SET path=? WHERE id=?').run(root+'/artifacts/'+artifact.artifact_id,artifact.artifact_id);
+  const open=t.mock.method(fs,'openSync',()=>{throw new Error('only a fake descriptor seam may be used');});
+  const read=t.mock.method(fs,'readSync',()=>{throw new Error('fixture bytes must not be read');});
+  const exact={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  const code='w2_archive_platform_unsupported';
+  const load=(ref=exact)=>journal.readW2Archive(f.db,job,ref,{at:now,
+    reader:row=>readAnchoredOwnerArchive(row,{platform:'win32'})});
+  assert.equal(load({...exact,receiptId:'different-fixture-receipt'}),null);
+  assert.equal(load({...exact,artifactId:'art_different_fixture'}),null);
+  assert.throws(()=>load(),{code});
+  const headers=[], replies=[];
+  const res={writeHead:(...args)=>headers.push(args),end:reply=>replies.push(reply)};
+  const params=new URLSearchParams({id:exact.artifactId,w2_job:job,w2_receipt:receipt,
+    w2_size:String(exact.size),w2_sha256:exact.sha256,w2_offset:'0'});
+  const store={readW2Report(id,owner,ref){
+    assert.equal(id,job);
+    if(owner!=='fixture-owner') throw ownerAccessError('fixture owner access');
+    return load(ref);
+  }};
+  const serve=(owner,parameters=params)=>serveW2ReportProjection({store,owner,method:'GET',parameters,res});
+  assert.throws(()=>serve('other-fixture-owner'),error=>error.owner_access_unavailable===true);
+  assert.throws(()=>serve('fixture-owner',new URLSearchParams({...Object.fromEntries(params),w2_receipt:'incorrect'})),
+    error=>error.owner_access_unavailable===true);
+  assert.equal(headers.length,0,'wrong owner or reference gets no platform detail');
+  assert.equal(serve('fixture-owner'),true);
+  assert.equal(headers[0][0],501);
+  const refused=JSON.parse(replies[0]);
+  assert.equal(refused.code,code);
+  assert.match(refused.error,/anchored|descriptor/);
+  assert(!refused.error.includes(root));
+  const transport=t.mock.method(http,'request',(options,reply)=>{
+    assert.equal(options.path,'/artifact?'+params);
+    assert.equal(options.headers['x-owner-capability'],'fixture-owner');
+    const request=new EventEmitter();
+    request.end=()=>queueMicrotask(()=>{
+      const response=Object.assign(new EventEmitter(),{statusCode:501,headers:{}});
+      reply(response);
+      response.emit('data',Buffer.from(replies[0]));
+      response.emit('end');
+    });
+    return request;
+  });
+  const w2_return=journal.readW2Return(f.db,job,{at:now,reader:()=>body});
+  await assert.rejects(readW2ReportViaOwner(async()=>({kind:'w2-owner-inbox',request_id:job,w2_return}),
+    (route,options)=>adminRequest('/fixture-socket',route,options),job,'fixture-owner'),
+    error=>error.code===code&&error.http_status===501&&error.message===refused.error&&!transient(error));
+  assert.equal(transport.mock.callCount(),1,'no fallback transport or retry');
+  assert.deepEqual(proveW2WakeArchive({w2WakeArtifactRead:()=>load()},{
+    request_id:job,status:'finished',report:{receipt_id:receipt,workspace_evidence:{owner_report_artifact:artifact}},
+  },{request_id:job,kind:'t3'},{}),{ok:false,reason:'inbox_only:'+code});
+  assert.equal(open.mock.callCount(),0);
+  assert.equal(read.mock.callCount(),0);
+});
+
+test('macOS archive reads prove the opened file and refuse links, swaps and second hard links',async t=>{
+  const fs=(await import('node:fs')).default;
+  const os=(await import('node:os')).default;
+  const path=(await import('node:path')).default;
+  const {readAnchoredOwnerArchive}=await import('../src/w2-artifact-retention.mjs');
+  const base=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'w2-darwin-read-')));
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  const root=path.join(base,'workspace'), prior=process.env.DALAN_WORKSPACE_ROOT;
+  process.env.DALAN_WORKSPACE_ROOT=root;
+  t.after(()=>{if(prior===undefined)delete process.env.DALAN_WORKSPACE_ROOT;else process.env.DALAN_WORKSPACE_ROOT=prior;});
+  const id=artifact.artifact_id, folder=path.join(root,'artifacts'), leaf=path.join(folder,id);
+  const row={id,path:leaf,size:body.length};
+  const reset=()=>{
+    fs.rmSync(root,{recursive:true,force:true});fs.rmSync(path.join(base,'elsewhere'),{recursive:true,force:true});
+    fs.mkdirSync(folder,{recursive:true});fs.writeFileSync(leaf,body);
+  };
+  const darwin=(options={})=>{
+    try {return readAnchoredOwnerArchive(row,{platform:'darwin',...options});}
+    catch {return null;}
+  };
+
+  reset();
+  assert.deepEqual(darwin(),body,'a normal macOS read returns the exact bytes from the opened descriptor');
+
+  reset();
+  const outside=path.join(base,'elsewhere');
+  fs.renameSync(folder,outside);fs.symlinkSync(outside,folder);
+  assert.equal(darwin(),null,'an ancestor swapped to a link before the open is refused');
+
+  reset();
+  fs.rmSync(leaf);fs.writeFileSync(path.join(base,'target'),body);fs.symlinkSync(path.join(base,'target'),leaf);
+  assert.equal(darwin(),null,'a leaf that is a link is refused');
+
+  reset();
+  fs.linkSync(leaf,path.join(base,'second-link'));
+  assert.equal(darwin(),null,'a file that already has a second hard link is refused');
+  fs.rmSync(path.join(base,'second-link'));
+
+  reset();
+  assert.equal(darwin({afterOpen:()=>fs.linkSync(leaf,path.join(base,'planted-link'))}),null,
+    'a hard link planted during the check is caught by the final link count');
+  fs.rmSync(path.join(base,'planted-link'));
+
+  reset();
+  assert.equal(darwin({afterOpen:()=>{fs.renameSync(leaf,path.join(base,'moved'));fs.writeFileSync(leaf,body);}}),null,
+    'a leaf swapped after the open leaves a different inode at the confined path and is refused');
+
+  reset();
+  assert.equal(darwin({afterOpen:()=>{
+    fs.renameSync(folder,path.join(base,'elsewhere'));fs.symlinkSync(path.join(base,'elsewhere'),folder);
+  }}),null,'an ancestor swapped to a link during the check is refused');
+
+  reset();
+  assert.equal(darwin({afterOpen:()=>{fs.rmSync(leaf);fs.symlinkSync(path.join(base,'target'),leaf);}}),null,
+    'a leaf swapped to a link after the open is refused at the leaf check');
+
+  reset();
+  fs.rmSync(leaf);(await import('node:child_process')).execFileSync('mkfifo',[leaf]);
+  assert.equal(darwin(),null,'a FIFO leaf is refused without hanging');
+
+  reset();
+  fs.rmSync(root,{recursive:true,force:true});fs.writeFileSync(root,'not a directory');
+  assert.equal(darwin(),null,'an ancestor that is not a directory is refused');
+  fs.rmSync(root);
+
+  reset();
+  assert.deepEqual(darwin(),body,'the same tree reads again once nothing has changed');
+  assert.throws(()=>readAnchoredOwnerArchive(row,{platform:'win32'}),{code:'w2_archive_platform_unsupported'},
+    'a platform with neither reader keeps the typed refusal');
+});

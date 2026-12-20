@@ -7,7 +7,7 @@ import { acquireUpdateLock } from './service-update-lock.mjs';
 
 const JOURNAL = 'update-transaction.json';
 const ATTEMPT = 'recovery-attempt';
-const PHASES = new Set(['prepared', 'switched', 'committed']);
+const PHASES = new Set(['prepared', 'switched', 'committed', 'forward_retaining']);
 // What a refused rollback leaves (src/service-update.mjs `keepForward`); the same names src/service.mjs `isServiceHomeEntry` accepts.
 const KEPT = /^update-backup\.kept-[0-9TZ]+-[0-9]+$/;
 const real = dir => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };
@@ -79,6 +79,15 @@ function handOnIfAbandoned(home, onAbandoned, now) {
 // the updater writes again has a new identity. Returns false when this journal was already handed over or the record cannot be made.
 function attemptIdentity(text, mtime) {
   return crypto.createHash('sha256').update(`${mtime}\n${text}`).digest('hex');
+}
+// An active fallback folder holds saved data only when it holds the snapshot; a recovery-attempt marker or a rehearsal scratch folder
+// left by a crash has none to lose, and the next update clears them.
+export function activeFallbackHoldsData(home) {
+  const root=path.join(home,'update-backup'), info=fs.lstatSync(root,{throwIfNoEntry:false});
+  if(!info)return false;
+  if(!info.isDirectory())return true;
+  try { return !!fs.lstatSync(path.join(root,'snapshot'),{throwIfNoEntry:false}); }
+  catch { return true; }
 }
 function attemptFile(home) { return path.join(home, 'update-backup', ATTEMPT); }
 function readAttempt(home) {

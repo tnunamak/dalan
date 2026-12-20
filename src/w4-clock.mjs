@@ -10,6 +10,7 @@
 // never supplies expiry authority. An incident opened under another boot, or on a Store with no elapsed witness, has
 // no verified monitor: it is reported as settlement_monitor_unverified / clock_monitor_unverified and escalated at
 // once without asserting an elapsed time.
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { CLOCK_TOLERANCE_MS } from './allocator-holds.mjs';
 import { refusalText } from './requester-advice.mjs';
@@ -75,6 +76,20 @@ export function migrateSettlementClock(db) {
   db.prepare("INSERT OR IGNORE INTO settlement_profile(id,version_state,skew_base_seq) VALUES(1,'verified',0)").run();
 }
 
+// XNU publishes this kernel-generated per-boot identity as a read-only string.
+function darwinBootIdentity(sysctl) {
+  try {
+    const raw = sysctl('/usr/sbin/sysctl', ['-n','kern.bootsessionuuid'], {
+      encoding:'utf8', timeout:1000, maxBuffer:256, killSignal:'SIGKILL', stdio:['ignore','pipe','pipe'],
+      env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin', LANG:'C'},
+    });
+    if (typeof raw !== 'string' || raw.length > 38) return null;
+    const uuid = raw.replace(/\r?\n$/, '').toLowerCase();
+    if (uuid.length !== 36 || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(uuid)) return null;
+    return uuid === '00000000-0000-0000-0000-000000000000' ? null : `darwin:${uuid}`;
+  } catch { return null; }
+}
+
 // Pure: the authority interval for one sample against the persisted relation. No writes.
 export function evaluateClock(row, s, k) {
   if (!Number.isFinite(s.wall) || (k.witness && !Number.isFinite(s.mono)))
@@ -85,6 +100,7 @@ export function evaluateClock(row, s, k) {
   const uncertain = reason => ({ status: 'unverified', reason, L: hw, U: Infinity });
   if (!validTime(s.wall)) return uncertain('wall_unreadable');
   if (row && !validTime(row.high_water_ms)) return uncertain('high_water_unreadable');
+  if (k.witness && s.bootUnavailable) return uncertain('boot_identity_unavailable');
   if (k.witness && (!Number.isFinite(s.mono) || !s.boot)) return uncertain('elapsed_unreadable');
   if (row?.reason === 'anchor_missing') return uncertain('anchor_missing');
   let radius = k.uncertaintyMs;
@@ -128,20 +144,25 @@ function stepOrSuspend(row, s, env) {
   return off > env(ds) ? 'wall_stepped_ahead' : off < -env(ds) ? 'wall_behind_elapsed' : 'suspend_explained';
 }
 
-export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = true } = {}) {
+export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = true, platform = process.platform, sysctl = execFileSync } = {}) {
   const db = store.db;
   migrateSettlementClock(db);
-  // Without a boot id (non-Linux, or an injected clock) the process itself is the boot: a restart is a new relation.
-  const processBoot = `proc:${randomUUID()}`;
+  // W4 only: don't use this evidence to change the Store's lease clock, or
+  // infer suspend equivalence. Missing Darwin evidence must not arm a fresh
+  // per-process relation. Other platforms retain their existing fallback.
+  const nativeDarwin = elapsedWitness && platform === 'darwin';
+  const nativeBoot = nativeDarwin && !store.leaseBootId ? darwinBootIdentity(sysctl) : null;
+  const processBoot = nativeDarwin ? null : `proc:${randomUUID()}`;
   const k = { uncertaintyMs, stepMs: W4_CLOCK_STEP_MS, driftPpm: W4_CLOCK_DRIFT_PPM, witness: elapsedWitness };
   const suspendNow = store.suspendNow ?? null;
   const sample = () => {
-    const boot = store.leaseBootId ?? processBoot;
-    try { return { wall: Math.floor(store.wallClockNow()), mono: store.monotonicNow(), susp: suspendNow ? suspendNow() : NaN, boot }; }
-    catch { return { wall: NaN, mono: NaN, susp: NaN, boot }; }
+    const boot = store.leaseBootId ?? (nativeDarwin ? nativeBoot : processBoot);
+    const bootUnavailable = nativeDarwin && !boot;
+    try { return { wall: Math.floor(store.wallClockNow()), mono: store.monotonicNow(), susp: suspendNow ? suspendNow() : NaN, boot, bootUnavailable }; }
+    catch { return { wall: NaN, mono: NaN, susp: NaN, boot, bootUnavailable }; }
   };
   const susp = s => Number.isFinite(s.susp) ? s.susp : null;
-  const monitors = (s,r) => elapsedWitness && r.opened_boot === s.boot &&
+  const monitors = (s,r) => elapsedWitness && !!s.boot && r.opened_boot === s.boot &&
     Number.isFinite(r.opened_mono_ms) && Number.isFinite(s.mono) && s.mono >= r.opened_mono_ms;
   const get = () => db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
   const profile = () => db.prepare('SELECT * FROM settlement_profile WHERE id=1').get();
@@ -324,6 +345,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     attest(by = 'operator') {
       return store.transaction(() => {
         const row = get(), s = sample();
+        if (s.bootUnavailable) refuseUnverified({status:'unverified',reason:'boot_identity_unavailable'}, 'cannot re-anchor');
         if (!row) return { status:'unarmed' };
         if (evaluateClock(row, s, k).reason === 'clock_sample_unreadable') {
           unreadablePending = true;
@@ -423,7 +445,8 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           ...(verified ? { age_ms: Math.round(s.mono - r.opened_mono_ms) } : {}) };
       });
       return {
-        clock: { state: row ? (v.status === 'verified' ? 'verified' : v.status === 'draining' ? 'draining' : 'clock_unverified') : 'unarmed',
+        clock: { state: v.reason === 'boot_identity_unavailable' ? 'clock_unverified'
+           : row ? (v.status === 'verified' ? 'verified' : v.status === 'draining' ? 'draining' : 'clock_unverified') : 'unarmed',
           ...(v.reason ? { reason: v.reason } : {}),
           lower: Number.isFinite(v.L) ? new Date(Math.floor(v.L)).toISOString() : null,
           upper: Number.isFinite(v.U) ? new Date(Math.ceil(v.U)).toISOString() : null,
@@ -434,7 +457,8 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           authority_source: elapsedWitness
             ? (row ? (v.status === 'unverified' ? 'elapsed_anchor_unverified' : 'same_boot_elapsed_anchor') : 'unarmed')
             : 'unwitnessed_library_clock',
-          ...(v.status === 'unverified' && row ? { recovery_action: 'dalan settlement attest-clock' } : {}),
+          ...(v.reason === 'boot_identity_unavailable' ? { recovery_action: 'Restore access to the native boot identity and restart Dalan.' }
+             : v.status === 'unverified' && row ? { recovery_action: 'dalan settlement attest-clock' } : {}),
           // R-068: what protects the CURRENT anchor, not only whether the platform has the clock. The platform field says
           // the provider exists; step_witness is suspend_inclusive only when the anchor and this sample both carry a
           // reading. An anchor written before the column, or without a reading, steps down to a hold requiring verified recovery, not automatic requalification; an

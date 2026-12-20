@@ -197,7 +197,11 @@ export function loadPolicy() {
   finally { if(fd!==undefined) fs.closeSync(fd); }
   let p;
   try { p=JSON.parse(raw); } catch { throw new Error('invalid submission policy'); }
-  if(p.version!==1||!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
+  if(!p||typeof p!=='object'||Array.isArray(p)||p.version!==1) throw new Error('invalid submission policy');
+  const keys=['version','sensitive_paths','exceptions','sandbox_source_exemptions'];
+  if(Object.keys(p).some(key=>!keys.includes(key)))
+    throw new Error('invalid submission policy: unknown top-level key; allowed keys are '+keys.join(', '));
+  if(!Array.isArray(p.sensitive_paths??[])||!Array.isArray(p.exceptions??[])||!Array.isArray(p.sandbox_source_exemptions??[])) throw new Error('invalid submission policy');
   paths(p.sensitive_paths?.length?p.sensitive_paths:['placeholder'],'sensitive_paths');
   for(const e of p.exceptions||[]) {
     if(!e.id||typeof e.id!=='string'||!e.github_repo||typeof e.reason!=='string'||!e.reason.trim()) throw new Error('invalid sensitive scope exception');

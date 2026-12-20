@@ -149,11 +149,12 @@ test('a close failure preserves the original failure and still closes the output
   const original=new Error('fixture write failed'), closeError=new Error('fixture close failed');
   const realOpen=fs.openSync, realClose=fs.closeSync, realWrite=fs.writeSync;
   let input, output; const closed=[];
-  const open=t.mock.method(fs,'openSync',(file,...args)=>{ const fd=realOpen(file,...args); if(file===source) input=fd; if(file===destination) output=fd; return fd; });
+  const open=t.mock.method(fs,'openSync',(file,...args)=>{ const fd=realOpen(file,...args); if(file===source) input=fd; if(typeof file==='string'&&file.startsWith(`${destination}.snapshot-`)) output=fd; return fd; });
   const close=t.mock.method(fs,'closeSync',fd=>{closed.push(fd);realClose(fd);if(fd===input) throw closeError;});
   const write=t.mock.method(fs,'writeSync',(fd,...args)=>{if(fd===output) throw original;return realWrite(fd,...args);});
-  try { assert.throws(()=>sealFile(source,destination,key,{}),error=>error===original); }
+  try { assert.throws(()=>sealFile(source,destination,key,{}),error=>error.code==='snapshot_write_unconfirmed'&&error.cause===original); }
   finally { open.mock.restore(); close.mock.restore(); write.mock.restore(); if(output!==undefined&&!closed.includes(output)) realClose(output); }
   assert.deepEqual(closed,[input,output]);
   assert.equal(fs.existsSync(destination),false);
+  assert.deepEqual(fs.readdirSync(path.dirname(destination)),['source'],'the private staged output is unlinked too');
 }));

@@ -876,6 +876,8 @@ test('service status and readiness report a pending update and kept copies with 
   assert.match(status.pending_update.remedy,/running/);
   const kept=path.join(f.home,'update-backup.kept-20261214T213045-4242');
   fs.mkdirSync(path.join(kept,'update-backup','snapshot'),{recursive:true});
+  // A kept copy now carries the closed update's own marker, and its custody is only confirmed with it.
+  fs.writeFileSync(path.join(kept,'update-transaction.json'),JSON.stringify({phase:'switched'}),{mode:0o600});
   status=serviceStatus({home:f.home});
   assert.deepEqual(status.kept_updates.map(entry=>entry.path),[kept]);
   assert.match(status.kept_updates[0].remedy,/dalan service update[\s\S]*--archive/);

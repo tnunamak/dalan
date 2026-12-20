@@ -160,7 +160,9 @@ try {
     const submitBefore=old.db.prepare('SELECT receipt FROM owner_submit_commands WHERE request_id=?').get(originalJob.request_id);
     old.db.close();
     const folder=path.join(rollbackHome,'update-backup','snapshot');
-    fs.mkdirSync(path.dirname(folder),{recursive:true,mode:0o700}); fs.mkdirSync(folder,{recursive:true}); // the live backup directory is private, as updateService makes it
+    // The updater makes its backup folder private (privateDir); a refused rollback only keeps a private fallback.
+    fs.mkdirSync(path.dirname(folder),{mode:0o700});
+    fs.mkdirSync(folder,{recursive:true});
     for(const name of ['.config','.local'])fs.cpSync(path.join(rollbackHome,name),path.join(folder,name),{recursive:true});
     fs.writeFileSync(path.join(folder, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(folder, {'.config':true,'.local':true})));
     const oldBytes=fs.readFileSync(database);
@@ -195,6 +197,7 @@ try {
     const oldReceipt={home:rollbackHome,schema_version:1,unit:'fixture-old',platform:'darwin'};
     const writeJournal=()=>fs.writeFileSync(path.join(rollbackHome,'update-transaction.json'),JSON.stringify({
       phase:'switched',home:rollbackHome,oldReceipt,oldRepo,oldVersion:'0.9.0',snapshot:folder,
+      candidate:path.resolve(import.meta.dirname,'..'),
       unitFile:null,oldUnit:null,oldCatalogs:{},
     }),{mode:0o600});
     writeJournal();
