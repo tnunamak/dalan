@@ -71,7 +71,7 @@ function validateTopology({ port, target, lanPort = null, verifyCmd }) {
 function parseOptions(argv, env) {
   const parsed = parseArgs(argv, {
     values: ['--home', '--public-url', '--port', '--target', '--worker', '--verify-cmd', '--route', '--lan-port'],
-    flags: ['--write-units-only', '--enable-workspace', '--enable-t3', '--gozar', '--accept-same-uid', '--auto-update', '--no-auto-update', '--json', '--help'],
+    flags: ['--set-default', '--write-units-only', '--enable-workspace', '--enable-t3', '--gozar', '--accept-same-uid', '--auto-update', '--no-auto-update', '--json', '--help'],
   });
   if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
   if (parsed['--help']) return { help: true };
@@ -99,7 +99,7 @@ function parseOptions(argv, env) {
   if (parsed['--verify-cmd']?.length > 4096) fail('--verify-cmd is too long');
   const route = parsed['--route'];
   if (route !== undefined && (!route || route.startsWith('-'))) fail('--route must name a Gozar route');
-  return { home, auto, homeExplicit: parsed['--home'] !== undefined, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, gozar: parsed['--gozar'] === true, sameUidAccepted: parsed['--accept-same-uid'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
+  return { home, auto, homeExplicit: parsed['--home'] !== undefined, setDefault: parsed['--set-default'] === true, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, gozar: parsed['--gozar'] === true, sameUidAccepted: parsed['--accept-same-uid'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
     route, autoUpdate: parsed['--auto-update'] ? true : parsed['--no-auto-update'] ? false : undefined,
     writeUnitsOnly: parsed['--write-units-only'] === true, json: parsed['--json'] === true };
 }
@@ -827,7 +827,16 @@ async function installServiceLocked(o, seams) {
   // A new node path or home changes the steward units, so an install that had the schedule on writes them again.
   if (previous?.steward === true && platform === 'linux') await setSteward({ home: o.home, enabled: true, refresh: true }, { ...seams, env, spawn, platform });
   const installed = checkedReceipt();
-  if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
+  let defaultHome;
+  if (!env.DALAN_HOME) {
+    const previous = readDefaultHome(env);
+    if (!o.homeExplicit || o.setDefault || previous === null) {
+      recordDefaultHome(o.home, env);
+      defaultHome = { status: 'recorded', previous, home: o.home };
+    } else {
+      defaultHome = { status: 'unchanged', home: previous };
+    }
+  }
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   // Record the milestone only after the existing install finished publishing
   // its local connector file. This receipt does not assert current readiness.
@@ -856,6 +865,7 @@ async function installServiceLocked(o, seams) {
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
     target: o.target.value, started: true, managed_readiness: 'unqualified', worker_mcp: 'not_checked', requester_mcp: 'not_checked', route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
+    ...(defaultHome ? { default_home: defaultHome } : {}),
     ...(warnings.length ? { warnings } : {}) };
 }
 
@@ -1059,7 +1069,7 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--rehearsal-timeout-seconds N] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--set-default] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--set-default] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--rehearsal-timeout-seconds N] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). An explicit --home keeps a usable saved default unless you pass --set-default; DALAN_HOME prevents writing the saved default. New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {
@@ -1142,6 +1152,8 @@ export async function serviceMain(argv, seams = {}) {
     if(result.started)out('Local setup recorded. Managed readiness is unqualified; the serving artifact and both MCP roles still need verification. Run dalan doctor.');
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
+    if (result.default_home?.status === 'recorded') out(`Default home: ${result.default_home.previous ?? 'none'} -> ${result.default_home.home}`);
+    if (result.default_home?.status === 'unchanged') out(`Default home unchanged: ${result.default_home.home}`);
     if (o.writeUnitsOnly) {
       out(`Local target: ${result.target} (not checked)`);
       out('No service was started. No public route or connector URL was created.');

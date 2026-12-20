@@ -106,6 +106,8 @@ dalan connect start --worker assistant
 
 A hosted worker reaches Dalan over a public HTTPS address. The install asks which route to use and shows what each one offers. For a lasting connection, pick a route that stays up, such as your own HTTPS address; free tunnel routes can end with the session. See [service setup](docs/service-setup.md).
 
+If you install a second service with `--home DIR`, bare `dalan` commands keep using the existing default. Add `--set-default` to switch them to the new home. If there is no usable saved default, a successful install records this one automatically. When `DALAN_HOME` is set, install does not change the saved default.
+
 Add the private connector URL that Dalan prints to your agent's MCP settings and start its sign-in. Compare the code your agent's browser shows with the code here:
 
 ```sh
