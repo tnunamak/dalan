@@ -141,7 +141,7 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   return { candidate, oldReceipt };
 }
 
-async function testCommittedRecoveryWarning() {
+async function testCommittedRecoveryCleanupFailure() {
   const arm = (f) => {
     const { candidate } = interruptedSwitch(f);
     const marker = path.join(f.home, 'update-transaction.json');
@@ -157,24 +157,23 @@ async function testCommittedRecoveryWarning() {
       if (target === backup) throw new Error('fixture cleanup detail');
       return originalRm(target, options);
     };
+    // The cleanup decision is journaled before the fallback is removed. A failed removal is
+    // surfaced, keeps the confirmed journal, and never rolls back the selected release.
     try {
-      const result = automatic
+      await assert.rejects(async () => automatic
         ? await updateService({ home: f.home }, f.seams)
-        : recoverService({ home: f.home });
-      assert.equal(result.outcome, automatic ? 'up_to_date' : 'recovered');
-      assert.equal(result.cleanup_warning, 'backup cleanup failed after recovering a committed update');
-      assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
-      // The cleanup decision is journaled before the fallback is removed, so a failed
-      // removal keeps a confirmed journal that the next start finishes.
+        : recoverService({ home: f.home }), /fixture cleanup detail/);
       assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).cleanup_confirmed, true);
+      assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
       assert.equal(fs.existsSync(backup), true);
       assert.deepEqual(f.events, []);
-      if (automatic) assert.equal(serviceStatus({ home: f.home }).last_result.cleanup_warning, result.cleanup_warning);
     } finally { fs.rmSync = originalRm; }
+    // The next start finishes the cleanup without restoring anything.
     assert.equal(recoverService({ home: f.home }).outcome, 'recovered');
     assert.equal(fs.existsSync(marker), false);
     assert.equal(fs.existsSync(backup), false);
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
+    assert.deepEqual(f.events, []);
   }
 }
 
@@ -226,7 +225,7 @@ function testReplaceTree() {
 
 try {
   testReplaceTree();
-  await testCommittedRecoveryWarning();
+  await testCommittedRecoveryCleanupFailure();
   {
     const f = fixture(), file = path.join(f.home, 'update-result.json');
     const status = () => serviceStatus({ home: f.home }).last_result;
