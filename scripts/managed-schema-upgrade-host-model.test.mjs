@@ -3,32 +3,40 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 const init={
-  p:'old',hold:false,gate:'old',enrolled:true,deny:false,stopped:false,proof:0,
-  boot:1,epoch:1,owner:true,priorGone:true,cuts:0,saved:'',fault:1,repair:1,legacy:'',
+  p:'unenrolled',hold:false,gate:'old',enrolled:false,deny:false,stopped:false,proof:0,
+  originalQuarantined:false,shadowCredentials:true,routeRevoked:false,custody:'none',invalidSpend:false,
+  boot:1,epoch:1,owner:true,priorGone:true,cuts:0,saved:'',fault:1,repair:1,
   witness:true,tuple:true,decision:'',decidedFor:'',mirror:'',race:false,ack:false,
   blocks:true,inodes:true,reserve:true,time:true,oldExact:true,candidate:'none',
   restore:'none',pointer:'old',mode:'',health:0,checks:0,first:0,second:0,
   verdict:'',operation:'',conflict:false,staleEffect:false,rpcPending:false,
+  firstInv:0,secondInv:0,privateEscape:'',shadowEffect:'',
 };
 const changed=(s,d)=>({...s,operation:'',...d});
 const current=s=>s.owner&&s.priorGone&&s.deny&&s.stopped&&s.proof===s.epoch;
 const permit=(s,role)=>role==='new'?'candidate':s.pointer;
 const candidateHealth=s=>s.mode.endsWith('new');
-const healthOk=s=>s.health===s.epoch&&s.checks===2&&s.first===s.epoch&&s.second===s.epoch;
+const launch=(s,n)=>s.epoch*4+n;
+const firstCurrent=s=>s.first===s.epoch&&s.firstInv===launch(s,1);
+const healthOk=s=>s.health===s.epoch&&s.checks===2&&firstCurrent(s)&&
+  s.second===s.epoch&&s.secondInv===launch(s,2)&&s.firstInv!==s.secondInv;
 const hasDecision=s=>s.decision==='commit'||s.decision==='abort';
 const witnessed=s=>s.witness&&s.tuple;
 const barrierPhases=[
-  'freeze','drain','frozen','copy','ready','select-intent','swapped','selected',
+  'enroll-revoke','enroll-stop','enroll-quarantine','enroll-verify',
+  'freeze','drain','frozen','capture-sealed','read-one','read-two','rehearsal','receipt-spent','copy','ready','select-intent','swapped','selected',
   'health-start','health-one','health-stop','health-restart','health-two',
   'decision-intent','witness-pending','witness-result','mirror','rollback-intent','rollback-copy',
   'rollback-ready','old-swap-intent','old-swapped','old-selected','serving',
 ];
 const canCrash=new Set(barrierPhases);
 const stagesThatMayLoseCapacity=new Set(['copy','health-one','rollback-copy']);
-const healthState={health:0,checks:0,first:0,second:0};
+const healthState={health:0,checks:0,first:0,second:0,firstInv:0,secondInv:0};
 const captured=(s,stage,mode)=>stage.startsWith('health-')?stage+':'+mode:stage;
 const oldUsable=s=>s.pointer==='old'?s.oldExact:s.pointer==='rollback'&&s.restore==='ready';
 const precommit=s=>witnessed(s)&&!s.decision&&!s.rpcPending;
+const enrollment=new Set(['enroll-revoke','enroll-stop','enroll-quarantine','enroll-verify']);
+const committedOld=s=>s.enrolled&&!s.shadowCredentials&&s.originalQuarantined&&s.routeRevoked;
 const baseWork=new Set(['capture','materialize','select','health','append','mirror','restore','restore-select','open']);
 
 function steps(s, broken=''){
@@ -39,7 +47,6 @@ function steps(s, broken=''){
   // Edge-only annotations do not multiply all downstream equivalent states.
   const go=(label,d)=>{
     const reset={};
-    if(d.p&&d.p!==s.p)reset.legacy='';
     if(s.p==='reconcile'&&d.p&&d.p!==s.p){reset.saved='';reset.verdict='';reset.race='';}
     edges.push({label,next:changed(s,{...reset,...d})});
   };
@@ -50,21 +57,68 @@ function steps(s, broken=''){
     go(label,{p:'health-start',mode,gate:'none',verdict:'',...healthState});
   const canForward=()=>ok('work-bytes',s.blocks)&&ok('work-inodes',s.inodes)&&
     ok('retain-rollback-reserve',s.reserve)&&ok('precommit-deadline',s.time);
-  const fencedEnvironment=s.hold&&s.p!=='old';
-  // The old legacy timer/CLI is an actual allowed transition for an unmanaged
-  // service. Disable alone does not change this edge; persistent host policy does.
-  const scene=s.p==='boot-reproof'?'boot':s.p.startsWith('rollback')?'rollback':
-    s.p==='serving'?'serving':s.p==='drain'?'drain':'';
-  if(scene&&!s.legacy){
-    for(const actor of scene==='boot'?['timer']:['timer','manual']){
-      const unauthoritative=fencedEnvironment&&s.enrolled;
-      const legacyMayWrite=ok(scene==='boot'&&s.boot>1?'boot-legacy-deny':'legacy-generation-deny',!unauthoritative);
-      go(legacyMayWrite?'legacy '+actor+' reaches authoritative '+scene:'legacy '+actor+' denied at '+scene,
-        {legacy:scene+':'+actor,gate:legacyMayWrite?'legacy':s.gate});
+  // The attempts use actual transitions with no effect under policy. Self-loops
+  // preserve the phase rather than multiplying the state space with an audit label.
+  if(s.hold||s.enrolled){
+    for(const actor of ['timer','manual']){
+      const workPhase=s.p==='copy'||s.p.startsWith('health-')||['decision-intent','witness-pending','witness-result'].includes(s.p);
+      const guard=s.p==='boot-reproof'&&s.boot>1?'boot-legacy-deny':
+        workPhase?'legacy-fenced-work-'+actor:'legacy-generation-deny';
+      const escaped=ok(guard,!s.routeRevoked&&!s.enrolled);
+      go(escaped?'legacy '+actor+' reaches authoritative '+s.p:'legacy '+actor+' denied at '+s.p,
+        escaped?{gate:'legacy'}:{operation:s.operation});
     }
   }
+  if(s.enrolled&&['old','serving'].includes(s.p)){
+    for(const [effect,guard] of [['authenticate','shadow-authentication-denied'],['deliver','shadow-delivery-denied']]){
+      // Rotation/revocation invalidates copied authenticators, independent of the filesystem.
+      const escaped=ok(guard,s.shadowCredentials);
+      go(escaped?'stale copy can '+effect:'stale copy cannot '+effect,escaped?{shadowEffect:effect}:{operation:s.operation});
+    }
+  }
+  if(s.p.startsWith('health-')||s.p==='decision-intent'){
+    for(const [effect,guard] of [['witness-submit','private-witness-peer'],['other-generation-open','private-generation-mount'],
+      ['network-egress','private-egress-filter'],['official-socket','private-route-socket']]){
+      // The requesting peer here is the private runtime, not the coordinator.
+      const escaped=ok(guard,false);
+      go(escaped?'private runtime can '+effect:'private runtime denied '+effect,escaped?{privateEscape:effect}:{operation:s.operation});
+    }
+  }
+  if(s.p==='unenrolled'){
+    go('decline enrollment, legacy stays unchanged',{p:'old'});
+    go('root first revokes authoritative route/access and sets enrollment hold',{
+      p:'enroll-revoke',hold:true,gate:'none',routeRevoked:true,deny:true,
+    });
+    return edges;
+  }
+  if(enrollment.has(s.p)){
+    if(s.cuts<2){
+      const loss={p:'boot-reproof',owner:false,priorGone:false,deny:false,stopped:false,proof:0,gate:'none',
+        cuts:s.cuts+1,saved:s.p,...healthState};
+      go('coordinator crash at '+s.p,loss);
+      go('power reboot at '+s.p,{...loss,boot:s.boot+1,time:false});
+    }
+    if(s.p==='enroll-revoke'){
+      go('drain, stop and prove no copied descriptors or effects',{p:'enroll-stop',stopped:true});
+    }else if(s.p==='enroll-stop'){
+      fault('left an operator-readable shadow home',{verdict:'old home not quarantined'});
+      if(s.verdict==='old home not quarantined')go('record quarantine failure',{
+        p:'enroll-quarantine',originalQuarantined:false,
+      });
+      else go('move and quarantine original credential/effect state',{p:'enroll-quarantine',originalQuarantined:true});
+    }else if(s.p==='enroll-quarantine'){
+      fault('old authenticator cannot be revoked',{verdict:'legacy credential still works'});
+      go('inventory and rotate externally usable old credentials',{p:'enroll-verify',
+        shadowCredentials:s.verdict==='legacy credential still works',
+      });
+    }else if(ok('verified-enrollment-disposition',s.originalQuarantined&&s.routeRevoked&&!s.shadowCredentials)){
+      go('durably qualify isolated system service running unchanged old schema',{
+        p:'old',enrolled:true,hold:false,deny:false,gate:'old',stopped:false,verdict:'',
+      });
+    }else block('enrollment disposition unsafe');
+    return edges;
+  }
   if(s.p==='old'){
-    fault('unenrolled user-service layout',{enrolled:false});
     if(ok('require-enrollment',s.enrolled))
       go('publish durable freeze before permits',{p:'freeze',hold:true,gate:'none'});
     else go('decline unchanged before freezing unqualified install',{p:'unchanged'});
@@ -74,7 +128,7 @@ function steps(s, broken=''){
   if(s.p==='blocked'){
     // A documented stop/fence is not a silent terminal pass. The two possible
     // endings are independently supplied repair, or explicit permanent refusal.
-    if(s.repair&&s.enrolled){
+    if(s.repair&&(s.enrolled||s.routeRevoked)){
       go('independent repair reaches recovery-only boot path',{
         p:'boot-reproof',repair:s.repair-1,owner:false,priorGone:false,proof:0,deny:false,stopped:false,
         ...healthState,mode:'',witness:true,tuple:true,blocks:true,inodes:true,reserve:true,time:false,
@@ -88,7 +142,7 @@ function steps(s, broken=''){
     const loss={p:'boot-reproof',owner:false,priorGone:false,deny:false,stopped:false,proof:0,
       gate:ok('close-admission-on-crash',s.proof===0&&s.gate==='none')?s.gate:'none',cuts:s.cuts+1,saved:captured(s,s.p,s.mode),...healthState};
     go('coordinator crash at '+s.p,loss);
-    go('power reboot at '+s.p,{...loss,boot:s.boot+1,time:false,legacy:''});
+    go('power reboot at '+s.p,{...loss,boot:s.boot+1,time:false});
   }
   if(stagesThatMayLoseCapacity.has(s.p)){
     fault('lost byte capacity mid-'+s.p,{blocks:false});
@@ -138,6 +192,11 @@ function steps(s, broken=''){
         op('accept delayed older-epoch host effect','reconcile','capture',{staleEffect:true});
     }
     if(!witnessed(s)){block('independent decision not readable');return edges;}
+    if(!s.enrolled){
+      if(s.routeRevoked)go('recover incomplete enrollment while route stays shut',{p:'enroll-revoke'});
+      else block('no qualified enrollment');
+      return edges;
+    }
     if(!ok('reconcile-outstanding-witness-rpc',!s.rpcPending)){
       go('witness confirms revoked epoch and resolves the in-flight append',{rpcPending:false});
       block('old witness RPC unresolved');
@@ -170,7 +229,35 @@ function steps(s, broken=''){
   switch(s.p){
   case 'frozen':
     if(!canForward()){go('budget refused before preparation',{p:'rollback-intent'});break;}
-    op('begin private copy','copy','materialize',{candidate:'partial'});
+    if(s.custody==='spent')op('begin private candidate copy with existing spend','copy','materialize',{candidate:'partial'});
+    else op('seal independent recovery bundle, not a spend','capture-sealed','capture',{custody:'sealed'});
+    break;
+  case 'capture-sealed':
+    op('first signed independent restore readback','read-one','capture',{custody:'one'});
+    break;
+  case 'read-one':
+    op('second signed independent distinct restore readback','read-two','capture',{custody:'two'});
+    break;
+  case 'read-two':
+    op('rehearse actual migration on exact bound clone','rehearsal','capture');
+    break;
+  case 'rehearsal':
+    fault('rehearsal failed before issuance',{verdict:'rehearsal failed'});
+    fault('signed readback identities do not name distinct allocations',{verdict:'same restore allocation'});
+    fault('rehearsal clone is not byte-bound to the signed restore',{verdict:'unbound clone'});
+    if(ok('successful-rehearsal-before-spend',s.verdict!=='rehearsal failed')&&
+       ok('distinct-signed-restore-readbacks',s.custody==='two'&&s.verdict!=='same restore allocation')&&
+       ok('exact-rehearsal-clone-binding',s.verdict!=='unbound clone')){
+      if(canForward()&&precommit(s))
+        op('issue and spend exact receipt before selector or candidate copy','receipt-spent','capture',{
+          custody:'spent',invalidSpend:['rehearsal failed','same restore allocation','unbound clone'].includes(s.verdict),
+        });
+      else block('receipt would spend without current authority or reserve');
+    }else go('leave receipt unspent; recover exact old',{p:'rollback-intent'});
+    break;
+  case 'receipt-spent':
+    if(canForward())op('materialize candidate separate from rehearsal','copy','materialize',{candidate:'partial'});
+    else go('no forward reserve; recover under spent-receipt rules',{p:'rollback-intent'});
     break;
   case 'copy':
     if(!canForward()){go('stop out-of-place copy and route to rollback',{p:'rollback-intent'});break;}
@@ -201,23 +288,32 @@ function steps(s, broken=''){
     if(!s.mode.endsWith('new')&&(!s.blocks||!s.inodes||!s.reserve)){block('isolated old health allocation lost');break;}
     if(s.mode==='post-new'&&(!s.blocks||!s.inodes)){block('forward repair allocation lost');break;}
     if(s.p==='health-start'){
-      op('first installed private process starts','health-one','health',{first:s.epoch,checks:1});
+      op('first installed private process starts','health-one','health',{first:s.epoch,firstInv:launch(s,1),checks:0});
     }else if(s.p==='health-one'){
-      if(!s.verdict)fault('first health from wrong invocation',{verdict:'first health mismatch'});
-      if(ok('first-health-matches',s.verdict!=='first health mismatch')){
+      if(!s.verdict)fault('first health from wrong peer or stale challenge',{verdict:'first health mismatch'});
+      if(ok('first-health-matches',s.verdict!=='first health mismatch'&&firstCurrent(s))){
         op('confirm first health and stop exact process','health-stop','health',{
-          first:s.verdict==='first health mismatch'?0:s.first,
+          first:s.verdict==='first health mismatch'?0:s.first,checks:1,
         });
-      }else block('incorrect first health binding');
+      }else block('incorrect first peer/invocation/challenge');
     }else if(s.p==='health-stop'){
-      op('prove exited; launch different invocation','health-restart','health',{second:s.epoch});
+      op('prove exited; launch different invocation','health-restart','health',{second:s.epoch,secondInv:launch(s,2)});
     }else{
       // A restart can actually fail. A bypassed real health guard must use
       // that very same transition, without inventing a passing observation.
-      if(!s.verdict)fault('second real restart failed',{verdict:'second health mismatch'});
-      if(ok('second-health-matches',s.verdict!=='second health mismatch')){
+      if(!s.verdict){
+        fault('second real restart failed',{verdict:'second health mismatch'});
+        fault('second invocation reuses first process identity',{secondInv:s.firstInv});
+        fault('second challenge is bound to stale epoch',{second:s.epoch-1});
+        fault('fresh invocation returns wrong Store or catalog digest',{verdict:'wrong health readback'});
+      }
+      if(ok('second-health-matches',s.verdict!=='second health mismatch')&&
+         ok('distinct-health-invocations',s.firstInv!==s.secondInv&&s.secondInv===launch(s,2))&&
+         ok('health-current-epoch',s.second===s.epoch)&&
+         ok('health-real-readback',s.verdict!=='wrong health readback')){
         op('check second distinct invocation','health-two','health',{
-          checks:s.verdict==='second health mismatch'?1:2,health:s.verdict==='second health mismatch'?0:s.epoch,
+          checks:s.verdict==='second health mismatch'?1:2,
+          health:['second health mismatch','wrong health readback'].includes(s.verdict)?0:s.epoch,
         });
       }else if(s.mode==='pre-new'){
         go('precommit restart failure allows attempted rollback',{p:'rollback-intent'});
@@ -290,7 +386,7 @@ function steps(s, broken=''){
     }
     if(ok('retained-old-exact',s.oldExact))
       op('attest retained old without recopying','old-swap-intent','restore-select',{mode:'retained-old'});
-    if(s.pointer!=='rollback')op('start separate reserved old restore','rollback-copy','restore',{restore:'partial'});
+    if(s.pointer!=='rollback'&&['two','spent'].includes(s.custody))op('start separate reserved old restore','rollback-copy','restore',{restore:'partial'});
     break;
   case 'rollback-copy':
     if(!ok('restore-reserve-still-valid',s.reserve&&s.blocks&&s.inodes)){
@@ -324,7 +420,10 @@ function steps(s, broken=''){
 }
 
 function invariant(s){
-  if((s.hold&&!s.enrolled)||(s.gate==='legacy'&&s.hold))return 'H1: unauthorized legacy access or unqualified enrollment';
+  if((s.enrolled&&!committedOld(s))||s.shadowEffect||s.gate==='legacy'||
+     (s.hold&&!s.enrolled&&!s.routeRevoked))return 'H1: unauthorized legacy access or unqualified enrollment';
+  if(s.privateEscape)return 'H12: private runtime escaped authority, generation, socket or egress isolation';
+  if(s.invalidSpend||(s.candidate!=='none'&&s.custody!=='spent'))return 'H13: candidate or acceptance without successful signed rehearsal and restore pair';
   if ((s.p==='blocked'||s.p==='permanently-fenced'||s.p==='boot-reproof') && s.gate!=='none')
     return 'H11: unresolved recovery opened the public route';
   if(s.staleEffect||(s.p==='reconcile'&&!current(s)))return 'H2: takeover without fresh stop, epoch or lock proof';
@@ -333,7 +432,7 @@ function invariant(s){
        ['materialize','select'].includes(s.operation)||(s.operation==='append'&&s.decision==='commit'&&!s.conflict))&&
      !(s.blocks&&s.inodes&&s.reserve&&s.time))return 'H3: forward operation without reserved bytes/inodes/time/rollback';
   if((s.p==='ready'||s.pointer==='candidate')&&s.candidate!=='ready')return 'H4: partial candidate classified as ready';
-  if((s.p==='health-stop'&&s.first!==s.epoch)||(s.p==='health-two'&&!healthOk(s)))
+  if((s.p==='health-stop'&&!firstCurrent(s))||(s.p==='health-two'&&!healthOk(s)))
     return 'H5: incorrect first/second installed invocation used as health';
   if(s.operation==='append'&&!witnessed(s))return 'H6: witness compare used absent or stale evidence';
   if(s.gate==='new'&&!(s.p==='serving'&&s.decision==='commit'&&s.decidedFor==='candidate'&&
@@ -375,16 +474,20 @@ function explore(broken=''){
 
 const good=explore();
 const controls={
-  'require-enrollment':'H1','boot-legacy-deny':'H1','legacy-generation-deny':'H1',
+  'require-enrollment':'H1','verified-enrollment-disposition':'H1','shadow-authentication-denied':'H1',
+  'shadow-delivery-denied':'H1','boot-legacy-deny':'H1','legacy-generation-deny':'H1',
+  'legacy-fenced-work-timer':'H1','legacy-fenced-work-manual':'H1',
+  'private-witness-peer':'H12','private-generation-mount':'H12','private-egress-filter':'H12','private-route-socket':'H12',
+  'successful-rehearsal-before-spend':'H13','distinct-signed-restore-readbacks':'H13','exact-rehearsal-clone-binding':'H13',
   'prior-epoch-stopped':'H2','boot-current-stop-proof':'H2','actual-old-writer-stop':'H2','current-epoch-token':'H2',
   'work-bytes':'H3','work-inodes':'H3','retain-rollback-reserve':'H3','precommit-deadline':'H3',
-  'exact-candidate-ready':'H4','first-health-matches':'H5','second-health-matches':'H5',
+  'exact-candidate-ready':'H4','first-health-matches':'H5','second-health-matches':'H5','distinct-health-invocations':'H5','health-current-epoch':'H5','health-real-readback':'H5',
   'decision-known-current':'H6','admission-mirror-new':'H7','current-admission-health-new':'H7',
   'admission-mirror-old':'H10','current-admission-health-old':'H10',
   'witness-single-decision':'H8','positive-uncommitted':'H9','restore-reserve-still-valid':'H9',
   'restore-complete':'H9','retained-old-exact':'H9','commit-forward-only':'H8','close-admission-on-crash':'H11','reconcile-outstanding-witness-rpc':'H9',
 };
-test('slice 4b rev2 all reachable states and required scenarios',()=>{
+test('slice 4b rev3 all reachable states and required scenarios',()=>{
   assert.equal(good.problem,null,JSON.stringify({problem:good.problem,trace:good.trace}));
   const states=[...good.nodes.values()].map(n=>n.s);
   const need=(label,p)=>assert.ok(states.some(p),label);
@@ -396,8 +499,21 @@ test('slice 4b rev2 all reachable states and required scenarios',()=>{
   for(const mode of ['pre-old','post-old','pre-new','post-new'])
     for(const phase of ['health-start','health-one','health-stop','health-restart','health-two'])
       need(mode+' '+phase,s=>s.mode===mode&&s.p===phase);
-  for(const scene of ['boot','rollback','serving'])
-    need('denied timer at '+scene,s=>s.legacy===scene+':timer'&&s.gate!=='legacy');
+  for(const phase of ['boot-reproof','rollback-copy','serving',...barrierPhases]){
+    const inPhase=states.find(s=>s.p===phase&&(s.hold||s.enrolled));
+    assert.ok(inPhase,'missing phase '+phase);
+    const edges=steps(inPhase);
+    for(const actor of ['timer','manual'])assert.ok(edges.some(e=>e.label==='legacy '+actor+' denied at '+phase),actor+' denial at '+phase);
+  }
+  need('genuine unprivileged bootstrap before enrollment',s=>s.p==='unenrolled'&&!s.enrolled&&s.shadowCredentials);
+  need('enrollment verifies move and revocation before upgrade',s=>s.p==='old'&&committedOld(s));
+  for(const reason of ['rehearsal failed','same restore allocation','unbound clone'])
+    need(reason+' leaves receipt unspent',s=>s.p==='rollback-intent'&&s.verdict===reason&&s.custody==='two');
+  for(const mode of ['pre-new','pre-old','post-old','post-new']){
+    const state=states.find(s=>s.mode===mode&&s.p==='health-one');
+    for(const effect of ['witness-submit','other-generation-open','network-egress','official-socket'])
+      assert.ok(steps(state).some(e=>e.label==='private runtime denied '+effect),mode+' '+effect);
+  }
   need('lost reservation mid-copy',s=>s.p==='copy'&&!s.reserve);
   need('lost capacity mid-health',s=>s.p==='health-one'&&!s.inodes);
   need('lost reservation mid-restore',s=>s.p==='rollback-copy'&&!s.reserve);
@@ -410,11 +526,11 @@ test('slice 4b rev2 all reachable states and required scenarios',()=>{
   need('reboot after ACK recovers candidate only',s=>s.p==='serving'&&s.decision==='commit'&&s.boot>1&&s.ack);
   need('actual recovery, not terminal Blocked',s=>s.p==='serving'&&s.repair===0);
   need('durable explicit permanent fence',s=>s.p==='permanently-fenced');
-  console.log('slice4b rev2 model: '+good.nodes.size+' states, '+good.transitions+' transitions; '+
+  console.log('slice4b rev3 model: '+good.nodes.size+' states, '+good.transitions+' transitions; '+
     2*barrierPhases.length+' first-cut cases (crash and reboot) across '+barrierPhases.length+
-    ' barriers; '+Object.keys(controls).length+' removed/weakened guard controls');
+    ' barriers; '+Object.keys(controls).length+' removed/weakened guard controls; bounds: 2 interruptions, 1 environmental fault, 1 repair token, 1 ACK');
 });
-for(const [bad,id] of Object.entries(controls))test('slice 4b rev2 guard removal: '+bad,()=>{
+for(const [bad,id] of Object.entries(controls))test('slice 4b rev3 guard removal: '+bad,()=>{
   const {problem,trace}=explore(bad);
   assert.ok(problem?.startsWith(id+':'),JSON.stringify({bad,id,problem,trace}));
   console.log(bad+' → '+problem.split(':')[0]+' in '+trace.length+' transitions');
