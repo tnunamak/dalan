@@ -2,6 +2,7 @@
 // enrollment, production caller, recovery receipt, or upgrade authority.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { assertHeldUpdateLock } from './service-update-lock.mjs';
@@ -11,6 +12,7 @@ import { observeHomeStorage } from './home-storage.mjs';
 import { loadKeys, parseAsConfig } from './as-files.mjs';
 import { openAsValue } from './as-store.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION } from './store.mjs';
+import { historyState } from './restore-witness.mjs';
 
 const MAX_MANIFEST=16*1024*1024;
 const NAME=/^[a-zA-Z0-9_.-]{1,255}$/u;
@@ -186,7 +188,8 @@ function fence(home,lock,phase) {
   const f=JSON.parse(small(path.join(home,MANAGED_SCHEMA_FENCE),4096).toString('utf8'));
   if(Object.keys(f).length!==6||f.V!==1||!ID.test(f.id)||!DIGEST.test(f.oldGeneration)||
     !DIGEST.test(f.candidate)||!Number.isSafeInteger(f.sequence)||f.sequence<=0||
-    !(phase==='seal'?['frozen','capture']:['sealed','restore-one','restore-two']).includes(f.phase))throw fail('recovery_set_stale');
+    !(phase==='seal'?['frozen','capture']:phase==='receipt'?['restore-one','restore-two','rehearsal','proof-ready']:
+      ['sealed','restore-one','restore-two']).includes(f.phase))throw fail('recovery_set_stale');
   return f;
 }
 function readback(file) {
@@ -218,7 +221,7 @@ function fileAllowed(rel) {
   if(leaf==='bridge.db.secrets')return child==='storage.key';
   return (leaf==='receipts'||leaf==='artifact-index')&&/^[a-zA-Z0-9_-]{1,128}(?:\.json)?$/u.test(child);
 }
-const ephemeral=rel=>rel.endsWith('-shm')&&DB.has(rel.slice(0,-4));
+const ephemeral=rel=>['data/bridge.db.secrets/owner.sqlite','data/.bridge-restore-open.sqlite'].includes(rel)||rel.endsWith('-shm')&&DB.has(rel.slice(0,-4));
 function inventory(dir,{allowShm=false}={}) {
   const members=[],skip=[],device=stat(dir)?.dev;
   function walk(parent,rel) {
@@ -463,34 +466,51 @@ function checkSchema(db,name) {
 // versions are accepted only up through this exact application-supported version
 // and only if the required Store column contract is present.
 const schemaSupported=v=>Number.isSafeInteger(v)&&v>=90&&v<=SUPPORTED_SCHEMA_VERSION;
-const tableShape=(db,name)=>db.prepare('SELECT name,type,"notnull" AS required,pk,hidden FROM pragma_table_xinfo(?)').all(name);
-let currentAssignments;
-function assignmentShape() {
-  if(!currentAssignments) {
-    // Derive this from the production Store initializer, never separately list
-    // or infer its job columns from the recovery input. This opens only memory.
+const schemaName=/^[A-Za-z_][A-Za-z0-9_]*$/u;
+const projection92=new Set(['status_assignment_counts','status_assignment_count_insert',
+  'status_assignment_count_delete','status_assignment_count_update']);
+function catalog(db) {
+  const rows=db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type,name").all();
+  return rows.map(row=>{
+    const {type,name,tbl_name,sql}=row;
+    if(!schemaName.test(name)||!schemaName.test(tbl_name)||!['table','index','trigger','view'].includes(type)||typeof sql!=='string')
+      throw fail('recovery_set_schema');
+    const shape={type,name,table:tbl_name,sql};
+    if(type==='table'||type==='view'){
+      shape.columns=db.prepare('SELECT name,type,"notnull" AS required,dflt_value,pk,hidden FROM pragma_table_xinfo(?) ORDER BY cid').all(name);
+    }
+    if(type==='table'){
+      shape.fks=db.prepare('SELECT * FROM pragma_foreign_key_list(?) ORDER BY id,seq').all(name);
+      // Includes SQLite-generated uniqueness/primary-key autoindices, which
+      // have no SQL text in sqlite_schema.
+      shape.indexes=db.prepare('SELECT name,"unique",origin,partial FROM pragma_index_list(?) ORDER BY name').all(name)
+        .map(index=>({...index,columns:db.prepare('SELECT * FROM pragma_index_xinfo(?) ORDER BY seqno').all(index.name)}));
+    }
+    return shape;
+  });
+}
+let currentStoreCatalog;
+function expectedStoreCatalog() {
+  if(!currentStoreCatalog) {
+    // Derive from the actual Store initializer, never from the recovery input.
     const fresh=new Store(':memory:',{now:()=>0});
     try {
       if(fresh.db.prepare('PRAGMA user_version').get().user_version!==SUPPORTED_SCHEMA_VERSION)
         throw fail('recovery_set_schema');
-      const shape=tableShape(fresh.db,'assignments');
-      if(!shape.length)throw fail('recovery_set_schema');
-      currentAssignments=shape;
+      currentStoreCatalog=catalog(fresh.db);
+      if(!currentStoreCatalog.some(x=>x.type==='table'&&x.name==='assignments')||
+        [...projection92].some(n=>!currentStoreCatalog.some(o=>o.name===n)))throw fail('recovery_set_schema');
     } finally {fresh.db.close();}
   }
-  return currentAssignments;
+  return currentStoreCatalog;
 }
 function checkStoreSchema(db,expected) {
   const schema=db.prepare('PRAGMA user_version').get().user_version;
   if(!schemaSupported(schema)||(expected!==undefined&&schema!==expected))throw fail('recovery_set_schema');
-  const table=db.prepare("SELECT type FROM sqlite_master WHERE name='assignments'").get();
-  if(table?.type!=='table')throw fail('recovery_set_schema');
-  const got=new Map(tableShape(db,'assignments').map(c=>[c.name,c]));
-  for(const {name,type,required,pk,hidden} of assignmentShape()){
-    const g=got.get(name);
-    if(!g||g.type.toUpperCase()!==type.toUpperCase()||g.required!==required||g.pk!==pk||g.hidden!==hidden)
-      throw fail('recovery_set_schema');
-  }
+  // The explicit 91→92 migration introduces only this projection table and
+  // its three triggers. Require every other derived object even at 90/91.
+  const required=expectedStoreCatalog().filter(item=>schema>=92||!projection92.has(item.name));
+  if(JSON.stringify(catalog(db))!==JSON.stringify(required))throw fail('recovery_set_schema');
   return schema;
 }
 function checkIntegrity(db) {
@@ -616,6 +636,9 @@ function checkSqlite(stage,sqlScratch,m) {
   }
 }
 
+// Proof production requires a fresh allocation produced under this exact live lock.
+// No startup/reconstitution protocol is authorized by this slice.
+const verifiedRestoreAllocations=new WeakMap();
 export function restoreManagedRecoverySet(options) {
   let key,raw;
   try {
@@ -634,7 +657,7 @@ export function restoreManagedRecoverySet(options) {
     const dbCopies=m.entries.filter(retainedDatabase);
     space(restoreParent,[...m.entries,...dbCopies],0,false);
     const recheck=()=>stableFence(options,state,'restore');
-    return publish(restoreParent,restoreId,stage=>{
+    const outcome=publish(restoreParent,restoreId,stage=>{
       for(const [i,e] of m.entries.entries()) {
         const target=pointer(stage,e);
         if(e.type==='dir')fs.mkdirSync(target,{mode:0o700});
@@ -660,5 +683,141 @@ export function restoreManagedRecoverySet(options) {
       for(const e of dirs)syncDir(pointer(stage,e));
       return {bundleId:f.id,restoreId,manifestDigest,storeSchema:m.storeSchema,verifiedDomains:[...VERIFIED_DOMAINS]};
     },recheck);
+    const generation=path.join(restoreParent,restoreId),st=stat(generation),opened=identity(st);
+    if(!opened||!privateDir(st))throw fail('recovery_set_publish');
+    let allocations=verifiedRestoreAllocations.get(options.lock);
+    if(!allocations){allocations=new Map();verifiedRestoreAllocations.set(options.lock,allocations);}
+    allocations.set(generation,{opened,manifestDigest,bundleId:f.id});
+    return outcome;
   } catch(error){throw errorFor(error);} finally {raw?.fill(0);key?.fill(0);}
+}
+
+// Private slice-3 primitives. The package identity is the actual running
+// source distribution + dependency manifest/lock, not a caller-chosen label or
+// a claim about a previously published tarball.
+export function managedSchemaCandidateIdentity() {
+  const root=fileURLToPath(new URL('../',import.meta.url));
+  const hash=createHash('sha256').update('dalan-rehearsal-runtime-v1\0');
+  function add(rel) {
+    const f=path.join(root,rel),st=fs.lstatSync(f);
+    if(st.isDirectory()){
+      for(const child of fs.readdirSync(f).sort(compare))add(rel+'/'+child);
+    } else {
+      if(!st.isFile())throw fail('recovery_set_invalid');
+      hash.update(JSON.stringify([rel,st.size])+'\0').update(fs.readFileSync(f));
+    }
+  }
+  for(const rel of ['package.json','package-lock.json','src'])add(rel);
+  return hash.digest('hex');
+}
+function recoveryFacts(generation, stageRoot, entries,shape=undefined) {
+  const subset=entries.filter(e=>e.path==='data/bridge.db'||e.path==='data/bridge.db-wal');
+  space(stageRoot,subset,0,false);
+  const scratch=fs.mkdtempSync(path.join(stageRoot,'.recovery-facts-'));
+  try {
+    for(const e of subset)copyInspectionFile(pointer(generation,e),path.join(scratch,path.basename(e.path)),e);
+    return historyState(path.join(scratch,'bridge.db'),{shape});
+  } finally{fs.rmSync(scratch,{recursive:true,force:true});}
+}
+function observeForReceipt(options,id) {
+  if(!ID.test(id??''))throw fail('recovery_set_invalid');
+  const {home,lock,custody,restoreParent,inspectionParent,source,ownerKeyFile}=options;
+  const paths=[home,custody,restoreParent,inspectionParent,source], chains=roots(...paths);
+  const f=fence(home,lock,'receipt'),keys=ownerKey(ownerKeyFile,paths);
+  const fresh=()=>{
+    if(!sameInventory(roots(...paths),chains)||!sameInventory(fence(home,lock,'receipt'),f))
+      throw fail('recovery_set_stale');
+  };
+  try {
+    const {m,manifestDigest}=checkedBundle(path.join(custody,f.id),keys.derived,f);
+    if(options.expectedManifestDigest!==manifestDigest||m.artifactOrigin!==path.join(source,'artifacts')||
+       !sameInventory(m.sourceAncestry,chains[4])||!sameInventory(m.entries,inventory(source,{allowShm:true})))throw fail('recovery_set_stale');
+    const generation=path.join(restoreParent,id);
+    if(!privateDir(stat(generation)))throw fail('recovery_set_invalid');
+    const rootIdentity=ancestry(generation)[0];
+    const allocation=verifiedRestoreAllocations.get(lock)?.get(generation);
+    if(!allocation||allocation.opened!==rootIdentity||allocation.bundleId!==f.id||allocation.manifestDigest!==manifestDigest)
+      throw fail('recovery_set_invalid');
+    if(chains.some(chain=>chain.includes(rootIdentity)))throw fail('recovery_set_roots');
+    const entries=inventory(generation);
+    if(!sameInventory(entries,m.entries))throw fail('recovery_set_invalid');
+    // Verify current encrypted bytes, not merely an old manifest or a caller's
+    // copy of the return value from a prior restore.
+    for(const [i,e] of entries.entries())if(e.type==='file')
+      checkPayload(verifySealedFile(archived(path.join(custody,f.id),i),keys.derived,{expected:e}),i);
+    const facts=recoveryFacts(generation,inspectionParent,entries);
+    if(facts.schema!==m.storeSchema)throw fail('recovery_set_schema');
+    const issuer=jsonSmall(path.join(generation,'config','as-jwks.json')).signing_kid;
+    if(typeof issuer!=='string'||!issuer.length)throw fail('recovery_set_invalid');
+    const digest=list=>hash(JSON.stringify(list));
+    const binding={
+      home:digest(chains[0]),bundleId:f.id,manifestDigest,oldGeneration:f.oldGeneration,candidate:f.candidate,
+      captureSequence:m.captureSequence,storeSchema:m.storeSchema,contents:digest(entries),
+      issuer:digest(issuer),config:digest(entries.filter(e=>e.path.startsWith('config/'))),
+      artifacts:digest(entries.filter(e=>e.path.startsWith('artifacts/'))),
+      acknowledgments:digest(entries.filter(e=>e.path.startsWith('data/receipts/')||e.path.startsWith('data/delivery-acks.db'))),
+      protectedFacts:facts.fact_digest,history:facts.history_digest,highWater:digest(facts.high_water),
+    };
+    fresh();
+    if(ancestry(generation)[0]!==rootIdentity||!sameInventory(inventory(generation),entries))throw fail('recovery_set_stale');
+    return {generation,entries,rootIdentity,facts,issuer,fresh,f,binding,observation:{restoreId:id,root:digest(rootIdentity),...binding}};
+  } finally{keys.raw.fill(0);keys.derived.fill(0);}
+}
+export function observeManagedRecoveryGeneration(options,id) {
+  try {return observeForReceipt(options,id).observation;}
+  catch(error){throw errorFor(error);}
+}
+
+export function rehearseManagedRecoveryGeneration(options,{restoreId,cloneId}) {
+  try {
+    const observed=observeForReceipt(options,restoreId);
+    const {home,custody,restoreParent,inspectionParent,source,rehearsalParent}=options;
+    if(!ID.test(cloneId??'')||cloneId===restoreId||observed.f.phase!=='rehearsal'||
+       observed.binding.candidate!==managedSchemaCandidateIdentity()||observed.binding.storeSchema>=SUPPORTED_SCHEMA_VERSION)
+      throw fail('recovery_set_stale');
+    roots(home,custody,restoreParent,inspectionParent,source,rehearsalParent);
+    // Keep local migration backup/WAL scratch as additional full copies, not
+    // free space that may be consumed by a later release rollback.
+    const db=observed.entries.filter(retainedDatabase);
+    space(rehearsalParent,[...observed.entries,...db,...db,...db],MAX_MANIFEST,false);
+    const clone=fs.mkdtempSync(path.join(rehearsalParent,'.recovery-rehearsal-'));
+    try {
+      if(!privateDir(stat(clone))||stat(clone).dev!==stat(rehearsalParent).dev)throw fail('recovery_set_roots');
+      const cloneRoot=hash(ancestry(clone)[0]);
+      for(const e of observed.entries) {
+        const target=pointer(clone,e);
+        if(e.type==='dir')fs.mkdirSync(target,{mode:0o700});
+        else copyInspectionFile(pointer(observed.generation,e),target,e);
+      }
+      observed.fresh();
+      const pre=inventory(clone), preDigest=hash(JSON.stringify(pre));
+      if(preDigest!==observed.binding.contents||!sameInventory(pre,observed.entries))throw fail('recovery_set_stale');
+      // This is the actual candidate Store migration, on the byte-verified
+      // clone only. Its migration backup and witness also stay inside scratch.
+      const file=path.join(clone,'data','bridge.db'), scratchWitness=path.join(clone,'migration-witness');
+      fs.mkdirSync(scratchWitness,{mode:0o700});
+      const store=new Store(file,{now:()=>1734000000000,existingDatabaseOnly:true,
+        upgradeSnapshot:{configDir:path.join(clone,'config'),witnessDir:scratchWitness}});
+      try {
+        // The candidate handle is allowed to write here, but health is read-only.
+        store.validateSubscriptionStorage();
+        checkStoreSchema(store.db,SUPPORTED_SCHEMA_VERSION);
+        checkIntegrity(store.db);
+        const counts=store.db.prepare('SELECT target_worker AS worker,status,count(*) AS count FROM assignments GROUP BY target_worker,status ORDER BY worker,status').all();
+        const projection=store.db.prepare('SELECT worker,status,count FROM status_assignment_counts ORDER BY worker,status').all();
+        if(!sameInventory(counts,projection))throw fail('recovery_set_invalid');
+      } finally {store.db.close();}
+      const after=historyState(file,{shape:observed.facts.fact_shape});
+      if(after.schema!==SUPPORTED_SCHEMA_VERSION||after.history_digest!==observed.facts.history_digest||
+         after.fact_digest!==observed.facts.fact_digest||hash(JSON.stringify(after.high_water))!==observed.binding.highWater)
+        throw fail('recovery_set_invalid');
+      observed.fresh();
+      if(observed.binding.candidate!==managedSchemaCandidateIdentity())throw fail('recovery_set_stale');
+      if(!sameInventory(inventory(observed.generation),observed.entries))throw fail('recovery_set_stale');
+      return {restoreId,cloneId,cloneRoot,restoredRoot:observed.observation.root,preDigest,
+        candidate:observed.binding.candidate,from:observed.binding.storeSchema,to:after.schema,
+        history:after.history_digest,protectedFacts:after.fact_digest,storeDigest:readback(file).sha256,
+        migration:'current-store-forward-v1',health:'sqlite-integrity-subscription-and-count-readback'};
+    } finally{fs.rmSync(clone,{recursive:true,force:true});}
+  } catch(error){throw errorFor(error);}
 }
