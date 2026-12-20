@@ -423,6 +423,8 @@ try {
   // ---- rebind: workspace and uploads follow resume, takeover and claim-after-abandon; check evidence keeps its claim_id
   {
     const s=open('rebind');
+    // This case walks four epochs on purpose; the default three-drop limit would finish the job first.
+    s.limits.maxFencedClaimDropsPerJob=10;
     s.submit(payload('req_bind'),{mode:'none'},null,'owner');
     const c1=s.claim('req_bind','dot','subject_a',6),at=s.stamp();
     s.db.prepare('INSERT INTO workspaces(request_id,claim_id,base_sha,path,created_at) VALUES(?,?,?,?,?)').run('req_bind',c1.claim_id,'a'.repeat(40),join(dir,'wt-bind'),at);
