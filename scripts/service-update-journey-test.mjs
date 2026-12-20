@@ -14,17 +14,26 @@ import { MANAGED_RECOVERY_POINT_ENFORCED } from '../src/service-recovery-point.m
 import { managedServiceDataPath } from '../src/service-home-binding.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { installRehearsalPackage, makeWritable } from './lib/offline-rehearsal-package.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = path.join(fs.realpathSync(os.homedir()), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
+const previousTarball = process.env.DALAN_RELEASE_PREVIOUS_TGZ;
+const rehearse = Boolean(previousTarball || process.env.DALAN_RELEASE_ADMISSION_PROOF === '1');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-test('isolated two-worker bridge stages, switches with consent, and restores data on restart failure', { timeout: 90000 }, async () => {
+test('isolated two-worker bridge stages, switches with consent, and restores data on restart failure', { timeout: rehearse ? 300000 : 90000 }, async () => {
   const root = fs.mkdtempSync(path.join(scratch, 'uj-')), home = path.join(root, 'h');
-  let child, errors = '', failRestart = false;
+  let child, errors = '', failRestart = false, startMs;
+  let overall = false;
+  const startedAt = performance.now();
   const installOptions = { gozar: true, home, origin: 'https://update.example.test', port: 18791, target: '127.0.0.1:18791', workers: ['fern', 'muse'], enableWorkspace: true, enableT3: true, autoUpdate: false };
-  const env = { ...process.env, XDG_CONFIG_HOME: path.join(root, 'xdg') };
+  // Do not inherit any actual profile, provider, npm configuration, or a qualification-record test override.
+  const env = { PATH: process.env.PATH, HOME: home, TMPDIR: path.join(root, 'tmp'),
+    XDG_CONFIG_HOME: path.join(root, 'xdg') };
+  fs.mkdirSync(env.TMPDIR, { recursive: true, mode: 0o700 });
   const reviewed = [];
   const approvals = [];
   const fakeGozar = createFakeGozar();
@@ -49,7 +58,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     return true;
   };
   const cli = args => {
-    const result = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args, '--json'], {
+    const result = spawnSync(process.execPath, [path.join(rehearse && fs.existsSync(path.join(home, 'current')) ? home : repo, rehearse && fs.existsSync(path.join(home, 'current')) ? 'current/bin/dalan.mjs' : 'bin/dalan.mjs'), ...args, '--json'], {
       env: { ...env, DALAN_HOME: home }, encoding: 'utf8', timeout: 10000,
     });
     assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -63,11 +72,12 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     await exited; clearTimeout(timer); child = null;
   }
   async function start({ awaitRecoveryPoint = false } = {}) {
+    const beginning = performance.now();
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
     const selected = fs.realpathSync(path.join(home, 'current'));
     child = spawn(process.execPath, [path.join(selected, 'src/server.mjs')], { cwd: selected, env: {
       PATH: process.env.PATH, HOME: home, NODE_ENV: 'test', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0',
-      DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1',
+      DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1', TMPDIR: env.TMPDIR,
     }, stdio: ['ignore', 'ignore', 'pipe'] });
     errors = ''; child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
     // The first recovery point is a separate backup run; give it room on a loaded machine.
@@ -85,6 +95,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       return undefined;
     });
     if (!ready) throw new Error(`fixture bridge timed out: ${errors}`);
+    startMs = Math.round(performance.now() - beginning);
   }
   // Polls a condition every 50 ms; returns its first defined value, or undefined after `tries`.
   async function pollUntil(tries, check) {
@@ -116,19 +127,45 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     return candidate;
   }
   try {
-    await installService(installOptions, { env, platform: 'linux', repo, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
+    const previousPackage = previousTarball ? installRehearsalPackage({ repo, root: path.join(root, 'previous-package'),
+      previous: path.resolve(previousTarball) }) : null;
+    const oldRepo = previousPackage?.installed ?? repo;
+    const installedPackage = previousTarball ? installRehearsalPackage({ repo, root: path.join(root, 'candidate-package') }) : null;
+    if (previousPackage) console.log(`PASS offline npm installs ${previousPackage.version} and ${installedPackage.version}`);
+    await installService(installOptions, { env, platform: 'linux', repo: oldRepo, node: process.execPath, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
     assert.deepEqual(approvals, reviewed, 'the initial allocation consumes the reviewed digest');
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
     let unverifiedFixture;
-    if(!MANAGED_RECOVERY_POINT_ENFORCED) {
+    if(!rehearse && !MANAGED_RECOVERY_POINT_ENFORCED) {
       const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),receipt);
       const stage=path.join(data,'.service-recovery-work','candidate');
       fs.mkdirSync(stage,{recursive:true,mode:0o700});
       unverifiedFixture=path.join(stage,'fixture-unrecognized-entry');
       fs.writeFileSync(unverifiedFixture,'detached fixture, not a backup',{mode:0o600});
     }
+    const dbFile = path.join(managedServiceDataPath(home, defaultPath(home, '.local/share/dot-bridge'), receipt), 'bridge.db');
+    const dbRead = method => { const db = new DatabaseSync(dbFile, { readOnly: true }); try { return method(db); } finally { db.close(); } };
+    const history = db => Object.fromEntries(['reports', 'artifacts', 'lifecycle_events'].map(table => [table,
+      db.prepare("SELECT count(*) AS n FROM " + table + " WHERE request_id GLOB 'req_rehearsal_history_*'").get().n]));
+    let previousHistory;
+    if (rehearse) {
+      // The installed previous service, not the fixture writer, initializes and migrates its store.
+      await start({ awaitRecoveryPoint: true });
+      await stop();
+      const size = previousPackage ? 2000 : 4;
+      const seed = fileURLToPath(new URL('./lib/release-rehearsal-seed.mjs', import.meta.url));
+      const seeded = spawnSync(process.execPath, [seed, oldRepo, dbFile, String(size)], {
+        env, encoding: 'utf8', timeout: 150_000,
+      });
+      assert.equal(seeded.status, 0, seeded.stderr || seeded.error?.message);
+      previousHistory = dbRead(history);
+      assert.equal(previousHistory.reports, size);
+      assert.equal(previousHistory.artifacts, size);
+      assert.ok(previousHistory.lifecycle_events >= 3 * size);
+    }
     await start({ awaitRecoveryPoint: true });
+    const beforeSchema = dbRead(db => db.prepare('PRAGMA user_version').get().user_version);
     if(unverifiedFixture) {
       const check=await pollUntil(200, async () => {
         const point=(await probeService(home, receipt)).recovery_point;
@@ -142,16 +179,24 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       assert.equal(status.enforced,false);
       assert.equal(Object.hasOwn(status,'code'),false);
     }
-    const originalVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'))).version;
+    const originalVersion = JSON.parse(fs.readFileSync(path.join(oldRepo, 'package.json'))).version;
     const [major, minor, patch] = originalVersion.split(/[+-]/, 1)[0].split('.').map(Number);
-    const candidateVersion = `${major}.${minor}.${patch + 1}`;
+    const candidateVersion = installedPackage?.version ?? `${major}.${minor}.${patch + 1}`;
     const nextVersion = `${major}.${minor}.${patch + 2}`;
     const laterVersion = `${major}.${minor}.${patch + 3}`;
     assert.deepEqual(Object.keys((await probeService(home, receipt)).catalogs).sort(), ['fern', 'muse']);
     const assignment = path.join(root, 'queued-job.json'), requestId = 'req_update_journey';
     fs.writeFileSync(assignment, JSON.stringify({ schema_version: 1, request_id: requestId,
       brief: 'Keep this queued job across an update.', inputs: [], expected_output: 'one report', execution_scope: 'read-only' }));
-    cli(['submit', '--execution', 'worker', '--worker', 'fern', '--file', assignment]);
+    cli(['submit', '--execution', 'worker', '--worker', 'fern', '--file', assignment, '--consumer', 'owner-digest']);
+    const heldFixtureId = 'req_update_journey_held';
+    if (rehearse) {
+      const heldFile = path.join(root, 'held-job.json');
+      fs.writeFileSync(heldFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(assignment)), request_id: heldFixtureId }));
+      const held = cli(['submit', '--execution', 'worker', '--worker', 'muse', '--file', heldFile,
+        '--consumer', 'owner-digest', '--after', requestId]);
+      assert.equal(held.status, 'held');
+    }
     if(unverifiedFixture)fs.unlinkSync(unverifiedFixture);
     // cli get uses the original fixture owner's locally recorded receipt; never print it.
     const observeOwnedJob = () => {
@@ -164,9 +209,9 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.throws(() => assertOwnedJob({ ...expectedOwnedJob, worker: 'muse' }),
       /update must preserve the authorized job identity/);
     assertOwnedJob(observeOwnedJob());
-    const candidate = packageFixture(candidateVersion, true);
-    const next = packageFixture(nextVersion, true);
-    const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
+    const candidate = installedPackage?.installed ?? packageFixture(candidateVersion, true);
+    const next = rehearse ? null : packageFixture(nextVersion, true);
+    const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: installedPackage?.integrity ?? 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
     // The persistence fence rejects equal start stamps. Give sequential fixture operations
     // distinct ticks, while leaving the deliberately parked check older than its racing update.
     let startedAtMs = Date.now();
@@ -175,7 +220,10 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       latestRelease: async () => release(candidateVersion), installRelease: async () => candidate,
       probeCandidate: async (...args) => {
         let diagnostic = '';
-        try { return await probeCandidate(...args, { spawn: (command, argv, options) => {
+        try { return await probeCandidate(...args, {
+          scratchBase: root,
+          serviceEnvironment: () => ({ DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1' }),
+          spawn: (command, argv, options) => {
           const process = spawn(command, argv, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
           process.stderr.on('data', data => { diagnostic = (diagnostic + data).slice(-3000); });
           return process;
@@ -193,14 +241,67 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       },
     };
     const staged = await updateService({ home }, seams);
-    assert.equal(staged.outcome, 'connector_refresh_required');
-    assert.equal(fs.realpathSync(path.join(home, 'current')), repo);
-    assert.equal((await probeService(home, receipt)).version, originalVersion);
-    const applied = await updateService({ home, yes: true }, seams);
+    if (staged.outcome === 'connector_refresh_required') {
+      assert.equal(fs.realpathSync(path.join(home, 'current')), oldRepo);
+      assert.equal((await probeService(home, receipt)).version, originalVersion);
+    }
+    if (!rehearse) assert.equal(staged.outcome, 'connector_refresh_required');
+    const applied = staged.outcome === 'updated' ? staged : await updateService({ home, yes: true }, seams);
     assert.equal(applied.outcome, 'updated');
     assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
     assert.equal(serviceStatus({ home }).version, candidateVersion);
     assertOwnedJob(observeOwnedJob());
+    if (rehearse) {
+      const checked = await probeService(home, { ...receipt, repo: candidate });
+      const afterSchema = dbRead(db => db.prepare('PRAGMA user_version').get().user_version);
+      assert.ok(afterSchema >= beforeSchema, 'schema does not go backwards');
+      if (originalVersion === '0.9.92' && candidateVersion === '0.9.93') assert.deepEqual([beforeSchema, afterSchema], [90, 92]);
+      console.log(`PASS managed switch ${originalVersion} -> ${candidateVersion}; listen ${startMs} ms; schema ${beforeSchema} -> ${afterSchema}`);
+      assert.equal(cli(['get', heldFixtureId]).status, 'held');
+      console.log('PASS queued and held fixtures kept their identities and states');
+      assert.deepEqual(dbRead(history), previousHistory);
+      console.log(`PASS retained ${previousHistory.reports} finished jobs, ${previousHistory.artifacts} artifacts, ${previousHistory.lifecycle_events} lifecycle rows`);
+      const errors = [];
+      const check = async (label, run) => {
+        try { await run(); console.log('PASS ' + label); }
+        catch (error) { errors.push(error); console.error('FAIL ' + label + ': ' + error.message); }
+      };
+      const recovery = async () => (await probeService(home, { ...receipt, repo: candidate })).recovery_point;
+      const statusIs = state => {
+        assert.equal(typeof state.state, 'string');
+        assert.equal(typeof state.enforced, 'boolean');
+        assert.ok(Object.hasOwn(state, 'reason'), 'status must say why the backup check is in this state');
+      };
+      const submit = (label, id, consumer, extra = []) => check(label, () => {
+        const filename = path.join(root, id + '.json');
+        fs.writeFileSync(filename, JSON.stringify({ schema_version: 1, request_id: id, inputs: [], expected_output: 'one report',
+          execution_scope: 'read-only', brief: 'Synthetic release rehearsal job.' }), { mode: 0o600 });
+        const result = cli(['submit', '--execution', 'worker', '--worker', 'fern', '--file', filename, '--consumer', consumer, ...extra]);
+        const expected = extra.includes('--after') ? 'held' : 'queued';
+        assert.equal(result.status, expected);
+        const admitted = cli(['get', id]);
+        assert.equal(admitted.request_id, id);
+        assert.equal(admitted.status, expected);
+        if (expected === 'held') assert.equal(result.after, requestId); // A held receipt does not expose the eventual consumer yet.
+        else assert.equal(admitted.consumer, consumer);
+      });
+      const t3 = 't3:00000000-0000-4000-8000-0000000000a1'; // qualified synthetic consumer only; no network delivery.
+      const round = phase => Promise.resolve()
+        .then(() => submit('owner digest during ' + phase, 'req_rehearse_owner_' + phase, 'owner-digest'))
+        .then(() => submit('T3 consumer during ' + phase, 'req_rehearse_t3_' + phase, t3))
+        .then(() => submit('follow-up during ' + phase, 'req_rehearse_follow_' + phase, 'owner-digest', ['--after', requestId]));
+      await check('backup status at switch', () => { statusIs(checked.recovery_point); assert.equal(checked.recovery_point.state, 'checking'); });
+      if (checked.recovery_point.state === 'checking') await round('checking');
+      const settled = await pollUntil(1200, async () => {
+        const state = await recovery();
+        return state?.state !== 'checking' ? state : undefined;
+      });
+      await check('backup status settled', () => { assert.ok(settled, 'backup did not settle within 60 seconds'); statusIs(settled); });
+      if (settled) await round('settled');
+      if (errors.length) throw new AggregateError(errors, `${errors.length} release rehearsal checks failed`);
+      overall = true;
+      return;
+    }
     const sentinel = path.join(defaultPath(home, '.local/share/dot-bridge'), 'migration-sentinel');
     fs.writeFileSync(sentinel, 'saved'); failRestart = true;
     const obstructedResult = path.join(home, 'update-result.json');
@@ -282,5 +383,10 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(racingChecked.outcome, 'update_available');
     assert.equal(JSON.parse(fs.readFileSync(obstructedResult, 'utf8')).outcome, 'updated');
     assert.equal(serviceStatus({ home }).last_result.outcome, 'updated');
-  } finally { await stop(); fs.rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    await stop();
+    if (previousTarball) makeWritable(root);
+    fs.rmSync(root, { recursive: true, force: true });
+    if (rehearse) console.log(`${overall ? 'PASS' : 'FAIL'} offline rehearsal (${Math.round(performance.now() - startedAt)} ms; scratch removed)`);
+  }
 });
