@@ -2,6 +2,11 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+- **T3 submissions.** T3 requesters can send new work again after updating. Version 0.9.93 refused their new submissions because it shipped a different requester adapter from the one those routes had been checked with.
+- **T3 requester updates.** This release restores the previously checked adapter. Its wait messages no longer distinguish when result checks are still running, and it no longer shows the newer preparation lines, separate per-job cancellation tracking, or dedicated stale-answer message. A stale answer still isn’t reported as recorded.
+
 ## 0.9.93
 
 Dalan no longer holds new work while it checks a backup, and an owner gets a clearer, safer bridge. This release also fixes the 0.9.92 known issue: a retry after a rolled-back update now says how to repair the install instead of rolling back again.
@@ -446,8 +451,6 @@ You can now connect Cursor, Claude Desktop, VS Code Copilot, Zed, Windsurf, Open
 ## 0.9.53
 
 Requesters can now send authorized implementation work with a selected evidence file through the CLI or MCP and recover the original work after reconnecting.
-
-## Unreleased
 
 ## 0.9.52
 

@@ -381,8 +381,22 @@ export async function reconcile(job, questionId, { receiptsDir, readQuestion, io
   return { state: settled.state };
 }
 
-export async function answerThroughJournal({ job, questionId, text, ...deps }) {
-  return send(await prepare(job, questionId, text, deps), deps);
+const staleAnswer = () => new AnswerJournalError(
+  'answer_stale', 'The answer was not recorded because the question was closed or replaced.'
+);
+
+export async function answerThroughJournal({ job, questionId, text, returnStale = false, ...deps }) {
+  // The qualified ACP caller treats a resolved promise as confirmation. It may also encounter a stale
+  // journal after its plaintext was removed, before the closed question disappears from its listing.
+  if (!returnStale && text === undefined) {
+    checkIds(job, questionId);
+    const file = journalPath(deps.receiptsDir, job, questionId);
+    if (readJournal(file, job, questionId, deps.io)?.state === 'stale') throw staleAnswer();
+  }
+  const reply = await send(await prepare(job, questionId, text, deps), deps);
+  // Callers that inspect the typed disposition (the CLI) can opt in to receive it.
+  if (reply.disposition === 'stale' && !returnStale) throw staleAnswer();
+  return reply;
 }
 
 // A continuing model answer stores identity and digest, never plaintext. A

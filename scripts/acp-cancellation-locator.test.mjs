@@ -49,7 +49,8 @@ test('legacy fallback is exact and never replaces a fresh unrelated session snap
   assert.equal(locator.read('fixture_old').operation,replacement.operation);
 });
 
-for(const fallback of [false,true]) test(`delayed ${fallback?'legacy fallback':'arm receipt'} preserves a newer local record`,async t=>{
+for(const fallback of [false,true]) test(`delayed ${fallback?'legacy fallback':'arm receipt'} preserves a newer local record`,
+  {skip:'The qualified ACP facade does not use the per-job cancellation locator.'},async t=>{
   const {locator,file}=fixture(t);
   const session=file.slice(0,-'.cancel'.length),rid='fixture_original';
   const cli=fs.readFileSync(new URL('../bin/dot-acp-agent.mjs',import.meta.url),'utf8');

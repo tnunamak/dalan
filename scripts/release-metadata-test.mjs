@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
+import {checkShippedT3Facade} from './check-release-route-claims.mjs';
+
+test('both shipped T3 qualification records pin the shipped facade bytes', () => {
+  assert.deepEqual(checkShippedT3Facade(), []);
+});
 
 test('package metadata permits publication and identifies its repository',()=>{
   const root=path.resolve(new URL('..',import.meta.url).pathname);

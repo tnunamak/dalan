@@ -134,7 +134,7 @@ test('a human decision is announced against its durable work identity without as
   }
 });
 
-test('a matching stale disposition redacts the saved answer without claiming it was recorded',async()=>{
+test('a matching stale disposition redacts the saved answer and rejects legacy ACP confirmation',async()=>{
   const stateDir=mkdtempSync(path.join(tmpdir(),'dalan-stale-receipt-'));
   try {
     const rid='fixture-stale-answer', question={epoch:1,claim_id:'fixture-claim',question_id:'fixture-q',text:'Fixture question'};
@@ -149,12 +149,11 @@ test('a matching stale disposition redacts the saved answer without claiming it 
       return withAnswerReceipt({request_id:rid,question_id:question.question_id,disposition:'stale'},event.payload);
     }});
     const controller={pending:{rid}}, client={request:async()=>({action:'accept',content:{answer:'Synthetic fixture only'}})};
-    await handle({id:'fixture-session'},controller,async(_kind,text)=>notices.push(text),client,{});
-    await handle({id:'fixture-session'},controller,async(_kind,text)=>notices.push(text),client,{});
+    const run = () => handle({id:'fixture-session'},controller,async(_kind,text)=>notices.push(text),client,{});
+    await assert.rejects(run, {code:'answer_stale'});
+    await assert.rejects(run, {code:'answer_stale'});
     assert.equal(posts,1);
-    assert.equal(notices.length,1);
-    assert.match(notices[0],/Your answer was not recorded/);
-    assert.doesNotMatch(notices[0],/Answer recorded|unchanged/);
+    assert.deepEqual(notices,[], 'legacy ACP must not announce a stale answer as recorded');
     const disk=readJournal(journalPath(path.join(stateDir,'answers'),rid,question.question_id),rid,question.question_id);
     assert.equal(disk.state,'stale');
     assert.equal(disk.text,undefined);

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { gitEnv } from '../src/git-env.mjs';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { statSync, readFileSync, existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
@@ -33,7 +33,8 @@ const adapterGitEnv = () => ({
 const adapterEnv = { HOME: home, DALAN_HOME: home, DOT_ACP_WORKER: 'dot', DOT_ACP_HEARTBEAT_MS: '1000', DOT_ACP_VALID_MINUTES: '30', DOT_ACP_BUILD_OWNERS: 'acme' };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitFor(test, label, ms = 10000) { for (let t = 0; t < ms; t += 25) { if (await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
-const workDirs = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-cwd-'));
+// Git reports the physical checkout path, even when the runner's tmp directory is an alias.
+const workDirs = await realpath(await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-cwd-')));
 const fixtureGitEnv = (base = process.env) => {
   const child = gitEnv(base);
   assert.equal(Object.hasOwn(child, 'GIT_DIR'), false, 'fixture git must not inherit GIT_DIR');
