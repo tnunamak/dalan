@@ -1,0 +1,19 @@
+# Isolated generation selector and recover-before-start observation (slice 4a)
+
+This is the bounded selector half of item 4. It has no production caller, candidate promotion, commit writer, service manager operation, restart, service admission, rollback of an installed service, or fence clearing. The real installed-host capability refusal and `requireUpgradeCustody` are unchanged.
+
+## Private coordinator state
+
+The isolated coordinator authenticates three separately named records: `transition.json` (monotone transition journal), `selector.json` (one generation ID, whole-image digest, inode binding, and schema, not a list of component path rewrites), and an optional future-format `commit.json`. A dedicated private key binds them to the coordinator, home and restore-root identities. Files are owner-only, never symlink-followed, and publish via file fsync and same-directory exclusive link or atomic replacement, followed by directory fsync and exact readback. Writers must hold both the existing owner update lock and the isolated selector lock. Reader does not create locks or files and double-reads the records; a changing, corrupt, missing, inconsistent or torn state stays fenced.
+
+The observer can distinguish a verified record shape saying “old pointer retained,” “precommit intent,” “resume old-restore selector,” “old restore named,” and “recover forward only.” These describe **the selector**, not the health or availability of a live service. Every return explicitly denies service admission. A valid authenticated commit matching a whole candidate pointer only classifies recovery as forward; a torn/mismatched commit or pointer stays blocked. The module cannot create a commit, so tests of the forward observer use deliberately planted authenticated fixtures, not a successful upgrade.
+
+## Isolated precommit and old restore
+
+Initialization pins an already verified slice-2 allocation. A second distinct old-version allocation can be prepared only after slice 3 authenticates the exact current spent receipt, both watermark values, and the still-current witness. An issued but unspent or superseded receipt will not prepare a selector. Missing spend anchor returns acceptance-state-unverified, not a generic proof error. Rehearsal evidence must name the actual supported Store schema. Protected home, bundle, candidate, old image and rollback image stay joined; two names for one allocation are refused.
+
+In the isolated path, record rollback intent durably, replace the whole selector with the already out-of-place verified old restore, independently read back, then record isolated completion. On interrupt, keep the journal, receipt, both old images and fence; the read-only observer only classifies exact old/rollback pointers. The owner can retry with the same live grant and exact proof. Commit presence blocks every rollback operation. This path takes no lock database from a restore: the two SQLite namespace/ownership locks are explicitly transient, absent from the encrypted manifest and restored tree, and forbidden before verification or clone migration. Participating code may create its own new lock in independent private scratch, never trust bytes from the archive.
+
+## Still needed for a real upgrade
+
+A persistently qualified supervisor and old-writer exclusion; a trusted restart takeover of the held operation; enforceable settled-work, disk/time and rollback reservations; a separately materialized candidate and real precommit health/restart proof; a durable commit writer and its live readback; installed startup and forward recovery integration; and a full-size witnessed update of the actual installed 0.9.92 home including queued and held work. Before that, neither a signed receipt nor a successful private selector simulation can admit a live process or bypass the existing gate.

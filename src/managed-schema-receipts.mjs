@@ -9,6 +9,7 @@ import { MANAGED_SCHEMA_FENCE } from './managed-schema-fence.mjs';
 import { observeManagedRecoveryGeneration, rehearseManagedRecoveryGeneration,
   managedSchemaCandidateIdentity } from './managed-recovery-set.mjs';
 import { latestWitness, homeIdOf } from './restore-witness.mjs';
+import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 
 const ROLES=['restore-one','restore-two','rehearsal','fence','owner'];
 const LIMIT=131072;
@@ -195,7 +196,9 @@ function checkLedger(o,c,db) {
   if(!eq(g,{kind:'genesis',root:hash(c.roots[7][0]),witness:witness.identity,home:hash(JSON.stringify(c.roots[0]))}))
     throw err('recovery_receipt_state');
   const latest=db.prepare('SELECT sequence,epoch,body,signature FROM accepted ORDER BY sequence DESC LIMIT 1').get();
-  const anchor=openProof(c.keys,'owner',JSON.parse(loadPrivate(anchorFile(o)).toString('utf8')));
+  let anchor;
+  try {anchor=openProof(c.keys,'owner',JSON.parse(loadPrivate(anchorFile(o)).toString('utf8')));}
+  catch {throw err('recovery_receipt_state');}
   if(!latest){
     if(!eq(anchor,{kind:'spend-head',sequence:0,epoch:0,witness:witness.identity,record:null}))
       throw err('recovery_receipt_state');
@@ -273,7 +276,7 @@ function checkClaims(o,c,proofs,prior) {
   if(t.restoreId!==aa.restoreId||t.restoredRoot!==aa.root||t.preDigest!==binding.contents||
     !ID.test(t.cloneId??'')||[aa.restoreId,bb.restoreId].includes(t.cloneId)||!HEX.test(t.cloneRoot??'')||
     [aa.root,bb.root].includes(t.cloneRoot)||t.candidate!==binding.candidate||t.from!==binding.storeSchema||
-    !positively(t.to)||t.to<=t.from||t.history!==binding.history||t.protectedFacts!==binding.protectedFacts||
+    t.to!==SUPPORTED_SCHEMA_VERSION||t.to<=t.from||t.history!==binding.history||t.protectedFacts!==binding.protectedFacts||
     !HEX.test(t.storeDigest??'')||t.migration!=='current-store-forward-v1'||t.health!=='sqlite-integrity-subscription-and-count-readback')
     throw err('recovery_proof_invalid');
   if(!positively(fenceEpoch.epoch)||!positively(fenceEpoch.captureOrdinal)||
@@ -343,5 +346,34 @@ export function spendIsolatedManagedRecoveryReceipt(o,{receiptId,digest}) {
     if(!eq(actualWitness(o),accepted.w))throw err('recovery_proof_stale');
     c.stable();
     return {receiptId,digest,spent:true,serviceSwitchAuthorized:false};
+  }catch(e){throw refused(e);}
+}
+
+// Private selector preparation may confirm the latest spent evidence under the
+// same held lock. This is readback, not another spend or service authority.
+export function inspectIsolatedSpentRecoveryReceipt(o,{receiptId,digest}) {
+  try{
+    const c=start(o,'proof-ready');
+    if(receiptId!==c.f.id||!HEX.test(digest??''))throw err('recovery_proof_invalid');
+    const file=path.join(o.receiptRoot,receiptId+'.json'),bytes=loadPrivate(file);
+    if(hash(bytes)!==digest)throw err('recovery_proof_invalid');
+    const receipt=openProof(c.keys,'owner',JSON.parse(bytes.toString('utf8')));
+    return withLedger(o,c,false,(prior,db)=>{
+      const row=db.prepare('SELECT sequence,epoch,body,signature FROM accepted ORDER BY sequence DESC LIMIT 1').get();
+      if(!row)throw err('recovery_receipt_state');
+      const spent=openProof(c.keys,'owner',{body:row.body,signature:row.signature});
+      if(spent.kind!=='spent'||spent.receiptId!==receiptId||spent.digest!==digest||
+         spent.sequence!==receipt.captureOrdinal||spent.epoch!==receipt.fenceEpoch||
+         spent.witness!==receipt.witness.identity||spent.source!==receipt.binding.oldGeneration||
+         spent.candidate!==receipt.binding.candidate||spent.home!==receipt.binding.home||
+         prior.sequence!==spent.sequence||prior.epoch!==spent.epoch||!eq(spent.prior,receipt.prior))
+        throw err('recovery_receipt_state');
+      const checked=checkClaims(o,c,receipt.proofs,spent.prior);
+      if(!eq(checked,receipt)||!eq(actualWitness(o),receipt.witness)||!loadPrivate(file).equals(bytes))throw err('recovery_proof_stale');
+      c.stable();
+      return {receiptId,digest,binding:receipt.binding,captureOrdinal:spent.sequence,fenceEpoch:spent.epoch,
+        witnessHead:receipt.witness.head,old:openProof(c.keys,'restore-one',receipt.proofs.one).observed.restoreId,
+        rollback:openProof(c.keys,'restore-two',receipt.proofs.two).observed.restoreId,serviceSwitchAuthorized:false};
+    });
   }catch(e){throw refused(e);}
 }

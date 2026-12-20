@@ -221,7 +221,13 @@ function fileAllowed(rel) {
   if(leaf==='bridge.db.secrets')return child==='storage.key';
   return (leaf==='receipts'||leaf==='artifact-index')&&/^[a-zA-Z0-9_-]{1,128}(?:\.json)?$/u.test(child);
 }
-const ephemeral=rel=>['data/bridge.db.secrets/owner.sqlite','data/.bridge-restore-open.sqlite'].includes(rel)||rel.endsWith('-shm')&&DB.has(rel.slice(0,-4));
+// SQLite/KERNEL ownership locks are namespace mechanics, never saved evidence.
+// Keep both out of the manifest AND reject them in any pre-migration restore or clone.
+const transientLocks=['data/bridge.db.secrets/owner.sqlite','data/.bridge-restore-open.sqlite'];
+const ephemeral=rel=>transientLocks.includes(rel)||rel.endsWith('-shm')&&DB.has(rel.slice(0,-4));
+function assertNoRestoredStoreLocks(dir) {
+  for(const rel of transientLocks)if(stat(path.join(dir,rel)))throw fail('recovery_set_invalid');
+}
 function inventory(dir,{allowShm=false}={}) {
   const members=[],skip=[],device=stat(dir)?.dev;
   function walk(parent,rel) {
@@ -672,6 +678,7 @@ export function restoreManagedRecoverySet(options) {
       separateSecrets(stage,state.keys);
       // Read-only SQLite can still create WAL/SHM beside a clean WAL-mode
       // input. Read separate scratch copies so the restored bytes stay exact.
+      assertNoRestoredStoreLocks(stage);
       const sqlScratch=fs.mkdtempSync(path.join(stage,'.recovery-sqlite-'));
       try{
         if(!privateDir(stat(sqlScratch))||stat(sqlScratch).dev!==stat(stage).dev)throw fail('recovery_set_roots');
@@ -739,6 +746,7 @@ function observeForReceipt(options,id) {
     if(!allocation||allocation.opened!==rootIdentity||allocation.bundleId!==f.id||allocation.manifestDigest!==manifestDigest)
       throw fail('recovery_set_invalid');
     if(chains.some(chain=>chain.includes(rootIdentity)))throw fail('recovery_set_roots');
+    assertNoRestoredStoreLocks(generation);
     const entries=inventory(generation);
     if(!sameInventory(entries,m.entries))throw fail('recovery_set_invalid');
     // Verify current encrypted bytes, not merely an old manifest or a caller's
@@ -790,6 +798,7 @@ export function rehearseManagedRecoveryGeneration(options,{restoreId,cloneId}) {
         else copyInspectionFile(pointer(observed.generation,e),target,e);
       }
       observed.fresh();
+      assertNoRestoredStoreLocks(clone);
       const pre=inventory(clone), preDigest=hash(JSON.stringify(pre));
       if(preDigest!==observed.binding.contents||!sameInventory(pre,observed.entries))throw fail('recovery_set_stale');
       // This is the actual candidate Store migration, on the byte-verified
