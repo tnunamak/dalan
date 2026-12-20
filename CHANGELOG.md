@@ -10,7 +10,7 @@ You can retry a first install interrupted before its database is created. An exi
 
 An interruption while cleaning up a finished update or rollback no longer leaves Dalan unable to start.
 
-Dalan stops retrying an ordinary job after three run drops that could be safely fenced without reported outside effects. The job’s result lists the reasons. Specify `max_fenced_claim_drops_per_job` (1–100) in the owner’s `limits.json` to change the cap.
+Dalan stops retrying an ordinary assignment after three fenced drops, including drops where earlier workers may still have acted outside Dalan. The result lists the reasons and any such warnings. Set `max_fenced_claim_drops_per_job` (1–100) in the owner’s `limits.json` to change the cap. Protocol jobs and pull-queue work orders keep their separate recovery and terminal rules; this cap does not apply to them.
 
 ## 0.9.92
 
