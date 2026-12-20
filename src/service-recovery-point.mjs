@@ -280,7 +280,8 @@ export function stopRecoveryChecks() {
   for(const child of activeChecks) { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
   activeChecks.clear();
 }
-process.once('exit',stopRecoveryChecks);
+// Registered only when a check starts, so importing this module stays inert.
+let exitHooked=false;
 
 export function runIsolatedRecoveryCheck(options,launch=execFile) {
   return new Promise((resolve,reject)=>{let settled=false,child=null;child=launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
@@ -292,7 +293,10 @@ export function runIsolatedRecoveryCheck(options,launch=execFile) {
       }
       try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
     });
-    if(!settled&&child&&typeof child.kill==='function')activeChecks.add(child);
+    if(!settled&&child&&typeof child.kill==='function'){
+      activeChecks.add(child);
+      if(!exitHooked){exitHooked=true;process.once('exit',stopRecoveryChecks);}
+    }
   });
 }
 
