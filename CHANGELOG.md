@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.95
+
+The bridge no longer holds new work while it checks the backup on a large database. It keeps taking work and reports whether the backup check is still running, verified, or unable to verify.
+
+This maintenance build stays on database schema 90. The background backup check has a 20-minute timeout and waits six hours after a failure. The managed update and restore safety checks are unchanged.
+
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
 ## 0.9.92

@@ -7,7 +7,69 @@ import path from 'node:path';
 import {Store,SUPPORTED_SCHEMA_VERSION as supported} from '../src/store.mjs';
 import {backupDatabase,listCopies,restoreDatabase} from '../src/db-backup.mjs';
 import {openSealed,readOwnerKey,readSealedHeader,sealFile,snapshotKey} from '../src/upgrade-snapshot.mjs';
-import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint} from '../src/service-recovery-point.mjs';
+import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint,runIsolatedRecoveryCheck} from '../src/service-recovery-point.mjs';
+
+import {formatStatusSummary} from '../src/status-summary.mjs';
+
+test('isolated check allows twenty minutes without changing the child kill fence', async ()=>{
+  const result=await runIsolatedRecoveryCheck({dbFile:'fixture'},(_node,_args,options,done)=>{
+    assert.equal(options.timeout,20*60_000);
+    assert.equal(options.killSignal,'SIGKILL');
+    done(null,JSON.stringify({fixture:true}),'');
+  });
+  assert.deepEqual(result,{fixture:true});
+});
+
+test('report-only continues intake while checking and after failure', async t=>{
+  const h=setup(t),timers=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:x=>{assert.equal(x.reportOnly,true);throw new Error('fixture check refused');},
+    schedule:(fn,ms)=>timers.push({fn,ms})});
+  const store=new Store(h.dbFile);
+  t.after(()=>store.db.close());
+  for(const [n,state] of ['checking','held'].entries()){
+    if(n)await gate.attempt();
+    assert.equal(gate.status().state,state);
+    assert.equal(gate.status().enforced,false);
+    assert.equal(gate.status().code,undefined);
+    assert.equal(gate.blocked(),false);
+    assert.doesNotThrow(()=>gate.assertOpen());
+    store.submit({schema_version:1,request_id:'report-only-'+n,brief:'fixture',inputs:[],
+      expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+    assert.ok(store.hasAssignment('report-only-'+n));
+    assert.match(formatStatusSummary({recovery_point:gate.status()}),/Backup check: not yet verified \(report only; new work is not held\)/);
+  }
+  assert.equal(timers[0]?.ms,6*60*60*1000);
+});
+
+test('report-only still verifies and reports a real retained backup',async t=>{
+  const h=setup(t);
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,check:verifyServiceRecoveryPoint});
+  await gate.attempt();
+  assert.equal(gate.status().state,'verified');
+  assert.equal(gate.status().enforced,false);
+  assert.ok(gate.status().backup);
+  assert.equal(gate.status().reason,null);
+});
+
+test('report-only cooldown persists across callers and existing incomplete staging is kept',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  let now=Date.now(),staged,runs=0;
+  const check=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now,backup:(file,options)=>{
+    const made=backupDatabase(file,options);
+    runs++;staged=made.path;
+    fs.writeFileSync(path.join(h.configRoot,'limits.json'),'{}',{mode:0o600});
+    return made;
+  }});
+  assert.throws(check,/kept|not verify/i);
+  assert.throws(check,/six-hour cooldown/i);
+  const before=fs.readFileSync(staged);
+  now+=6*60*60*1000+1;
+  assert.throws(check,/kept|not verify/i);
+  assert.equal(runs,1);
+  assert.deepEqual(fs.readdirSync(stage),[path.basename(staged)]);
+  assert.deepEqual(fs.readFileSync(staged),before);
+});
 
 function setup(t) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-recovery-point-'));

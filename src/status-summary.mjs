@@ -100,7 +100,10 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
-  if(status?.recovery_point?.code==='recovery_point_unverified') lines.push(terminalSafeLine(status.recovery_point.message));
+  const point=status?.recovery_point;
+  if(point?.enforced===false&&['checking','held'].includes(point.state))
+    lines.push(terminalSafeLine(`Backup check: not yet verified (report only; new work is not held): ${point.reason??'No backup has been verified yet.'}`));
+  else if(point?.code==='recovery_point_unverified') lines.push(terminalSafeLine(point.message));
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
