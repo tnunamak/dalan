@@ -4,11 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
-import { homeIdOf, latestBackupWitness, backupCheckpointPresence } from './restore-witness.mjs';
+import { homeIdOf, latestBackupWitness, backupCheckpointPresence, witnessedBackupCopies } from './restore-witness.mjs';
 import { readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { stampOf } from './pre-migration-backup.mjs';
-import { legacyRecoveryConfigGeneration, recoveryConfigGeneration } from './service-recovery-custody.mjs';
+import { legacyRecoveryConfigGeneration, recoveryConfigGeneration, supportedRecoveryConfigManifest } from './service-recovery-custody.mjs';
 
 export const RECOVERY_POINT_REQUIRED = 'recovery_point_unverified';
 const remedy = 'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.';
@@ -61,7 +61,7 @@ export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version)
   const key=snapshotKey(readOwnerKey(dbFile));
   let config;
   try {
-    config=(version===2?legacyRecoveryConfigGeneration:recoveryConfigGeneration)(configRoot,key);
+    config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,version);
   } finally { key.fill(0); }
   if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
   const witness=latestBackupWitness(witnessRoot,homeIdOf(dbFile));
@@ -109,14 +109,36 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     // Store root or any scratch owned by manual backup, restore or updater work.
     fs.rmSync(scratch,{recursive:true});
     privateDirectory(scratch);
+    const moved=(detail,file,before)=>Object.assign(
+      operatorError(`The staged backup ${path.basename(file)} was kept after ${detail}; the next check will re-verify it before taking a fresh backup if needed.`),
+      {recoveryMovement:true,file_id:before.file_id});
     const certify=file=>{
-      const version=readSealedHeader(file)?.header.config_manifest_version;
-      if(version!==2&&version!==3)return null;
+      const header=readSealedHeader(file)?.header, version=header?.config_manifest_version;
+      if(!supportedRecoveryConfigManifest(version))return null;
       const before=recoveryPointState(options,file,version);
       const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyAdmissionSnapshot:true,scratchDirectory:scratch});
-      if(!plan.witness.ok||plan.witness.generation!==before.witness)return null;
+      // The read-only preview checks authenticated sealing, schema and SQLite
+      // integrity before comparing configuration. Do not reclassify other errors.
+      if(!plan.witness.ok){
+        if(header.config_generation&&plan.witness.code==='restore_config_unverified')
+          throw moved('an owner configuration change',file,before);
+        if(plan.witness.code==='admission_snapshot_unverified'){
+          // Only a signed record of these validated bytes can explain a
+          // supersession. Missing evidence or an unrelated digest stays held.
+          const homeId=homeIdOf(dbFile);
+          const old=witnessedBackupCopies(witnessRoot,homeId).get(path.basename(file));
+          const latest=latestBackupWitness(witnessRoot,homeId);
+          if(old?.kind==='backup'&&old.witness_generation<latest?.witness_generation&&
+            old.schema===header.schema&&old.history_digest===header.history_digest&&
+            old.issuer_generation===header.issuer_generation)
+            throw moved('a newer witnessed backup',file,before);
+        }
+        return null;
+      }
       const after=recoveryPointState(options,file,version);
-      if(!equal(before,after))throw new Error(RECOVERY_POINT_REQUIRED);
+      if(before.file_id!==after.file_id)throw new Error(RECOVERY_POINT_REQUIRED);
+      if(plan.witness.generation!==before.witness||before.witness!==after.witness||before.config!==after.config)
+        throw moved('a verified-state change during preview',file,before);
       return {file,version,state:after,abandoned_uploads:plan.witness.abandoned_uploads};
     };
     const contentHash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -176,10 +198,29 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       fs.unlinkSync(file);
       syncDirectory(staged);
     };
-    const checkCandidate=file=>{
+    const retainedThisCheck=new Set();
+    const keepWitnessedAlias=(file,error)=>{
+      const name=path.basename(file), destination=path.join(parent,name);
+      if(fileIdentity(file)!==error.file_id||
+        backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),name)!=='present')throw error;
+      try {fs.linkSync(file,destination);}
+      catch(linkError){
+        if(linkError.code!=='EEXIST')throw error;
+        const a=fs.lstatSync(file),b=fs.lstatSync(destination);
+        if(!b.isFile()||a.dev!==b.dev||a.ino!==b.ino)throw error;
+      }
+      // The normal backup directory now has the same bytes and exact name
+      // recorded by the signed witness. Never delete the only copy or edit the witness.
+      syncDirectory(parent);
+      fs.unlinkSync(file);
+      syncDirectory(staged);
+      retainedThisCheck.add(destination);
+    };
+    const checkCandidate=(file,alreadyKept=false)=>{
       let proof;
       try { proof=certify(file); }
       catch(error) {
+        if(error.recoveryMovement&&alreadyKept){keepWitnessedAlias(file,error);return null;}
         if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new'].includes(error.code)) throw error;
       }
       if(proof)return publish(file,proof);
@@ -194,7 +235,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     for(const name of fs.readdirSync(staged).sort()){
       const file=path.join(staged,name);
       const stat=fs.lstatSync(file,{throwIfNoEntry:false});
-      if(name.startsWith(candidatePrefix)&&/^\d{8}T\d{6}Z\.bak\.snapshot-[1-9]\d*-[0-9a-f]{16}\.tmp$/.test(name.slice(candidatePrefix.length))
+      if(name.startsWith(candidatePrefix)&&/^\d{8}T\d{6}Z(?:-[1-9]\d*)?\.bak\.snapshot-[1-9]\d*-[0-9a-f]{16}\.tmp$/.test(name.slice(candidatePrefix.length))
         &&(!stat||(stat.isFile()&&!stat.isSymbolicLink())))continue;
       if(!stat?.isFile()||stat.isSymbolicLink()||!name.startsWith(candidatePrefix)||!name.endsWith('.bak'))
         throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
@@ -208,16 +249,25 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         // different candidate whose checkpoint remains unknown.
         discardUnreferenced(file); continue;
       }
-      stagedProof=checkCandidate(file);
+      stagedProof=checkCandidate(file,true);
     }
     if(stagedProof)return stagedProof;
     for(const copy of listCopies(dbFile,supported)) {
-      if(!copy.openable||!copy.encrypted)continue;
+      if(!copy.openable||!copy.encrypted||retainedThisCheck.has(copy.path))continue;
       try { const proof=certify(copy.path); if(proof)return proof; } catch { /* leave all retained copies untouched */ }
     }
-    const name=`${path.basename(dbFile)}.backup-${stampOf(Date.now())}.bak`;
-    const out=path.join(staged,name);
-    const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
+    // At most one fresh backup per check; the gate owns capped retry backoff.
+    // Do not reuse the retained candidate's witness name, even in the same second.
+    const now=Date.now(), prefix=`${path.basename(dbFile)}.backup-${stampOf(now)}`;
+    let out;
+    for(let n=0;n<128;n++){
+      const name=`${prefix}${n?'-'+n:''}.bak`;
+      if(!fs.lstatSync(path.join(parent,name),{throwIfNoEntry:false})&&!fs.lstatSync(path.join(staged,name),{throwIfNoEntry:false})){
+        out=path.join(staged,name);break;
+      }
+    }
+    if(!out)throw operatorError('No unused backup name is available for this check; existing copies were kept.');
+    const copy=backup(dbFile,{out,now,configRoot,witnessRoot,scratchDirectory:scratch});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
     const proof=checkCandidate(out);
     if(!proof)throw new Error(RECOVERY_POINT_REQUIRED);
@@ -277,7 +327,8 @@ export function createRecoveryPointGate(options,{required,canCheck,check=runIsol
     if(!blocked()||flight||scheduled)return flight;
     if(!canCheck()){retry(250);return null;}
     flight=Promise.resolve().then(()=>check(options)).then(proof=>{
-      if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
+      if(!canCheck())throw new Error(RECOVERY_POINT_REQUIRED);
+      if(!confirm(proof))throw operatorError('The verified backup was kept but its admission proof changed before the gate could open. The next check will re-verify it.');
       set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file),
         ...(proof.abandoned_uploads?{abandoned_uploads:proof.abandoned_uploads}:{})});
     }).catch(error=>{

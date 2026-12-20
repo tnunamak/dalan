@@ -2,6 +2,7 @@
 // older Dalan refuses, go back with the CLI, and find the original jobs. The pre-upgrade copy is encrypted to the owner's key, and a restore
 // needs a matching witness checkpoint kept outside the home. Never touches a live bridge.
 import test from 'node:test';
+import './recovery-point-motion-test.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';

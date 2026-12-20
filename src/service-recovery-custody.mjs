@@ -31,7 +31,8 @@ export function requireUpgradeCustody(dbFile,rehearsal) {
   finally { db?.close(); }
 }
 
-export const RECOVERY_CONFIG_MANIFEST_VERSION = 3;
+export const RECOVERY_CONFIG_MANIFEST_VERSION = 4;
+export const supportedRecoveryConfigManifest = version => version === 2 || version === 3 || version === RECOVERY_CONFIG_MANIFEST_VERSION;
 const sameStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.ctimeNs===b?.ctimeNs
   &&a?.mtimeNs===b?.mtimeNs&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.size===b?.size&&a?.nlink===b?.nlink;
 
@@ -47,26 +48,54 @@ const byteBoundConfig = new Set([
   PUBLISHER_CREDENTIAL_DIR+'/config.yml',
 ]);
 
-export function recoveryConfigGeneration(config, key) {
+// These exact, top-level mains stay in place on a database-only restore. Bind
+// as.sqlite (live grants and token state) and as-owner.sqlite (the AS lifetime
+// lock) by identity and mode, not the timestamps and size that SQLite rewrites.
+// Their WAL/SHM/journals are SQLite runtime companions, not owner configuration
+// and not independently restored. as.json, issuer/cookie keys and every other
+// configuration entry are still bound. A different main inode still fails.
+const asRuntimeMains = new Set(['as.sqlite','as-owner.sqlite']);
+const asRuntimeSidecars = new Set([...asRuntimeMains].flatMap(name =>
+  ['-wal','-shm','-journal'].map(suffix=>name+suffix)));
+const sameIdentity=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.nlink===b?.nlink;
+const identityFields=stat=>[stat.dev,stat.ino,stat.ctimeNs,stat.mtimeNs].map(String);
+
+export function recoveryConfigGeneration(config, key, version=RECOVERY_CONFIG_MANIFEST_VERSION) {
   if(!config)return null;
+  if(version!==3&&version!==RECOVERY_CONFIG_MANIFEST_VERSION)throw new Error('Unsupported recovery configuration manifest');
+  const runtimeAware=version===RECOVERY_CONFIG_MANIFEST_VERSION;
   const unreadable=()=>refuse('restore_config_unverified','The exact owner configuration generation could not be verified. Use a verified backup or open the copy as an isolated archive.');
   const owner=BigInt(process.getuid()), stat=p=>fs.lstatSync(p,{bigint:true,throwIfNoEntry:false});
-  const hash=createHmac('sha256',key).update('dalan-recovery-config-v'+RECOVERY_CONFIG_MANIFEST_VERSION+'\0');
+  const hash=createHmac('sha256',key).update('dalan-recovery-config-v'+version+'\0');
   const record=(...fields)=>hash.update(JSON.stringify(fields)+'\0');
   try {
     const root=stat(config);
     if(!root)return null;
     if(!root.isDirectory()||root.uid!==owner)throw unreadable();
     const seen=[], buf=Buffer.alloc(65536);
-    const stable=()=>seen.every(([file,before])=>sameStat(before,stat(file)));
-    function cover(dir, relative, initial) {
-      record('directory',relative,String(initial.mode&0o7777n));
-      seen.push([dir,initial]);
+    const stable=()=>seen.every(([file,before,compare])=>compare(before,stat(file)));
+    const rootCompare=runtimeAware?sameIdentity:sameStat;
+    const namesOf=(dir,relative)=>{
       const entries=fs.readdirSync(dir,{encoding:'buffer'});
-      if(!sameStat(initial,stat(dir)))throw unreadable();
       const names=entries.map(entry=>entry.toString('utf8'));
-      if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return false;
-      for(const name of names.sort()) {
+      if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return null;
+      return names.filter(name=>{
+        if(!runtimeAware||relative||!asRuntimeSidecars.has(name))return true;
+        const sidecar=stat(path.join(dir,name));
+        if(sidecar&&(!sidecar.isFile()||sidecar.uid!==owner||sidecar.nlink!==1n))throw unreadable();
+        return false;
+      }).sort();
+    };
+    let rootNames;
+    function cover(dir, relative, initial) {
+      const dirCompare=relative?sameStat:rootCompare;
+      record('directory',relative,String(initial.mode&0o7777n),...(runtimeAware?[String(initial.dev),String(initial.ino)]:[]));
+      seen.push([dir,initial,dirCompare]);
+      const names=namesOf(dir,relative);
+      if(!dirCompare(initial,stat(dir)))throw unreadable();
+      if(!names)return false;
+      if(!relative)rootNames=names;
+      for(const name of names) {
         const file=path.join(dir,name), rel=relative?relative+'/'+name:name, expected=stat(file);
         if(!expected)throw unreadable();
         if(expected.uid!==owner)return false;
@@ -76,17 +105,22 @@ export function recoveryConfigGeneration(config, key) {
         }
         if(!expected.isFile()||expected.nlink!==1n)return false;
         if(relative&&name!=='hosts.yml'&&!byteBoundConfig.has(rel))return false;
-        seen.push([file,expected]);
         const mode=String(expected.mode&0o7777n), size=String(expected.size);
+        if(runtimeAware&&!relative&&asRuntimeMains.has(name)) {
+          seen.push([file,expected,sameIdentity]);
+          record('as-runtime',rel,mode,String(expected.dev),String(expected.ino));
+          continue;
+        }
+        seen.push([file,expected,sameStat]);
         if(!byteBoundConfig.has(rel)) {
-          record('identity',rel,size,mode,...[expected.dev,expected.ino,expected.ctimeNs,expected.mtimeNs].map(String));
+          record('identity',rel,size,mode,...identityFields(expected));
           continue;
         }
         const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW);
         try {
           const before=fs.fstatSync(fd,{bigint:true});
-          if(!sameStat(before,expected)||!sameStat(initial,stat(dir))||!sameStat(root,stat(config)))throw unreadable();
-          record('content',rel,size,mode);
+          if(!sameStat(before,expected)||!dirCompare(initial,stat(dir))||!rootCompare(root,stat(config)))throw unreadable();
+          record('content',rel,size,mode,...(runtimeAware?identityFields(expected):[]));
           let count=0n;
           for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
           if(count!==before.size||!sameStat(before,fs.fstatSync(fd,{bigint:true})))throw unreadable();
@@ -95,6 +129,9 @@ export function recoveryConfigGeneration(config, key) {
       return true;
     }
     if(!cover(config,'',root))return null;
+    // Re-enumerate covered names: only SQLite's own companions may appear or
+    // disappear without invalidating the root inventory during the proof.
+    if(runtimeAware&&JSON.stringify(rootNames)!==JSON.stringify(namesOf(config,'')))throw unreadable();
     if(!stable())throw unreadable();
     return hash.digest('hex');
   } catch { throw unreadable(); }

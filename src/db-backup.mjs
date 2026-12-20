@@ -15,7 +15,7 @@ import { checkRestore, checkAdmissionSnapshot, defaultWitnessRoot, historyState,
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
-import { RECOVERY_CONFIG_MANIFEST_VERSION, legacyRecoveryConfigGeneration, recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
+import { RECOVERY_CONFIG_MANIFEST_VERSION, supportedRecoveryConfigManifest, legacyRecoveryConfigGeneration, recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
 
 const MANUAL_SUFFIX = /\.(?:update-)?backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -325,9 +325,9 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
         return;
       }
       if(!configRoot)return;
-      if(header?.config_manifest_version!==RECOVERY_CONFIG_MANIFEST_VERSION||!header.config_generation
+      if(!supportedRecoveryConfigManifest(header?.config_manifest_version)||!header.config_generation
         ||header.issuer_generation!==issuerGeneration(configRoot)
-        ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)))!==header.config_generation)
+        ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)),header.config_manifest_version)!==header.config_generation)
         throw fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
       return verifyRecoveryArtifacts(stage.staged,dbFile,{admissionAt:verifyAdmissionSnapshot?now:null});
     };
