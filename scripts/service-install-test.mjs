@@ -675,7 +675,7 @@ console.log('service installer: PASS');
 
 test('default pointer uses pre-install usability and preserves a newer writer', async t => {
   const { homePointerPath, readDefaultHome, recordDefaultHome } = await import('../src/default-home.mjs');
-  const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-home-pointer-install-'));
+  const scratchRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-home-pointer-install-')));
   t.after(() => fs.rmSync(scratchRoot, { recursive: true, force: true }));
   const testEnv = { ...process.env, HOME: scratchRoot, XDG_CONFIG_HOME: path.join(scratchRoot, '.config') };
   delete testEnv.DALAN_HOME;
