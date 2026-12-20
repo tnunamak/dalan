@@ -69,6 +69,7 @@ for (const phase of ['committed','switched']) for (const interruption of ['decis
     fs.symlinkSync(newRepo,current);
     fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.local':false,'.config':false})));
     fs.writeFileSync(journal,JSON.stringify({home,phase,snapshot,oldRepo,oldVersion:'1.0.0',unitFile:null,
+      fence_release:'1.0.1',
       oldReceipt:{home,schema_version:1,unit:'fixture',platform:'darwin'},oldCatalogs:{}}),{mode:0o600});
     let reached=false,unlinked=false;
     const rm=fs.rmSync, sync=fs.fsyncSync, saveWitness=process.env.DALAN_WITNESS_DIR;
@@ -96,7 +97,19 @@ for (const phase of ['committed','switched']) for (const interruption of ['decis
         }
         return sync(fd);
       };
-      assert.throws(()=>recoverService({home}),/fixture stop immediately after/);
+      if (phase === 'committed' && interruption === 'decision') {
+        const warnings=[];
+        const first=await serviceMain(['recover','--home',home,'--quiet'],{err:message=>warnings.push(message)});
+        assert.equal(first.outcome,'recovered');
+        assert.match(first.cleanup_warning,/fallback cleanup.*later start/i);
+        assert.deepEqual(warnings,[first.cleanup_warning]);
+        assert.equal(fs.existsSync(backup),true);
+        assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).cleanup_confirmed,true);
+        checkUpdateFence({home,version:'1.0.1'});
+        assert.throws(()=>checkUpdateFence({home,version:'1.0.0'}),/update_fence_mismatch/);
+      } else {
+        assert.throws(()=>recoverService({home}),/fixture stop immediately after/);
+      }
     } finally {
       fs.rmSync=rm;
       fs.fsyncSync=sync;

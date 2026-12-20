@@ -11,7 +11,7 @@ import { updateService, serviceStatus, recoverService, snapshotMarker, replaceTr
 import * as updateModule from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
-import { serviceRestartCommand } from '../src/service.mjs';
+import { serviceMain, serviceRestartCommand } from '../src/service.mjs';
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-')));
 const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
@@ -149,7 +149,7 @@ async function testCommittedRecoveryCleanupFailure() {
     fs.writeFileSync(marker, JSON.stringify({ ...journal, phase: 'committed' }));
     return { candidate, marker, backup: path.join(f.home, 'update-backup') };
   };
-  for (const automatic of [false, true]) {
+  for (const mode of ['manual', 'update', 'managed-start']) {
     const f = fixture();
     const { candidate, marker, backup } = arm(f);
     const originalRm = fs.rmSync;
@@ -160,16 +160,25 @@ async function testCommittedRecoveryCleanupFailure() {
     // The cleanup decision is journaled before the fallback is removed. A failed removal is
     // surfaced, keeps the confirmed journal, and never rolls back the selected release.
     try {
-      await assert.rejects(async () => automatic
-        ? await updateService({ home: f.home }, f.seams)
-        : recoverService({ home: f.home }), /fixture cleanup detail/);
+      if (mode === 'managed-start') {
+        const warnings = [];
+        const result = await serviceMain(['recover', '--home', f.home, '--quiet'], {err: message => warnings.push(message)});
+        assert.equal(result.outcome, 'recovered', 'the managed pre-start condition must admit the selected release');
+        assert.match(result.cleanup_warning, /fallback cleanup.*later start/i);
+        assert.deepEqual(warnings, [result.cleanup_warning]);
+        assert.doesNotMatch(warnings[0], /fixture cleanup detail/);
+      } else {
+        await assert.rejects(async () => mode === 'update'
+          ? await updateService({ home: f.home }, f.seams)
+          : recoverService({ home: f.home }), /fixture cleanup detail/);
+      }
       assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).cleanup_confirmed, true);
       assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
       assert.equal(fs.existsSync(backup), true);
       assert.deepEqual(f.events, []);
     } finally { fs.rmSync = originalRm; }
     // The next start finishes the cleanup without restoring anything.
-    assert.equal(recoverService({ home: f.home }).outcome, 'recovered');
+    assert.equal(recoverService({ home: f.home, automatic: mode === 'managed-start' }).outcome, 'recovered');
     assert.equal(fs.existsSync(marker), false);
     assert.equal(fs.existsSync(backup), false);
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
@@ -225,7 +234,6 @@ function testReplaceTree() {
 
 try {
   testReplaceTree();
-  await testCommittedRecoveryCleanupFailure();
   {
     const f = fixture(), file = path.join(f.home, 'update-result.json');
     const status = () => serviceStatus({ home: f.home }).last_result;
@@ -665,6 +673,8 @@ try {
     assert.ok(fs.existsSync(legacyRepo), 'the original package stays until a later update succeeds');
   }
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+
+test('committed recovery warns and admits managed start while snapshot removal is deferred', testCommittedRecoveryCleanupFailure);
 
 // A candidate's elapsed startup budget must not depend on time of day.
 async function candidateClockAdjustment(phase) {

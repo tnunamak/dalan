@@ -822,13 +822,20 @@ function restoreFiles(home, tx) {
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
   return preserveRollbackConfig(home,tx,displacedConfig,witness);
 }
-function discardJournal(home, tx) {
+function discardJournal(home, tx, { warnOnFallbackRemoval = false } = {}) {
   const journal = path.join(home, 'update-transaction.json');
   // Commit the decision before destroying its fallback. A restart with this
   // journal may finish cleanup, but must never replay a restore from the
   // partially removed snapshot. Only call after the selected state is safe.
   if (!tx.cleanup_confirmed) atomic(journal, JSON.stringify({ ...tx, cleanup_confirmed: true }));
-  fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
+  try {
+    fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
+  } catch (error) {
+    if (!warnOnFallbackRemoval) throw error;
+    // Only a managed start of the committed release can defer removal. The
+    // journal is already confirmed; leave it for the next start, not rollback.
+    return 'Committed update fallback cleanup did not finish. The selected release can start; a later start will retry cleanup.';
+  }
   const dir=fs.openSync(home,'r');
   try {
     fs.fsyncSync(dir); // The fallback must stay gone before the journal can disappear.
@@ -857,8 +864,9 @@ function archiveQualifiedUpdateFallback(home,tx,retainExtra,options={}) {
   });
 }
 
-function restoreFromJournal(home, tx) {
-  if (tx.cleanup_confirmed) { discardJournal(home, tx); return null; }
+function restoreFromJournal(home, tx, { automatic = false } = {}) {
+  const cleanup = { warnOnFallbackRemoval: automatic && tx.phase === 'committed' };
+  if (tx.cleanup_confirmed) return discardJournal(home, tx, cleanup) ?? null;
   if(tx.rollback_retention) {
     const notice=finishRollbackConfigRetention(home,tx);
     discardJournal(home,tx);
@@ -874,8 +882,7 @@ function restoreFromJournal(home, tx) {
       const kept=archiveCommittedUpdateFallback(home);
       return kept?'Retention was not confirmed; transaction fallback kept at '+kept:null;
     }
-    discardJournal(home, tx);
-    return null;
+    return discardJournal(home, tx, cleanup) ?? null;
   }
   if (tx.phase === 'switched') {
     validateSnapshot(tx);
@@ -911,7 +918,7 @@ export function recoverService({ home, automatic = false }) {
     }
     const journal=readJournal(home);
     if (!journal) return { outcome:'nothing_pending' };
-    const warning = restoreFromJournal(home, journal.tx);
+    const warning = restoreFromJournal(home, journal.tx, { automatic });
     if (warning?.forward) return { outcome: 'rolled_forward', code: warning.forward.code, message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } catch (error) {
