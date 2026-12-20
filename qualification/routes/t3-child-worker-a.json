@@ -23,7 +23,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:364#9da7ae727b25",
+        "bin/dot-acp-agent.mjs:360#9da7ae727b25",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -33,7 +33,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1422#985045f1c057",
+        "bin/dot-acp-agent.mjs:1398#985045f1c057",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -43,7 +43,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:794#56282e4cce61",
+        "bin/dot-acp-agent.mjs:785#56282e4cce61",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -53,7 +53,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1008#3f55e4a05d29",
+        "bin/dot-acp-agent.mjs:990#3f55e4a05d29",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -63,7 +63,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1468#eedd9bd5413d",
+        "bin/dot-acp-agent.mjs:1444#c04d1fa52ccb",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -73,7 +73,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1095#e863f6c78c8f",
+        "bin/dot-acp-agent.mjs:1074#e863f6c78c8f",
         "scripts/acp-e2e.mjs"
       ]
     }
@@ -102,7 +102,7 @@
   "limits": [
     "Qualified by the 2026-12-18 live wave on 0.9.90 candidate facade on bridge 0.9.89 (commit 5576cb05) with worker A as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs at that commit. Any edit to the facade changes the hash, so the qualification covers only the facade at that commit; a changed facade reads unqualified (src/caller-route-status.mjs) until a new live wave records it.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
-    "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:1000-1009#0431bddf2ed6)."
+    "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:982-991#ea3065318af9)."
   ],
   "route": {
     "route_id": "t3-child-worker-a",
