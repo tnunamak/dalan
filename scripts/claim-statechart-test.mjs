@@ -13,7 +13,8 @@ test('ordinary fenced drops retry below the limit and end visibly across restart
   for(let n=1;n<=3;n++){
     const grant=f.claim(id,`run-${n}`,`acq-${n}`);
     assert.equal(grant.epoch,n);
-    const ended=f.store.abandon(id,{actor:'operator',reason:`fixture drop ${n}`});
+    f.clock(11); // The fixture's claim lease is 10ms.
+    const ended=f.store.abandon(id,{actor:'system',reason:'lease_expired'});
     assert.equal(ended.status,n<3?'queued':'finished');
     if(n===1)f.restart();
   }
@@ -22,7 +23,7 @@ test('ordinary fenced drops retry below the limit and end visibly across restart
   assert.equal(s.reports.length,1);
   assert.equal(s.reports[0].outcome,'failed');
   assert.match(s.reports[0].summary,/3 fenced claim drops/);
-  for(let n=1;n<=3;n++)assert.match(s.reports[0].result,new RegExp(`Epoch ${n}: .*fixture drop ${n}`));
+  for(let n=1;n<=3;n++)assert.match(s.reports[0].result,new RegExp(`Epoch ${n}: lease_expired`));
   assert.ok(!f.store.listPending('dot',{withMessages:false}).some(row=>row.request_id===id));
   assert.equal(f.store.leaseRecoveryStatus().by_worker.dot.fenced_claim_drops_7d,3);
 });
