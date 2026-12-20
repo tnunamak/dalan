@@ -289,7 +289,10 @@ try {
   const preview = (...args) => run('materialize', RID, '--dry-run', '--json', ...args);
   const ungranted = await preview();
   assert.equal(ungranted.code, 0, ungranted.stderr);
-  assert.equal(JSON.parse(ungranted.stdout).decision.push, false);
+  const ungrantedPlan=JSON.parse(ungranted.stdout);
+  assert.equal(ungrantedPlan.decision.push,false);
+  assert.equal(ungrantedPlan.dry_run,true);
+  assert.equal(ungrantedPlan.published,false);
   for (const key of ['org:EXAMPLE-OWNER', 'repo:example-owner/EXAMPLE-REPO', 'repo:example-owner/other-repo', 'org:example-owne']) {
     grantFile(JSON.stringify({grant:[key],policy_revision: 'fixture-1', mode: 'standing',draft:true}));
     const trial = await preview();

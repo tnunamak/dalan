@@ -77,6 +77,40 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
+// A durable dispatch fence, separate from the owner's final disposition.
+// Additive tables on the current schema version, installed on every open so
+// a pre-existing database gains the fence without a version step; a schema
+// bump is coordinated at merge (it renumbers SUPPORTED_SCHEMA_VERSION and
+// every hardcoded expectation), and until then an older binary opening this
+// database ignores these tables, so downgrading past a reserved attempt is
+// not a supported way to re-dispatch its verification. Attempt rows are
+// pruned at terminal settlement (see delegated-verification-followup.mjs
+// and settleVerificationWithoutRun), so the frozen binding they carry is
+// retained only while the obligation is open, never past its settlement.
+export function migrateDelegatedVerificationAttempts(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS delegated_verification_attempts (
+      report_id TEXT PRIMARY KEY REFERENCES delegated_results(report_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      operation_id TEXT NOT NULL UNIQUE REFERENCES delegated_result_obligations(operation_id) ON DELETE CASCADE,
+      attempt_id TEXT NOT NULL UNIQUE,
+      binding TEXT NOT NULL CHECK(json_valid(binding)),
+      reserved_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS delegated_verification_attempt_runs (
+      attempt_id TEXT NOT NULL REFERENCES delegated_verification_attempts(attempt_id) ON DELETE CASCADE,
+      check_id TEXT NOT NULL,
+      run_id TEXT NOT NULL UNIQUE,
+      reserved_at TEXT NOT NULL,
+      PRIMARY KEY(attempt_id,check_id)
+    );
+    CREATE TRIGGER IF NOT EXISTS delegated_verification_attempt_immutable
+      BEFORE UPDATE ON delegated_verification_attempts BEGIN SELECT RAISE(ABORT, 'verification_attempt_immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS delegated_verification_run_immutable
+      BEFORE UPDATE ON delegated_verification_attempt_runs BEGIN SELECT RAISE(ABORT, 'verification_run_immutable'); END;
+  `);
+}
+
 // Install on existing stores too. Keep legacy quarantine readable as refusal,
 // and reject only a transition for a notification bound to a result. An
 // unrelated notification type may grow its own state without this projection.
@@ -337,11 +371,38 @@ export function canAcceptBusyFinish(db,{requestId,claimId,checkRunId,diffSha}) {
 export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
   if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
     throw new Error('invalid verification settlement');
-  const receipt=JSON.stringify({state:'not_run',reason,...(reason==='verification_timed_out'?{stop_verified:null}:{})});
+  const details={state:'not_run',reason,...(reason==='verification_timed_out'?{stop_verified:null}:{})};
+  const sameProcessInterruption=reason==='verification_interrupted';
+  if(reason==='verification_timed_out'||reason==='verification_interrupted_unconfirmed'||sameProcessInterruption) {
+    const hasFence=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_verification_attempt_runs'").get();
+    const attempt=hasFence?db.prepare(`SELECT a.attempt_id FROM delegated_verification_attempts a
+      JOIN delegated_result_obligations o ON o.operation_id=a.operation_id
+      WHERE a.request_id=? AND a.report_id=? AND o.request_id=a.request_id AND o.report_id=a.report_id
+        AND o.kind='verification' AND o.state='open'`).get(requestId,reportId):null;
+    if(attempt) {
+      const reserved=db.prepare(`SELECT run_id FROM delegated_verification_attempt_runs
+        WHERE attempt_id=? ORDER BY run_id`).all(attempt.attempt_id);
+      details.dispatch_state=reserved.length?'dispatch_unconfirmed':'not_dispatched';
+      // Reserved IDs are UUIDs; no input paths, definitions, plan or frozen
+      // authority survive. A malformed ID is omitted, but does not prove no dispatch.
+      const safeIds=reserved.map(row=>row.run_id)
+        .filter(id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id));
+      if(safeIds.length) details.run_ids=safeIds;
+    } else if(!sameProcessInterruption) {
+      // A schema-89 legacy/open obligation is not proof that no host work ran.
+      // Without an exact attempt, keep the existing same-process receipt shape.
+      details.dispatch_state='dispatch_not_recorded';
+    }
+  }
+  const receipt=JSON.stringify(details);
   const changed=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
     WHERE request_id=? AND report_id=? AND kind='verification' AND state='open'`)
     .run(disposition,receipt,at,requestId,reportId).changes;
   if(!changed) return false;
+  // Terminal settlement prunes the dispatch fence and its frozen binding;
+  // the obligation receipt above is the retained record.
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_verification_attempts'").get())
+    db.prepare('DELETE FROM delegated_verification_attempts WHERE request_id=? AND report_id=?').run(requestId,reportId);
   if(db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.verification.state','not_run','$.verification.reason',?)
     WHERE request_id=? AND report_id=?`).run(reason,requestId,reportId).changes!==1)
     throw new Error('verification result missing from settlement');
@@ -431,7 +492,7 @@ export function readDelegatedResult(db,receipt) {
   }
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=? AND request_id=?').get(receipt,row.request_id);
   if(fields.candidate?.state==='materialized') {
-    const {materialized_path,...publicCandidate}=fields.candidate;
+    const {materialized_path,changed_path_receipt:_privateCoverageReceipt,...publicCandidate}=fields.candidate;
     fields.candidate=publicCandidate;
   }
   const receiptBody=receipts?JSON.parse(receipts.body):null;

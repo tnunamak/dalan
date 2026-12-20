@@ -139,11 +139,12 @@ function acquisitionRegressions() {
     submit(migrating,'req_legacy');
     const legacyClaim=migrating.claim('req_legacy','stable-worker','sub',6,null,'lark');
     dropEmptyPost54FixtureState(migrating.db);
-    migrating.db.exec('DROP INDEX IF EXISTS claims_acquisition; ALTER TABLE claims DROP COLUMN acquisition_id; PRAGMA user_version=42;');
+    // The v42 trigger text did not name the column; the current one does, so SQLite refuses to drop the column while it exists. Reopening recreates it.
+    migrating.db.exec('DROP TRIGGER IF EXISTS settlement_terminal; DROP INDEX IF EXISTS claims_acquisition; ALTER TABLE claims DROP COLUMN acquisition_id; PRAGMA user_version=42;');
     migrating.settlement.drain();migrating.db.close();
     const migrated=new Store(migratingFile,{workers,now:()=>now});
     try {
-      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,90);
+      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,92);
       assert.equal(migrated.get('req_legacy').claim.activity.acquisition_id,null);
       assert.equal(migrated.get('req_legacy').claim.claim_id,legacyClaim.claim_id);
       assert.equal(migrated.progress('req_legacy',legacyClaim.claim_id,'still valid','sub',false,'lark').recorded,true);
@@ -160,7 +161,7 @@ function acquisitionRegressions() {
 // Exercise the advertised schema and the MCP dispatch path, using a throwaway bridge only.
 async function mcpAcquisitions() {
   const serverHome=path.join(home,'mcp'), data=path.join(serverHome,'.local/share/dot-bridge');
-  fs.mkdirSync(data,{recursive:true});
+  fs.mkdirSync(data,{recursive:true,mode:0o700});
   const store=new Store(path.join(data,'bridge.db'));
   // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the fresh job is submitted first so claiming it takes the head while the keyed job waits.
   const freshId='req_00000000-0000-4000-8000-000000000002';
@@ -212,7 +213,9 @@ async function mcpAcquisitions() {
     const retry=await claim('a'); assert.equal(retry.error,false); assert.equal(JSON.parse(retry.value).claim_id,current.claim_id);
     const read=await call('get',{request_id:'req_00000000-0000-4000-8000-000000000001'});
     assert.equal(read.error,false,read.value);
-    assert.equal(Object.hasOwn(JSON.parse(read.value).claim.activity,'acquisition_id'),false,'worker get shows the activity acquisition_id');
+    // After a rotation a request-only worker get is status-only: it carries no claim or activity at all.
+    assert.equal(JSON.parse(read.value).claim,undefined,'worker get shows a claim');
+    assert.equal(read.value.includes('acquisition_id'),false,'worker get shows the activity acquisition_id');
     assert.equal(store.get('req_00000000-0000-4000-8000-000000000001').claim.activity.acquisition_id,'a');
     pass('MCP: acquisition schema, validation, busy errors, retry and activity survive dispatch');
   } finally {

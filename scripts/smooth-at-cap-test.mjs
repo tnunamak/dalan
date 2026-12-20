@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Hosted workers at their lane cap: silence expiry (worker_claim_silence_ms), fair requeue (fair_requeue), the repeat-expiry stop
-// (max_claim_expiries_per_job), the retired adaptive_lanes refusal and the logged request path of a failed file read. Store level, injected clock.
+// (max_claim_expiries_per_job), the retired adaptive_lanes refusal and the diagnostic class of a failed file read. Store level, injected clock.
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {mkdtempSync,writeFileSync,chmodSync,rmSync} from 'node:fs';
@@ -271,7 +271,7 @@ try {
     pass('a throwing after-commit effect is contained');
   }
 
-  // E. The requested path is logged, never returned.
+  // E. The failed-request path remains private.
   {
     const entries=[];
     const run=(tool,args,text,isError=true)=>{
@@ -283,14 +283,13 @@ try {
       return entries.at(-1);
     };
     const args={request_id:'request-12345678',claim_id:'claim_x',path:'src/missing/file.mjs'};
-    assert.equal(run('read_file',args,'file not found').requested_path,'src/missing/file.mjs');
-    assert.equal(run('list_files',{...args,path:'../etc'},'path outside scope_paths: ../etc').requested_path,'../etc');
-    assert.equal(run('read_file',args,'something else broke').requested_path,undefined,'only the two path errors log the path');
-    assert.equal(run('read_file',args,'file contents',false).requested_path,undefined,'a successful read logs no path');
-    assert.equal(run('get',args,'file not found').requested_path,undefined,'other tools never log a path');
-    const secret='ghp_'+'Q'.repeat(36);
-    assert.doesNotMatch(String(run('read_file',{...args,path:`dir/${secret}`},'file not found').requested_path),/ghp_/,'a credential-shaped path is redacted');
-    pass('read_file and list_files path errors log the requested path in the request log only');
+    assert.equal(run('read_file',args,'file not found').tool_error_class,'file_not_found');
+    assert.equal(run('list_files',{...args,path:'../etc'},'path outside scope_paths: ../etc').tool_error_class,'path_outside_scope');
+    assert.equal(run('read_file',args,'something else broke').tool_error_class,'tool_failed');
+    assert.equal(run('read_file',args,'file contents',false).tool_error_class,null);
+    assert.equal(run('get',args,'file not found').tool_error_class,'tool_failed');
+    assert.doesNotMatch(JSON.stringify(entries),/src\/missing|\.\.\/etc|file contents|something else broke/);
+    pass('read and list errors log an actionable class without the requested path or response');
   }
 } finally {
   for(const s of stores) { try { s.db.close(); } catch {} }

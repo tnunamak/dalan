@@ -117,7 +117,7 @@ try {
   const rawId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
   const beforeRaw=fetchCount();
   const raw=await adminSubmit(rawId,'alpha','acme/secret');
-  assert.ok([400,409].includes(raw.status),JSON.stringify(raw.body));assert.match(raw.body.error,/not allowed for worker "alpha"|confirmation_required: .*standing scope \(repo\)/);
+  assert.ok([400,409].includes(raw.status),JSON.stringify(raw.body));assert.match(raw.body.error,/not allowed for worker "alpha"|^The exact preview needs owner confirmation\.$/);
   assert.equal(fetchCount(),beforeRaw,'raw HTTP admission called git fetch');assert.equal(assignmentCount(rawId),0,'raw HTTP admission created an assignment');
 
   const betaId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
@@ -203,8 +203,10 @@ try {
   fs.renameSync(heldMirror,scopedMirror('alpha'));
   const revokedWithSource=await rpc('alpha','get',{request_id:metadataId});
   assert.equal(revokedWithSource.ok,true,JSON.stringify(revokedWithSource));
-  assert.deepEqual(revokedWithSource.value.available_checks,[]);
-  assert.equal(revokedWithSource.value.available_checks_error,'repository_policy_denied');
+  // A queued job is read status-only (r092-response-projections): no check metadata is loaded for it at all, which holds a fortiori
+  // when repository access was revoked.
+  assert.equal(revokedWithSource.value.available_checks,undefined);
+  assert.equal(revokedWithSource.value.report,null);
   const retainedGet=await rpc('alpha','get',{request_id:liveMetadataId});
   assert.equal(retainedGet.ok,true,JSON.stringify(retainedGet));assert.ok(retainedGet.value.available_checks.includes('review_marker'),'revocation blocked metadata for the existing live grant');
   assert.equal(fs.existsSync(scopedMirror('dot')),false,'retained grant prepared a foreign worker cache');

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import * as workspace from '../src/workspace.mjs';
 import { Store, UNCERTAIN_DELIVERY_MAX_AGE_MS } from '../src/store.mjs';
 
 const payload=id=>({schema_version:1,request_id:id,brief:'delivery fence fixture',inputs:[],expected_output:'result',execution_scope:'read-only'});
@@ -148,3 +151,63 @@ for(const state of ['uncertain','uncertain_terminal']) {
     console.log(`PASS ${state} delivery of an unknown notice is never re-sent, re-woken or moved to another route`);
   } finally {s.db.close();}
 }
+
+const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+const reconcile=new Function('store','destinations','withReconcileLock',
+  // The extracted reconcile path consults the T3 dry-run switch; this fixture is a live (not dry-run) delivery.
+  'const t3DeliveryDryRun=()=>false;\n'+server.slice(server.indexOf('const reconciliationFence='),server.indexOf('async function reconcileTick()'))+'\nreturn reconcileRequest;');
+const barrier=()=>{let done;return {promise:new Promise(r=>{done=r;}),done};};
+
+test('manual reconcile only confirms after the real Store CAS accepts the observed row',async t=>{
+  const {store,submit}=fixture();
+  t.after(()=>store.db.close());
+  submit('awaited_manual_reconcile');
+  const notice=unknown(store,'awaited_manual_reconcile');
+  const entered=barrier(),release=barrier();
+  const run=reconcile(store,{for:async()=>({reconcile:async()=>{entered.done();await release.promise;return {state:'confirmed',reason:'proof for the observed attempt'};}})},fn=>fn());
+  const pending=run('awaited_manual_reconcile');
+  await entered.promise;
+  store.db.prepare('UPDATE notifications SET attempt_id=? WHERE id=?').run('successor',notice);
+  release.done();
+  assert.deepEqual(await pending,[{id:notice,state:'superseded',reason:'delivery changed before the observation was recorded'}]);
+  assert.deepEqual({...store.db.prepare('SELECT state,last_reconciled_at FROM notifications WHERE id=?').get(notice)},{state:'uncertain',last_reconciled_at:null});
+  assert.deepEqual(await run('awaited_manual_reconcile'),[{id:notice,state:'confirmed',reason:'proof for the observed attempt'}]);
+  assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(notice).state,'delivered');
+});
+
+test('a worker check revalidates claim, granting connection and operation after a fake phase barrier',async()=>{
+  let epoch=3,connection='paired',operation=true;
+  const row={status:'claimed',execution:'host',assignment:{execution_scope:'implementation'}};
+  const store={get:()=>row,assignmentMetadata:()=>row,assertClaim(id,claim,subject,worker,options) {
+    assert.deepEqual([id,claim,subject,worker],['job','claim','person','worker']);
+    if(options!==undefined)assert.deepEqual(options,{revive:false});
+    return {epoch,connection_id:'paired',worker};
+  },assertMutationConnection(id,claim,idOfCaller,options) {
+    assert.deepEqual([id,idOfCaller,options],['job','paired',{observeRevocation:false}]);
+    if(claim.connection_id!==idOfCaller||connection!==idOfCaller) throw new Error('connection not live');
+  }};
+  const expected={requestId:'job',claimId:'claim',subject:'person',worker:'worker',epoch:3,connectionId:'paired',
+    authorizeOperation:()=>{if(!operation)throw new Error('operation refused');}};
+  // The baseline had the same boundary inlined; evaluate only that guard,
+  // not the workspace, checker, host service, or any process launch.
+  const legacyGuard=()=>{
+    const text=readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+    const start=text.indexOf('      const assertCurrentAuthority=()=>{');
+    const end=text.indexOf('\n      };',start);
+    assert.ok(start>=0&&end>start);
+    return new Function('requestId','claimId','subject','worker','claim',
+      text.slice(start,end+9)+'\nreturn assertCurrentAuthority();')
+      .call({store},expected.requestId,expected.claimId,expected.subject,expected.worker,{epoch:expected.epoch});
+  };
+  const check=()=>typeof workspace.assertHostCheckAuthority==='function'
+    ?workspace.assertHostCheckAuthority(store,expected):legacyGuard();
+  const phase=async gate=>{check();await gate.promise;check();return 'launch';};
+  const gate=barrier(), pending=phase(gate);
+  connection=null;gate.done();
+  await assert.rejects(pending,/connection not live/);
+  connection='paired'; operation=false;assert.throws(check,/operation refused/);
+  operation=true; epoch++; assert.throws(check,/workspace|claim/i);
+  epoch=3;assert.equal(check(),row);
+  connection=null;
+  assert.equal(workspace.assertHostCheckAuthority(store,{...expected,connectionId:undefined,authorizeOperation:undefined}),row,'internal owner route requires no worker connection');
+});

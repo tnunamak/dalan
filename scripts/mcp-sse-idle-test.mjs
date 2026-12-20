@@ -134,7 +134,7 @@ await new Promise((resolve, reject) => {
   }
   check();
 });
-process.stdout.write(JSON.stringify({ok:true,data:{thread:{id:'thread_delayed',status:'active',latestRun:{runId:'run_delayed'}},args:process.argv.slice(2)}}));
+process.stdout.write(JSON.stringify({ok:true,data:{runtime:{environmentId:'fake-environment'},thread:{id:'thread_delayed',status:'active',latestRun:{runId:'run_delayed'}},args:process.argv.slice(2)}}));
 `, { mode: 0o755 });
 
   // Preserve the heartbeat/idle-policy ratio. The fake tool waits for observed frames, not elapsed host time.
@@ -173,8 +173,14 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
 
   // Scale only the server heartbeat. The proxy cuts a stream after 120 scaled seconds.
   const home = path.join(root, 'trial-home'); fs.mkdirSync(home, { recursive: true });
+  // The bridge asks the local T3 for its environment id before any granted read, so the fixture answers that descriptor.
+  const t3Descriptor = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ orchestrationProtocolVersion: 2, serverVersion: '0.0.0-fixture', environmentId: 'fake-environment' })); });
+  await new Promise(resolve => t3Descriptor.listen(0, '127.0.0.1', resolve));
+  t3Descriptor.unref();
+  fs.mkdirSync(path.join(home, '.t3/userdata'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.t3/userdata/server-runtime.json'), JSON.stringify({ version: 1, origin: `http://127.0.0.1:${t3Descriptor.address().port}`, serverVersion: '0.0.0-fixture' }));
   const env = { ...process.env, HOME: home, PATH: `${delayBin}${path.delimiter}${process.env.PATH}`, NODE_ENV: 'test', NODE_OPTIONS: nodeOptions,
-    DALAN_DEV_ALLOW_UNAUTHENTICATED: '1', DALAN_ENABLE_T3_TOOLS: '1', DALAN_LEGACY_PROFILE: '1', DALAN_T3CODE_BIN: fakeT3, T3CODE_HOME: path.join(home, '.t3-unused'),
+    DALAN_DEV_ALLOW_UNAUTHENTICATED: '1', DALAN_ENABLE_T3_TOOLS: '1', DALAN_LEGACY_PROFILE: '1', DALAN_T3CODE_BIN: fakeT3, T3CODE_HOME: path.join(home, '.t3'),
     DALAN_TRIAL_SSE: process.env.MCP_SSE_TEST_DISABLE === '1' ? '0' : '1' };
   const inline = "import {main} from './src/server.mjs'; await main({loopbackOnly:true});";
   const { port } = await reservedPort({ start: async candidate => {
@@ -267,7 +273,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
 
   const scopedStore=new Store(defaultPath(home, '.local/share/dot-bridge/bridge.db'));
   const scopedJob={schema_version:1,request_id:'req_sse_scope',brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};
-  scopedStore.submit(scopedJob,'thread_delayed',null,'owner');
+  scopedStore.submit(scopedJob,'thread_delayed','fake-environment','owner');
   scopedStore.claim(scopedJob.request_id,'fixture','local-principal',6,null,'dot');scopedStore.db.close();
   const catalog = await request({ port, pathname: `/${secret}/mcp`, headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'catalog-1', method: 'tools/list' }) });

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import {EventEmitter} from 'node:events';
+import {syncBuiltinESMExports} from 'node:module';
 import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import {workArtifactProjection,bindWorkArtifact} from '../src/scoped-artifact-projection.mjs';
-import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
+import {callTool,createRequesterWorkRoute,handleFrame,RESULT_CAP_BYTES} from '../src/mcp-stdio.mjs';
 
 const handle='sg_'+'h'.repeat(43), work='fixture_artifact_job', art='art_fixture_sealed';
 const bytes=Buffer.from('B7-PARITY-1545\n'),sha256=createHash('sha256').update(bytes).digest('hex');
@@ -151,4 +154,69 @@ test('the original owner may not label another continuing handle as the requeste
   assert.equal(r.structuredContent.code,'work_artifact_unavailable');
   assert.ok(!r.content.some(x=>x.type==='resource'));
   assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1']);
+});
+
+test('a capped inbox keeps a working continuation and marks nothing read',async()=>{
+  const original=childProcess.spawn, calls=[];
+  const row=i=>({request_id:'fixture-'+i,group:'finished_unread',summary:'音'.repeat(140)});
+  const rows=Array.from({length:180},(_,i)=>row(i));
+  const window={scope:'all',total:rows.length,items:rows,
+    older_unread_continuation:{checked:false,next:'dalan inbox --all --since all'},
+    unknown:Array.from({length:60},(_,i)=>'fixture-metadata-'+i+'音'.repeat(140))};
+  let payload=window, exitCode=1;
+  childProcess.spawn=(_node,argv)=>{
+    calls.push(argv.slice(1));
+    const child=new EventEmitter();
+    child.stdout=new EventEmitter();child.stderr=new EventEmitter();child.stdin=new EventEmitter();
+    child.stdin.end=()=>queueMicrotask(()=>{
+      child.stdout.emit('data',JSON.stringify(payload));
+      child.emit('close',exitCode,null);
+    });
+    return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.ok(Buffer.byteLength(JSON.stringify(window))>RESULT_CAP_BYTES);
+    const large=await callTool('dalan_inbox',{since:'7d'});
+    const value=large.structuredContent;
+    assert.ok(value?.older_unread_continuation,'the only way to find old items is kept');
+    assert.equal(value.older_unread_continuation.checked,false);
+    assert.equal(value.older_unread_continuation.next,'dalan inbox --all --since all');
+    assert.equal(value.inbox_truncated,true);
+    assert.ok(value.items.length>0&&value.items.length<rows.length);
+    assert.equal(value.omitted_items,rows.length-value.items.length);
+    assert.deepEqual(value.items.map(x=>x.request_id),rows.slice(0,value.items.length).map(x=>x.request_id));
+    assert.equal(Object.hasOwn(value,'unknown'),false);
+    assert.ok(Buffer.byteLength(large.content[0].text)<=RESULT_CAP_BYTES);
+    assert.deepEqual(JSON.parse(large.content[0].text),value);
+    payload={...window,items:[{...row(0),summary:'音'.repeat(14000)}],total:1};
+    const empty=(await callTool('dalan_inbox',{since:'7d'})).structuredContent;
+    assert.equal(empty.older_unread_continuation.checked,false);
+    assert.deepEqual(empty.items,[]);
+    assert.equal(empty.omitted_items,1);
+    exitCode=0;
+    payload={scope:'all',total:1,items:[row(1)],older_unread_continuation:window.older_unread_continuation};
+    assert.deepEqual((await callTool('dalan_inbox',{since:'7d'})).structuredContent,payload);
+    payload={scope:'all',total:1,items:[row(1)]};
+    assert.deepEqual((await callTool('dalan_inbox',{since:'all'})).structuredContent,payload);
+    payload={scope:'all',total:rows.length,items:rows};
+    assert.ok(Buffer.byteLength(JSON.stringify(payload))>RESULT_CAP_BYTES);
+    const allTime=await callTool('dalan_inbox',{since:'all'}), allValue=allTime.structuredContent;
+    assert.equal(allValue.scope,'all');
+    assert.equal(allValue.total,rows.length);
+    assert.equal(allValue.inbox_truncated,true);
+    assert.ok(allValue.items.length>0&&allValue.items.length<rows.length);
+    assert.equal(allValue.omitted_items,rows.length-allValue.items.length);
+    assert.deepEqual(allValue.items.map(x=>x.request_id),rows.slice(0,allValue.items.length).map(x=>x.request_id));
+    assert.equal(allValue.inbox_continuation.next,'dalan inbox --all --since all --json');
+    assert.match(allValue.inbox_continuation.note,/Nothing was marked read/);
+    assert.equal(Object.hasOwn(allValue,'older_unread_continuation'),false);
+    assert.ok(Buffer.byteLength(allTime.content[0].text)<=RESULT_CAP_BYTES);
+    assert.deepEqual(JSON.parse(allTime.content[0].text),allValue);
+    assert.deepEqual(calls,[
+      ['inbox','--all','--since','7d','--json'],['inbox','--all','--since','7d','--json'],
+      ['inbox','--all','--since','7d','--json'],['inbox','--all','--since','all','--json'],
+      ['inbox','--all','--since','all','--json'],
+    ]);
+  } finally {childProcess.spawn=original;syncBuiltinESMExports();}
 });

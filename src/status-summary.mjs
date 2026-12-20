@@ -107,6 +107,10 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(value==='undeclared'?value:JSON.stringify(value))}`);
     lines.push(`Worker ${terminalSafeLine(name)} destination declarations (not verified): ${details.join(' · ')}`);
   }
+  for(const [name,warnings] of Object.entries(status?.worker_data_flow_warnings??{})) {
+    if(Array.isArray(warnings)) for(const warning of warnings)
+      if(typeof warning==='string') lines.push(`Worker ${terminalSafeLine(name)} data flow: ${terminalSafeLine(warning)}`);
+  }
   // How each worker is woken, as the owner declared it and as the bridge saw it. Manual and unknown are never called unattended.
   for (const [name, w] of byWorker) {
     const mode = w.wake_mode;

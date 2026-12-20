@@ -1,0 +1,4 @@
+none exit=0 status=ok property=- distinct=1040 generated=1808 trace=0
+GiveLegacyEffectNewKey exit=12 status=invariant property=LegacyKeyStable distinct=113 generated=113 trace=4
+DropUnresolvedLegacyAttention exit=12 status=invariant property=PendingAttentionRetained distinct=113 generated=113 trace=4
+AckBlocksReleasedWorker exit=12 status=invariant property=ReleasedCreditIndependent distinct=114 generated=114 trace=4

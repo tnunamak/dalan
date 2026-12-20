@@ -37,12 +37,12 @@ try {
     raw.exec(`PRAGMA foreign_keys=OFF; BEGIN;
       CREATE TABLE claims_v19 (request_id TEXT PRIMARY KEY REFERENCES assignments(request_id), claimant TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, claimed_at TEXT NOT NULL, subject TEXT NOT NULL DEFAULT 'local-principal', last_progress_at TEXT, last_claim_activity_at TEXT, last_seen_note_seq INTEGER NOT NULL DEFAULT 0);
       INSERT INTO claims_v19 SELECT request_id,claimant,claim_id,claimed_at,subject,last_progress_at,last_claim_activity_at,last_seen_note_seq FROM claims;
-      DROP TABLE claims; ALTER TABLE claims_v19 RENAME TO claims; PRAGMA user_version=19; COMMIT;`);
+      DROP TRIGGER IF EXISTS settlement_terminal; DROP TABLE claims; ALTER TABLE claims_v19 RENAME TO claims; PRAGMA user_version=19; COMMIT;`);
     assert.deepEqual(raw.prepare("SELECT name FROM pragma_table_info('claims') WHERE name IN ('epoch','state','abandoned_at','abandon_reason')").all(),[],'fixture is not a v19 claims table');
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,90);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,92);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -58,7 +58,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid after its accepted progress');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,90);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,92);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 

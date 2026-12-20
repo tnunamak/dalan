@@ -133,6 +133,8 @@ if (!process.argv.includes('--continuing-fixture-only')) await checkNativeTaskFa
 if(process.argv.includes('--continuing-fixture-only')) {
   const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
   const bridgeCalls=[], postCalls=[], ownerJobs=new Map(), fingerprints=new Map();
+  const answerReceiptsDir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-mcp-work-answer-'));
+  process.once('exit',()=>fs.rmSync(answerReceiptsDir,{recursive:true,force:true}));
   let completionCalls=0;
   let legacy=false, offer=true, native=false, verifyOffer=true;
   const credential=()=> 'fixture qualification';
@@ -164,13 +166,18 @@ if(process.argv.includes('--continuing-fixture-only')) {
       }
       return {...job,...(offer?{offer:{state:'accepted'}}:{})};
     }
-    if(url.pathname==='/questions')return {request_id:url.searchParams.get('id'),questions:[{question_id:'fixture-question'}]};
+    if(url.pathname==='/questions') {
+      const request_id=url.searchParams.get('id');
+      if(url.searchParams.get('model_answer_replay')==='1')return {request_id,subagent_id:ids.subagent,question_id:'fixture-question',epoch:1,
+        model_answer_replay:1,state:'open',purpose:'clarification'};
+      return {request_id,questions:[{question_id:'fixture-question'}]};
+    }
     if(url.pathname==='/answer')return {request_id:payload.id,question_id:payload.question_id,answered:true};
     if(url.pathname==='/cancel-if-queued')return {request_id:payload.id,status:'claimed',cancelled:false,disposition:'already_accepted'};
     throw new Error('unexpected owner route');
   };
   const newSession=()=>{
-    const requesterWork=createRequesterWorkRoute({call,credential,complete:args=>{ completionCalls++; return completeRequest(args); }});
+    const requesterWork=createRequesterWorkRoute({call,credential,answerReceiptsDir,complete:args=>{ completionCalls++; return completeRequest(args); }});
     return (name,args)=>handleFrame({jsonrpc:'2.0',id:21,method:'tools/call',
       params:{name,arguments:args,...(native?{_meta:{
         'io.modelcontextprotocol/protocolVersion':'2026-07-28',
@@ -706,9 +713,13 @@ try {
   // The MCP answer shows an agent only the readiness, verification, evidence class and preparation of the checks plan; the
   // CLI envelope also carries the plan's frozen scope. The only keys the MCP answer may leave out of w5 are those four.
   const MCP_WITHHELD_W5 = ['check_scope', 'dependency_mode', 'plan', 'qualification'];
+  // The CLI's admission also carries the stored-decision record (cmp92-admission-record); the MCP projection leaves that record out.
+  const MCP_WITHHELD_ADMISSION_RECORD = ['assignment_schema_version', 'disposition', 'evaluated_at', 'scope_diff', 'verdict']; // the verdict is answered at the top level
   const cliComparable = (key, value) => {
-    if (key !== 'admission' || !value.w5) return value;
+    if (key !== 'admission') return value;
     const { w5, ...rest } = value;
+    for (const name of MCP_WITHHELD_ADMISSION_RECORD) delete rest[name];
+    if (!w5) return rest;
     const kept = Object.fromEntries(Object.entries(w5).filter(([name]) => !MCP_WITHHELD_W5.includes(name)));
     return { ...rest, w5: kept };
   };
@@ -1111,15 +1122,14 @@ try {
     }
   }
   for (const bad of ['-option', 'contains\u0000nul']) {
-    for (const [name, args] of [
-      ['dalan_cancel', { request_id: revisedId, reason: bad }],
-      ['dalan_accept', { request_id: revisedId, verdict: 'reject', note: bad }],
-    ]) {
-      const refused = await call(name, args);
-      assert.equal(refused.isError, true, name);
-      assert.match(refused.content[0].text, /dash or contain NUL/);
-    }
+    const refused = await call('dalan_accept', { request_id: revisedId, verdict: 'reject', note: bad });
+    assert.equal(refused.isError, true, 'dalan_accept');
+    assert.match(refused.content[0].text, /dash or contain NUL/);
   }
+  // A cancellation reason travels in the request body, not argv: only NUL is refused, with its own typed message (r092 cancel reason).
+  const nulReason = await call('dalan_cancel', { request_id: revisedId, reason: 'contains\u0000nul' });
+  assert.equal(nulReason.isError, true, 'dalan_cancel');
+  assert.match(nulReason.content[0].text, /invalid reason: provide a short cancellation note/);
   assert.equal(textOf(await call('dalan_result', { request_id: revisedId })).status, 'queued');
 
   // The original owner can recover exact bytes; a worker read remains redacted.

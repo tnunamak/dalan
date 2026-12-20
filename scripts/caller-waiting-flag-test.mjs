@@ -33,7 +33,7 @@ let service;
 try {
   const data = path.join(home, '.local/share/dot-bridge');
   const config = path.join(home, '.config/dot-bridge');
-  fs.mkdirSync(data, { recursive: true });
+  fs.mkdirSync(data,{recursive:true,mode:0o700});
   fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ default_execution: 'host',
     workers: { dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture',

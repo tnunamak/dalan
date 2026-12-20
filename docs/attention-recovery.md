@@ -18,4 +18,19 @@ is not a job ID or a destination address. A newer accepted notice does not
 settle an earlier unresolved one. The existing status fields and items still
 describe historical receipts; use the recovery object to decide what to do now.
 
+## Attention budget
+
+In `owner_attention.budget`, `accepted_alerts_24h` counts notices the host
+accepted, not people who saw them. An unconfirmed send doesn't count as accepted
+unless its receipt is reconciled. It can still use a budget slot while its
+outcome is unknown. `cap_suppressed_24h` counts occurrences whose latest
+revision is still blocked by a cap; an older suppression remains in the
+receipt history after the notice gets another chance.
+
+Both measures use the cap's rolling 24-hour reservation window. The totals
+include bridge alerts and worker notes. Each binding has its own counters;
+`kind` distinguishes `bridge_alerts` from `worker_notes` without showing the
+destination. Historical or other bindings keep their own rows. A missing
+measurement from older software appears as `null`, not zero.
+
 For worker pickup diagnostics, see [Connection longevity](connection-longevity.md).

@@ -123,13 +123,13 @@ try {
   const consumed=()=>{ const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true}); try { return db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='consumed'").get().n; } finally { db.close(); } };
 
   // 0. Empty inbox; a fresh shell without a producer defaults to all receipts on this isolated host.
-  const empty=await cli('inbox','--producer',producer); assert.equal(empty.code,0,empty.stderr); assert.equal(empty.stdout.trim(),'inbox empty');
+  const empty=await cli('inbox','--producer',producer); assert.equal(empty.code,0,empty.stderr); assert.match(empty.stdout.trim(),/^inbox empty(\n|$)/);
   assert.notEqual((await cli('inbox','--producer','bad id!')).code,0);
   for(const [body,reason] of [[{schema_version:1,request_id:`req_${randomUUID()}`,brief:'missing inputs',expected_output:'x',execution_scope:'read-only'},/inputs must be an array/],[{schema_version:1,brief:'missing id',inputs:[],expected_output:'x',execution_scope:'read-only'},/request_id is required/]]) {
     const bad=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--stdin','--json'],JSON.stringify(body));
     assert.notEqual(bad.code,0); assert.match(bad.stderr,reason);
   }
-  const noProducer=await cli('inbox'); assert.equal(noProducer.code,0,noProducer.stderr); assert.equal(noProducer.stdout.trim(),'inbox empty');
+  const noProducer=await cli('inbox'); assert.equal(noProducer.code,0,noProducer.stderr); assert.match(noProducer.stdout.trim(),/^inbox empty(\n|$)/);
   // 1. Finished results of two producers; scope isolation and --all.
   const a=await claim(await submit()), b=await claim(await submit()), foreign=await claim(await submit(other));
   await finish(a); await finish(b,'blocked'); await finish(foreign);
@@ -183,6 +183,8 @@ try {
     `Otherwise, answer the matching open question using its listed question_id: dalan answer ${id} QUESTION_ID "..." --json`,
     `Only for a legacy progress note, after the lookup shows no matching identified question: dalan note ${id} "..." --json`,
   ];
+  // A question with an identified human purpose names its question and says only a human can answer it.
+  const humanSteps=id=>[`dalan questions ${id} --json`,'A human must take the required operator action.'];
   const identified=await claim(await submit(producer,'identified question fixture'));
   const ask=(await rpc('list_tools',{})).tools.find(tool=>tool.name==='ask_question');
   assert.ok(ask?.schema_hash,'missing native question registration');
@@ -191,13 +193,15 @@ try {
     arguments:{...identified,question_id:questionId,text:'Choose between the fixture options.',purpose:'human_decision'}});
   const beforeQuestionReads=consumed();
   box=await inbox(); assert.deepEqual(ids(box,'question'),[identified.request_id]);
-  const identifiedItem=box.items[0]; assert.equal(identifiedItem.status,'question');
-  assert.deepEqual(identifiedItem.next,questionSteps(identified.request_id));
-  assert(!JSON.stringify(identifiedItem).includes(questionId),'inbox must not supply or guess a question ID');
+  const identifiedItem=box.items[0]; assert.equal(identifiedItem.status,'waiting_on_answer');
+  assert.deepEqual(identifiedItem.next,humanSteps(identified.request_id));
+  // The item carries the exact stored question id for display; it never guesses one into a command line.
+  assert.equal(identifiedItem.question_id,questionId,'inbox names the exact stored question ID');
+  assert(!identifiedItem.next.some(step=>step.includes(questionId)),'inbox must not put a question ID into a command step');
   const identifiedPlain=await cli('inbox','--producer',producer);
   assert.equal(identifiedPlain.code,0,identifiedPlain.stderr);
-  assert(identifiedPlain.stdout.includes(questionSteps(identified.request_id).join(' | ')));
-  assert(!identifiedPlain.stdout.includes(questionId));
+  assert(identifiedPlain.stdout.includes(humanSteps(identified.request_id).join(' | ')));
+  assert(!identifiedPlain.stdout.split('  -> ').slice(1).join('').includes(questionId),'the next steps never carry a question ID');
   assert(!((await rawInbox('--producer',other)).items.some(i=>i.request_id===identified.request_id)),'foreign inbox saw an identified question');
   const lookup=await cli('questions',identified.request_id,'--json');
   assert.equal(lookup.code,0,lookup.stderr);

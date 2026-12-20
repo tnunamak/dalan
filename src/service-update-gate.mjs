@@ -51,7 +51,9 @@ function recoverable(home, journal) {
     !!journal.oldCatalogs && typeof journal.oldCatalogs === 'object' &&
     typeof journal.snapshot === 'string' && path.join(real(path.dirname(journal.snapshot)), path.basename(journal.snapshot)) === path.join(own, 'update-backup', 'snapshot') &&
     // Undoing a switch needs the complete saved copy; without it recovery refuses, and a restart would only repeat the refusal.
-    (journal.phase !== 'switched' || fs.existsSync(path.join(journal.snapshot, '.snapshot-complete.json')));
+    (journal.phase !== 'switched' || fs.existsSync(path.join(journal.snapshot, '.snapshot-complete.json')) ||
+      (typeof journal.keep_forward?.name==='string'&&KEPT.test(journal.keep_forward.name)&&
+        fs.existsSync(path.join(own,journal.keep_forward.name,'update-backup','snapshot','.snapshot-complete.json'))));
 }
 
 // Probing the lock opens a small SQLite file, so a home is probed at most this often.

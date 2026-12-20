@@ -111,7 +111,8 @@ test('a whole-group SIGKILL is failed (signal), and a removed exit.json after a 
     const done = await terminal(lent, second.run_id);
     assert.equal(done.state, 'succeeded');
     // Simulate "no evidence": a row the manager no longer knows and with no exit record.
-    f.db.prepare("UPDATE lent_runs SET state='working', unit=?, ended_at=NULL WHERE id=?").run(systemd.unitName('feedfeedfeedfeed'), second.run_id);
+    // Captured manifest evidence is immutable, so this simulated no-evidence row starts from a run that never captured one.
+    f.db.prepare("UPDATE lent_runs SET state='working', unit=?, ended_at=NULL, manifest_sha256=NULL, manifest_pending=NULL WHERE id=?").run(systemd.unitName('feedfeedfeedfeed'), second.run_id);
     fs.rmSync(path.join(done.dir, 'manifest.json'), { force: true });
     const missing = readOnlyExitRemoved(done.dir);
     const lost = await terminal(lent, second.run_id);
@@ -201,7 +202,7 @@ test('retention: a purge keeps the manifest and marks bytes purged', { skip }, a
   try {
     const r = await terminal(lent, begin(lent).run_id);
     assert.deepEqual(lent.purge({ force: true }), [r.id]);
-    assert.deepEqual(fs.readdirSync(r.dir), ['manifest.json']);
+    assert.deepEqual(fs.readdirSync(r.dir).sort(), ['.run-generation', 'manifest.json']);
     assert.ok(lent.row(r.id).purged_at);
   } finally { f.cleanup(); }
 });

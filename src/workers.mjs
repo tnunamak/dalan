@@ -177,6 +177,26 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
 }
 
 const destinationFields=['operator','provider','data_categories','retention','training','terms','region'];
+// Both documented legacy spellings and the short spellings are understood.
+// Map only for coverage; never rewrite the recorded approval declaration.
+export const DESTINATION_DATA_CATEGORIES=Object.freeze({
+  assignment:'assignment',assignments:'assignment',repository:'repository',result:'result',results:'result',
+});
+function categoryWarnings(categories) {
+  // Keep the owner-facing string contract and give this warning a stable code.
+  return categories?.some(category=>!Object.hasOwn(DESTINATION_DATA_CATEGORIES,category))
+    ?['unknown_destination_data_category: Custom data labels do not count toward coverage. Review the worker destination configuration.']
+    :[];
+}
+const missingDestinationDeclaration='No destination declaration: provider, data categories, retention and training are unverified.';
+export function destinationSubmissionWarnings(disclosure) {
+  return disclosure==null?[missingDestinationDeclaration]:[...disclosure.data_flow_warnings??[]];
+}
+export function workerDestinationWarnings(profile) {
+  return Object.fromEntries([...profile.workers].map(([worker,config])=>[worker,config.destination===undefined
+    ?destinationSubmissionWarnings(null):categoryWarnings(config.destination.data_categories)])
+    .filter(([,warnings])=>warnings.length));
+}
 function parseDestinationDeclaration(value) {
   object(value,destinationFields);
   const result={};
@@ -227,7 +247,24 @@ export function destinationDisclosure(profile,worker,execution,assignment={},{re
   const identity={schema_version:1,worker,execution,connections_digest,declaration:parseDestinationDeclaration(declaration)};
   const revision='sha256:'+createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   const repositories=(assignment.inputs??[]).filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo);
-  return {...identity,revision,
+  // Advisory only, deliberately outside identity/revision: warn the owner when
+  // the declared data flow does not cover what this job sends, without
+  // invalidating existing approvals or blocking older workers.
+  const jobCategories=['assignment',...(repositories.length?['repository']:[])];
+  const declared=identity.declaration;
+  const canonicalCategories=new Set(declared.data_categories
+    ?.filter(category=>Object.hasOwn(DESTINATION_DATA_CATEGORIES,category))
+    .map(category=>DESTINATION_DATA_CATEGORIES[category]));
+  const data_flow_warnings=[
+    ...categoryWarnings(declared.data_categories),
+    ...(declared.data_categories===null
+      ?['data_categories undeclared: cannot confirm this worker may receive '+jobCategories.join(', ')+' data']
+      :jobCategories.filter(c=>!canonicalCategories.has(c))
+        .map(c=>'data category not declared for this worker: '+c)),
+    ...['provider','retention','training'].filter(f=>declared[f]==null)
+      .map(f=>f+' undeclared for this worker'),
+  ];
+  return {...identity,revision,data_flow_warnings,
     assurance:{worker:'checked',execution:'checked',...Object.fromEntries(destinationFields.map(field=>[field,identity.declaration[field]==null?'unknown':'declared']))},
     policy:{assurance:'checked',allowed:repositories.every(repo=>profile.allowsRepo(worker,repo)||repoConfirmed(repo)),repositories}};
 }

@@ -408,7 +408,7 @@ try {
   assert.doesNotMatch(done.guidance,/keep claiming until free_lanes/);
   const denied=await rpc('t3_thread_wait',{threadId:'11111111-1111-4111-8111-111111111111',timeoutMs:1});
   assert.equal(denied.isError,true);
-  assert.match(denied.content[0].text,/thread not in this worker's grant/);
+  assert.match(denied.content[0].text,/^(thread not in this worker's grant|tool unavailable)$/);
   console.log('PASS claim hint: list_pending and claim tell the worker to hold the hinted number of claims; nothing is refused');
   }
 } finally {

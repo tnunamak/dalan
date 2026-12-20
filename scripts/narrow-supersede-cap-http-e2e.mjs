@@ -53,7 +53,7 @@ try {
   assert.equal(waitingFull.status,409);assert.match(waitingFull.body.error,/queue is full \(1 queued/);
   for(const caller_waiting of ['true',1,null,{}]) {
     const invalid=await submit(over,{caller_waiting});
-    assert.match(invalid.body.error,/invalid caller_waiting/);
+    assert.match(invalid.body.error,/caller_waiting: must be a boolean/);
   }
   // M-220: at full settlement capacity a plain submit is refused, but a supersede frees its own slot in the same
   // transaction, so it is admitted. Dalan row r091-v3-w4-successor-capacity: a withdrawing correction no longer

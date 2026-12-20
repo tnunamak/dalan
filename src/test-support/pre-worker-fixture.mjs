@@ -11,7 +11,7 @@ const post54Tables = [
   'protocol_delivery_receipts', 'protocol_delivery_attempts',
   'protocol_stop_receipts', 'protocol_stop_observations', 'protocol_stop_enrollments',
   'durable_waiter_deliveries', 'durable_waiters',
-  'worker_runs', 'worker_run_limits', 'worker_sessions',
+  'worker_runs', 'worker_run_limits', 'worker_sessions', 'worker_usage',
 ];
 
 // The returning-poll triggers and index read claims.worker and claims.connection_id; a historical database has none of them.
@@ -59,6 +59,8 @@ export function dropEmptyPost54FixtureState(db,{requireEmptyLeaseDeadlines=false
     if(hasMonotonicDeadline&&!requireEmptyLeaseDeadlines) db.prepare('UPDATE claims SET lease_deadline_monotonic_ms=NULL,lease_boot_id=NULL').run();
     // Validate the complete downgrade before the first DROP or ALTER.
     const {existing, hasLeaseDeadline, hasDestinationRevision, hasRelationship} = validateEmptyPost54State(db);
+    // Schema 92 count triggers name assignments columns a historical fixture alters; the Store rebuilds them when it reopens the fixture.
+    db.exec('DROP TRIGGER IF EXISTS status_assignment_count_insert; DROP TRIGGER IF EXISTS status_assignment_count_delete; DROP TRIGGER IF EXISTS status_assignment_count_update; DROP TABLE IF EXISTS status_assignment_counts;');
     if (hasRelationship) db.exec('ALTER TABLE assignments DROP COLUMN relationship_id');
     // The W1 forward-only trigger names policy_work_orders when that table exists; a later ALTER re-checks every trigger, so drop it
     // with the table (the Store recreates it, without the work-order clause, when it reopens this fixture).

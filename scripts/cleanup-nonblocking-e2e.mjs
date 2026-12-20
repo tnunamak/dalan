@@ -22,7 +22,7 @@ const P95_STATUS_MS=250,MAX_STATUS_MS=1000;
 function run(cmd,args,cwd){const r=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(r.status!==0)throw new Error(`${cmd} ${args.join(' ')}: ${r.stderr}`);return r.stdout.trim();}
 let service;
 try {
-  fs.mkdirSync(repo,{recursive:true});fs.mkdirSync(config,{recursive:true});fs.mkdirSync(data,{recursive:true});
+  fs.mkdirSync(repo,{recursive:true});fs.mkdirSync(config,{recursive:true});fs.mkdirSync(data,{recursive:true,mode:0o700});
   run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
   for(let i=0;i<200;i++) fs.writeFileSync(path.join(repo,`file${i}.txt`),`line ${i}\n`);
   run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);

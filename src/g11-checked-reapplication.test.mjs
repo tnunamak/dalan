@@ -38,7 +38,7 @@ function fixture(t) {
   ws.context=()=>null;
   ws.ensure=()=>({dir,input:assignment.inputs[0],a:{assignment}});
   const observe=()=>ws.diff(dir,base);
-  ws.result=()=>({base_sha:base,diff_sha256:observe().sha256});
+  ws.result=()=>{const current=observe();return {base_sha:base,diff_sha256:current.sha256,diff_bytes:current.bytes};}; // the live result also reports the diff size
   const addFile=()=>fs.writeFileSync(path.join(dir,'new.txt'),'new tested file\n');
   addFile();
   const diff=observe();

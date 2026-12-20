@@ -14,7 +14,7 @@ import {seedWorkerRepos,parseWorkers,loadOwnerWorkers,readWorkerRepoHistory,upda
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function start(home,settings) {
- const child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:{HOME:home,PATH:process.env.PATH,DALAN_PORT:'0',...settings},stdio:['ignore','pipe','pipe']});
+ const child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:{HOME:home,PATH:process.env.PATH,NODE_OPTIONS:process.env.NODE_OPTIONS,DALAN_TEST_OAUTH:'1',DALAN_PORT:'0',...settings},stdio:['ignore','pipe','pipe']});
  let out='',error='',port;child.stdout.on('data',b=>{out+=b;port=Number(/MCP listening on [^\n]+:(\d+)/.exec(out)?.[1]);});child.stderr.on('data',b=>error+=b);
  for(let n=0;n<200&&!port&&child.exitCode===null;n++)await sleep(25);
  if(!port){child.kill('SIGTERM');throw new Error('fixture startup failed: '+error);}
@@ -56,7 +56,7 @@ test('old worker and omitted worker lists seed once; admissions retain only thei
   git('init','-q');git('config','user.name','Fixture');git('config','user.email','fixture@example.test');fs.writeFileSync(path.join(fixture,'README.md'),'fixture\n');git('add','.');git('commit','-qm','fixture');const sha=git('rev-parse','HEAD');
   for(const worker of ['dot','worker-a','worker-b','worker-c']) {
    const home=path.join(root,worker),config=path.join(home,'.config/dot-bridge'),data=path.join(home,'.local/share/dot-bridge'),workersFile=path.join(config,'workers.json');
-   fs.mkdirSync(config,{recursive:true,mode:0o700});fs.mkdirSync(data,{recursive:true});
+   fs.mkdirSync(config,{recursive:true,mode:0o700});fs.mkdirSync(data,{recursive:true,mode:0o700});
    const dbFile=path.join(data,'bridge.db');let store=known(dbFile,worker);history(store,worker,sha);worked(store,worker,sha);store.settlement.drain();store.db.close();
    if(worker!=='dot')fs.writeFileSync(workersFile,JSON.stringify({workers:{[worker]:{connections:[{issuer,subject:'fixture',client_id:'fixture-client'}],capabilities:['t3']}}}),{mode:0o600});
    fs.writeFileSync(path.join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${issuerServer.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=fixture\n`,{mode:0o600});
@@ -79,7 +79,7 @@ test('old worker and omitted worker lists seed once; admissions retain only thei
     // confirmation instead (d1a56742), so nothing is admitted either way.
     const response=await submit(assignment(`req_after_${worker}_${n}`,name,sha));assert.equal(response.status,n<2?200:worker==='dot'?400:409,JSON.stringify(response));
     if(n===2&&worker==='dot') {assert.match(response.body.error,/not allowed/);assert.match(response.body.error,/dalan worker allow/);assert.match(response.body.error,/operations.md#legacy-repository-policy-migration/);}
-    if(n===2&&worker!=='dot') assert.match(response.body.detail,/^confirmation_required: .*standing scope \(repo\)/);
+    if(n===2&&worker!=='dot') assert.match(response.body.detail,/^The exact preview needs owner confirmation\.$/);
    }
    const header=Buffer.from(JSON.stringify({alg:'RS256',kid:'fixture'})).toString('base64url'),body=Buffer.from(JSON.stringify({iss:issuer,aud:audience,sub:'fixture',azp:'fixture-client',exp:Math.floor(Date.now()/1000)+600,scope:'dot-bridge.read dot-bridge.work'})).toString('base64url');
    const token=header+'.'+body+'.'+sign('RSA-SHA256',Buffer.from(header+'.'+body),privateKey).toString('base64url');
@@ -191,7 +191,7 @@ test('one shared worker profile seeds disjoint histories and one audit for each 
 test('startup logs one empty-policy count per worker, including queued repository jobs',{timeout:10000},async()=>{
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-empty-policy-'));let service;
  try {
-  const config=path.join(home,'.config/dot-bridge'),data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(config,{recursive:true,mode:0o700});fs.mkdirSync(data,{recursive:true});
+  const config=path.join(home,'.config/dot-bridge'),data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(config,{recursive:true,mode:0o700});fs.mkdirSync(data,{recursive:true,mode:0o700});
   const connection={issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'};
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{dot:{repos:[],connections:[connection]},idle:{connections:[connection]}}}),{mode:0o600});
   const store=new Store(path.join(data,'bridge.db'));history(store,'dot','a'.repeat(40));store.db.close();

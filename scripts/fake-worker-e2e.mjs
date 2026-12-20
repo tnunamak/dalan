@@ -231,12 +231,15 @@ async function main() {
   assert(changedFinish.result.isError, 'contradictory finish was accepted');
   log('PASS claim progress finish duplicates');
 
-  await waitFor(async () => {
+  // A T3 dry run is never a delivery: the owner notice is not drained, nothing is attempted, and nothing reads as delivered.
+  await new Promise((resolveWait) => setTimeout(resolveWait, 1500));
+  {
     const get = await run([process.execPath, 'bin/dalan.mjs', 'get', requestId, '--json']);
-    const data = JSON.parse(get.stdout);
-    return data.delivery.some((item) => item.kind === 't3' && item.state === 'delivered' && item.argv?.includes('threads'));
-  }, 'dry-run T3 delivery');
-  log('PASS dry-run T3 argv recorded');
+    const t3Items = JSON.parse(get.stdout).delivery.filter((item) => item.kind === 't3');
+    assert(t3Items.length === 1 && t3Items[0].state === 'pending' && t3Items[0].attempts === 0 && t3Items[0].argv === null,
+      'dry-run T3 notice was attempted or reported delivered: ' + JSON.stringify(t3Items));
+  }
+  log('PASS dry-run T3 is never reported delivered');
 
   await stopService(service);
   await new Promise(resolve=>webhook.close(resolve));

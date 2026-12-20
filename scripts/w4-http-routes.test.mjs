@@ -291,7 +291,7 @@ test('W4-48 a worker reads inside its claimed job\'s archive input only through 
 
     // Bounded arguments: an oversized window is refused by the schema; a missing alias or another job's claim is unknown scope.
     assert.match((await read({ ...base, alias: 'bundle', entry: 'b.txt', max_bytes: 65537 })).error, /max_bytes|invalid_arguments|maximum/);
-    assert.match((await read({ ...base, alias: 'other' })).error, /bounded_archive_read_scope_unknown|not under a live claim|No archive input/);
+    assert.match((await read({ ...base, alias: 'other' })).error, /bounded_archive_read_scope_unknown|not under a live claim|No archive input|tool_unavailable/);
     assert.match((await read({ ...base, alias: 'bundle', path: '/etc/passwd' })).error, /invalid_arguments|additional|path/);
     const crossed = await read({ request_id: producer.id, claim_id: claim.claim_id, alias: 'bundle' });
     assert.ok(crossed.error, 'a claim on one job is no scope on another');

@@ -16,7 +16,7 @@ async function fixture(t) {
   t.after(()=>h.close());
   const id='req_'+randomBytes(8).toString('hex'), owner=randomBytes(32).toString('hex');
   let poison;
-  mkdirSync(dirname(h.dbPath),{recursive:true});
+  mkdirSync(dirname(h.dbPath),{recursive:true,mode:0o700});
   // The HTTP submit does not yet seal a W2 return record, so the job and its history are seeded in the Store.
   const seed=(s,jobId)=>{
     const payload={schema_version:1,request_id:jobId,inputs:[],brief:'Fictional inbox route fixture',execution_scope:'read-only',expected_output:'fixture only'};

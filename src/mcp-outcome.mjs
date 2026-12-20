@@ -1,12 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { redactNote } from './alerts.mjs';
 
 const responses = new WeakMap();
-// The path argument of a read_file or list_files call. Never part of the logged state unless that call fails for a path reason.
-const requestedPaths = new WeakMap();
-const PATH_ERROR = /file not found|outside scope_paths/i;
-
 // `worker` is the configured worker name the verified connection maps to (set after auth; null before it), so a call can be
 // attributed to one worker. It is a name from the owner's workers.json, never a client-provided string.
 // The caller's class, never its text: a User-Agent can hold anything, including a credential, so only a name from this fixed
@@ -19,11 +14,7 @@ export const uaToken = req => {
 };
 const methods = new Set(['server/discover', 'initialize', 'ping', 'tools/list', 'tools/call', 'events/list', 'events/subscribe', 'events/unsubscribe', 'notifications/initialized', 'notifications/cancelled']);
 
-// Log only declared protocol names and numeric outcomes. RPC IDs, arguments,
-// headers, URLs and exception messages can all contain credentials. The one
-// exception is tool_error_message: a failed tool call's bridge-generated error
-// text, redacted (redactNote) and cut to 300 characters, so an incident can be
-// read from the log without inference.
+// Protocol names and fixed failure categories are diagnostic; tool content and paths are not.
 export function beginMcpOutcome(req, res, log, toolNames, authRequired) {
   const started = performance.now();
   const state = {
@@ -32,7 +23,7 @@ export function beginMcpOutcome(req, res, log, toolNames, authRequired) {
     rpc_method: null, tool: null, request_id: null, worker: null, phase: authRequired ? 'auth' : 'body', auth_outcome: authRequired ? 'pending' : 'disabled',
     auth_reason: null, auth_duration_ms: null, jwks_outcome: 'not_attempted',
     jwks_duration_ms: null, jwks_http_status: null,
-    rpc_error_code: null, tool_error: null, tool_error_message: null, response_bytes: 0,
+    rpc_error_code: null, tool_error: null, tool_error_class: null, response_bytes: 0,
     response_kind: 'empty', error_type: null,
   };
   responses.set(res, state);
@@ -57,8 +48,7 @@ export function beginMcpOutcome(req, res, log, toolNames, authRequired) {
         // Only an ID-shaped request_id is logged (the same shape the bridge accepts); never the rest of the arguments.
         const requestId = rpc.params?.arguments?.request_id;
         if (state.tool !== 'unknown' && typeof requestId === 'string' && /^[-\w]{8,128}$/.test(requestId)) state.request_id = requestId;
-        const path = rpc.params?.arguments?.path;
-        if ((state.tool === 'read_file' || state.tool === 'list_files') && typeof path === 'string') requestedPaths.set(res, path);
+
       }
     },
   };
@@ -71,11 +61,15 @@ export function recordMcpResponse(res, value, bytes) {
   state.phase = 'responding';
   state.rpc_error_code = Number.isInteger(value?.error?.code) ? value.error.code : null;
   state.tool_error = typeof value?.result?.isError === 'boolean' ? value.result.isError : null;
-  const text = value?.result?.content?.[0]?.text;
-  state.tool_error_message = state.tool_error === true && typeof text === 'string' ? redactNote(text).slice(0, 300) : null;
-  // Log-only: the worker never gets this back. Names the path behind a not-found or out-of-scope error.
-  const path = requestedPaths.get(res);
-  if (state.tool_error === true && path !== undefined && PATH_ERROR.test(String(text))) state.requested_path = redactNote(path).slice(0, 300);
+  if(state.tool_error===true) {
+    const text=value.result.content?.[0]?.text;
+    const pathTool=state.tool==='read_file'||state.tool==='list_files';
+    state.tool_error_class=typeof text!=='string'?'tool_failed'
+      : /^assignment_expired\b/.test(text)?'assignment_expired'
+      : pathTool&&/^file not found\b/i.test(text)?'file_not_found'
+      : pathTool&&/^(?:path )?outside scope_paths\b/i.test(text)?'path_outside_scope'
+      :'tool_failed';
+  }
   state.response_kind = value?.jsonrpc === '2.0' ? (value.error ? 'rpc_error' : 'rpc_result') : 'other_json';
 }
 

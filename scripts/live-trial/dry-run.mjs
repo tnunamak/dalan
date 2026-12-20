@@ -130,7 +130,7 @@ function ownerClient(manifest) {
     const result = spawnSync(process.execPath, [path.join(REPO, 'bin/dalan.mjs'), ...args], {
       cwd: REPO,
       // The dry run stands in for the owner at a terminal, as the other approval tests do; the README's live trial uses a real one.
-      env: { HOME: manifest.home, PATH: process.env.PATH ?? '', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1' },
+      env: { HOME: manifest.home, PATH: process.env.PATH ?? '', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', NODE_OPTIONS: `--import=${JSON.stringify(fileURLToPath(new URL('../../src/test-support/fixture-consumer-preload.mjs', import.meta.url)))}` },
       encoding: 'utf8',
       timeout: 15_000,
       maxBuffer: 128 * 1024,

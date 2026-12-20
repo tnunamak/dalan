@@ -26,19 +26,22 @@ test('a worker reading a job after its grant ended sees its own receipt but no o
   const owner=ok(await adapter.admin('GET',`/get?id=${encodeURIComponent(id)}`,undefined,token));
   assert.ok(owner.report?.delegated_result||owner.decision||owner.result_delivery,'owner read carries owner evidence');
   const read=await mcp('get',{});
-  assert.equal(read.report?.receipt_id,receipt.receipt_id);
-  assert.equal(read.report?.summary,'Fixture complete');
-  assert.equal(read.owner_evidence,'not_visible_after_grant_ended');
-  for(const key of ['decision','consumption','action','use_states','outcome_stages','result_delivery','delivery'])
+  // A read after the grant ended is status only (r092-response-projections): the receipt and result come back through the exact
+  // receipt recovery or owner route, so nothing owner-side and no report body rides on this read.
+  assert.equal(read.status,'finished');
+  assert.equal(read.report,null);
+  assert.match(read.result_withheld,/does not authorize previous work or its receipt/);
+  for(const key of ['decision','consumption','action','use_states','outcome_stages','result_delivery','delivery','owner_evidence'])
     assert.equal(read[key],undefined,key);
-  assert.equal(read.report.delegated_result,undefined);
-  assert.equal(read.report.check_evidence_scope,undefined);
 });
 
-test('OWNER_EVIDENCE_FIELDS is v3 Amendment 3\'s exact 9-field list',()=>{
-  const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
-  const match=source.match(/const OWNER_EVIDENCE_FIELDS=\[([^\]]*)\];/);
-  assert.ok(match,'OWNER_EVIDENCE_FIELDS constant present');
+test('the worker status projection names none of v3 Amendment 3\'s nine owner-evidence fields',()=>{
+  // The old withheld-field list is gone: a read without the live grant is built from a short allowlist instead.
+  const source=readFileSync(new URL('../src/worker-status-read.mjs',import.meta.url),'utf8');
+  const match=source.match(/const statusFields=\[([^\]]*)\];/);
+  assert.ok(match,'statusFields allowlist present');
   const fields=[...match[1].matchAll(/'([^']+)'/g)].map(m=>m[1]);
-  assert.deepEqual(fields,['decision','consumption','action','use_states','outcome_stages','result_delivery','delivery','report.delegated_result','check_evidence_scope']);
+  for(const banned of ['decision','consumption','action','use_states','outcome_stages','result_delivery','delivery','report','delegated_result','check_evidence_scope'])
+    assert.ok(!fields.includes(banned),banned);
+  assert.ok(fields.includes('request_id')&&fields.includes('status'));
 });

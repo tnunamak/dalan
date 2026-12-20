@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { withAnswerReceipt, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
+const exactAnswer = envelope => withAnswerReceipt({request_id:envelope.id,question_id:envelope.question_id,answered:true},envelope);
 import { answerThroughJournal, journalPath, prepare, readJournal, reconcile, send } from '../src/answer-journal.mjs';
 
 const job = 'synthetic-job';
@@ -36,11 +38,13 @@ test('send writes and syncs committed state through the injected io', async t =>
   const prepared = await prepare(job, questionId, text, { receiptsDir, io, readRevision: async () => 7 });
   assert.ok(calls.some(c => c.op === 'readFileSync' && c.args[0] === file));
   calls.length = 0; // Observe send alone, not the preparation writes.
-  const reply = { answered: true };
-  assert.equal(await send(prepared, { io, post: async envelope => {
+  let reply;
+  const result=await send(prepared, { io, post: async envelope => {
     assert.equal(envelope.expected_revision, 7);
-    return reply;
-  } }), reply);
+    return reply=exactAnswer(envelope);
+  } });
+  assert.deepEqual(result,{request_id:job,question_id:questionId,answered:true});
+  assert.equal(typeof reply.answer_receipt,'string');
   const writes = calls.filter(c => c.op === 'writeFileSync');
   assert.equal(writes.length, 1);
   assert.equal(JSON.parse(writes[0].args[1]).state, 'committed');
@@ -72,7 +76,7 @@ test('failed committed rename preserves and re-sends the original envelope', asy
   const deps = {
     receiptsDir, io,
     readRevision: async () => { revisions++; return 7; },
-    post: async envelope => { envelopes.push({ ...envelope }); return { answered: true }; },
+    post: async envelope => { envelopes.push({ ...envelope }); return exactAnswer(envelope); },
   };
   await assert.rejects(answerThroughJournal({ job, questionId, text, ...deps }), error => error === crash);
   const saved = readJournal(file, job, questionId, io);
@@ -127,4 +131,78 @@ test('send settles a server answer_conflict by reading back instead of resending
   }), error => error.code === 'answer_conflict' && /different answer is already recorded/.test(error.message));
   assert.equal(posts, 1);
   assert.equal(readJournal(file, job, questionId).state, 'prepared');
+});
+
+test('a delayed inconclusive read cannot replace terminal answer evidence', async t => {
+  const { receiptsDir, file } = fixture(t);
+  const prepareSame = () => prepare(job, questionId, text, { receiptsDir, readRevision: async () => 7 });
+  const original = await prepareSame();
+  let failRead;
+  const pendingRead = reconcile(job,questionId,{receiptsDir,readQuestion:()=>new Promise((_,reject)=>{failRead=reject;})});
+  await send(original,{post:async envelope=>exactAnswer(envelope)});
+  failRead(new Error('invalid owner capability'));
+  assert.deepEqual(await pendingRead.catch(error=>({state:error.code})),{state:'committed'});
+  const disk=readJournal(file,job,questionId);
+  assert.equal(disk.state,'committed');
+  assert.equal(disk.text,undefined);
+  assert.equal(typeof disk.text_sha256,'string');
+});
+
+test('a stale prepared handle reuses local terminal evidence without another post', async t => {
+  const { receiptsDir } = fixture(t);
+  const deps={receiptsDir,readRevision:async()=>7};
+  const first=await prepare(job,questionId,text,deps),later=await prepare(job,questionId,text,deps);
+  await send(first,{post:async envelope=>exactAnswer(envelope)});
+  let posted=0;
+  const result=await send(later,{post:async()=>{posted++;return {answered:true};}});
+  assert.equal(posted,0);
+  assert.equal(result.journal,'committed');
+});
+
+test('an incomplete or mismatched positive receipt keeps the original attempt intact without another post',async t=>{
+  const {receiptsDir,file}=fixture(t);
+  const prepared=await prepare(job,questionId,text,{receiptsDir,readRevision:async()=>7});
+  const before=fs.readFileSync(file,'utf8');
+  let posts=0;
+  await assert.rejects(send(prepared,{post:async()=>{
+    posts++;
+    return {request_id:job,question_id:questionId,answered:true,answer_receipt:'another-fixture-command'};
+  },readQuestion:async()=>assert.fail('mismatch does not trigger another request')}),{code:'answer_receipt_mismatch'});
+  assert.equal(posts,1);
+  const held=readJournal(file,job,questionId);
+  assert.deepEqual(held,{...JSON.parse(before),state:'receipt_unconfirmed'});
+  await assert.rejects(send(prepared,{post:async()=>assert.fail('never resend a mismatched receipt'),
+    readQuestion:async()=>({answer:null})}),{code:'answer_receipt_mismatch'});
+  const confirmed=await send(prepared,{post:async()=>assert.fail('readback only'),
+    readQuestion:async()=>({answer:text})});
+  assert.equal(confirmed.confirmed,true);
+  assert.equal(readJournal(file,job,questionId).text,undefined);
+});
+
+test('a conflict readback of an expired question reports stale redaction truthfully',async t=>{
+  const {receiptsDir,file}=fixture(t);
+  const prepared=await prepare(job,questionId,text,{receiptsDir,readRevision:async()=>7});
+  const conflict=Object.assign(new Error('answer_conflict: synthetic only'),{kind:'http',http_status:409});
+  const result=await send(prepared,{post:async()=>{throw conflict;},readQuestion:async()=>({answer:null,state:'expired'})});
+  assert.deepEqual(result,{request_id:job,question_id:questionId,disposition:'stale'});
+  const saved=readJournal(file,job,questionId);
+  assert.equal(saved.state,'stale');
+  assert.equal(saved.text,undefined);
+});
+
+test('owner readback matches the original job and one exact question only',()=>{
+  const item={question_id:questionId,answer:text};
+  assert.equal(ownerQuestionReadback({request_id:job,questions:[item]},job,questionId),item);
+  assert.equal(ownerQuestionReadback({request_id:'different-job',questions:[item]},job,questionId),undefined);
+  assert.equal(ownerQuestionReadback({request_id:job,questions:[item,item]},job,questionId),undefined);
+});
+
+test('a receipt for different frozen command cannot seal this attempt',async t=>{
+  const {receiptsDir}=fixture(t);
+  for(const [i,amend] of [e=>({...e,command_key:'different'}),e=>({...e,expected_revision:8}),e=>({...e,text:'Different fictional answer'})].entries()) {
+    const q=questionId+'-'+i;
+    const f=await prepare(job,q,text,{receiptsDir,readRevision:async()=>7});
+    await assert.rejects(send(f,{post:async e=>exactAnswer(amend(e))}),{code:'answer_receipt_mismatch'});
+    assert.equal(readJournal(journalPath(receiptsDir,job,q),job,q).state,'receipt_unconfirmed');
+  }
 });

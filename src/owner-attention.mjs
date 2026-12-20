@@ -1,3 +1,4 @@
+import { localAlertEvent } from './diagnostic-events.mjs';
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
 import { OWNER_UNSEEN_CACHE_KEY,unseenCounts,unseenView } from './owner-unseen.mjs';
@@ -5,6 +6,7 @@ import { OWNER_UNSEEN_CACHE_KEY,unseenCounts,unseenView } from './owner-unseen.m
 const prefix='attention:receipt:';
 const digest=text=>createHash('sha256').update(text).digest('hex');
 const noReceipt=(message,notifyReason='not_accepted')=>Object.assign(new Error(message),{notifyOutcome:'not_accepted',notifyReason});
+const DELIVERY_PAUSED='delivery_paused';
 const retryable=new Set(['no_owner_thread','t3_unavailable','not_accepted']);
 
 
@@ -127,8 +129,15 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   const suppressed=items.filter(item=>item.state==='suppressed').map(({condition,reason,at})=>({condition,reason,at}));
   // Counters only: the owner thread id and route stay out of status.
   const raw=effects?.status?.(ATTENTION_OWNER,Date.now())?.attention;
+  const bindingKind=route=>route.startsWith('t3-notes:')?'worker_notes':route.startsWith('t3:')?'bridge_alerts':
+    route===LEGACY_ATTENTION_ROUTE?'legacy':'other';
   const budget=raw?{owner_24h:raw.owner_24h,binding_limit_24h:raw.binding_limit_24h,chain_limit_24h:raw.chain_limit_24h,
-    bindings:raw.bindings.map(({route,...rest})=>({binding:digest(route).slice(0,12),...rest}))}:null;
+    // Older effects producers used 'interrupts' for the same host-acceptance evidence.
+    accepted_alerts_24h:raw.accepted_alerts_24h??raw.interrupts_24h??null,cap_suppressed_24h:raw.cap_suppressed_24h??null,
+    bindings:raw.bindings.map(({route,accepted_alerts_24h,cap_suppressed_24h,...rest})=>({
+      binding:digest(route).slice(0,12),kind:bindingKind(route),...rest,
+      accepted_alerts_24h:accepted_alerts_24h??null,cap_suppressed_24h:cap_suppressed_24h??null,
+    }))}:null;
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
@@ -142,7 +151,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
  * must run in one. A send is reserved, marked `sending` before the T3 call, then settled from the T3 outcome. An unconfirmed
  * send stays `uncertain` and is never retried. With no enabled attention binding nothing is sent (default zero).
  */
-export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
+export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>false,ledger,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
   if(!effects) throw new Error('owner attention requires the W2 action ledger');
   const status=()=>attentionStatus(db,threadId,available(),effects,statusRead);
   function destination() {
@@ -152,6 +161,8 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
   }
   async function sendToOwner(message) {
     const id=destination();
+    // This is the last synchronous boundary before the transport accepts work.
+    if(paused()) throw noReceipt('owner notification not sent while delivery is paused',DELIVERY_PAUSED);
     const receipt=await send({threadId:id,message,mode:'queue'});
     if(!receipt||typeof receipt!=='object'||Array.isArray(receipt)) throw new Error('owner thread returned no acceptance receipt');
     const state=receipt.state??receipt.status;
@@ -164,6 +175,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     throw new Error('owner thread returned no acceptance receipt');
   }
   const accepted=new Set(['host_accepted','turn_started','used']);
+  const unresolved=new Set(['reserved','sending','uncertain']);
   // One effect: reserve (Store transaction) -> sending (durable, before the call) -> settle from the outcome.
   // Returns {ok,disposition}. Never sends twice for one key: any existing row other than a fresh reservation means no send here.
   async function effect(eventId,body,route=attentionRoute(threadId),requestId='') {
@@ -174,6 +186,13 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
       const last=db.prepare("SELECT revision,state,reason FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,requestId,eid);
       // Already delivered, on this route or on a legacy one: final. Report it done so the caller stops raising it.
       if(last&&accepted.has(last.state)) return {state:last.state,replayed:true};
+      // Worker notes reach this shared gate after the notification ledger yields. An idle pause spends no attention reservation.
+      if(paused()) {
+        // Pause proves nothing about an earlier frame. Keep the existing occurrence
+        // unresolved so recovery cannot make a new key for the same notice.
+        if(last&&unresolved.has(last.state)) return {state:last.state,replayed:true};
+        return {state:DELIVERY_PAUSED};
+      }
       // A cap-suppressed alert never reached the host: the ledger re-raises it as the next revision once the cap has room.
       const again=last&&(last.state==='rejected_before_accept'||(last.state==='suppressed'&&String(last.reason).startsWith('suppressed:attention_cap')));
       const revision=last?(again?last.revision+1:last.revision):0;
@@ -181,28 +200,34 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
         route,caller:'receiver',bodyDigest:digest(eid),cost:0});
     });
     if(reservation.replayed) return {ok:accepted.has(reservation.state),disposition:reservation.state};
+    if(reservation.state===DELIVERY_PAUSED) return {ok:false,disposition:DELIVERY_PAUSED};
     if(reservation.state!=='reserved') return {ok:false,disposition:`${reservation.state}:${reservation.reason??''}`};
     const key=reservation.effectKey;
-    if(!effects.markSending(key)) return {ok:false,disposition:'not_sending'};
+    const started=effects.startSending(key,{reportAttempt:true});
+    if(!started.ok||!Number.isSafeInteger(started.attempt)||started.attempt<1) return {ok:false,disposition:'not_sending'};
+    const commit=(state,reason)=>effects.transition(key,'sending',state,reason,{attempt:started.attempt});
+    // A missed CAS is not a receipt. In particular, late transport evidence
+    // is not the separate readback required to resolve an uncertain effect.
+    const lost=()=>({ok:false,disposition:effects.get(key)?.state==='uncertain'?'uncertain':'conflict'});
     let outcome;
     try {
       outcome=await sendToOwner(body);
     } catch(error) {
       if(error?.notifyOutcome==='not_accepted') {
-        effects.transition(key,'sending','rejected_before_accept',error.notifyReason??'not_accepted');
-        return {ok:false,disposition:'rejected_before_accept',notAccepted:true};
+        if(!commit('rejected_before_accept',error.notifyReason??'not_accepted')) return lost();
+        return {ok:false,disposition:error.notifyReason===DELIVERY_PAUSED?DELIVERY_PAUSED:'rejected_before_accept',notAccepted:true};
       }
-      effects.transition(key,'sending','uncertain','send_unconfirmed');
+      if(!commit('uncertain','send_unconfirmed')) return lost();
       return {ok:false,disposition:'uncertain',error};
     }
-    effects.transition(key,'sending','host_accepted',outcome);
+    if(!commit('host_accepted',outcome)) return lost();
     return {ok:true,disposition:'host_accepted'};
   }
   // Same send as alert(), but reports the ledger's disposition so a caller can tell a definite non-send from an unconfirmed one.
   /** `requestId` names the job an alert is about, so the Store's chain root applies and the per-chain cap (2) can bind. */
   async function alertResult(title,text,idempotencyKey,{logged=false,requestId=''}={}) {
     const fields=sanitize(title,text);
-    if(!logged)log({kind:'alert',...fields});
+    if(!logged)log(localAlertEvent(text));
     // No destination or no transport is a definite non-send: nothing is reserved, so nothing is counted.
     if(!threadId||!available()) return {ok:false,disposition:'no_channel'};
     return effect(idempotencyKey,`${fields.title}\n${fields.message}`,attentionRoute(threadId),requestId);
@@ -217,8 +242,8 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     return ledger.send(`owner-thread:${id}:${worker}`,fields.message,dedupe,async()=>{
       const result=await effect(`notify:${worker}:${digest(dedupe)}`,`${fields.title}\n${fields.message}`,workerNotesRoute(id));
       if(result.ok) return true;
-      if(result.disposition==='uncertain'||result.disposition==='sending'||result.disposition==='reserved') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
-      throw noReceipt(`owner notification not sent (${result.disposition})`);
+      if(unresolved.has(result.disposition)||result.disposition==='conflict') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
+      throw noReceipt(`owner notification not sent (${result.disposition})`,result.disposition===DELIVERY_PAUSED?DELIVERY_PAUSED:undefined);
     });
   }
   return {status,alert,alertResult,notify};

@@ -13,7 +13,7 @@ const home = mkdtempSync(join(realpathSync(tmpdir()), 'dalan-w4-input-authority-
 process.env.DALAN_WORKSPACE_ROOT = join(home, 'ws'); // src/workspace.mjs reads its root at import
 process.env.DOT_BRIDGE_MIN_FREE_BYTES = '0';
 const artifactsDir = join(home, 'ws', 'artifacts');
-mkdirSync(artifactsDir, { recursive: true });
+mkdirSync(artifactsDir, { recursive: true, mode: 0o700 }); // cleanup acts only inside a private artifacts directory
 const { Store } = await import('../src/store.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
 const { INPUT_RECOVERY_HORIZON_MS } = await import('../src/w4-input-authority.mjs');

@@ -65,12 +65,12 @@ test('a sealed publication uses only the bound head and preserves independent ne
   assert.equal(both.label,'bridge_verified');
   assert.ok(both.reasons?.some(row=>row.reason==='forge_ci_unreadable'));
   const late=job(notRun('grant_ended_before_finish',authored));
-  const onlyForge=get(late,()=>({checkRuns:{check_runs:[{head_sha:'c'.repeat(40),status:'completed',conclusion:'failure'},
-    {head_sha:head,status:'completed',conclusion:'success',name:'fixture CI'}]},status:{sha:head,statuses:[]}}));
+  const onlyForge=get(late,()=>({checkRuns:{total_count:2,check_runs:[{head_sha:'c'.repeat(40),status:'completed',conclusion:'failure',name:'other head CI'},
+    {head_sha:head,status:'completed',conclusion:'success',name:'fixture CI'}]},status:{sha:head,total_count:0,statuses:[]}}));
   assert.equal(onlyForge.label,'forge_ci');
   assert.equal(onlyForge.state,'passed');
   assert.ok(onlyForge.reasons?.some(row=>row.reason==='grant_ended_before_finish'));
-  const empty=()=>({checkRuns:{check_runs:[]},status:{sha:head,statuses:[]}});
+  const empty=()=>({checkRuns:{total_count:0,check_runs:[]},status:{sha:head,total_count:0,statuses:[]}});
   assert.equal(get(late,empty,now+verify.FORGE_START_GRACE_MS-1).state,'pending');
   const expired=get(late,empty,now+verify.FORGE_START_GRACE_MS);
   assert.equal(expired.label,'not_run');

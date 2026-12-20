@@ -40,7 +40,10 @@ const now = () => Number(fs.readFileSync(process.env.AS_TEST_CLOCK, 'utf8'));
 globalThis.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [now()])); }
   static now() { return now(); }
-};`);
+};
+// The faked clock also drives the bridge's elapsed time, so a jump is not a W4 clock fault (src/env.mjs fixture runtime).
+if (globalThis[Symbol.for('dalan.fixture.runtime')] !== true) Object.defineProperty(globalThis, Symbol.for('dalan.fixture.runtime'), { value: true });
+Object.defineProperty(globalThis, Symbol.for('dalan.fixture.clock'), { value: now });`);
 const failures = [], results = [];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // The one condition poll of this file: true as soon as the condition holds, false after the attempts.

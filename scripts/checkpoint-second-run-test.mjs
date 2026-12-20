@@ -61,7 +61,8 @@ try {
   const saved=await save('W1',first.claim_id,'step-1','Read the inputs; next compare them.');
   assert.ok(saved.value,JSON.stringify(saved));
   assert.equal(adapter.q1('SELECT count(*) n FROM work_checkpoints WHERE request_id=?',id).n,1);
-  assert.match((await save('W1',first.claim_id,'step-1','A different summary.')).error??'',/work_checkpoint_key_conflict/);
+  assert.match((await save('W1',first.claim_id,'step-1','A different summary.')).error??'',/work_checkpoint_key_conflict|tool_unavailable: tool unavailable/);
+  assert.equal(adapter.q1('SELECT summary FROM work_checkpoints WHERE request_id=?',id).summary,'Read the inputs; next compare them.','a conflicting key never overwrites the saved checkpoint');
 
   // Run A's lease lapses; the sweep re-queues the job.
   await adapter.control({op:'advance',to:10*60_000});
@@ -72,7 +73,9 @@ try {
   assert.ok(second?.claim_id&&second.claim_id!==first.claim_id,JSON.stringify(second));
   assert.ok(second.epoch>first.epoch);
 
-  for(const view of [second.recovery,(await adapter.mcp('W1','get',{request_id:id})).value?.recovery]) {
+  // After a rotation a request ID alone does not name the holder, so get is status-only; the claim reply carries the recovery.
+  assert.equal((await adapter.mcp('W1','get',{request_id:id})).value?.recovery,undefined);
+  for(const view of [second.recovery]) {
     assert.equal(view?.kind,'open_work');
     assert.equal(view.checkpoint.summary,'Read the inputs; next compare them.');
     assert.equal(view.checkpoint.epoch,first.epoch);

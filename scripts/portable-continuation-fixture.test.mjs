@@ -9,6 +9,7 @@ import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
 import {captureRequesterLocalContext,decodeRequesterLocalContext} from '../src/requester-local-context.mjs';
 import {materialize} from '../src/patch-apply.mjs';
 import {WORK_CONTRACT_VERSION} from '../src/contract-versions.mjs';
+import {answerReceiptProof} from '../src/answer-owner-receipt.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const owner='inert-owner-receipt', old='fixture_portable_original';
@@ -24,7 +25,9 @@ test('portable owner operations preserve one work/handle identity without requir
   const prior={request_id:old,subagent_id:handle,status:'finished',offer:{state:'completed'},
     report:{receipt_id:'fixture-original-receipt',outcome:'completed',result:'Answer.\r\n  Original document.\n'}};
   const trace=[], submissions=[];
+  fs.mkdirSync(path.join(root,'receipts'),{mode:0o700});
   const route=createRequesterWorkRoute({
+    answerReceiptsDir:path.join(root,'receipts'),
     credential:subagent=>{assert.equal(subagent,handle);return owner;},
     capture:(selection,maxBytes)=>captureRequesterLocalContext({root,selection,maxBytes,localRequester:true,
       policy:{excludedPaths:[],credentialPathTerms:[]}}),
@@ -51,10 +54,14 @@ test('portable owner operations preserve one work/handle identity without requir
         assert.equal(url.searchParams.get('id'),old);
         return prior;
       }
-      if(endpoint==='/questions')return {request_id:old,questions:[{question_id:'fixture-question',epoch:2}]};
+      if(endpoint==='/questions') {
+        // The model-answer readback names the exact question, its epoch and this handle, so a lost reply can be reconciled.
+        if(url.searchParams.get('model_answer_replay')==='1')return {request_id:old,subagent_id:handle,question_id:'fixture-question',epoch:2,model_answer_replay:1,state:'open',purpose:'clarification'};
+        return {request_id:old,questions:[{question_id:'fixture-question',epoch:2}]};
+      }
       if(endpoint==='/answer'){
         assert.deepEqual(payload.authority,{request_id:old,question_id:'fixture-question',epoch:2,answer_digest:sha('Yes.')});
-        return {request_id:old,question_id:'fixture-question',accepted:true};
+        return {request_id:old,question_id:'fixture-question',answered:true,accepted:true,answer_receipt:answerReceiptProof(payload)};
       }
       if(endpoint==='/cancel-if-queued'){
         assert.deepEqual(payload,{id:old,command_key:'fixture-withdraw'});

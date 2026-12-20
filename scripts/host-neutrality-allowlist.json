@@ -33,9 +33,19 @@
     ],
     "tokens": 0
   },
+  "src/acp-cancel-locator.mjs": {
+    "imports": [
+      "../integrations/t3/acp-kit/src/session-store.mjs"
+    ],
+    "tokens": 0
+  },
   "src/acp-context.mjs": {
     "imports": [],
     "tokens": 0
+  },
+  "src/admin-http-client.mjs": {
+    "imports": [],
+    "tokens": 2
   },
   "src/admin-socket.mjs": {
     "imports": [],
@@ -173,6 +183,10 @@
     "imports": [],
     "tokens": 1
   },
+  "src/diagnostic-events.mjs": {
+    "imports": [],
+    "tokens": 2
+  },
   "src/diagnostic.mjs": {
     "imports": [],
     "tokens": 0
@@ -197,9 +211,22 @@
     "imports": [],
     "tokens": 0
   },
+  "src/dry-run-truth.test.mjs": {
+    "imports": [
+      "./destinations/t3.mjs"
+    ],
+    "tokens": 3
+  },
   "src/durable-waiters.mjs": {
     "imports": [],
     "tokens": 0
+  },
+  "src/env-defaults-guard.test.mjs": {
+    "imports": [
+      "./destinations/t3.mjs",
+      "./t3.mjs"
+    ],
+    "tokens": 4
   },
   "src/env.mjs": {
     "imports": [],
@@ -299,7 +326,7 @@
   },
   "src/limits.mjs": {
     "imports": [],
-    "tokens": 2
+    "tokens": 3
   },
   "src/loopback-probe.mjs": {
     "imports": [],
@@ -339,7 +366,7 @@
   },
   "src/owner-attention.mjs": {
     "imports": [],
-    "tokens": 6
+    "tokens": 7
   },
   "src/owner-http-contract.test.mjs": {
     "imports": [],
@@ -379,6 +406,12 @@
   },
   "src/prepared-node-modules.mjs": {
     "imports": [],
+    "tokens": 0
+  },
+  "src/private-state-transaction.mjs": {
+    "imports": [
+      "../integrations/t3/acp-kit/src/lock.mjs"
+    ],
     "tokens": 0
   },
   "src/process-inspection.mjs": {
@@ -445,6 +478,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/refusal-acceptability.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
   "src/rejections.mjs": {
     "imports": [],
     "tokens": 0
@@ -455,7 +492,7 @@
   },
   "src/requester-advice.mjs": {
     "imports": [],
-    "tokens": 1
+    "tokens": 3
   },
   "src/requester-advice.test.mjs": {
     "imports": [],
@@ -476,6 +513,12 @@
   "src/result-binding.mjs": {
     "imports": [],
     "tokens": 0
+  },
+  "src/route-authz.test.mjs": {
+    "imports": [
+      "./t3-control.mjs"
+    ],
+    "tokens": 4
   },
   "src/route-custody.mjs": {
     "imports": [],
@@ -511,7 +554,7 @@
   },
   "src/server.mjs": {
     "imports": [],
-    "tokens": 48
+    "tokens": 50
   },
   "src/service-auto-update.mjs": {
     "imports": [],
@@ -571,7 +614,7 @@
   },
   "src/store.mjs": {
     "imports": [],
-    "tokens": 46
+    "tokens": 49
   },
   "src/submission-policy.mjs": {
     "imports": [],
@@ -593,7 +636,7 @@
     "imports": [
       "./t3.mjs"
     ],
-    "tokens": 38
+    "tokens": 41
   },
   "src/try-command.mjs": {
     "imports": [],

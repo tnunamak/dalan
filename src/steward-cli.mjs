@@ -15,7 +15,7 @@ import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal, remoteF
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
-import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherIdentity } from './publisher-credential.mjs';
+import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherCredential } from './publisher-credential.mjs';
 import { readEnv } from './env.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -29,8 +29,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
   const getJob = id => deps.request('/get?id=' + encodeURIComponent(id) + '&peek=1', 'GET', null, headers(id));
   const remoteFor = (clone, repo) => remoteForRepo(clone, repo);
   return {
-    // Every receipt this home holds since `sinceMs`, except the jobs already settled; then their states from the bridge.
-    scanReceipts: ({ sinceMs, settled }) => scanOwnerReceipts(deps.receipts, { sinceMs, settled }),
+    scanReceipts: options => scanOwnerReceipts(deps.receipts, options),
     statuses: (items, options) => ownerStatuses((route, method, payload) => deps.request(route, method, payload), items, options),
     getJob,
     owns: id => fs.existsSync(ownerReceiptFile(deps.receipts, id)),
@@ -57,18 +56,37 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     // The job a content-addressed branch was published for, from the publication record.
     requestIdForBranch: (branch, repo) => readPublicationByBranch(grantFile, branch, { repo })?.request_id ?? null,
     // Builds the fix commit and keeps it in the clone. Nothing is written to the remote.
-    async buildFix({ clone, repo, branch, expectedSha, got, art, message }) {
+    async buildFix({ clone, repo, branch, expectedSha, originalRequestId, got, art, message }) {
       // The owner's publisher setting is judged before the patch is even downloaded (v3:591): a setting only the owner can change is
       // not retried, and the refusal names which part is missing or invalid.
-      const publisher = readPublisherIdentity(grantFile);
+      const publisher = readPublisherCredential(grantFile);
       if (!publisher) {
         const field = publisherAttestationProblem(grantFile);
         if (field) throw Object.assign(new Error(`steward: publisher_attestation_invalid: publisher.json fails on ${field}, so no fix commit was built. Fix: correct that field in publisher.json (required: ${PUBLISHER_ATTESTATION_FIELDS.filter(name => name !== 'commit_email').join(', ')})`), { local_code: 'publisher_attestation_invalid' });
       }
       if (!publisher || !publisher.covers(repo)) throw publisherRefusal(publisher ? 'publisher_credential_scope' : 'publisher_credential_missing', repo);
+      let source;
+      try { source = await getJob(originalRequestId); }
+      catch { throw Object.assign(new Error('the original job’s writable scope could not be read'), { local_code: 'steward_fix_scope_retry' }); }
+      if (source?.request_id !== originalRequestId || typeof source.status !== 'string') {
+        throw Object.assign(new Error('the original job’s owner response could not be verified'), { local_code: 'steward_fix_scope_retry' });
+      }
+      if (source.status !== 'finished' || source.cancellation_requested ||
+          source.authority_revoked || source.revised_by || source.publication_authority?.ended === true ||
+          (source.required_capabilities != null && (!Array.isArray(source.required_capabilities) || source.required_capabilities.length !== 0))) {
+        throw Object.assign(new Error('the original job’s writable scope could not be verified'), { local_code: 'steward_fix_scope_unverified' });
+      }
+      // An identified, finished reply whose assignment did not survive the read is the same could-not-be-read
+      // class as a null reply: retry it. Only a well-formed reply that disproves the authority is terminal.
+      if (!Array.isArray(source.assignment?.inputs) || typeof source.report?.outcome !== 'string') {
+        throw Object.assign(new Error('the original job’s writable scope could not be read'), { local_code: 'steward_fix_scope_retry' });
+      }
+      if (source.report.outcome !== 'completed' || source.assignment.inputs.filter(input => typeof input?.github_repo === 'string' && input.github_repo.toLowerCase() === repo.toLowerCase() && /^[a-f0-9]{40}$/.test(input.base_sha)).length !== 1) {
+        throw Object.assign(new Error('the original job’s writable scope could not be verified'), { local_code: 'steward_fix_scope_unverified' });
+      }
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
       const recorded = got.report?.created_at, ms = Date.parse(recorded);
-      return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message, repo,
+      return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, originalAssignment: source.assignment, message, repo,
         commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null, publisher });
     },
     submit: ({ payload, worker, execution }) => deps.submitFile(payload, worker, execution),

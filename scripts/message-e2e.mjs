@@ -156,7 +156,7 @@ async function main() {
   const beforeRestart=await callTool(secret,'get',{request_id:requestId});
   assert(JSON.stringify(repeat.owner_notes)===JSON.stringify(beforeRestart.owner_notes),'repeat claim notes differ');
   assert(repeat.owner_notes.map(n=>n.text).join('|')===['first answer','second answer',maxText].join('|'),'note ordering or text changed');
-  assert(repeat.owner_notes.every(n=>n.id&&n.at&&Object.keys(n).sort().join(',')==='at,id,text'),'note result shape');
+  assert(repeat.owner_notes.every(n=>n.id&&n.at&&Object.keys(n).sort().join(',')==='at,id,kind,revision_seq,text'),'note result shape');
   const listed=await rpc(secret,'events/list',{});
   assert(!listed.result.events[0].payloadSchema.properties.note_id,'event schema must stay identical to the catalog ChatGPT cached (no note_id)');
   const progress=note=>callTool(secret,'progress',{request_id:requestId,claim_id:claim.claim_id,note});

@@ -15,9 +15,9 @@
 //       Send the saved envelope (deps.post). A lost reply or timeout re-sends the identical envelope, original key and
 //       original expected revision, never a refreshed one. command_conflict, revision_conflict, answer_conflict
 //       and ALREADY_ANSWERED are settled by reading the question back (deps.readQuestion): equal text is confirmed;
-//       anything else throws answer_conflict and the journal is left as it is. Retention or authority loss marks
+//       an ended question settles stale/digest-only, otherwise a different answer is a conflict. Retention or authority loss marks
 //       the journal "unknown" and throws answer_state_unknown; a later run with the same text resumes and re-sends
-//       the saved attempt.
+//       the saved attempt. An unmatched successful response parks that exact attempt for readback only.
 //   reconcile(job, questionId, deps)      -> {state, ...}   (never sends an answer)
 //       Settle a saved attempt by reading the server back (deps.readQuestion). state is one of:
 //       "none" (no journal) | "committed" | "stale" (grant ended; the answer was not applied) | "confirmed" (the server holds our text; the journal is now committed) |
@@ -36,11 +36,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { answerReceiptProof } from './answer-owner-receipt.mjs';
+import { withPrivateStateLock } from './private-state-transaction.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 
 const JOB_ID = /^[-\w]{8,128}$/;
 const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const MAX_ANSWER_BYTES = 4096;
-const STATES = new Set(['prepared', 'committed', 'stale', 'unknown']);
+const STATES = new Set(['prepared', 'committed', 'stale', 'unknown', 'receipt_unconfirmed']);
 const digestOnly = state => state === 'committed' || state === 'stale';
 const READBACK = /command_conflict|revision_conflict|answer_conflict|ALREADY_ANSWERED/;
 const STATE_LOST = /TOMBSTONE|invalid owner capability|unauthorized|no job ".*" in this bridge home|owner capability/i;
@@ -56,6 +59,22 @@ export function journalPath(receiptsDir, job, questionId) {
   const legacy = `${fileStem(questionId)}.json`;
   return path.join(receiptsDir, `${job}.answers`,
     Buffer.byteLength(legacy) <= 255 ? legacy : `~${sha256(questionId)}.json`);
+}
+
+const modelFilename = (handle, questionId) => `+model+${sha256(JSON.stringify([handle,questionId]))}.json`;
+const modelFile = (receiptsDir, job, handle, questionId) => path.join(receiptsDir, `${job}.answers`,modelFilename(handle,questionId));
+const modelKey = (handle,questionId,epoch) => `model-answer:${sha256(JSON.stringify([handle,questionId,epoch]))}`;
+function validatedModel(entry,file,job) {
+  const ok = entry?.kind==='continuing_model' && entry.v===1 && entry.job===job &&
+    typeof entry.handle==='string' && /^sg_[A-Za-z0-9_-]{16,128}$/u.test(entry.handle) &&
+    typeof entry.question_id==='string' && QUESTION_ID.test(entry.question_id) &&
+    Number.isSafeInteger(entry.expected_revision) && entry.expected_revision>=0 &&
+    typeof entry.text_sha256==='string' && /^[a-f0-9]{64}$/u.test(entry.text_sha256) &&
+    !Object.hasOwn(entry,'text') && STATES.has(entry.state) &&
+    entry.key===modelKey(entry.handle,entry.question_id,entry.expected_revision) &&
+    path.basename(file)===modelFilename(entry.handle,entry.question_id);
+  if (!ok) throw corruptJournal(file);
+  return entry;
 }
 
 function fsyncDir(dir, io = fs) {
@@ -109,9 +128,12 @@ export function inspectJournalFile(receiptsDir, job, name, { validateLegacy = fa
   const unsafeFile = () => new AnswerJournalError('unsafe_journal_entry', 'answer journal is not a regular file');
   if (!JOB_ID.test(job) || typeof name !== 'string' || path.basename(name) !== name || !name.endsWith('.json')) throw badName();
   const file = path.join(receiptsDir, `${job}.answers`, name);
+  const model = name.startsWith('+model+');
   const hashed = name.startsWith('~');
   let questionId;
-  if (hashed) {
+  if (model) {
+    if (!/^\+model\+[a-f0-9]{64}\.json$/u.test(name)) throw badName();
+  } else if (hashed) {
     if (!/^~[a-f0-9]{64}\.json$/u.test(name)) throw badName();
   } else {
     try { questionId = decodeURIComponent(name.slice(0, -5)); } catch { throw badName(); }
@@ -120,7 +142,7 @@ export function inspectJournalFile(receiptsDir, job, name, { validateLegacy = fa
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink()) throw unsafeFile();
   // Retention has always pruned canonical encoded names without reading their contents.
-  if (!hashed && !validateLegacy) return { questionId, stat };
+  if (!hashed && !model && !validateLegacy) return { questionId, stat };
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     // Where O_NOFOLLOW is unavailable, verify the opened identity before any data read.
@@ -128,6 +150,10 @@ export function inspectJournalFile(receiptsDir, job, name, { validateLegacy = fa
       if (!current.isFile() || current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino) throw unsafeFile();
     }
     const parsed = parseJournal(fs.readFileSync(fd, 'utf8'));
+    if (model) {
+      const entry = validatedModel(parsed, file, job);
+      return { questionId: entry.question_id, state: entry.state, stat };
+    }
     if (hashed) {
       questionId = parsed?.question_id;
       if (typeof questionId !== 'string' || !QUESTION_ID.test(questionId)) throw corruptJournal(file);
@@ -162,20 +188,40 @@ function createJournal(file, entry, io) {
     return true;
   } finally { io.rmSync(tmp, { force: true }); }
 }
+const journalDigest = entry => entry.text_sha256 ?? sha256(entry.text);
+function refreshEntry(file, entry, io) {
+  let current;
+  if(entry.kind==='continuing_model'){
+    try{current=validatedModel(parseJournal(io.readFileSync(file,'utf8')),file,entry.job);}
+    catch(error){if(error.code==='ENOENT')current=null;else throw error;}
+  }else current=readJournal(file,entry.job,entry.question_id,io);
+  if(!current||current.key!==entry.key||current.expected_revision!==entry.expected_revision||
+    journalDigest(current)!==journalDigest(entry))
+    throw new AnswerJournalError('answer_journal_changed','The exact saved answer attempt changed. No journal data was replaced.');
+  Object.assign(entry,current);
+  if(!Object.hasOwn(current,'text')) delete entry.text;
+  return current;
+}
 function setState(file, entry, state, io = fs) {
-  if (entry.state === state && (!digestOnly(state) || !Object.hasOwn(entry, 'text'))) return;
-  const next = {...entry, state};
-  if (digestOnly(state)) {
-    next.text_sha256 ??= sha256(next.text);
-    delete next.text;
-  }
-  const tmp = stage(file, next, io);
-  try {
-    io.renameSync(tmp, file);
-    fsyncDir(path.dirname(file), io);
-    Object.assign(entry, next);
-    if (digestOnly(state)) delete entry.text;
-  } finally { io.rmSync(tmp, {force: true}); }
+  const lock=path.join(path.dirname(file),`.state-${sha256(path.basename(file))}.lock`);
+  return withPrivateStateLock(lock,()=>{
+    const current=refreshEntry(file,entry,io);
+    const target=digestOnly(current.state)||current.state==='receipt_unconfirmed'&&!digestOnly(state)?current.state:state;
+    if(current.state===target&&(!digestOnly(target)||!Object.hasOwn(current,'text')))return target;
+    const next={...current,state:target};
+    if(digestOnly(target)) {
+      next.text_sha256=journalDigest(current);
+      delete next.text;
+    }
+    const tmp=stage(file,next,io);
+    try {
+      io.renameSync(tmp,file);
+      fsyncDir(path.dirname(file),io);
+      Object.assign(entry,next);
+      if(digestOnly(target)) delete entry.text;
+      return target;
+    } finally { io.rmSync(tmp,{force:true}); }
+  });
 }
 
 function classify(error) {
@@ -216,7 +262,7 @@ export async function prepare(job, questionId, text, { receiptsDir, readRevision
   if (!matches) throw new AnswerJournalError('answer_text_mismatch',
     `question ${questionId} on ${job} already has a saved answer attempt with different text. Nothing was sent. Run the same command with the saved text to finish that attempt`,
     [`the saved attempt is in ${file}`]);
-  if (digestOnly(entry.state)) setState(file, entry, entry.state, io);
+  if (digestOnly(entry.state)) await setState(file, entry, entry.state, io);
   return { job, questionId, file, entry };
 }
 
@@ -237,40 +283,87 @@ async function settle(prepared, readQuestion, cause, io = fs) {
   const { job, questionId, file, entry } = prepared;
   let question;
   try { question = await readQuestion(); } catch (error) {
-    if (classify(error) === 'unknown') { setState(file, entry, 'unknown', io); throw unknownError(job, questionId, file, error); }
+    if (classify(error) === 'unknown') {
+      const state=await setState(file,entry,'unknown',io);
+      if(digestOnly(state)) return {state};
+      throw unknownError(job, questionId, file, error);
+    }
     throw error;
   }
-  if (question && question.answer === entry.text) { setState(file, entry, 'committed', io); return { state: 'confirmed' }; }
+  refreshEntry(file,entry,io);
+  if(digestOnly(entry.state))return {state:entry.state};
+  if (question && question.answer === entry.text) {
+    const state=await setState(file,entry,'committed',io);
+    return {state:state==='committed'?'confirmed':state};
+  }
   if (question && typeof question.answer === 'string') return { state: 'conflict', cause };
-  if (question && !answerable(question)) { setState(file, entry, 'stale', io); return { state: 'stale', cause }; }
+  if (question && !answerable(question)) return {state:await setState(file,entry,'stale',io),cause};
   return { state: 'pending', cause };
+}
+
+const terminalReply=(job,questionId,state)=>state==='committed'
+  ? answered(job,questionId,{journal:'committed'})
+  : {request_id:job,question_id:questionId,disposition:'stale'};
+
+const receiptMismatch=job=>new AnswerJournalError('answer_receipt_mismatch',
+  'The bridge did not confirm the exact original answer command. The saved attempt was kept for authenticated question readback, without another send.',
+  [`inspect with dalan questions ${job}`]);
+
+async function readUnconfirmed(prepared,readQuestion,io) {
+  const {job,questionId}=prepared;
+  if(typeof readQuestion!=='function')throw receiptMismatch(job);
+  const observed=await settle(prepared,readQuestion,undefined,io);
+  if(observed.state==='confirmed'||observed.state==='committed')return answered(job,questionId,{confirmed:true});
+  if(observed.state==='stale')return terminalReply(job,questionId,'stale');
+  throw receiptMismatch(job);
 }
 
 export async function send(prepared, { post, readQuestion, io = fs, attempts = 3, retryDelayMs = 200, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
   const { job, questionId, file, entry } = prepared;
-  if (entry.state === 'committed') return answered(job, questionId, { journal: 'committed' });
-  if (entry.state === 'stale') return {request_id:job,question_id:questionId,disposition:'stale'};
+  refreshEntry(file,entry,io);
+  if(digestOnly(entry.state)) return terminalReply(job,questionId,entry.state);
+  if(entry.state==='receipt_unconfirmed')return readUnconfirmed(prepared,readQuestion,io);
   // The envelope is frozen here. A retry sends these exact fields: same key, same expected revision, same text.
   const envelope = { id: job, question_id: questionId, text: entry.text, command_key: entry.key, ...(entry.expected_revision === null ? {} : { expected_revision: entry.expected_revision }) };
+  const proof=answerReceiptProof(envelope);
   for (let attempt = 1; ; attempt++) {
+    refreshEntry(file,entry,io);
+    if(digestOnly(entry.state))return terminalReply(job,questionId,entry.state);
+    if(entry.state==='receipt_unconfirmed')return readUnconfirmed(prepared,readQuestion,io);
     try {
       const reply = await post(envelope);
-      if (reply?.disposition === 'stale') {
-        if(reply.request_id!==job||reply.question_id!==questionId)
-          throw new AnswerJournalError('answer_receipt_mismatch','The stale answer receipt did not match the original question. The saved attempt was kept.');
-        setState(file, entry, 'stale', io);
-      } else setState(file, entry, 'committed', io);
-      return reply;
+      const stale=reply?.disposition==='stale'&&reply.answered!==true;
+      const committed=reply?.answered===true&&reply.disposition===undefined;
+      if(!proof||reply?.request_id!==job||reply?.question_id!==questionId||reply?.answer_receipt!==proof||!(stale||committed)) {
+        const state=await setState(file,entry,'receipt_unconfirmed',io);
+        if(digestOnly(state))return terminalReply(job,questionId,state);
+        throw receiptMismatch(job);
+      }
+      if(stale) {
+        const state=await setState(file,entry,'stale',io);
+        return terminalReply(job,questionId,state);
+      }
+      const state=await setState(file,entry,'committed',io);
+      const {answer_receipt: _proof, ...confirmed}=reply;
+      return state==='committed'?confirmed:terminalReply(job,questionId,state);
     } catch (error) {
       const kind = classify(error);
       if (kind === 'transport' && attempt < attempts) { await sleep(retryDelayMs * attempt); continue; }
       if (kind === 'transport') throw Object.assign(error, { fix: [`the answer may or may not have been applied; run the same answer command again to re-send the saved attempt (${file})`] });
-      if (kind === 'unknown') { setState(file, entry, 'unknown', io); throw unknownError(job, questionId, file, error); }
+      if (kind === 'unknown') {
+        const state=await setState(file,entry,'unknown',io);
+        if(digestOnly(state))return terminalReply(job,questionId,state);
+        throw unknownError(job, questionId, file, error);
+      }
       if (kind !== 'readback') throw error;
       const settled = await settle(prepared, readQuestion, error, io);
-      if (settled.state === 'confirmed') return answered(job, questionId, { confirmed: true });
-      const holder = settled.state === 'conflict' ? 'a different answer is already recorded for this question' : 'the server did not apply this answer and its state has moved on';
-      throw new AnswerJournalError('answer_conflict', `answer to ${questionId} on ${job} was refused (${error.message}): ${holder}. The saved attempt was left unchanged`, [`the saved attempt is in ${file}`]);
+      if (settled.state === 'confirmed'||settled.state==='committed') return answered(job, questionId, { confirmed: true });
+      if(settled.state==='stale')return terminalReply(job,questionId,'stale');
+      const holder = settled.state === 'conflict' ? 'a different answer is already recorded for this question' : 'the saved answer is not confirmed';
+      // Only the typed refusal token is repeated, never the bridge's prose.
+      const token=String(error?.code??'').match(READBACK)?.[0]??String(error?.message??'').match(READBACK)?.[0];
+      throw new AnswerJournalError('answer_conflict', `Answer to ${questionId} on ${job} was not confirmed${token?` (${token})`:''}: ${holder}.`,
+        [`read the original question with dalan questions ${job}`]);
     }
   }
 }
@@ -281,8 +374,7 @@ export async function reconcile(job, questionId, { receiptsDir, readQuestion, io
   const entry = readJournal(file, job, questionId, io);
   if (!entry) return { state: 'none' };
   if (digestOnly(entry.state)) {
-    setState(file, entry, entry.state, io);
-    return { state: entry.state };
+    return {state:await setState(file,entry,entry.state,io)};
   }
   const settled = await settle({ job, questionId, file, entry }, readQuestion, undefined, io);
   return { state: settled.state };
@@ -290,4 +382,181 @@ export async function reconcile(job, questionId, { receiptsDir, readQuestion, io
 
 export async function answerThroughJournal({ job, questionId, text, ...deps }) {
   return send(await prepare(job, questionId, text, deps), deps);
+}
+
+// A continuing model answer stores identity and digest, never plaintext. A
+// repeat call must present the same text to reproduce the exact envelope,
+// unless readback proves the saved attempt was never committed (no model
+// receipt and the question is still answerable), in which case a revised
+// answer may supersede it. A definitive refusal (owner not opted in, budget
+// exhausted, authority mismatch) commits nothing, so it marks the journal
+// stale; a lost reply keeps it prepared until readback settles it.
+const DEFINITIVE_REFUSAL=/model_answer_not_opted_in|model_answer_budget_exhausted|model_answer_authority_mismatch/;
+const ENDED_MODEL_STATES=['expired','declined','closed','retired','superseded','no_successor','consumed','timed_out','stale'];
+function replaceJournal(file,entry,io){
+  const tmp=stage(file,entry,io);
+  try{ io.renameSync(tmp,file); fsyncDir(path.dirname(file),io); }
+  finally{ io.rmSync(tmp,{force:true}); }
+  return entry;
+}
+// Repair a wrong mode (e.g. receipts restored from backup as 0755/0644) when the
+// entry is ours and not a symlink; anything else is reported with the exact fix.
+function repairMode(target, want, kind) {
+  let stat;
+  try { stat=fs.lstatSync(target); } catch (error) { if(error.code==='ENOENT') return; throw error; }
+  const rightKind=kind==='directory'?stat.isDirectory():stat.isFile();
+  const owned=typeof process.getuid!=='function'||stat.uid===process.getuid();
+  if(rightKind&&!stat.isSymbolicLink()&&owned&&(stat.mode&0o777)!==want) {
+    try { fs.chmodSync(target,want); stat=fs.lstatSync(target); } catch { /* reported below */ }
+  }
+  if(!rightKind||stat.isSymbolicLink()||(stat.mode&0o777)!==want)
+    throw new AnswerJournalError('answer_state_unknown',
+      `Could not lock the saved answer safely. Nothing was sent. The model answer lock ${kind} ${target} must be a private ${kind} with mode 0${want.toString(8)}; it is currently mode 0${(stat.mode&0o777).toString(8)}${stat.isSymbolicLink()?' and a symlink':''}.`,
+      [`set mode 0${want.toString(8)} on ${target} (for example: chmod 0${want.toString(8)} ${target}), replacing it first if it is a symlink or not a ${kind}, then answer again`]);
+}
+// Bound how long the lock holder may wait on the bridge, so a hung readback or
+// POST cannot wedge this question (or, with per-question locks, any other) for
+// the life of the process. A timed-out POST may still land; the prepared
+// journal makes the same-text retry reconcile it by readback, as with a lost reply.
+const LOCK_HOLD_TIMEOUT_MS=60_000;
+// `budget` counts only time spent waiting on the bridge (readback and POST). Local journal writes and their fsyncs are not
+// bridge waiting, so a slow disk can no longer spend the allowance before the first POST is even attempted.
+function boundedAwait(budget, start, what) {
+  if(budget.left<=0) return Promise.reject(new AnswerJournalError('answer_state_unknown',
+    `The answer ${what} did not finish within the time one answer may hold its lock. Nothing new was prepared; answer again with the same text to resume the saved attempt.`));
+  let timer;
+  const began=Date.now();
+  return Promise.race([Promise.resolve().then(start),
+    new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new AnswerJournalError('answer_state_unknown',
+      `The answer ${what} did not finish within the time one answer may hold its lock. It may or may not have been applied; answer again with the same text to resume the saved attempt.`)),budget.left); })])
+    .finally(()=>{ clearTimeout(timer); budget.left-=Date.now()-began; });
+}
+export async function answerContinuingModel({ receiptsDir, job, handle, questionId, text, readQuestion, post, io=fs, lockHoldTimeoutMs=LOCK_HOLD_TIMEOUT_MS }) {
+  checkInput(job,questionId,text);
+  if (typeof receiptsDir!=='string'||!path.isAbsolute(receiptsDir)||
+      typeof handle!=='string'||!/^sg_[A-Za-z0-9_-]{16,128}$/u.test(handle))
+    throw new AnswerJournalError('answer_state_unknown','Could not bind the local journal to this continuing work. Nothing was sent.');
+  const file=modelFile(receiptsDir,job,handle,questionId), digest=sha256(text);
+  // One lock file per question, outside per-job answer directories so it does not obstruct their retention
+  // prune; the file count is bounded by the questions answered from these receipts, like the journals.
+  // The kernel frees the SQLite lock on process exit, including SIGKILL. Hold it across readback, any
+  // replacement, POST and settlement, for at most lockHoldTimeoutMs of bridge waiting.
+  const dir=path.join(receiptsDir,'.model-answer-locks');
+  const lockFile=path.join(dir,`${sha256(JSON.stringify([job,handle,questionId]))}.sqlite`);
+  const busy='another model answer is in progress';
+  let unlock;
+  try {
+    mkdirDurable(dir,fs);
+    repairMode(dir,0o700,'directory');
+    repairMode(lockFile,0o600,'file');
+    unlock=acquirePrivateLock(lockFile,busy);
+  } catch(error) {
+    if(error.message===busy) throw new AnswerJournalError('answer_busy','Another answer is being checked or sent. Retry after it finishes. Nothing was sent by this call.');
+    if(error instanceof AnswerJournalError) throw error;
+    throw new AnswerJournalError('answer_state_unknown',
+      `Could not lock the saved answer safely. Nothing was sent. Check the model answer lock folder ${dir} (mode 0700) and lock file ${lockFile} (mode 0600): ${error.message}`,
+      [`make sure ${dir} is a private directory with mode 0700 and ${lockFile} is a private regular file with mode 0600, then answer again`]);
+  }
+  const budget={left:Number.isFinite(lockHoldTimeoutMs)&&lockHoldTimeoutMs>0?lockHoldTimeoutMs:LOCK_HOLD_TIMEOUT_MS};
+  try {
+    return await answerContinuingModelLocked({file,digest,job,handle,questionId,text,io,
+      readQuestion:()=>boundedAwait(budget,readQuestion,'readback'),
+      post:envelope=>boundedAwait(budget,()=>post(envelope),'post')});
+  } finally {
+    // An unlock failure (e.g. SQLite ROLLBACK) must never mask the answer
+    // result or the original typed error; closing the database and process
+    // exit both release the kernel lock.
+    try { unlock(); } catch { /* result or original error stands */ }
+  }
+}
+async function answerContinuingModelLocked({file,digest,job,handle,questionId,text,readQuestion,post,io}) {
+  const read=()=>{
+    let fd;
+    try { fd=io.openSync(file,io.constants.O_RDONLY | (io.constants.O_NOFOLLOW??0) | (io.constants.O_NONBLOCK??0)); }
+    catch (error) { if(error.code==='ENOENT')return null; throw error; }
+    try {
+      const stat=io.fstatSync(fd);
+      if(!stat.isFile()||stat.size>4096) throw corruptJournal(file);
+      return validatedModel(parseJournal(io.readFileSync(fd,'utf8')),file,job);
+    } finally { io.closeSync(fd); }
+  };
+  let entry=read();
+  let priorUnresolved=entry?.state==='prepared';
+  // Even a local committed receipt cannot substitute for current owner scope,
+  // and readback decides whether a different text may supersede the journal.
+  const view=await readQuestion();
+  if(view?.request_id===job&&Array.isArray(view?.questions)&&view.model_answer_replay!==1)
+    throw new AnswerJournalError('answer_replay_unsupported','This bridge does not support model-answer readback, so a lost answer reply could not be recovered safely. Nothing was sent; upgrade the bridge, then answer again.');
+  if(view?.request_id!==job||view?.subagent_id!==handle||view?.question_id!==questionId||
+      !Number.isSafeInteger(view.epoch)||view.epoch<0||view.model_answer_replay!==1)
+    throw new AnswerJournalError('answer_state_unknown','The bridge did not verify the original question and owner scope. Nothing was sent.');
+  const reply={request_id:job,question_id:questionId};
+  if(view.model_receipt?.answer_digest===digest){
+    if(view.model_receipt.epoch!==view.epoch)
+      return {...reply,disposition:'stale'};
+    // The bridge confirms this text at the current epoch. Settle the journal
+    // either way: committed only when the saved attempt is exactly this one,
+    // stale when its revision or text differs, so no entry is left prepared
+    // to be re-reported on every retry.
+    if(entry) setState(file,entry,
+      entry.text_sha256===digest&&entry.expected_revision===view.epoch?'committed':'stale',io);
+    return {...reply,answered:true,confirmed:true};
+  }
+  if(view.model_receipt){
+    if(entry?.state==='committed'&&entry.text_sha256!==digest)
+      throw new AnswerJournalError('answer_text_mismatch','This question already has a saved model answer with different text. Nothing was sent.');
+    if(entry&&entry.state!=='committed') setState(file,entry,'stale',io);
+    throw new AnswerJournalError('answer_conflict','A different model answer is already recorded for this question. Nothing was sent.');
+  }
+  if (entry?.state==='committed')
+    throw new AnswerJournalError(entry.text_sha256===digest?'answer_state_unknown':'answer_text_mismatch',
+      entry.text_sha256===digest?'The saved answer is not confirmed by the bridge. Nothing was sent.'
+        :'This question already has a saved model answer with different text. Nothing was sent.');
+  if ((entry&&entry.expected_revision!==view.epoch)||ENDED_MODEL_STATES.includes(view.state)) {
+    if(entry) setState(file,entry,'stale',io);
+    return {...reply,disposition:'stale'};
+  }
+  if(['answered','input_ready'].includes(view.state)){
+    if(entry) setState(file,entry,'stale',io);
+    throw new AnswerJournalError('answer_conflict','This question already has an answer. Nothing was sent.');
+  }
+  if(!['open','parked'].includes(view.state)||view.purpose!=='clarification')
+    throw new AnswerJournalError('answer_state_unknown','The saved answer is not confirmed and the exact question is not proved answerable. Nothing was sent.');
+  // An answerable question with no receipt does not prove that a prior
+  // POST won't land. A prepared attempt owns its exact text/key until a
+  // definitive disposition; only its same-text replay may leave this lock.
+  if(priorUnresolved&&entry.text_sha256!==digest)
+    throw new AnswerJournalError('answer_state_unknown',
+      'A saved answer with different text is still unconfirmed. Nothing new was sent. Retry with the original text to recover that attempt.',
+      ['use the original text again to check or resume the saved answer; do not revise it while its outcome is unknown']);
+  if(!entry||entry.state==='stale'){
+    const fresh={v:1,kind:'continuing_model',job,handle,question_id:questionId,expected_revision:view.epoch,
+      text_sha256:digest,key:modelKey(handle,questionId,view.epoch),state:'prepared'};
+    if(entry) entry=replaceJournal(file,fresh,io);
+    else {
+      if(createJournal(file,fresh,io)) entry=fresh;
+      else { entry=read(); priorUnresolved=true; }
+      if(!entry) throw corruptJournal(file);
+      if(entry.text_sha256!==digest||entry.state!=='prepared'||entry.expected_revision!==view.epoch)
+        throw new AnswerJournalError('answer_state_unknown','The saved attempt changed during readback. Nothing was sent.');
+    }
+  }
+  const exact={id:job,question_id:questionId,text,command_key:entry.key,expected_revision:entry.expected_revision,answered_by:'model',
+    authority:{request_id:job,question_id:questionId,epoch:entry.expected_revision,answer_digest:digest}};
+  // Each call may send once and only on freshly verified pending evidence.
+  // A lost reply leaves the exact envelope recoverable by the next call; a
+  // definitive refusal of a fresh send may settle it. Refusing a replay
+  // doesn't settle the earlier request, which may still be in flight.
+  let observed;
+  try { observed=await post(exact); }
+  catch(error){
+    if(!priorUnresolved&&error?.kind!=='transport'&&DEFINITIVE_REFUSAL.test(`${error?.code??''} ${error?.message??''}`))
+      setState(file,entry,'stale',io);
+    throw error;
+  }
+  if(observed?.request_id!==job||observed?.question_id!==questionId||
+      (observed.answered!==true&&observed.disposition!=='stale'))
+    throw new AnswerJournalError('answer_receipt_mismatch','The bridge did not return the exact answer receipt; recover by reading the saved attempt again.');
+  setState(file,entry,observed.disposition==='stale'?'stale':'committed',io);
+  return observed;
 }

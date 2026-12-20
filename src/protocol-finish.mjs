@@ -1,8 +1,11 @@
 import {openSync,closeSync,fstatSync,lstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {validateWorkerFailureType} from './failure-type.mjs';
 import {checkBlockedReportReason,FINISH_ATTACHMENT_LIMITS,finishAttachmentUnavailable} from './finish-result.mjs';
 import {createResultBindings} from './result-binding.mjs';
 import {canonicalFinishAttachments,finishReplayIdentity,readPrivateFinishReplay} from './delegated-results-store.mjs';
+import { decodeUploadedPatch } from './uploaded-apply-patch.mjs';
+import { assertNamedFinishPatch,patchEvidenceMismatch } from './patch-evidence-binding.mjs';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 function canonical(value) {
   if(value===null||typeof value==='string'||typeof value==='boolean')return value;
@@ -43,7 +46,7 @@ function nativeArtifactIdentity(stat,row) {
 }
 const nativeArtifactBinding=row=>JSON.stringify([row.id,row.request_id,row.claim_id,row.client_artifact_id,
   row.path,row.sha256,row.size,row.retention_until,row.origin_claim_id,row.origin_epoch]);
-function pinNativeArtifact(row) {
+function pinNativeArtifact(row,{identifyPatch=false}={}) {
   let fd;
   try {
     const identity=nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row);
@@ -55,7 +58,8 @@ function pinNativeArtifact(row) {
     if(createHash('sha256').update(bytes).digest('hex')!==row.sha256||
       nativeArtifactIdentity(fstatSync(fd,{bigint:true}),row)!==identity||
       nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row)!==identity)throw finishAttachmentUnavailable();
-    return {identity,binding:nativeArtifactBinding(row),
+    const patch=identifyPatch?decodeUploadedPatch(bytes).patch:null;
+    return {identity,binding:nativeArtifactBinding(row),patchDigest:patch?createHash('sha256').update(patch).digest('hex'):null,
       ref:{id:row.id,origin_claim:row.origin_claim_id,origin_epoch:row.origin_epoch,sha256:row.sha256,size:row.size}};
   } catch {throw finishAttachmentUnavailable();}
   finally {if(fd!==undefined)try {closeSync(fd);} catch {throw finishAttachmentUnavailable();}}
@@ -67,18 +71,53 @@ function recheckNativeArtifact(store,id,claimId,epoch,selected,pinned) {
       nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row)!==pinned.identity)throw finishAttachmentUnavailable();
   } catch {throw finishAttachmentUnavailable();}
 }
+// Historical held finishes did not retain the classification. Use only the
+// immutable attachment set and the exact original sealed rows, never prose.
+export function assertRetainedNativeFinishPatch(store,id,report,evidence) {
+  const artifact=evidence?.patch_artifact;
+  if(!artifact?.artifact_id||!Number.isSafeInteger(artifact.size)||artifact.size<=0||
+    Object.hasOwn(evidence,'named_finish_patch_digests'))return;
+  const bound=store.db.prepare('SELECT identity,receipt FROM immutable_result_bindings WHERE job=?').get(id);
+  if(!bound)throw patchEvidenceMismatch('the original named finish attachments cannot be verified');
+  let digests;
+  try {
+    const binding=JSON.parse(bound.identity);
+    if(JSON.parse(bound.receipt)?.receipt_id!==report.receipt_id||binding.job!==id||
+      binding.claim!==report.claim_id||!nat(binding.epoch)||binding.epoch<1||
+      !Array.isArray(binding.artifacts)||binding.artifacts.length>FINISH_ATTACHMENT_LIMITS.count)
+      throw finishAttachmentUnavailable();
+    let total=0;
+    digests=binding.artifacts.map(ref=>{
+      const row=store.db.prepare("SELECT * FROM artifacts WHERE id=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1")
+        .get(ref.id,id,binding.claim);
+      if(!row||row.origin_claim_id!==binding.claim||row.origin_epoch!==binding.epoch||
+        row.origin_claim_id!==ref.origin_claim||row.origin_epoch!==ref.origin_epoch||
+        row.size!==ref.size||row.sha256!==ref.sha256||!nat(row.size)||
+        row.size>FINISH_ATTACHMENT_LIMITS.perFileBytes||(total+=row.size)>FINISH_ATTACHMENT_LIMITS.totalBytes)
+        throw finishAttachmentUnavailable();
+      return pinNativeArtifact(row,{identifyPatch:true}).patchDigest;
+    }).filter(Boolean);
+  } catch {
+    throw patchEvidenceMismatch('the original named finish attachments cannot be verified');
+  }
+  assertNamedFinishPatch(evidence,digests);
+}
+
 export class ProtocolFinishTurnBack extends Error {
   constructor(reply){super('protocol_finish_deferred');this.reply=reply;}
 }
 
-export function finishProtocol(store,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence=null,connectionId=null) {
+export function finishProtocol(store,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence=null,connectionId=null,noteAcks=[],failureType=undefined) {
+  const label=validateWorkerFailureType(failureType,outcome);
   // Parent never routes cancelled native finishes back here. Native finish owns
   // its late-evidence transaction and throws only after that audit commits.
   if(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status==='cancelled')
-    return store.finish(id,claimId,outcome,summary,result,subject,evidence,worker,null,null,connectionId);
+    return store.finish(id,claimId,outcome,summary,result,subject,evidence,worker,null,null,connectionId,[],noteAcks,failureType);
   const rollback=[];
   try {return store.transaction(()=>{
-    const claim=store.assertFinishClaim(id,claimId,subject,worker,{finishing:true});
+    const ackWasLive=!noteAcks.length||store.liveForNoteAck(id,claimId);
+    const held=store.heldNativeEpoch(id,claimId);
+    const claim=store.assertFinishClaim(id,claimId,subject,worker,{finishing:true,preterminal:held});
     // Commit-time authority gates both a fresh finish and a stored receipt replay.
     store.assertMutationConnection(id,claim,connectionId);
     if(!store.isProtocolJob(id))fail('protocol_required');
@@ -91,8 +130,8 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     // The client key is advisory (v3:679,702): replay identity is the finish
     // payload alone, so a regenerated summary, a reordered artifact set, or a
     // fresh key after a lost response still recovers the stored receipt.
-    const args={outcome,summary,result,artifact_ids:ids};
-    const report=store.db.prepare('SELECT receipt_id,claim_id,worker,outcome,summary,result FROM reports WHERE request_id=?').get(id);
+    const args={outcome,summary,result,artifact_ids:ids,...(noteAcks.length?{note_acks:noteAcks}:{}),...(failureType===undefined?{}:{failure_type:failureType})};
+    const report=store.db.prepare('SELECT receipt_id,claim_id,worker,outcome,summary,result,failure_type FROM reports WHERE request_id=?').get(id);
     if(report) {
       const binding=store.db.prepare('SELECT identity,receipt FROM immutable_result_bindings WHERE job=?').get(id);
       if(!binding||report.claim_id!==claimId||report.worker!==worker||
@@ -123,9 +162,9 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
       // A legacy report kept no submitted outcome; compare its effective one.
       const effective=replay===undefined?store.finishPatchOutcome(id,claimId,outcome,summary):{outcome,summary};
       const submitted=finishReplayIdentity({...effective,result,attachmentSet});
-      if(submitted===null||stored!==submitted)
+      if(submitted===null||stored!==submitted||report.failure_type!==label)
         throw Object.assign(new Error(JSON.stringify({error:'already_accepted',
-          message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
+          message:'This request already has a different accepted outcome, result, failure type or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
           request_id:id,receipt_id:report.receipt_id,
           receipt_hash:createHash('sha256').update(binding.receipt).digest('hex')})),{code:'already_accepted'});
       return {...saved.value,revision:saved.revision};
@@ -139,13 +178,35 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     let parsed;try{parsed=JSON.parse(result);}catch{fail('invalid_result_json');}
     if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||
       typeof parsed.source!=='string'||typeof parsed.policy!=='string')fail('binding_mismatch');
+    const pinAttachments=()=>{
+      if(ids.length>FINISH_ATTACHMENT_LIMITS.count)throw finishAttachmentUnavailable();
+      const authority=ids.length?store.finishAttachmentAuthority(id,claimId):null;
+      if(ids.length&&!authority)throw finishAttachmentUnavailable();
+      const rows=ids.map(selected=>nativeArtifactRow(store,id,claimId,claim.epoch,selected));
+      if(rows.reduce((sum,row)=>sum+row.size,0)>FINISH_ATTACHMENT_LIMITS.totalBytes)throw finishAttachmentUnavailable();
+      const pinned=rows.map(row=>pinNativeArtifact(row,{identifyPatch:held})),refs=pinned.map(entry=>entry.ref);
+      return {authority,pinned,refs};
+    };
+    // Held preterminal validation authenticates and pins existing bytes while
+    // the original lease is still ended. No adoption/check or lease revival
+    // is needed to inspect these exact attachments.
+    if(held&&ctx.revision!==store.protocolRevision(id))fail('revision_conflict');
+    const heldAttachments=held?pinAttachments():null;
+    const namedDigests=heldAttachments?[...new Set(heldAttachments.pinned.map(entry=>entry.patchDigest).filter(Boolean))]:null;
+    if(held&&!captureEvidence)assertNamedFinishPatch(evidence,namedDigests);
+    if(held)store.assertFinishClaim(id,claimId,subject,worker,{finishing:true});
     const receipt=store.protocolMutationInTransaction(id,claimId,subject,worker,
       {...ctx,operation:'finish',args},()=>{
-        if(ids.length>FINISH_ATTACHMENT_LIMITS.count)throw finishAttachmentUnavailable();
-        const authority=ids.length?JSON.stringify(store.finishAttachmentAuthority(id,claimId)):null;
-        const rows=ids.map(selected=>nativeArtifactRow(store,id,claimId,claim.epoch,selected));
-        if(rows.reduce((sum,row)=>sum+row.size,0)>FINISH_ATTACHMENT_LIMITS.totalBytes)throw finishAttachmentUnavailable();
-        const pinned=rows.map(pinNativeArtifact),refs=pinned.map(entry=>entry.ref);
+        const {authority:preparedAuthority,pinned,refs}=heldAttachments??pinAttachments();
+        const currentAuthority=ids.length?store.finishAttachmentAuthority(id,claimId):null;
+        if(held&&ids.length) {
+          // The native ledger advances its own revision entering this
+          // command; all non-command authority still binds the preflight.
+          const withoutRevision=({revision,...rest})=>JSON.stringify(rest);
+          if(!preparedAuthority||!currentAuthority||withoutRevision(preparedAuthority)!==withoutRevision(currentAuthority))
+            throw finishAttachmentUnavailable();
+        }
+        const authority=JSON.stringify(currentAuthority);
         const byId=new Map(refs.map(ref=>[ref.id,ref]));
         if(byId.size!==refs.length)fail('duplicate_artifact_reference');
         const bindings=createResultBindings({db:store.db,
@@ -173,7 +234,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
               if(JSON.stringify(store.finishAttachmentAuthority(id,claimId))!==authority)throw finishAttachmentUnavailable();
               for(let i=0;i<ids.length;i++)recheckNativeArtifact(store,id,claimId,claim.epoch,ids[i],pinned[i]);
             }
-            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids),acceptance:'unreviewed'};
+            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids,noteAcks,ackWasLive,namedDigests,failureType),acceptance:'unreviewed'};
             // A turn-back cannot commit any part of the transactional late revive.
             if(native.deferred&&native.terminal===false)throw new ProtocolFinishTurnBack(native);
             store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);

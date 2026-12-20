@@ -1,3 +1,4 @@
+import { localAlertEvent } from './diagnostic-events.mjs';
 import { beginDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -71,7 +72,7 @@ function logAlert(log,fields,key,hasPublisher) {
     loggedWithoutPublisher.add(key);
     if(loggedWithoutPublisher.size>1024) loggedWithoutPublisher.delete(loggedWithoutPublisher.values().next().value);
   }
-  log({kind:'alert',...fields});
+  log(localAlertEvent(fields.message));
 }
 async function emit(rawTitle,rawMessage,log,settings,options={}) {
   // A local log is useful evidence but never proof of owner delivery.
@@ -269,7 +270,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
     :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
-  try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',reason:String(error?.message??error)}); }
+  try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',error_class:'attention_unconfirmed'}); }
   if(liveness)await sendDotLivenessAlert(store,liveness,limits.dotLivenessLadder,sendResult,log);
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
@@ -317,7 +318,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   for(const alert of store.pendingDeliveryAlerts()) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
     if(!alert.logged_at) {
-      log({kind:'alert',...sanitizeAlertFields('Dalan attention',message)});
+      log({kind:'alert',alert_class:'uncertain_delivery'});
       store.deliveryAlertLogged(alert.notification_id);
     }
     if(await send('Dalan attention',message,`alert:uncertain:${alert.notification_id}`,{logged:true}))
@@ -338,14 +339,14 @@ async function checkAlertsNow(store,log,ownerAttention) {
   const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
   const firstError=steward.errors[0];
   const conditions={
-    claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported that its reviewer denied the claim of ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}${denied.capacity_hold_until?`. It was a capacity overrun, so re-wakes hold until a claimed assignment ends (at most until ${denied.capacity_hold_until})`:''}. The worker will not retry them and the bridge no longer re-wakes them; cancel or resubmit. Inspect with dalan get ID.`},
+    claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported a claim denial for ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}.${denied.capacity_hold_until?` A bridge re-wake hold is active (at most until ${denied.capacity_hold_until}).`:''} Inspect with dalan get ID.`},
     skipped_by_worker:{active:status.skipped_by_worker.count>0,message:()=>`skipped_by_worker: the worker listed but did not claim ${status.skipped_by_worker.count} queued assignment(s) despite free lanes: ${status.skipped_by_worker.request_ids.join(', ')}. They now list after their peers; cancel and re-issue, or take the work yourself.`},
     usage_over_estimate:{active:over.length>0,message:()=>`usage_over_estimate: ${over.map(o=>`${o.name} ${o.used}/${o.limit}${o.learned!==undefined?` (configured ${o.configured}, learned ${o.learned} from break ${o.break_id}${o.learned<o.limit?', floored':''})`:''}`).join('; ')}. Estimates only; the bridge holds no work for them. Inspect with dalan learned.`},
     subscription_lapse:{active:status.subscriptions_active>0&&expiresAt&&expiresAt-store.nowMs()<=lead},
     subscription_inactive:{active:status.subscriptions_active===0},
     callback_auth:{active:status.subscription.auth_failures>=3},
     pause_suspected:{active:classes.pause_suspected>0&&queued>0,message:()=>`pause_suspected: no worker tool call for ${minutes(live.worker_silence_ms??live.oldest_unclaimed_event_2xx_age_ms??0)} min while ${queued} assignments are queued (${slots}). Pause cause unconfirmed.`},
-    stale_claims:{active:live.stale_claims.count>0,message:()=>`stale_claims: ${live.stale_claims.count} claimed assignments idle up to ${minutes(live.stale_claims.max_idle_ms)} min (${slots}). Their leases have expired, so another claimant may take them over; the bridge does not abandon them by itself. Inspect with dalan claims.`},
+    stale_claims:{active:live.stale_claims.count>0,message:()=>`stale_claims: ${live.stale_claims.count} claimed assignment(s) with no progress or job-specific tool activity observed for up to ${minutes(live.stale_claims.max_idle_ms)} min (${slots}). Inactivity alone does not show that a lease expired or that another claimant can take over. Inspect with dalan claims.`},
     unclaimed_queued:{active:(live.unclaimed_after_reannounce?.count??0)>0,message:()=>`unclaimed_queued: ${live.unclaimed_after_reannounce.count} queued assignments outlived the ${minutes(limits.rewakeWindowMs)} min re-wake window without a claim (oldest queued ${minutes(live.unclaimed_after_reannounce.oldest_age_ms??0)} min, ${slots}). They are re-woken at most every ${minutes(limits.rewakeStaleMs??1200000)} min; the bridge does not cancel or park them. Inspect with dalan status --json.`},
     steward_stale:{active:steward.enabled&&steward.stale,message:()=>`steward_stale: the steward schedule is on but ${steward.last_pass_at?`its last pass finished ${minutes((steward.age_seconds??0)*1000)} min ago`:'no pass has finished yet'}, so finished patches are not being published and failing pull requests are not being repaired. ${stewardFix}`},
     steward_failing:{active:steward.enabled&&steward.failing,message:()=>`steward_failing: the last steward pass finished with an error${firstError?`: ${redactNote(firstError.object?`${firstError.object}: ${firstError.message}`:firstError.message??'unknown').slice(0,200)}`:''}. ${stewardFix}`},
@@ -375,9 +376,8 @@ async function checkAlertsNow(store,log,ownerAttention) {
   await stewardRefusedAlerts(store,steward,send);
   const denials=store.denialNotes();
   if(denials.matches.length) {
-    const quote=redactNote(denials.matches[0]).slice(0,80), more=denials.matches.length>1?` (+${denials.matches.length-1} more)`:'';
-    // Logged, not paged: a per-task auto-review block is the worker's own business; a real pause pages as pause_suspected or worker_break.
-    await emit('Dalan attention',`denial_mentioned: a worker note mentions a denial or pause: "${quote}"${more}. Likely pause cause; no action taken.`,log,settings,{logOnly:true});
+    // This diagnostic is journal-only; content remains on the original authenticated job read.
+    log({kind:'alert',alert_class:'denial_mentioned',matched_count:denials.matches.length});
   }
   store.ackDenialNotes(denials);
 }

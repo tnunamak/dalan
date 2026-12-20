@@ -95,9 +95,50 @@ test('install records the declaration and the observation', async () => {
   assert.equal(receipt.storage_observation.supported, true);
   assert.equal(receipt.install_phase, 'completed');
 });
-test('an unobservable home installs and the receipt says unknown', async () => {
+const statfsFault = code => { throw Object.assign(new Error('fixture inspection detail'), { code }); };
+
+test('operational statfs failures refuse inspection without falling back to a safe ancestor', () => {
+  for (const code of ['EIO','EACCES','ENOMEM']) {
+    const target = `${root}/missing-target`, visited = [];
+    const o = observeHomeStorage(target, { platform:'linux', exists:none, statfs:dir=>{
+      visited.push(dir);
+      if(dir===target)statfsFault(code);
+      return {type:0xef53};
+    } });
+    assert.deepEqual(visited,[target]);
+    assert.deepEqual([o.supported,o.fstype,o.inspection_failed],['unknown','unknown',true]);
+    assert.match(homeStorageRefusal(o),/^home_storage_unverified:/);
+    assert.doesNotMatch(homeStorageRefusal(o),/fixture inspection detail/);
+  }
+});
+
+test('an operational failure remains worse than a healthy home root and weaker than a proven sync marker', () => {
+  const home = `${root}/typed-home`;
+  const type = dir => dir.endsWith('/.local/state/dalan') ? statfsFault('EIO') : {type:0xef53};
+  const mixed = observeServiceHome(home,{platform:'linux',exists:none,statfs:type});
+  assert.equal(mixed.path,`${home}/.local/state/dalan`);
+  assert.match(homeStorageRefusal(mixed),/^home_storage_unverified:/);
+  const synced = observeServiceHome(home,{platform:'linux',exists:path=>path===`${home}/.dropbox`,statfs:type});
+  assert.match(homeStorageRefusal(synced),/^home_storage_unsupported:/);
+});
+
+test('install refuses an operational statfs fault before writing the home or unit', async () => {
+  const box = installBox(root, 'statfs-fault');
+  await assert.rejects(installService(box.options(), { ...box.seams, statfs:()=>statfsFault('EIO') }),
+    /home_storage_unverified:/);
+  assert.equal(fs.existsSync(box.home), false);
+  assert.equal(fs.existsSync(box.unitDir), false);
+  assert.equal(box.calls.length, 0);
+});
+
+test('an unavailable statfs operation or unlisted type remains unknown, not refused', async () => {
+  for (const code of ['ENOSYS','ENOTSUP','EOPNOTSUPP']) {
+    const observation=observeHomeStorage(root,{platform:'linux',statfs:()=>statfsFault(code),exists:none});
+    assert.equal(observation.supported,'unknown');
+    assert.equal(homeStorageRefusal(observation),null);
+  }
   const box = installBox(root, 'unknown');
-  await installService(box.options(), { ...box.seams, platform: 'linux', statfs: () => { throw Object.assign(new Error('x'), { code: 'EIO' }); } });
+  await installService(box.options(), { ...box.seams, platform: 'linux', statfs:statfsOf(0x794c7630) });
   assert.equal(box.receipt().storage_observation.supported, 'unknown');
   assert.equal(box.receipt().storage_class, 'unobserved', 'a receipt never claims local-unsynced for storage that was not observed');
 });

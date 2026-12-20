@@ -25,12 +25,12 @@ import {isDeepStrictEqual} from 'node:util';
 // w1_holds is a global allocator table whose rows the background maintenance timer marks expired at their own
 // deadline (expireAllocatorHolds), so a deadline passing mid-test is not a refused call's change.
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
-  'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
+  'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations','admission_record_migrations','executor_readiness','worker_response_meters','workspace_mirror_generations',
   'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','settlement_retries','settlement_clock','settlement_profile','settlement_incidents','worker_modes','w2_installation_auth_nonces','w2_owner_presence','w2_clarify_optin','pickup_digest','pickup_digest_attempts']);
 // Not scoped to one assignment, but a refused bound call must not change them.
 // hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
 // and outlive an individual claim. Compare it globally rather than ignoring it.
-const unscopedCompared=new Set(['w1_config_generations','w2_approved_attention_routes','w1_exchange_run_starts','publication_observations','relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+const unscopedCompared=new Set(['status_assignment_counts','w1_config_generations','w2_approved_attention_routes','w1_exchange_run_starts','publication_observations','relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
   'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences','w2_installation_holds','w2_w24_receipts','w2_w24_binding_receipts','w2_route_certificates','w1_retirement_policy',
@@ -88,11 +88,37 @@ export function fullSnapshot(db,id) {
         ORDER BY ${order}`).all(id);
       continue;
     }
+    if(name==='delegated_verification_attempt_runs') {
+      out[name]=db.prepare(`SELECT r.* FROM ${quote(name)} r
+        WHERE r.attempt_id IN (SELECT attempt_id FROM delegated_verification_attempts WHERE request_id=?)
+        ORDER BY ${order}`).all(id);
+      continue;
+    }
+    if(name==='forge_publication_links') {
+      out[name]=db.prepare(`SELECT l.* FROM ${quote(name)} l
+        WHERE l.op_id IN (SELECT op_id FROM publication_operations WHERE request_id=?)
+        ORDER BY ${order}`).all(id);
+      continue;
+    }
+    if(name==='note_ack_carriers') {
+      out[name]=db.prepare(`SELECT c.* FROM ${quote(name)} c
+        WHERE c.claim_id IN (SELECT claim_id FROM claims WHERE request_id=?)
+        ORDER BY ${order}`).all(id);
+      continue;
+    }
+    if(name==='note_correction_kind') {
+      out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE revises_request_id=?1 OR corrected_by=?1 ORDER BY ${order}`).all(id);
+      continue;
+    }
+    if(name==='note_finish_ack_results') {
+      out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE receipt_id IN (SELECT receipt_id FROM reports WHERE request_id=?) ORDER BY ${order}`).all(id);
+      continue;
+    }
     if(name==='successor_capacity_refusals') {
       out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE prior_id=? ORDER BY ${order}`).all(id);
       continue;
     }
-    if(name==='workspace_upload_stage_owners') {
+    if(name==='workspace_upload_stage_owners'||name==='workspace_upload_stage_files') {
       out[name]=db.prepare(`SELECT s.* FROM ${quote(name)} s
         WHERE EXISTS(SELECT 1 FROM artifacts a WHERE a.request_id=? AND a.id=s.artifact_id)
         ORDER BY ${order}`).all(id);

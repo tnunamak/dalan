@@ -177,11 +177,12 @@ test('a session is neither running nor stopped when its process identity is unve
 
 test('timeout between checks preserves unknown stop and prevents a later check',async()=>{
   const {scheduleCommittedVerification}=await import('./delegated-verification-followup.mjs');
-  const {settleOverdueVerifications}=await import('./delegated-results-store.mjs');
+  const {settleOverdueVerifications,migrateDelegatedVerificationAttempts}=await import('./delegated-results-store.mjs');
   const db=new DatabaseSync(':memory:');
   try {
     const tree='b'.repeat(64), input='c'.repeat(64), requestId='fixture-job', reportId='fixture-report';
     db.exec('CREATE TABLE reports(receipt_id,request_id,late); CREATE TABLE delegated_results(report_id,request_id,fields); CREATE TABLE delegated_result_obligations(report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at);');
+    db.exec('PRAGMA foreign_keys=OFF'); migrateDelegatedVerificationAttempts(db);
     db.prepare('INSERT INTO reports VALUES(?,?,0)').run(reportId,requestId);
     db.prepare('INSERT INTO delegated_results VALUES(?,?,?)').run(reportId,requestId,JSON.stringify({verification:{state:'not_run'},candidate:{
       state:'materialized',request_id:requestId,report_id:reportId,base_sha:'a'.repeat(40),patch_sha256:'d'.repeat(64),
@@ -207,7 +208,9 @@ test('timeout between checks preserves unknown stop and prevents a later check',
     assert.equal(result,null,'a late exit cannot replace the timeout');
     const leg=db.prepare('SELECT state,receipt FROM delegated_result_obligations').get();
     assert.equal(leg.state,'unresolved');
-    assert.deepEqual(JSON.parse(leg.receipt),{state:'not_run',reason:'verification_timed_out',stop_verified:null});
+    const receipt=JSON.parse(leg.receipt);
+    assert.equal(receipt.dispatch_state,'dispatch_unconfirmed');
+    assert.deepEqual({...receipt,dispatch_state:undefined,run_ids:undefined},{state:'not_run',reason:'verification_timed_out',stop_verified:null,dispatch_state:undefined,run_ids:undefined});
   } finally {db.close();}
 });
 

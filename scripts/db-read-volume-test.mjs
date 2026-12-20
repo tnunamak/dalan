@@ -59,7 +59,7 @@ try {
   const windowed = x => /^SELECT [^;]* FROM \w+ ORDER BY (?:id|rowid) DESC LIMIT \?$/.test(x.sql.trim());
   const statusScans = fullScans(status.filter(x => !windowed(x)).flatMap(x => x.plan));
   assert.deepEqual(statusScans, [], `status() scans no whole table: ${JSON.stringify(statusScans)}`);
-  assert(find(status, 'SELECT DISTINCT target_worker').plan.some(p => p.includes('assignments_worker_status')), 'status() reads worker names from the index');
+  assert(find(status, 'FROM status_assignment_counts WHERE worker=?').plan.some(p => /^SEARCH status_assignment_counts USING/.test(p)), 'status() reads one worker\u2019s counters by key');
   const indexedWorkerSearch = plan => plan.some(p => /SEARCH claims USING (?:COVERING )?INDEX claims_worker_time \(<expr>[=>]/.test(p));
   assert(indexedWorkerSearch(find(status, 'ORDER BY claimed_at DESC LIMIT 1').plan), 'status() seeks to the worker before looking for the last claim');
   assert(indexedWorkerSearch(find(status, 'CAST(worker AS TEXT)>=?').plan), 'status() seeks to the first worker instead of scanning claim rows');

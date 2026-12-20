@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPath } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { acquireUpdateLock } from './service-update-lock.mjs';
 import { PUBLISHER_ATTESTATION, PUBLISHER_ATTESTATION_FIELDS } from './publisher-credential.mjs';
 import { ROUTE_NAMESPACE } from '../qualification/publication-routes.mjs';
 
@@ -127,10 +128,10 @@ function readOwnerFile(file) {
   if (ownerUid() !== null && stat.uid !== ownerUid()) refuse(`${name} is not owned by this user. Nothing was changed.`);
   if ((stat.mode & 0o777) !== 0o600) refuse(`${name} is not owner-only (mode 0600). Run chmod 600 on it, then run the update again. Nothing was changed.`);
   if (stat.size > MAX_BYTES) refuse(`${name} is larger than 1 MiB. Nothing was changed.`);
-  const text = fs.readFileSync(file, 'utf8');
+  const bytes = fs.readFileSync(file), text = bytes.toString('utf8');
   let value;
   try { value = JSON.parse(text); } catch { refuse(`${name} is not valid JSON. Fix it, then run the update again. Nothing was changed.`); }
-  return { text, value };
+  return { text, bytes, value, dev: stat.dev, ino: stat.ino };
 }
 
 function planOne(home, migration) {
@@ -161,29 +162,72 @@ function writeBackup(file, id, text, now) {
     catch (error) { if (error.code !== 'EEXIST' || n >= 99) throw error; }
   }
 }
-function readBack(file, expected) {
-  const stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o600) throw new Error(`${path.basename(file)} read back with the wrong type or mode`);
-  if (canonical(JSON.parse(fs.readFileSync(file, 'utf8'))) !== canonical(expected)) throw new Error(`${path.basename(file)} read back with different content`);
+const postImage = entry => Buffer.from(`${JSON.stringify(entry.next, null, 2)}\n`);
+const stale = file => Object.assign(new Error(`${path.basename(file)} changed during config migration. Its newer contents were not overwritten; reconcile the file and retry.`), { code: 'config_migration_stale' });
+function requireImage(file, expected, { identity = true } = {}) {
+  let current;
+  try { current = readOwnerFile(file); } catch { throw stale(file); }
+  if ((current === null && expected === null) || (current && expected && current.bytes.equals(expected.bytes) &&
+      (!identity || (current.dev === expected.dev && current.ino === expected.ino)))) return current;
+  throw stale(file);
 }
 
-/** Runs each migration between two releases. Every file is planned before any is written, so a refusal changes nothing. If a
- * write or its readback fails, every file this call wrote is put back from its backup before the error is thrown. */
-export function applyConfigMigrations({ home, fromVersion, toVersion, migrations = CONFIG_MIGRATIONS, now = Date.now() }) {
-  const planned = migrationsBetween(fromVersion, toVersion, migrations).map(m => planOne(home, m));
-  const written = [], report = [];
-  try {
-    for (const entry of planned) {
-      if (entry.status !== 'planned') { report.push(publicEntry(entry)); continue; }
-      const backup = writeBackup(entry.file, entry.id, entry.current.text, now);
-      written.push({ file: entry.file, text: entry.current.text });
-      writeAtomic(entry.file, `${JSON.stringify(entry.next, null, 2)}\n`, { mode: 0o600 });
-      readBack(entry.file, entry.next);
-      report.push({ ...publicEntry(entry), status: 'applied', backup });
+// The update journal can outlive the process. Only restore a migration file
+// if it is still the saved pre-image or the migration's deterministic image.
+export function assertConfigRollbackImages({home,snapshot,fromVersion,toVersion,liveConfigDir=configDir(home)}) {
+  for (const migration of migrationsBetween(fromVersion,toVersion)) {
+    const entry = planOne(snapshot,migration), file = path.join(liveConfigDir,migration.file);
+    try { requireImage(file,entry.current??null,{identity:false}); }
+    catch (error) {
+      if (entry.status !== 'planned') throw error;
+      requireImage(file,{bytes:postImage(entry)},{identity:false});
     }
-  } catch (error) {
-    for (const { file, text } of written.reverse()) { try { writeAtomic(file, text, { mode: 0o600 }); } catch { /* the backup beside it stays */ } }
-    throw Object.assign(new Error(`config migration failed and the files it changed were put back: ${String(error.message).slice(0, 300)}`), { code: error.code ?? 'config_migration_failed' });
   }
-  return report;
+}
+
+export function applyConfigMigrations({ home, fromVersion, toVersion, migrations = CONFIG_MIGRATIONS,
+    now = Date.now(), updateLockHeld = false, expectedHome = null }) {
+  // The updater/recovery already holds this per-home lock. Standalone
+  // cooperating callers take the same lock before reading any plan inputs.
+  const release = updateLockHeld ? () => {} : acquireUpdateLock(home);
+  try {
+    const selected = migrationsBetween(fromVersion,toVersion,migrations);
+    const planned = selected.map(migration => planOne(home,migration));
+    if(expectedHome) for (let i=0;i<selected.length;i++)
+      requireImage(planned[i].file,planOne(expectedHome,selected[i]).current??null,{identity:false});
+    const written = [], report = [];
+    try {
+      for (const entry of planned) {
+        if (entry.status !== 'planned') { report.push(publicEntry(entry)); continue; }
+        requireImage(entry.file,entry.current);
+        const backup = writeBackup(entry.file, entry.id, entry.current.bytes, now);
+        const bytes = postImage(entry);
+        let applied;
+        writeAtomic(entry.file,bytes,{beforeReplace:temp=>{
+          const {dev,ino} = fs.lstatSync(temp);
+          applied={bytes,dev,ino};
+          // Atomic rename is not CAS against a non-cooperating editor; make
+          // the comparison at the last possible boundary before replacing.
+          requireImage(entry.file,entry.current);
+        },afterReplace:()=>written.push({file:entry.file,before:entry.current,applied})});
+        requireImage(entry.file,applied);
+        report.push({ ...publicEntry(entry), status: 'applied', backup });
+      }
+    } catch (error) {
+      const skipped = [];
+      let staleRollback = false;
+      for (const {file,before,applied} of written.reverse()) {
+        try { writeAtomic(file,before.bytes,{beforeReplace:()=>requireImage(file,applied)}); }
+        catch (rollbackError) {
+          skipped.push(path.basename(file));
+          staleRollback ||= rollbackError.code === 'config_migration_stale';
+        }
+      }
+      const outcome = skipped.length ? `Rollback withheld for ${skipped.join(', ')}; backups were kept.` : 'Earlier migration writes were rolled back.';
+      throw Object.assign(new Error(`Config migration failed: ${String(error.message).slice(0, 300)} ${outcome}`), {
+        code: staleRollback ? 'config_migration_stale' : error.code ?? 'config_migration_failed',
+      });
+    }
+    return report;
+  } finally { release(); }
 }

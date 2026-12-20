@@ -26,7 +26,7 @@ async function waitFor(fn,label,timeout=2500) {
 function seed(home,{paused=false,webhookUrl=null,expireQueued=true,expireLease=true}) {
   fs.mkdirSync(home,{recursive:true});
   const dbPath=defaultPath(home,'.local/share/dot-bridge/bridge.db');
-  fs.mkdirSync(path.dirname(dbPath),{recursive:true});
+  fs.mkdirSync(path.dirname(dbPath),{recursive:true,mode:0o700});
   const store=new Store(dbPath,{allowDefaultHomeMigration:true});
   const payload=id=>({schema_version:1,request_id:id,brief:'maintenance fixture',inputs:[],expected_output:'result',execution_scope:'read-only',valid_until:new Date(Date.now()+3600000).toISOString()});
   if(webhookUrl) store.subscribe('sub_maintenance',webhookUrl,'whsec_fixture',new Date(Date.now()+3600000).toISOString());

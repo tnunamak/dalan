@@ -287,7 +287,9 @@ try {
   const preview=await adapter.admin('POST','/submit-preview',{consumer:'owner-digest',assignment:approvedPayload,routing:approvedPolicy,owner_token:owner,delivery:'none',execution:'worker'});assert.ok(preview.value,preview.error);assert.equal(preview.value.stored,false);
   const revisions=Object.fromEntries(Object.entries(preview.value.destination_disclosures).map(([worker,snapshot])=>[worker,snapshot.revision]));
   fs.writeFileSync(jobFile,JSON.stringify(approvedPayload));const policyFile=path.join(adapter.home,'policy.json');fs.writeFileSync(policyFile,JSON.stringify({routing:approvedPolicy,destination_revisions:revisions}));
-  output=await cli('submit','--file',jobFile,'--policy',policyFile,'--execution','worker','--dry-run','--json');assert.equal(output.code,0,output.stderr);
+  output=await cli('submit','--file',jobFile,'--policy',policyFile,'--execution','worker','--dry-run','--json');
+  // A dry run cannot check the open bridge, so its verdict is a conditional defer (exit 4) that stores nothing.
+  assert.equal(output.code,4,output.stderr+output.stdout);assert.equal(JSON.parse(output.stdout).dry_run,true);assert.equal(JSON.parse(output.stdout).stored,false);
   output=await cli('submit','--file',jobFile,'--policy',policyFile,'--execution','worker','--json');assert.equal(output.code,0,output.stderr);
   workers.workers.beta.destination={...declaration,provider:'Changed provider'};fs.writeFileSync(workerFile,JSON.stringify(workers),{mode:0o600});
   assert.ok(!(await adapter.mcp('W2','list_pending',{})).value.policy_work.items.some(item=>item.request_id===approvedPayload.request_id));

@@ -110,7 +110,7 @@ try {
     const direct=(id)=>recordHostBudgetBusy.call({store},{check_busy:true},{requestId:request,claimId:claim,checkId,checkRunId:id});
     const workspace=check=>({store,check,autoChecked:new Map(),activeChecks:new Set(),checkEffects:new Map(),
       ensure:()=>({dir:'/fixture',input:{github_repo:'fixture/repo'}}),
-      diff:()=>({paths:['fixture.txt'],sha256:diff}),diffFilter:()=>null,diffScope:()=>null,finishCheckChoice:()=>checkId,
+      diff:()=>({paths:['fixture.txt'],sha256:diff}),diffFilter:()=>null,diffScope:()=>null,finishCheckChoice:()=>checkId,workerCheckOperation:()=>undefined,
     });
     const finish=async(ws,options)=>checkBeforeFinish.call(ws,request,claim,'owner','dot',options);
     const expected=id=>({checks_pending:true,reason:'check_busy',retryable:true,check_run_id:id});
@@ -401,7 +401,7 @@ try {
         },
         checkEffects:new Map(),activeChecks:new Set(),autoChecked:new Map(),
         ensure:()=>({dir,input}),diff:()=>({paths:['example.test.mjs'],sha256:'fixture-diff'}),
-        diffFilter:()=>null,diffScope:()=>null,finishCheckChoice:Workspace.prototype.finishCheckChoice,
+        diffFilter:()=>null,diffScope:()=>null,finishCheckChoice:Workspace.prototype.finishCheckChoice,workerCheckOperation:()=>undefined,
         check:(_id,_claim,_subject,id)=>{
           calls.push(id);
           return id==='tests'?{status:'capability_not_available',reason:early}:{status:'completed',check_run_id:'unexpected-default'};

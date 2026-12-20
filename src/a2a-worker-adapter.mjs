@@ -33,6 +33,34 @@ export function createApprovedA2aClient(card,{endpoint,authenticatedFetch}){
   return factory.createFromAgentCard({...card,supportedInterfaces:interfaces});
 }
 
+const terminalCancel=new Set(['completed','failed','rejected','canceled']);
+const outboundBindingKey=(routeId,ctx)=>digest(JSON.stringify([routeId,ctx.request_id,ctx.claim_id,ctx.epoch]));
+const schemaHas=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+
+function cancelView(status,detail) {
+  const terminal=terminalCancel.has(status), unknown=status==='cancel_unresolved'||status==='acceptance_unresolved';
+  return {state:status,...(detail?.acknowledged===1?{cancel_request_acknowledged:true}:{}),compute_stopped:null,
+    compute_stop:{state:terminal?'already_terminal':unknown?'stop_unknown':'stop_requested',
+      adapter:'a2a',attempted_at:detail?.attempted_at??null,evidence:terminal?'a2a_task_terminal:'+status:null,
+      reason_code:terminal?'adapter_task_terminal':unknown?(detail?.reason_code??'adapter_cancel_unresolved'):null}};
+}
+
+export function hasBoundA2aTask(db,routeId,ctx) {
+  return schemaHas(db,'outbound_a2a_bindings')&&!!db.prepare('SELECT 1 FROM outbound_a2a_bindings WHERE binding=?').get(outboundBindingKey(routeId,ctx));
+}
+
+function savedCancel(db,b) {
+  const row=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b);
+  if(!row)return null;
+  const detail=db.prepare('SELECT * FROM outbound_a2a_cancel_details WHERE binding=?').get(b);
+  return cancelView(row.state,detail??{acknowledged:Number(row.state!=='cancel_unresolved')});
+}
+
+export function readBoundA2aCancel(db,routeId,ctx) {
+  if(!hasBoundA2aTask(db,routeId,ctx)||!schemaHas(db,'outbound_a2a_cancellations')||!schemaHas(db,'outbound_a2a_cancel_details'))return null;
+  return savedCancel(db,outboundBindingKey(routeId,ctx));
+}
+
 // The owner config supplies the authenticated client, approved destination and
 // qualification, never the remote card/message. Existing claim authority is rechecked
 // before external effects, after awaits, and by the supplied Store write callbacks.
@@ -66,7 +94,7 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
       INSERT INTO outbound_a2a_cancel_retries(binding,used) VALUES(NEW.binding,1)
         ON CONFLICT(binding) DO UPDATE SET used=1;
     END;
-
+    CREATE TABLE IF NOT EXISTS outbound_a2a_cancel_details(binding TEXT PRIMARY KEY,attempted_at TEXT,acknowledged INTEGER NOT NULL DEFAULT 0,reason_code TEXT);
     CREATE TABLE IF NOT EXISTS outbound_a2a_inputs(
       binding TEXT PRIMARY KEY, question_id TEXT NOT NULL, message_id TEXT NOT NULL
     );`);
@@ -74,7 +102,7 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     if(!validId(ctx?.request_id)||!validId(ctx.claim_id)||!Number.isSafeInteger(ctx.epoch)||ctx.epoch<1||
        !Number.isFinite(ctx.deadline_ms)||ctx.deadline_ms<=now()||ctx.destination_id!==route.id||
        authorize(ctx,route)!==true)fail('a2a_claim_or_destination_unavailable');
-    return digest(JSON.stringify([route.id,ctx.request_id,ctx.claim_id,ctx.epoch]));
+    return outboundBindingKey(route.id,ctx);
   };
   const current=b=>db.prepare('SELECT * FROM outbound_a2a_bindings WHERE binding=?').get(b);
   const taskOf=reply=>reply?.task??(reply?.id&&reply?.status?reply:null);
@@ -140,9 +168,69 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     if(old.question_id)await consumeAnswer(ctx,old.question_id);
     return {state:'accepted',operation_id:op,task_id:task.id,context_id:task.contextId,replayed:true};
   }
+  // Preserve the first acknowledged non-terminal observation; only an
+  // exact terminal receipt may advance it. It still does not prove compute stopped.
+  function advanceCancel(b,status) {
+    if(terminalCancel.has(status))db.prepare("UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state NOT IN ('completed','failed','rejected','canceled')").run(status,b);
+    else db.prepare("UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state='cancel_unresolved'").run(status,b);
+  }
+  async function cancellationIO(ctx,call) {
+    const controller=new AbortController();
+    const timeout=Math.max(1,Math.min(5000,ctx.deadline_ms-now()));
+    let timer;
+    try {
+      return await Promise.race([new Promise((_,reject)=>{timer=setTimeout(()=>{
+        const error=Object.assign(Error('adapter cancel timed out'),{name:'TimeoutError'});
+        controller.abort(error);reject(error);
+      },timeout)}),new Promise(resolve=>resolve(call(controller.signal)))]);
+    } finally {clearTimeout(timer);}
+  }
+  // One cancelTask dispatch. The caller has already fenced the binding at 'cancel_unresolved', so an
+  // uncertain send is never repeated.
+  async function dispatchCancel(ctx,b,bound) {
+    db.prepare('INSERT INTO outbound_a2a_cancel_details(binding,attempted_at) VALUES(?,?) ON CONFLICT(binding) DO UPDATE SET attempted_at=COALESCE(outbound_a2a_cancel_details.attempted_at,excluded.attempted_at)').run(b,new Date(now()).toISOString());
+    try {
+      const task=await cancellationIO(ctx,signal=>client.cancelTask({tenant:'',id:bound.task_id},{signal}));
+      check(ctx);taskBinding(b,task);
+      db.prepare('UPDATE outbound_a2a_cancel_details SET acknowledged=1,reason_code=NULL WHERE binding=?').run(b);
+      advanceCancel(b,state[task.status.state]);
+    } catch(error) {
+      if(error?.code?.startsWith('a2a_'))throw error;
+      const reason=error?.name==='TimeoutError'?'adapter_cancel_timeout':'adapter_cancel_unresolved';
+      db.prepare('UPDATE outbound_a2a_cancel_details SET reason_code=? WHERE binding=?').run(reason,b);
+    }
+    return savedCancel(db,b);
+  }
+  async function observeCancel(ctx,b,bound) {
+    const before=savedCancel(db,b);
+    if(terminalCancel.has(before.state))return before;
+    db.prepare('INSERT OR IGNORE INTO outbound_a2a_cancel_details(binding,acknowledged) VALUES(?,?)').run(b,Number(before.cancel_request_acknowledged===true));
+    let status=null;
+    try {
+      const task=await cancellationIO(ctx,signal=>client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal}));
+      check(ctx);taskBinding(b,task);
+      status=state[task.status.state];
+      if(terminalCancel.has(status)||before.cancel_request_acknowledged===true)advanceCancel(b,status);
+    } catch(error) {
+      if(error?.code?.startsWith('a2a_'))throw error;
+    }
+    // An acknowledged cancel whose task is still observed running may be sent once more. Older rows have no
+    // resend history and get none. Only the winner of this state change may dispatch; the same SQLite change
+    // writes the resend marker, so a restart after it keeps the fence.
+    if(status!==null&&!terminalCancel.has(status)&&before.cancel_request_acknowledged===true&&before.state!=='cancel_unresolved') {
+      const won=db.prepare(`UPDATE outbound_a2a_cancellations SET state='cancel_unresolved' WHERE binding=? AND state=?
+        AND COALESCE((SELECT r.used FROM outbound_a2a_cancel_retries r WHERE r.binding=outbound_a2a_cancellations.binding),1)=0`).run(b,before.state).changes;
+      if(won)return dispatchCancel(ctx,b,bound);
+    }
+    return savedCancel(db,b);
+  }
   async function inspect(ctx){
     const b=check(ctx),bound=current(b);
     if(!bound)return {state:'acceptance_unresolved'};
+    // A cancellation intent forfeits a later remote result through this
+    // binding. Inspect may record its exact terminal status but does not finish
+    // the assignment after the owner has withdrawn that result's authority.
+    if(savedCancel(db,b))return observeCancel(ctx,b,bound);
     if(bound.finish_receipt)return {state:'completed',receipt_id:bound.finish_receipt,replayed:true};
     const task=await client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal:signalFor(ctx)});
     check(ctx);taskBinding(b,task);
@@ -176,54 +264,17 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
       return send(ctx,'answer',key,text,questionId);
     },
     recover,inspect,
-    async cancel(ctx){
+    async cancel(ctx,{inspectReplay=true}={}){
       const b=check(ctx), bound=current(b);
-      if(!bound)return {state:'acceptance_unresolved',compute_stopped:null};
-      // Old rows have no resend history. Keep their acknowledgement but
-      // grant no fresh resend. The companion table keeps the original
-      // positional insert compatible with a rollback binary.
+      if(!bound)return cancelView('acceptance_unresolved',null);
+      // The companion table keeps the original positional insert compatible with a rollback binary.
       const start=atomic(()=>{
         const changed=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations(binding,state) VALUES(?,'cancel_unresolved')").run(b).changes;
-        if(changed) db.prepare('INSERT INTO outbound_a2a_cancel_retries(binding,used) VALUES(?,0)').run(b);
+        if(changed)db.prepare('INSERT INTO outbound_a2a_cancel_retries(binding,used) VALUES(?,0)').run(b);
         return changed;
       });
-      const retryUsed='COALESCE((SELECT r.used FROM outbound_a2a_cancel_retries r WHERE r.binding=outbound_a2a_cancellations.binding),1)';
-      const read=()=>db.prepare(`SELECT state,${retryUsed} AS retry_used FROM outbound_a2a_cancellations WHERE binding=?`).get(b);
-      const view=({state})=>({state,...(state==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null});
-      if(!start){
-        const old=read();
-        const terminal=new Set(['completed','failed','rejected','canceled']);
-        // An uncertain dispatch is never repeated. An observation is not a
-        // dispatch, so leave the last acknowledgement durable while reading.
-        if(old.state==='cancel_unresolved'||terminal.has(old.state)) return view(old);
-        let observed;
-        try {
-          const task=await client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal:signalFor(ctx)});
-          check(ctx);taskBinding(b,task);
-          observed=state[task.status.state];
-        } catch(error) {
-          if(error?.code?.startsWith('a2a_')) throw error;
-          return view(read());
-        }
-        if(terminal.has(observed)){
-          db.prepare(`UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state=? AND ${retryUsed}=?`)
-            .run(observed,b,old.state,old.retry_used);
-          return view(read());
-        }
-        if(old.retry_used) return view(read());
-        // Only the winner may dispatch. A restart after this write cannot
-        // distinguish no-send from a lost response, so keep the fence.
-        // The resend marker is written by the same SQLite state change.
-        const retry=db.prepare(`UPDATE outbound_a2a_cancellations SET state='cancel_unresolved' WHERE binding=? AND state=? AND ${retryUsed}=0`)
-          .run(b,old.state);
-        if(!retry.changes) return view(read());
-      }
-      try{const task=await client.cancelTask({tenant:'',id:bound.task_id},{signal:signalFor(ctx)});
-        check(ctx);taskBinding(b,task);
-        const status=state[task.status.state];
-        db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(status,b);
-        return {state:status,cancel_request_acknowledged:true,compute_stopped:null};}
-      catch(error){if(error?.code?.startsWith('a2a_'))throw error;return {state:'cancel_unresolved',compute_stopped:null};}
+      if(!start)return inspectReplay?observeCancel(ctx,b,bound):savedCancel(db,b);
+      return dispatchCancel(ctx,b,bound);
     }
   };
 }

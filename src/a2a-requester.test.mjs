@@ -62,9 +62,14 @@ test('legacy SDK preserves task, context and result across lost reply and restar
     assert.equal(follow.result.contextId,contextId);
     assert.notEqual(follow.result.id,id);
     assert.equal(f.jobs.get(follow.result.id).payload.follows.prior_id,id);
+    const followRow=f.jobs.get(follow.result.id);
+    Object.assign(followRow,{compute_stopped:false,sandbox_stop:{reason:'no_host_sandbox_ran',host_sandboxes:0,unverified:[]},claim:{state:'abandoned'}});
     const cancel=await entry.dispatch(e('tasks/cancel',{id:follow.result.id}),a);
     assert.equal(cancel.result.status.state,'canceled');
     assert.equal(cancel.result.metadata.compute_stopped,false);
+    followRow.compute_stopped=true;
+    assert.equal((await entry.dispatch(e('tasks/get',{id:follow.result.id}),a)).result.metadata.compute_stopped,true);
+
     f.revoke();
     await assert.rejects(entry.dispatch(e('tasks/get',{id}),a));
   }finally{f.db.close();}
@@ -390,9 +395,12 @@ test('A2A holds before inserting a new task but existing task reads and retries 
   try {
     const opened=f.make();
     const admitted=(await opened.dispatch(send('old-recovery-op','Existing inert work'),a)).result;
-    const held=f.make(()=>({code:'recovery_point_unverified',error:'Run dalan backup',retry_after_seconds:15}));
+    const held=f.make(()=>({code:'recovery_point_unverified',error:'SYNTHETIC_PRIVATE_OPERATOR_NOTE',retry_after_seconds:15}));
     const refusal=await held.dispatch(send('new-recovery-op','New inert work'),a);
-    assert.match(JSON.stringify(refusal.error),/recovery_point_unverified|Run dalan backup/);
+    assert.match(JSON.stringify(refusal.error),/recovery_point_unverified/);
+    assert.doesNotMatch(JSON.stringify(refusal.error),/SYNTHETIC_PRIVATE_OPERATOR_NOTE/);
+    assert.match(JSON.stringify(refusal.error),/"request_certainty":"declined"/);
+    assert.match(JSON.stringify(refusal.error),/"retry_after_seconds":"15"/);
     assert.equal(f.db.prepare('SELECT count(*) n FROM inbound_a2a_tasks').get().n,1);
     assert.equal(f.offers.length,1);
     assert.equal((await held.dispatch(e('tasks/get',{id:admitted.id}),a)).result.id,admitted.id);
@@ -415,8 +423,8 @@ test('persisted task resumes across the recovery hold; a typed recovery response
         if(route==='/submit'){
           cuts++;
           if(cuts===1)throw Object.assign(Error('fixture crash before assignment write'),{kind:'transport'});
-          if(cuts===2)throw Object.assign(Error('Run dalan backup'),{kind:'http',http_status:503,
-            request_certainty:'declined',code:'recovery_point_unverified',retry_after_seconds:30});
+          if(cuts===2)throw Object.assign(Error('SYNTHETIC_PRIVATE_ADMIN_NOTE'),{kind:'http',http_status:503,
+            request_certainty:'declined',code:'recovery_point_unverified',retry_after_seconds:1000000});
           assert.equal(acceptedRecoveryReplay,payload.assignment.request_id);
           return submitted={request_id:payload.assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
         }
@@ -433,11 +441,28 @@ test('persisted task resumes across the recovery hold; a typed recovery response
     assert.ok(fresh.error,'new work stays on hold');
     assert.equal(cuts,1);
     const held=await entry.dispatch(original,a);
-    assert.match(JSON.stringify(held.error),/recovery_point_unverified|Run dalan backup/);
+    assert.match(JSON.stringify(held.error),/recovery_point_unverified/);
+    assert.doesNotMatch(JSON.stringify(held.error),/SYNTHETIC_PRIVATE_ADMIN_NOTE/);
+    assert.match(JSON.stringify(held.error),/"retry_after_seconds":"900"/);
     assert.doesNotMatch(JSON.stringify(held.error),/A single bounded text message/);
     const retried=await entry.dispatch(original,a);
     assert.equal(retried.error,undefined);
     assert.equal(retried.result.id,lost.result.id);
     assert.equal(db.prepare('SELECT submitted FROM inbound_a2a_tasks').get().submitted,1);
   } finally { db.close(); }
+});
+
+test('A2A 1.0 sends only fixed recovery data and a safe default retry hint',async()=>{
+  const f=fixture();
+  try {
+    const api=f.make(()=>({code:'recovery_point_unverified',error:'SYNTHETIC_PRIVATE_A2A_DETAIL',
+      retry_after_seconds:'600',operator_detail:'SYNTHETIC_PRIVATE_A2A_DETAIL'}));
+    const wire=await api.dispatch(e('SendMessage',{message:{messageId:'v1-held',role:'ROLE_USER',parts:[{text:'Inert work'}]}}),a,'1.0');
+    assert.equal(wire.result,undefined);
+    assert.equal(wire.error.message,'New work is paused while Dalan verifies its recovery point. Retry the same request after the indicated delay.');
+    assert.deepEqual(wire.error.data,[{reason:'RECOVERY_POINT_UNVERIFIED',domain:'dalan',
+      metadata:{code:'recovery_point_unverified',request_certainty:'declined',retry_after_seconds:'1'}}]);
+    assert.doesNotMatch(JSON.stringify(wire),/SYNTHETIC_PRIVATE_A2A_DETAIL/);
+    assert.equal(f.offers.length,0);
+  } finally {f.db.close();}
 });

@@ -5,6 +5,9 @@ const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('h
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
 export const PULL_PAGE_PREFIX='pullpage_';
 const MAX_PAGE_ITEMS=50, MAX_PAGE_SCAN=200;
+const ownerRouteCauses=['relationship_unavailable','worker_policy_unavailable','repository_unavailable',
+  'destination_unavailable','repository_not_ready','unknown'];
+const ownerRouteCauseSet=new Set(ownerRouteCauses);
 // A W1 page cursor pins the sequences of the page-one heads (one per pull domain, one domain per execution kind), so
 // every head must fit: the cap is a loud failure bound, not a truncation point (w1List throws past it rather than
 // listing a head on page one and again on a later page). W1_CURSOR_MAX_CHARS covers the worst case it admits:
@@ -154,12 +157,44 @@ export class PullQueue {
       return {request_id:payload.request_id,work_order_id:workId,status:'queued',duplicate:false,...(dryRun?{dry_run:true,stored:false,verdict:'admissible'}:{})};
     });
   }
-  eligible(row,worker,admit) {
+  // This read-only explanation is not an offer or a promise to grant a slot.
+  // A modern order records a relationship key only for workers admitted at
+  // submission (a null value is admitted without a bound relationship).
+  ownerQueueBlocker(id,token,admit) {
+    try {
+      if(typeof token!=='string'||!token)return null;
+      const row=this.row(id);
+      this.assertOwner(row,token);
+      if(row.state!=='queued'||row.child_request_id)return null;
+      const routing=JSON.parse(row.routing), options=JSON.parse(row.options);
+      if(!Number.isFinite(Date.parse(routing.deadline_at))||Date.parse(routing.deadline_at)<=this.store.nowMs())return null;
+      if(!Array.isArray(routing.allowed_workers)||!routing.allowed_workers.length||routing.allowed_workers.length>100||
+          routing.allowed_workers.some(worker=>typeof worker!=='string'))return null;
+      const hasSnapshot=Object.hasOwn(options,'relationships'), links=options.relationships;
+      if(hasSnapshot&&(!links||typeof links!=='object'||Array.isArray(links)))return null;
+      const candidates=routing.allowed_workers.filter(worker=>!hasSnapshot||Object.hasOwn(links,worker));
+      if(!candidates.length)return null;
+      const causes=new Set();
+      for(const worker of candidates) {
+        let cause='unknown';
+        if(this.eligible(row,worker,admit,value=>{ if(ownerRouteCauseSet.has(value))cause=value; }))return null;
+        causes.add(cause);
+      }
+      return {code:'policy_routes_blocked',
+        message:'None of the routes originally approved for this work can currently accept it. The work is still queued.',
+        causes:ownerRouteCauses.filter(cause=>causes.has(cause))};
+    } catch { return null; } // inaccessible or malformed work has no owner projection
+  }
+  eligible(row,worker,admit,diagnose=null) {
     if(!row||!JSON.parse(row.routing).allowed_workers.includes(worker)) return false;
     try {
       const options=JSON.parse(row.options),bound=options.relationships?.[worker]??null;
-      if(bound&&!this.db.prepare('SELECT 1 FROM relationships WHERE relationship_id=? AND counterpart_ref=? AND ended_at IS NULL').get(bound,worker))return false;
-      admit(worker,JSON.parse(row.payload),options.execution,JSON.parse(row.approvals)[worker]);
+      if(bound&&!this.db.prepare('SELECT 1 FROM relationships WHERE relationship_id=? AND counterpart_ref=? AND ended_at IS NULL').get(bound,worker)){
+        diagnose?.('relationship_unavailable');
+        return false;
+      }
+      const args=[worker,JSON.parse(row.payload),options.execution,JSON.parse(row.approvals)[worker]];
+      if(diagnose)admit(...args,diagnose);else admit(...args);
       return true;
     } catch { return false; }
   }

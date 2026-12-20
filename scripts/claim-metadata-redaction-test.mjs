@@ -359,10 +359,9 @@ try {
       const asked = await server.tool(T.lark, 'ask_question', { request_id: id, claim_id: claim.value.claim_id, question_id: 'q_redaction_1', text: 'redaction probe?' });
       assert.equal(asked.ok, true, asked.error);
       const got = await workerGet(id);
-      const question = (got.questions ?? []).find(q => q.question_id === 'q_redaction_1');
-      assert.ok(question, 'worker get has no question record');
-      assert.equal(Object.hasOwn(question, 'claim_id'), false);
-      assert.equal(Object.hasOwn(question, 'subject'), false);
+      // A parked question leaves the worker with a status-only get: no question record, subject or claim id is returned at all.
+      assert.equal(got.questions, undefined, 'status-only worker get carries no question record');
+      assert.equal(JSON.stringify(got).includes('q_redaction_1'), false);
       assert.deepEqual(hiddenOutsideAssignment(got), []);
     });
 

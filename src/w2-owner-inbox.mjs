@@ -142,7 +142,7 @@ const digestPattern=/^[0-9a-f]{64}$/u;
 const jobIdPattern=/^[-\w]{8,128}$/u;
 
 /** The existing private artifact endpoint serves W2 only when the request includes the complete reference. */
-export function serveW2ReportProjection({store,method,parameters,owner,res}) {
+export function serveW2ReportProjection({store,method,parameters,owner,res,authorizeBytes=()=>{}}) {
   if(![...parameters.keys()].some(key=>key.startsWith('w2_')))return false;
   if(method!=='GET'||[...parameters.keys()].some(key=>!reportKeys.includes(key))||
     reportKeys.some(key=>parameters.getAll(key).length!==1))throw new Error('invalid W2 report projection');
@@ -153,6 +153,9 @@ export function serveW2ReportProjection({store,method,parameters,owner,res}) {
     !positive(size)||size>maxReportBytes||String(size)!==sizeText||!digestPattern.test(sha256)||
     !Number.isSafeInteger(offset)||offset<0||offset>=size||offset%W2_REPORT_CHUNK_BYTES!==0||String(offset)!==offsetText)
     throw new Error('invalid W2 report projection');
+  // Bytes only: the inbox status above stays readable. The same anchored-descriptor capability that gates every other
+  // owner byte read gates this exact receipt-authorized path too.
+  authorizeBytes();
   let bytes;
   try { bytes=store.readW2Report(requestId,owner,{receiptId,artifactId,size,sha256}); }
   catch(error) { if(error?.owner_access_unavailable!==true)throw error; }

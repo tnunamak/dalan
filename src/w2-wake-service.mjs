@@ -514,9 +514,9 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       if(outcome==='accepted') return {ok:effects.transition(effectKey,'sending','host_accepted','host_accepted:t3')};
       if(outcome==='rejected') {
         if(!effects.transition(effectKey,'sending','rejected_before_accept','preaccept_rejected:t3_pre_dispatch')) return {ok:false,reason:'inbox_only:effect_changed'};
-        if(!retry) return {ok:true,retry:false};
+        if(!retry) return {ok:true,rejectionSettled:true,retry:false};
         const again=effects.retry(effectKey,{needCredential:false});
-        return again.ok?{ok:true,retry:true,retryInMs:Math.max(0,again.nextAttemptMs-store.nowMs())}:{ok:false,reason:typed(again.reason)};
+        return again.ok?{ok:true,rejectionSettled:true,retry:true,retryInMs:Math.max(0,again.nextAttemptMs-store.nowMs())}:{ok:false,rejectionSettled:true,reason:typed(again.reason)};
       }
       return {ok:effects.transition(effectKey,'sending','uncertain','uncertain:t3_send_unconfirmed')};
     });

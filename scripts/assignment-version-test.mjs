@@ -89,7 +89,7 @@ try {
     assert.equal(body.sent_version, expected);
     assert.equal(body.dalan_version, pkg.version);
     assert.equal(body.request_certainty, 'not_sent');
-    assert.match(body.error, expected > 2 ? /dalan update/ : /Send schema_version 2/);
+    assert.match(`${body.error} ${body.fix}`, expected > 2 ? /dalan update/ : /Send schema_version 2/);
   }
   assert.equal(sent, 0, 'no credential read and no request sent');
   const accepted = await stdio([offer(3, 1)]);

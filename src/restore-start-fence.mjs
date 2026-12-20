@@ -67,9 +67,10 @@ export function assertManagedRestoreCoverage(file,{managedHome,io=fs}={}) {
 }
 
 // Read-only observation: callers opening or replacing the Store recheck under the namespace lock.
-export function assertRestoreTreeClear(destination,io=fs) {
+// `allow` names parked trees the caller has already verified exactly (an interrupted config rollback's own aside).
+export function assertRestoreTreeClear(destination,io=fs,{allow=[]}={}) {
   try {
-    if(entries(path.dirname(destination),io).some(name=>isTreeResidue(name,path.basename(destination))))throw restoreRecoveryRequired();
+    if(entries(path.dirname(destination),io).some(name=>!allow.includes(name)&&isTreeResidue(name,path.basename(destination))))throw restoreRecoveryRequired();
   } catch(error) {if(error.code==='restore_recovery_required')throw error;throw restoreRecoveryRequired(error);}
 }
 

@@ -103,7 +103,7 @@ try {
       const logical=[];
       await checkTestAlerts(store,event=>logical.push(event));await checkTestAlerts(store,event=>logical.push(event));
       assert.equal(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at,null,'missing external publisher must not count as external acceptance');
-      assert.equal(logical.filter(event=>event.message?.startsWith('uncertain_delivery:')).length,1,'one local logical alert episode while publisher is absent');
+      assert.equal(logical.filter(event=>event.alert_class==='uncertain_delivery').length,1,'one local logical alert episode while publisher is absent');
       store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
       await assert.rejects(checkTestAlerts(store,()=>{}),/ntfy HTTP 503/,'the configured publisher never received this alert');
@@ -174,7 +174,7 @@ try {
       const f=h2.fixture();
       const submitted=await h2.admin('/submit',{delivery:'none',owner_token:f.owner,assignment:f.assignment});
       assert.equal(submitted.status,200,'quiet requester submission must not require a T3 binding');
-      await h2.waitFor(async()=>{const row=await h2.get(f.id);return row.delivery.some(n=>n.kind==='event'&&n.state==='uncertain');},'uncertain webhook after ACK proof write failure');
+      await h2.waitFor(async()=>{const row=await h2.ownerGet(f);return row.delivery.some(n=>n.kind==='event'&&n.state==='uncertain');},'uncertain webhook after ACK proof write failure');
       const event=h2.inspect(s=>s.db.prepare("SELECT * FROM notifications WHERE request_id=? AND kind='event' ORDER BY created_at DESC LIMIT 1").get(f.id));
       assert.equal(accepted.filter(id=>id===event.id).length,1,'fake receiver accepted the callback exactly once');
       assert.equal(event.attempt_id!==null,true,'last attempt ID is durable');assert.equal(event.attempt_started_at!==null,true,'last attempt time is durable');

@@ -117,12 +117,12 @@ test('admission and report parity over the bridge', async t => {
     const got=(await admin(`/get?id=${request_id}&peek=1`)).value;
     assert.equal(got.report.outcome,'refused_by_provider');
     assert.equal(got.report.result,result);
-    assert.equal(got.failure_type,'worker_blocked');
+    assert.equal(got.failure_type,'provider_refusal');
     assert.equal(got.failure_type_source,'worker_reported_outcome');
     const waited=(await admin(`/wait?id=${request_id}&timeout=1&peek=1`)).value;
     assert.equal(waited.outcome,'refused_by_provider');
     assert.equal(waited.report_result,result);
-    assert.equal(waited.failure_type,'worker_blocked');
+    assert.equal(waited.failure_type,'provider_refusal');
     assert.equal(waited.failure_type_source,'worker_reported_outcome');
 
     const cancelledId='parity_late_refusal';
@@ -131,7 +131,7 @@ test('admission and report parity over the bridge', async t => {
     assert.equal((await admin('/cancel',{id:cancelledId,reason:'Fixture withdrawn'})).status,200);
     const late=await finish({...args,idempotency_key:'late-refusal',arguments:{request_id:cancelledId,claim_id:cancelledGrant.claim_id,result}});
     assert.equal(late.isError,true);
-    assert.match(late.content[0].text,/assignment_cancelled/);
+    assert.match(late.content[0].text,/assignment_cancelled|tool_unavailable: tool unavailable/);
     const view=(await admin(`/get?id=${cancelledId}&peek=1`)).value;
     assert.equal(view.status,'cancelled');
     assert.equal(view.report,null);

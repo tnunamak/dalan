@@ -14,7 +14,9 @@ import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp/dalan-bridge-t3-scope-'));
 const root = path.resolve(new URL('..', import.meta.url).pathname);
-const jwks = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({keys: [jwk]})); });
+const jwks = http.createServer((req, res) => {
+  if(req.url==='/.well-known/t3/environment') return res.end(JSON.stringify({orchestrationProtocolVersion:2,serverVersion:'fixture-server',environmentId:'fixture-environment'}));
+  res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({keys: [jwk]})); });
 const { privateKey, publicKey } = generateKeyPairSync('rsa', {modulusLength: 2048});
 const jwk = {...publicKey.export({format: 'jwk'}), kid: 'test', alg: 'RS256', use: 'sig'};
 await new Promise(resolve => jwks.listen(0, '127.0.0.1', resolve));
@@ -39,6 +41,7 @@ process.stdin.on('end', () => {
   else if(args.includes('read')) data={...data,thread:{id:args[args.indexOf('--thread')+1],projectId:'project-1',turns:[]}};
   else if(args.includes('set')) data={...data,thread:{id:args[args.indexOf('--thread')+1],projectId:'project-1'},changed:true};
   else data={threads:['thread-1','thread-2','thread-3'].map(id=>({id,projectId:id,updatedAt:'2026-01-01'}))};
+  data.runtime={environmentId:'fixture-environment'};
   if(args.includes('wait')) { require('fs').writeFileSync(process.env.HOME+'/waiting','1'); const timer=setInterval(()=>{ if(require('fs').existsSync(process.env.HOME+'/release-wait')) { clearInterval(timer); console.log(JSON.stringify({ok:true,data})); } },10); return; }
   require('fs').appendFileSync(process.env.HOME+'/effects',args.includes('send')?'send\\n':args.includes('set')?'set\\n':'');
   if(args.includes('send') && body==='held send') { require('fs').writeFileSync(process.env.HOME+'/sending','1'); const timer=setInterval(()=>{ if(require('fs').existsSync(process.env.HOME+'/release-send')) { clearInterval(timer); console.log(JSON.stringify({ok:true,data})); } },10); return; }
@@ -46,6 +49,8 @@ process.stdin.on('end', () => {
 });
 `, {mode: 0o755});
 const env = {...process.env,DALAN_ENABLE_T3_TOOLS:'1', HOME: home, DALAN_LEGACY_PROFILE: '1', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_PORT: '0', DALAN_T3CODE_BIN: stub, T3CODE_HOME: path.join(home, '.t3-unused')};
+fs.mkdirSync(path.join(env.T3CODE_HOME,'userdata'),{recursive:true});
+fs.writeFileSync(path.join(env.T3CODE_HOME,'userdata','server-runtime.json'),JSON.stringify({version:1,origin:`http://127.0.0.1:${jwksPort}`,serverVersion:'fixture-server'}));
 let child;
 function token(scope) {
   const head = Buffer.from(JSON.stringify({alg: 'RS256', kid: 'test'})).toString('base64url');

@@ -7,7 +7,7 @@ import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';
 import { runInNewContext } from 'node:vm';
 import { completeRequest, pinRepositoryInputs } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
-import { createRequesterWorkRoute, workOfferRepositoryRefusal } from './mcp-stdio.mjs';
+import { createRequesterWorkRoute, handleFrame, workOfferRepositoryRefusal } from './mcp-stdio.mjs';
 import { isCommitSha } from './assignment-input.mjs';
 import { bindingMismatch, validPrBase } from './publication-binding.mjs';
 
@@ -176,6 +176,53 @@ test('recovering a job the bridge never stored says so and that resubmitting is 
   assert.equal(reply.structuredContent.request_certainty, 'absent');
   assert.equal(reply.structuredContent.requester_advice[0].code, 'unknown_request');
 });
+
+for (const operation of ['offer', 'follow', 'correct']) {
+  for (const [kind, sentVersion, echoed, remedy] of [
+    ['missing', undefined, null, /Send schema_version 2/],
+    ['newer', 9, 9, /dalan update/],
+    ['older', 0, 0, /Send schema_version 2/],
+    ['noninteger', 1.5, null, /Send schema_version 2/],
+    ['string', 'unexpected format text', null, /Send schema_version 2/],
+  ]) {
+    test(`MCP work ${operation}: ${kind} schema version refuses before preprocessing`, async () => {
+      const calls = [];
+      const never = stage => () => {
+        calls.push(stage);
+        throw new Error('fixture operation unexpectedly reached');
+      };
+      const route = createRequesterWorkRoute({
+        complete: never('completion'), capture: never('context'), credential: never('credential'),
+        homeCredential: never('home credential'), savedOwnerCredential: never('saved credential'),
+        call: never('transport'), remember: never('remember'),
+      });
+      const assignment = {
+        request_id: 'new_format_fixture', brief: 'Review.', execution_scope: 'read-only',
+        inputs: [{ github_repo: 'fixture/repo', base_sha: 'main' }], expected_output: 'Report',
+        ...(sentVersion === undefined ? {} : { schema_version: sentVersion }),
+      };
+      const args = { assignment, ...(operation === 'offer' ? {} : {
+        subagent_id: 'sg_' + 'a'.repeat(43), prior_request_id: 'prior_format_fixture',
+      }) };
+      const reply = await handleFrame({
+        id: 1, jsonrpc: '2.0', method: 'tools/call',
+        params: { name: 'dalan_work_' + operation, arguments: args },
+      }, { requesterWork: route });
+      assert.deepEqual(calls, []);
+      assert.equal(reply.result.isError, true);
+      const { code, error, supported_versions, sent_version, dalan_version, fix, request_certainty, selected_worker } = reply.result.structuredContent;
+      assert.equal(code, 'assignment_version_unsupported');
+      assert.match(error, /assignment schema_version/);
+      assert.deepEqual(supported_versions, [1, 2]);
+      assert.equal(sent_version, echoed);
+      assert.equal(dalan_version, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+      assert.match(fix, remedy);
+      assert.equal(request_certainty, 'not_sent');
+      assert.equal(selected_worker, null);
+      assert.doesNotMatch(JSON.stringify(reply), /unexpected format text/);
+    });
+  }
+}
 
 test('an unresolvable base refuses before anything is sent', async () => {
   let sent = 0;

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import * as limits from '../src/limits.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from '../src/limits.mjs';
+import { questionDeliveryRefusal } from '../src/question-delivery-scope.mjs';
 import { loadCapacity } from '../src/projects.mjs';
 import { loadRedeliveryLimits } from '../src/store.mjs';
 
@@ -112,6 +114,37 @@ try {
   assert.equal(loadCapacity(file), 1);
   write({ max_claimed_outer_assignments: 0 });
   assert.throws(() => loadCapacity(file), /invalid max_claimed_outer_assignments/);
+
+  // Installed detached delivery is unavailable, regardless of the requested
+  // value; independently loaded existing options still work as before.
+  const disabled=limits.detachedQuestionRouteStatus;
+  for(const [value,reason] of [[undefined,'route_disabled'],[false,'route_disabled'],[true,'stored_enable_ignored'],['on','invalid_setting_ignored'],[null,'invalid_setting_ignored']]) {
+    write({detached_question_route:value,t3_read_tools:'off',max_claimed_outer_assignments:2,main_thread_ids:[]});
+    assert.deepEqual(disabled(file),{setting:'detached_question_route',enabled:false,available:false,route_state:'off',reason});
+    assert.equal(t3ReadToolsOff(file),true);
+    assert.equal(loadCapacity(file),2);
+    assert.equal(loadRedeliveryLimits(file).laneCapacity,6);
+    assert.deepEqual(loadMainThreadIds(file),[]);
+  }
+  fs.writeFileSync(file, '{');
+  assert.equal(disabled(file).reason,'limits_policy_unreadable');
+  const tryChange=limits.detachedQuestionRouteChange;
+  assert.equal(tryChange(true).status,409);
+  assert.equal(tryChange(true).body.code,'detached_question_route_unavailable');
+  assert.equal(tryChange(true).body.enabled,false);
+  assert.equal(tryChange(null).status,400);
+  assert.equal(tryChange(null).body.code,'detached_question_route_invalid');
+  assert.deepEqual([tryChange(false).status,tryChange(false).body.persisted],[200,false]);
+
+  for(const purpose of ['human_decision','authentication','tool_permission']) {
+    const item={kind:'blocker',request_id:'fixture-question-owner',body:JSON.stringify({question_id:'fixture-question',purpose})};
+    assert.equal(questionDeliveryRefusal({},item),'inbox_only:human_question');
+    // Historic queued envelopes may omit purpose; the exact row still controls.
+    item.body=JSON.stringify({question_id:'fixture-question'});
+    assert.equal(questionDeliveryRefusal({questionPurpose:()=>purpose},item),'inbox_only:human_question');
+    assert.equal(questionDeliveryRefusal({questionPurpose:()=>null},item),'inbox_only:question_scope_unavailable');
+    assert.equal(questionDeliveryRefusal({questionPurpose:()=> 'clarification'},item),null);
+  }
 
   // M-208: limits loaders refuse symlinks, non-regular files and other owners, and wrap parse errors.
   const typed = error => error.name === 'LimitsPolicyError' && error.code === 'LIMITS_POLICY_INVALID' && !(error instanceof SyntaxError);

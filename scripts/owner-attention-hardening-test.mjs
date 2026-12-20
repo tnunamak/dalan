@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {attentionStatus} from '../src/owner-attention.mjs';
+import {attentionStatus,bindOwnerAttention} from '../src/owner-attention.mjs';
 import {migrateW2Effects,createW2Effects} from '../src/w2-effects.mjs';
 import {ownerAttention as realOwnerAttention,backfillAttentionReceipts} from '../src/owner-attention.mjs';
 const ledgerFor=(db,clock)=>{
@@ -149,4 +149,127 @@ test('a pending receipt on the current route exposes only an already-visible loc
   settle({state:'written'});
   await pending;
   assert.deepEqual(owner.status().recovery,{state:'reader_unverified',next_step:'read_queue'});
+});
+
+test('local attention emits only a closed class; the explicitly addressed owner send keeps its content',async t=>{
+  const fixture=notice(t),entries=[],messages=[];
+  const sentinel='synthetic private prose for this fixture';
+  bindOwnerAttention(fixture.db,fixture.effects,'fixture-approved');
+  const configured=ownerAttention({...fixture,threadId:'fixture-approved',log:entry=>entries.push(entry),
+    ledger:{send:async(_scope,_text,_key,deliver)=>deliver()},
+    send:async({message})=>{messages.push(message);return {state:'accepted'};}});
+  assert.equal(await configured.alert('synthetic title','uncertain_delivery: '+sentinel,'fixture-notice'),true);
+  assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
+  assert.equal(messages[0],'synthetic title\nuncertain_delivery: '+sentinel);
+  assert.equal(await configured.notify('dot',sentinel,'fixture-owner-note'),true);
+  assert.deepEqual(messages,['synthetic title\nuncertain_delivery: '+sentinel,'Dalan message\n'+sentinel]);
+  assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
+});
+
+test('MCP diagnostics report a fixed class rather than tool error text or a path',async()=>{
+  const {EventEmitter}=await import('node:events');
+  const {beginMcpOutcome,recordMcpResponse}=await import('../src/mcp-outcome.mjs');
+  const res=Object.assign(new EventEmitter(),{statusCode:200,headersSent:true}), logs=[];
+  const trace=beginMcpOutcome({method:'POST',headers:{}},res,e=>logs.push(e),new Set(['read_file']),false);
+  trace.identify({method:'tools/call',params:{name:'read_file',arguments:{request_id:'fixture-request',path:'synthetic-private/path'}}});
+  recordMcpResponse(res,{jsonrpc:'2.0',result:{isError:true,content:[{type:'text',text:'file not found: synthetic-private/path'}]}},220);
+  res.emit('finish');
+  assert.equal(logs.at(-1).tool_error_class,'file_not_found');
+  assert.doesNotMatch(JSON.stringify(logs),/synthetic-private/);
+});
+
+test('submit telemetry keeps only closed labels and numeric size telemetry',async()=>{
+  const {submissionLogLabels,logReasonCodes,logSubmissionBytes,t3AuditFailure}=await import('../src/diagnostic-events.mjs');
+  const prose='synthetic private metadata fixture';
+  const unknown=submissionLogLabels({assignment:{request_id:prose},meta:{source:{nested:prose},task_kind:prose,objective_key:prose,revision:prose}});
+  assert.equal(unknown.request_id,null);
+  assert.equal(unknown.source,null);
+  assert.equal(unknown.task_kind,null);
+  assert.match(unknown.objective_key_sha256,/^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(unknown),/synthetic private/);
+  const known=submissionLogLabels({assignment:{request_id:'fixture-request'},meta:{source:'agent',task_kind:'review'}});
+  assert.equal(known.request_id,'fixture-request');
+  assert.equal(known.source,'agent');
+  assert.equal(known.task_kind,'review');
+  assert.deepEqual(logReasonCodes([{code:'sensitive_path_hard',message:prose},{code:prose}]),['sensitive_path_hard','refused']);
+  assert.deepEqual(logSubmissionBytes({brief:12,after_expansion:{brief:20,other:prose},over_by:{instructions:3,other:prose}}),
+    {brief:12,after_expansion:{brief:20},over_by:{instructions:3}});
+  assert.equal(t3AuditFailure({code:'THREAD_NOT_FOUND',message:prose}),'error: THREAD_NOT_FOUND');
+  assert.equal(t3AuditFailure({code:prose,message:prose}),'error: unavailable');
+});
+
+test('startup held-job diagnostic projects a closed shape instead of copying an exception',async()=>{
+  const {readFileSync}=await import('node:fs');
+  const helpers=await import('../src/diagnostic-events.mjs');
+  // Observe only the actual server log statement with a fake sink. No server is started.
+  const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const first=source.indexOf('for(const item of bootRevokedHeld) log('),last=source.indexOf('\nif(bootRevokedHeld.length)',first);
+  assert.ok(first>=0&&last>first);
+  const emitted=[];
+  new Function('bootRevokedHeld','log','startupHeldLogEvent',source.slice(first,last))([
+    {request_id:'fixture-job',worker:'fixture-worker',status:'claimed',error:'synthetic private explanation',extra:'synthetic arbitrary field'},
+    {request_id:null,worker:null,error:'synthetic scan exception',status:'synthetic-open-status'},
+  ],entry=>emitted.push(entry),helpers.startupHeldLogEvent);
+  assert.deepEqual(emitted,[
+    {kind:'worker_authority_revoked_held',request_id:'fixture-job',worker:'fixture-worker',status:'claimed',error_class:'settlement_unavailable'},
+    {kind:'worker_authority_revoked_held',request_id:null,worker:null,status:null,error_class:'scan_unavailable'},
+  ]);
+});
+
+const pause=()=>{let resolve;const done=new Promise(r=>{resolve=r;});return {done,resolve};};
+
+test('owner attention returns uncertain when a late positive cannot change the durable effect',async t=>{
+  const fixture=notice(t), entered=pause(), release=pause();
+  let sends=0;
+  const attention=ownerAttention({...fixture,threadId:'fixture-approved',send:async()=>{
+    sends++; entered.resolve(); await release.done; return {state:'accepted'};
+  }});
+  const pending=attention.alertResult('Notice','synthetic body','late-attention');
+  await entered.done;
+  const {effect_key:key}=fixture.db.prepare("SELECT effect_key FROM w2_effects WHERE state='sending'").get();
+  assert.equal(fixture.effects.transition(key,'sending','uncertain','fixture-recovery'),true);
+  release.resolve();
+  assert.deepEqual(await pending,{ok:false,disposition:'uncertain'});
+  assert.equal(fixture.effects.get(key).state,'uncertain');
+  assert.equal(await attention.alert('Notice','synthetic body','late-attention'),false);
+  assert.equal(sends,1);
+});
+
+test('the original notify callback cannot settle a successor reservation with the same clock',async t=>{
+  const fs=await import('node:fs'), os=await import('node:os'), path=await import('node:path');
+  const {NotifyLedger}=await import('../src/notify-ledger.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'notify-attempt-fixture-'));
+  const file=path.join(dir,'notify.db');
+  fs.closeSync(fs.openSync(file,'wx',0o600));
+  const legacy=new DatabaseSync(file);
+  const legacyKey=createHash('sha256').update(JSON.stringify(['fixture-worker','caller','old-key'])).digest('hex');
+  legacy.exec("CREATE TABLE sent(key_sha256 TEXT PRIMARY KEY,result_json TEXT,state TEXT NOT NULL DEFAULT 'delivered',sent_at INTEGER NOT NULL,reconcile_evidence TEXT) WITHOUT ROWID");
+  legacy.prepare("INSERT INTO sent VALUES(?,'{}','pending',7,NULL)").run(legacyKey);
+  legacy.close();
+  const original=new NotifyLedger(file), other=new NotifyLedger(file);
+  t.after(()=>{original.close();other.close();fs.rmSync(dir,{recursive:true,force:true});});
+  t.mock.method(Date,'now',()=>12345);
+  assert.deepEqual(original.pending(),[{key_sha256:legacyKey,reserved_at:7}]);
+  other.reconcile({key_sha256:legacyKey,outcome:'sent',evidence:'synthetic legacy fixture observation'});
+  assert.deepEqual(await original.send('fixture-worker','synthetic','old-key',()=>assert.fail('must replay the migrated result')),{notified:true});
+  const entered=pause(), release=pause(), enteredNext=pause(), releaseNext=pause();
+  let hash;
+  const first=original.send('fixture-worker','synthetic','same-key',async key=>{
+    hash=key;entered.resolve();await release.done;return true;
+  });
+  await entered.done;
+  const durable=other.pending()[0];
+  assert.equal(durable.key_sha256,hash);
+  other.reconcile({key_sha256:hash,outcome:'unsent',evidence:'synthetic fixture observation'});
+  const successor=other.send('fixture-worker','synthetic','same-key',async key=>{
+    assert.equal(key,hash);enteredNext.resolve();await releaseNext.done;return true;
+  });
+  await enteredNext.done;
+  release.resolve();
+  try {
+    await assert.rejects(first,{code:'notification_attempt_conflict',notifyOutcome:'uncertain'});
+    assert.deepEqual(other.pending(),[durable],'the late result must not settle the successor');
+  } finally { releaseNext.resolve(); await successor.catch(()=>{}); }
+  assert.deepEqual(await successor,{notified:true});
+  assert.deepEqual(await original.send('fixture-worker','synthetic','same-key',()=>assert.fail('must replay durable result')),{notified:true});
 });

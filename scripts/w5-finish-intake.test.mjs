@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,7 +14,7 @@ process.env.DALAN_WORKSPACE_ROOT=root;
 const { Workspace }=await import('../src/workspace.mjs');
 // Load every module before the first test runs. Earlier tests mock fs, and on Node 24 a later top-level import
 // would run its module body (contract-versions.mjs reads package.json) while such a mock is still active.
-const { Store }=await import('../src/store.mjs');
+const { Store, SUPPORTED_SCHEMA_VERSION }=await import('../src/store.mjs');
 const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
 const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
 const { buildResultText }=await import('../src/acp-bridge.mjs');
@@ -74,6 +75,253 @@ function storage(t,cut=null) {
     catch(error){for(const fn of rollbacks)fn();throw error;}
   }, view:()=>({row, restartHasBytes:linked&&fileSynced&&folderSynced&&rootSynced, stages, openDescriptors:fds.size})};
 }
+
+test('one durable verification launch across two real Store connections and interrupted readback', async t => {
+  const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-fixture-'));
+  const requestId='fixture-attempt-job', reportId='fixture-attempt-report';
+  const sha='8'.repeat(64), input='7'.repeat(64);
+  const opts={now:()=>Date.parse(STAMP)};
+  const file=join(tmp,'work.sqlite');
+  const first=new Store(file,opts), second=new Store(file,opts);
+  t.after(()=>{second.db.close();first.db.close();fs.rmSync(tmp,{recursive:true,force:true});});
+  first.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,consumer)
+    VALUES(?,'{}','fixture','','','finished',?,'owner-digest')`).run(requestId,STAMP);
+  first.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
+    VALUES(?,'fixture-claim','completed','fixture','fixture',?,?)`).run(requestId,reportId,STAMP);
+  const candidate={state:'materialized',request_id:requestId,report_id:reportId,base_sha:BASE,
+    patch_sha256:DIFF,tree_digest:sha,execution_input_sha256:input,materialized_path:'/fixture/w5-immutable-candidate'};
+  first.db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)')
+    .run(reportId,requestId,JSON.stringify({candidate,verification:{state:'not_run',reason:'verification_pending'}}));
+  first.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,created_at,updated_at)
+    VALUES(?,?,'verification','open',?,?,?)`).run(reportId,requestId,reportId+':verification',STAMP,STAMP);
+  const frozen={plan:{id:'fixture-plan',version:1,checks:['unit']},acceptance:[]};
+  const options={requestId,reportId,readRequirements:()=>frozen,stillPermitted:()=>true,readTreeDigest:()=>sha};
+  let issued, settle, runs=0;
+  const issuedPromise=new Promise(r=>{issued=r;});
+  const released=new Promise(r=>{settle=r;});
+  const exited={state:'exited',exit_code:0,execution_input_sha256:input,output:'ℹ tests 1\nℹ pass 1\nℹ fail 0'};
+  const run=scheduleCommittedVerification(first,{...options,runCheck:async ({run_id})=>{
+    runs++;
+    issued(run_id);
+    await released;
+    return exited;
+  }});
+  try {
+    const runId=await Promise.race([
+      issuedPromise, run.then(()=>{throw new Error('dispatch never entered');}),
+    ]);
+    const duplicate=await scheduleCommittedVerification(second,{...options,runCheck:async ()=>{
+      runs++;
+      return exited;
+    }});
+    assert.equal(runs,1,'a second Store may not dispatch an already reserved verifier');
+    assert.equal(duplicate,null);
+    const attempt=second.db.prepare('SELECT * FROM delegated_verification_attempts WHERE report_id=?').get(reportId);
+    const actual=second.db.prepare('SELECT run_id FROM delegated_verification_attempt_runs WHERE attempt_id=? AND check_id=?').get(attempt.attempt_id,'unit');
+    assert.equal(actual.run_id,runId,'durable ID is visible to another Store before the host returns');
+    assert.throws(()=>second.db.prepare('UPDATE delegated_verification_attempt_runs SET run_id=? WHERE attempt_id=?').run('other',attempt.attempt_id),/verification_run_immutable/);
+    const workspace={store:second,finishVerificationNotRun:Workspace.prototype.finishVerificationNotRun};
+    Workspace.prototype.recoverUnmaterializedVerification.call(workspace);
+    const obligation=()=>second.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(reportId);
+    assert.equal(obligation().state,'unresolved');
+    assert.equal(JSON.parse(obligation().receipt).reason,'verification_interrupted_unconfirmed');
+    assert.equal(await scheduleCommittedVerification(second,{...options,runCheck:()=>assert.fail('restart must never relaunch')}),null);
+    settle();
+    assert.equal(await run,null,'the late fake exit does not overwrite the recovery disposition');
+    assert.equal(obligation().state,'unresolved');
+  } finally {settle();await run;}
+});
+
+
+// One materialized candidate with an open verification obligation, ready to schedule.
+function verificationFixture(t,suffix) {
+  // A preceding upload-storage test can leave its fs mocks installed when this file runs whole; Store open now touches the real filesystem.
+  for(const name of ['existsSync','realpathSync','lstatSync','openSync','closeSync','fsyncSync','mkdirSync']) fs[name].mock?.restore();
+  const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-'+suffix+'-'));
+  const requestId='fixture-'+suffix+'-job', reportId='fixture-'+suffix+'-report';
+  const sha='8'.repeat(64), input='7'.repeat(64);
+  const file=join(tmp,'work.sqlite');
+  const store=new Store(file,{now:()=>Date.parse(STAMP)});
+  let closed=false;
+  const close=()=>{ if(!closed){ store.db.close(); closed=true; } };
+  t.after(()=>{close();fs.rmSync(tmp,{recursive:true,force:true});});
+  store.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,consumer)
+    VALUES(?,'{}','fixture','','','finished',?,'owner-digest')`).run(requestId,STAMP);
+  store.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
+    VALUES(?,'fixture-claim','completed','fixture','fixture',?,?)`).run(requestId,reportId,STAMP);
+  const candidate={state:'materialized',request_id:requestId,report_id:reportId,base_sha:BASE,
+    patch_sha256:DIFF,tree_digest:sha,execution_input_sha256:input,materialized_path:'/fixture/w5-immutable-candidate'};
+  store.db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)')
+    .run(reportId,requestId,JSON.stringify({candidate,verification:{state:'not_run',reason:'verification_pending'}}));
+  store.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,created_at,updated_at)
+    VALUES(?,?,'verification','open',?,?,?)`).run(reportId,requestId,reportId+':verification',STAMP,STAMP);
+  const frozen={plan:{id:'fixture-plan',version:1,checks:['unit']},acceptance:[]};
+  const count=table=>store.db.prepare('SELECT count(*) n FROM '+table).get().n;
+  return {store,file,close,requestId,reportId,input,
+    options:{requestId,reportId,readRequirements:()=>frozen,stillPermitted:()=>true,readTreeDigest:()=>sha},
+    exited:{state:'exited',exit_code:0,execution_input_sha256:input,output:'\u2139 tests 1\n\u2139 pass 1\n\u2139 fail 0'},
+    obligation:()=>store.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(reportId),
+    attempts:()=>count('delegated_verification_attempts'), attemptRuns:()=>count('delegated_verification_attempt_runs')};
+}
+
+test('a pre-dispatch throw releases the attempt so verification retries in-process and prunes on settlement', async t => {
+  const f=verificationFixture(t,'predispatch');
+  let runs=0, stamps=0;
+  // The second stamp is taken inside reserveRunId's transaction, before any
+  // run id is reserved or the runner invoked (the SQLITE_BUSY shape).
+  const now=()=>{ if(++stamps===2) throw new Error('synthetic pre-dispatch failure'); return STAMP; };
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now,
+    runCheck:async ()=>{ runs++; return f.exited; }}),/synthetic pre-dispatch failure/);
+  assert.equal(runs,0,'no check was dispatched');
+  assert.equal(f.attempts(),0,'the seized attempt is released, not held until a restart');
+  assert.equal(f.obligation().state,'open');
+  const result=await scheduleCommittedVerification(f.store,{...f.options,now:()=>STAMP,
+    runCheck:async ()=>{ runs++; return f.exited; }});
+  assert.equal(runs,1,'the retry dispatches in the same process');
+  assert.equal(result.verification.state,'passed');
+  assert.equal(f.obligation().state,'done');
+  assert.equal(f.attempts(),0,'settlement prunes the attempt row and its frozen binding');
+  assert.equal(f.attemptRuns(),0,'run rows cascade with the pruned attempt');
+  assert.match(f.obligation().receipt,/unit/,'the retained receipt still names the settled check');
+});
+
+test('a throw after a run id is reserved still never starts verification again', async t => {
+  const f=verificationFixture(t,'postreserve');
+  let runs=0, stamps=0;
+  // Stamps: seize, reserve, then settlement -- the throw lands after dispatch.
+  const now=()=>{ if(++stamps===3) throw new Error('synthetic settlement failure'); return STAMP; };
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now,
+    runCheck:async ()=>{ runs++; return f.exited; }}),/synthetic settlement failure/);
+  assert.equal(runs,1);
+  assert.equal(f.attempts(),1,'the fence stays seized once dispatch may have happened');
+  assert.equal(f.attemptRuns(),1);
+  assert.equal(f.obligation().state,'open');
+  assert.equal(await scheduleCommittedVerification(f.store,{...f.options,now:()=>STAMP,
+    runCheck:async ()=>{ runs++; return f.exited; }}),null);
+  assert.equal(runs,1,'a retry never starts a second verification');
+});
+
+test('timeout after dispatch retains only exact run IDs through a Store reopen, never relaunches', async t => {
+  const f=verificationFixture(t,'timeout-after-dispatch');
+  let runs=0, stamps=0, runId;
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now:()=>{
+    if(++stamps===3) throw new Error('fixture receipt settlement failed');
+    return STAMP;
+  },runCheck:async spec=>{runs++;runId=spec.run_id;return f.exited;}}), /fixture receipt settlement failed/);
+  assert.equal(runs,1);
+  assert.equal(f.attemptRuns(),1);
+  // A malformed historical ID must not bring arbitrary bytes into owner evidence.
+  const {attempt_id}=f.store.db.prepare('SELECT attempt_id FROM delegated_verification_attempts').get();
+  f.store.db.prepare('INSERT INTO delegated_verification_attempt_runs VALUES(?,?,?,?)')
+    .run(attempt_id,'fixture-corrupt','/fixture/private/path',STAMP);
+  f.close();
+  const reopened=new Store(f.file,{now:()=>Date.parse(STAMP)+1});
+  try {
+    const {settleOverdueVerifications}=await import('../src/delegated-results-store.mjs');
+    reopened.transaction(()=>settleOverdueVerifications(reopened.db,{nowMs:Date.parse(STAMP)+1,maxOpenMs:1}));
+    const obligation=reopened.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(f.reportId);
+    assert.equal(obligation.state,'unresolved');
+    assert.deepEqual(JSON.parse(obligation.receipt),{
+      state:'not_run',reason:'verification_timed_out',stop_verified:null,dispatch_state:'dispatch_unconfirmed',run_ids:[runId],
+    });
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempts').get().n,0,'frozen binding was pruned');
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempt_runs').get().n,0,'private reservation rows were pruned');
+    assert.equal(await scheduleCommittedVerification(reopened,{...f.options,runCheck:async()=>{runs++;return f.exited;}}),null);
+    assert.equal(runs,1);
+  } finally { reopened.db.close(); }
+});
+
+test('timeout without a reservation is reported separately from unconfirmed dispatch', async t => {
+  const f=verificationFixture(t,'timeout-before-dispatch');
+  // Model the process dying after seizure but before any check reservation.
+  f.store.db.prepare(`INSERT INTO delegated_verification_attempts
+    (report_id,request_id,operation_id,attempt_id,binding,reserved_at) VALUES(?,?,?,?,?,?)`)
+    .run(f.reportId,f.requestId,f.reportId+':verification','fixture-attempt','{}',STAMP);
+  const {settleOverdueVerifications}=await import('../src/delegated-results-store.mjs');
+  f.store.transaction(()=>settleOverdueVerifications(f.store.db,{nowMs:Date.parse(STAMP)+1,maxOpenMs:1}));
+  assert.equal(f.obligation().state,'unresolved');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_timed_out',stop_verified:null,dispatch_state:'not_dispatched',
+  });
+});
+
+test('timeout does not claim stop or non-start for an untracked legacy obligation', async t => {
+  const f=verificationFixture(t,'timeout-untracked');
+  const {settleOverdueVerifications}=await import('../src/delegated-results-store.mjs');
+  f.store.transaction(()=>settleOverdueVerifications(f.store.db,{nowMs:Date.parse(STAMP)+1,maxOpenMs:1}));
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_timed_out',stop_verified:null,dispatch_state:'dispatch_not_recorded',
+  });
+});
+
+test('startup recovery after dispatch retains only exact run IDs through a Store reopen, never relaunches', async t => {
+  const f=verificationFixture(t,'startup-after-dispatch');
+  let runs=0, stamps=0, runId;
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now:()=>{
+    if(++stamps===3) throw new Error('fixture receipt settlement failed');
+    return STAMP;
+  },runCheck:async spec=>{runs++;runId=spec.run_id;return f.exited;}}), /fixture receipt settlement failed/);
+  assert.equal(runs,1);
+  assert.equal(f.attemptRuns(),1);
+  // A malformed historical ID must not bring arbitrary bytes into owner evidence.
+  const {attempt_id}=f.store.db.prepare('SELECT attempt_id FROM delegated_verification_attempts').get();
+  f.store.db.prepare('INSERT INTO delegated_verification_attempt_runs VALUES(?,?,?,?)')
+    .run(attempt_id,'fixture-corrupt','/fixture/private/path',STAMP);
+  f.close();
+  const reopened=new Store(f.file,{now:()=>Date.parse(STAMP)+1});
+  try {
+    const workspace=Object.assign(Object.create(Workspace.prototype),{store:reopened});
+    workspace.recoverUnmaterializedVerification();
+    const obligation=reopened.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(f.reportId);
+    assert.equal(obligation.state,'unresolved');
+    assert.deepEqual(JSON.parse(obligation.receipt),{
+      state:'not_run',reason:'verification_interrupted_unconfirmed',dispatch_state:'dispatch_unconfirmed',run_ids:[runId],
+    });
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempts').get().n,0,'frozen binding was pruned');
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempt_runs').get().n,0,'private reservation rows were pruned');
+    assert.equal(await scheduleCommittedVerification(reopened,{...f.options,runCheck:async()=>{runs++;return f.exited;}}),null);
+    assert.equal(runs,1);
+  } finally { reopened.db.close(); }
+});
+
+test('startup recovery without a reservation is reported separately from unconfirmed dispatch', async t => {
+  const f=verificationFixture(t,'startup-before-dispatch');
+  // Model the process dying after seizure but before any check reservation.
+  f.store.db.prepare(`INSERT INTO delegated_verification_attempts
+    (report_id,request_id,operation_id,attempt_id,binding,reserved_at) VALUES(?,?,?,?,?,?)`)
+    .run(f.reportId,f.requestId,f.reportId+':verification','fixture-attempt','{}',STAMP);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.recoverUnmaterializedVerification();
+  assert.equal(f.obligation().state,'unresolved');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_interrupted_unconfirmed',dispatch_state:'not_dispatched',
+  });
+});
+
+test('startup recovery does not claim stop or non-start for an untracked legacy obligation', async t => {
+  const f=verificationFixture(t,'startup-untracked');
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.recoverUnmaterializedVerification();
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_interrupted_unconfirmed',dispatch_state:'dispatch_not_recorded',
+  });
+});
+
+test('the attempt fence installs on a pre-existing schema-89 database', async t => {
+  const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-migration-'));
+  t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+  const file=join(tmp,'work.sqlite'), opts={now:()=>Date.parse(STAMP)};
+  const before=new Store(file,opts);
+  before.db.exec(`DROP TABLE delegated_verification_attempt_runs;
+    DROP TABLE delegated_verification_attempts; PRAGMA user_version=89;`);
+  before.db.close();
+  const after=new Store(file,opts);
+  t.after(()=>after.db.close());
+  assert.equal(after.db.prepare('PRAGMA user_version').get().user_version,SUPPORTED_SCHEMA_VERSION);
+  for(const table of ['delegated_verification_attempts','delegated_verification_attempt_runs'])
+    assert.ok(after.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table),table+' is created on open');
+});
+
 
 test('SealGcPowerCut: a sealed snapshot row follows the file and directory barriers',t=>{
   const f=storage(t);
@@ -862,10 +1110,21 @@ function uploadStorage(t) {
   t.mock.method(fs,'writeFileSync',(name,data,opts)=>{
     assert.equal(opts.flag,'wx');allocate(name,data);
   });
-  t.mock.method(fs,'openSync',(name,mode)=>{
-    if(name===folder||name===root) assert.notEqual(typeof mode,'string');
-    else if(mode==='wx+') allocate(name,Buffer.alloc(0));
-    else {
+  // Resolve only already-held descriptor names in this synthetic FS.
+  function throughFd(name) {
+    const match=typeof name==='string'?/^\/proc\/self\/fd\/(\d+)(?:\/(.*))?$/.exec(name):null;
+    if(!match)return name;
+    const opened=fds.get(Number(match[1]));
+    assert.ok(opened,'directory descriptor is still held');
+    return match[2]?join(opened.name,match[2]):opened.name;
+  }
+  t.mock.method(fs,'openSync',(input,mode)=>{
+    const name=throughFd(input);
+    if(name==='/'||name===folder||name===root)assert.notEqual(typeof mode,'string');
+    else if(mode==='wx+'||typeof mode==='number'&&(mode&fs.constants.O_EXCL)) {
+      if(contents!==undefined)throw Object.assign(new Error('fixture path already exists'),{code:'EEXIST'});
+      allocate(name,Buffer.alloc(0));mode='r+';
+    } else {
       inside(name);assert.equal(name,filePath);
       if(typeof mode==='number') {
         assert.ok(mode&fs.constants.O_NOFOLLOW);assert.ok(mode&fs.constants.O_NONBLOCK);
@@ -873,7 +1132,7 @@ function uploadStorage(t) {
       }
       assert.ok(['r','r+','a'].includes(mode));
     }
-    const fd=nextFd++;fds.set(fd,{name,mode,generation});return fd;
+    const fd=nextFd++;fds.set(fd,{name,mode,generation,dirty:false});return fd;
   });
   const readable=fd=>{
     const opened=fds.get(fd);assert.equal(opened?.name,filePath);return opened;
@@ -886,32 +1145,34 @@ function uploadStorage(t) {
     else {assert.equal(requireDescriptor,false,'final seal must not reopen its verified payload by pathname');inside(subject);assert.equal(subject,filePath);}
     return Buffer.from(contents);
   });
-  t.mock.method(fs,'writeSync',(fd,data,offset,length)=>{
-    assert.equal(readable(fd).mode,'a');
+  t.mock.method(fs,'writeSync',(fd,data,offset,length,position)=>{
+    const opened=readable(fd);assert.ok(['a','r+'].includes(opened.mode));opened.dirty=true;
+    assert.ok(position===undefined||position===contents.length);
     contents=Buffer.concat([contents,data.subarray(offset,offset+length)]);
     return length;
   });
   t.mock.method(fs,'fsyncSync',fd=>{
-    const {name,mode}=fds.get(fd);
-    if(name===folder){
+    const opened=fds.get(fd);
+    if(opened.name===folder){
       step('artifact directory');durableDirectory=true;
       if(replaceOnDirSync){replaceOnDirSync=false;generation=++serial;}
     }
-    else if(name===root){step('workspace directory');durableRoot=true;}
+    else if(opened.name===root){step('workspace directory');durableRoot=true;}
     else {
-      readable(fd);step(mode==='a'?'append bytes':'sealed bytes');
+      readable(fd);step(opened.dirty?'append bytes':'sealed bytes');opened.dirty=false;
       durableBytes=Buffer.from(contents);
     }
   });
   t.mock.method(fs,'statSync',name=>{inside(name);return {size:contents.length};});
   const fileIdentity=inode=>({dev:7n,ino:BigInt(inode),size:BigInt(contents.length),mtimeNs:1n,ctimeNs:2n,isFile:()=>true});
-  t.mock.method(fs,'lstatSync',name=>{
+  t.mock.method(fs,'lstatSync',input=>{
+    const name=throughFd(input);
     if(name===root||name===folder) return {isDirectory:()=>true};
     inside(name);return contents===undefined?undefined:fileIdentity(generation);
   });
   t.mock.method(fs,'fstatSync',fd=>fileIdentity(readable(fd).generation));
-  t.mock.method(fs,'unlinkSync',name=>{
-    assert.equal(name,filePath);assert.ok(contents);assert.equal(store.db.isTransaction,true);
+  t.mock.method(fs,'unlinkSync',input=>{
+    assert.equal(throughFd(input),filePath);assert.ok(contents);assert.equal(store.db.isTransaction,true);
     removed.push(generation);contents=undefined;
   });
   t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
@@ -1011,13 +1272,19 @@ function retirementFixture(t) {
   let nextFd=301, item, failing;
   const step=name=>{observed.push(name);if(failing===name) throw Object.assign(new Error('synthetic retirement cut: '+name),{code:'EIO'});};
   const missing=()=>Object.assign(new Error('synthetic missing entry'),{code:'ENOENT'});
+  // The artifact folder is reached only through the pinned descriptor the cleanup opens (a /proc/self/fd anchor).
+  const directory={dev:10n,ino:100n,birthtimeNs:5000n,uid:BigInt(process.getuid()),mode:0o40700n,isDirectory:()=>true,isFile:()=>false};
   const identity=(generation=1,regular=true)=>({
-    dev:10n,ino:BigInt(generation),size:1n,mtimeNs:1000n,ctimeNs:2000n,mtimeMs:0,
+    dev:10n,ino:BigInt(generation),size:1n,mtimeNs:1000n,ctimeNs:2000n,birthtimeNs:3000n,nlink:1n,mtimeMs:0,
     isFile:()=>regular,isDirectory:()=>false,
   });
+  t.mock.method(fs,'realpathSync',name=>{assert.ok(name===folder||name===root);return name;});
+  t.mock.method(fs,'fstatSync',(fd,opts)=>{assert.equal(opens.has(fd),true);assert.equal(opts?.bigint,true);return directory;});
   t.mock.method(fs,'lstatSync',(name,opts={})=>{
-    if(name===root||name===folder)return {isDirectory:()=>true,isFile:()=>false};
-    assert.equal(name,file,'only the exact inert artifact can be accessed');
+    if(name===root||name===folder)return opts.bigint?directory:{isDirectory:()=>true,isFile:()=>false};
+    const anchored=[...opens].find(fd=>name==='/proc/self/fd/'+fd+'/.'||name==='/proc/self/fd/'+fd+'/'+id);
+    assert.ok(anchored!==undefined,'only the exact inert artifact can be accessed, through the pinned folder');
+    if(name.endsWith('/.'))return directory;
     if(item)return item;
     if(opts.throwIfNoEntry===false)return undefined;
     throw missing();
@@ -1028,7 +1295,7 @@ function retirementFixture(t) {
   });
   t.mock.method(fs,'closeSync',fd=>assert.equal(opens.delete(fd),true));
   t.mock.method(fs,'fsyncSync',fd=>{assert.equal(opens.has(fd),true);step('namespace sync');});
-  const remove=name=>{assert.equal(name,file);step('unlink');if(!item)throw missing();item=undefined;};
+  const remove=name=>{assert.ok([...opens].some(fd=>name==='/proc/self/fd/'+fd+'/'+id)||name===file);step('unlink');if(!item)throw missing();item=undefined;};
   t.mock.method(fs,'unlinkSync',remove);
   t.mock.method(fs.promises,'unlink',async name=>remove(name));
   t.mock.method(fs.promises,'readdir',async name=>{
@@ -1201,9 +1468,8 @@ test('SealGcPowerCut: a prior stage and a conflicting file generation are not er
   }),/synthetic changed identity/);
   assert.equal(f.row(),undefined);assert.equal(f.body(),'kept');
   assert.deepEqual(f.removed,[]);assert.equal(f.openCount(),0);
-  assert.equal(f.upload(0,'kept',false).offset,4);
-  assert.throws(()=>f.upload(0,'kept',true,textHash('different')),/artifact digest mismatch/);
-  assert.equal(f.row().size,4);assert.equal(f.body(),'kept');
+  assert.throws(()=>f.upload(0,'kept',false),/upload generation is unavailable/);
+  assert.equal(f.row(),undefined);assert.equal(f.body(),'kept');
   assert.deepEqual(f.removed,[]);
 });
 
@@ -1433,4 +1699,57 @@ test('a nominal owner plan without its exact E5 receipt is not established, not 
       [{...receipt,report_id:'report_other'}],[{...receipt,candidate_tree_digest:'5'.repeat(64)}],
       [{...receipt,state:'failed',exit_code:1}],[receipt,{...receipt,state:'failed',exit_code:1}]])
     assert.equal(buildTestSummary(jobWith(receipts)),'Tests: owner verification not established (check_receipt_absent).');
+});
+
+test('SealGcPowerCut: nonfinal full-suffix recovery syncs the exact held file before extending the committed prefix',t=>{
+  const f=uploadStorage(t);
+  assert.equal(f.upload(0,'part',false).offset,4);
+  f.cut('append bytes');
+  assert.throws(()=>f.upload(4,'-tail',false),/synthetic upload cut: append bytes/);
+  assert.equal(f.row().size,4);
+  assert.equal(f.body(),'part-tail');
+  assert.equal(f.openCount(),0);
+  const fresh=f.reopen(), resumed=Object.create(f.workspace);
+  resumed.store=fresh;
+  f.requireDescriptor();
+  f.cut('sealed bytes');
+  assert.throws(()=>f.upload(4,'-tail',false,undefined,{workspace:resumed}),/synthetic upload cut: sealed bytes/);
+  const state=()=>fresh.db.prepare('SELECT size,sealed,prefix_sha256 FROM artifacts JOIN workspace_upload_stage_files ON artifact_id=id WHERE client_artifact_id=?').get('art_fixture_durable_upload');
+  assert.deepEqual({...state()},{size:4,sealed:0,prefix_sha256:textHash('part')});
+  assert.equal(f.openCount(),0);
+  f.cut(null);
+  assert.equal(f.upload(4,'-tail',false,undefined,{workspace:resumed}).offset,9);
+  assert.deepEqual({...state()},{size:9,sealed:0,prefix_sha256:textHash('part-tail')});
+  assert.equal(f.openCount(),0);
+});
+
+test('same-process interruption after dispatch retains exact run evidence before pruning',async t=>{
+  const f=verificationFixture(t,'same-process-interruption');
+  let calls=0,stamps=0,runId;
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now:()=>{
+    if(++stamps===3) throw Error('fixture post-dispatch settlement failure');return STAMP;
+  },runCheck:async spec=>{calls++;runId=spec.run_id;return f.exited;}}),/fixture post-dispatch settlement failure/);
+  assert.equal(calls,1);
+  assert.equal(f.attemptRuns(),1);
+  const {attempt_id}=f.store.db.prepare('SELECT attempt_id FROM delegated_verification_attempts').get();
+  f.store.db.prepare('INSERT INTO delegated_verification_attempt_runs VALUES(?,?,?,?)')
+    .run(attempt_id,'fixture-malformed','/fixture/private/path',STAMP);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.finishVerificationNotRun(f.requestId,f.reportId,'verification_interrupted');
+  assert.equal(f.obligation().state,'failed','leave the existing terminal disposition unchanged');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_interrupted',dispatch_state:'dispatch_unconfirmed',run_ids:[runId],
+  });
+  assert.equal(f.attempts(),0);
+  assert.equal(f.attemptRuns(),0);
+  assert.equal(await scheduleCommittedVerification(f.store,{...f.options,runCheck:async()=>{calls++;return f.exited;}}),null);
+  assert.equal(calls,1);
+});
+
+test('same-process interruption without a tracked attempt keeps its legacy receipt',t=>{
+  const f=verificationFixture(t,'same-process-legacy');
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.finishVerificationNotRun(f.requestId,f.reportId,'verification_interrupted');
+  assert.equal(f.obligation().state,'failed');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{state:'not_run',reason:'verification_interrupted'});
 });

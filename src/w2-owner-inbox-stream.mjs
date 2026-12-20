@@ -45,7 +45,7 @@ function classify(store,row) {
   // A current result cannot resurrect a previous question from the same
   // job. Keep that sequence as a suppressed historical fact, not an action.
   if(kind==='question_open') {
-    const questionId=row.reason?.slice('question:ask:'.length);
+    const questionId=row.reason?.startsWith('question:reminder:')?row.reason.slice('question:reminder:'.length):row.reason?.slice('question:ask:'.length);
     if(!store.w2QuestionCurrent(id,questionId,row.epoch,row.claim_id)) return {...base,kind,visible:false};
   }
   if(kind==='cancelled'&&store.w2CancellationActor(id)==='owner')return {...base,kind,visible:false};
@@ -55,6 +55,12 @@ function classify(store,row) {
   if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
   let item;
   try {
+    const reminderPrefix='question:reminder:';
+    if (row.reason?.startsWith(reminderPrefix) &&
+      !store.questionReminderCurrent(id,row.reason.slice(reminderPrefix.length))) return {...base,kind,visible:false};
+    const askPrefix='question:ask:';
+    if (row.reason?.startsWith(askPrefix) &&
+      !store.waitingOnOwnerAnswer(id,row.reason.slice(askPrefix.length))) return {...base,kind,visible:false};
     const w2=readW2Return(store.db,id,{at:store.nowMs(),now:()=>store.nowMs()});
     if(w2?.state==='gap') return {...base,kind,visible:false,gap:w2.reason};
     item=inboxItem({request_id:id,status:store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status??'queued',inbox:store.ownerInbox(id)});
@@ -89,7 +95,7 @@ export function ownerInboxStream(store,caller={}) {
   const {installation,generation}=inboxScopeFor({db:store.db,installationId:caller.installationId??null});
   const scope={owner:OWNER_INBOX_OWNER,installation,stream:streamRef(generation),filter:'*'};
   const sql=`SELECT seq,request_id,kind,reason,claim_id,epoch FROM continuing_events
-      WHERE seq>? AND (kind IN ('completed','cancelled','blocked','result_expiring') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
+      WHERE seq>? AND (kind IN ('completed','cancelled','blocked','result_expiring') OR reason GLOB 'question:ask:*' OR reason GLOB 'question:reminder:*') ORDER BY seq LIMIT ?`;
   const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound.owner===scope.owner&&bound.installation===scope.installation&&bound.stream===scope.stream&&bound.filter===scope.filter,now:()=>store.nowMs(),
     // A held event comes back through its stored sequence: classify it again against the current state of its job.
     recheck:(_,{sequence,eventId,requestId})=>{

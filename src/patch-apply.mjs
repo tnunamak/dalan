@@ -158,7 +158,7 @@ const reasonHelp = {
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
 export function publicationReasonHelp(reason, requestId, dir = 'DIR') {
-  const row = reasonHelp[reason];
+  const row = Object.hasOwn(reasonHelp, reason) ? reasonHelp[reason] : null;
   return row ? row[0] + '. Fix: ' + row[1](requestId).replace(/\bDIR\b/g, () => dir) : '';
 }
 
@@ -1091,7 +1091,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
-    if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null,...(link?{link}:{})}; operation=publicationOperationId(id,refFields[9]); }
+    if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null,...(ledger.sealedPatchBinding===true?{sealed_patch_sha256:sha256}:{}),...(link?{link}:{})}; operation=publicationOperationId(id,refFields[9]); }
     // One read answers two questions: is there already a branch for exactly this commit, and did an earlier version already open dalan/<id>
     // for this job? A branch of the old name is never given a second pull request.
     const legacyRef='refs/heads/'+legacyBranch;
@@ -1288,7 +1288,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       }
       draftReadback = 'exact_open_draft';
       if(ledger&&!legacyDraftReadback) {
-        const observed=await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open'});
+        const observed=await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open',head:headSha});
         if(observed?.op?.pr_url!==pr_url || !hasDraftDispatchEvidence(observed.op))
           throw draftFenceError('Store did not confirm the original draft dispatch and exact readback');
       }

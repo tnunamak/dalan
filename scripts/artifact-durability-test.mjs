@@ -92,7 +92,7 @@ test('the sweep keeps bytes a W2 terminal row promises and a fresh staging file,
   store.db.exec('DROP TRIGGER IF EXISTS w2_return_terminal_no_direct_delete;DROP TRIGGER IF EXISTS w2_return_terminal_no_update;DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete');
   store.db.prepare('DELETE FROM w2_return_terminal WHERE request_id=?').run(id);store.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id);
   store.db.prepare("INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds) VALUES(?,?,?)").run(id,3600,3600);
-  store.db.prepare("INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)").run(id,'rcpt','completed',1,kept.artifact_id,kept.size,kept.sha256,Date.now()+HOUR);
+  store.db.prepare("INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)").run(id,'rcpt','completed',1,kept.artifact_id,kept.size,kept.sha256,now+HOUR) /* W2 promises run on Store time */;
   store.db.prepare("UPDATE artifacts SET retention_until='2020-01-01T00:00:00.000Z' WHERE request_id=?").run(id);
   const fresh=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_freshstaging1-0123abcd`);
   const stale=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_stalestaging1-0123abcd`);
@@ -108,7 +108,7 @@ test('the sweep keeps bytes a W2 terminal row promises and a fresh staging file,
   assert.ok(!fs.existsSync(path.join(dir,gone.artifact_id)),'unreferenced expired bytes are removed');
   assert.equal(store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(gone.artifact_id),undefined);
   // once the W2 promise lapses the same artifact is collectable
-  store.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(Date.now()-1,id);
+  store.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(now-1,id);
   await ws.sweepExpired(()=>{});
   assert.ok(!fs.existsSync(path.join(dir,kept.artifact_id)),'lapsed promise releases the bytes');
 });

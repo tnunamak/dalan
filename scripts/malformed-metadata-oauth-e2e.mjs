@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { fixtureEnv, FIXTURE_PRELOAD_NODE_OPTIONS } from '../src/test-support/fixture-env.mjs';
 import './runtime-loopback-guard.mjs';
 
 process.umask(0o077);
@@ -53,7 +53,7 @@ class Bridge {
     this.env = fixtureEnv(this.home, {
       DOT_BRIDGE_RESUME_IDLE_MS: '0', // Metadata cases retain the legacy identical-claim retry contract.
       NODE_ENV: 'test',
-      NODE_OPTIONS: `--import=${guard}`,
+      NODE_OPTIONS: `${FIXTURE_PRELOAD_NODE_OPTIONS} --import=${guard}`,
       DOT_BRIDGE_AUTH_MODE: 'builtin',
       DOT_BRIDGE_TEST_OAUTH: '1',
       DOT_BRIDGE_ENABLE_WORKSPACE: '1',

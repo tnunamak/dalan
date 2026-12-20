@@ -13,6 +13,88 @@ export class RegistryError extends Error {
 }
 const refuse = (code, message) => { throw new RegistryError(code, message); };
 
+// Only the registry's local rolling-window limiters can supply a machine-readable delay.
+const limiterSeconds = new WeakMap();
+const addressedArchiveRevocations = new WeakSet();
+const uncertainLocalPosts = new WeakSet();
+const uncertainLocalPostReceipts = new WeakSet();
+const UNCERTAIN_POST = 'the post may have been delivered; check its destination before retrying';
+function uncertainLocalPost() {
+  const error=new RegistryError('outcome_uncertain',UNCERTAIN_POST);
+  uncertainLocalPosts.add(error);
+  return error;
+}
+function rateLimitError(seconds) {
+  const error = new RegistryError('rate_limited', `too many calls; retry_after ${seconds} s`);
+  if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 60) limiterSeconds.set(error, seconds);
+  return error;
+}
+
+const mcpGuidance = new Map([
+  ['rate_limited', 'too many calls; retry later'],
+  ['idempotency_conflict', 'the key already belongs to a different call or authority; do not retry with a new key until you check the earlier outcome'],
+  ['stale_registry', 'call list_tools again'],
+  ['wrong_class', 'use the call tool that matches the class listed by list_tools'],
+  ['invalid_arguments', 'check the tool schema and idempotency_key requirements'],
+  ['in_progress', 'an earlier call is in progress; retry later with the same idempotency_key'],
+  ['outcome_uncertain', 'an earlier write may have taken effect; check its destination before using a new key'],
+  ['already_dispatched', 'the original effect was acknowledged; check its destination'],
+  ['t3_send_not_attempted', 'the original send was refused before dispatch; renew exact owner approval before retrying the same request'],
+  ['read_only_not_enforced', 'this declaration cannot run; ask the owner for an approved snapshot'],
+  ['owner_notes_pending', 'read the owner notes with get, then retry with the same idempotency_key'],
+  ['worker_authority_revoked', 'worker authority was revoked'],
+  ['worker_authority_unconfirmed', 'worker authority could not be confirmed'],
+]);
+
+// The MCP call-result boundary emits only fixed guidance and allowlisted data, never the
+// handler's message or extra fields. Private absence and unavailability are indistinguishable.
+export function registryMcpErrorResult(error) {
+  if (!(error instanceof RegistryError)) return null;
+  const code = error.code;
+  const guidance = addressedArchiveRevocations.has(error)
+    ? 'the addressed archive input was revoked; ask the owner for a newly approved input'
+    : uncertainLocalPosts.has(error)?UNCERTAIN_POST:mcpGuidance.get(code);
+  if (guidance === undefined) {
+    return { content: [{ type: 'text', text: 'tool_unavailable: tool unavailable' }], isError: true };
+  }
+  const retry = code === 'rate_limited' ? limiterSeconds.get(error) : undefined;
+  return {
+    content: [{ type: 'text', text: retry === undefined ? `${code}: ${guidance}` : `${code}: too many calls; retry_after ${retry} s` }],
+    structuredContent: { code, ...(retry === undefined ? {} : { retry_after_seconds: retry }) },
+    isError: true,
+  };
+}
+
+// The server supplies its real live-claim check and fixed reader. Do not promote
+// a whole-job input error unless the addressed archive itself has a durable,
+// exact, revoked binding. The proof reads metadata only.
+export function createRegistryArchiveRead({db,authorize,qualified,checkInputs,read}) {
+  const revoked=db.prepare(`SELECT 1 FROM job_inputs i JOIN job_input_bindings b
+    ON b.request_id=i.request_id AND b.alias=i.alias AND b.kind=i.kind
+    AND b.input_id=i.artifact_id AND b.owner_hash=i.owner_hash AND b.generation=i.generation
+    AND b.sha256=i.sha256 AND b.size=i.size AND b.projection=i.projection
+    WHERE i.request_id=? AND i.alias=? AND i.kind='artifact_file' AND i.media_type='application/x-tar'
+    AND b.store_id='bridge-artifacts/v1' AND b.disposition='input_scope_revoked'`);
+  return {
+    effectClass:'read',requireCurrentRead:true,authorizeReplay:({args,context})=>authorize(args,context),
+    run({args,context}) {
+      const before=authorize(args,context);
+      try {checkInputs(args);return read(args,context);}
+      catch(error) {
+        if(error?.code==='invalid_arguments') throw new RegistryError('invalid_arguments','invalid archive read arguments');
+        if(error?.code!=='input_scope_revoked') throw error;
+        const after=authorize(args,context);
+        if(!qualified()||canonical(before)!==canonical(after)||!revoked.get(args.request_id,args.alias))
+          throw new RegistryError('tool_unavailable','tool unavailable');
+        const safe=new RegistryError('input_scope_revoked','the addressed archive input was revoked');
+        addressedArchiveRevocations.add(safe);
+        throw safe;
+      }
+    },
+  };
+}
+
+
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const WORKER = /^[a-z][a-z0-9_-]{0,31}$/;
 const T3_STANDING_MAX_MS=24*60*60_000;
@@ -54,6 +136,27 @@ export function parseGrantDurationMs(value) {
   return ms;
 }
 const grantScope = row => row.scope === null ? null : JSON.parse(row.scope);
+
+// This owner view describes expiry alone. It deliberately does not decide call authority.
+export function projectToolGrants(db, observedAt, malformedScope = () => null) {
+  return db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope,g.expires_at AS grant_expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+    .all().map(({ scope: rawScope, grant_expires_at, ...row }) => {
+      const scoped = row.worker.startsWith('@');
+      let scope = rawScope;
+      if (rawScope !== null) { try { scope = JSON.parse(rawScope); } catch { scope = malformedScope(rawScope); } }
+      const outer = grant_expires_at == null ? null : Date.parse(grant_expires_at);
+      const inner = scoped ? Date.parse(scope?.expires_at) : null;
+      const dates = [outer, inner].filter(value => value !== null);
+      const expiry_status = dates.some(value => Number.isFinite(value) && value <= observedAt) ? 'expired'
+        : !Number.isFinite(observedAt) || dates.some(value => !Number.isFinite(value)) ? 'unverified'
+        : dates.length ? 'not_expired' : 'unbounded';
+      return { ...row, worker: publicGrantWorker(row.worker), scope,
+        expires_at: grant_expires_at ?? scope?.expires_at ?? null,
+        expiry_status, age_seconds: Math.max(0, Math.floor((observedAt - Date.parse(row.granted_at)) / 1000)),
+        enforcer: 'tool_registry' };
+    });
+}
+
 const configStrings = (value, out = []) => {
   if (typeof value === 'string') out.push(value);
   else if (Array.isArray(value)) value.forEach(v => configStrings(v, out));
@@ -415,7 +518,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
   async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key, context = null }) {
     const name = workerName(worker);
     const admitWait = admit(name);
-    if (admitWait) throw new RegistryError('rate_limited', `too many calls; retry_after ${admitWait} s`);
+    if (admitWait) throw rateLimitError(admitWait);
     let digest = null;
     try { digest = sha256(canonical(args ?? null)); } catch { /* an unserializable argument has no digest */ }
     const row = typeof tool === 'string' ? getTool(tool) : null;
@@ -508,7 +611,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     const readKey = () => db.prepare('SELECT * FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(name, row.name, key);
     if (key !== undefined) {
       // Age completed receipts only. Expiring an unresolved write would allow it to execute twice.
-      db.prepare("DELETE FROM tool_idempotency WHERE tool<>'t3_thread_send' AND state='done' AND COALESCE(completed_at, created_at) < ?").run(iso(now() - LIMITS.idempotencyTtlMs));
+      db.prepare("DELETE FROM tool_idempotency WHERE tool<>'t3_thread_send' AND state='done' AND COALESCE(completed_at, created_at) < ? AND COALESCE(json_extract(CASE WHEN json_valid(outcome) THEN outcome ELSE '{}' END,'$.verified_delivery'),'')<>'t3_outbox'").run(iso(now() - LIMITS.idempotencyTtlMs));
       for (;;) {
         const stored = readKey();
         const paused = hooks.afterIdempotencyLookup?.(stored);
@@ -526,6 +629,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
           const outcome = JSON.parse(stored.outcome);
           if (outcome.ok) return replay(outcome);
           checkBinding(outcome);
+          if(outcome.verified_delivery==='t3_outbox'&&outcome.code==='outcome_uncertain') done('replayed_failure',uncertainLocalPost());
           if (!outcome.retryable) done('replayed_failure', new RegistryError(outcome.code, outcome.message));
           // Free exactly the row we read (outcome, reservation time, lease and completion time). If another caller already
           // replaced it, this changes nothing and we read again instead of erasing theirs.
@@ -536,7 +640,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     }
     if (!impl?.authorizeReplay) assertArguments();
     const rateWait = rateLimited(`${row.name}\0${name}`);
-    if (rateWait) done('rate_limited', new RegistryError('rate_limited', `too many calls; retry_after ${rateWait} s`));
+    if (rateWait) done('rate_limited', rateLimitError(rateWait));
     // Every write below is bound to this call's own lease, so a first attempt that wakes up after a takeover cannot
     // overwrite or delete the taker's row.
     const lease = iso(now() + leaseMs(impl));
@@ -566,6 +670,11 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
         inProgress(current);
       }
     }
+    const postUnconfirmed = () => {
+      // Keep the pending fence if this settlement write itself fails.
+      try {settle({ok:false,code:'outcome_uncertain',verified_delivery:'t3_outbox',retryable:false});} catch { /* local outbox proof remains */ }
+      done('outcome_uncertain',uncertainLocalPost());
+    };
     let result, recordRead;
     try {
       result = await impl.run({ ...call, ...(config.saved_generation!==undefined?{stillAuthorized:()=>{
@@ -573,6 +682,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
         return !!current&&current.enabled===1&&current.schema_hash===row.schema_hash&&!!authorizedGrant(current,name,args);
       }}:{}), recordOnRead: fn => { recordRead = fn; } });
     } catch (error) {
+      if(uncertainLocalPosts.has(error)) postUnconfirmed();
+      if(addressedArchiveRevocations.has(error)) deny(latestAuthority());
       if (error instanceof RegistryError) {
         // The handler refused before doing anything, so the key is free to use again.
         if (key !== undefined) db.prepare(`DELETE FROM tool_idempotency ${mine}`).run(name, row.name, key, lease);
@@ -582,6 +693,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
       settle({ ok: false, code: 'handler_failed', message, retryable: error?.notDelivered === true });
       done('handler_failed', new RegistryError('handler_failed', message));
     }
+    if(uncertainLocalPostReceipts.has(result)) postUnconfirmed();
     // Replies containing current private data may not outlive the grant that permitted the read.
     if (impl?.requireCurrentRead) deny(latestAuthority());
     const capped = capResult(result);
@@ -723,14 +835,17 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     if(!row||grantExpired(row)) refuse('tool_unavailable','tool unavailable');
     const scope=row.scope===null?null:JSON.parse(row.scope);
     if(scope!==null&&(!Array.isArray(scope.threads)||Object.keys(scope).join()!=='threads')) refuse('tool_unavailable','tool unavailable');
-    const threads=new Set();
-    for(const claim of db.prepare(`SELECT c.*,a.delivery FROM claims c JOIN assignments a USING(request_id)
+    const threads=new Map();
+    for(const claim of db.prepare(`SELECT c.*,a.delivery,a.environment_id FROM claims c JOIN assignments a USING(request_id)
       WHERE c.worker=? AND c.subject=? AND c.state='active' AND a.status='claimed'`).all(principal.worker,principal.subject)) {
-      if(store.leaseExpired(claim)||!claim.delivery?.startsWith('t3:')) continue;
+      if(store.leaseExpired(claim)||!claim.delivery?.startsWith('t3:')||!claim.environment_id) continue;
       try { store.assertWorkerConnection(claim.request_id,claim.claim_id,principal.subject,principal.worker,principal.builtin?(principal.connection_id??''):null); }
       catch { continue; }
       const thread=claim.delivery.slice(3);
-      if(scope===null||scope.threads.includes(thread)) threads.add(thread);
+      if(scope===null||scope.threads.includes(thread)) {
+        if(!threads.has(claim.environment_id)) threads.set(claim.environment_id,new Set());
+        threads.get(claim.environment_id).add(thread);
+      }
     }
     return threads;
   }
@@ -874,9 +989,16 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
       const earlier = idempotencyKey ? db.prepare('SELECT args_digest, sent_at, uncertain_at FROM tool_outbox WHERE tool=? AND worker=? AND idempotency_key=? ORDER BY id DESC LIMIT 1').get(tool, worker, idempotencyKey) : undefined;
       // A reused key must carry the same message. Rows from an older build have no digest and keep the old behaviour.
       if (earlier?.args_digest && earlier.args_digest !== digest) refuse('invalid_arguments', 'idempotency key reused with different content');
+      const exactUncertain=()=>!!idempotencyKey&&!!db.prepare(`SELECT 1 FROM tool_outbox
+        WHERE tool=? AND worker=? AND idempotency_key=? AND thread_id=? AND args_digest=?
+        AND sent_at IS NULL AND uncertain_at IS NOT NULL`).get(tool,worker,idempotencyKey,config.thread_id,digest);
       const sentRow = earlier?.sent_at != null;
       if (sentRow) return { queued: false, sent: 1, remaining: 0, note: 'already sent; receipt reused' };
-      if (earlier?.uncertain_at != null) return { queued: false, sent: 0, remaining: 0, delivery_uncertain: true, note: 'Delivery is uncertain; check the destination before resending.' };
+      if (earlier?.uncertain_at != null) {
+        const receipt={queued:false,sent:0,remaining:0,delivery_uncertain:true,note:UNCERTAIN_POST};
+        if(exactUncertain()) uncertainLocalPostReceipts.add(receipt);
+        return receipt;
+      }
       const stamp = iso(now());
       // Budget first: every attempt that gets this far is logged with its kind, and counts until it ages out.
       if (overBudget()) { logPost('rate_limited', tool, worker, args.kind); refuse('rate_limited', 'message budget reached; retry later'); }
@@ -891,6 +1013,10 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
         settle('sent'); return { queued: false, ...result };
       }
       catch (error) {
+        if(exactUncertain()) {
+          try {settle('failed');} catch { /* the durable outbox already proves the uncertainty */ }
+          throw uncertainLocalPost();
+        }
         settle('failed');
         if(['worker_authority_revoked','worker_authority_unconfirmed'].includes(error?.code))
           throw new RegistryError(error.code,error.message); // the flush never reserved or attempted the send

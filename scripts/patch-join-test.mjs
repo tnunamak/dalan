@@ -114,11 +114,34 @@ test('every statement the join runs searches an index; none scans a table', t =>
   const f = fixture(); t.after(() => f.d.close());
   const seen = [];
   for (const [name, sql] of Object.entries(QUERIES)) {
-    const params = name === 'drive' ? ['x', 5] : ['x'];
+    const params = name === 'drive' ? ['x', 5] : name === 'boundArtifact' ? ['x','x','x',1,'x','x'] : name === 'hostVerified' ? ['x','x','x','x'] : ['x'];
     const plan = f.d.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(r => r.detail);
     seen.push(name);
     assert.ok(plan.some(p => /^SEARCH /.test(p)), `${name} has no SEARCH: ${plan.join(' | ')}`);
     assert.ok(!plan.some(p => /^SCAN /.test(p)), `${name} scans: ${plan.join(' | ')}`);
   }
   assert.ok(seen.length >= 12, seen.join());
+});
+
+test('designated sealed patch wins over the earlier Workspace artifact and stale verification',t=>{
+  const f=fixture();t.after(()=>f.d.close());
+  const id='artifact-binding'; f.job(id); f.claim(id,1); f.report(id,3);
+  f.artifact(id,1);
+  f.job('before-report'); f.artifact('before-report',1);
+  assert.equal(f.s.patchJoin({requestIds:['before-report']}).jobs[0].links.artifact.state,'missing');
+  const later={artifact_id:'art_later_fixture',sha256:'c'.repeat(64),size:12,kind:'patch'};
+  f.d.prepare("INSERT INTO artifacts(id,request_id,claim_id,origin_claim_id,origin_epoch,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,1,'patch','/fixture/never-read',?,?,1,?)")
+    .run(later.artifact_id,id,'c-'+id,'c-'+id,later.size,later.sha256,T(3));
+  f.d.prepare("UPDATE reports SET workspace_evidence=? WHERE request_id=?").run(JSON.stringify({patch_artifact:later,diff_sha256:later.sha256}),id);
+  const insert=f.d.prepare("INSERT OR REPLACE INTO delegated_result_receipts(report_id,request_id,body) VALUES(?,?,?)");
+  insert.run('rcpt-'+id,id,JSON.stringify({candidate:later}));
+  const linked=()=>f.s.patchJoin({requestIds:[id]}).jobs[0].links;
+  assert.equal(linked().artifact.evidence.id,later.artifact_id,'the initial workspace artifact is not the deliverable');
+  assert.equal(linked().artifact.sha256,later.sha256);
+  assert.equal(linked().verified.state,'missing','verification of an older digest is not carried forward');
+  insert.run('rcpt-'+id,id,JSON.stringify({candidate:{...later,sha256:'f'.repeat(64)}}));
+  assert.deepEqual(linked().artifact,{state:'missing',code:'patch_artifact_mismatch'},'receipt mismatch never falls back to the first artifact');
+  insert.run('rcpt-'+id,id,JSON.stringify({candidate:later}));
+  f.d.prepare("UPDATE artifacts SET sha256=? WHERE id=?").run('f'.repeat(64),later.artifact_id);
+  assert.deepEqual(linked().artifact,{state:'missing',code:'patch_artifact_binding_unverified'});
 });

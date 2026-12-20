@@ -13,7 +13,7 @@ test('a complete-looking data sibling without the encryption key keeps the legac
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-storage-root-')),old=path.join(home,'.local/share/dot-bridge'),current=path.join(home,'.local/share/dalan');
  let child;
  try {
-  fs.mkdirSync(old,{recursive:true});fs.mkdirSync(current,{recursive:true});
+  fs.mkdirSync(old,{recursive:true,mode:0o700});fs.mkdirSync(current,{recursive:true,mode:0o700});
   const file=path.join(old,'bridge.db'),store=new Store(file);
   store.submit({schema_version:1,request_id:'req_key_continuity',brief:'retained job',inputs:[],scope_paths:[],execution_scope:'read-only',expected_output:'text'},{mode:'none'},null,'fixture-owner');
   store.subscribe('sub_key','https://fixture.invalid/events','synthetic-secret',new Date(Date.now()+3600000).toISOString());

@@ -1,3 +1,4 @@
+import {CONTINUING_LIFECYCLE_DDL} from './continuing-lifecycle-ddl.mjs';
 import {createHash} from 'node:crypto';
 import {verificationOpen} from './w2-return-journal.mjs';
 const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired','result_expiring','question_parked','input_ready'];
@@ -20,8 +21,8 @@ const mapped=(row,id)=>{
   }
   const a=artifactReason.exec(row.reason??'');
   if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
-  const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
-  if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
+  const q=/^question:(ask|answer|consume|decline|retire|reminder):([\w.:-]{1,128})$/.exec(row.reason??'');
+  if(q)return {kind:{ask:'question_open',reminder:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
   // A result still unread this long before its kept-until time. reason holds the window; nothing here says it was delivered.
   // The notice names the fetch that still works before the bytes expire: the existing result read, nothing new (v3:379).
   if(row.kind==='result_expiring')return {kind:'result_expiring',expires_within:row.reason==='24h'?'24h':'7d',
@@ -45,14 +46,7 @@ export function setupContinuingEvents(db){
       PRIMARY KEY(request_id,question_id),
       FOREIGN KEY(request_id,question_id) REFERENCES job_questions(request_id,question_id) ON DELETE CASCADE
     );
-    CREATE TRIGGER IF NOT EXISTS continuing_events_follow_lifecycle AFTER INSERT ON lifecycle_events BEGIN
-      INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason,lifecycle_id)
-        VALUES(NEW.request_id,NEW.claim_id,NEW.epoch,NEW.type,NEW.at,NEW.source,
-          CASE WHEN NEW.reason GLOB 'question:*:*' THEN substr(NEW.reason,1,160) END,NEW.id);
-    END;
-    CREATE TRIGGER IF NOT EXISTS continuing_events_prune_lifecycle AFTER DELETE ON lifecycle_events BEGIN
-      DELETE FROM continuing_events WHERE lifecycle_id=OLD.id;
-    END;`);
+    ${CONTINUING_LIFECYCLE_DDL.map(([,entry])=>entry.create+';').join('\n')}`);
   // Older progress records establish no substantive start or authority.
   if(!db.prepare("SELECT 1 FROM bridge_state WHERE key='continuing-events-backfill-v1'").get()){
     db.exec(`

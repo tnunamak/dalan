@@ -7,6 +7,7 @@ import { Store } from '../src/store.mjs';
 import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 import { handleQuestions, recoverAnswers } from '../integrations/t3/questions.mjs';
 import { journalPath, readJournal, prepare } from '../src/answer-journal.mjs';
+import { answerReceiptProof } from '../src/answer-owner-receipt.mjs';
 
 const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w1-'));
 const file=path.join(root,'store.db'),receiptsDir=path.join(root,'answers');
@@ -55,7 +56,7 @@ try {
     if(route.startsWith('/questions'))return {questions:store.questions(job)};
     posts++;envelopes.push(opts.payload);
     receipt=store.answerQuestion(job,opts.payload.question_id,opts.payload.text,{key:opts.payload.command_key,revision:opts.payload.expected_revision},token);
-    return receipt;
+    return {...receipt,answer_receipt:answerReceiptProof(opts.payload)};
   };
   await recoverAnswers(resumed);
   assert.equal(readJournal(journalPath(receiptsDir,id,'Q'),id,'Q').state,'committed','restart must reconcile the saved attempt even when the question is already answered');
@@ -94,7 +95,7 @@ try {
     const body=opts.payload;sent.push(body);
     const result=store.answerQuestion(job,body.question_id,body.text,{key:body.command_key,revision:body.expected_revision},token);
     if(loseReply)throw Object.assign(new Error('mid-turn reply lost'),{kind:'transport'});
-    return result;
+    return {...result,answer_receipt:answerReceiptProof(body)};
   };
   let waits=0;
   const ctl={pending:{rid:id},abort:new AbortController()};

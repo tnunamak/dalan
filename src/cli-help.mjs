@@ -1,5 +1,6 @@
 // Help text and command lookup for the `dalan` CLI. Its only I/O is reading the package version for docs links, so `bin/dalan.mjs` can answer help
 // requests before it loads the rest of the CLI.
+import {parsedCommandOptions} from './cli-options.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { requesterClientIds } from './requester-client-profile.mjs';
 
@@ -88,6 +89,8 @@ export const COMMANDS = [
       '  --execution none|worker|host   execution capability for the job (default: the profile\'s default_execution, none for a new profile)',
       '  --publication patch_only|branch|draft', '                            what Dalan may do with the checked patch. Left out, nothing is published.', '                            branch and draft need a target branch (--base, or the owner\'s pr_base);', '                            without one the job is refused at submit',
       '  --base BRANCH             the branch the published patch targets, recorded with the job at submit;', '                            the receipt and dalan jobs show it (never the repository\'s default branch)',
+      '  --attempt-pin WORKER      pin to a named worker, preventing hand-over; does not select the initial worker',
+      '  --attempt-opt-out         prevent hand-over for this assignment (does not change the bridge setting)',
       '  --require-capability LIST      comma-separated backend capabilities the job needs (default: none)',
       '  --follows REQUEST_ID      link to a finished job from this bridge home;',
       '                            its result is not copied. Cannot combine with --eligible, --policy, or --revises.',
@@ -122,6 +125,10 @@ export const COMMANDS = [
     detail: ['Use the exact event ID from the received T3 notice and report receipt ID from dalan get ID --json.', 'Dalan binds the acknowledgment to your saved owner receipt and the original destination. Repeating with the same IDs returns the same acknowledgment.', 'Dalan records this separately from transport delivery and your review decision.'] },
   { name: 'decide', group: 'everyday', summary: 'Record your decision on a finished job', usage: 'dalan decide ID WORD [--note TEXT]',
     detail: ['Records your decision on a finished job. Review the report or patch first.', '', 'WORD is one of: accepted, applied, useful_no_change, useful_negative, not_useful.', 'Example: dalan decide REQUEST_ID accepted'] },
+  { name: 'forge', summary: 'Record repository checks on the exact published head', usage: 'dalan forge record ID [--rerun] [--json] | dalan forge status [--json]',
+    detail: ['Requires forge observation recording to be enabled on the owner bridge.',
+      'record reads checks for the current published head; --rerun allows a newer opposite verdict on the same head.',
+      'status is an operator-only summary. Repository checks are separate from bridge verification.'] },
   { name: 'materialize', summary: 'Publish a finished job\'s patch as a draft pull request, or preview the decision', usage: 'dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--require-draft | --branch-only] [--new-operation] [--dry-run] [--json]',
     detail: ['Reads a current finished job and the owner grant for the selected bridge home.', 'Use --standing-only for completed jobs that already have standing publication permission.', 'With --dry-run it prints the decision and the patch files, and changes nothing.', 'The pull request targets the branch the job named at submit, or --base BRANCH. With neither, Dalan refuses before pushing (publication_binding_unavailable): it never targets the repository\'s default branch on its own. The job\'s base commit must already be part of that branch, or Dalan refuses before pushing.', 'Otherwise, when the grant covers the repository (or asks for approval and you pass --approve), it commits the patch at the job\'s base commit in a temporary worktree of the clone in --dir (default: the current directory), pushes a new branch dalan/v1/HASH and, when your grant has "draft": true, opens a draft pull request.', '--require-draft refuses before any write when no draft pull request can be opened; --branch-only publishes the branch and never opens one.', '--new-operation starts a separate publication of the same job, linked to the earlier one, once every earlier one is settled (for example after dalan publication resolve ... abandon_with_tombstone).', 'It publishes only a job whose own owner checks passed, and never rebases: a base that moved since the check gets the original commit and a receipt line.', 'It never replaces an existing branch, never merges and records no decision.'] },
   { name: 'publication', summary: 'Show one publication of a finished job, or settle one Dalan could not confirm', usage: 'dalan publication show OPERATION_ID [--json] | dalan publication nonapplication OPERATION_ID branch|draft --evidence TEXT [--json] | dalan publication resolve OPERATION_ID accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT [--json]',
@@ -284,7 +291,9 @@ const FREE_TEXT = new Map([
 ]);
 
 function wantsHelp(command, rest, freeTextCommandHelp) {
-  if (!rest.includes('--help') && !rest.includes('-h')) return false;
+  const parsed=parsedCommandOptions(command.name,rest);
+  if(parsed) { try { parsed.assertRequiredValues(); } catch { return false; } }
+  if (parsed ? !parsed.has('--help')&&!parsed.has('-h') : !rest.includes('--help')&&!rest.includes('-h')) return false;
   const freeText = FREE_TEXT.get(command.name);
   if (freeText && !freeTextCommandHelp) return false;
   // Ordinary commands already accept long help anywhere. Short help is also

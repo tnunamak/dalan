@@ -235,7 +235,7 @@ try {
     const patchSha = createHash('sha256').update('p').digest('hex');
     recordPublication(grant, { request_id: 'job_1', repo: REPO, patch_sha256: patchSha, branch: publication.branch, pr_url: publication.pr_url, head_sha: publication.head_sha, generation: 1 });
     const job = { request_id: 'job_1', status: 'finished', assignment: { inputs: [{ github_repo: REPO }] }, report: { delegated_result: { verification: bridgeVerified }, workspace_evidence: { patch_artifact: { sha256: patchSha } } } };
-    const forge = () => ({ checkRuns: { check_runs: [{ head_sha: publication.head_sha, name: 'ci', status: 'completed', conclusion: 'success' }], total_count: 1 }, status: { sha: publication.head_sha, statuses: [] } });
+    const forge = () => ({ checkRuns: { check_runs: [{ head_sha: publication.head_sha, name: 'ci', status: 'completed', conclusion: 'success' }], total_count: 1 }, status: { sha: publication.head_sha, total_count: 0, statuses: [] } });
     const view = readHead => readJobVerification(job, { grantFile: grant, read: forge, readHead, now: Date.now() });
     const staleText = verificationLines(view(() => 'c'.repeat(40))).join('\n');
     assert.match(staleText, /Published head: stale; the branch is now at c{12}, not the published b{12}/);

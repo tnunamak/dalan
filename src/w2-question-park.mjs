@@ -26,6 +26,15 @@ export function migrateQuestionParks(db) {
     CREATE INDEX IF NOT EXISTS question_parks_open ON question_parks(request_id) WHERE state IN ${OPEN_STATES};`);
   if(!db.prepare("SELECT 1 FROM pragma_table_info('question_parks') WHERE name='checkpoint_intent'").get())
     db.exec('ALTER TABLE question_parks ADD COLUMN checkpoint_intent TEXT');
+  const columns = new Set(db.prepare("PRAGMA table_info(question_parks)").all().map(column => column.name));
+  if (!columns.has('reminder_count')) db.exec('ALTER TABLE question_parks ADD COLUMN reminder_count INTEGER NOT NULL DEFAULT 0');
+  if (!columns.has('reminder_next_ms')) db.exec('ALTER TABLE question_parks ADD COLUMN reminder_next_ms INTEGER NOT NULL DEFAULT 0');
+  db.exec("CREATE INDEX IF NOT EXISTS question_parks_reminder_due ON question_parks(reminder_next_ms,parked_at) WHERE state='parked' AND respondent='parent_agent'");
+}
+
+export function questionReminderInterval(value) {
+  const minutes = /^\d{1,4}$/.test(value ?? '') ? Number(value) : 10;
+  return (minutes >= 1 && minutes <= 1440 ? minutes : 10) * 60_000;
 }
 
 export const obligationId = (id, questionId) => `${id}:${questionId}`;

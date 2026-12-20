@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { continuingEvent } from './continuing-events.mjs';
-import { bindingMismatch, publicationEffectChange, publicationEffectRefusals } from './publication-binding.mjs';
+import {bindingMismatch, publicationEffectChange, publicationEffectRefusals} from './publication-binding.mjs';
 import { verifiedPreparedObject } from './publication-prepare.mjs';
+import {migrateForgeObservations, readForgeObservations, recordForgeObservationInTransaction, summarizeForgeFleet} from './forge-observation-store.mjs';
 
 // v3 W3.3/W3.4: one durable row per publication. The row holds the immutable intent, the branch and optional draft stages, one dispatch
 // claim at a time, two never-reset deadlines and an append-only list of observations. The Store is the only clock and the only writer;
@@ -19,6 +20,7 @@ export const LINK_REASONS = Object.freeze(['owner_base', 'owner_narrowed', 'owne
 export const PUBLICATION_RESOLUTIONS = Object.freeze(['accept_observed', 'proved_nonapplication', 'abandon_with_tombstone']);
 // The effect each stage has reached: 0 nothing sent, 1 branch reserved, 2 branch sent, 3 branch seen, 4 draft reserved, 5 draft sent, 6 draft seen.
 const RANK = Object.freeze({ reserved_branch: 1, dispatched_branch: 2, observed_branch: 3, reserved_draft: 4, dispatched_draft: 5, observed_draft: 6 });
+const sha256 = /^[a-f0-9]{64}$/;
 const sha40 = /^[a-f0-9]{40}$/, requestPattern = /^[-\w]{8,128}$/, repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const text = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
 const refuse = (code, extra = {}) => ({ ok: false, code, ...extra });
@@ -74,6 +76,8 @@ export function migratePublicationBinding(db) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('publication_operations') WHERE name='binding'").get()) db.exec('ALTER TABLE publication_operations ADD COLUMN binding TEXT');
   db.exec(`CREATE TRIGGER IF NOT EXISTS publication_operations_binding_fixed BEFORE UPDATE OF binding ON publication_operations
     BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;`);
+  migrateForgePublicationLinks(db);
+  migrateForgeObservations(db);
   // W3-18: a later owner selection is a new intent linked to the one it follows. The link is written once, with the new intent.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('publication_operations') WHERE name='linked_from'").get()) db.exec('ALTER TABLE publication_operations ADD COLUMN linked_from TEXT');
   db.exec(`CREATE TRIGGER IF NOT EXISTS publication_operations_link_fixed BEFORE UPDATE OF linked_from ON publication_operations
@@ -83,6 +87,9 @@ export function migratePublicationBinding(db) {
 }
 
 const isOid = value => typeof value === 'string' && sha40.test(value);
+const decodeObservationCut = detail => {
+  try { const cut=JSON.parse(detail)?.forge_observation_cut;return Number.isSafeInteger(cut)&&cut>0?cut:null; } catch { return null; }
+};
 
 // A reservation proves authorization to attempt a send, not that a send
 // happened. In particular, an expired unspent reservation is an uncertainty
@@ -118,9 +125,44 @@ export function hasLegacyTerminalDraftHistory(op) {
 }
 
 
-export function createPublicationOperations({ db, clock, transaction, writeRefusal = null }) {
+// An optional binding for a *new* operation only. Older operations retain their
+// original authority and can finish, but can't be upgraded from a later claim.
+export function migrateForgePublicationLinks(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS forge_publication_links(
+      op_id TEXT PRIMARY KEY REFERENCES publication_operations(op_id),
+      patch_sha256 TEXT NOT NULL CHECK(length(patch_sha256)=64)
+    );
+    CREATE TRIGGER IF NOT EXISTS forge_publication_link_fixed BEFORE UPDATE ON forge_publication_links
+      BEGIN SELECT RAISE(ABORT,'forge_publication_link_immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS forge_publication_link_kept BEFORE DELETE ON forge_publication_links
+      BEGIN SELECT RAISE(ABORT,'forge_publication_link_immutable'); END;`);
+}
+
+export function readPublicationSealedPatch(db,id) {
+  const row=db.prepare(`SELECT a.payload,r.workspace_evidence,r.claim_id FROM assignments a
+    JOIN reports r USING(request_id) WHERE a.request_id=? AND a.status='finished' AND r.outcome='completed' AND r.late=0`).get(id);
+  if(!row)return null;
+  try {
+    const inputs=JSON.parse(row.payload).inputs, patch=JSON.parse(row.workspace_evidence)?.patch_artifact;
+    const repo=inputs?.length===1?inputs[0]?.github_repo:null;
+    if(typeof repo!=='string'||!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)||
+       typeof patch?.artifact_id!=='string'||typeof patch.sha256!=='string'||!/^[a-f0-9]{64}$/.test(patch.sha256)||
+       !Number.isSafeInteger(patch.size)||patch.size<1)return null;
+    const sealed=db.prepare(`SELECT 1 FROM artifacts WHERE id=? AND request_id=? AND claim_id=?
+      AND kind='patch' AND sealed=1 AND size=? AND sha256=?`).get(patch.artifact_id,id,row.claim_id,patch.size,patch.sha256);
+    return sealed?{repo,patch_sha256:patch.sha256}:null;
+  }catch{return null;}
+}
+
+export function createPublicationOperations({ db, clock, transaction, writeRefusal = null, readSealedPatch = () => null, verifyOwner }) {
+  const assertForgeOwner = (requestId, ownerCapability) => {
+    if(typeof verifyOwner!=='function') throw Object.assign(new Error('forge_observation_unauthorized'),{code:'forge_observation_unauthorized'});
+    verifyOwner(requestId,ownerCapability);
+  };
   const get = opId => db.prepare('SELECT * FROM publication_operations WHERE op_id=?').get(opId);
   const byRef = ref => db.prepare('SELECT * FROM publication_operations WHERE branch_ref=?').get(ref);
+  const patchLink = opId => db.prepare('SELECT patch_sha256 FROM forge_publication_links WHERE op_id=?').get(opId)?.patch_sha256 ?? null;
   // A recorded branch-only selection withdraws its ancestors' permission to dispatch a draft.
   // Follow selection links only; an independently authorized --new-operation starts its own lineage.
   // The old record and claim are retained for evidence because a send could have crossed before the selection.
@@ -135,6 +177,34 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
     WHERE parent.branch_only=0 AND child.request_id=? AND lower(child.repo)=lower(?)
       AND child.generation>parent.generation AND json_extract(child.linked_from,'$.reason') IN ('owner_base','owner_narrowed')
   ) SELECT 1 FROM selections WHERE branch_only=1 LIMIT 1`).get(op.op_id,op.request_id,op.repo));
+
+  // Only the latest intent can answer for the job. A newer incomplete or
+  // legacy intent must not make an older draft look current. Read facts as
+  // they stood at completion; neither a loose owner's URL nor late legacy
+  // observations can repair a missing original read-back.
+  function currentForgeBinding(requestId) {
+    const op = db.prepare('SELECT * FROM publication_operations WHERE request_id=? ORDER BY generation DESC LIMIT 1').get(requestId);
+    if (!op || op.terminal!=='published' || op.stage!=='observed_draft' || op.tombstone ||
+        !Number.isSafeInteger(op.terminal_ms) || !isOid(op.commit_oid) || !/^refs\/heads\/dalan\/v1\/[a-f0-9]{40}$/.test(op.branch_ref)) return null;
+    const sealed = readSealedPatch(requestId), patch = patchLink(op.op_id);
+    if (!patch || patch!==sealed?.patch_sha256 || op.repo.toLowerCase()!==sealed.repo.toLowerCase()) return null;
+    const prefix='https://github.com/'+op.repo.toLowerCase()+'/pull/';
+    if (typeof op.pr_url!=='string'||!op.pr_url.toLowerCase().startsWith(prefix)||!/^[1-9]\d{0,9}$/.test(op.pr_url.slice(prefix.length))) return null;
+    const cut = decodeObservationCut(op.terminal_detail);
+    if(cut===null)return null;
+    const at = kind => db.prepare(`SELECT revision,at_ms,data FROM publication_observations
+      WHERE op_id=? AND kind=? AND revision<=? ORDER BY revision DESC LIMIT 1`).get(op.op_id,kind,cut);
+    try {
+      const draft=at('draft'), branch=at('branch_head');
+      if (!draft||!branch||branch.revision<=draft.revision) return null;
+      const d=JSON.parse(draft.data), b=JSON.parse(branch.data);
+      if (!(d.exact===true && d.attributable===true && d.epoch===op.epoch && d.state==='open' &&
+            d.head===op.commit_oid && d.pr_url===op.pr_url && b.exact===true && b.head===op.commit_oid)) return null;
+      return {job_status:'finished',request_id:requestId,patch_sha256:patch,repo:sealed.repo,
+        head_sha:op.commit_oid,pr_url:op.pr_url,branch:op.branch_ref.slice('refs/heads/'.length),
+        generation:op.generation,published_at:new Date(op.terminal_ms).toISOString()};
+    } catch { return null; }
+  }
   const revisionOf = opId => db.prepare('SELECT COALESCE(MAX(revision),0) AS n FROM publication_observations WHERE op_id=?').get(opId).n;
   const rankOf = op => RANK[op.stage] ?? RANK[op.prior_stage] ?? 0;
   const priorEffect = op => {
@@ -168,8 +238,10 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
   }
   const setTerminal = (op, terminal, detail) => {
     if (op.terminal) return;
+    const linkedCut=terminal==='published'&&op.stage==='observed_draft'&&patchLink(op.op_id)?revisionOf(op.op_id):null;
+    const terminalDetail=linkedCut===null?detail??{}:{...detail,forge_observation_cut:linkedCut};
     db.prepare('UPDATE publication_operations SET terminal=?,terminal_ms=?,terminal_detail=? WHERE op_id=? AND terminal IS NULL')
-      .run(terminal, clock(), JSON.stringify(detail ?? {}), op.op_id);
+      .run(terminal, clock(), JSON.stringify(terminalDetail), op.op_id);
   };
   // W3.4 clock discontinuity: the latest instant this operation has recorded (reservation, current claim, any observation). A clock that reads
   // earlier than it cannot be trusted to time a fresh dispatch, so reserve and check refuse; observe and evidence stay allowed.
@@ -244,7 +316,10 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
     const effects = ['branch', 'draft'];
     if (link !== null && (typeof link !== 'object' || Array.isArray(link) || publicationRequestOf(link.from) !== input.request_id || !LINK_REASONS.includes(link.reason)
       || !effects.includes(link.declared) || !effects.includes(link.selected))) return refuse('intent_invalid', { message: 'the link must name an earlier publication of this job, a reason and the two effects' });
-    return { encoded, fields, binding, link };
+    const patch = input.sealed_patch_sha256 ?? null;
+    if (patch!==null && (typeof patch!=='string' || !sha256.test(patch)))
+      return refuse('publication_sealed_patch_invalid');
+    return { encoded, fields, binding, link, patch };
   };
 
   // W3-18: a later owner selection that changes the base or narrows the effect may start a new intent linked to the earlier one, and never
@@ -306,6 +381,42 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
     }),
     latestForRequest: requestId => view(db.prepare(
       'SELECT * FROM publication_operations WHERE request_id=? ORDER BY generation DESC LIMIT 1').get(requestId)),
+    currentForgeBinding: requestId => transaction(() => currentForgeBinding(requestId)),
+    // Never accept the authority context or publication binding from a JSON
+    // body. Verify this job's owner and use the current exact tuple under the
+    // same Store transaction as both the append and its projected read.
+    recordOwnerForgeObservation: (requestId, ownerCapability, observation, expectedBinding) => transaction(() => {
+      assertForgeOwner(requestId,ownerCapability);
+      const binding=currentForgeBinding(requestId);
+      if(!binding) throw Object.assign(new Error('forge_observation_unqualified'),{code:'forge_observation_unqualified'});
+      // The owner must echo the qualified read's fence. A legacy writer with
+      // no fence cannot attribute a same-head observation to a new generation.
+      if(!expectedBinding||typeof expectedBinding!=='object'||Array.isArray(expectedBinding)||
+         Object.keys(expectedBinding).length!==2||typeof expectedBinding.branch!=='string'||
+         !Number.isSafeInteger(expectedBinding.generation)||expectedBinding.generation<1)
+        throw Object.assign(new Error('forge_observation_fence_required'),{code:'forge_observation_fence_required'});
+      if(expectedBinding.branch!==binding.branch||expectedBinding.generation!==binding.generation)
+        throw Object.assign(new Error('forge_observation_binding_mismatch'),{code:'forge_observation_binding_mismatch'});
+      return recordForgeObservationInTransaction(db,observation,{
+        binding,observer:{kind:'owner',subject:'job-owner'},now:clock(),
+      });
+    }),
+    ownerForgeEvidence: (requestId, ownerCapability) => transaction(() => {
+      assertForgeOwner(requestId,ownerCapability);
+      const binding=currentForgeBinding(requestId);
+      return {binding,generation_fence:1,...readForgeObservations(db,binding)};
+    }),
+    // Only the operator route exposes these aggregate counts. Hold a
+    // consistent read of both the report sample and current publication.
+    forgeFleetStatus: () => transaction(() => {
+      const limit=1000;
+      const rows=db.prepare(`SELECT a.request_id,json_extract(dr.fields,'$.verification.state') verification_state,
+        json_extract(dr.fields,'$.verification.reason') verification_reason
+        FROM reports r JOIN assignments a USING(request_id) LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
+        WHERE a.status='finished' AND r.outcome='completed' AND r.late=0
+        ORDER BY r.created_at DESC,a.request_id DESC LIMIT ?`).all(limit+1);
+      return summarizeForgeFleet(rows,id=>readForgeObservations(db,currentForgeBinding(id)).current,{limit});
+    }),
     forRequest: requestId => db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? ORDER BY generation').all(requestId)
       .map(row => get(row.op_id)).map(view),
 
@@ -318,7 +429,7 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
       if (stage !== 'branch' && stage !== 'draft') return refuse('stage_invalid');
       const checked = checkIntent(input);
       if (checked.ok === false) return checked;
-      const { encoded, fields, binding, link } = checked;
+      const { encoded, fields, binding, link, patch } = checked;
       if (stage === 'draft' && binding?.effect?.selected === 'branch') return effectRefusal('publication_effect_widening');
       const generation = fields[9], opId = publicationOperationId(input.request_id, generation), now = clock();
       const held = byRef(encoded.ref);
@@ -335,10 +446,15 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
             if (blocked) return blocked;
           }
         }
+        if (patch!==null) {
+          const sealed=readSealedPatch(input.request_id);
+          if (patch!==sealed?.patch_sha256||sealed.repo.toLowerCase()!==input.repo.toLowerCase()) return refuse('publication_sealed_patch_mismatch');
+        }
         db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,epoch,stage,
           claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms,binding,linked_from) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?,?,?)`)
           .run(opId, input.request_id, generation, input.repo, encoded.sha256, JSON.stringify(fields), encoded.ref, fields[10], randomUUID(), now + PUBLICATION_CLAIM_MS,
             now + PUBLICATION_ISSUE_MS, now + PUBLICATION_RECONCILE_MS, now, binding === null ? null : JSON.stringify(binding), link ? JSON.stringify(link) : null);
+        if(patch!==null)db.prepare('INSERT INTO forge_publication_links(op_id,patch_sha256) VALUES(?,?)').run(opId,patch);
         op = get(opId);
         return { ok: true, claim: op.claim_id, epoch: op.epoch, op: view(op) };
       }
@@ -347,6 +463,11 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
       if (!held) return refuse('generation_conflict', { op: view(op) });
       const blocked = compareEffects(storedEffect(op), binding?.effect, false);
       if (blocked) return { ...blocked, op: view(op) };
+      if(patch!==null){
+        const original=patchLink(opId), current=readSealedPatch(input.request_id);
+        if(original!==null&&(patch!==original||patch!==current?.patch_sha256||current.repo.toLowerCase()!==input.repo.toLowerCase()))
+          return refuse('publication_sealed_patch_mismatch');
+      }
       op = sweep(op);
       if (op.tombstone === 1) return refuse('tombstoned', { op: view(op) });
       if (op.terminal === 'published' && stage === 'branch') {
@@ -451,7 +572,7 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
         const attributable = hasDraftDispatchEvidence(view(op)) && (!op.pr_url || !exact || input.pr_url === op.pr_url);
         const late = op.terminal === 'publication_indeterminate' && exact && attributable && op.uncertain_stage === 'draft';
         // attributable and epoch say whether this read-back came under the current draft claim; accept_observed takes no other (v3:609).
-        const revision = appendObservation(op, 'draft', 'draft', { pr_url: exact ? input.pr_url : null, exact, state: text(input.state, 32), attributable, dispatch_proved: attributable, epoch: op.epoch }, { notice: late });
+        const revision = appendObservation(op, 'draft', 'draft', { pr_url: exact ? input.pr_url : null, exact, state: text(input.state, 32), ...(isOid(input.head)?{head:input.head}:{}), attributable, dispatch_proved: attributable, epoch: op.epoch }, { notice: late });
         if (exact && attributable) {
           const promote = !op.terminal && (op.stage === 'dispatched_draft' || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft'));
           if (promote) db.prepare("UPDATE publication_operations SET stage='observed_draft',uncertain_stage=NULL,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL,pr_url=? WHERE op_id=?").run(input.pr_url, op.op_id);

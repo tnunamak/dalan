@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { normalizeOwnerCheck, isNamedCheck } from './projects.mjs';
 import { DEFAULT_MIN_EVIDENCE } from './delegated-result-fields.mjs';
+import { normalizeAreaCoverage } from './area-coverage.mjs';
 import { BASE_ADVANCE, DEFAULT_BASE_ADVANCE, plainBranchName as validPrBase } from './publication-binding.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
@@ -208,6 +209,10 @@ export function freezeRequirements(assignment, ownerConfig) {
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   }
   const minEvidence = evidenceMinimums(configured);
+  const rawCoverage=own(configured,'area_coverage');
+  const areaCoverage=rawCoverage===undefined?null:normalizeAreaCoverage(rawCoverage,configured.checks,
+    fingerprint({id:configured.id,version:configured.version,checks:configured.checks,coverage:rawCoverage}));
+
   if (own(configured,'allow_partial') !== undefined && typeof configured.allow_partial !== 'boolean') {
     throw refuse('owner_verification_plan_invalid','The owner verification plan allow_partial must be a boolean.');
   }
@@ -226,6 +231,7 @@ export function freezeRequirements(assignment, ownerConfig) {
     ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {}),
     ...(own(configured,'allow_partial')===true?{allow_partial:true}:{})},
     acceptance:[...acceptance],checkDigests,
+    ...(areaCoverage?{areaCoverage}:rawCoverage!==undefined?{areaCoverageUnavailable:'invalid_plan'}:{}),
     ...(setup.length?{setup_checks:setup}:{})};
 }
 

@@ -37,7 +37,10 @@ const admin=(route,method='GET',body)=>new Promise((resolve,reject)=>{
 let call=0,secret;
 async function rpc(name,args={}) {
   const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name,arguments:args}})});
-  const b=await r.json();assert.equal(r.status,200,JSON.stringify(b));return b.result;
+  const b=await r.json();
+  // A sealed bridge refuses at the front door with a typed 503 problem; a draining one answers with a tool error.
+  if(r.status===503&&b.code==='bridge_quiescing')return {isError:true,structuredContent:{code:b.code}};
+  assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
 const assignment=request_id=>({schema_version:1,request_id,brief:'Synthetic fixture',inputs:[],expected_output:'One line',execution_scope:'read-only'});

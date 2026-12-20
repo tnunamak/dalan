@@ -1,5 +1,5 @@
 import { defaultPath } from './paths.mjs';
-import { readEnv } from './env.mjs';
+import { fixtureOAuthHttpAllowed, readEnv } from './env.mjs';
 import { ADVERTISED_SCOPES, advertisedScopeNames, canonicalScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,7 +15,7 @@ export function authConfig(file=readEnv('DALAN_OAUTH_FILE')||defaultPath(os.home
   for(const key of ['OAUTH_ISSUER','OAUTH_AUDIENCE','OAUTH_JWKS_URI','OAUTH_ALLOWED_SUBJECTS']) if(!values[key]) throw new Error(`OAuth ${key} missing`);
   // A misspelled value must not silently keep the legacy scope names the operator meant to leave.
   if(values.OAUTH_SCOPE_NAMES!==undefined&&!['legacy','neutral'].includes(values.OAUTH_SCOPE_NAMES)) throw new Error('OAuth OAUTH_SCOPE_NAMES must be legacy or neutral');
-  const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
+  const testHttp=fixtureOAuthHttpAllowed();
   if((!testHttp&&(new URL(values.OAUTH_ISSUER).protocol!=='https:'||new URL(values.OAUTH_JWKS_URI).protocol!=='https:'))||new URL(values.OAUTH_ISSUER).origin!==new URL(values.OAUTH_JWKS_URI).origin||new URL(values.OAUTH_AUDIENCE).protocol!=='https:') throw new Error('invalid OAuth origins');
   return values;
 }
@@ -44,6 +44,61 @@ export function challenge(config,scope) {
   const value=explicit?config.OAUTH_CHALLENGE_SCOPE:wireScope(scope??config.OAUTH_CHALLENGE_SCOPE??'dalan.read',legacyScopeNames(config));
   return `Bearer realm="dalan", resource_metadata="${config.OAUTH_RESOURCE_METADATA??new URL('/.well-known/oauth-protected-resource',config.OAUTH_AUDIENCE)}", scope="${value}"`;
 }
+// Bound decoded bytes before JSON parsing; Content-Length cannot prove the actual body size.
+const JWKS_MAX_BYTES=256*1024;
+const JWKS_MAX_KEYS=64;
+const jwksLimit=()=>Object.assign(new Error('JWKS unavailable'),{code:'jwks_limit_exceeded'});
+const jwksInvalid=()=>Object.assign(new Error('JWKS unavailable'),{code:'jwks_invalid_response'});
+const jsonObject=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+const tinyString=(value,max)=>typeof value==='string'&&value.length>0&&value.length<=max;
+
+async function boundedJwksKeys(response) {
+  const stream=response.body;
+  if(!stream||typeof stream.getReader!=='function')throw jwksInvalid();
+  const reader=stream.getReader();
+  let complete=false;
+  try {
+    const declared=response.headers?.get?.('content-length');
+    if(typeof declared==='string'&&/^\d+$/.test(declared)&&Number(declared)>JWKS_MAX_BYTES)throw jwksLimit();
+    // One bounded backing buffer avoids per-chunk allocations even for tiny chunks.
+    const body=Buffer.allocUnsafe(JWKS_MAX_BYTES);
+    let bytes=0;
+    for(;;) {
+      const {value,done}=await reader.read();
+      if(done){complete=true;break;}
+      if(!(value instanceof Uint8Array))throw jwksInvalid();
+      if(value.byteLength>JWKS_MAX_BYTES-bytes)throw jwksLimit();
+      body.set(value,bytes);
+      bytes+=value.byteLength;
+    }
+    let decoded;
+    try {decoded=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body.subarray(0,bytes)));}
+    catch {throw jwksInvalid();}
+    if(!jsonObject(decoded)||!Array.isArray(decoded.keys))throw jwksInvalid();
+    if(decoded.keys.length>JWKS_MAX_KEYS)throw jwksLimit();
+    const keys=[];
+    for(const value of decoded.keys) {
+      if(!jsonObject(value)||!tinyString(value.kty,32)||
+        (value.kid!==undefined&&!tinyString(value.kid,1024))||
+        (value.use!==undefined&&!tinyString(value.use,32))||
+        (value.alg!==undefined&&!tinyString(value.alg,32))||
+        (value.key_ops!==undefined&&(!Array.isArray(value.key_ops)||value.key_ops.length>16||
+          value.key_ops.some(op=>!tinyString(op,32)))))throw jwksInvalid();
+      // The verifier only considers RSA signing keys with a key ID; other standard key types need
+      // not be interpreted or retained. Strip extension fields before the cryptographic library.
+      if(value.kty!=='RSA'||value.use==='enc'||value.kid===undefined)continue;
+      if(!tinyString(value.n,8192)||!tinyString(value.e,256)||
+        !/^[A-Za-z0-9_-]+$/.test(value.n)||!/^[A-Za-z0-9_-]+$/.test(value.e))throw jwksInvalid();
+      keys.push({kty:'RSA',kid:value.kid,n:value.n,e:value.e,...(value.use===undefined?{}:{use:value.use}),
+        ...(value.alg===undefined?{}:{alg:value.alg}),...(value.key_ops===undefined?{}:{key_ops:value.key_ops})});
+    }
+    return keys;
+  } finally {
+    if(!complete)void reader.cancel().catch(()=>{});
+    reader.releaseLock();
+  }
+}
+
 // Each verifier owns process-local entries by URI. Unknown-key refreshes have a
 // separate cooldown: a normal cache fill does not delay the first key rotation.
 export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.now,cacheTtlMs=300000,kidRefreshCooldownMs=30000,timeoutMs=3000}={}) {
@@ -62,14 +117,20 @@ export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.
       try {
         const response=await fetchJwks(uri,{signal});
         status=response.status;
-        if(!response.ok) return {outcome:'http_error',status};
-        const jwks=await response.json();
-        if(!jwks||!Array.isArray(jwks.keys)) return {outcome:'invalid_response',status};
-        entry.keys=jwks.keys;
+        if(!response.ok) {
+          void response.body?.cancel().catch(()=>{});
+          return {outcome:'http_error',status};
+        }
+        const keys=await boundedJwksKeys(response);
+        entry.keys=keys;
         entry.expiresAt=now()+cacheTtlMs;
         return {outcome:'fetched',status,keys:entry.keys};
       } catch(error) {
-        return {outcome:signal.aborted?'timeout':error instanceof SyntaxError?'invalid_response':'fetch_error',status};
+        if(signal.aborted)return {outcome:'timeout',status};
+        const code=error?.code;
+        if(code==='jwks_limit_exceeded')return {outcome:'limit_exceeded',code,status};
+        if(code==='jwks_invalid_response')return {outcome:'invalid_response',code,status};
+        return {outcome:'fetch_error',status};
       }
     })();
     try {return await entry.pending;} finally {entry.pending=null;}
@@ -108,7 +169,7 @@ export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.
       }
       if(!outcome.keys) entry.lastFailureAt=now();
       if(outcome.status!==undefined) trace.jwks_http_status=outcome.status;
-      if(!outcome.keys) throw new Error('JWKS unavailable');
+      if(!outcome.keys) throw Object.assign(new Error('JWKS unavailable'),outcome.code?{code:outcome.code}:{});
       const key=signingKey(outcome.keys,kid);
       if(!key) {
         entry.lastKidRefreshAt=now();

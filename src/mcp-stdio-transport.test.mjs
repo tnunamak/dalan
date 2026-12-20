@@ -303,3 +303,22 @@ test('dalan_submit forwards saved tool names as --use-tool flags and dalan_tools
   assert.equal(schema.maxItems,8);
   assert.equal(new RegExp(schema.items.pattern).test('Bad Name'),false);
 });
+
+test('dalan_submit pass_result needs a plain literal brief, refused before anything is sent', async t => {
+  const calls=recordSpawns(t,()=>({request_id:'req_pass_result_1',status:'held',verdict:'admissible'}));
+  const frame=arguments_=>handleFrame({jsonrpc:'2.0',id:8,method:'tools/call',params:{name:'dalan_submit',arguments:arguments_}});
+  const base={schema_version:1,request_id:'req_pass_result_1',inputs:[],expected_output:'x',execution_scope:'read-only'};
+  const structured=await frame({assignment:{...base,objective:'Inspect one point.',stop_rule:'Stop after one observation.'},worker:'dot',after:'req_prior_job_1',pass_result:true});
+  assert.equal(structured.result.isError,true);
+  assert.match(JSON.stringify(structured),/pass_result.*plain literal brief.*assignment\.objective/s);
+  assert.match(JSON.stringify(structured),/put the objective and stop rule into.*brief.*omit pass_result/s);
+  assert.equal(calls.length,0,'structured pass_result was not sent to the CLI');
+  const plain=await frame({assignment:{...base,brief:'Next step.'},worker:'dot',after:'req_prior_job_1',pass_result:true});
+  assert.notEqual(plain.result.isError,true,JSON.stringify(plain));
+  const submit=calls.find(c=>c.args[0]==='submit');
+  assert.ok(submit,'plain-brief pass_result reached the CLI');
+  assert.ok(submit.args.includes('--after')&&submit.args.includes('--pass-result'));
+  const description=TOOLS.find(tool=>tool.name==='dalan_submit').inputSchema.properties.pass_result.description;
+  assert.match(description,/plain literal brief/);
+  assert.match(description,/assignment\.objective\/stop_rule/);
+});
