@@ -3,7 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, MARKER, lintPlist, writeAgentFile, loadAgent } from '../src/service-launchd.mjs';
+import { MACOS_RECOVERY_START_MS, servicePlist, queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, MARKER, lintPlist, writeAgentFile, loadAgent } from '../src/service-launchd.mjs';
+import { serviceSocketWaitMs } from '../src/service.mjs';
+
+test('macOS bounds pre-start recovery and the installer allows socket startup afterward', () => {
+  const plist = servicePlist({ unit: 'fixture', node: '/usr/bin/node', home: '/tmp/dalan-fixture', port: 8790 });
+  assert.equal(MACOS_RECOVERY_START_MS, 1_200_000);
+  assert.match(plist, /spawnSync.*timeout:1200000,killSignal:"SIGKILL"/);
+  assert.match(plist, /case \$\? in 0\) exec \/usr\/bin\/node \/tmp\/dalan-fixture\/current\/src\/server\.mjs/);
+  assert.equal(serviceSocketWaitMs('darwin'), 1_230_000);
+  assert.equal(serviceSocketWaitMs('linux'), 30_000);
+});
 
 const label = 'xyz.dalan.fixture';
 const seams = result => ({ uid: 501, spawn(command, args) {

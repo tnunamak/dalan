@@ -31,11 +31,14 @@ import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { REVOKE_KINDS, readRolesLeftActive, revokeRoles, assertExistingRoleStore } from './service-roles.mjs';
 import { requireRecoveryReadback } from './service-recovery-custody.mjs';
-import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
+import { MACOS_RECOVERY_START_MS, launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
 const DEFAULT_INSTALL_PORT = 8789;
+const SOCKET_START_MS = 30_000;
+// Preserve the Linux behavior and allow the full macOS recovery plus socket startup.
+export const serviceSocketWaitMs = platform => (platform === 'darwin' ? MACOS_RECOVERY_START_MS : 0) + SOCKET_START_MS;
 const fail = message => { throw new Error(message); };
 
 function parseOrigin(value) {
@@ -800,8 +803,9 @@ async function installServiceLocked(o, seams) {
     if (needsEnrollmentRestart) runCommand('systemctl', ['--user', 'restart', `${name}.service`], { env, spawn });
   }
   const dataDir = defaultPath(o.home, '.local/share/dot-bridge');
-  const ready = await (seams.waitForSocket ?? socketIsReady)(adminSocketPath(dataDir), seams.socketTimeoutMs ?? 30000);
-  if (!ready) fail(`Dalan did not start on its admin socket; the service and home remain for inspection: ${mac ? `tail ${path.join(o.home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${name}.service`}`);
+  const readinessWaitMs = seams.socketTimeoutMs ?? serviceSocketWaitMs(platform);
+  const ready = await (seams.waitForSocket ?? socketIsReady)(adminSocketPath(dataDir), readinessWaitMs);
+  if (!ready) fail(`Dalan did not start on its admin socket${mac ? ` within ${readinessWaitMs / 1000} seconds` : ''}; the service and home remain for inspection: ${mac ? `tail ${path.join(o.home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${name}.service`}`);
   checkedReceipt();
   let routeReply;
   const existingHandle = allocated ?? previous?.route_handle;
@@ -856,6 +860,7 @@ async function installServiceLocked(o, seams) {
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
     target: o.target.value, started: true, managed_readiness: 'unqualified', worker_mcp: 'not_checked', requester_mcp: 'not_checked', route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
+    ...(mac ? { readiness_wait_ms: readinessWaitMs } : {}),
     ...(warnings.length ? { warnings } : {}) };
 }
 
@@ -1140,6 +1145,7 @@ export async function serviceMain(argv, seams = {}) {
   else {
     const out = seams.out ?? console.log;
     if(result.started)out('Local setup recorded. Managed readiness is unqualified; the serving artifact and both MCP roles still need verification. Run dalan doctor.');
+    if (result.readiness_wait_ms !== undefined) out(`macOS startup allowance: ${result.readiness_wait_ms / 1000} seconds, including recovery and socket startup.`);
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
     if (o.writeUnitsOnly) {
