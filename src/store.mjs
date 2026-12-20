@@ -7991,6 +7991,7 @@ export class Store {
   // progress message, safety refusal, or idle budget observation is not a release.
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
     const disposition=normalizeReleaseEndContext(endContext);
+    const guidance='Release ended this claim; to keep one live grant across turns, save a checkpoint and let only its exclusive coordinator continue that exact grant before its deadline instead of releasing.';
     if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
     if(note!==undefined&&typeof note!=='string') throw new Error('release note must be text');
     const continuity=note===undefined?undefined:Store.clipBytes(redactOutput(note),4096);
@@ -8004,7 +8005,7 @@ export class Store {
           throw new Error('invalid release receipt authority');
         this.assertLiveConnection(id,worker,connectionId);
         matchReleaseEndContext(prior.end_context_json,disposition);
-        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(prior.release_kind?{handback:prior.release_kind}:{}),...(disposition?{end_context:disposition}:{})};
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,guidance,...(prior.release_kind?{handback:prior.release_kind}:{}),...(disposition?{end_context:disposition}:{})};
       }
       // A pre-upgrade release can only replay while its own abandoned claim
       // still proves the original connection. Do not infer it from a successor.
@@ -8016,7 +8017,7 @@ export class Store {
       if(legacy) {
         this.assertMutationConnection(id,legacy,connectionId);
         matchReleaseEndContext(null,disposition);
-        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,guidance};
       }
       const claim=this.assertClaim(id,claimId,subject,worker,{release:true});
       if(claim.epoch!==epoch) throw new Error('claim epoch is not current');
@@ -8046,7 +8047,7 @@ export class Store {
       this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
         WHERE request_id=? AND claim_id=? AND epoch=? AND state='abandoned'`)
         .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId,epoch);
-      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,handback,...(disposition?{end_context:disposition}:{})};
+      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,guidance,handback,...(disposition?{end_context:disposition}:{})};
     });
   }
   // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the

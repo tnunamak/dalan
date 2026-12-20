@@ -650,6 +650,35 @@ try {
   }
   pass('R-19 P2c: bridge restart earns one interval from store start');
 
+  {
+    const s=open('checkpoint-on-live-grant');
+    try {
+      const id='req_checkpoint_live_grant';
+      s.submit(payload(id),{mode:'none'},null,'owner');
+      const claim=s.claim(id,'holder','local-principal',6);
+      const saved={key:'read-inputs',summary:'Read the fixture; run its test next.',artifact_ids:[]};
+      s.progress(id,claim.claim_id,'CHECKPOINT v1: '+JSON.stringify(saved));
+      const deadline=row(s,id).lease_deadline_at;
+      const retry=s.claim(id,'holder','local-principal',6);
+      assert.equal(retry.claim_id,claim.claim_id);
+      assert.equal(retry.epoch,claim.epoch);
+      assert.equal(row(s,id).lease_deadline_at,deadline);
+      assert.equal(s.workerRecovery(id,claim.claim_id,'local-principal','dot')?.checkpoint?.summary,saved.summary);
+      const released=s.releaseWorkerClaim(id,claim.claim_id,claim.epoch);
+      assert.equal(released.released,true);
+      assert.equal(status(s,id),'queued');
+      assert.throws(()=>s.progress(id,claim.claim_id,'The old run cannot continue'),/claim|lease/);
+      const replay=s.releaseWorkerClaim(id,claim.claim_id,claim.epoch);
+      assert.equal(replay.duplicate,true);
+      assert.equal(replay.guidance,released.guidance);
+      assert.match(released.guidance,/Release ended this claim.*checkpoint.*exact.*deadline/);
+      const successor=s.claim(id,'next-holder','local-principal',6);
+      assert.equal(successor.epoch,claim.epoch+1);
+      assert.equal(s.workerRecovery(id,successor.claim_id,'local-principal','dot')?.checkpoint?.summary,saved.summary);
+    } finally { s.db.close(); }
+  }
+  pass('an exclusive coordinator can retain a live grant and checkpoint; release ends it');
+
   console.log('PASS claim epoch test');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
 finally { rmSync(dir,{recursive:true,force:true}); }

@@ -2,6 +2,10 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+- Dalan now tells workers when releasing a job ends their claim and how to keep a live claim across turns without handing it back.
+
 ## 0.9.93
 
 Dalan no longer holds new work while it checks a backup, and an owner gets a clearer, safer bridge. This release also fixes the 0.9.92 known issue: a retry after a rolled-back update now says how to repair the install instead of rolling back again.
