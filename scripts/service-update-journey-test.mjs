@@ -322,7 +322,13 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       assert.equal((await probeService(home, receipt)).version, originalVersion);
     }
     if (!rehearse) assert.equal(staged.outcome, 'connector_refresh_required');
-    const applied = staged.outcome === 'connector_refresh_required' ? await updateService({ home, yes: true }, seams) : staged;
+    const refusedAs = error => {
+      if (!expectRefusal || error?.code !== 'upgrade_custody_unverified') throw error;
+      return { outcome: error.code, detail: error.detail };
+    };
+    const applied = staged.outcome === 'connector_refresh_required'
+      ? await updateService({ home, yes: true }, seams).catch(refusedAs)
+      : staged;
     let expectedSchema;
     if (rehearse) {
       assert.ok(candidate, 'updater must install the packed candidate itself');
@@ -331,7 +337,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       const { SUPPORTED_SCHEMA_VERSION } = await import(pathToFileURL(path.join(candidate,'src/store.mjs')).href);
       expectedSchema = SUPPORTED_SCHEMA_VERSION;
       assert.ok(Number.isSafeInteger(expectedSchema) && expectedSchema>0,'candidate exports an exact schema version');
-      if (beforeSchema !== expectedSchema) {
+      if (beforeSchema !== expectedSchema && !expectRefusal) {
         assert.ok(actualMigration?.ok, 'different schemas require a real isolated migration receipt');
         assert.deepEqual([actualMigration.schema_from,actualMigration.schema_to],[beforeSchema,expectedSchema]);
       }

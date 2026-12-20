@@ -24,7 +24,7 @@ test('candidate and previous package keep each locked version of a nested duplic
       "const r=require('node:child_process').spawnSync("+JSON.stringify(npm)+
       ",process.argv.slice(2),{encoding:'utf8',maxBuffer:24*1024*1024});"+
       "if(r.stderr)process.stderr.write(r.stderr);if(r.status!==0)process.exit(r.status??1);if(process.argv[2]!=='pack'){process.stdout.write(r.stdout);process.exit(0);}"+
-      "const values=JSON.parse(r.stdout);process.stdout.write(JSON.stringify(Object.fromEntries(values.map(v=>[v.name,v]))));\n",
+      "const parsed=JSON.parse(r.stdout);const values=Array.isArray(parsed)?parsed:Object.values(parsed);process.stdout.write(JSON.stringify(Object.fromEntries(values.map(v=>[v.name,v]))));\n",
       {mode:0o700});
     manifest(repo,{name:'@tnunamak/dalan',version:'0.9.94',dependencies:deps});
     fs.writeFileSync(path.join(repo,'package-lock.json'),JSON.stringify({
