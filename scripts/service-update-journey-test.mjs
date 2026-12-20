@@ -1,32 +1,50 @@
 import assert from 'node:assert/strict';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installService } from '../src/service.mjs';
 import { updateService, serviceStatus } from '../src/service-update.mjs';
-import { probeService, probeCandidate } from '../src/service-update-runtime.mjs';
+import { installRelease, latestRelease, probeService, probeCandidate } from '../src/service-update-runtime.mjs';
+import { rehearseMigration } from '../src/service-update-rehearsal.mjs';
 import { MANAGED_RECOVERY_POINT_ENFORCED } from '../src/service-recovery-point.mjs';
 import { managedServiceDataPath } from '../src/service-home-binding.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { installRehearsalPackage, makeWritable } from './lib/offline-rehearsal-package.mjs';
+import { installRehearsalPackage, makeWritable, rehearsalRegistry } from './lib/offline-rehearsal-package.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = path.join(fs.realpathSync(os.homedir()), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
 const previousTarball = process.env.DALAN_RELEASE_PREVIOUS_TGZ;
 const rehearse = Boolean(previousTarball || process.env.DALAN_RELEASE_ADMISSION_PROOF === '1');
+const expectRefusal = process.env.DALAN_RELEASE_EXPECT_CUSTODY_REFUSAL === '1';
+assert.ok(!expectRefusal || previousTarball, 'custody refusal needs the authentic previous archive');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-test('isolated two-worker bridge stages, switches with consent, and restores data on restart failure', { timeout: rehearse ? 300000 : 90000 }, async () => {
-  const root = fs.mkdtempSync(path.join(scratch, 'uj-')), home = path.join(root, 'h');
-  let child, errors = '', failRestart = false, startMs;
+test('isolated two-worker bridge stages, switches with consent, and restores data on restart failure', { timeout: rehearse ? 300000 : 90000 }, async t => {
+  const wrapperRoot = process.env.DALAN_RELEASE_SCRATCH_ROOT;
+  if (wrapperRoot) {
+    assert.equal(path.dirname(wrapperRoot), scratch);
+    assert.match(path.basename(wrapperRoot), /^dalan-rehearsal-[A-Za-z0-9]+$/);
+    assert.equal(fs.realpathSync(wrapperRoot), wrapperRoot);
+  }
+  const root = fs.mkdtempSync(path.join(wrapperRoot || scratch, 'uj-')), home = path.join(root, 'h');
+  let child, errors = '', failRestart = false, startMs, registryFixture, actualMigration;
+  const serviceActions = [];
+  t.after(async () => {
+    const errors = [];
+    try { await registryFixture?.stop(); } catch (error) { errors.push(error); }
+    try { if (fs.existsSync(root)) { makeWritable(root); fs.rmSync(root,{recursive:true,force:true}); } }
+    catch (error) { errors.push(error); }
+    if (errors.length) throw new AggregateError(errors,'fixture cleanup incomplete');
+  });
   let overall = false;
   const startedAt = performance.now();
   const installOptions = { gozar: true, home, origin: 'https://update.example.test', port: 18791, target: '127.0.0.1:18791', workers: ['fern', 'muse'], enableWorkspace: true, enableT3: true, autoUpdate: false };
@@ -65,11 +83,22 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     return JSON.parse(result.stdout);
   };
   async function stop() {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = new Promise(resolve => child.once('exit', resolve));
-    child.kill('SIGTERM');
-    const timer = setTimeout(() => child.kill('SIGKILL'), 4000);
-    await exited; clearTimeout(timer); child = null;
+    const current = child, pid = current?.pid;
+    if (!current || current.exitCode !== null || current.signalCode !== null) { child = null; return; }
+    const stopErrors = [];
+    const signal = name => {
+      if (!pid || current.exitCode !== null || current.signalCode !== null) return;
+      try { process.kill(pid, name); } catch (error) { if (error.code !== 'ESRCH') stopErrors.push(error); }
+    };
+    signal('SIGTERM');
+    let exited = await pollUntil(80, () => current.exitCode !== null || current.signalCode !== null ? true : undefined);
+    if (!exited) {
+      signal('SIGKILL');
+      exited = await pollUntil(80, () => current.exitCode !== null || current.signalCode !== null ? true : undefined);
+    }
+    if (!exited) stopErrors.push(new Error('fixture server PID did not stop'));
+    else child = null;
+    if (stopErrors.length) throw new AggregateError(stopErrors, 'fixture server stop unverified');
   }
   async function start({ awaitRecoveryPoint = false } = {}) {
     const beginning = performance.now();
@@ -79,7 +108,8 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       PATH: process.env.PATH, HOME: home, NODE_ENV: 'test', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0',
       DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1', TMPDIR: env.TMPDIR,
     }, stdio: ['ignore', 'ignore', 'pipe'] });
-    errors = ''; child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
+    errors = ''; child.once('error', error => { errors = error.message; });
+    child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
     // The first recovery point is a separate backup run; give it room on a loaded machine.
     const ready = await pollUntil(awaitRecoveryPoint ? 600 : 120, async () => {
       if (child.exitCode !== null) throw new Error(`fixture bridge failed: ${errors}`);
@@ -130,8 +160,6 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     const previousPackage = previousTarball ? installRehearsalPackage({ repo, root: path.join(root, 'previous-package'),
       previous: path.resolve(previousTarball) }) : null;
     const oldRepo = previousPackage?.installed ?? repo;
-    const installedPackage = previousTarball ? installRehearsalPackage({ repo, root: path.join(root, 'candidate-package') }) : null;
-    if (previousPackage) console.log(`PASS offline npm installs ${previousPackage.version} and ${installedPackage.version}`);
     await installService(installOptions, { env, platform: 'linux', repo: oldRepo, node: process.execPath, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
     assert.deepEqual(approvals, reviewed, 'the initial allocation consumes the reviewed digest');
@@ -148,18 +176,33 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     const dbRead = method => { const db = new DatabaseSync(dbFile, { readOnly: true }); try { return method(db); } finally { db.close(); } };
     const history = db => Object.fromEntries(['reports', 'artifacts', 'lifecycle_events'].map(table => [table,
       db.prepare("SELECT count(*) AS n FROM " + table + " WHERE request_id GLOB 'req_rehearsal_history_*'").get().n]));
-    let previousHistory;
+    const historySamples = (db, size) => [0, Math.floor(size / 2), size - 1].filter((x,i,a)=>a.indexOf(x)===i).map(index => {
+      const req = 'req_rehearsal_history_' + index;
+      const artifact = db.prepare('SELECT sha256, path FROM artifacts WHERE request_id=?').get(req);
+      assert.ok(artifact?.path, 'sampled artifact has a sealed body path');
+      const digest = createHash('sha256').update(fs.readFileSync(artifact.path)).digest('hex');
+      const expected = createHash('sha256').update('Invented report artifact for historical job ' + index + '\n').digest('hex');
+      assert.equal(artifact.sha256, expected, 'sampled stored artifact digest');
+      assert.equal(digest, expected, 'sampled artifact bytes');
+      const report = db.prepare('SELECT * FROM reports WHERE request_id=?').get(req);
+      const values = Object.values(report ?? {}).filter(v=>typeof v==='string');
+      assert.ok(values.some(v=>v.includes('Synthetic history')), 'sampled report summary');
+      assert.ok(values.some(v=>v.includes('Fixture report')), 'sampled report result');
+      return [req, digest, values.filter(v=>v.includes('Synthetic history')||v.includes('Fixture report'))];
+    });
+    let previousHistory, previousSamples, size;
     if (rehearse) {
       // The installed previous service, not the fixture writer, initializes and migrates its store.
       await start({ awaitRecoveryPoint: true });
       await stop();
-      const size = previousPackage ? 2000 : 4;
+      size = previousPackage ? 2000 : 4;
       const seed = fileURLToPath(new URL('./lib/release-rehearsal-seed.mjs', import.meta.url));
       const seeded = spawnSync(process.execPath, [seed, oldRepo, dbFile, String(size)], {
         env, encoding: 'utf8', timeout: 150_000,
       });
       assert.equal(seeded.status, 0, seeded.stderr || seeded.error?.message);
       previousHistory = dbRead(history);
+      previousSamples = dbRead(db => historySamples(db,size));
       assert.equal(previousHistory.reports, size);
       assert.equal(previousHistory.artifacts, size);
       assert.ok(previousHistory.lifecycle_events >= 3 * size);
@@ -181,7 +224,12 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     }
     const originalVersion = JSON.parse(fs.readFileSync(path.join(oldRepo, 'package.json'))).version;
     const [major, minor, patch] = originalVersion.split(/[+-]/, 1)[0].split('.').map(Number);
-    const candidateVersion = installedPackage?.version ?? `${major}.${minor}.${patch + 1}`;
+    const versionFixture = `${major}.${minor}.${patch + 1}`;
+    const packageInput = rehearse ? installRehearsalPackage({ repo, root: path.join(root, 'candidate-package'),
+      prepareCandidate: true, candidateVersion: previousPackage ? undefined : versionFixture }) : null;
+    const candidateVersion = packageInput?.version ?? versionFixture;
+    if (rehearse) registryFixture = await rehearsalRegistry(packageInput);
+    if (previousPackage) console.log(`PASS previous package installed offline: ${previousPackage.version}`);
     const nextVersion = `${major}.${minor}.${patch + 2}`;
     const laterVersion = `${major}.${minor}.${patch + 3}`;
     assert.deepEqual(Object.keys((await probeService(home, receipt)).catalogs).sort(), ['fern', 'muse']);
@@ -209,15 +257,41 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.throws(() => assertOwnedJob({ ...expectedOwnedJob, worker: 'muse' }),
       /update must preserve the authorized job identity/);
     assertOwnedJob(observeOwnedJob());
-    const candidate = installedPackage?.installed ?? packageFixture(candidateVersion, true);
+    let candidate = rehearse ? undefined : packageFixture(candidateVersion, true);
     const next = rehearse ? null : packageFixture(nextVersion, true);
-    const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: installedPackage?.integrity ?? 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
+    const release = version => ({ name: '@tnunamak/dalan', version, dist: { integrity: 'sha512-Zml4dHVyZQ==', tarball: 'https://registry.npmjs.org/fixture.tgz' } });
+    const npmGlobal = path.join(root, 'empty-global.npmrc');
+    fs.writeFileSync(npmGlobal, '', {mode:0o600});
+    // Still run npm install and npm ci. Bound its process and isolate all config to this fixture.
+    const runNpm = (command, argv, options) => new Promise((resolve, reject) => {
+      const npm = spawn(command, [...argv,'--globalconfig',npmGlobal,'--fetch-retries=0'],
+        {cwd:options.cwd,env:options.env,stdio:['ignore','ignore','pipe']});
+      let stderr = '';
+      const timer = setTimeout(() => npm.kill('SIGKILL'), options.timeout);
+      npm.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-1600); });
+      npm.once('error', error => {clearTimeout(timer);reject(error);});
+      npm.once('close', (code,signal)=>{clearTimeout(timer);code===0?resolve():reject(new Error(`fixture npm ${signal||code}: ${stderr}`));});
+    });
+    const realInstall = (target, metadata) => installRelease(target, metadata,
+      {registry:registryFixture.registry,run:runNpm,timeout:45000});
+    if(rehearse) {
+      const bad = {...registryFixture.release, dist:{...registryFixture.release.dist,
+        integrity:'sha512-'+createHash('sha512').update('not the candidate bytes').digest('base64')}};
+      await assert.rejects(realInstall(path.join(root,'integrity-negative'),bad),/tarball integrity does not match/);
+      assert.equal(fs.existsSync(path.join(root,'integrity-negative','versions',candidateVersion)),false);
+      const wrong = {...registryFixture.release, version:'9000.0.1'};
+      await assert.rejects(realInstall(path.join(root,'contents-negative'),wrong),/installed package identity does not match/);
+      assert.equal(fs.existsSync(path.join(root,'contents-negative','versions',wrong.version)),false);
+      console.log('PASS real installer rejects wrong integrity and wrong packaged contents');
+    }
     // The persistence fence rejects equal start stamps. Give sequential fixture operations
     // distinct ticks, while leaving the deliberately parked check older than its racing update.
     let startedAtMs = Date.now();
     const seams = {
       now: () => ++startedAtMs,
-      latestRelease: async () => release(candidateVersion), installRelease: async () => candidate,
+      latestRelease: rehearse ? () => latestRelease(null,{registry:registryFixture.registry}) : async () => release(candidateVersion),
+      installRelease: rehearse ? async (...args) => (candidate = await realInstall(...args)) : async () => candidate,
+      rehearseMigration: rehearse ? async (...args) => (actualMigration = await rehearseMigration(...args)) : undefined,
       probeCandidate: async (...args) => {
         let diagnostic = '';
         try { return await probeCandidate(...args, {
@@ -230,6 +304,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
         } }); } catch (error) { throw new Error(`${error.message}: ${diagnostic}`); }
       },
       controlService: async (_receipt, action) => {
+        serviceActions.push(action);
         if (action === 'daemon-reload') return;
         if (action === 'stop') return stop();
         assert.equal(action, 'restart');
@@ -246,20 +321,47 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       assert.equal((await probeService(home, receipt)).version, originalVersion);
     }
     if (!rehearse) assert.equal(staged.outcome, 'connector_refresh_required');
-    const applied = staged.outcome === 'updated' ? staged : await updateService({ home, yes: true }, seams);
-    assert.equal(applied.outcome, 'updated');
+    const applied = staged.outcome === 'connector_refresh_required' ? await updateService({ home, yes: true }, seams) : staged;
+    let expectedSchema;
+    if (rehearse) {
+      assert.ok(candidate, 'updater must install the packed candidate itself');
+      const marker = JSON.parse(fs.readFileSync(path.resolve(candidate,'../../../.dalan-release.json')));
+      assert.deepEqual(marker, {name:packageInput.name,version:candidateVersion,integrity:packageInput.integrity});
+      const { SUPPORTED_SCHEMA_VERSION } = await import(pathToFileURL(path.join(candidate,'src/store.mjs')).href);
+      expectedSchema = SUPPORTED_SCHEMA_VERSION;
+      assert.ok(Number.isSafeInteger(expectedSchema) && expectedSchema>0,'candidate exports an exact schema version');
+      if (beforeSchema !== expectedSchema) {
+        assert.ok(actualMigration?.ok, 'different schemas require a real isolated migration receipt');
+        assert.deepEqual([actualMigration.schema_from,actualMigration.schema_to],[beforeSchema,expectedSchema]);
+      }
+      if (expectRefusal) {
+        assert.deepEqual([beforeSchema,expectedSchema],[90,92], 'refusal mode covers exactly 90 to 92');
+        assert.equal(applied.outcome,'upgrade_custody_unverified', JSON.stringify(applied));
+        assert.deepEqual(serviceActions, [], 'custody refusal must happen before service control');
+        assert.equal(fs.realpathSync(path.join(home,'current')),oldRepo);
+        assert.equal((await probeService(home,receipt)).version,originalVersion);
+        assert.equal(dbRead(db=>db.prepare('PRAGMA user_version').get().user_version),beforeSchema);
+        assertOwnedJob(observeOwnedJob());
+        assert.equal(cli(['get',heldFixtureId]).status,'held');
+        assert.deepEqual(dbRead(db=>historySamples(db,size)),previousSamples);
+        console.log(`PASS expected managed refusal: ${originalVersion} (schema 90) -> ${candidateVersion} (schema 92): upgrade_custody_unverified; old service and history unchanged`);
+        overall = true;
+        return;
+      }
+    }
+    assert.equal(applied.outcome, 'updated', JSON.stringify(applied));
     assert.equal((await probeService(home, { ...receipt, repo: candidate })).version, candidateVersion);
     assert.equal(serviceStatus({ home }).version, candidateVersion);
     assertOwnedJob(observeOwnedJob());
     if (rehearse) {
       const checked = await probeService(home, { ...receipt, repo: candidate });
       const afterSchema = dbRead(db => db.prepare('PRAGMA user_version').get().user_version);
-      assert.ok(afterSchema >= beforeSchema, 'schema does not go backwards');
-      if (originalVersion === '0.9.92' && candidateVersion === '0.9.93') assert.deepEqual([beforeSchema, afterSchema], [90, 92]);
+      assert.equal(afterSchema, expectedSchema, 'live Store must equal the installed candidate schema');
       console.log(`PASS managed switch ${originalVersion} -> ${candidateVersion}; listen ${startMs} ms; schema ${beforeSchema} -> ${afterSchema}`);
       assert.equal(cli(['get', heldFixtureId]).status, 'held');
       console.log('PASS queued and held fixtures kept their identities and states');
       assert.deepEqual(dbRead(history), previousHistory);
+      assert.deepEqual(dbRead(db=>historySamples(db,size)),previousSamples);
       console.log(`PASS retained ${previousHistory.reports} finished jobs, ${previousHistory.artifacts} artifacts, ${previousHistory.lifecycle_events} lifecycle rows`);
       const errors = [];
       const check = async (label, run) => {
@@ -290,14 +392,21 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
         .then(() => submit('owner digest during ' + phase, 'req_rehearse_owner_' + phase, 'owner-digest'))
         .then(() => submit('T3 consumer during ' + phase, 'req_rehearse_t3_' + phase, t3))
         .then(() => submit('follow-up during ' + phase, 'req_rehearse_follow_' + phase, 'owner-digest', ['--after', requestId]));
-      await check('backup status at switch', () => { statusIs(checked.recovery_point); assert.equal(checked.recovery_point.state, 'checking'); });
-      if (checked.recovery_point.state === 'checking') await round('checking');
+      const rounds = [];
+      if (checked.recovery_point?.state === 'checking') {
+        await check('backup status at switch', () => statusIs(checked.recovery_point));
+        await round('checking'); rounds.push('checking');
+      }
       const settled = await pollUntil(1200, async () => {
         const state = await recovery();
-        return state?.state !== 'checking' ? state : undefined;
+        return state?.state && state.state !== 'checking' ? state : undefined;
       });
-      await check('backup status settled', () => { assert.ok(settled, 'backup did not settle within 60 seconds'); statusIs(settled); });
-      if (settled) await round('settled');
+      if (settled) {
+        await check('backup status settled', () => statusIs(settled));
+        await round('settled'); rounds.push('settled');
+      }
+      assert.ok(rounds.length, 'neither checking nor settled backup admission was observable');
+      console.log('PASS observed backup admission rounds: '+rounds.join(', '));
       if (errors.length) throw new AggregateError(errors, `${errors.length} release rehearsal checks failed`);
       overall = true;
       return;

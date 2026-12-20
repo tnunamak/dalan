@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 
 function nodeFirstNpmEnv(env, execPath = process.execPath) {
@@ -110,7 +111,8 @@ function makeWritable(dir) {
   }
 }
 
-export function installRehearsalPackage({repo, root, previous}) {
+export function installRehearsalPackage({repo, root, previous, prepareCandidate = false, candidateVersion}) {
+    assert.ok(!previous || !prepareCandidate, 'candidate input is packed from the prepared checkout');
     const base = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
     const pkg = previous ? JSON.parse(execFileSync('tar', ['-xOzf', previous, 'package/package.json'], {
       encoding: 'utf8', timeout: 10_000, maxBuffer: 1024 * 1024,
@@ -187,6 +189,40 @@ export function installRehearsalPackage({repo, root, previous}) {
       fs.writeFileSync(path.join(archives, 'previous.tgz'), bytes, { flag: 'wx' });
       return { resolved: 'file:archives/previous.tgz', integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64') };
     })() : packedLock(pkg.name + '@' + pkg.version);
+    if (prepareCandidate) {
+      let candidate = packed, version = pkg.version;
+      if (candidateVersion && candidateVersion !== pkg.version) {
+        // Smoke-only fixture version; never rewrite the supplied prior or exact candidate archive.
+        const expanded = path.join(root, 'synthetic-version');
+        fs.mkdirSync(expanded, { mode: 0o700 });
+        execFileSync('tar', ['-xzf', path.join(prefix, packed.resolved.slice('file:'.length)), '-C', expanded], {timeout: 30_000});
+        const file = path.join(expanded, 'package', 'package.json');
+        const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+        manifest.version = candidateVersion;
+        fs.writeFileSync(file, JSON.stringify(manifest));
+        const [fixture] = packEntries(npm(['pack', '--json', '--pack-destination', archives, path.dirname(file)]));
+        assert.equal(fixture.name, pkg.name);
+        assert.equal(fixture.version, candidateVersion);
+        assert.equal(path.basename(fixture.filename), fixture.filename);
+        candidate = {resolved:'file:archives/'+fixture.filename, integrity:fixture.integrity};
+        version = fixture.version;
+      }
+      const packages = new Map();
+      for (const item of locations.values()) {
+        if (item && !packages.has(item.id)) {
+          const metadata = { ...readPreparedManifest(item.directory, moduleRoot) };
+          // Serve exact prepared package bytes; never forward dependency metadata to a public registry.
+          for (const key of ['scripts', 'dist', '_resolved', '_integrity', 'readme']) delete metadata[key];
+          for (const dep of ['dependencies', 'optionalDependencies', 'peerDependencies'])
+            for (const value of Object.values(metadata[dep] ?? {}))
+              assert.ok(typeof value === 'string' && /^[0-9a-zA-Z.*^~<>=| +_-]+$/.test(value), 'local registry needs registry-only dependencies');
+          packages.set(item.id, { metadata, ...packedLock(item.id) });
+        }
+      }
+      return { version, name: pkg.name, integrity: candidate.integrity,
+        archive: path.join(prefix, candidate.resolved.slice('file:'.length)), prefix,
+        dependencies: [...packages.values()] };
+    }
     const project = { name: 'dalan-install-fixture', version: '1.0.0', private: true, dependencies: { [pkg.name]: packed.resolved } };
     const packages = {
       '': project,
@@ -209,5 +245,48 @@ export function installRehearsalPackage({repo, root, previous}) {
     npm(['ci', '--omit=dev']);
     const bin = path.join(prefix, 'node_modules', '.bin', 'dalan');
     return { bin, installed: path.join(prefix, 'node_modules', pkg.name), version: pkg.version, integrity: packed.integrity };
+}
+// Serve only fixture inputs, over private loopback. No proxy or external fallback.
+export async function rehearsalRegistry(pkg) {
+  const manifests = new Map(), archives = new Map([['/candidate.tgz', pkg.archive]]);
+  const server = http.createServer((req, res) => {
+    try {
+      if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+      const pathname = decodeURIComponent(new URL(req.url, registry).pathname);
+      const file = archives.get(pathname);
+      if (file) {
+        const fd = fs.createReadStream(file);
+        fd.on('error', () => res.destroy());
+        res.on('close', () => fd.destroy());
+        res.writeHead(200, {'content-type':'application/octet-stream','content-length':fs.statSync(file).size});
+        fd.pipe(res); return;
+      }
+      const entry = manifests.get(pathname);
+      if (entry) { res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify(entry)); return; }
+      res.writeHead(404, {'content-type':'application/json'}).end('{"error":"not a prepared package"}');
+    } catch { res.writeHead(400).end(); }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const registry = 'http://127.0.0.1:' + server.address().port;
+  let index = 0;
+  for (const dep of pkg.dependencies) {
+    const name = dep.metadata.name, version = dep.metadata.version;
+    const pathname = '/dependency-' + (++index) + '.tgz';
+    const item = { ...dep.metadata, dist: { integrity: dep.integrity, tarball: registry + pathname } };
+    if (!manifests.has('/' + name)) manifests.set('/' + name, { name, versions: {}, 'dist-tags': {} });
+    const manifest = manifests.get('/' + name);
+    manifest.versions[version] = item;
+    manifest['dist-tags'].latest ??= version;
+    archives.set(pathname, path.join(pkg.prefix, dep.resolved.slice('file:'.length)));
+  }
+  const release = { version: pkg.version, name: pkg.name, dist: { integrity: pkg.integrity, tarball: registry + '/candidate.tgz' } };
+  manifests.set('/' + pkg.name + '/latest',release);
+  return { registry, release, stop: () => new Promise((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }) };
 }
 export { makeWritable };
