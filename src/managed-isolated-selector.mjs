@@ -6,7 +6,8 @@ import path from 'node:path';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { acquirePrivateLock, assertHeldUpdateLock } from './service-update-lock.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
-import { observeManagedRecoveryGeneration } from './managed-recovery-set.mjs';
+import { managedSchemaCandidateIdentity, observeManagedRecoveryGeneration,
+  observeIsolatedSelectorGeneration } from './managed-recovery-set.mjs';
 import { inspectIsolatedSpentRecoveryReceipt } from './managed-schema-receipts.mjs';
 
 const LIMIT=32768;
@@ -110,15 +111,16 @@ function write(o,c,name,value,before){
     const found=readPrivate(dest);
     if(before===null?found!==null:!found?.equals(before))throw fail('managed_selector_state');
     renameAttempted=true;
-    if(before===null){fs.linkSync(temp,dest);fs.unlinkSync(temp);}
-    else fs.renameSync(temp,dest);
+    // The two writer locks serialize first publication as well as replacement.
+    // A two-name hard-link window could leave a valid target unreadable after SIGKILL.
+    fs.renameSync(temp,dest);
     ownedTemp=false;
     syncDir(o.controlRoot);
     c.stable();
     if(st(file(o,'commit')))throw fail('managed_selector_committed');
     if(!readPrivate(dest)?.equals(bytes)||!same(open(c,name,bytes),value))throw fail('managed_selector_publication');
     return bytes;
-  }catch(e){throw renameAttempted?fail('managed_selector_publication'):e;}
+  }catch(e){throw renameAttempted&&e?.code!=='managed_selector_committed'?fail('managed_selector_publication'):e;}
   finally{if(fd!==undefined)fs.closeSync(fd);if(ownedTemp)fs.rmSync(temp,{force:true});}
 }
 function readState(o,c){
@@ -131,13 +133,19 @@ function readState(o,c){
 const validGen=g=>g&&Object.keys(g).length===4&&ID.test(g.id??'')&&DIGEST.test(g.root??'')&&
   DIGEST.test(g.contents??'')&&Number.isSafeInteger(g.schema)&&g.schema>=90&&g.schema<=SUPPORTED_SCHEMA_VERSION;
 const validSelector=s=>s&&Object.keys(s).length===3&&ID.test(s.transaction??'')&&activeStages.has(s.slot)&&validGen(s.generation);
-function visible(o,s){
-  if(!validSelector(s))return false;
-  const actual=path.join(o.restoreParent,s.generation.id);
-  return isDirectory(st(actual))&&fs.realpathSync(actual)===actual&&sum(JSON.stringify(ancestry(actual)[0]))===s.generation.root;
-}
 const genOf=obs=>({id:obs.restoreId,root:obs.root,contents:obs.contents,schema:obs.storeSchema});
+function matchesGeneration(o,g){
+  if(!validGen(g))return false;
+  return same(genOf(observeIsolatedSelectorGeneration(o,g.id)),g);
+}
 const pointer=(transaction,slot,generation)=>({transaction,slot,generation});
+function unchanged(o,c,v){
+  const latest=readState(o,c);
+  for(const k of Object.keys(v.bytes)){
+    const from=v.bytes[k],to=latest.bytes[k];
+    if(from===null?to!==null:!to?.equals(from))throw fail('managed_selector_state');
+  }
+}
 function validJournal(j){
   if(!j||!ID.test(j.transaction??'')||!stages.has(j.phase)||!Number.isSafeInteger(j.sequence)||!validGen(j.old))return false;
   if(j.phase==='initialized')return j.sequence===1&&j.proof===null&&j.rollback===null;
@@ -148,31 +156,44 @@ function validJournal(j){
     Number.isSafeInteger(j.proof.fenceEpoch)&&j.proof.fenceEpoch>0;
 }
 
-// A startup observer is read-only, even without a process-local update lock.
-// Never infer health, an allowed writer, or a successful live rollback.
+// No selected state, authority or lock is mutated; SQLite only opens an
+// expendable inspection copy. These are fenced dispositions, never admission.
 export function inspectIsolatedManagedStartup(o) {
   let c;
+  const result=disposition=>({disposition,serviceAdmission:false});
   try{
     c=context(o);
-    const {journal:j,selector:s,commit}=readState(o,c);
-    if(!validJournal(j)||!visible(o,s)||s.transaction!==j.transaction)
-      return {disposition:'blocked',serviceAdmission:false};
+    const v=readState(o,c),{journal:j,selector:s,commit}=v;
+    if(!validJournal(j))return result('blocked');
+    const classify=disposition=>{unchanged(o,c,v);return result(disposition);};
     if(commit!==null){
-      // Future commit writers must attest the selected candidate generation
-      // and exact receipt. A prior route cannot be restored once it exists.
-      const commitShape=Object.keys(commit).length===4&&commit.transaction===j.transaction&&
-        commit.receiptDigest===j.proof?.digest&&commit.witnessHead===j.proof?.witnessHead&&
-        validGen(commit.generation)&&commit.generation.schema===SUPPORTED_SCHEMA_VERSION;
-      return {disposition:commitShape&&j.phase==='candidate-selected'&&s.slot==='candidate'&&same(s.generation,commit.generation)
-        ?'recover-forward-only':'blocked-commit-present',serviceAdmission:false};
+      // The receipt candidate is a package digest, not an image digest.
+      // The authenticated marker binds the exact observed image to that
+      // package and the current receipt/witness: do not conflate the hashes.
+      const g=commit.generation;
+      try{
+        const exact=Object.keys(commit).length===5&&j.phase==='candidate-selected'&&
+          commit.transaction===j.transaction&&commit.receiptDigest===j.proof.digest&&
+          commit.witnessHead===j.proof.witnessHead&&commit.candidatePackage===j.proof.candidate&&
+          validGen(g)&&g.schema===SUPPORTED_SCHEMA_VERSION&&
+          same(s,pointer(j.transaction,'candidate',g))&&
+          ![j.old.id,j.rollback.id].includes(g.id)&&![j.old.root,j.rollback.root].includes(g.root)&&
+          commit.candidatePackage===managedSchemaCandidateIdentity()&&matchesGeneration(o,g);
+        return classify(exact?'recover-forward-only':'blocked-commit-present');
+      }catch{return result('blocked-commit-present');}
     }
-    const old=same(s,pointer(j.transaction,'old',j.old)),rollback=j.rollback&&same(s,pointer(j.transaction,'rollback',j.rollback));
-    if(j.phase==='initialized'&&old)return {disposition:'old-retained-fenced',serviceAdmission:false};
-    if(j.phase==='prepared'&&old)return {disposition:'precommit-old-retained-fenced',serviceAdmission:false};
-    if(j.phase==='rolling-back'&&(old||rollback))return {disposition:'resume-isolated-rollback',serviceAdmission:false};
-    if(j.phase==='rolled-back'&&rollback)return {disposition:'old-restore-selected-fenced',serviceAdmission:false};
-    return {disposition:'blocked',serviceAdmission:false};
-  }catch{return {disposition:'blocked',serviceAdmission:false};}
+    const old=same(s,pointer(j.transaction,'old',j.old));
+    const rollback=j.rollback&&same(s,pointer(j.transaction,'rollback',j.rollback));
+    if(j.phase==='initialized'&&(old||s===null)&&matchesGeneration(o,j.old))
+      return classify(old?'old-retained-fenced':'resume-isolated-initialize');
+    if(!validSelector(s)||s.transaction!==j.transaction||
+       !['prepared','rolling-back','rolled-back'].includes(j.phase)||
+       !matchesGeneration(o,j.old)||!matchesGeneration(o,j.rollback))return result('blocked');
+    if(j.phase==='prepared'&&old)return classify('precommit-old-retained-fenced');
+    if(j.phase==='rolling-back'&&(old||rollback))return classify('resume-isolated-rollback');
+    if(j.phase==='rolled-back'&&rollback)return classify('old-restore-selected-fenced');
+    return result('blocked');
+  }catch{return result('blocked');}
   finally{c?.key.fill(0);}
 }
 function withOwner(o,fn){
@@ -187,11 +208,28 @@ function withOwner(o,fn){
 export function initializeIsolatedManagedSelector(o,{oldRestoreId}) {
   return withOwner(o,c=>{
     const current=readState(o,c);
-    if(current.commit||current.journal||current.selector)throw fail('managed_selector_state');
-    const old=observeManagedRecoveryGeneration(o,oldRestoreId),gen=genOf(old);
-    const j={transaction:old.bundleId,phase:'initialized',sequence:1,old:gen,rollback:null,proof:null};
-    write(o,c,'journal',j,null);
-    write(o,c,'selector',pointer(j.transaction,'old',gen),null);
+    if(current.commit)throw fail('managed_selector_committed');
+    let j=current.journal;
+    if(j){
+      if(!validJournal(j)||j.phase!=='initialized'||j.old.id!==oldRestoreId||
+         !matchesGeneration(o,j.old))throw fail('managed_selector_state');
+      const expected=pointer(j.transaction,'old',j.old);
+      if(current.selector!==null&&!same(current.selector,expected))throw fail('managed_selector_state');
+      syncDir(o.controlRoot);
+      unchanged(o,c,current);
+    }else{
+      if(current.selector!==null)throw fail('managed_selector_state');
+      const old=observeManagedRecoveryGeneration(o,oldRestoreId),gen=genOf(old);
+      j={transaction:old.bundleId,phase:'initialized',sequence:1,old:gen,rollback:null,proof:null};
+      write(o,c,'journal',j,null);
+    }
+    const expected=pointer(j.transaction,'old',j.old);
+    if(current.selector===null)write(o,c,'selector',expected,null);
+    const confirmed=readState(o,c);
+    if(confirmed.commit)throw fail('managed_selector_committed');
+    if(!same(confirmed.journal,j)||!same(confirmed.selector,expected)||!matchesGeneration(o,j.old))
+      throw fail('managed_selector_publication');
+    unchanged(o,c,confirmed);
     return {transaction:j.transaction,serviceAdmission:false};
   });
 }
@@ -203,7 +241,7 @@ export function prepareIsolatedManagedSelector(o,receiptRef) {
   return withOwner(o,c=>{
     const v=readState(o,c),prior=v.journal;
     if(v.commit)throw fail('managed_selector_committed');
-    if(!validJournal(prior)||prior.phase!=='initialized'||!same(v.selector,pointer(prior.transaction,'old',prior.old)))
+    if(!validJournal(prior)||!['initialized','prepared'].includes(prior.phase)||!same(v.selector,pointer(prior.transaction,'old',prior.old)))
       throw fail('managed_selector_state');
     const spent=spentEvidence(o,receiptRef);
     const old=genOf(observeManagedRecoveryGeneration(o,spent.old)),restored=genOf(observeManagedRecoveryGeneration(o,spent.rollback));
@@ -211,8 +249,16 @@ export function prepareIsolatedManagedSelector(o,receiptRef) {
        old.schema!==restored.schema||old.contents!==restored.contents)throw fail('managed_selector_receipt');
     const proof={receiptId:spent.receiptId,digest:spent.digest,candidate:spent.binding.candidate,witnessHead:spent.witnessHead,
       captureOrdinal:spent.captureOrdinal,fenceEpoch:spent.fenceEpoch};
-    write(o,c,'journal',{...prior,phase:'prepared',sequence:prior.sequence+1,rollback:restored,proof},v.bytes.journal);
+    const prepared=prior.phase==='prepared'?prior:{...prior,phase:'prepared',sequence:prior.sequence+1,rollback:restored,proof};
+    if(prior.phase==='prepared'){
+      if(!same(prior.rollback,restored)||!same(prior.proof,proof))throw fail('managed_selector_receipt');
+      syncDir(o.controlRoot);unchanged(o,c,v);
+    }else write(o,c,'journal',prepared,v.bytes.journal);
+    const confirmed=readState(o,c);
+    if(confirmed.commit)throw fail('managed_selector_committed');
+    if(!same(confirmed.journal,prepared)||!same(confirmed.selector,v.selector))throw fail('managed_selector_publication');
     if(!same(spentEvidence(o,receiptRef),spent))throw fail('managed_selector_receipt');
+    unchanged(o,c,confirmed);
     return {transaction:prior.transaction,candidate:proof.candidate,serviceAdmission:false};
   });
 }
@@ -225,10 +271,10 @@ export function selectIsolatedOldRecovery(o,receiptRef) {
     if(v.commit)throw fail('managed_selector_committed');
     if(!validJournal(j)||!['prepared','rolling-back','rolled-back'].includes(j.phase))throw fail('managed_selector_state');
     const old=pointer(j.transaction,'old',j.old),restored=pointer(j.transaction,'rollback',j.rollback);
-    if(!visible(o,v.selector)||!(same(v.selector,old)||same(v.selector,restored)))throw fail('managed_selector_state');
+    if(!validSelector(v.selector)||!(same(v.selector,old)||same(v.selector,restored)))throw fail('managed_selector_state');
     const spend=spentEvidence(o,receiptRef);
     if(spend.receiptId!==j.transaction||spend.digest!==j.proof.digest||spend.witnessHead!==j.proof.witnessHead||
-       !same(j.rollback,genOf(observeManagedRecoveryGeneration(o,spend.rollback))))throw fail('managed_selector_receipt');
+       !matchesGeneration(o,j.old)||!same(j.rollback,genOf(observeManagedRecoveryGeneration(o,spend.rollback))))throw fail('managed_selector_receipt');
     if(j.phase==='rolled-back'){
       if(!same(v.selector,restored))throw fail('managed_selector_state');
       return {transaction:j.transaction,selected:j.rollback.id,serviceAdmission:false};
@@ -239,11 +285,13 @@ export function selectIsolatedOldRecovery(o,receiptRef) {
       write(o,c,'journal',j,v.bytes.journal);
       v=readState(o,c);
     }
-    if(v.commit||!(same(v.selector,old)||same(v.selector,restored)))throw fail('managed_selector_committed');
+    if(v.commit)throw fail('managed_selector_committed');
+    if(!(same(v.selector,old)||same(v.selector,restored)))throw fail('managed_selector_state');
     if(!same(spentEvidence(o,receiptRef),spend))throw fail('managed_selector_receipt');
     if(same(v.selector,old))write(o,c,'selector',restored,v.bytes.selector);
     const confirmed=readState(o,c);
-    if(confirmed.commit||!same(confirmed.journal,j)||!same(confirmed.selector,restored)||!visible(o,restored))
+    if(confirmed.commit)throw fail('managed_selector_committed');
+    if(!same(confirmed.journal,j)||!same(confirmed.selector,restored)||!matchesGeneration(o,j.rollback))
       throw fail('managed_selector_publication');
     if(!same(spentEvidence(o,receiptRef),spend)||
        !same(j.rollback,genOf(observeManagedRecoveryGeneration(o,spend.rollback))))throw fail('managed_selector_receipt');

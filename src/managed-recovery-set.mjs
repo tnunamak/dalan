@@ -717,15 +717,42 @@ export function managedSchemaCandidateIdentity() {
   for(const rel of ['package.json','package-lock.json','src'])add(rel);
   return hash.digest('hex');
 }
-function recoveryFacts(generation, stageRoot, entries,shape=undefined) {
+function recoveryFacts(generation, stageRoot, entries,shape=undefined,verifyCatalog=false) {
   const subset=entries.filter(e=>e.path==='data/bridge.db'||e.path==='data/bridge.db-wal');
   space(stageRoot,subset,0,false);
   const scratch=fs.mkdtempSync(path.join(stageRoot,'.recovery-facts-'));
   try {
     for(const e of subset)copyInspectionFile(pointer(generation,e),path.join(scratch,path.basename(e.path)),e);
-    return historyState(path.join(scratch,'bridge.db'),{shape});
+    const file=path.join(scratch,'bridge.db');
+    if(verifyCatalog){
+      const db=new DatabaseSync(file,{readOnly:true});
+      try{checkIntegrity(db);checkStoreSchema(db);}
+      finally{db.close();}
+    }
+    return historyState(file,{shape});
   } finally{fs.rmSync(scratch,{recursive:true,force:true});}
 }
+// Bare observation, not receipt validation or allocation authority. Unlike the
+// spent-receipt path, this can run after process death; the selector must compare
+// it to independently authenticated records. SQLite never opens the original.
+export function observeIsolatedSelectorGeneration({restoreParent,inspectionParent},restoreId) {
+  try {
+    if(!ID.test(restoreId??''))throw fail('recovery_set_invalid');
+    const original=roots(restoreParent,inspectionParent);
+    const generation=path.join(restoreParent,restoreId);
+    if(!privateDir(stat(generation))||fs.realpathSync(generation)!==generation)throw fail('recovery_set_invalid');
+    const chain=ancestry(generation);
+    if(!sameInventory(chain.slice(1),original[0])||original.some(c=>c.includes(chain[0])))
+      throw fail('recovery_set_roots');
+    assertNoRestoredStoreLocks(generation);
+    const entries=inventory(generation), facts=recoveryFacts(generation,inspectionParent,entries,undefined,true);
+    if(!sameInventory(roots(restoreParent,inspectionParent),original)||
+       !sameInventory(ancestry(generation),chain)||!sameInventory(inventory(generation),entries))
+      throw fail('recovery_set_stale');
+    return {restoreId,root:hash(JSON.stringify(chain[0])),contents:hash(JSON.stringify(entries)),storeSchema:facts.schema};
+  }catch(error){throw errorFor(error);}
+}
+
 function observeForReceipt(options,id) {
   if(!ID.test(id??''))throw fail('recovery_set_invalid');
   const {home,lock,custody,restoreParent,inspectionParent,source,ownerKeyFile}=options;

@@ -5,10 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { fixture, hash, privateDir, privateFile } from './managed-recovery-fixture.mjs';
 import { historyState, homeIdOf, writeWitness } from '../src/restore-witness.mjs';
-import { managedSchemaCandidateIdentity, observeManagedRecoveryGeneration, sealManagedRecoverySet,
-  restoreManagedRecoverySet } from '../src/managed-recovery-set.mjs';
+import { managedSchemaCandidateIdentity, observeManagedRecoveryGeneration, observeIsolatedSelectorGeneration,
+  sealManagedRecoverySet, restoreManagedRecoverySet } from '../src/managed-recovery-set.mjs';
 import { signManagedRestoreProof, signManagedRehearsalProof, signIsolatedManagedFenceEpoch,
   provisionIsolatedRecoveryProofLedger, issueManagedRecoveryReceipt, spendIsolatedManagedRecoveryReceipt,
   inspectIsolatedSpentRecoveryReceipt } from '../src/managed-schema-receipts.mjs';
@@ -114,27 +115,151 @@ register('preparation and rollback refuse a partial or displaced recovery genera
   fs.renameSync(restore,path.join(o.restoreParent,'displaced'));
   assert.throws(()=>selectIsolatedOldRecovery(o,receipt),{code:'managed_selector_receipt'});
   assert.equal(readBody(at(o,'selector.json')).generation.id,one);
-  expected(o,'precommit-old-retained-fenced');
+  expected(o,'blocked');
 });
 
-register('forward-only recovery is a fenced classification; damaged journal, torn selector or displaced candidate never open admission',t=>{
-  const {o,receipt}=build(t,{prepare:true});
-  // A future-format signed commit is a synthetic startup fixture, not a commit
-  // writer in this slice. It allows testing the observer's no-rollback branch.
-  const j=readBody(at(o,'transition.json'));
-  const candidate={...j.rollback,schema:92};
+const candidateId='7'.repeat(32);
+const oldLookalike='8'.repeat(32);
+function knownObservation(o,id){
+  const r=observeIsolatedSelectorGeneration(o,id);
+  return {id:r.restoreId,root:r.root,contents:r.contents,schema:r.storeSchema};
+}
+function migrateTestCandidate(o){
+  const old=path.join(o.restoreParent,one),dest=path.join(o.restoreParent,candidateId);
+  // Let the actual Store migrate a second fixture copy. Keep its runtime locks,
+  // migration witness and backups out of the immutable candidate image.
+  const scratch=path.join(o.rehearsalParent,'selector-candidate-migration');
+  fs.cpSync(old,scratch,{recursive:true,errorOnExist:true,force:false});
+  const file=path.join(scratch,'data','bridge.db'), witnessDir=path.join(scratch,'migration-witness');
+  privateDir(witnessDir);
+  const store=new Store(file,{now:()=>1734000000000,existingDatabaseOnly:true,
+    upgradeSnapshot:{configDir:path.join(scratch,'config'),witnessDir}});
+  try{
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,SUPPORTED_SCHEMA_VERSION);
+    const checkpoint=store.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    assert.equal(checkpoint.busy,0);
+    assert.ok(store.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get('historical-wal'));
+  }finally{store.db.close();}
+  fs.cpSync(old,dest,{recursive:true,errorOnExist:true,force:false});
+  const finalDb=path.join(dest,'data','bridge.db');
+  fs.copyFileSync(file,finalDb);
+  fs.rmSync(finalDb+'-wal',{force:true});
+  const g=knownObservation(o,candidateId);
+  assert.equal(g.schema,SUPPORTED_SCHEMA_VERSION);
+  return g;
+}
+function plantCommit(o,j,candidate,changes={}){
   signedSelectorFixture(o,'journal',{...j,phase:'candidate-selected',sequence:3});
   signedSelectorFixture(o,'selector',{transaction:j.transaction,slot:'candidate',generation:candidate});
-  signedSelectorFixture(o,'commit',{transaction:j.transaction,receiptDigest:j.proof.digest,witnessHead:j.proof.witnessHead,generation:candidate});
-  fs.appendFileSync(path.join(o.restoreParent,two,'state','requests.jsonl'),'{"fixture":"postcommit write"}\n');
+  signedSelectorFixture(o,'commit',{transaction:j.transaction,receiptDigest:j.proof.digest,witnessHead:j.proof.witnessHead,
+    generation:candidate,candidatePackage:j.proof.candidate,...changes});
+}
+
+register('a real migrated candidate is forward-only; wrong package, damaged or displaced pointer and journal stay fenced',t=>{
+  const {o,receipt}=build(t,{prepare:true});
+  const j=readBody(at(o,'transition.json')),candidate=migrateTestCandidate(o);
+  assert.ok(![j.old.id,j.rollback.id].includes(candidate.id));
+  assert.ok(![j.old.root,j.rollback.root].includes(candidate.root));
+  plantCommit(o,j,candidate);
   expected(o,'recover-forward-only');
   assert.throws(()=>selectIsolatedOldRecovery(o,receipt),{code:'managed_selector_committed'});
+  plantCommit(o,j,candidate,{candidatePackage:'0'.repeat(64)});
+  expected(o,'blocked-commit-present');
+  const foreign={...j,proof:{...j.proof,candidate:'0'.repeat(64)}};
+  plantCommit(o,foreign,candidate);
+  expected(o,'blocked-commit-present');
+  plantCommit(o,j,candidate);
   signedSelectorFixture(o,'selector',{transaction:j.transaction,slot:'old',generation:j.old});
   expected(o,'blocked-commit-present');
   fs.writeFileSync(at(o,'selector.json'),'{partial');
   expected(o,'blocked');
-  signedSelectorFixture(o,'selector',{transaction:j.transaction,slot:'candidate',generation:candidate});
+  plantCommit(o,j,candidate);
+  const original=path.join(o.restoreParent,candidateId),moved=path.join(o.restoreParent,'displaced');
+  fs.renameSync(original,moved);
+  expected(o,'blocked-commit-present');
+  fs.renameSync(moved,original);
   fs.writeFileSync(at(o,'transition.json'),'corrupt');
+  expected(o,'blocked');
+});
+
+for(const [label,allocation] of [['rollback','rollback'],['old','old']]){
+  register('a signed commit cannot relabel the '+label+' allocation schema 92',t=>{
+    const {o}=build(t,{prepare:true});
+    const j=readBody(at(o,'transition.json'));
+    plantCommit(o,j,{...j[allocation],schema:SUPPORTED_SCHEMA_VERSION});
+    expected(o,'blocked-commit-present');
+  });
+}
+register('distinct image with actual Store user_version 90 cannot be a candidate',t=>{
+  const {o}=build(t,{prepare:true});
+  const j=readBody(at(o,'transition.json'));
+  fs.cpSync(path.join(o.restoreParent,one),path.join(o.restoreParent,oldLookalike),{recursive:true,errorOnExist:true,force:false});
+  const observed=knownObservation(o,oldLookalike);
+  assert.equal(observed.schema,90);
+  assert.ok(![j.old.root,j.rollback.root].includes(observed.root));
+  // The identity, extent contents and package binding are all accurate; only
+  // the asserted Store schema disagrees with its actual WAL-visible value.
+  plantCommit(o,j,{...observed,schema:SUPPORTED_SCHEMA_VERSION});
+  expected(o,'blocked-commit-present');
+});
+register('altered body at the same candidate root refuses the signed commit',t=>{
+  const {o}=build(t,{prepare:true});
+  const j=readBody(at(o,'transition.json')),candidate=migrateTestCandidate(o);
+  plantCommit(o,j,candidate);
+  expected(o,'recover-forward-only');
+  fs.appendFileSync(path.join(o.restoreParent,candidateId,'state','requests.jsonl'),'{"fixture":"changed bytes"}\n');
+  expected(o,'blocked-commit-present');
+});
+register('initialized, prepared and selected rollback classifications reject changed image bytes',t=>{
+  const {o,receipt}=build(t);
+  initializeIsolatedManagedSelector(o,{oldRestoreId:one});
+  const old=path.join(o.restoreParent,one,'state','requests.jsonl'), rollback=path.join(o.restoreParent,two,'state','requests.jsonl');
+  const oldBytes=fs.readFileSync(old),rollbackBytes=fs.readFileSync(rollback);
+  fs.appendFileSync(old,'changed');
+  expected(o,'blocked');
+  fs.writeFileSync(old,oldBytes);
+  spendIsolatedManagedRecoveryReceipt(o,receipt);
+  prepareIsolatedManagedSelector(o,receipt);
+  assert.deepEqual(prepareIsolatedManagedSelector(o,receipt),{transaction:receipt.receiptId,
+    candidate:managedSchemaCandidateIdentity(),serviceAdmission:false});
+  fs.appendFileSync(rollback,'changed');
+  expected(o,'blocked');
+  fs.writeFileSync(rollback,rollbackBytes);
+  selectIsolatedOldRecovery(o,receipt);
+  expected(o,'old-restore-selected-fenced');
+  fs.appendFileSync(rollback,'changed');
+  expected(o,'blocked');
+});
+register('journal-only initialization is resumable with exact old evidence under the held lock',t=>{
+  const {o}=build(t);
+  const rename=fs.renameSync;
+  const cut=t.mock.method(fs,'renameSync',(from,to)=>{
+    if(to===at(o,'selector.json'))throw new Error('simulated interruption');
+    return rename(from,to);
+  });
+  assert.throws(()=>initializeIsolatedManagedSelector(o,{oldRestoreId:one}),{code:'managed_selector_publication'});
+  cut.mock.restore();
+  assert.equal(fs.existsSync(at(o,'selector.json')),false);
+  expected(o,'resume-isolated-initialize');
+  assert.throws(()=>initializeIsolatedManagedSelector(o,{oldRestoreId:two}),{code:'managed_selector_state'});
+  const f=path.join(o.restoreParent,one,'state','requests.jsonl'),bytes=fs.readFileSync(f);
+  fs.appendFileSync(f,'corrupt');
+  expected(o,'blocked');
+  assert.throws(()=>initializeIsolatedManagedSelector(o,{oldRestoreId:one}),{code:'managed_selector_state'});
+  fs.writeFileSync(f,bytes);
+  const done=initializeIsolatedManagedSelector(o,{oldRestoreId:one});
+  assert.deepEqual(initializeIsolatedManagedSelector(o,{oldRestoreId:one}),done);
+  expected(o,'old-retained-fenced');
+});
+register('placement racing a commit preserves the committed refusal code',t=>{
+  const {o,receipt}=build(t,{prepare:true});
+  const rename=fs.renameSync;
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    const moved=rename(from,to);
+    if(to===at(o,'selector.json'))privateFile(at(o,'commit.json'),'commit presence fences rollback');
+    return moved;
+  });
+  assert.throws(()=>selectIsolatedOldRecovery(o,receipt),{code:'managed_selector_committed'});
   expected(o,'blocked');
 });
 
@@ -192,6 +317,7 @@ for(const [cut,disposition,selected] of [
     assert.equal(found.length,1);
     const physical=fs.realpathSync(path.join(dir,found[0]));
     const o=JSON.parse(fs.readFileSync(path.join(physical,'controlRoot','fixture-roots.json'),'utf8'));
+    useFixtureFilesystem(t,physical);
     expected(o,disposition);
     assert.equal(readBody(at(o,'selector.json')).generation.id,selected);
     assert.equal(fs.existsSync(at(o,'commit.json')),false);
@@ -211,3 +337,61 @@ register('new independent facts after rollback selector placement prevent confir
   assert.equal(readBody(at(o,'selector.json')).generation.id,two);
   expected(o,'resume-isolated-rollback');
 });
+
+function useFixtureFilesystem(t,base){
+  const statfs=fs.statfsSync;
+  t.mock.method(fs,'statfsSync',(file,options)=>{
+    const v=statfs(file,options);
+    return !options?.bigint&&(file===base||file.startsWith(base+path.sep))?{...v,type:0xef53}:v;
+  });
+}
+export function killInitializationOrPreparation(stage,cut){
+  const t={after:()=>{},mock:{method(obj,key,fn){obj[key]=fn;}}};
+  const {o,receipt}=build(t);
+  if(stage==='prepare'){
+    initializeIsolatedManagedSelector(o,{oldRestoreId:one});
+    spendIsolatedManagedRecoveryReceipt(o,receipt);
+  }
+  privateFile(at(o,'fixture-roots.json'),JSON.stringify(Object.fromEntries(paths.map(name=>[name,o[name]]))));
+  const rename=fs.renameSync;
+  fs.renameSync=(from,to)=>{
+    const name=path.basename(to);
+    if(cut==='before-'+name)process.kill(process.pid,'SIGKILL');
+    const moved=rename(from,to);
+    if(cut==='after-'+name)process.kill(process.pid,'SIGKILL');
+    return moved;
+  };
+  if(stage==='initialize')initializeIsolatedManagedSelector(o,{oldRestoreId:one});
+  else prepareIsolatedManagedSelector(o,receipt);
+  if(cut==='after-readback')process.kill(process.pid,'SIGKILL');
+}
+for(const [stage,cut,disposition,hasPointer] of [
+  ['initialize','before-transition.json','blocked',false],
+  ['initialize','after-transition.json','resume-isolated-initialize',false],
+  ['initialize','before-selector.json','resume-isolated-initialize',false],
+  ['initialize','after-selector.json','old-retained-fenced',true],
+  ['initialize','after-readback','old-retained-fenced',true],
+  ['prepare','before-transition.json','old-retained-fenced',true],
+  ['prepare','after-transition.json','precommit-old-retained-fenced',true],
+  ['prepare','after-readback','precommit-old-retained-fenced',true],
+]){
+  register('SIGKILL '+stage+' '+cut+' reopens only the exact isolated classification',t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'selector-stage-kill-'));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const source='const {killInitializationOrPreparation}=await import('+JSON.stringify(import.meta.url)+
+      ');killInitializationOrPreparation('+JSON.stringify(stage)+','+JSON.stringify(cut)+');process.exitCode=22;';
+    const child=spawnSync(process.execPath,['--input-type=module','-e',source],{
+      timeout:45_000,encoding:'utf8',env:{...process.env,TMPDIR:dir,DALAN_SELECTOR_TEST_CHILD:'1'},
+    });
+    assert.equal(child.signal,'SIGKILL',String(child.stderr).replaceAll(dir,'[private]'));
+    const named=fs.readdirSync(dir).filter(name=>name.startsWith('dalan-recovery-set-'));
+    assert.equal(named.length,1);
+    const physical=fs.realpathSync(path.join(dir,named[0]));
+    const o=JSON.parse(fs.readFileSync(path.join(physical,'controlRoot','fixture-roots.json'),'utf8'));
+    useFixtureFilesystem(t,physical);
+    expected(o,disposition);
+    assert.equal(fs.existsSync(at(o,'selector.json')),hasPointer);
+    if(hasPointer)assert.equal(readBody(at(o,'selector.json')).generation.id,one);
+    assert.equal(fs.existsSync(at(o,'commit.json')),false);
+  });
+}
