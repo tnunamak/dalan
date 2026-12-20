@@ -7,6 +7,8 @@ import { backupKeep, makeManagedBackup } from './db-backup-retention.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { unitName } from './service.mjs';
 import { witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
+import { acquireUpdateLock } from './service-update-lock.mjs';
+import { assertManagedSchemaUnfenced } from './managed-schema-fence.mjs';
 
 const usage = {
   backup: 'usage: dalan backup [--out FILE] [--keep N] [--json]',
@@ -33,7 +35,16 @@ export function serviceCommands(bridgeHome, realHome = os.userInfo().homedir) {
 }
 
 // Returns { result, plain }: plain text for people, an object for --json.
-export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = null }) {
+export function dbBackupCommand(command, args, options) {
+  assertManagedSchemaUnfenced(options.bridgeHome);
+  if (command==='restore'&&args.includes('--list')) return dbBackupWhileUnfenced(command,args,options);
+  // Witness selection and preparation can write before the final Store operation.
+  const release=acquireUpdateLock(options.bridgeHome);
+  try { return dbBackupWhileUnfenced(command,args,options); }
+  finally { release(); }
+}
+
+function dbBackupWhileUnfenced(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = null }) {
   if (command === 'backup') {
     const opts = parse('backup', args, { flags: ['--json'], values: ['--out','--keep'] });
     if (opts.positional.length||opts.values['--keep']!==undefined&&opts.values['--out']!==undefined) throw new Error(usage.backup);

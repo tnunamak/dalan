@@ -1,11 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { assertManagedSchemaUnfenced } from './managed-schema-fence.mjs';
 
 // Keep the inode: deleting a lock file would let a new caller lock a different file.
 // SQLite's exclusive lock is released by the kernel even if the updater is killed.
 export function acquireUpdateLock(home) {
-  return acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running');
+  assertManagedSchemaUnfenced(home);
+  const release = acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running');
+  try { assertManagedSchemaUnfenced(home); }
+  catch (error) { release(); throw error; }
+  return release;
 }
 
 export function acquirePrivateLock(file, busyMessage) {

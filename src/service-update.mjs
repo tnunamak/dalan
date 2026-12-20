@@ -17,6 +17,7 @@ import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
+import { assertManagedSchemaUnfenced, managedSchemaFenceActive, managedSchemaHoldError, requireManagedSchemaHostBoundary } from './managed-schema-fence.mjs';
 import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, CONFIG_MIGRATIONS, compareVersions } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
@@ -896,6 +897,10 @@ function restoreFromJournal(home, tx, { automatic = false } = {}) {
 // Run at service start (managed pre-start): finish filesystem recovery without touching systemd.
 export function recoverService({ home, automatic = false }) {
   home = resolveHome(home);
+  if (managedSchemaFenceActive(home)) {
+    const reason=managedSchemaHoldError();
+    return {outcome:'held',code:reason.code,message:reason.message};
+  }
   const journalFile = path.join(home, 'update-transaction.json');
   if(!present(journalFile)&&!present(path.join(home,'update-backup')))return {outcome:'nothing_pending'};
   let release;
@@ -1137,6 +1142,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   if (check && rehearsalTimeoutSeconds !== undefined) fail('--check cannot be used with --rehearsal-timeout-seconds');
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
+  assertManagedSchemaUnfenced(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
   const probe = seams.probeService ?? defaultProbe, candidateProbe = seams.probeCandidate ?? defaultCandidate;
   const control = seams.controlService ?? defaultControl, pruneVersions = seams.pruneVersions ?? prune;
@@ -1274,6 +1280,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
       catch(error) { throw Object.assign(error,{updateOutcome:error.code,detail:error.message}); }
     };
     const recoverySchema=verifyUpgradeCustody();
+    // Keep the custody gate first, including its exact refusal on current releases.
+    if (rehearsal?.schema_from!==undefined&&rehearsal.schema_to!==rehearsal.schema_from) {
+      try { requireManagedSchemaHostBoundary(); }
+      catch(error) { throw Object.assign(error,{updateOutcome:error.code,detail:error.message}); }
+    }
     phase = 'verify_compatibility';
     const configRoot=defaultPath(home,'.config/dot-bridge');
     const storedIssuerPresent=fs.existsSync(path.join(configRoot,'as-jwks.json'));

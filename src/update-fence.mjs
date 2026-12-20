@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { assertManagedSchemaUnfenced } from './managed-schema-fence.mjs';
 
 // While an update is in flight its journal names the one release allowed to serve. A server of any other release
 // refuses to start, so a crash or a stray restart cannot bring up the wrong package against the update's database.
@@ -8,6 +9,7 @@ import path from 'node:path';
 // before the fence existed) is tolerated, so an update from such a release can still start the new one.
 const PHASES = new Set(['prepared', 'switched', 'committed', 'forward_retaining']);
 export function checkUpdateFence({ home, version }) {
+  assertManagedSchemaUnfenced(home);
   let tx;
   try { tx = JSON.parse(fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8')); }
   catch (error) { if (error?.code === 'ENOENT') return; throw new Error('update_fence_unreadable: run dalan service recover'); }

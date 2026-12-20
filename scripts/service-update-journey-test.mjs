@@ -116,7 +116,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     return candidate;
   }
   try {
-    await installService(installOptions, { env, platform: 'linux', repo, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
+    await installService(installOptions, { env, platform: 'linux', node: process.execPath, repo, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
     assert.deepEqual(approvals, reviewed, 'the initial allocation consumes the reviewed digest');
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
@@ -175,7 +175,10 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       latestRelease: async () => release(candidateVersion), installRelease: async () => candidate,
       probeCandidate: async (...args) => {
         let diagnostic = '';
-        try { return await probeCandidate(...args, { spawn: (command, argv, options) => {
+        try { return await probeCandidate(...args, {
+          scratchBase: root,
+          serviceEnvironment: () => ({ DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1' }),
+          spawn: (command, argv, options) => {
           const process = spawn(command, argv, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
           process.stderr.on('data', data => { diagnostic = (diagnostic + data).slice(-3000); });
           return process;

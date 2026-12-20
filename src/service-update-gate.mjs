@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireUpdateLock } from './service-update-lock.mjs';
+import { managedSchemaFenceActive } from './managed-schema-fence.mjs';
 
 const JOURNAL = 'update-transaction.json';
 const ATTEMPT = 'recovery-attempt';
@@ -26,6 +27,7 @@ const real = dir => { try { return fs.realpathSync(dir); } catch { return path.r
 // KeepAlive) starts it again, and the start runs `dalan service recover` first, under the lock. Only journals eligible for
 // recovery trigger this handoff; the managed pre-start stops without retry if recovery cannot reconcile a journal.
 export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRecovery, now = Date.now } = {}) {
+  if (managedSchemaFenceActive(home)) return true;
   let text;
   try { text = fs.readFileSync(path.join(home, JOURNAL), 'utf8'); }
   catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? false : true; }

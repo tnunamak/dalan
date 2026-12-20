@@ -52,6 +52,7 @@ import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import {fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv, t3DeliveryDryRun} from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
+import { managedSchemaFenceActive } from './managed-schema-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
@@ -338,8 +339,11 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
   process.exit(1);
 }
 let restartPhase='open';
-const quiescing=()=>restartPhase!=='open';
-const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
+// An already-running process cannot reopen just because a record disappeared.
+let schemaHoldLatched=false;
+const schemaHeld=()=>schemaHoldLatched ||= managedSchemaFenceActive(home);
+const quiescing=()=>schemaHeld()||restartPhase!=='open';
+const sealing=()=>schemaHeld()||restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
 bridgeDb=checkPrivateBridgeDb(dataDir); // no create: provisionEmptyBridgeDatabase owns first-start creation
 const bridgeWitness=witnessRootFor(home,{adopt:true});
@@ -3115,7 +3119,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
-    if(updateWindowOpen()) return refuseDuringUpdate(res);
+    if(schemaHeld()||updateWindowOpen()) return refuseDuringUpdate(res);
     if(sealing()&&req.url!==publicPath)return json(res,503,quiesceProblem());
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
     // Both authentication modes serve only the configured public Host, including discovery and verifier routes.
@@ -3294,7 +3298,7 @@ const adminServer=http.createServer(async(req,res)=>{
 
     // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
     const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
-    if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
+    if((schemaHeld()||updateWindowOpen())&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
     const quiesceControl=url.pathname==='/quiesce'&&['GET','POST'].includes(req.method);
     const serviceCheck=url.pathname==='/service-check'&&req.method==='GET';
     const metricsRead=url.pathname==='/metrics'&&req.method==='GET';
@@ -4941,6 +4945,7 @@ function sweepRetention() {
 const questionReminderMs=questionReminderInterval(process.env.DALAN_QUESTION_REMINDER_MINUTES);
 let nextQuestionReminderSweep=-Infinity;
 function maintain() {
+  if(schemaHeld())return;
   // The drain grants no new right, so it keeps running while the bridge seals (v3:333); once sealed the database is
   // read-only for the restart snapshot, and the drain resumes after the restart.
   if(restartPhase!=='sealed') {
@@ -5043,7 +5048,8 @@ const watchQueuedPrReviews=createQueuedPrReviewWatch(store,{
 setInterval(()=>void watchQueuedPrReviews().catch(error=>log({kind:'queued_pr_review_watch_failed',reason:error.message})),
   QUEUED_PR_REVIEW_INTERVAL_MS).unref();
 setInterval(maintain,500).unref(); maintain();
-setInterval(runDrain,500).unref(); runDrain();
+const drainUnheld=()=>{ if(!schemaHeld())runDrain(); };
+setInterval(drainUnheld,500).unref(); drainUnheld();
 // The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.
 setInterval(()=>void releaseFollowups(),500).unref();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
@@ -5096,7 +5102,7 @@ setInterval(()=>{
   } catch(error) { log({kind:'claim_offer_alert_error',error_class:'attention_unconfirmed'}); }
 },60000).unref();
 }
-const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };
+const startWhenWindowCloses=()=>{ if(schemaHeld())return; if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };
 startWhenWindowCloses();
 void recoveryPoint.attempt();
 

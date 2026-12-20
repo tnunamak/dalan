@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { defaultPath } from './paths.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
+import { assertManagedSchemaUnfenced } from './managed-schema-fence.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { setUpdateAgent } from './service-launchd.mjs';
 
@@ -46,6 +47,7 @@ export async function setAutoUpdate({ home, enabled }, seams = {}) {
   if (!['linux', 'darwin'].includes(platform)) throw new Error('automatic service updates need Linux with a systemd user manager or macOS with launchd');
   if (typeof enabled !== 'boolean') throw new Error('auto-update requires on or off');
   home = path.resolve(home);
+  assertManagedSchemaUnfenced(home);
   if (fs.realpathSync(home) !== home) throw new Error('service home must not use a symlink');
   // `updateLockHeld`: the caller (uninstall) already holds this home's update lock for its whole run; taking it again would find it busy.
   const releaseLock = seams.updateLockHeld ? () => {} : acquireUpdateLock(home);

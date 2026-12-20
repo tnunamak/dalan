@@ -22,7 +22,8 @@ import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
-import { acquirePrivateLock } from './service-update-lock.mjs';
+import { acquirePrivateLock, acquireUpdateLock } from './service-update-lock.mjs';
+import { assertManagedSchemaUnfenced } from './managed-schema-fence.mjs';
 import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
@@ -556,6 +557,7 @@ function assertGozarStatePath(env) {
 export async function installService(o, seams = {}) {
   const env = seams.env ?? process.env;
   if (!path.isAbsolute(o.home) || !SAFE_PATH.test(o.home)) fail('--home must be an absolute service-safe path');
+  assertManagedSchemaUnfenced(o.home);
   return o.writeUnitsOnly ? installServiceLocked(o, seams) : withRouteInstallLock(env, o.home, () => installServiceLocked(o, seams));
 }
 
@@ -567,6 +569,7 @@ export function serviceUsesRouteProvider({external,gozar,previous,pending}) {
 }
 
 async function installServiceLocked(o, seams) {
+  assertManagedSchemaUnfenced(o.home);
   const env = seams.env ?? process.env;
   const platform = seams.platform ?? process.platform;
   if (!['linux', 'darwin'].includes(platform)) fail('dalan service install needs Linux with a systemd user manager or macOS with launchd');
@@ -882,6 +885,7 @@ async function installServiceLocked(o, seams) {
 export async function uninstallService({ home, confirmRouteStop, revoke = [] }, seams = {}) {
   const env = seams.env ?? process.env;
   home = path.resolve(home);
+  assertManagedSchemaUnfenced(home);
   for (const kind of revoke) if (!REVOKE_KINDS.includes(kind)) fail(`--revoke takes workers or requesters, not ${JSON.stringify(kind)}`);
   return withRouteInstallLock(env, home, async () => {
     // Never stop units or move the home out from under an update: hold the
@@ -889,7 +893,7 @@ export async function uninstallService({ home, confirmRouteStop, revoke = [] }, 
     // journal is pending so its recovery path stays in place.
     let releaseUpdateLock;
     if (readReceipt(home)) {
-      releaseUpdateLock = acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running');
+      releaseUpdateLock = acquireUpdateLock(home);
       if (fs.existsSync(path.join(home, 'update-transaction.json'))) {
         releaseUpdateLock();
         fail('a service update is pending recovery for this home; run dalan service recover before uninstalling');
@@ -1116,6 +1120,7 @@ export async function serviceMain(argv, seams = {}) {
     if(parsed._.length || typeof home!=='string' || !path.isAbsolute(home) || !SAFE_PATH.test(home))
       fail('Use dalan service install --home ABSOLUTE_PATH --repair-restored-home --confirm-same-home');
     if(!parsed['--confirm-same-home'])fail('Confirm this is the original stopped home by passing --confirm-same-home.');
+    assertManagedSchemaUnfenced(home);
     const result=rebindStoppedLegacyRollback(home,defaultPath(home,'.config/dot-bridge'),defaultPath(home,'.local/share/dot-bridge'));
     (seams.out??console.log)('Restored home binding repaired. The service was not started and its release, keys and routes were not changed.');
     return result;

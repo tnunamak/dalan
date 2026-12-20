@@ -2,6 +2,10 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## Unreleased
+
+- Backup and restore now ask you to retry if an update is already using the same service. A managed schema change still requires verified recovery and a qualified host; no new upgrade path is enabled.
+
 ## 0.9.94
 
 T3 requesters can send new work again. 0.9.93 refused every new job whose result goes back to a T3 thread, because it shipped a T3 adapter that differs from the one its T3 routes were checked with. If you run 0.9.93, update to 0.9.94; if you run 0.9.92, you can update straight to 0.9.94 and everything in the 0.9.93 notes below applies.
