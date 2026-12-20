@@ -6,6 +6,9 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
+import { AsStore } from '../src/as-store.mjs';
+import { readSnapshotBytes, sealSnapshotBytes, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { writeManagedSchemaHoldUnderLock } from '../src/managed-schema-fence.mjs';
 import { recoveryStageBudget, restoreManagedRecoverySet, sealManagedRecoverySet } from '../src/managed-recovery-set.mjs';
@@ -33,7 +36,7 @@ function fixture(t,{body=Buffer.from('retained fixture body'),fenced=true}={}){
     if(!options?.bigint&&(file===base||file.startsWith(base+path.sep)))return {...v,type:0xef53};
     return v;
   });
-  const dirs=Object.fromEntries(['home','source','custody','restoreParent','independent'].map(n=>[n,path.join(base,n)]));
+  const dirs=Object.fromEntries(['home','source','custody','restoreParent','independent','inspectionParent'].map(n=>[n,path.join(base,n)]));
   for(const d of Object.values(dirs))privateDir(d);
   const {home,source,independent}=dirs;
   for(const d of ['data','config','state','artifacts','data/receipts','data/artifact-index','data/bridge.db.secrets'])privateDir(path.join(source,d));
@@ -51,12 +54,21 @@ function fixture(t,{body=Buffer.from('retained fixture body'),fenced=true}={}){
   privateFile(path.join(source,'data/artifact-index','artifact.json'),'{"association":"art_fixtureone"}');
   const artifact=path.join(source,'artifacts','art_fixtureone');
   privateFile(artifact,body);
-  const db=sql(path.join(source,'data','bridge.db'),"PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=90; CREATE TABLE jobs(id TEXT, body BLOB); CREATE TABLE artifacts(path TEXT, size INTEGER, sha256 TEXT, sealed INTEGER);");
-  // Keep committed WAL frames present, then leave source idle for the capture.
-  db.prepare('INSERT INTO jobs VALUES(?,zeroblob(?))').run('historical-wal',2*1024*1024);
+  const template=new Store(':memory:',{now:()=>0});
+  const jobDdl=template.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='assignments'").get().sql;
+  assert.equal(template.db.prepare('PRAGMA user_version').get().user_version,SUPPORTED_SCHEMA_VERSION);
+  template.db.close();
+  const db=sql(path.join(source,'data','bridge.db'),"PRAGMA foreign_keys=OFF; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; "+jobDdl+"; CREATE TABLE artifacts(path TEXT, size INTEGER, sha256 TEXT, sealed INTEGER);");
+  // Write the historical exact schema and committed rows in WAL. Checking
+  // only the main database header would miss the real version and payload.
+  db.exec('PRAGMA user_version=90');
+  db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at) VALUES(?,?,?,?,?,?,?)')
+    .run('historical-wal','x'.repeat(2*1024*1024),'fixture-hash','fixture-thread','fixture-env','queued','fixture-date');
   db.prepare('INSERT INTO artifacts VALUES(?,?,?,1)').run(artifact,body.length,hash(body));
   t.after(()=>db.close());
-  sql(path.join(source,'config','as.sqlite'),"CREATE TABLE oidc(model TEXT,id TEXT,payload TEXT,grant_id TEXT); CREATE TABLE connections(connection_id TEXT,grant_id TEXT,worker TEXT,client_id TEXT); CREATE TABLE as_storage_meta(id INTEGER,state TEXT,verifier TEXT); INSERT INTO connections VALUES('fixture-issuer-v1','fixture-grant','fixture-worker','fixture-client');").close();
+  const as=new AsStore(path.join(source,'config','as.sqlite'),{now:()=>1734000000000});
+  as.upsert('Grant','fixture-grant',{fixture:'issuer-v1'},3600);
+  as.db.close();
   sql(path.join(source,'data','delivery-acks.db'),"CREATE TABLE acknowledgments(event_id TEXT,binding_sha256 TEXT,body_sha256 TEXT,acknowledged_at TEXT); INSERT INTO acknowledgments VALUES('fixture-positive-ack','binding','body','time');").close();
   sql(path.join(source,'data','notify-sent.db'),"CREATE TABLE sent(key_sha256 TEXT,result_json TEXT,state TEXT,sent_at INTEGER); INSERT INTO sent VALUES('notice','{}','delivered',1);").close();
   const journal=Buffer.from('{"fixture":"worker audit"}\n');
@@ -99,20 +111,21 @@ test('sealed WAL, issuer, protected ACK, receipts, index and body survive isolat
   const verifiedDomains=['store','authorization','delivery_acknowledgments','notification_ledger',
     'workers_audit_checkpoint_and_log','requests_journal_bytes','receipts_directory_bytes','artifact_index_directory_bytes',
     'retained_artifact_associations_and_bytes','isolated_configuration_and_separate_opening_key'];
-  assert.deepEqual(restore(x,s),{bundleId:identifier,restoreId:rid,manifestDigest:s.manifestDigest,verifiedDomains});
-  assert.deepEqual(restore(x,s,{restoreId:'e'.repeat(32)}),{bundleId:identifier,restoreId:'e'.repeat(32),manifestDigest:s.manifestDigest,verifiedDomains});
+  assert.deepEqual(restore(x,s),{bundleId:identifier,restoreId:rid,manifestDigest:s.manifestDigest,storeSchema:90,verifiedDomains});
+  assert.deepEqual(restore(x,s,{restoreId:'e'.repeat(32)}),{bundleId:identifier,restoreId:'e'.repeat(32),manifestDigest:s.manifestDigest,storeSchema:90,verifiedDomains});
+  assert.deepEqual(tree(x.opts.inspectionParent),[]);
   const out=path.join(restoreParent,rid);
   assert.deepEqual(tree(home),before);
   assert.deepEqual(fs.readFileSync(path.join(out,'data','bridge.db-wal')),fs.readFileSync(path.join(source,'data','bridge.db-wal')));
   assert.equal(fs.existsSync(path.join(out,'data','bridge.db-shm')),false);
   const store=new DatabaseSync(path.join(out,'data','bridge.db'),{readOnly:true});
-  try {assert.equal(store.prepare('SELECT length(body) AS count FROM jobs WHERE id=?').get('historical-wal').count,2*1024*1024);}
+  try {assert.equal(store.prepare('SELECT length(payload) AS count FROM assignments WHERE request_id=?').get('historical-wal').count,2*1024*1024);}
   finally{store.close();}
   assert.deepEqual(fs.readFileSync(path.join(out,'artifacts','art_fixtureone')),fs.readFileSync(x.artifact));
   assert.deepEqual(fs.readFileSync(path.join(out,'data/receipts/receipt.json')),fs.readFileSync(path.join(source,'data/receipts/receipt.json')));
   assert.deepEqual(fs.readFileSync(path.join(out,'data/artifact-index/artifact.json')),fs.readFileSync(path.join(source,'data/artifact-index/artifact.json')));
   for(const [db,query,value] of [
-    ['config/as.sqlite','SELECT connection_id AS id FROM connections','fixture-issuer-v1'],
+    ['config/as.sqlite','SELECT model AS id FROM oidc','Grant'],
     ['data/delivery-acks.db','SELECT event_id AS id FROM acknowledgments','fixture-positive-ack'],
     ['data/notify-sent.db','SELECT key_sha256 AS id FROM sent','notice'],
     ['config/workers-audit-checkpoint.sqlite','SELECT last_event_id AS id FROM checkpoint','fixture-audit'],
@@ -336,8 +349,8 @@ for(const [domain,badSql] of [
     const x=fixture(t);
     const db=new DatabaseSync(path.join(x.opts.source,domain));
     db.exec(badSql);db.close();
-    const s=seal(x);x.advance('sealed');
-    assert.throws(()=>restore(x,s),{code:'recovery_set_invalid'});
+    if(domain==='config/as.sqlite')assert.throws(()=>seal(x),{code:'recovery_set_invalid'});
+    else {const s=seal(x);x.advance('sealed');assert.throws(()=>restore(x,s),{code:'recovery_set_invalid'});}
     assert.deepEqual(tree(x.opts.restoreParent),[]);
   });
 }
@@ -396,4 +409,96 @@ test('an unexpected inode at the published name is not a confirmed generation',t
   });
   assert.throws(()=>restore(x,s),{code:'recovery_set_publish'});
   assert.deepEqual(tree(x.opts.restoreParent),[rid]); // visible but unresolved, never selected or removed
+});
+
+test('production Store assignment shape rejects jobs(id) and renamed or missing production columns',t=>{
+  const x=fixture(t);
+  x.db.exec('DROP TABLE assignments; CREATE TABLE jobs(id TEXT)');
+  assert.throws(()=>seal(x),{code:'recovery_set_schema'});
+  x.db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  assert.throws(()=>seal(x),{code:'recovery_set_schema'});
+  assert.deepEqual(tree(x.opts.custody),[]);
+  assert.deepEqual(tree(x.opts.inspectionParent),[]);
+});
+function rewriteFixtureManifest(x,change){
+  const key=snapshotKey(fs.readFileSync(x.opts.ownerKeyFile));
+  try {
+    const file=path.join(x.opts.custody,identifier,'manifest.sealed');
+    const m=JSON.parse(readSnapshotBytes(file,key,1024*1024).bytes.toString('utf8'));
+    change(m);const updated=Buffer.from(JSON.stringify(m));
+    fs.unlinkSync(file);
+    sealSnapshotBytes(updated,file,key,{kind:'managed-recovery-manifest'});
+    return {manifestDigest:hash(updated)};
+  } finally{key.fill(0);}
+}
+test('authenticated manifest Store version must equal the exact WAL-visible source and restored SQLite version',t=>{
+  const x=fixture(t);
+  const s=seal(x);
+  const manifest=path.join(x.opts.custody,identifier,'manifest.sealed');
+  const key=snapshotKey(fs.readFileSync(x.opts.ownerKeyFile));
+  try {
+    const data=JSON.parse(readSnapshotBytes(manifest,key,1024*1024).bytes.toString('utf8'));
+    assert.equal(data.storeSchema,90);
+    assert.equal(data.candidate,candidate);
+    assert.equal(hash(Buffer.from(JSON.stringify(data))),s.manifestDigest);
+  } finally {key.fill(0);}
+  const wrong=rewriteFixtureManifest(x,m=>{m.storeSchema=SUPPORTED_SCHEMA_VERSION;});
+  x.advance('sealed');
+  assert.throws(()=>restore(x,wrong),{code:'recovery_set_schema'});
+  assert.deepEqual(tree(x.opts.restoreParent),[]);
+});
+test('capture rejects the wrong source user_version before writing a recovery set',t=>{
+  const x=fixture(t);
+  x.db.exec('PRAGMA user_version=1');
+  assert.throws(()=>seal(x),{code:'recovery_set_schema'});
+  assert.deepEqual(tree(x.opts.custody),[]);
+});
+for(const statement of [
+  'DELETE FROM as_storage_meta',
+  "UPDATE as_storage_meta SET state='cleanup'",
+  "UPDATE oidc SET payload='not the recorded value'",
+]){
+  test('authorization row state and ciphertext are checked during capture: '+statement.split(' ').slice(0,3).join(' '),t=>{
+    const x=fixture(t);
+    const db=new DatabaseSync(path.join(x.opts.source,'config/as.sqlite'));db.exec(statement);db.close();
+    assert.throws(()=>seal(x),e=>e.code==='recovery_set_invalid'&&secretFree(e,x.base));
+    assert.deepEqual(tree(x.opts.custody),[]);
+    assert.deepEqual(tree(x.opts.inspectionParent),[]);
+  });
+}
+test('empty OIDC rows are allowed for an otherwise initialized issuer',t=>{
+  const x=fixture(t);
+  const db=new DatabaseSync(path.join(x.opts.source,'config/as.sqlite'));
+  db.exec('DELETE FROM oidc');db.close();
+  const s=seal(x);x.advance('sealed');
+  assert.ok(restore(x,s).verifiedDomains.includes('authorization'));
+});
+for(const [file,encoding] of [
+  ['data/bridge.db.secrets/storage.key','raw'],
+  ['config/operator.key','hex'],
+  ['config/as-storage.key','raw'],
+  ['config/as-cookie-keys.json','cookie'],
+  ['config/as-jwks.json','ec'],
+]){
+  test('derived opening material also cannot equal a retained value in '+file,t=>{
+    const x=fixture(t);
+    const seed=fs.readFileSync(x.opts.ownerKeyFile),derived=snapshotKey(seed);seed.fill(0);
+    try {
+      const value=encoding==='hex'?derived.toString('hex'):
+        encoding==='cookie'?JSON.stringify({keys:[{key:derived.toString('base64url')}]}):
+        encoding==='ec'?JSON.stringify({signing_kid:'fixture',keys:[{kid:'fixture',kty:'EC',crv:'P-256',d:derived.toString('base64url')}]}):derived;
+      fs.writeFileSync(path.join(x.opts.source,file),value);
+      assert.throws(()=>seal(x),e=>e.code==='recovery_set_key'&&secretFree(e,x.base));
+      assert.deepEqual(tree(x.opts.custody),[]);
+    } finally {derived.fill(0);}
+  });
+}
+test('a different candidate in the exact held transaction makes restore stale',t=>{
+  const x=fixture(t);
+  const s=seal(x);x.advance('sealed');
+  // This is a fixture controls rewrite of an authority fact, not a production transition.
+  const file=path.join(x.opts.home,'managed-schema-fence.json'),f=JSON.parse(fs.readFileSync(file,'utf8'));
+  fs.writeFileSync(file,JSON.stringify({...f,candidate:'e'.repeat(64)})+'\n');
+  assert.throws(()=>restore(x,s),{code:'recovery_set_stale'});
+  assert.deepEqual(tree(x.opts.restoreParent),[]);
 });

@@ -9,6 +9,8 @@ import { MANAGED_SCHEMA_FENCE } from './managed-schema-fence.mjs';
 import { openSealed, readSnapshotBytes, sealFile, sealSnapshotBytes, snapshotKey, verifySealedFile } from './upgrade-snapshot.mjs';
 import { observeHomeStorage } from './home-storage.mjs';
 import { loadKeys, parseAsConfig } from './as-files.mjs';
+import { openAsValue } from './as-store.mjs';
+import { Store, SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 
 const MAX_MANIFEST=16*1024*1024;
 const NAME=/^[a-zA-Z0-9_.-]{1,255}$/u;
@@ -32,6 +34,7 @@ const LOCALLY_SAFE_ENV=new Map([
 ]);
 const SAFE={ recovery_set_invalid:'The recovery set or its normalized generation could not be verified.',
   recovery_set_stale:'The recovery set does not match the current fenced capture.',
+  recovery_set_schema:'The recovery set does not match the recorded or supported Store schema.',
   recovery_set_key:'The separately held owner recovery key is missing or does not open this set.',
   recovery_set_roots:'The recovery set requires supported, separate private roots and built-in authorization.',
   recovery_set_space:'The target volume lacks verified free bytes or inodes for this recovery stage.',
@@ -121,9 +124,12 @@ function ownerKey(keyFile,dirs) {
   } catch { throw fail('recovery_set_key'); }
   finally {key?.fill(0);}
 }
-function equalSecret(raw, candidate) {
-  try {return candidate.length===raw.length&&timingSafeEqual(raw,candidate);}
-  finally {candidate.fill(0);}
+function equalSecret(keys, candidate) {
+  try {
+    if(candidate.length!==keys.raw.length)return false;
+    // Evaluate both comparisons even if the first matches.
+    return (Number(timingSafeEqual(keys.raw,candidate))|Number(timingSafeEqual(keys.derived,candidate)))!==0;
+  } finally {candidate.fill(0);}
 }
 function jsonSmall(file) {
   return JSON.parse(small(file,1024*1024).toString('utf8'));
@@ -132,20 +138,20 @@ function schemaObject(value,known) {
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!known.includes(k)))
     throw fail('recovery_set_roots');
 }
-function separateSecrets(dir,raw) {
+function separateSecrets(dir,keys) {
   for(const file of ['data/bridge.db.secrets/storage.key','config/as-storage.key']){
     const b=small(path.join(dir,file),32);
     const length=b.length;
-    if(equalSecret(raw,b))throw fail('recovery_set_key');
+    if(equalSecret(keys,b))throw fail('recovery_set_key');
     if(length!==32)throw fail('recovery_set_invalid');
   }
   const operator=small(path.join(dir,'config/operator.key'),128);
   let hex;
   try {
-    if(equalSecret(raw,Buffer.from(operator)))throw fail('recovery_set_key');
+    if(equalSecret(keys,Buffer.from(operator)))throw fail('recovery_set_key');
     hex=operator.toString('utf8').trim();
     if(!/^[a-fA-F0-9]{64}$/u.test(hex))throw fail('recovery_set_invalid');
-    if(equalSecret(raw,Buffer.from(hex,'hex')))throw fail('recovery_set_key');
+    if(equalSecret(keys,Buffer.from(hex,'hex')))throw fail('recovery_set_key');
   } finally {operator.fill(0);}
   // Siblings: retained AS cookie and private signing material. Only canonical
   // containers are accepted. The decoder never reports values or key IDs.
@@ -159,12 +165,12 @@ function separateSecrets(dir,raw) {
     schemaObject(item,['key','retired_at']);
     if(typeof item.key!=='string'||!/^[A-Za-z0-9_-]{43}$/u.test(item.key)||
        (item.retired_at!==undefined&&item.retired_at!==null&&!Number.isSafeInteger(item.retired_at)))throw fail('recovery_set_invalid');
-    if(equalSecret(raw,Buffer.from(item.key,'base64url')))throw fail('recovery_set_key');
+    if(equalSecret(keys,Buffer.from(item.key,'base64url')))throw fail('recovery_set_key');
   }
   for(const item of jwks.keys){
     schemaObject(item,['kty','crv','x','y','d','use','alg','kid','key_ops','ext']);
     if(item.kty!=='EC'||item.crv!=='P-256'||typeof item.d!=='string'||!/^[A-Za-z0-9_-]{43}$/u.test(item.d))throw fail('recovery_set_invalid');
-    if(equalSecret(raw,Buffer.from(item.d,'base64url')))throw fail('recovery_set_key');
+    if(equalSecret(keys,Buffer.from(item.d,'base64url')))throw fail('recovery_set_key');
   }
   if(jwks.retired!==undefined){
     if(!jwks.retired||typeof jwks.retired!=='object'||Array.isArray(jwks.retired))throw fail('recovery_set_invalid');
@@ -267,8 +273,8 @@ function checkOverrides(dir) {
   if(!['127.0.0.1','localhost','[::1]'].includes(new URL(cfg.public_url).hostname)||cfg.callbacks.length)
     throw fail('recovery_set_roots');
 }
-function manifest(f,source,sourceAncestry,entries) {
-  const result={v:2,id:f.id,oldGeneration:f.oldGeneration,captureSequence:f.sequence,artifactOrigin:source,sourceAncestry,entries};
+function manifest(f,source,sourceAncestry,storeSchema,entries) {
+  const result={v:3,id:f.id,oldGeneration:f.oldGeneration,candidate:f.candidate,captureSequence:f.sequence,storeSchema,artifactOrigin:source,sourceAncestry,entries};
   if(Buffer.byteLength(JSON.stringify(result))>MAX_MANIFEST)throw fail('recovery_set_invalid');
   return result;
 }
@@ -284,11 +290,12 @@ function checkedBundle(dir,key,f) {
   const {bytes,header}=readSnapshotBytes(file,key,MAX_MANIFEST);
   if(header.kind!=='managed-recovery-manifest')throw fail('recovery_set_invalid');
   const m=JSON.parse(bytes.toString('utf8'));
-  if(m.v!==2||m.id!==f.id||m.oldGeneration!==f.oldGeneration||!Number.isSafeInteger(m.captureSequence)||
+  if(m.v!==3||m.id!==f.id||m.oldGeneration!==f.oldGeneration||m.candidate!==f.candidate||!Number.isSafeInteger(m.captureSequence)||
      m.captureSequence<1||m.captureSequence>f.sequence||typeof m.artifactOrigin!=='string'||
      !path.isAbsolute(m.artifactOrigin)||path.resolve(m.artifactOrigin)!==m.artifactOrigin||
      !Array.isArray(m.sourceAncestry)||m.sourceAncestry.length<2||m.sourceAncestry.length>128||
      !m.sourceAncestry.every(validIdentity))throw fail('recovery_set_stale');
+  if(!schemaSupported(m.storeSchema))throw fail('recovery_set_schema');
   if(!Array.isArray(m.entries)||m.entries.length>50_000||JSON.stringify(m)!==bytes.toString('utf8'))throw fail('recovery_set_invalid');
   const expected=['manifest.sealed'];let prior='';
   for(const [i,e] of m.entries.entries()) {
@@ -362,7 +369,7 @@ function publish(parent,name,work,validate) {
 }
 function keyAndState(options,phase) {
   const {home,lock,custody,ownerKeyFile}=options;
-  const rootPaths=[home,custody,phase==='seal'?options.source:options.restoreParent];
+  const rootPaths=[home,custody,...(phase==='seal'?[options.source,options.inspectionParent]:[options.restoreParent])];
   const chains=roots(...rootPaths);
   return {f:fence(home,lock,phase),keys:ownerKey(ownerKeyFile,rootPaths),rootPaths,chains};
 }
@@ -391,11 +398,17 @@ export function sealManagedRecoverySet(options) {
     const {f}=state,bundle=path.join(custody,f.id),origin=path.join(source,'artifacts'),sourceChain=state.chains[2];
     const entries=inventory(source,{allowShm:true});
     checkOverrides(source);
-    separateSecrets(source,raw);
+    separateSecrets(source,state.keys);
     const recheck=()=>stableFence(options,state,'seal');
-    if(stat(bundle)){
+    const alreadySealed=stat(bundle);
+    if(!alreadySealed){
+      const projected=manifest(f,origin,sourceChain,SUPPORTED_SCHEMA_VERSION,entries);
+      space(custody,entries,Buffer.byteLength(JSON.stringify(projected)),true);
+    }
+    const storeSchema=inspectCapture(options,entries,recheck);
+    if(alreadySealed){
       const {m,manifestDigest}=checkedBundle(bundle,key,f);
-      if(m.artifactOrigin!==origin||!sameInventory(m.sourceAncestry,sourceChain)||!sameInventory(m.entries,entries))throw fail('recovery_set_stale');
+      if(m.artifactOrigin!==origin||m.storeSchema!==storeSchema||!sameInventory(m.sourceAncestry,sourceChain)||!sameInventory(m.entries,entries))throw fail('recovery_set_stale');
       for(const [i,e] of m.entries.entries())if(e.type==='file'){
         const file=archived(bundle,i);
         checkPayload(verifySealedFile(file,key,{expected:e}),i);syncPrivate(file);
@@ -408,13 +421,13 @@ export function sealManagedRecoverySet(options) {
     }
     // Only this normalized, already-isolated source is supported. A fence
     // record is not positive proof that all real service writers are stopped.
-    const m=manifest(f,origin,sourceChain,entries),bytes=Buffer.from(JSON.stringify(m));
+    const m=manifest(f,origin,sourceChain,storeSchema,entries),bytes=Buffer.from(JSON.stringify(m));
     space(custody,entries,bytes.length,true);
     return publish(custody,f.id,stage=>{
       for(const [i,e] of entries.entries())if(e.type==='file'){
         sealFile(pointer(source,e),archived(stage,i),key,outerHeader('managed-recovery-entry',i),{noFollow:true,expected:e});
       }
-      separateSecrets(source,raw);
+      separateSecrets(source,state.keys);
       recheck();
       if(!sameInventory(entries,inventory(source,{allowShm:true})))throw fail('recovery_set_stale');
       sealSnapshotBytes(bytes,path.join(stage,'manifest.sealed'),key,outerHeader('managed-recovery-manifest'));
@@ -425,11 +438,13 @@ export function sealManagedRecoverySet(options) {
 
 const DB_SCHEMA={
   'data/bridge.db':[
-    ['jobs',{}],['artifacts',{path:'TEXT',size:'INTEGER',sha256:'TEXT',sealed:'INTEGER'}],
+    ['artifacts',{path:'TEXT',size:'INTEGER',sha256:'TEXT',sealed:'INTEGER'}],
   ],
   'config/as.sqlite':[
     ['oidc',{model:'TEXT',id:'TEXT',payload:'TEXT',grant_id:'TEXT'}],
-    ['connections',{connection_id:'TEXT',grant_id:'TEXT',worker:'TEXT',client_id:'TEXT'}],
+    ['connections',{connection_id:'TEXT',grant_id:'TEXT',worker:'TEXT',client_id:'TEXT',resource:'TEXT'}],
+    ['pairings',{code:'TEXT',resource:'TEXT'}],
+    ['refresh_heads',{grant_id:'TEXT',payload:'TEXT'}],['refresh_receipts',{grant_id:'TEXT',payload:'TEXT'}],
     ['as_storage_meta',{id:'INTEGER',state:'TEXT',verifier:'TEXT'}],
   ],
   'data/delivery-acks.db':[['acknowledgments',{event_id:'TEXT',binding_sha256:'TEXT',body_sha256:'TEXT',acknowledged_at:'TEXT'}]],
@@ -443,6 +458,112 @@ function checkSchema(db,name) {
     const found=new Map(db.prepare('SELECT name,type FROM pragma_table_info(?)').all(table).map(x=>[x.name,x.type.toUpperCase()]));
     for(const [column,type] of Object.entries(columns))if(found.get(column)!==type)throw fail('recovery_set_invalid');
   }
+}
+// The installed managed source in the design is schema 90. Newer source
+// versions are accepted only up through this exact application-supported version
+// and only if the required Store column contract is present.
+const schemaSupported=v=>Number.isSafeInteger(v)&&v>=90&&v<=SUPPORTED_SCHEMA_VERSION;
+const tableShape=(db,name)=>db.prepare('SELECT name,type,"notnull" AS required,pk,hidden FROM pragma_table_xinfo(?)').all(name);
+let currentAssignments;
+function assignmentShape() {
+  if(!currentAssignments) {
+    // Derive this from the production Store initializer, never separately list
+    // or infer its job columns from the recovery input. This opens only memory.
+    const fresh=new Store(':memory:',{now:()=>0});
+    try {
+      if(fresh.db.prepare('PRAGMA user_version').get().user_version!==SUPPORTED_SCHEMA_VERSION)
+        throw fail('recovery_set_schema');
+      const shape=tableShape(fresh.db,'assignments');
+      if(!shape.length)throw fail('recovery_set_schema');
+      currentAssignments=shape;
+    } finally {fresh.db.close();}
+  }
+  return currentAssignments;
+}
+function checkStoreSchema(db,expected) {
+  const schema=db.prepare('PRAGMA user_version').get().user_version;
+  if(!schemaSupported(schema)||(expected!==undefined&&schema!==expected))throw fail('recovery_set_schema');
+  const table=db.prepare("SELECT type FROM sqlite_master WHERE name='assignments'").get();
+  if(table?.type!=='table')throw fail('recovery_set_schema');
+  const got=new Map(tableShape(db,'assignments').map(c=>[c.name,c]));
+  for(const {name,type,required,pk,hidden} of assignmentShape()){
+    const g=got.get(name);
+    if(!g||g.type.toUpperCase()!==type.toUpperCase()||g.required!==required||g.pk!==pk||g.hidden!==hidden)
+      throw fail('recovery_set_schema');
+  }
+  return schema;
+}
+function checkIntegrity(db) {
+  db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
+  const checks=db.prepare('PRAGMA integrity_check').all();
+  if(checks.length!==1||checks[0].integrity_check!=='ok')throw fail('recovery_set_invalid');
+}
+function checkAuthorization(db,storageKeyFile) {
+  const key=small(storageKeyFile,32);
+  try {
+    if(key.length!==32)throw fail('recovery_set_invalid');
+    const rows=db.prepare('SELECT id,state,verifier FROM as_storage_meta').all();
+    if(rows.length!==1||rows[0].id!==1||rows[0].state!=='ready'||
+       openAsValue(key,rows[0].verifier,'verifier')!=='dot-bridge storage v1')throw fail('recovery_set_invalid');
+    const ids=new Set();
+    for(const row of db.prepare('SELECT model,id,payload FROM oidc').iterate()){
+      if(typeof row.model!=='string'||!row.model||typeof row.id!=='string'||!row.id)throw fail('recovery_set_invalid');
+      const id=JSON.stringify([row.model,row.id]);
+      if(ids.has(id))throw fail('recovery_set_invalid');
+      ids.add(id);
+      JSON.parse(openAsValue(key,row.payload,'oidc:'+row.model+':'+row.id));
+    }
+    // Missing user rows are valid for a freshly initialized issuer. Existing
+    // rows and resources must open with the context the real AS startup uses.
+    for(const row of db.prepare('SELECT connection_id AS id,resource FROM connections').iterate())
+      openAsValue(key,row.resource,'connections:'+row.id);
+    for(const row of db.prepare('SELECT code AS id,resource FROM pairings').iterate())
+      openAsValue(key,row.resource,'pairings:'+row.id);
+    for(const row of db.prepare('SELECT grant_id AS id,payload FROM refresh_heads').iterate())
+      openAsValue(key,row.payload,'refresh-head:'+row.id);
+    for(const row of db.prepare('SELECT grant_id AS id,payload FROM refresh_receipts').iterate())
+      JSON.parse(openAsValue(key,row.payload,'refresh-receipt:'+row.id));
+  } catch {throw fail('recovery_set_invalid');}
+  finally {key.fill(0);}
+}
+function copyInspectionFile(from,to,expected) {
+  const out=fs.openSync(to,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);
+  try {
+    readPinned(from,(fd,st)=>{
+      if(st.size!==BigInt(expected.size))throw fail('recovery_set_invalid');
+      const h=createHash('sha256'),buf=Buffer.alloc(65536);let size=0;
+      for(let n;(n=fs.readSync(fd,buf))>0;){
+        h.update(buf.subarray(0,n));size+=n;
+        for(let sent=0;sent<n;){
+          const count=fs.writeSync(out,buf,sent,n-sent);
+          if(!Number.isSafeInteger(count)||count<=0||count>n-sent)throw fail('recovery_set_invalid');
+          sent+=count;
+        }
+      }
+      if(size!==expected.size||h.digest('hex')!==expected.sha256)throw fail('recovery_set_invalid');
+    });
+  } finally {fs.closeSync(out);}
+}
+function inspectCapture({source,inspectionParent},entries,recheck) {
+  const sqlEntries=entries.filter(e=>['data/bridge.db','data/bridge.db-wal','config/as.sqlite','config/as.sqlite-wal'].includes(e.path));
+  // Only same-process private scratch (no bind/rename/publication, no key
+  // staging); SQLite may rebuild its WAL indexes here, never on the source.
+  space(inspectionParent,sqlEntries,0,false);
+  recheck();
+  const tmp=fs.mkdtempSync(path.join(inspectionParent,'.recovery-sqlite-'));
+  try {
+    if(!privateDir(stat(tmp))||stat(tmp).dev!==stat(inspectionParent).dev)throw fail('recovery_set_roots');
+    for(const e of sqlEntries)copyInspectionFile(pointer(source,e),path.join(tmp,path.basename(e.path)),e);
+    const store=new DatabaseSync(path.join(tmp,'bridge.db'),{readOnly:true});
+    let version;
+    try{checkIntegrity(store);checkSchema(store,'data/bridge.db');version=checkStoreSchema(store);}
+    finally{store.close();}
+    const as=new DatabaseSync(path.join(tmp,'as.sqlite'),{readOnly:true});
+    try{checkIntegrity(as);checkSchema(as,'config/as.sqlite');checkAuthorization(as,path.join(source,'config/as-storage.key'));}
+    finally{as.close();}
+    recheck();
+    return version;
+  } finally {fs.rmSync(tmp,{recursive:true,force:true});}
 }
 function checkAuditCheckpoint(db,stage) {
   const rows=db.prepare('SELECT id,size,sha256 FROM checkpoint').all();
@@ -464,20 +585,20 @@ function checkAuditCheckpoint(db,stage) {
 const VERIFIED_DOMAINS=Object.freeze(['store','authorization','delivery_acknowledgments','notification_ledger',
   'workers_audit_checkpoint_and_log','requests_journal_bytes','receipts_directory_bytes','artifact_index_directory_bytes',
   'retained_artifact_associations_and_bytes','isolated_configuration_and_separate_opening_key']);
-function checkSqlite(stage,m) {
+const retainedDatabase=(e)=>DB.has(e.path)||e.path.endsWith('-wal')&&DB.has(e.path.slice(0,-4));
+function checkSqlite(stage,sqlScratch,m) {
   const entries=new Map(m.entries.map(e=>[e.path,e]));
   for(const dbName of DB){
     if(!entries.has(dbName))continue;
-    const file=path.join(stage,dbName);
+    const file=path.join(sqlScratch,path.basename(dbName));
     const db=new DatabaseSync(file,{readOnly:true});
     try {
-      db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
-      const checks=db.prepare('PRAGMA integrity_check').all();
-      if(checks.length!==1||checks[0].integrity_check!=='ok')throw fail('recovery_set_invalid');
+      checkIntegrity(db);
       checkSchema(db,dbName);
       if(dbName==='config/workers-audit-checkpoint.sqlite')checkAuditCheckpoint(db,stage);
+      if(dbName==='config/as.sqlite')checkAuthorization(db,path.join(stage,'config/as-storage.key'));
       if(dbName!=='data/bridge.db')continue;
-      if(db.prepare('PRAGMA user_version').get().user_version<1)throw fail('recovery_set_invalid');
+      checkStoreSchema(db,m.storeSchema);
       const associated=new Set();
       for(const a of db.prepare('SELECT path,size,sha256,sealed FROM artifacts').iterate()){
         const leaf=typeof a.path==='string'&&path.posix.basename(a.path);
@@ -490,9 +611,7 @@ function checkSqlite(stage,m) {
       for(const e of m.entries)if(e.path.startsWith('artifacts/')&&!associated.has(e.path.slice(10)))throw fail('recovery_set_invalid');
     } finally {
       db.close();
-      // SQLite may rebuild transient SHM in isolated scratch. Never publish it.
-      const shm=file+'-shm';
-      if(stat(shm)){if(!privateFile(stat(shm)))throw fail('recovery_set_invalid');fs.unlinkSync(shm);}
+      // SQLite-created WAL/SHM live only in verification scratch.
     }
   }
 }
@@ -512,7 +631,8 @@ export function restoreManagedRecoverySet(options) {
        targetChain.includes(m.sourceAncestry[0])||m.sourceAncestry.includes(targetChain[0]))throw fail('recovery_set_roots');
     if(typeof options.expectedManifestDigest!=='string'||manifestDigest!==options.expectedManifestDigest||
         stat(path.join(restoreParent,restoreId)))throw fail('recovery_set_stale');
-    space(restoreParent,m.entries,0,false);
+    const dbCopies=m.entries.filter(retainedDatabase);
+    space(restoreParent,[...m.entries,...dbCopies],0,false);
     const recheck=()=>stableFence(options,state,'restore');
     return publish(restoreParent,restoreId,stage=>{
       for(const [i,e] of m.entries.entries()) {
@@ -526,12 +646,19 @@ export function restoreManagedRecoverySet(options) {
         }
       }
       checkOverrides(stage);
-      separateSecrets(stage,raw);
-      checkSqlite(stage,m);
+      separateSecrets(stage,state.keys);
+      // Read-only SQLite can still create WAL/SHM beside a clean WAL-mode
+      // input. Read separate scratch copies so the restored bytes stay exact.
+      const sqlScratch=fs.mkdtempSync(path.join(stage,'.recovery-sqlite-'));
+      try{
+        if(!privateDir(stat(sqlScratch))||stat(sqlScratch).dev!==stat(stage).dev)throw fail('recovery_set_roots');
+        for(const e of dbCopies)copyInspectionFile(pointer(stage,e),path.join(sqlScratch,path.basename(e.path)),e);
+        checkSqlite(stage,sqlScratch,m);
+      } finally {fs.rmSync(sqlScratch,{recursive:true,force:true});}
       if(!sameInventory(m.entries,inventory(stage)))throw fail('recovery_set_invalid');
       const dirs=m.entries.filter(e=>e.type==='dir').reverse();
       for(const e of dirs)syncDir(pointer(stage,e));
-      return {bundleId:f.id,restoreId,manifestDigest,verifiedDomains:[...VERIFIED_DOMAINS]};
+      return {bundleId:f.id,restoreId,manifestDigest,storeSchema:m.storeSchema,verifiedDomains:[...VERIFIED_DOMAINS]};
     },recheck);
   } catch(error){throw errorFor(error);} finally {raw?.fill(0);key?.fill(0);}
 }
