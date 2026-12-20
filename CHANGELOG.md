@@ -4,7 +4,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
-An interrupted backup no longer stops Dalan from verifying a good backup and accepting new work.
+Dalan reports the backup check in status, but it no longer holds new work while it verifies a backup.
 
 You can retry a first install interrupted before its database is created. An existing database is never replaced.
 

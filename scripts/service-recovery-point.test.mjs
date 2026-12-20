@@ -9,6 +9,7 @@ import {backupDatabase,listCopies,restoreDatabase} from '../src/db-backup.mjs';
 import {openSealed,readOwnerKey,readSealedHeader,sealFile,snapshotKey} from '../src/upgrade-snapshot.mjs';
 import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint} from '../src/service-recovery-point.mjs';
 import * as recoveryPoint from '../src/service-recovery-point.mjs';
+import {formatStatusSummary} from '../src/status-summary.mjs';
 
 test('large Store gets enough time for a preview over the old 120-second ceiling',async t=>{
   const h=setup(t);
@@ -38,6 +39,83 @@ function setup(t) {
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
   return {home,data,dbFile,configRoot,witnessRoot,supported};
 }
+
+test('report-only checking and failed verification do not refuse real fixture intake',async t=>{
+  const h=setup(t), timers=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:()=>{throw new Error('fixture disk unavailable');}}),
+    schedule:(fn,ms)=>timers.push({fn,ms})});
+  assert.equal(gate.status().state,'checking');
+  assert.equal(gate.status().enforced,false);
+  assert.ok(gate.status().reason);
+  const store=new Store(h.dbFile);
+  const submit=id=>{
+    gate.assertOpen();
+    assert.equal(gate.blocked(),false,'executor/HTTP recovery refusal stays absent');
+    store.submit({schema_version:1,request_id:id,brief:'fixture',inputs:[],
+      expected_output:'text',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
+    assert.ok(store.hasAssignment(id));
+  };
+  try {
+    const clock=store.settlement.drain();
+    if(clock.status==='unverified'&&store.settlement.readClock().reason==='anchor_missing') {
+      store.settlement.attestClock('report-only fixture');store.settlement.drain();
+    }
+    submit('report-only-checking');
+    await gate.attempt();
+    assert.equal(gate.status().state,'held');
+    assert.equal(gate.status().enforced,false);
+    assert.ok(gate.status().reason);
+    assert.doesNotMatch(gate.status().message,/new work is on hold/i);
+    assert.equal(timers[0].ms,6*60*60*1000);
+    submit('report-only-held');
+  } finally {store.db.close();}
+});
+
+test('a report-only verified check still reports its exact backup',async t=>{
+  const h=setup(t);
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:verifyServiceRecoveryPoint});
+  await gate.attempt();
+  const status=gate.status();
+  assert.equal(status.state,'verified');
+  assert.equal(status.enforced,false);
+  assert.ok(status.backup);
+  assert.equal(status.reason,null);
+});
+
+test('report-only retries survive a restart and retain the single unresolved candidate',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  let now=Date.now(), staged, runs=0;
+  const attempt=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now,
+    backup:(file,options)=>{
+      const made=backupDatabase(file,options);
+      runs++;staged=made.path;
+      fs.writeFileSync(path.join(h.configRoot,'limits.json'),'{}',{mode:0o600});
+      return made;
+    }});
+  assert.throws(attempt,/retained|kept|not verified/i);
+  const prior=fs.readFileSync(staged);
+  assert.throws(attempt,/cooldown/i);
+  assert.equal(runs,1);
+  now+=6*60*60*1000+1;
+  assert.throws(attempt,/retained|kept|not verified/i);
+  assert.equal(runs,1);
+  assert.deepEqual(fs.readdirSync(stage),[path.basename(staged)]);
+  assert.deepEqual(fs.readFileSync(staged),prior);
+});
+
+test('human status prints one useful report-only line and does not call it a hold',()=>{
+  const checking={state:'checking',enforced:false,reason:'Checking the backup.'};
+  const held={state:'held',enforced:false,reason:'The backup could not be verified.'};
+  for(const recovery_point of [checking,held]){
+    const matches=formatStatusSummary({recovery_point}).split('\n').filter(line=>line.startsWith('Backup check:'));
+    assert.deepEqual(matches,[`Backup check: not yet verified (report only; new work is not held): ${recovery_point.reason}`]);
+  }
+  assert.doesNotMatch(formatStatusSummary({recovery_point:{state:'verified',enforced:false}}),/Backup check:/);
+  assert.match(formatStatusSummary({recovery_point:{code:'recovery_point_unverified',message:'Existing enforcing message'}}),/Existing enforcing message/);
+});
+
 
 
 test('a sealer temporary does not hide a retained recovery point or get removed',t=>{

@@ -10,11 +10,13 @@ import { fileURLToPath } from 'node:url';
 import { installService } from '../src/service.mjs';
 import { updateService, serviceStatus } from '../src/service-update.mjs';
 import { probeService, probeCandidate } from '../src/service-update-runtime.mjs';
+import { MANAGED_RECOVERY_POINT_ENFORCED } from '../src/service-recovery-point.mjs';
+import { managedServiceDataPath } from '../src/service-home-binding.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
-const scratch = path.join(os.homedir(), '.tmp');
+const scratch = path.join(fs.realpathSync(os.homedir()), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -71,12 +73,12 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     // The first recovery point is a separate backup run; give it room on a loaded machine.
     for (let i = 0; i < (awaitRecoveryPoint ? 600 : 120); i++) {
       if (child.exitCode !== null) throw new Error(`fixture bridge failed: ${errors}`);
-      // A managed home holds new work until its first verified recovery point exists (fxl4-v3-w6-restore-recovery); the owner sees
-      // it clear on its own within seconds, so a fixture that submits waits for that exact state. A start inside an update must not
-      // wait: the check only runs once the updater closes its window, after this restart returns.
+      // A report-only check is not an updater-readiness or intake gate.
+      // In enforcing mode, an ordinary startup that submits waits for verification.
+      // A start inside an update still waits only for the updater's own window.
       try {
         const probe = await probeService(home, { ...receipt, repo: selected });
-        if (!awaitRecoveryPoint) return;
+        if (!awaitRecoveryPoint || probe.recovery_point?.enforced === false) return;
         if (probe.recovery_point?.state === 'held') throw new Error(`recovery point held: ${probe.recovery_point.message}`);
         if (probe.recovery_point?.state === 'verified' || probe.recovery_point?.state === 'not_required') return;
       } catch (error) { if (/recovery point held/.test(error.message)) throw error; }
@@ -108,8 +110,31 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     await installService(installOptions, { env, platform: 'linux', repo, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
     assert.deepEqual(approvals, reviewed, 'the initial allocation consumes the reviewed digest');
-    await start({ awaitRecoveryPoint: true });
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
+    let unverifiedFixture;
+    if(!MANAGED_RECOVERY_POINT_ENFORCED) {
+      const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),receipt);
+      const stage=path.join(data,'.service-recovery-work','candidate');
+      fs.mkdirSync(stage,{recursive:true,mode:0o700});
+      unverifiedFixture=path.join(stage,'fixture-unrecognized-entry');
+      fs.writeFileSync(unverifiedFixture,'detached fixture, not a backup',{mode:0o600});
+    }
+    await start({ awaitRecoveryPoint: true });
+    if(unverifiedFixture) {
+      let check;
+      for(let i=0;i<200;i++){
+        check=(await probeService(home, receipt)).recovery_point;
+        if(check.state==='held')break;
+        await delay(50);
+      }
+      assert.equal(check?.state,'held');
+      assert.equal(check.enforced,false);
+      assert.match(check.reason,/fixture-unrecognized-entry/);
+      const status=cli(['status']).recovery_point;
+      assert.equal(status.state,'held');
+      assert.equal(status.enforced,false);
+      assert.equal(Object.hasOwn(status,'code'),false);
+    }
     const originalVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'))).version;
     const [major, minor, patch] = originalVersion.split(/[+-]/, 1)[0].split('.').map(Number);
     const candidateVersion = `${major}.${minor}.${patch + 1}`;
@@ -120,6 +145,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     fs.writeFileSync(assignment, JSON.stringify({ schema_version: 1, request_id: requestId,
       brief: 'Keep this queued job across an update.', inputs: [], expected_output: 'one report', execution_scope: 'read-only' }));
     cli(['submit', '--execution', 'worker', '--worker', 'fern', '--file', assignment]);
+    if(unverifiedFixture)fs.unlinkSync(unverifiedFixture);
     // cli get uses the original fixture owner's locally recorded receipt; never print it.
     const observeOwnedJob = () => {
       const job = cli(['get', requestId]);

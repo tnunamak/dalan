@@ -37,7 +37,7 @@ import { PENDING_WAIT_MAX_MS } from './workers.mjs';
 import { pendingWaitGate } from './pending-wait-gate.mjs';
 import { handoffSkipMarks } from './handoff-skip.mjs';
 import { updateWindowOpen, refuseDuringUpdate, pendingUpdate, pendingBackupMigration } from './service-update-gate.mjs';
-import { createAcceptedRecoveryReplay, confirmServiceRecoveryPoint, createRecoveryPointGate, RECOVERY_POINT_REQUIRED } from './service-recovery-point.mjs';
+import { createAcceptedRecoveryReplay, confirmServiceRecoveryPoint, createRecoveryPointGate, MANAGED_RECOVERY_POINT_ENFORCED, RECOVERY_POINT_REQUIRED } from './service-recovery-point.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
 import {createSuccessorGate} from './successor-gate.mjs';
@@ -367,8 +367,8 @@ const store = new Store(bridgeDb,{
   ownerIssuer:ownerIssuerFingerprint(operatorKey)
 });
 ensureRecentOwnerInboxIndexes(store.db);
-// Start held for a managed home before either listener is available. An old
-// updater may start this code while its rollback window still holds the home.
+// Start backup observation before either listener. The independent updater
+// window still protects rollback, even when backup observation is report-only.
 const managedRecoveryPoint=['service-install.json','service-catalog.json'].some(name=>
   fs.existsSync(path.join(configDir,name)))||fs.existsSync(path.join(home,'update-transaction.json'));
 const recoveryPointHome={dbFile:bridgeDb,configRoot:configDir,
@@ -376,6 +376,7 @@ const recoveryPointHome={dbFile:bridgeDb,configRoot:configDir,
 const acceptedRecoveryReplay=createAcceptedRecoveryReplay();
 const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   required:managedRecoveryPoint,
+  enforced:MANAGED_RECOVERY_POINT_ENFORCED,
   canCheck:()=>!updateWindowOpen()&&!quiescing()&&!fs.existsSync(path.join(configDir,'service-catalog.json')),
   confirm:proof=>store.inTransaction(()=>confirmServiceRecoveryPoint(recoveryPointHome,proof)),
   onState:state=>log({kind:'managed_recovery_point',...state}),
