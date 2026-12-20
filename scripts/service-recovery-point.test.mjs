@@ -39,6 +39,28 @@ function setup(t) {
   return {home,data,dbFile,configRoot,witnessRoot,supported};
 }
 
+
+test('a sealer temporary does not hide a retained recovery point or get removed',t=>{
+  const h=setup(t), retained=backupDatabase(h.dbFile,h).path;
+  const stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const temp=path.join(stage,`bridge.db.backup-20261219T041500Z.bak.snapshot-${process.pid}-0123456789abcdef.tmp`);
+  const live=fs.openSync(temp,'wx',0o600);
+  try {
+    fs.writeSync(live,'partial');
+    const proof=verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('reuse the retained backup')});
+    assert.equal(proof.file,retained);
+    fs.writeSync(live,' next chunk');
+    assert.equal(fs.readFileSync(temp,'utf8'),'partial next chunk');
+  } finally { fs.closeSync(live); }
+  const proof=verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('reuse the retained backup')});
+  assert.equal(proof.file,retained,'a closed leftover also does not hold admission');
+  const unrelated=path.join(stage,'bridge.db.backup-20261219T041500Z.bak.snapshot-1-not-the-writer.tmp');
+  fs.writeFileSync(unrelated,'unknown',{mode:0o600});
+  assert.throws(()=>verifyServiceRecoveryPoint(h),error=>
+    error.code==='recovery_point_unverified'&&error.message.includes(unrelated));
+  assert.equal(fs.readFileSync(unrelated,'utf8'),'unknown');
+});
 test('admission reports an abandoned unsealed upload without vouching for its bytes',t=>{
   const h=setup(t);
   const original=new Store(h.dbFile);
