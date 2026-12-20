@@ -147,7 +147,7 @@ try {
     assert.deepEqual(order(s),[],'the job is not offered again');
     assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='hopeless' AND type='completed'").get().n,1);
     // Absent limit: the same job keeps coming back, as today.
-    const open2=open('lost-absent',{workerClaimSilenceMs:{[W]:SILENCE}});
+    const open2=open('lost-absent',{workerClaimSilenceMs:{[W]:SILENCE},maxFencedClaimDropsPerJob:100}); // the subject here is the absent repeat-expiry limit, not the fenced-drop limit
     at(0);submit(open2,'again');
     for(let n=0;n<4;n++){claim(open2,'again');at(10*(n+1));assert.deepEqual(open2.sweepStaleLeases(),['again']);assert.equal(status(open2,'again'),'queued');}
     // A job that finishes between expiries is not failed by earlier expiries once it has a report.

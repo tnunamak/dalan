@@ -58,6 +58,8 @@ export const KNOWN_READS = [
     reason: "scoped break windows of one worker; 0 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'stop_unproved_holds', cache: null, sql: "SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NOT NULL AND resolved_at>=? GROUP BY worker",
     reason: "unresolved or recently resolved stop-unproved holds, grouped by worker; 84 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
+  { table: 'stop_unproved_holds', cache: null, sql: "SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds WHERE resolution='epoch_fenced_no_outside_effect' AND resolved_at>=? GROUP BY worker",
+    reason: "fenced run drops of the last 7 days, grouped by worker (the same scan as the residual count above, without its residual filter); 84 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'stop_unproved_holds', cache: null, sql: "SELECT worker,count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL GROUP BY worker",
     reason: "unresolved or recently resolved stop-unproved holds, grouped by worker; 84 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'assignment_reannouncements', cache: null, sql: "SELECT count(*) subscriptions_with_intent,coalesce(sum(r.count),0) generations_for_retained_jobs, max(r.last_announced_at) last_intent_at FROM assignment_reannouncements r CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.target_worker='dot' AND a.caller_waiting=1",
