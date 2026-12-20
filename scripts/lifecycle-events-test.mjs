@@ -119,6 +119,7 @@ try {
   // ---- each transition writes exactly the expected event, with actor and the claim in force
   {
     const s=open('transitions');
+    s.limits={...s.limits,maxFencedClaimDropsPerJob:10}; // this case walks four epochs; the default three-drop limit would finish the job first
     s.submit(payload('req_a'),{mode:'none'},null,'owner');
     assert.deepEqual(events(s,'req_a'),[{type:'queued',actor:'owner',source:'live',reason:null,claim_id:null,epoch:null}]);
     const c1=s.claim('req_a','dot','subject_a',6,null,'dot','req-a-run');
