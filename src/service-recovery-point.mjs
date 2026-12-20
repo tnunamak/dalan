@@ -187,15 +187,18 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       discardUnreferenced(file);
       return null;
     };
-    const names=fs.readdirSync(staged).sort();
-    // The managed writer stages at most one candidate, but a killed or raced
-    // check can leave more. Entries the service itself wrote are checked and
-    // cleared below; anything else is named, never deleted, so the operator
-    // can remove it instead of facing a generic hold forever.
-    for(const name of names){
-      const file=path.join(staged,name), stat=fs.lstatSync(file);
-      if(!name.startsWith(`${path.basename(dbFile)}.backup-`)||!name.endsWith('.bak')||!stat.isFile()||stat.isSymbolicLink())
+    const names=[];
+    const candidatePrefix=`${path.basename(dbFile)}.backup-`;
+    // A sealer can be killed before removing its temporary sibling. Do not
+    // read, remove or publish it: it may still be open in another process.
+    for(const name of fs.readdirSync(staged).sort()){
+      const file=path.join(staged,name);
+      const stat=fs.lstatSync(file,{throwIfNoEntry:false});
+      if(name.startsWith(candidatePrefix)&&/^\d{8}T\d{6}Z\.bak\.snapshot-[1-9]\d*-[0-9a-f]{16}\.tmp$/.test(name.slice(candidatePrefix.length))
+        &&(!stat||(stat.isFile()&&!stat.isSymbolicLink())))continue;
+      if(!stat?.isFile()||stat.isSymbolicLink()||!name.startsWith(candidatePrefix)||!name.endsWith('.bak'))
         throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
+      names.push(name);
     }
     let stagedProof=null;
     for(const name of names){
