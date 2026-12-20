@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { recoverService } from '../src/service-update.mjs';
+import { recoverService, snapshotMarker } from '../src/service-update.mjs';
+import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { serviceMain } from '../src/service.mjs';
 
@@ -56,6 +57,75 @@ test('a verified cleanup can resume after the fallback is partly or entirely gon
   assert.equal(recoverService({home:unrelated,automatic:true}).outcome,'held');
   assert.equal(fs.existsSync(snapshot),true);
 });
+
+for (const phase of ['committed','switched']) for (const interruption of ['decision','fallback','journal']) {
+  test(`pre-start resumes ${phase} cleanup interrupted after ${interruption}`,async t=>{
+    const home=fixture(t), backup=path.join(home,'update-backup'), snapshot=path.join(backup,'snapshot');
+    const journal=path.join(home,'update-transaction.json'), current=path.join(home,'current');
+    const oldRepo=path.join(home,'old'), newRepo=path.join(home,'new'), witness=path.join(home,'witness');
+    for(const dir of [oldRepo,newRepo,snapshot])fs.mkdirSync(dir,{recursive:true,mode:0o700});
+    for(const [dir,version] of [[oldRepo,'1.0.0'],[newRepo,'1.0.1']])
+      fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify({version}),{mode:0o600});
+    fs.symlinkSync(newRepo,current);
+    fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.local':false,'.config':false})));
+    fs.writeFileSync(journal,JSON.stringify({home,phase,snapshot,oldRepo,oldVersion:'1.0.0',unitFile:null,
+      oldReceipt:{home,schema_version:1,unit:'fixture',platform:'darwin'},oldCatalogs:{}}),{mode:0o600});
+    let reached=false,unlinked=false;
+    const rm=fs.rmSync, sync=fs.fsyncSync, saveWitness=process.env.DALAN_WITNESS_DIR;
+    process.env.DALAN_WITNESS_DIR=witness;
+    try {
+      fs.rmSync=(target,options)=>{
+        if(target===backup&&interruption==='decision') {
+          reached=true;
+          assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).cleanup_confirmed,true);
+          throw new Error('fixture stop immediately after decision');
+        }
+        if(target===journal&&interruption==='fallback') {
+          reached=true;
+          assert.equal(fs.existsSync(backup),false);
+          throw new Error('fixture stop immediately after fallback removal');
+        }
+        const result=rm(target,options);
+        if(target===journal) unlinked=true;
+        return result;
+      };
+      fs.fsyncSync=fd=>{
+        if(unlinked&&interruption==='journal') {
+          reached=true;
+          throw new Error('fixture stop immediately after journal removal');
+        }
+        return sync(fd);
+      };
+      assert.throws(()=>recoverService({home}),/fixture stop immediately after/);
+    } finally {
+      fs.rmSync=rm;
+      fs.fsyncSync=sync;
+      if(saveWitness===undefined) delete process.env.DALAN_WITNESS_DIR;
+      else process.env.DALAN_WITNESS_DIR=saveWitness;
+    }
+    assert.equal(reached,true);
+    const resumed=await serviceMain(['recover','--home',home,'--quiet'],{err:()=>{}});
+    assert.equal(resumed.outcome,interruption==='journal'?'nothing_pending':'recovered');
+    assert.equal(fs.existsSync(journal),false);
+    assert.equal(fs.existsSync(backup),false);
+    const version=JSON.parse(fs.readFileSync(path.join(current,'package.json'),'utf8')).version;
+    assert.equal(version,phase==='committed'?'1.0.1':'1.0.0');
+    checkUpdateFence({home,version});
+  });
+}
+
+for (const phase of ['committed','switched','prepared']) test(`authoritative ${phase} cleanup is handed to managed pre-start`,t=>{
+  const home=fixture(t),snapshot=path.join(home,'update-backup','snapshot'),journal=path.join(home,'update-transaction.json');
+  fs.writeFileSync(journal,JSON.stringify({home,phase,snapshot,oldRepo:path.join(home,'old'),oldVersion:'1.0.0',
+    oldReceipt:{home,schema_version:1,unit:'fixture',platform:'darwin'},oldCatalogs:{},unitFile:null,cleanup_confirmed:true}),{mode:0o600});
+  const handoffs=[];
+  updateWindowOpen(home,{now:()=>10000,onAbandoned:(dir,value)=>handoffs.push([dir,value])});
+  updateWindowOpen(home,{now:()=>20000,onAbandoned:(dir,value)=>handoffs.push([dir,value])});
+  assert.deepEqual(handoffs,[[home,phase]]);
+  assert.equal(recoverService({home,automatic:true}).outcome,'recovered');
+  assert.equal(fs.existsSync(journal),false);
+});
+
 
 test('recovery cleans only recognizable private saved-read scratch under the update lock', t => {
   const home = fixture(t), backup = path.join(home, 'update-backup');
