@@ -7,7 +7,7 @@ import path from 'node:path';
 import {Store,SUPPORTED_SCHEMA_VERSION as supported} from '../src/store.mjs';
 import {backupDatabase,listCopies,restoreDatabase} from '../src/db-backup.mjs';
 import {openSealed,readOwnerKey,readSealedHeader,sealFile,snapshotKey} from '../src/upgrade-snapshot.mjs';
-import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint,runIsolatedRecoveryCheck} from '../src/service-recovery-point.mjs';
+import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint,runIsolatedRecoveryCheck,stopRecoveryChecks} from '../src/service-recovery-point.mjs';
 
 import {formatStatusSummary} from '../src/status-summary.mjs';
 
@@ -288,4 +288,15 @@ test('publishing content identical to an existing copy reuses it instead of addi
   });
   assert.equal(proof.file,first.file);
   assert.equal(listCopies(h.dbFile,supported).length,1,'identical content must not accumulate a second copy');
+});
+
+test('a running backup check child is killed when the service stops', async ()=>{
+  const signals=[]; let done;
+  const fakeChild={kill:signal=>{signals.push(signal);done(Object.assign(new Error('killed'),{signal}),'','');return true;}};
+  const pending=runIsolatedRecoveryCheck({},(file,args,options,callback)=>{done=callback;return fakeChild;});
+  stopRecoveryChecks();
+  await assert.rejects(pending);
+  assert.deepEqual(signals,['SIGKILL']);
+  stopRecoveryChecks();
+  assert.deepEqual(signals,['SIGKILL'],'a finished check is not killed again');
 });

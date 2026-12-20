@@ -270,15 +270,27 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
   }
 }
 
+// The check child writes backup files under the service home. It must never
+// outlive the service: a stopped bridge leaves no writer behind.
+const activeChecks=new Set();
+export function stopRecoveryChecks() {
+  for(const child of activeChecks) { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
+  activeChecks.clear();
+}
+process.once('exit',stopRecoveryChecks);
+
 export function runIsolatedRecoveryCheck(options,launch=execFile) {
-  return new Promise((resolve,reject)=>launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
+  return new Promise((resolve,reject)=>{let settled=false,child=null;child=launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
     {timeout:20*60_000,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
+      settled=true; activeChecks.delete(child);
       if(error){
         const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
         return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
       }
       try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
-    }));
+    });
+    if(!settled&&child&&typeof child.kill==='function')activeChecks.add(child);
+  });
 }
 
 export function confirmServiceRecoveryPoint(options,proof) {
