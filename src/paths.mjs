@@ -53,6 +53,18 @@ export function defaultPath(home, relative, ...tail) {
 export function workspaceRoot(home=os.homedir(),env=process.env) {
   return readEnv('DALAN_WORKSPACE_ROOT',env)||defaultPath(home,'.tmp/dot-bridge');
 }
+// Generated managed services read their canonical roster, not the shell's override.
+export function workerRepoDenialFile(selectedFile, configuredFile, {stat=fs.lstatSync}={}) {
+  if(path.resolve(selectedFile)===path.resolve(configuredFile))return selectedFile;
+  try {stat(path.join(path.dirname(configuredFile),'service-install.json'));}
+  catch(error) {
+    if(error.code==='ENOENT')return selectedFile; // Manual bridge: its override remains valid.
+    throw new Error('Cannot confirm the roster for this bridge home; unset DALAN_WORKERS_FILE and DOT_BRIDGE_WORKERS_FILE before denying repository access.');
+  }
+  // Even an unreadable or old receipt is enough to avoid a misleading local denial.
+  throw new Error('This managed bridge ignores the shell workers file override. Unset DALAN_WORKERS_FILE and DOT_BRIDGE_WORKERS_FILE before denying repository access.');
+}
+
 // Observe the existing choice without merging roots or reading private file contents.
 export function rootWarnings(home=os.homedir()) {
   return areas.flatMap((parent,index)=>{

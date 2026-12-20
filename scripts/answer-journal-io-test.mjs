@@ -206,3 +206,14 @@ test('a receipt for different frozen command cannot seal this attempt',async t=>
     assert.equal(readJournal(journalPath(receiptsDir,job,q),job,q).state,'receipt_unconfirmed');
   }
 });
+
+test('reconcile does not mark a pending question stale from a local deadline alone',async t=>{
+  const {receiptsDir,file}=fixture(t);
+  await prepare(job,questionId,text,{receiptsDir,readRevision:async()=>7});
+  assert.deepEqual(await reconcile(job,questionId,{
+    receiptsDir,readQuestion:async()=>({answer:null,park:{state:'parked',expires_ms:1}}),
+  }),{state:'pending'});
+  const entry=readJournal(file,job,questionId);
+  assert.equal(entry.state,'prepared');
+  assert.equal(entry.text,text);
+});

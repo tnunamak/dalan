@@ -4,9 +4,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {defaultPath,rootWarnings} from '../src/paths.mjs';
+import {defaultPath,rootWarnings,workerRepoDenialFile} from '../src/paths.mjs';
 import {workspaceCheck} from '../src/projects.mjs';
 import {defaultWitnessRoot,homeIdOf,witnessRootFor} from '../src/restore-witness.mjs';
+
+test('managed worker deny refuses a different shell roster before policy selection',()=>{
+ const configured='/fixture/home/.config/dalan/workers.json';
+ const alternate='/fixture/alternate/workers.json';
+ const marker='/fixture/home/.config/dalan/service-install.json';
+ let probes=0;
+ const stat=file=>{assert.equal(file,marker);probes++;return {};};
+ assert.throws(()=>workerRepoDenialFile(alternate,configured,{stat}),/managed bridge ignores the shell workers file override/);
+ assert.equal(workerRepoDenialFile(configured,configured,{stat}),configured);
+ assert.equal(probes,1,'no marker read is needed when the selected file already agrees');
+ const error=code=>()=>{throw Object.assign(new Error('fixture'),{code});};
+ assert.equal(workerRepoDenialFile(alternate,configured,{stat:error('ENOENT')}),alternate,'manual bridge retains its override');
+ assert.throws(()=>workerRepoDenialFile(alternate,configured,{stat:error('EACCES')}),/Cannot confirm the roster/);
+});
 
 test('read-only witness roots follow each database ID after partial adoption',()=>{
  const parent=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-witness-roots-'));
