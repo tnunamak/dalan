@@ -71,20 +71,29 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     }, stdio: ['ignore', 'ignore', 'pipe'] });
     errors = ''; child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
     // The first recovery point is a separate backup run; give it room on a loaded machine.
-    for (let i = 0; i < (awaitRecoveryPoint ? 600 : 120); i++) {
+    const ready = await pollUntil(awaitRecoveryPoint ? 600 : 120, async () => {
       if (child.exitCode !== null) throw new Error(`fixture bridge failed: ${errors}`);
       // A report-only check is not an updater-readiness or intake gate.
       // In enforcing mode, an ordinary startup that submits waits for verification.
       // A start inside an update still waits only for the updater's own window.
       try {
         const probe = await probeService(home, { ...receipt, repo: selected });
-        if (!awaitRecoveryPoint || probe.recovery_point?.enforced === false) return;
+        if (!awaitRecoveryPoint || probe.recovery_point?.enforced === false) return true;
         if (probe.recovery_point?.state === 'held') throw new Error(`recovery point held: ${probe.recovery_point.message}`);
-        if (probe.recovery_point?.state === 'verified' || probe.recovery_point?.state === 'not_required') return;
+        if (probe.recovery_point?.state === 'verified' || probe.recovery_point?.state === 'not_required') return true;
       } catch (error) { if (/recovery point held/.test(error.message)) throw error; }
+      return undefined;
+    });
+    if (!ready) throw new Error(`fixture bridge timed out: ${errors}`);
+  }
+  // Polls a condition every 50 ms; returns its first defined value, or undefined after `tries`.
+  async function pollUntil(tries, check) {
+    for (let i = 0; i < tries; i++) {
+      const value = await check();
+      if (value !== undefined) return value;
       await delay(50);
     }
-    throw new Error(`fixture bridge timed out: ${errors}`);
+    return undefined;
   }
   function packageFixture(version, changed) {
     const candidate = path.join(home, 'versions', version, 'node_modules/@tnunamak/dalan');
@@ -121,12 +130,10 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     }
     await start({ awaitRecoveryPoint: true });
     if(unverifiedFixture) {
-      let check;
-      for(let i=0;i<200;i++){
-        check=(await probeService(home, receipt)).recovery_point;
-        if(check.state==='held')break;
-        await delay(50);
-      }
+      const check=await pollUntil(200, async () => {
+        const point=(await probeService(home, receipt)).recovery_point;
+        return point.state==='held' ? point : undefined;
+      });
       assert.equal(check?.state,'held');
       assert.equal(check.enforced,false);
       assert.match(check.reason,/fixture-unrecognized-entry/);
