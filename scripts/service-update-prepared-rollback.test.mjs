@@ -3,7 +3,34 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { updateService } from '../src/service-update.mjs';
+import { adoptCandidate, configWriterPostimage, updateService } from '../src/service-update.mjs';
+
+test('forward retention retry keeps the exact journal inode linked to its fallback', () => {
+  const home='/fixture/home', candidate='/fixture/candidate', snapshot=path.join(home,'update-backup','snapshot');
+  const rel=path.join('dot-bridge','service-install.json');
+  const oldReceipt={repo:'/fixture/previous',version:'1.0.0'};
+  const newReceipt={repo:candidate,version:'1.0.1',release_integrity:'fixture-integrity'};
+  const row=value=>({type:'file',...configWriterPostimage(JSON.stringify(value))});
+  for(const mode of ['first adoption','exact resume','unconfirmed resume']) {
+    const first=mode==='first adoption', exact=mode==='exact resume';
+    const tx={candidate,snapshot,candidate_integrity:'fixture-integrity',config_postimages:{}};
+    const current=first?oldReceipt:exact?newReceipt:{...newReceipt,repo:'/fixture/other'};
+    if(!first)tx.config_postimages[rel]=row(exact?newReceipt:current);
+    const writes=[];
+    const notice=adoptCandidate(home,tx,{
+      io:{readFileSync:()=>JSON.stringify({version:'1.0.1'}), lstatSync:()=>({nlink:first?1:2})},
+      leaf:(root,file)=>file!==rel?undefined:root===path.join(snapshot,'.config')?(first?row(oldReceipt):undefined):row(current),
+      receiptFor:()=>({file:path.join(home,'.config',rel),value:{...current}}),
+      saveManifest:()=>writes.push('manifest'),
+      savePostimage:()=>writes.push('journal'),
+      writeAtomic:()=>writes.push('receipt'),
+      exists:()=>first,
+    });
+    assert.deepEqual(writes,first?['manifest','journal','receipt']:[],mode);
+    if(first||exact)assert.equal(notice,'',mode);
+    else assert.match(notice,/did not confirm updating service-install.json/,mode);
+  }
+});
 
 test('a prepared update abort preserves the unit edit and original selection', async t => {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-prepared-rollback-')));

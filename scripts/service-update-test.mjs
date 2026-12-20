@@ -1013,3 +1013,88 @@ test('update reports an enrolled requester marketplace skipped after the owner e
   assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
   assert.equal(fs.readFileSync(config,'utf8'),edited);
 });
+for (const mode of ['owner-edit','no-drift','copy-refused']) {
+  test(`failed update keeps changed config without changing rollback (${mode})`,async()=>{
+    const f=fixture(), local=path.join('dot-bridge','owner-fixture.json');
+    const dir=path.join(f.home,'.config'), file=path.join(dir,local);
+    const before='fixture pre-update value', edited='fixture changed value';
+    fs.writeFileSync(file,before,{mode:0o640});
+    const originalProbe=f.seams.probeService, mkdir=fs.mkdirSync;
+    let changed=false, forced=false;
+    f.seams.probeService=async(home,receipt,options)=>{
+      const result=await originalProbe(home,receipt,options);
+      if(result.version!=='0.7.0')return result;
+      if(!changed){changed=true;if(mode!=='no-drift')fs.writeFileSync(file,edited);}
+      return {...result,version:'fixture-unhealthy'};
+    };
+    if(mode==='copy-refused')fs.mkdirSync=function(target,...args){
+      if(path.basename(String(target))==='changed-config'){
+        forced=true;throw Object.assign(new Error('fixture retained copy refused'),{code:'EIO'});
+      }
+      return mkdir.call(this,target,...args);
+    };
+    try {
+      await assert.rejects(updateService({home:f.home},f.seams),error=>{
+        assert.equal(error.updateOutcome,'rolled_back');
+        const note=error.message.match(/Configuration files changed during the update were kept in (.*); compare them with the restored files\./);
+        if(mode==='no-drift'){assert.equal(note,null);return true;}
+        assert.ok(note);
+        const output=note[1];
+        assert.equal(path.basename(output),mode==='copy-refused'?'changed-config.replaced':'changed-config');
+        assert.equal(fs.readFileSync(path.join(output,local),'utf8'),edited);
+        assert.equal(fs.statSync(path.join(output,local)).mode&0o777,fs.statSync(file).mode&0o777);
+        if(mode==='owner-edit'){
+          assert.equal(fs.statSync(output).mode&0o777,0o700);
+          assert.equal(fs.existsSync(path.join(output,'dot-bridge','service-catalog.json')),false);
+        }
+        return true;
+      });
+    } finally {fs.mkdirSync=mkdir;}
+    assert.equal(changed,true);
+    assert.equal(forced,mode==='copy-refused');
+    assert.equal(fs.readFileSync(file,'utf8'),before);
+    assert.equal(fs.realpathSync(path.join(f.home,'current')),fs.realpathSync(f.repo));
+  });
+}
+
+test('rollback retains custody across an indeterminate archive move and next recovery',async()=>{
+  const f=fixture(),leaf=path.join('dot-bridge','rollback-owner-test.json');
+  const file=path.join(f.home,'.config',leaf);
+  const before='old owner fixture', edited='new owner fixture';
+  fs.writeFileSync(file,before,{mode:0o640});
+  const probe=f.seams.probeService,rename=fs.renameSync;
+  let editedOnce=false,failed=false;
+  f.seams.probeService=async(...args)=>{
+    const result=await probe(...args);
+    if(result.version!=='0.7.0')return result;
+    if(!editedOnce){editedOnce=true;fs.writeFileSync(file,edited);}
+    return {...result,version:'fixture-unhealthy'};
+  };
+  fs.renameSync=function(source,destination,...args){
+    if(!failed&&source===path.join(f.home,'update-backup')&&path.basename(path.dirname(destination)).startsWith('update-backup.kept-')){
+      failed=true;throw Object.assign(new Error('fixture archive rename failed'),{code:'EIO'});
+    }
+    return rename.call(this,source,destination,...args);
+  };
+  try {
+    await assert.rejects(updateService({home:f.home},f.seams),error=>{
+      assert.equal(error.code,'restore_recovery_required');
+      assert.match(error.message,/retention is not confirmed/);
+      assert.doesNotMatch(error.message,/were kept/);
+      return true;
+    });
+  } finally {fs.renameSync=rename;}
+  assert.equal(failed,true);
+  const journal=path.join(f.home,'update-transaction.json');
+  const pending=JSON.parse(fs.readFileSync(journal,'utf8'));
+  assert.ok(fs.existsSync(pending.snapshot));
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+  assert.equal(fs.readFileSync(path.join(f.home,pending.rollback_retention.aside,leaf),'utf8'),edited);
+  assert.equal(recoverService({home:f.home}).outcome,'recovered');
+  assert.equal(fs.existsSync(journal),false);
+  const archives=fs.readdirSync(f.home).filter(name=>name.startsWith('update-backup.kept-'));
+  const retained=archives.map(name=>path.join(f.home,name,'changed-config.replaced',leaf)).filter(p=>fs.existsSync(p));
+  assert.equal(retained.length,1);
+  assert.equal(fs.readFileSync(retained[0],'utf8'),edited);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+});

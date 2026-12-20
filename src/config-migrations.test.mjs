@@ -378,16 +378,18 @@ test('a keep-forward interruption retains the active fence on either side of the
       throw new Error('fixture interrupted forward archive');
     };
     try {
-      assert.throws(()=>recoverService({home:f.home}),/fixture interrupted forward archive/);
-      assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).phase,'switched');
+      // Retention is recorded as its own journal phase before anything moves, and the interruption is the recorded cause.
+      assert.throws(()=>recoverService({home:f.home}),error=>error.code==='restore_recovery_required'&&/fixture interrupted forward archive/.test(error.cause?.message));
+      assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).phase,'forward_retaining');
       assert.equal(fs.realpathSync(path.join(f.home,'current')),candidate);
       fs.renameSync=rename;
       assert.equal(updateWindowOpen(f.home,{onAbandoned:()=>{}}),true);
       const forward=recoverService({home:f.home,automatic:true});
       assert.equal(forward.outcome,'rolled_forward');
-      assert.equal(forward.kept,kept);
-      assert.equal(fs.existsSync(path.join(kept,'update-backup','snapshot','.snapshot-complete.json')),true);
-      assert.equal(fs.existsSync(path.join(kept,'update-transaction.json')),true);
+      // After a move the retry finds that exact archive; before one it makes a fresh archive name.
+      if(moved)assert.equal(forward.kept,kept);
+      assert.equal(fs.existsSync(path.join(forward.kept,'update-backup','snapshot','.snapshot-complete.json')),true);
+      assert.equal(fs.existsSync(path.join(forward.kept,'update-transaction.json')),true);
       assert.equal(fs.existsSync(journal),false);
     } finally { fs.renameSync=rename;if(previous===undefined)delete process.env.DALAN_WITNESS_DIR;else process.env.DALAN_WITNESS_DIR=previous; }
   }

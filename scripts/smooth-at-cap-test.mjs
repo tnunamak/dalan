@@ -49,7 +49,7 @@ try {
     assert.equal(s.recordSuccessfulClaimWork('worked',worked.claim_id,SUBJECT,W),true,'fixture records successful work');
     at(8.9);assert.deepEqual(s.sweepStaleLeases(),[],'inside the silence limit nothing expires');
     at(9);
-    assert.deepEqual(s.sweepStaleLeases(),['quiet','polled'],'quiet and get-only claims expire; the worked claim stays');
+    assert.deepEqual(s.sweepStaleLeases().sort(),['polled','quiet'],'quiet and get-only claims expire; the worked claim stays'); // jobs made at the same instant have no promised order
     assert.equal(status(s,'quiet'),'queued','the silent claim is requeued exactly as after a lease expiry');
     assert.equal(status(s,'polled'),'queued','a get does not renew under R-19');
     assert.match(reasons(s,'quiet')[0],/^silent: /,'the lifecycle reason is its own: silent');
@@ -59,7 +59,8 @@ try {
     at(13.9);assert.deepEqual(s.sweepStaleLeases(),[],'work 8.9 minutes ago keeps the claim');
     at(14);assert.deepEqual(s.sweepStaleLeases(),['worked'],'the worked claim expires once its work stops for the limit');
     assert.match(reasons(s,'worked')[0],/^silent: /,'the worked claim also expires as silent');
-    const again=claim(s,'quiet');
+    // The two jobs expired at the same instant, so either may lead the queue; claim whichever does.
+    const again=claim(s,order(s).find(id=>id==='quiet'||id==='polled'));
     assert.equal(again.epoch,2,'a silent claim can be claimed again at once');
     assert.throws(()=>s.progress('polled',polled.claim_id,'late',SUBJECT,false,W),/lease_expired|claim/,'a late call from the expired session is refused');
     pass('silence expiry: quiet and get-only claims expire, worked claim stays until its work stops, reason is silent, reclaim works');

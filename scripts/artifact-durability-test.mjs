@@ -97,8 +97,8 @@ test('the sweep keeps bytes a W2 terminal row promises and a fresh staging file,
   const fresh=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_freshstaging1-0123abcd`);
   const stale=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_stalestaging1-0123abcd`);
   fs.writeFileSync(fresh,'x');fs.writeFileSync(stale,'x');
-  const freshTime=new Date(Date.now());fs.utimesSync(fresh,freshTime,freshTime); // mtime must agree with the sweep's Date.now(), not the filesystem clock alone
-  const old=new Date(Date.now()-ARTIFACT_STAGING_HORIZON_MS-60000);fs.utimesSync(stale,old,old);
+  const freshTime=new Date(now);fs.utimesSync(fresh,freshTime,freshTime); // ages are judged on Store time, so a jumping host clock cannot age a file early
+  const old=new Date(now-ARTIFACT_STAGING_HORIZON_MS-60000);fs.utimesSync(stale,old,old);
   const summary=await ws.sweepExpired(()=>{});
   assert.equal(summary.errors,0);
   assert.ok(fs.existsSync(path.join(dir,kept.artifact_id)),'promised artifact bytes survive');
