@@ -832,9 +832,9 @@ function discardJournal(home, tx, { warnOnFallbackRemoval = false } = {}) {
     fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
   } catch (error) {
     if (!warnOnFallbackRemoval) throw error;
-    // Only a managed start of the committed release can defer removal. The
-    // journal is already confirmed; leave it for the next start, not rollback.
-    return 'Committed update fallback cleanup did not finish. The selected release can start; a later start will retry cleanup.';
+    // The decision is already confirmed; retain its journal so the next
+    // managed start can retry removal, not replay recovery.
+    return 'Update fallback cleanup did not finish. The selected release can start; a later start will retry cleanup.';
   }
   const dir=fs.openSync(home,'r');
   try {
@@ -865,7 +865,7 @@ function archiveQualifiedUpdateFallback(home,tx,retainExtra,options={}) {
 }
 
 function restoreFromJournal(home, tx, { automatic = false } = {}) {
-  const cleanup = { warnOnFallbackRemoval: automatic && tx.phase === 'committed' };
+  const cleanup = { warnOnFallbackRemoval: automatic && (tx.cleanup_confirmed === true || tx.phase === 'committed') };
   if (tx.cleanup_confirmed) return discardJournal(home, tx, cleanup) ?? null;
   if(tx.rollback_retention) {
     const notice=finishRollbackConfigRetention(home,tx);
