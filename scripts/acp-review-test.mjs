@@ -2321,7 +2321,10 @@ registerCase(608, async () => fixture(async f => {
   const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
   const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel with an unreadable intent file.`);
   await f.waitForAdmission(sid, rid);
-  await writeFile(join(f.home,'state',`${sid}.json.cancel`),'{}',{mode:0o644});
+  const unreadable = join(f.home,'state',`${sid}.json.cancel`);
+  await writeFile(unreadable, '{}', {mode:0o600});
+  // Explicitly set the wrong mode; a restrictive host umask otherwise makes this fixture private.
+  chmodSync(unreadable, 0o644);
   adapter.cancel(sid);
   assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
   const text=adapter.rawText('agent_message_chunk');
@@ -2351,7 +2354,10 @@ registerCase(610, async () => fixture(async f => {
   const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
   const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel with an unreadable intent file.`);
   await f.waitForAdmission(sid, rid);
-  await writeFile(join(f.home,'state',`${sid}.json.cancel`),'{}',{mode:0o644});
+  const unreadable = join(f.home,'state',`${sid}.json.cancel`);
+  await writeFile(unreadable, '{}', {mode:0o600});
+  // Explicitly set the wrong mode; a restrictive host umask otherwise makes this fixture private.
+  chmodSync(unreadable, 0o644);
   adapter.cancel(sid);
   assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
   const reply=await bounded(adapter.prompt(sid,'Continue.'));

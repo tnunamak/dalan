@@ -1528,7 +1528,7 @@ async function main() {
       try { listing=await request(questionPath,'GET',null,owner()); }
       catch(error) { if([401,403,404,410].includes(error.http_status)) throw unavailable(); throw error; }
       if(listing?.available===false||!Array.isArray(listing?.questions)||!listing.questions.some(q=>q?.question_id===questionId))throw unavailable();
-      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
+      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,returnStale:true,
         readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
         // v3 W2.3: the requester tool sets DALAN_ANSWERED_BY=model for its model caller; the bridge then needs opt-in, budget and exact authority.
         post:envelope=>request('/answer','POST',process.env.DALAN_ANSWERED_BY==='model'

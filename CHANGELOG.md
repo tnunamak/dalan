@@ -2,6 +2,20 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.94
+
+T3 requesters can send new work again. 0.9.93 refused every new job whose result goes back to a T3 thread, because it shipped a T3 adapter that differs from the one its T3 routes were checked with. If you run 0.9.93, update to 0.9.94; if you run 0.9.92, you can update straight to 0.9.94 and everything in the 0.9.93 notes below applies.
+
+### Before you update
+
+- **From 0.9.92.** Read the 0.9.93 notes: the database moves from schema 90 to 92 and Dalan saves an encrypted pre-upgrade copy first.
+- **From 0.9.93.** The database stays at schema 92; no restore is needed to go back to 0.9.93, but 0.9.93 refuses T3 requesters.
+
+### Changes
+
+- **T3 submissions.** This release restores the T3 adapter that 0.9.92 shipped and its routes were checked with. A release check now stops any package whose T3 adapter does not match its route records.
+- **T3 behaviour set aside until the routes are checked again.** Wait messages no longer say when result checks are still running, and the adapter no longer shows the newer preparation lines, separate per-job cancellation tracking or the dedicated stale-answer message. A stale answer is still never reported as recorded.
+
 ## 0.9.93
 
 Dalan no longer holds new work while it checks a backup, and an owner gets a clearer, safer bridge. This release also fixes the 0.9.92 known issue: a retry after a rolled-back update now says how to repair the install instead of rolling back again.
@@ -446,8 +460,6 @@ You can now connect Cursor, Claude Desktop, VS Code Copilot, Zed, Windsurf, Open
 ## 0.9.53
 
 Requesters can now send authorized implementation work with a selected evidence file through the CLI or MCP and recover the original work after reconnecting.
-
-## Unreleased
 
 ## 0.9.52
 
