@@ -209,22 +209,31 @@ export function applyConfigMigrations({ home, fromVersion, toVersion, migrations
           // Atomic rename is not CAS against a non-cooperating editor; make
           // the comparison at the last possible boundary before replacing.
           requireImage(entry.file,entry.current);
-        },afterReplace:()=>written.push({file:entry.file,before:entry.current,applied})});
+        },afterReplace:()=>written.push({file:entry.file,before:entry.current,applied,backup})});
         requireImage(entry.file,applied);
         report.push({ ...publicEntry(entry), status: 'applied', backup });
       }
     } catch (error) {
-      const skipped = [];
+      const skipped = [], unrestored = [];
       let staleRollback = false;
-      for (const {file,before,applied} of written.reverse()) {
-        try { writeAtomic(file,before.bytes,{beforeReplace:()=>requireImage(file,applied)}); }
+      for (const {file,before,applied,backup} of written.reverse()) {
+        try {
+          writeAtomic(file,before.bytes,{beforeReplace:()=>requireImage(file,applied)});
+          // A rename that reported success is not proof; read the restored bytes back.
+          requireImage(file,before,{identity:false});
+        }
         catch (rollbackError) {
           skipped.push(path.basename(file));
-          staleRollback ||= rollbackError.code === 'config_migration_stale';
+          if (rollbackError.code === 'config_migration_stale') staleRollback = true;
+          else unrestored.push({file,backup});
         }
       }
+      // A restore that failed for any reason other than an owner's concurrent edit is not confirmed: say so, and keep the exact backups.
+      if (unrestored.length)
+        throw Object.assign(new Error(`config_migration_rollback_unconfirmed: Configuration rollback could not be verified for ${skipped.join(', ')}. Keep the private backups and use service recovery before retrying.`,{cause:error}),
+          {code:'config_migration_rollback_unconfirmed',unrestored});
       const outcome = skipped.length ? `Rollback withheld for ${skipped.join(', ')}; backups were kept.` : 'Earlier migration writes were rolled back.';
-      throw Object.assign(new Error(`Config migration failed: ${String(error.message).slice(0, 300)} ${outcome}`), {
+      throw Object.assign(new Error(`Config migration failed: ${String(error.message).slice(0, 300)} ${outcome}`,{cause:error}), {
         code: staleRollback ? 'config_migration_stale' : error.code ?? 'config_migration_failed',
       });
     }
