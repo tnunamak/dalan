@@ -309,7 +309,7 @@ const SERVICE_HOME_ENTRIES = ['.bridge-restore-open.sqlite', '.config', '.local'
 export const isServiceHomeEntry = name => SERVICE_HOME_ENTRIES.includes(name) || /^update-backup\.kept-[0-9TZ]+-[0-9]+$/.test(name);
 function checkHomeScope(home, configDir, o, workers) {
   if (!fs.existsSync(home)) return { receiptFile: path.join(configDir, 'service-install.json'), hasReceipt: false };
-  const rootEntries = fs.readdirSync(home);
+  const rootEntries = fs.readdirSync(home).filter(name=>!['update-lock.sqlite','update-lock.sqlite-journal'].includes(name));
   if (!rootEntries.length) return { receiptFile: path.join(configDir, 'service-install.json'), hasReceipt: false };
   if (rootEntries.some(name => !isServiceHomeEntry(name))) fail(`${home} contains unrelated data; use a fresh home or one created by dalan service migrate-workers`);
   if (!rootEntries.includes('.config')) fail(`${home} has no Dalan config directory; refusing to adopt it`);
@@ -554,11 +554,30 @@ function assertGozarStatePath(env) {
   }
 }
 
+function serviceInstallWriteScope(home) {
+  let release;
+  return {
+    ensure(){
+      assertManagedSchemaUnfenced(home);
+      if(!release&&fs.lstatSync(home,{throwIfNoEntry:false})){
+        assertRealDirectoryPath(home,{owner:true});
+        release=acquireUpdateLock(home);
+      }
+    },
+    release(){ release?.(); },
+  };
+}
+
 export async function installService(o, seams = {}) {
   const env = seams.env ?? process.env;
   if (!path.isAbsolute(o.home) || !SAFE_PATH.test(o.home)) fail('--home must be an absolute service-safe path');
   assertManagedSchemaUnfenced(o.home);
-  return o.writeUnitsOnly ? installServiceLocked(o, seams) : withRouteInstallLock(env, o.home, () => installServiceLocked(o, seams));
+  const run=async()=>{
+    const scope=serviceInstallWriteScope(o.home);
+    try { scope.ensure(); return await installServiceLocked(o,seams,scope); }
+    finally { scope.release(); }
+  };
+  return o.writeUnitsOnly ? run() : withRouteInstallLock(env, o.home, run);
 }
 
 // A supplied address does not silently opt into a provider or strand a route.
@@ -568,8 +587,8 @@ export function serviceUsesRouteProvider({external,gozar,previous,pending}) {
   return false;
 }
 
-async function installServiceLocked(o, seams) {
-  assertManagedSchemaUnfenced(o.home);
+async function installServiceLocked(o, seams, scope) {
+  scope.ensure();
   const env = seams.env ?? process.env;
   const platform = seams.platform ?? process.platform;
   if (!['linux', 'darwin'].includes(platform)) fail('dalan service install needs Linux with a systemd user manager or macOS with launchd');
@@ -684,6 +703,7 @@ async function installServiceLocked(o, seams) {
   }
   if (updateNeedsReplace) isLoaded(labels.update, seams.launchd);
   if (o.writeUnitsOnly) {
+    scope.ensure();
     if (replaceLegacyUnit || Object.keys(replaceableUnits).length) fail('rerun without --write-units-only to enroll an existing service for updates');
     if (mac) {
       for (const [filename, text] of Object.entries(files)) writeAgentPreviewFile(path.join(unitDir, filename), text);
@@ -707,7 +727,9 @@ async function installServiceLocked(o, seams) {
   const consent = seams.consent ?? (async () => fail('A durable route needs your explicit approval in a terminal.'));
   const setup = seams.setup && (candidate => seams.setup({ gozar, candidate, home: routeHome, env }));
   const allocateRoute = async origin => {
+    scope.ensure();
     const remember = ref => {
+      scope.ensure();
       const next = { ...ref, port: o.port };
       writeAtomic(pendingPath, JSON.stringify(next));
       pending = next;
@@ -728,6 +750,7 @@ async function installServiceLocked(o, seams) {
     const wanted = buildQuery({ home: routeHome, target: o.target.value, usage: { kind: 'durable', routeId: saved?.routeId ?? 'dalan-main' },
       route: o.route ?? saved?.routeName ?? undefined, origin, address: 'stable' });
     const { query, pick } = await resolveRouteWord({ gozar, query: wanted });
+    scope.ensure();
     return ensureDurableRoute({ gozar, query, pick, consent, setup, remember, recovery: pending, external });
   };
   if (allocate) {
@@ -739,7 +762,9 @@ async function installServiceLocked(o, seams) {
   const prepared = installReceipt(o.home, configDir, o, profile.workers, previous);
   const planDigest = serviceInstallPlanDigest(prepared);
   if (!planDigest) fail('could not bind the inspected service install plan');
+  scope.ensure();
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  scope.ensure();
   const homeBinding = serviceHomeDirectoryDigest(o.home, configDir);
   const changedHome = () => fail('this is no longer the inspected service home; refusing to confirm setup');
   if (!homeBinding || (homeScope.homeBinding !== undefined && homeScope.homeBinding !== homeBinding)) changedHome();
@@ -843,7 +868,7 @@ async function installServiceLocked(o, seams) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
   }
-  await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
+  await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform, updateLockHeld: true });
   // A new node path or home changes the steward units, so an install that had the schedule on writes them again.
   if (previous?.steward === true && platform === 'linux') await setSteward({ home: o.home, enabled: true, refresh: true }, { ...seams, env, spawn, platform });
   const installed = checkedReceipt();
@@ -891,20 +916,18 @@ export async function uninstallService({ home, confirmRouteStop, revoke = [] }, 
     // Never stop units or move the home out from under an update: hold the
     // update lock for the whole uninstall, and refuse while an update
     // journal is pending so its recovery path stays in place.
-    let releaseUpdateLock;
-    if (readReceipt(home)) {
-      releaseUpdateLock = acquireUpdateLock(home);
-      if (fs.existsSync(path.join(home, 'update-transaction.json'))) {
-        releaseUpdateLock();
+    const scope=serviceInstallWriteScope(home);
+    try {
+      scope.ensure();
+      if (fs.existsSync(path.join(home, 'update-transaction.json')))
         fail('a service update is pending recovery for this home; run dalan service recover before uninstalling');
-      }
-    }
-    try { return await uninstallServiceLocked({ home, confirmRouteStop, revoke: [...new Set(revoke)] }, seams); }
-    finally { releaseUpdateLock?.(); }
+      return await uninstallServiceLocked({ home, confirmRouteStop, revoke: [...new Set(revoke)] }, seams, scope);
+    } finally { scope.release(); }
   });
 }
 
-async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams) {
+async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams, scope) {
+  scope.ensure();
   const env = seams.env ?? process.env, platform = seams.platform ?? process.platform, mac = platform === 'darwin';
   const receipt = readReceipt(home);
   const pendingPath = pendingInstallPath(env, home);
@@ -922,6 +945,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
     const view = observed.view;
     const subject = view?.handle ?? { operationId: pending.operationId };
     if (!confirmRouteStop || !await confirmRouteStop(subject)) fail('The saved route or pending operation requires explicit approval.');
+    scope.ensure();
     releasePending = async () => {
       if (view && (view.state !== 'released' || view.cleanup.state !== 'confirmed' || view.published !== null)) {
         const result = await closeExactRoute(gozar, { ...pending, handle: view.handle });
@@ -1121,9 +1145,13 @@ export async function serviceMain(argv, seams = {}) {
       fail('Use dalan service install --home ABSOLUTE_PATH --repair-restored-home --confirm-same-home');
     if(!parsed['--confirm-same-home'])fail('Confirm this is the original stopped home by passing --confirm-same-home.');
     assertManagedSchemaUnfenced(home);
-    const result=rebindStoppedLegacyRollback(home,defaultPath(home,'.config/dot-bridge'),defaultPath(home,'.local/share/dot-bridge'));
-    (seams.out??console.log)('Restored home binding repaired. The service was not started and its release, keys and routes were not changed.');
-    return result;
+    assertRealDirectoryPath(home,{owner:true});
+    const release=acquireUpdateLock(home);
+    try {
+      const result=rebindStoppedLegacyRollback(home,defaultPath(home,'.config/dot-bridge'),defaultPath(home,'.local/share/dot-bridge'));
+      (seams.out??console.log)('Restored home binding repaired. The service was not started and its release, keys and routes were not changed.');
+      return result;
+    } finally { release(); }
   }
   const o = parseOptions(args, seams.env ?? process.env);
   if (o.help) return serviceMain(['help'], seams);

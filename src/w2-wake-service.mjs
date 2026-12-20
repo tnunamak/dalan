@@ -88,11 +88,14 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   // The production observer for worker routes: the serving worker release id, the host receipt protocol, and the paired
   // installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
   observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(servingReleaseOf(servingReleaseId))(inst,route),
-  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{}}) {
+  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{},canWrite=()=>true}) {
   // `servingReleaseId` is a string or a function returning it, read at each check: the server builds the worker release after this.
   const releaseId=()=>servingReleaseOf(servingReleaseId);
   const switchOn=autoContinuationEnabled===true;
-  const db=store.db, tx=fn=>store.inTransaction(fn), effects=store.w2Effects;
+  const db=store.db, tx=fn=>{
+    if(!canWrite())throw Object.assign(new Error('The managed schema update is holding writes'),{code:'update_in_progress'});
+    return store.inTransaction(fn);
+  }, effects=store.w2Effects;
   migrateW2RouteQualification(db);
   /** One wake route for one target worker: the route-record decision (cached as a certificate) must pass for that worker's record.
    *  Without a worker (the owner's switch, status) a route is qualified when any mapped worker is; deliver and the claim name the job's worker. */
@@ -400,7 +403,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       expectedKey,generation,bodyDigest:sha(prompt),sessionId,stopGeneration,prompt,now:()=>store.nowMs(),wallNow:clock,talk,
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
       authorizeStart:()=>enabled(MASTER_ROUTE)&&(kind!=='blocker'||enabled(CLARIFY_ROUTE))&&
-        (targetWorkerOf(requestId)??'')===jobWorker&&authorizeStart?.()===true,
+        canWrite()&&(targetWorkerOf(requestId)??'')===jobWorker&&authorizeStart?.()===true,
       checkRoute:()=>{
         if(!switchOn||!enabled(MASTER_ROUTE))return {ok:false,reason:'wake_off'};
         if(kind==='blocker'&&!enabled(CLARIFY_ROUTE))return {ok:false,reason:'clarify_off'};
@@ -541,9 +544,11 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
 
   /** At bridge start: release starts no runner can still accept, then read back accepted starts that have no receipt. */
   async function reconcile() {
+    if(!canWrite())return 0;
     const pending=tx(()=>reconcileAfterRestart(db,effects));
     const inst=installation();
     for(const key of pending) {
+      if(!canWrite())break;
       const row=effects.get(key);
       if(inst&&row&&row.installation_id===inst.installationId&&row.incarnation===inst.incarnation) await readBack({store:{db,transaction:tx},effects,command:command(inst.isolation),row,
         queryId:sha(`${key}:${clock()}`).slice(0,32),talk,now:()=>store.nowMs(),wallNow:clock});

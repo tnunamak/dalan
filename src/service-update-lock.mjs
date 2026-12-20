@@ -3,14 +3,37 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { assertManagedSchemaUnfenced } from './managed-schema-fence.mjs';
 
+const heldUpdateLocks=new WeakMap();
+
+// The returned release function is also a process-local capability. A generic SQLite
+// lock, a forged callback, a released handle or a handle for a different home is not proof.
+export function assertHeldUpdateLock(home,token) {
+  const proof=typeof token==='function'&&heldUpdateLocks.get(token);
+  let current;
+  if(proof){
+    try {
+      if(fs.realpathSync(home)===proof.home)current=fs.lstatSync(path.join(home,'update-lock.sqlite'));
+    } catch { /* an unverifiable lock is not authority */ }
+  }
+  if(!current?.isFile()||current.dev!==proof.dev||current.ino!==proof.ino)
+    throw Object.assign(new Error('A live update lock for this service home is required.'),{code:'update_lock_required'});
+}
+
 // Keep the inode: deleting a lock file would let a new caller lock a different file.
 // SQLite's exclusive lock is released by the kernel even if the updater is killed.
 export function acquireUpdateLock(home) {
   assertManagedSchemaUnfenced(home);
+  const real=fs.realpathSync(home);
   const release = acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running');
-  try { assertManagedSchemaUnfenced(home); }
+  let info;
+  try { assertManagedSchemaUnfenced(home); info=fs.lstatSync(path.join(home,'update-lock.sqlite')); }
   catch (error) { release(); throw error; }
-  return release;
+  const unlock=()=>{
+    if(!heldUpdateLocks.delete(unlock))return;
+    release();
+  };
+  heldUpdateLocks.set(unlock,{home:real,dev:info.dev,ino:info.ino});
+  return unlock;
 }
 
 export function acquirePrivateLock(file, busyMessage) {

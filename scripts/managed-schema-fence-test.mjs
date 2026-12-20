@@ -10,10 +10,10 @@ import { dbBackupCommand } from '../src/db-backup-cli.mjs';
 import { setAutoUpdate } from '../src/service-auto-update.mjs';
 import { requireUpgradeCustody } from '../src/service-recovery-custody.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
-import { acquirePrivateLock, acquireUpdateLock } from '../src/service-update-lock.mjs';
+import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { requireManagedSchemaHostBoundary, writeManagedSchemaHoldUnderLock } from '../src/managed-schema-fence.mjs';
 import { recoverService, updateService } from '../src/service-update.mjs';
-import { serviceMain } from '../src/service.mjs';
+import { installService, serviceMain, uninstallService } from '../src/service.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 
 const stages=['freeze-requested','draining','frozen','capture','sealed','restore-one','restore-two',
@@ -89,18 +89,24 @@ test('I1 custody gate still requires full separate recovery evidence',t=>{
 
 test('I5/I9 a holder persists a private sequence-pinned hold; losing the process lock does not clear it',t=>{
   const home=homeFixture(t);
-  const unlock=acquirePrivateLock(path.join(home,'update-lock.sqlite'),'busy fixture');
+  const unlock=acquireUpdateLock(home);
   const oldGeneration='aa'.repeat(32), candidate='bb'.repeat(32), id='ab'.repeat(16);
   const first={V:1,id,phase:'freeze-requested',sequence:1,oldGeneration,candidate};
   try{
-    writeManagedSchemaHoldUnderLock(home,first);
-    assert.throws(()=>writeManagedSchemaHoldUnderLock(home,{...first,phase:'draining',sequence:3}),typed);
-    assert.throws(()=>writeManagedSchemaHoldUnderLock(home,{...first,candidate:'cc'.repeat(32),sequence:2}),typed);
-    writeManagedSchemaHoldUnderLock(home,{...first,phase:'draining',sequence:2});
+    assert.throws(()=>writeManagedSchemaHoldUnderLock(home,first,()=>{}),{code:'update_lock_required'});
+    const different=homeFixture(t);
+    assert.throws(()=>writeManagedSchemaHoldUnderLock(different,first,unlock),{code:'update_lock_required'});
+    writeManagedSchemaHoldUnderLock(home,first,unlock);
+    assert.throws(()=>writeManagedSchemaHoldUnderLock(home,{...first,phase:'draining',sequence:3},unlock),typed);
+    assert.throws(()=>writeManagedSchemaHoldUnderLock(home,{...first,candidate:'cc'.repeat(32),sequence:2},unlock),typed);
+    assert.throws(()=>writeManagedSchemaHoldUnderLock(home,{...first,phase:'frozen',sequence:2},unlock),typed);
+    writeManagedSchemaHoldUnderLock(home,{...first,phase:'draining',sequence:2},unlock);
+    assert.throws(()=>writeManagedSchemaHoldUnderLock(home,{...first,phase:'freeze-requested',sequence:3},unlock),typed);
   }finally{unlock();}
   const marker=path.join(home,'managed-schema-fence.json');
   assert.equal(fs.lstatSync(marker).mode&0o777,0o600);
   assert.equal(JSON.parse(fs.readFileSync(marker)).sequence,2);
+  assert.throws(()=>writeManagedSchemaHoldUnderLock(home,{...first,phase:'frozen',sequence:3},unlock),{code:'update_lock_required'});
   assert.throws(()=>checkUpdateFence({home,version:'0.9.92'}),typed);
   assert.throws(()=>acquireUpdateLock(home),typed);
 });
@@ -111,23 +117,28 @@ test('I2 no existing supervisor, same-UID legacy timer, or caller data qualifies
 });
 
 test('I5 actual forced termination at each durable marker leaves participating current code fenced',async t=>{
-  const home=homeFixture(t);
   const hold=new URL('../src/managed-schema-fence.mjs',import.meta.url).href;
   const lock=new URL('../src/service-update-lock.mjs',import.meta.url).href;
   const childCode=`
 import { writeManagedSchemaHoldUnderLock } from ${JSON.stringify(hold)};
-import { acquirePrivateLock } from ${JSON.stringify(lock)};
-import path from 'node:path';
-const [home,phase,sequence]=process.argv.slice(1);
-const release=acquirePrivateLock(path.join(home,'update-lock.sqlite'),'fixture lock unexpectedly busy');
+import { acquireUpdateLock } from ${JSON.stringify(lock)};
+const [home,phases]=process.argv.slice(1);
+const release=acquireUpdateLock(home);
 process.on('exit',release);
-writeManagedSchemaHoldUnderLock(home,{V:1,id:'12'.repeat(16),phase,sequence:Number(sequence),
-  oldGeneration:'aa'.repeat(32),candidate:'bb'.repeat(32)});
+for(const [i,phase] of JSON.parse(phases).entries())
+  writeManagedSchemaHoldUnderLock(home,{V:1,id:'12'.repeat(16),phase,sequence:i+1,
+    oldGeneration:'aa'.repeat(32),candidate:'bb'.repeat(32)},release);
 process.on('message',()=>{}); // Keep the worker alive until the test terminates it.
 process.send('durable');
 `;
-  for (const [i,phase] of stages.entries()) {
-    const child=spawn(process.execPath,['--input-type=module','-e',childCode,home,phase,String(i+1)],
+  for (const phase of stages) {
+    const home=homeFixture(t);
+    const rollback=stages.slice(stages.indexOf('rollback-stage'),stages.indexOf('blocked'));
+    const forward=stages.slice(0,stages.indexOf('rollback-stage'));
+    const steps=phase==='blocked'?['freeze-requested','blocked']:rollback.includes(phase)
+      ? [...forward.slice(0,forward.indexOf('candidate-selected')+1),...rollback.slice(0,rollback.indexOf(phase)+1)]
+      : forward.slice(0,forward.indexOf(phase)+1);
+    const child=spawn(process.execPath,['--input-type=module','-e',childCode,home,JSON.stringify(steps)],
       {stdio:['ignore','ignore','inherit','ipc']});
     const exit=once(child,'exit');
     try {
@@ -170,4 +181,49 @@ test('I2/I5 owner JSON commands expose the typed refusal and pre-start recovery 
     assert.equal(JSON.parse(r.stderr).code,'update_in_progress');
   }
   assert.deepEqual(fs.readdirSync(home),['managed-schema-fence.json']);
+});
+
+function publishFixtureHold(home){
+  const lock=acquireUpdateLock(home);
+  try {
+    writeManagedSchemaHoldUnderLock(home,{V:1,id:'fe'.repeat(16),phase:'freeze-requested',sequence:1,
+      oldGeneration:'3'.repeat(64),candidate:'4'.repeat(64)},lock);
+  } finally { lock(); }
+}
+test('install, receiptless uninstall, and binding repair reject a hold published after their last old admission read',async t=>{
+  for(const [name,checks,run] of [
+    ['install',2,home=>installService({home,writeUnitsOnly:true},{platform:'unexpected-admission'})],
+    ['receiptless uninstall',1,home=>uninstallService({home,revoke:[]},{env:{...process.env,XDG_CONFIG_HOME:path.join(home,'xdg')}})],
+    ['binding repair',1,home=>serviceMain(['install','--home',home,'--repair-restored-home','--confirm-same-home'])],
+  ]){
+    const home=homeFixture(t),marker=path.join(home,'managed-schema-fence.json');
+    const stat=fs.lstatSync;
+    let calls=0,injected=false;
+    const mock=t.mock.method(fs,'lstatSync',(file,options)=>{
+      if(file===marker&&!injected&&++calls===checks){
+        injected=true;
+        publishFixtureHold(home);
+        // Return the stale absence to the caller's original assert.
+        throw Object.assign(new Error('fixture stale absence'),{code:'ENOENT'});
+      }
+      return stat(file,options);
+    });
+    try{ await assert.rejects(run(home),typed,name); }finally{mock.mock.restore();}
+    assert.ok(injected,'no race at '+name);
+    assert.ok(fs.existsSync(marker));
+    assert.equal(fs.existsSync(path.join(home,'current')),false);
+  }
+});
+test('check-only update refuses if a hold is published while registry lookup is in flight',async t=>{
+  const home=homeFixture(t),repo=path.join(home,'fixture-package'),cfg=path.join(home,'.config/dot-bridge');
+  fs.mkdirSync(repo,{recursive:true,mode:0o700});
+  fs.mkdirSync(cfg,{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(repo,'package.json'),'{"version":"0.9.94"}');
+  fs.writeFileSync(path.join(cfg,'service-install.json'),JSON.stringify({schema_version:1,home,unit:'dalan-fixture.service',repo,node:process.execPath,unit_dir:home}),{mode:0o600});
+  let fetched=false;
+  await assert.rejects(updateService({home,check:true},{
+    latestRelease:async()=>{fetched=true;publishFixtureHold(home);return {name:'@tnunamak/dalan',version:'0.9.95'};},
+  }),typed);
+  assert.ok(fetched);
+  assert.equal(fs.existsSync(path.join(home,'update-result.json')),false);
 });

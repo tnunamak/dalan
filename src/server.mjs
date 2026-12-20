@@ -52,7 +52,7 @@ import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import {fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv, t3DeliveryDryRun} from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
-import { managedSchemaFenceActive } from './managed-schema-fence.mjs';
+import { managedSchemaFenceActive, managedSchemaHoldError } from './managed-schema-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
@@ -341,7 +341,19 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
 let restartPhase='open';
 // An already-running process cannot reopen just because a record disappeared.
 let schemaHoldLatched=false;
-const schemaHeld=()=>schemaHoldLatched ||= managedSchemaFenceActive(home);
+const schemaWriteConnections=new Set();
+const schemaHeld=()=>{
+  if(!schemaHoldLatched&&managedSchemaFenceActive(home)){
+    schemaHoldLatched=true;
+    // Backstop for admitted async callbacks, independent of the entry-point checks.
+    for(const db of schemaWriteConnections)db.exec('PRAGMA query_only=ON');
+  }
+  return schemaHoldLatched;
+};
+const protectSchemaWrites=db=>{
+  schemaWriteConnections.add(db);
+  if(schemaHeld())db.exec('PRAGMA query_only=ON');
+};
 const quiescing=()=>schemaHeld()||restartPhase!=='open';
 const sealing=()=>schemaHeld()||restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
@@ -370,6 +382,7 @@ const store = new Store(bridgeDb,{
   // M-347: a W1 retirement decision carries the owner issuer derived from the operator key (the one-owner bridge's owner proof).
   ownerIssuer:ownerIssuerFingerprint(operatorKey)
 });
+protectSchemaWrites(store.db);
 ensureRecentOwnerInboxIndexes(store.db);
 // Start backup observation before either listener. The independent updater
 // window still protects rollback, even when backup observation is report-only.
@@ -382,7 +395,7 @@ const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   required:managedRecoveryPoint,
   enforced:MANAGED_RECOVERY_POINT_ENFORCED,
   canCheck:()=>!updateWindowOpen()&&!quiescing()&&!fs.existsSync(path.join(configDir,'service-catalog.json')),
-  confirm:proof=>store.inTransaction(()=>confirmServiceRecoveryPoint(recoveryPointHome,proof)),
+  confirm:proof=>{ if(schemaHeld())throw managedSchemaHoldError(); return store.inTransaction(()=>confirmServiceRecoveryPoint(recoveryPointHome,proof)); },
   onState:state=>log({kind:'managed_recovery_point',...state}),
 });
 
@@ -553,7 +566,7 @@ const t3PostHandler=createT3PostHandler({store,now:()=>store.nowMs()});
 const lentEnvironments=createLentEnvironments({file:readEnv('DALAN_LENT_EXEC_FILE')||path.join(configDir,'lent-exec.json')});
 const lentSource=createLentSource({mirrorFor:createMirrorProvider({root:path.join(dataDir,'lent-mirrors'),env:()=>hostGitEnv(),
   candidates:(repo,{worker}={})=>[()=>mirrorPath(repo,{worker}),()=>mirrorPath(repo)].flatMap(f=>{try{return [f()];}catch{return [];}})})});
-const lentRuns=createLentRuns({store,root:path.join(dataDir,'runs'),environments:lentEnvironments,source:lentSource,log:entry=>log(entry)});
+const lentRuns=createLentRuns({store,canWrite:()=>!schemaHeld(),root:path.join(dataDir,'runs'),environments:lentEnvironments,source:lentSource,log:entry=>log(entry)});
 // Frees a held epoch whose only outside effects are host command runs once the host shows those runs stopped (or none started).
 const hostLentStop=createHostLentStopObserver({store,systemd:lentRuns.systemd,log:entry=>log(entry)});
 let hostLentStopRunning=false;
@@ -747,6 +760,7 @@ if(builtinMode) {
     workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
+  protectSchemaWrites(as.store.db);
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
@@ -1294,6 +1308,7 @@ const ownerWaitResponses=createOwnerWaitResponses({
   denied:res=>json(res,404,{error:'assignment not found'}),
 });
 function answerRegisteredWaiter(res,requestId) {
+  if(schemaHeld())return refuseDuringUpdate(res);
   if(ownerWaitResponses.check(res,requestId)) return json(res,200,waitSummary(requestId));
 }
 function artifactIdsFor(requestId, report) {
@@ -1355,6 +1370,7 @@ function waitSummary(requestId, attention=null) {
   return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId)}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
+  if(schemaHeld())return false;
   const waiter=waiters.get(requestId);
   if(!waiter) return false;
   if(!ownerWaitResponses.check(waiter.res,requestId)) {
@@ -1370,6 +1386,7 @@ function notifyAttachedWaiter(requestId) {
     if(settled) return;
     settled=true;
     try {
+      if(schemaHeld())return;
       store.releaseWaiterDelivery(attention.id);
       runDrain();
     } finally { admittedInFlight--; }
@@ -1380,6 +1397,7 @@ function notifyAttachedWaiter(requestId) {
     if(settled) return;
     settled=true;
     try {
+      if(schemaHeld())return;
       if(ownerWaitResponses.current(waiter.res,requestId)) {
         store.recordFetched(requestId);
         store.settleWaiterDelivery(attention.id,waiter.consume,waiter.res.dalanReaders??[]);
@@ -1392,6 +1410,7 @@ function notifyAttachedWaiter(requestId) {
   // Build the reply before anything is marked fetched: a summary that cannot be read releases the delivery for the next wait (#416).
   const respond=()=>{
     if(settled)return;
+    if(schemaHeld()){release();return refuseDuringUpdate(waiter.res);}
     if(store.requesterRelationshipEnded(requestId)) {release();return json(waiter.res,400,publicOwnerDenial());}
     if(!ownerWaitResponses.check(waiter.res,requestId)) { release();return; }
     let summary;
@@ -1473,6 +1492,7 @@ function sweepStaleLeases(options) {
 // A job the bridge ended itself gets what a worker's own finish gets: its waiter is told, its verification
 // obligation is settled as not run for that job's own reason, and its checkout is removed. Called after commit.
 store.onSystemTerminal=(requestId,receiptId,reason='lease_expired_repeatedly')=>{
+  if(schemaHeld())return;
   try {
     store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,`verification_${reason}`,store.stamp()));
     cleanupFinishedWorkspace(requestId);
@@ -1482,6 +1502,7 @@ store.onSystemTerminal=(requestId,receiptId,reason='lease_expired_repeatedly')=>
 // W5-47 P2: an owner check that never reports would hold a finished job's result for good. Settle a check open past the
 // limit as not run and send the result on, as above. The checkout is left to the check's own follow-up, which may still hold it.
 setInterval(()=>{
+  if(schemaHeld())return;
   try {
     const overdue=store.transaction(()=>settleOverdueVerifications(store.db,{nowMs:store.nowMs(),at:store.stamp()}));
     for(const requestId of overdue) { log({kind:'verification_timed_out',request_id:requestId}); deliverSettledResult(requestId); }
@@ -1491,7 +1512,7 @@ setInterval(()=>{
 // through the paired installation (src/w2-wake-service.mjs), which runs `dalan resume-run` after the Store accepts it; the
 // owner's switch, policy and installation are read from the Store on every check, and caps and permits are the W2 ledger's.
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
-const w2Wake=createW2Wake({store,
+const w2Wake=createW2Wake({store,canWrite:()=>!schemaHeld(),
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   checkHarnessAccount:args=>guardStockHarnessLaunch({dataDir,...args}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
@@ -1509,7 +1530,7 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
 w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
   error=>log({kind:'w2_wake_reconcile_failed',reason:error.message}));
 // A woken turn that never reads its result: the effect records resume_no_fetch and wakes stop until `dalan wake on`.
-setInterval(()=>{ try { const n=store.inTransaction(()=>sweepResumeFetch(store.db,{now:store.nowMs()})); if(n) log({kind:'w2_resume_no_fetch',effects:n}); }
+setInterval(()=>{ if(schemaHeld())return; try { const n=store.inTransaction(()=>sweepResumeFetch(store.db,{now:store.nowMs()})); if(n) log({kind:'w2_resume_no_fetch',effects:n}); }
   catch(error) { log({kind:'w2_resume_fetch_sweep_failed',reason:error.message}); } },60000).unref();
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
@@ -1519,10 +1540,11 @@ const terminalWaiters=new Map();
 const resultReady=(row,requestId)=>['cancelled','finished'].includes(requesterStatus(row?.status,requestId));
 // The check settled: send the now-terminal result to the pushed route and to a waiter that attached during the check.
 function deliverSettledResult(requestId) {
-  if(store.verificationSettling(requestId)) return;
-  if(store.isProtocolJob(requestId)) store.transaction(()=>materializeProtocolWaiters(store,requestId));
+  if(schemaHeld()||store.verificationSettling(requestId)) return;
+  if(store.isProtocolJob(requestId)&&!schemaHeld()) store.transaction(()=>materializeProtocolWaiters(store,requestId));
+  if(schemaHeld())return;
   runDrain();
-  if(notifyAttachedWaiter(requestId)) return;
+  if(schemaHeld()||notifyAttachedWaiter(requestId)) return;
   const waiter=waiters.get(requestId);
   if(!waiter) return;
   waiters.delete(requestId);
@@ -1531,12 +1553,13 @@ function deliverSettledResult(requestId) {
   catch { json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId)}); }
 }
 function terminalWaitReply(res,requestId,consume) {
+  if(schemaHeld())return refuseDuringUpdate(res);
   if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
   if(!ownerWaitResponses.check(res,requestId)) return;
   const summary=waitSummary(requestId);
   if(!['finished','cancelled'].includes(summary.status)) return json(res,200,summary);
   res.once('finish',()=>{
-    if(!ownerWaitResponses.current(res,requestId)) return;
+    if(schemaHeld()||!ownerWaitResponses.current(res,requestId)) return;
     try {
       store.recordFetched(requestId);
       if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
@@ -1597,6 +1620,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
 async function waitHeld(req,res,requestId,timeoutMs,consume) {
   const end=Date.now()+timeoutMs;
   for(;;) {
+    if(schemaHeld())return refuseDuringUpdate(res);
     if(!ownerWaitResponses.check(res,requestId)) return;
     const view=heldView(store.db,requestId);
     if(!view) return attachWaiter(req,res,requestId,Math.max(1000,end-Date.now()),consume);
@@ -1607,6 +1631,7 @@ async function waitHeld(req,res,requestId,timeoutMs,consume) {
   }
 }
 async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
+  if(schemaHeld())return refuseDuringUpdate(res);
   const immediate=store.get(requestId);
   if(resultReady(immediate,requestId)) return terminalWaitReply(res,requestId,consume);
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
@@ -1616,6 +1641,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   // also observe attention recorded before it attached.
   const destination=await destinations.for(immediate.delivery_mode);
   if(req.aborted||res.destroyed)return;
+  if(schemaHeld())return refuseDuringUpdate(res);
   if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
   if(!ownerWaitResponses.check(res,requestId))return;
   const current=store.get(requestId);
@@ -2142,7 +2168,7 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
 // removal cannot delay or fail the finish reply; it logs artifact_cleanup_error and leaves the row, which the
 // hourly sweep retries. A repeated finish finds no row and does nothing.
 function cleanupFinishedWorkspace(requestId) {
-  if(!workspace) return;
+  if(schemaHeld()||!workspace) return;
   const startedAt=Date.now();
   void trackRestartEffect(()=>workspace.removeTerminalWorkspace(requestId))
     .then(changed=>{if(changed)traceBridge('cleanup',{requestId,startedAt,outcome:'cleaned'});})
@@ -2332,6 +2358,7 @@ function quiesceStatus() {
   return {on:quiescing(),phase:restartPhase,...counts};
 }
 async function trackRestartEffect(run) {
+  if(schemaHeld())throw managedSchemaHoldError();
   admittedInFlight++;
   try { return await run(); }
   finally { admittedInFlight--; }
@@ -2973,6 +3000,7 @@ async function subscribe(p,principal) {
     log({kind:'verification_failed',subscription_id:sub,reason:error.message});
     const e=new Error('CallbackEndpointError'); e.code=-32015; e.data={reason:error.code===WEBHOOK_TRANSPORT_UNSUPPORTED?'unsupported':error.message==='challenge_failed'?'challenge_failed':error.message==='timeout'?'timeout':'callback_error'}; throw e;
   }
+  if(schemaHeld())throw managedSchemaHoldError();
   const ttl=Math.min(Number.isFinite(p.ttlMs)?Math.max(60000,p.ttlMs):7*86400000,7*86400000),expires=new Date(store.nowMs()+ttl).toISOString();
   const connection=principal.builtin
     ? {issuer:principal.issuer,connection_id:principal.connection_id,builtin:true,connection:principal.connection}
@@ -4775,7 +4803,9 @@ async function reconcileRequest(requestId) {
     }
     const row=store.get(item.request_id),fence=reconciliationFence(item,row);
     const destination=await destinations.for(row.delivery_mode);
+    if(schemaHeld())return [{id:item.id,state:'deferred',reason:'managed schema update in progress'}];
     const outcome=await destination.reconcile(item,row);
+    if(schemaHeld())return [{id:item.id,state:'deferred',reason:'managed schema update in progress'}];
     if(outcome.state==='deferred'||t3DeliveryDryRun()&&destination.name==='t3'&&outcome.state!=='confirmed')
       return [{id:item.id,state:'deferred',reason:'T3 fixture dry run; no confirmed acknowledgment'}];
     if(!store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'marker found',fence))
@@ -4796,6 +4826,7 @@ async function reconcileTick() {
     const local=fixtureMode?store.fixtureT3AckBatch(fixtureT3AckCursor):[];
     fixtureT3AckCursor=local.length===25?local.at(-1).id:null;
     for(const item of [...live,...local]) {
+      if(schemaHeld())return;
       const row=item.request_id?store.get(item.request_id):null;
       let outcome={state:'ambiguous',reason:'bounded positive observation unsupported'};
       if(item.kind==='event') {
@@ -4808,12 +4839,15 @@ async function reconcileTick() {
         } else outcome={state:'ambiguous',reason:'target webhook subscription is no longer active or authorized'};
       } else {
         const destination=row&&await destinations.for(row.delivery_mode);
+        if(schemaHeld())return;
         if(typeof destination?.reconcilePositiveAck==='function') outcome=await destination.reconcilePositiveAck(item,row);
         if(t3DeliveryDryRun()&&destination?.name==='t3'&&outcome.state!=='confirmed') continue;
       }
+      if(schemaHeld())return;
       const changed=store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'positive acknowledgment found',reconciliationFence(item,row));
       if(changed&&outcome.state!=='confirmed') unknown.push(item.id);
     }
+    if(schemaHeld())return;
     for(const item of store.releaseAgedUncertain(unknown)) log({kind:'uncertain_delivery_terminal',...item,policy:'uncertain_delivery_age_limit'});
   });
 }
@@ -4829,6 +4863,7 @@ async function drain() {
       if(row) {
         try { destination=await destinations.for(row.delivery_mode); }
         catch(error) {
+          if(schemaHeld())break;
           const reason=`destination unavailable: ${String(error?.message??error).slice(0,300)}`;
           if(error?.code==='INVALID_DELIVERY_MODE') {
             if(store.quarantineDelivery(item.id,reason)) log({kind:'delivery_quarantined',event_id:item.id,request_id:item.request_id,reason});
@@ -4836,6 +4871,7 @@ async function drain() {
           continue;
         }
       }
+      if(schemaHeld())break;
       if(row) {
         const reason=destination.quietReason(row);
         if(reason) { store.quietDelivery(item.id,reason); notifyAttachedWaiter(item.request_id); continue; }
@@ -4893,6 +4929,7 @@ async function drain() {
               }
               phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs,status:response.status,pickup,
                 state:response.status>=200&&response.status<300?'delivered':'failed'});
+              if(schemaHeld())break;
               store.eventResult(sub.id,response.status);
               state=response.status>=200&&response.status<300?'delivered':response.status===410||response.status===413?'suppressed':'failed';
               reason=state==='delivered'?'':`HTTP ${response.status}`;
@@ -4908,6 +4945,7 @@ async function drain() {
         state=ackDurablyRecorded?'delivered':webhookFailureState(e)==='suppressed'?'suppressed':positiveAckObserved||ordinary?'uncertain':'failed';
         log({kind:'delivery_error',event_id:item.id,reason});
       }
+      if(schemaHeld())break;
       store.finishAttempt(item.id,started.attempt_id,state,reason,{retryInMs});
 
     }
@@ -5008,7 +5046,8 @@ async function releaseFollowups() {
   } catch(error) { log({kind:'followup_release_error',reason:String(error?.message).slice(0,200)}); }
   finally { releasingFollowups=false; }
 }
-const runDrain=createDrainRunner(drain,log);
+const runDrainWhenOpen=createDrainRunner(drain,log);
+const runDrain=()=>{ if(!schemaHeld())runDrainWhenOpen(); };
 ensureAdminSocketDir(socket);
 try { fs.unlinkSync(socket); } catch(e) { if(e.code!=='ENOENT') throw e; }
 const adminListening=new Promise(resolve=>adminServer.listen(socket,()=>{fs.chmodSync(socket,0o600);console.log(`admin socket ${socket}`);resolve();}));
@@ -5027,7 +5066,7 @@ function startBackground() {
   store.recoverSends();
   // Runs lent to workers survive this process: adopt the live ones and settle the rest from kept evidence.
   try { lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id)); } catch(error) { log({kind:'lent_orphan_sweep_failed',error:String(error?.message).slice(0,200)}); }
-  void lentRuns.recover().then(()=>lentRuns.startTimer()).catch(error=>log({kind:'lent_recover_failed',error:String(error?.message).slice(0,200)}));
+  void lentRuns.recover().then(()=>{if(!schemaHeld())lentRuns.startTimer();}).catch(error=>log({kind:'lent_recover_failed',error:String(error?.message).slice(0,200)}));
   // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
   // Ordinary restarts retain earned eligibility; explicit pause and quiesce own the resets.
   // Off with DALAN_LOOPBACK_PROBE_MS=0. It asks the bridge's own listener a question every 30 s (default) and logs a slow or failed answer.
@@ -5048,15 +5087,14 @@ const watchQueuedPrReviews=createQueuedPrReviewWatch(store,{
 setInterval(()=>void watchQueuedPrReviews().catch(error=>log({kind:'queued_pr_review_watch_failed',reason:error.message})),
   QUEUED_PR_REVIEW_INTERVAL_MS).unref();
 setInterval(maintain,500).unref(); maintain();
-const drainUnheld=()=>{ if(!schemaHeld())runDrain(); };
-setInterval(drainUnheld,500).unref(); drainUnheld();
+setInterval(runDrain,500).unref(); runDrain();
 // The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.
 setInterval(()=>void releaseFollowups(),500).unref();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
 let releasingHeld=false;
 const releaseHeldWakes=async()=>{
   if(t3DeliveryDryRun()||sealing()||releasingHeld||!store.heldDeliveries(1).length) return; releasingHeld=true;
-  try { await trackRestartEffect(async()=>{const destination=await destinations.for('t3'); if((await destination.releaseHeld()).length) runDrain();}); }
+  try { await trackRestartEffect(async()=>{const destination=await destinations.for('t3'); if(!schemaHeld()&&(await destination.releaseHeld()).length) runDrain();}); }
   catch(error) { log({kind:'held_release_error',reason:String(error?.message??error).slice(0,300)}); }
   finally { releasingHeld=false; }
 };

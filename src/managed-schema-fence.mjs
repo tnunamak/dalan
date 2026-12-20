@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { assertHeldUpdateLock } from './service-update-lock.mjs';
 
 export const MANAGED_SCHEMA_FENCE = 'managed-schema-fence.json';
 const STAGES = new Set([
@@ -9,6 +10,16 @@ const STAGES = new Set([
   'rehearsal','proof-ready','old-stopping','old-stopped','candidate-selected','migration',
   'health','commit-recorded','rollback-stage','rollback-ready','rollback-selected','blocked',
 ]);
+const NEXT = new Map([
+  ['freeze-requested',['draining']],['draining',['frozen']],['frozen',['capture']],
+  ['capture',['sealed']],['sealed',['restore-one']],['restore-one',['restore-two']],
+  ['restore-two',['rehearsal']],['rehearsal',['proof-ready']],['proof-ready',['old-stopping']],
+  ['old-stopping',['old-stopped']],['old-stopped',['candidate-selected']],
+  ['candidate-selected',['migration','rollback-stage']],['migration',['health','rollback-stage']],
+  ['health',['commit-recorded','rollback-stage']],['rollback-stage',['rollback-ready']],
+  ['rollback-ready',['rollback-selected']],
+]);
+const mayAdvance=(from,to)=>(from!=='blocked'&&to==='blocked')||(NEXT.get(from)?.includes(to)??false);
 const digest = /^[0-9a-f]{64}$/u;
 const id = /^[0-9a-f]{32}$/u;
 const fileFor = home => path.join(home, MANAGED_SCHEMA_FENCE);
@@ -43,7 +54,8 @@ const valid = r => r?.V===1 && id.test(r.id??'') && STAGES.has(r.phase) &&
 // Trusted coordinator storage primitive, under the same exclusive update lock as owner writers.
 // It can only persist or advance a HOLD, never qualify a host, open admission or switch a Store.
 // This slice does not install a coordinator or expose publication as an operator/worker command.
-export function writeManagedSchemaHoldUnderLock(home, record) {
+export function writeManagedSchemaHoldUnderLock(home, record, updateLock) {
+  assertHeldUpdateLock(home,updateLock);
   if (!valid(record)) throw new Error('Invalid managed schema hold record');
   const root=path.resolve(home), target=fileFor(root);
   if(fs.realpathSync(root)!==root)throw new Error('Schema hold publication needs a canonical home');
@@ -66,7 +78,8 @@ export function writeManagedSchemaHoldUnderLock(home, record) {
       } finally { fs.closeSync(fd); }
     } catch { throw managedSchemaHoldError(); }
     if(!valid(previous)||previous.id!==record.id||previous.oldGeneration!==record.oldGeneration||
-      previous.candidate!==record.candidate||record.sequence!==previous.sequence+1)throw managedSchemaHoldError();
+      previous.candidate!==record.candidate||record.sequence!==previous.sequence+1||
+      !mayAdvance(previous.phase,record.phase))throw managedSchemaHoldError();
   } else if(record.phase!=='freeze-requested'||record.sequence!==1)throw new Error('The first durable hold must request a freeze');
   const temp=path.join(root,'.'+MANAGED_SCHEMA_FENCE+'-'+randomUUID());
   let ownTemp=false;

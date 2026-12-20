@@ -1157,7 +1157,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (!active) fail('current service repository is missing');
       const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
       phase = 'check_release';
-      const r = await latest(receipt); const forward = releaseVersion(r, current);
+      const r = await latest(receipt);
+      assertManagedSchemaUnfenced(home);
+      const forward = releaseVersion(r, current);
       checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
       // The dry run of the config migrations this update would run: what each would change, read from the files now.
       if (forward) {
@@ -1175,6 +1177,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         // When an update is already running, its own result supersedes this check, so the write is skipped.
         let releaseCheckLock = null;
         try { releaseCheckLock = acquireUpdateLock(home); } catch (error) {
+          if(error.code==='update_in_progress')throw error;
           if (!/already running/.test(error.message) && !/active in another/.test(error.message) && error.code !== 'session_busy') {
             console.error('dalan: could not write the optional update-result.json record');
             (checked.warnings ??= []).push('could not write the optional update-result.json record');

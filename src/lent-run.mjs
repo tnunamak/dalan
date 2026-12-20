@@ -249,7 +249,7 @@ export function createSystemd({ unitSuffix = process.env.DALAN_HOST_CHECK_UNIT_S
   };
 }
 
-export function createLentRuns({ store, root, environments, source, systemd = createSystemd(), now = () => Date.now(), log = () => {}, wrapper = WRAPPER, nodePath = process.execPath, reconcileMs = 30_000 }) {
+export function createLentRuns({ store, root, environments, source, systemd = createSystemd(), now = () => Date.now(), log = () => {}, wrapper = WRAPPER, nodePath = process.execPath, reconcileMs = 30_000, canWrite = () => true }) {
   const db = store.db;
   db.exec(`CREATE TABLE IF NOT EXISTS lent_runs(
     id TEXT PRIMARY KEY, worker TEXT NOT NULL, request_id TEXT NOT NULL, tool TEXT NOT NULL, schema_hash TEXT NOT NULL,
@@ -385,6 +385,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   // `plan` is everything needed to build and launch the command later, with no secret in it: argv template already resolved
   // to paths, the sources to materialize (frozen), the environment's name.
   function start({ worker, requestId, claim, tool, schemaHash, key, argsDigest, argv, envName, resources = [], wallMs, sources = {}, sourceFacts = {}, stillCurrent }) {
+    if(!canWrite())throw new LentError('update_in_progress','The managed schema update is holding writes');
     const id = runId({ requestId, tool, schemaHash, key });
     const env = environments.environment(envName);
     const inputs = sha256(canonical({ args: argsDigest, sources: sourceFacts, env: envName, version: env.version, argv }));
@@ -442,6 +443,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     return held;
   };
   const advance = () => serial(async () => {
+    if(!canWrite())return;
     // One scan: a resource held by a running or earlier-queued run stays blocked for every later run in the same scan.
     const blocked = heldResources();
     for (const next of db.prepare("SELECT id,worker,resources,cancel_requested_at FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
@@ -458,9 +460,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     }
   });
   async function launch(id) {
+    if(!canWrite())return;
     const r = row(id), dir = r.dir;
-    const fail = (cause, error) => { finish(id, 'failed', { cause, ended_at: iso(now()) }); log({ kind: 'lent_run_failed', run_id: id, cause, error: String(error?.message ?? error).slice(0, 200) }); advance().catch(() => {}); };
-    const cancelled = () => { finish(id, 'cancelled', { cause: 'cancelled_before_launch', ended_at: iso(now()) }); advance().catch(() => {}); };
+    const fail = (cause, error) => { if(!canWrite())return; finish(id, 'failed', { cause, ended_at: iso(now()) }); log({ kind: 'lent_run_failed', run_id: id, cause, error: String(error?.message ?? error).slice(0, 200) }); advance().catch(() => {}); };
+    const cancelled = () => { if(!canWrite())return; finish(id, 'cancelled', { cause: 'cancelled_before_launch', ended_at: iso(now()) }); advance().catch(() => {}); };
     let env, plan, held;
     const measured = {};
     try {
@@ -470,12 +473,17 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       plan = JSON.parse(r.plan);
       held = pending.get(id);
       const sources = held?.sources ?? {};
-      for (const [name, frozen] of Object.entries(sources)) measured[name] = await source.materialize(frozen, path.join(dir, 'src', name), { stillCurrent: held.stillCurrent, worker: r.worker });
+      for (const [name, frozen] of Object.entries(sources)) {
+        if(!canWrite())return;
+        measured[name] = await source.materialize(frozen, path.join(dir, 'src', name), { stillCurrent:()=>canWrite()&&(!held.stillCurrent||held.stillCurrent()), worker: r.worker });
+      }
+      if(!canWrite())return;
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true, mode: 0o700 });
     } catch (error) { pending.delete(id); return row(id).cancel_requested_at ? cancelled() : fail(['source_changed', 'source_unreachable', 'environment_changed'].includes(error.code) ? error.code : 'prepare_failed', error); }
     pending.delete(id);
     let managerEnv;
     try { managerEnv = await systemd.environmentNames?.() ?? []; } catch (error) { return row(id).cancel_requested_at ? cancelled() : fail('launch_failed', error); }
+    if(!canWrite())return;
     // A cancel that arrived while the sources were being prepared wins: nothing is launched.
     if (row(id).cancel_requested_at) return cancelled();
     // The claim is judged again at the launch boundary, after every await that prepared the checkouts.
@@ -508,11 +516,14 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     } catch (error) {
       // A failed systemd-run proves nothing started only when the manager says the unit does not exist. Otherwise leave the row at
       // `starting`: reconcile decides from evidence, and the resource stays held.
+      if(!canWrite())return;
       const shown = await systemd.show(unit);
+      if(!canWrite())return;
       if (shown && shown.LoadState === 'not-found') return fail('launch_failed', error);
       log({ kind: 'lent_launch_uncertain', run_id: id, error: String(error?.message).slice(0, 200) });
       return;
     }
+    if(!canWrite())return;
     if (row(id).state === 'starting') setState(id, 'working', { started_at: iso(now()) });
     else if (!row(id).started_at) db.prepare('UPDATE lent_runs SET started_at=? WHERE id=?').run(iso(now()), id);
     recordClaimWork(row(id), { managerActive: true });
@@ -659,9 +670,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   };
   async function reconcile(id) {
     const r = row(id);
-    if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
+    if (!canWrite() || !r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
+    if(!canWrite())return row(id);
     const recordedRaw = readExit(r);
     // Unknown is not absent: keep the unit/resource reserved. A wrapper exit, however, ends claim keepalive.
     if (r.unit && shown === null) {
@@ -723,6 +735,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     }
   }
   async function reconcileAll(restarted = false) {
+    if(!canWrite())return;
     for (const r of db.prepare('SELECT * FROM lent_runs WHERE manifest_pending IS NOT NULL AND manifest_sha256 IS NULL').all()) {
       try { publishManifest(retryCapture(expireManifest(r, now()))); }
       catch (error) { log({ kind: 'lent_manifest_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
@@ -739,6 +752,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
 
   // ---- cancel ------------------------------------------------------------------------------------------------------------
   async function cancel(id, { worker } = {}) {
+    if(!canWrite())throw new LentError('update_in_progress','The managed schema update is holding writes');
     const r = row(id);
     if (!r || (worker !== undefined && r.worker !== worker)) throw new LentError('run_not_found', 'no such run');
     if (TERMINAL.has(r.state)) throw new LentError('already_terminal', `run is already ${r.state}`);
@@ -1018,7 +1032,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   let timer = null;
-  const startTimer = () => { timer ??= setInterval(() => { reconcileAll().then(() => purge()).catch(() => {}); }, reconcileMs); timer.unref?.(); };
+  const startTimer = () => { timer ??= setInterval(() => { if(canWrite())reconcileAll().then(() => {if(canWrite())purge();}).catch(() => {}); }, reconcileMs); timer.unref?.(); };
   const stopTimer = () => { clearInterval(timer); timer = null; };
   const forRequest = requestId => db.prepare('SELECT * FROM lent_runs WHERE request_id=? ORDER BY created_at').all(requestId);
   return { start, advance, reconcile, reconcileAll, recover, cancel, purge, row, forRequest, startTimer, stopTimer, systemd, runDir, openRunManifest, openRunLog, openRunOut, listRunOut };
