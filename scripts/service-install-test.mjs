@@ -672,3 +672,33 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
 }
 
 console.log('service installer: PASS');
+
+test('default pointer uses pre-install usability and preserves a newer writer', async t => {
+  const { homePointerPath, readDefaultHome, recordDefaultHome } = await import('../src/default-home.mjs');
+  const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-home-pointer-install-'));
+  t.after(() => fs.rmSync(scratchRoot, { recursive: true, force: true }));
+  const testEnv = { ...process.env, HOME: scratchRoot, XDG_CONFIG_HOME: path.join(scratchRoot, '.config') };
+  delete testEnv.DALAN_HOME;
+  const fixtureInstall = (home, duringStart) => install({
+    home, homeExplicit: true, origin: 'https://pointer.example.test', target: '127.0.0.1:8798', port: 8798, workers: ['dot'],
+  }, {
+    env: testEnv, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan',
+    spawn: () => ({ status: 0, stdout: '', stderr: '' }),
+    waitForSocket: async () => { duringStart?.(); return true; },
+  });
+  const stale = path.join(scratchRoot, 'removed-home');
+  const pointer = homePointerPath(testEnv);
+  fs.mkdirSync(path.dirname(pointer), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(pointer, ` ${stale}\n`, { mode: 0o600 });
+  assert.equal(readDefaultHome(testEnv), null);
+  const restored = await fixtureInstall(stale);
+  assert.deepEqual(restored.default_home, { status: 'recorded', previous: null, home: stale });
+  assert.equal(fs.readFileSync(pointer, 'utf8'), `${stale}\n`, 'rewrite the original stale record');
+  fs.rmSync(pointer);
+  const concurrent = path.join(scratchRoot, 'concurrent');
+  fs.mkdirSync(path.join(concurrent, '.config'), { recursive: true, mode: 0o700 });
+  const next = await fixtureInstall(path.join(scratchRoot, 'next'), () => recordDefaultHome(concurrent, testEnv));
+  assert.deepEqual(next.default_home, { status: 'unchanged', home: concurrent });
+  assert.equal(readDefaultHome(testEnv), concurrent);
+});
+

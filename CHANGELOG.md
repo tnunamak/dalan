@@ -5,6 +5,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 ## Unreleased
 
 - `dalan service install --home DIR` preserves an existing usable default unless you pass `--set-default`. Install reports the saved home it kept or the old and new default when it records one.
+- Reinstalling at a removed default home records it as restored, without replacing a different default another installer just saved.
 
 ## 0.9.92
 

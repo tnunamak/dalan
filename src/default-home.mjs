@@ -4,19 +4,30 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { writeAtomic } from './as-files.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 
 export const DEFAULT_SERVICE_HOME = '.local/share/dalan-service';
 export const homePointerPath = (env = process.env) => path.join(env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(env.HOME || os.homedir(), '.config'), 'dalan', 'home');
 
-// The recorded home, or null when none is recorded or the record is not a usable bridge home (absolute, a real directory with a Dalan config).
-export function readDefaultHome(env = process.env) {
-  let text;
-  try { text = fs.readFileSync(homePointerPath(env), 'utf8'); } catch { return null; }
-  const home = text.trim();
-  if (!home || home.includes('\n') || !path.isAbsolute(home) || path.resolve(home) !== home) return null;
-  try { if (!fs.statSync(path.join(home, '.config')).isDirectory()) return null; } catch { return null; }
-  return home;
+// Read the identity and bytes from the same open pointer, then check whether
+// its target was usable at this instant (which install itself may change).
+export function inspectDefaultHome(env = process.env) {
+  let fd, text, revision;
+  try {
+    fd = fs.openSync(homePointerPath(env), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) return { home: null, revision: null };
+    text = fs.readFileSync(fd, 'utf8');
+    revision = [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, text].join(':');
+  } catch { return { home: null, revision: null }; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+  const target = text.trim();
+  if (!target || target.includes('\n') || !path.isAbsolute(target) || path.resolve(target) !== target) return { home: null, revision };
+  try { if (fs.statSync(path.join(target, '.config')).isDirectory()) return { home: target, revision }; }
+  catch { /* the recognized pointer can still be stale */ }
+  return { home: null, revision };
 }
+export const readDefaultHome = (env = process.env) => inspectDefaultHome(env).home;
 
 export function recordDefaultHome(home, env = process.env) {
   if (!path.isAbsolute(home)) throw new Error('the default home must be an absolute path');
@@ -25,6 +36,23 @@ export function recordDefaultHome(home, env = process.env) {
   writeAtomic(file, `${path.resolve(home)}\n`);
   fs.chmodSync(file, 0o600);
   return file;
+}
+
+// All installers serialize the final read/decision/write, even across homes.
+export function finishDefaultHomeInstall(home, initial, { homeExplicit, setDefault }, env) {
+  const file = homePointerPath(env);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const release = acquirePrivateLock(file + '.install.sqlite', 'another install is recording the default home; retry install');
+  try {
+    const current = inspectDefaultHome(env);
+    const changed = current.revision !== initial.revision;
+    if (changed && current.home && !setDefault) return { status: 'unchanged', home: current.home };
+    // Preparing the target can make the very same stale record look usable.
+    const previous = changed ? current.home : initial.home;
+    if (homeExplicit && !setDefault && previous !== null) return { status: 'unchanged', home: previous };
+    recordDefaultHome(home, env);
+    return { status: 'recorded', previous, home };
+  } finally { release(); }
 }
 
 export function forgetDefaultHome(home, env = process.env) {

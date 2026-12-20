@@ -26,7 +26,7 @@ import { acquirePrivateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
-import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
+import { serviceHomeFor, readDefaultHome, inspectDefaultHome, finishDefaultHomeInstall, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { REVOKE_KINDS, readRolesLeftActive, revokeRoles, assertExistingRoleStore } from './service-roles.mjs';
@@ -571,6 +571,7 @@ async function installServiceLocked(o, seams) {
   const platform = seams.platform ?? process.platform;
   if (!['linux', 'darwin'].includes(platform)) fail('dalan service install needs Linux with a systemd user manager or macOS with launchd');
   const mac = platform === 'darwin';
+  const initialDefault = !o.writeUnitsOnly && !env.DALAN_HOME ? inspectDefaultHome(env) : null;
   assertRealDirectoryPath(path.dirname(o.home), { owner: true });
   assertRealDirectoryPath(o.home, { owner: true });
   // Refuse a synced or network home before anything is written. An unobservable home installs, and the receipt says so.
@@ -827,16 +828,7 @@ async function installServiceLocked(o, seams) {
   // A new node path or home changes the steward units, so an install that had the schedule on writes them again.
   if (previous?.steward === true && platform === 'linux') await setSteward({ home: o.home, enabled: true, refresh: true }, { ...seams, env, spawn, platform });
   const installed = checkedReceipt();
-  let defaultHome;
-  if (!env.DALAN_HOME) {
-    const previous = readDefaultHome(env);
-    if (!o.homeExplicit || o.setDefault || previous === null) {
-      recordDefaultHome(o.home, env);
-      defaultHome = { status: 'recorded', previous, home: o.home };
-    } else {
-      defaultHome = { status: 'unchanged', home: previous };
-    }
-  }
+  const defaultHome = initialDefault ? finishDefaultHomeInstall(o.home, initialDefault, o, env) : undefined;
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   // Record the milestone only after the existing install finished publishing
   // its local connector file. This receipt does not assert current readiness.
