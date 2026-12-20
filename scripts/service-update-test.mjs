@@ -164,11 +164,17 @@ async function testCommittedRecoveryWarning() {
       assert.equal(result.outcome, automatic ? 'up_to_date' : 'recovered');
       assert.equal(result.cleanup_warning, 'backup cleanup failed after recovering a committed update');
       assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
-      assert.equal(fs.existsSync(marker), false);
+      // The cleanup decision is journaled before the fallback is removed, so a failed
+      // removal keeps a confirmed journal that the next start finishes.
+      assert.equal(JSON.parse(fs.readFileSync(marker, 'utf8')).cleanup_confirmed, true);
       assert.equal(fs.existsSync(backup), true);
       assert.deepEqual(f.events, []);
       if (automatic) assert.equal(serviceStatus({ home: f.home }).last_result.cleanup_warning, result.cleanup_warning);
     } finally { fs.rmSync = originalRm; }
+    assert.equal(recoverService({ home: f.home }).outcome, 'recovered');
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(fs.existsSync(backup), false);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
   }
 }
 

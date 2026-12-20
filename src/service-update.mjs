@@ -874,7 +874,10 @@ function restoreFromJournal(home, tx) {
       const kept=archiveCommittedUpdateFallback(home);
       return kept?'Retention was not confirmed; transaction fallback kept at '+kept:null;
     }
-    discardJournal(home, tx);
+    // The selected release is already safe. A failed cleanup leaves the confirmed journal,
+    // which the next start finishes; report it instead of failing the recovery.
+    try { discardJournal(home, tx); }
+    catch { return 'backup cleanup failed after recovering a committed update'; }
     return null;
   }
   if (tx.phase === 'switched') {
