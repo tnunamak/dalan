@@ -7,6 +7,26 @@ const live=f=>f.auth.liveConnectionIds('dot');
 const db=f=>f.store.db;
 
 // Setup that must succeed before any refusal is meaningful.
+test('ordinary fenced drops retry below the limit and end visibly across restart',t=>{
+  const f=fixture(t),id='req_fenced_drop_limit';
+  f.submit(id);
+  for(let n=1;n<=3;n++){
+    const grant=f.claim(id,`run-${n}`,`acq-${n}`);
+    assert.equal(grant.epoch,n);
+    const ended=f.store.abandon(id,{actor:'operator',reason:`fixture drop ${n}`});
+    assert.equal(ended.status,n<3?'queued':'finished');
+    if(n===1)f.restart();
+  }
+  const s=stateOf(db(f),id);
+  assert.equal(s.assignment.status,'finished');
+  assert.equal(s.reports.length,1);
+  assert.equal(s.reports[0].outcome,'failed');
+  assert.match(s.reports[0].summary,/3 fenced claim drops/);
+  for(let n=1;n<=3;n++)assert.match(s.reports[0].result,new RegExp(`Epoch ${n}: .*fixture drop ${n}`));
+  assert.ok(!f.store.listPending('dot',{withMessages:false}).some(row=>row.request_id===id));
+  assert.equal(f.store.leaseRecoveryStatus().by_worker.dot.fenced_claim_drops_7d,3);
+});
+
 function queued(f,id=ID) {
   f.submit(id);
   const s=stateOf(db(f),id);
