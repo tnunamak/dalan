@@ -176,14 +176,27 @@ export function applyConfigMigrations({ home, fromVersion, toVersion, migrations
     for (const entry of planned) {
       if (entry.status !== 'planned') { report.push(publicEntry(entry)); continue; }
       const backup = writeBackup(entry.file, entry.id, entry.current.text, now);
-      written.push({ file: entry.file, text: entry.current.text });
-      writeAtomic(entry.file, `${JSON.stringify(entry.next, null, 2)}\n`, { mode: 0o600 });
-      readBack(entry.file, entry.next);
-      report.push({ ...publicEntry(entry), status: 'applied', backup });
+      written.push({file:entry.file,text:entry.current.text,backup});
+      writeAtomic(entry.file,`${JSON.stringify(entry.next,null,2)}\n`,{mode:0o600});
+      readBack(entry.file,entry.next);
+      report.push({...publicEntry(entry),status:'applied',backup});
     }
-  } catch (error) {
-    for (const { file, text } of written.reverse()) { try { writeAtomic(file, text, { mode: 0o600 }); } catch { /* the backup beside it stays */ } }
-    throw Object.assign(new Error(`config migration failed and the files it changed were put back: ${String(error.message).slice(0, 300)}`), { code: error.code ?? 'config_migration_failed' });
+  } catch(error) {
+    const unrestored=[];
+    const exact=(file,text)=>{
+      const stat=fs.lstatSync(file);
+      return stat.isFile()&&!stat.isSymbolicLink()&&(stat.mode&0o777)===0o600&&fs.readFileSync(file).equals(Buffer.from(text));
+    };
+    for(const {file,text,backup} of written.reverse()) {
+      try {
+        // A rejected forward write may already have left the right bytes.
+        if(!exact(file,text))writeAtomic(file,text,{mode:0o600});
+        if(!exact(file,text))throw new Error('restored bytes were not confirmed');
+      } catch {unrestored.push({file,backup});}
+    }
+    if(unrestored.length)
+      throw Object.assign(new Error('config_migration_rollback_unconfirmed: Configuration rollback could not be verified. Keep the private backups and use service recovery before retrying.',{cause:error}),{code:'config_migration_rollback_unconfirmed',unrestored});
+    throw Object.assign(new Error(`config migration failed and the files it changed were put back: ${String(error.message).slice(0,300)}`,{cause:error}),{code:error.code??'config_migration_failed'});
   }
   return report;
 }

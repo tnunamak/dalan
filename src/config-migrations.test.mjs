@@ -28,6 +28,26 @@ function home(files = {}) {
   return { dir, file: name => path.join(config, name), read: name => JSON.parse(fs.readFileSync(path.join(config, name), 'utf8')), list: () => fs.readdirSync(config).sort() };
 }
 const byId = (report, id) => report.find(entry => entry.id === id);
+
+test('a failed migration rollback reports unconfirmed files and retains exact backup bytes',t=>{
+  const h=home({'publisher.json':legacyPublisher,'limits.json':legacyLimits});
+  const before=fs.readFileSync(h.file('publisher.json'),'utf8'),other=fs.readFileSync(h.file('limits.json'),'utf8');
+  const rename=fs.renameSync.bind(fs);
+  t.mock.method(fs,'renameSync',(stage,dest)=>{
+    if(dest===h.file('limits.json'))throw Object.assign(Error('fixture cannot apply limits'),{code:'ENOSPC'});
+    if(dest===h.file('publisher.json')&&fs.readFileSync(stage,'utf8')===before)
+      throw Object.assign(Error('fixture cannot restore publisher'),{code:'ENOSPC'});
+    return rename(stage,dest);
+  });
+  let error;
+  try {applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91'});}catch(e){error=e;}
+  assert.equal(error?.code,'config_migration_rollback_unconfirmed');
+  assert.doesNotMatch(error.message,/files it changed were put back/);
+  assert.equal(error.unrestored.length,1);
+  assert.equal(error.unrestored[0].file,h.file('publisher.json'));
+  assert.equal(fs.readFileSync(error.unrestored[0].backup,'utf8'),before);
+  assert.equal(fs.readFileSync(h.file('limits.json'),'utf8'),other);
+});
 const PUB = '0.9.91-publisher-missing-namespace', LIM = '0.9.91-limits-start-window';
 
 test('each migration names an id, a from-version and a to-version, and runs only on an update across its to-version', () => {
