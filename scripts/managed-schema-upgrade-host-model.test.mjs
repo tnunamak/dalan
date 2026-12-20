@@ -1,4 +1,4 @@
-// Slice 4b rev2: finite host/witness refinement. Design only; no product/host imports.
+// Slice 4b rev4: finite host/witness refinement. Design only; no product/host imports.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -10,7 +10,7 @@ const init={
   blocks:true,inodes:true,reserve:true,time:true,oldExact:true,candidate:'none',
   restore:'none',pointer:'old',mode:'',health:0,checks:0,first:0,second:0,
   verdict:'',operation:'',conflict:false,staleEffect:false,rpcPending:false,
-  firstInv:0,secondInv:0,privateEscape:'',shadowEffect:'',
+  firstInv:0,secondInv:0,privateEscape:'',shadowEffect:'',signerEpoch:0,requestSigner:0,signerTrusted:true,badSignatureAccepted:false,
 };
 const changed=(s,d)=>({...s,operation:'',...d});
 const current=s=>s.owner&&s.priorGone&&s.deny&&s.stopped&&s.proof===s.epoch;
@@ -76,11 +76,18 @@ function steps(s, broken=''){
       go(escaped?'stale copy can '+effect:'stale copy cannot '+effect,escaped?{shadowEffect:effect}:{operation:s.operation});
     }
   }
-  if(s.p.startsWith('health-')||s.p==='decision-intent'){
+  // Model an installed runtime throughout the private interval and conservatively
+  // during its unresolved stop/repair, until proof has removed it or admission opens.
+  const privateMode=['pre-old','post-old','pre-new','post-new'].includes(s.mode);
+  const privatePhase=privateMode&&s.gate==='none'&&s.p!=='serving';
+  if(privatePhase){
     for(const [effect,guard] of [['witness-submit','private-witness-peer'],['other-generation-open','private-generation-mount'],
       ['network-egress','private-egress-filter'],['official-socket','private-route-socket']]){
       // The requesting peer here is the private runtime, not the coordinator.
-      const escaped=ok(guard,false);
+      const lateGuard=s.p==='witness-pending'&&effect==='network-egress'?'private-pending-egress':
+        s.p==='witness-result'&&effect==='witness-submit'?'private-result-witness-peer':
+        s.p==='mirror'&&effect==='other-generation-open'?'private-mirror-generation':null;
+      const escaped=ok(guard,false)||(lateGuard!==null&&ok(lateGuard,false));
       go(escaped?'private runtime can '+effect:'private runtime denied '+effect,escaped?{privateEscape:effect}:{operation:s.operation});
     }
   }
@@ -113,7 +120,7 @@ function steps(s, broken=''){
       });
     }else if(ok('verified-enrollment-disposition',s.originalQuarantined&&s.routeRevoked&&!s.shadowCredentials)){
       go('durably qualify isolated system service running unchanged old schema',{
-        p:'old',enrolled:true,hold:false,deny:false,gate:'old',stopped:false,verdict:'',
+        p:'old',enrolled:true,hold:false,deny:false,gate:'old',stopped:false,verdict:'',signerEpoch:s.epoch,signerTrusted:true,
       });
     }else block('enrollment disposition unsafe');
     return edges;
@@ -186,6 +193,15 @@ function steps(s, broken=''){
   if(!current(s)){block('no fresh host proof');return edges;}
 
   if(s.p==='reconcile'){
+    if(s.enrolled&&(s.signerEpoch!==s.epoch||!s.signerTrusted)){
+      // This is an independent root provisioning event observed by W, not a
+      // coordinator request signed by the credential being retired.
+      go('trusted provisioner atomically rotates W current coordinator credential',{
+        signerEpoch:s.epoch,signerTrusted:true,requestSigner:0,
+      });
+      block('coordinator signer rollover unproved');
+      return edges;
+    }
     if(s.epoch>1){
       const queuedEpoch=s.epoch-1; // invocation retained a credential from before takeover
       if(ok('current-epoch-token',queuedEpoch===s.epoch))
@@ -331,18 +347,23 @@ function steps(s, broken=''){
     fault('witness response becomes ambiguous',{witness:false});
     fault('witness head or tuple changes',{tuple:false});
     if(!s.race)go('opposite requests queued with the same predecessor head',{race:'pending'});
-    go('hand witnessed decision request to the authority',{p:'witness-pending',rpcPending:true});
+    go('hand witnessed decision request to the authority',{p:'witness-pending',rpcPending:true,requestSigner:s.epoch});
     break;
   }
   case 'witness-pending':{
     const next=candidateHealth(s)?'commit':'abort';
+    if(s.epoch>1)fault('old coordinator request signed before epoch takeover arrives',{requestSigner:s.epoch-1});
+    fault('suspected current coordinator credential compromise',{signerTrusted:false});
+    if(!s.signerTrusted){block('witness fences suspected coordinator signer compromise');break;}
+    const authentic=s.signerEpoch===s.epoch&&s.requestSigner===s.signerEpoch;
+    if(!ok('witness-current-coordinator-signature',authentic)){block('witness refuses stale coordinator signature');break;}
     if(!ok('decision-known-current',witnessed(s))){block('witness decision ambiguous or stale');break;}
     if(!healthOk(s)||s.decision){block('invalid witness request');break;}
     if(next==='commit'&&!canForward()){go('budget expired before commit',{p:'rollback-intent',rpcPending:false});break;}
     if((next==='commit'&&s.pointer!=='candidate')||(next==='abort'&&!oldUsable(s))){
       block('unproved decision image');break;
     }
-    op('CAS appends one witnessed '+next,'witness-result','append',{decision:next,decidedFor:s.pointer,rpcPending:false});
+    op('CAS appends one witnessed '+next,'witness-result','append',{decision:next,decidedFor:s.pointer,rpcPending:false,badSignatureAccepted:!authentic});
     break;
   }
   case 'witness-result':{
@@ -423,6 +444,7 @@ function invariant(s){
   if((s.enrolled&&!committedOld(s))||s.shadowEffect||s.gate==='legacy'||
      (s.hold&&!s.enrolled&&!s.routeRevoked))return 'H1: unauthorized legacy access or unqualified enrollment';
   if(s.privateEscape)return 'H12: private runtime escaped authority, generation, socket or egress isolation';
+  if(s.badSignatureAccepted)return 'H14: witness accepted a stale, revoked or untrusted coordinator signature';
   if(s.invalidSpend||(s.candidate!=='none'&&s.custody!=='spent'))return 'H13: candidate or acceptance without successful signed rehearsal and restore pair';
   if ((s.p==='blocked'||s.p==='permanently-fenced'||s.p==='boot-reproof') && s.gate!=='none')
     return 'H11: unresolved recovery opened the public route';
@@ -478,6 +500,8 @@ const controls={
   'shadow-delivery-denied':'H1','boot-legacy-deny':'H1','legacy-generation-deny':'H1',
   'legacy-fenced-work-timer':'H1','legacy-fenced-work-manual':'H1',
   'private-witness-peer':'H12','private-generation-mount':'H12','private-egress-filter':'H12','private-route-socket':'H12',
+  'private-pending-egress':'H12','private-result-witness-peer':'H12','private-mirror-generation':'H12',
+  'witness-current-coordinator-signature':'H14',
   'successful-rehearsal-before-spend':'H13','distinct-signed-restore-readbacks':'H13','exact-rehearsal-clone-binding':'H13',
   'prior-epoch-stopped':'H2','boot-current-stop-proof':'H2','actual-old-writer-stop':'H2','current-epoch-token':'H2',
   'work-bytes':'H3','work-inodes':'H3','retain-rollback-reserve':'H3','precommit-deadline':'H3',
@@ -487,7 +511,7 @@ const controls={
   'witness-single-decision':'H8','positive-uncommitted':'H9','restore-reserve-still-valid':'H9',
   'restore-complete':'H9','retained-old-exact':'H9','commit-forward-only':'H8','close-admission-on-crash':'H11','reconcile-outstanding-witness-rpc':'H9',
 };
-test('slice 4b rev3 all reachable states and required scenarios',()=>{
+test('slice 4b rev4 all reachable states and required scenarios',()=>{
   assert.equal(good.problem,null,JSON.stringify({problem:good.problem,trace:good.trace}));
   const states=[...good.nodes.values()].map(n=>n.s);
   const need=(label,p)=>assert.ok(states.some(p),label);
@@ -514,6 +538,16 @@ test('slice 4b rev3 all reachable states and required scenarios',()=>{
     for(const effect of ['witness-submit','other-generation-open','network-egress','official-socket'])
       assert.ok(steps(state).some(e=>e.label==='private runtime denied '+effect),mode+' '+effect);
   }
+  for(const phase of ['decision-intent','witness-pending','witness-result','mirror','boot-reproof','blocked']){
+    const region=states.find(s=>s.p===phase&&s.gate==='none'&&['pre-old','post-old','pre-new','post-new'].includes(s.mode));
+    assert.ok(region,'no private runtime during '+phase);
+    for(const effect of ['witness-submit','other-generation-open','network-egress','official-socket'])
+      assert.ok(steps(region).some(e=>e.label==='private runtime denied '+effect),phase+' '+effect);
+  }
+  need('independent signer epoch advanced after takeover',s=>s.p==='reconcile'&&s.epoch>1&&s.signerEpoch===s.epoch);
+  need('a stale coordinator signature reached the witness ingress',s=>s.p==='witness-pending'&&s.requestSigner<s.signerEpoch);
+  need('stale coordinator signature fences',s=>s.p==='blocked'&&s.verdict.includes('stale coordinator signature'));
+  need('suspected signer compromise fences independently',s=>s.p==='blocked'&&s.verdict.includes('suspected coordinator signer compromise'));
   need('lost reservation mid-copy',s=>s.p==='copy'&&!s.reserve);
   need('lost capacity mid-health',s=>s.p==='health-one'&&!s.inodes);
   need('lost reservation mid-restore',s=>s.p==='rollback-copy'&&!s.reserve);
@@ -526,11 +560,11 @@ test('slice 4b rev3 all reachable states and required scenarios',()=>{
   need('reboot after ACK recovers candidate only',s=>s.p==='serving'&&s.decision==='commit'&&s.boot>1&&s.ack);
   need('actual recovery, not terminal Blocked',s=>s.p==='serving'&&s.repair===0);
   need('durable explicit permanent fence',s=>s.p==='permanently-fenced');
-  console.log('slice4b rev3 model: '+good.nodes.size+' states, '+good.transitions+' transitions; '+
+  console.log('slice4b rev4 model: '+good.nodes.size+' states, '+good.transitions+' transitions; '+
     2*barrierPhases.length+' first-cut cases (crash and reboot) across '+barrierPhases.length+
     ' barriers; '+Object.keys(controls).length+' removed/weakened guard controls; bounds: 2 interruptions, 1 environmental fault, 1 repair token, 1 ACK');
 });
-for(const [bad,id] of Object.entries(controls))test('slice 4b rev3 guard removal: '+bad,()=>{
+for(const [bad,id] of Object.entries(controls))test('slice 4b rev4 guard removal: '+bad,()=>{
   const {problem,trace}=explore(bad);
   assert.ok(problem?.startsWith(id+':'),JSON.stringify({bad,id,problem,trace}));
   console.log(bad+' → '+problem.split(':')[0]+' in '+trace.length+' transitions');
