@@ -6,6 +6,10 @@ The bridge no longer holds new work while it checks the backup on a large databa
 
 This maintenance build stays on database schema 90. The background backup check has a 20-minute timeout and waits six hours after a failure. The managed update and restore safety checks are unchanged.
 
+### Before you update
+
+If you run 0.9.93 or 0.9.94, do not install 0.9.95 with npm i -g; stay on your version. Its managed updater refuses 0.9.95 and keeps serving.
+
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
 ## 0.9.92
