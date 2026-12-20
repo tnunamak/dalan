@@ -11,6 +11,11 @@ import {safeRequesterAdvice} from './requester-advice.mjs';
 import {asFreshAcpIntent,ownerToken} from './owner-capability.mjs';
 import {cliError} from './mcp-stdio.mjs';
 import {requesterEvidenceOffer} from './requester-evidence-offer.mjs';
+import {patchEvidenceHttpFields} from './patch-evidence-binding.mjs';
+import {forgeObservationHttpErrorFields} from './forge-verification.mjs';
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
+import {INVALID_SUBMIT_CONTROLS} from './submit-controls.mjs';
+import {ownerAccessConcealed,ownerActionProblem} from './owner-http-problems.mjs';
 
 test('real CLI HTTP wrapper sees one committed effect and an aborted reply, retaining the exact original action and request ID without retrying',async()=>{
   const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
@@ -31,7 +36,7 @@ test('real CLI HTTP wrapper sees one committed effect and an aborted reply, reta
     return req;
   }};
   const {request,humanError}=runInNewContext(source.slice(start,end)+human+';({request,humanError})',{
-    http:fake,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,
+    http:fake,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,patchEvidenceHttpFields,forgeObservationHttpErrorFields,ownerAccessConcealed,ownerActionProblem,SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal,INVALID_SUBMIT_CONTROLS,
   });
   await assert.rejects(request('/submit','POST',{assignment:{request_id:'original_fixture_01'}}),error=>{
     assert.equal(error.request_certainty,'unconfirmed');assert.equal(error.action,'submit');
@@ -75,7 +80,7 @@ function formatW2HttpSubmit(httpStatus, certainty) {
   const {request,humanError,applyW2Error}=runInNewContext(
     source.slice(start,end)+source.slice(humanStart,humanEnd)+
       `function applyW2Error(error,id) { const activeW2=true,dryRun=false,cli='dalan'; ${source.slice(w2Start,w2End)} }\n({request,humanError,applyW2Error})`,
-    {http,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,safeRequesterAdvice,
+    {http,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,patchEvidenceHttpFields,forgeObservationHttpErrorFields,ownerAccessConcealed,ownerActionProblem,SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal,INVALID_SUBMIT_CONTROLS,safeRequesterAdvice,
       JOB_EXAMPLE_URL:'https://fixture.invalid/job.json'},
   );
   return {id,seen,send:()=>request('/submit','POST',{assignment:{request_id:id}}),humanError,applyW2Error};
@@ -184,7 +189,7 @@ test('owner-only cancellation adds attribution to the requested work after cance
   const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
   const route=source.slice(source.indexOf("if(url.pathname==='/cancel')"),source.indexOf("if(url.pathname==='/cancel-if-queued'"));
   const authority=route.indexOf('cancelOwner(req,requestId)');
-  const cancel=route.indexOf('store.cancel(requestId');
+  const cancel=route.indexOf('withdrawOwnerAssignment(requestId'); // the cancel runs through the keyed withdrawal path
   const attribution=route.indexOf('...store.continuingAttribution(requestId)');
   assert.ok(authority>=0&&cancel>authority&&attribution>cancel);
 });

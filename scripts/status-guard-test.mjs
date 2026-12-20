@@ -47,18 +47,19 @@ for (const [name, reason] of BOUNDED_TABLES) assert.ok(reason.length > 20, `boun
 console.log('ok bounded names must exist in the schema and carry a reason');
 
 // Whole-statement allow entries.
-const worker = ALLOWED.find(a => a.sql === 'SELECT DISTINCT target_worker worker FROM assignments');
-const asRead = sql => ({ table: 'assignments', sql, detail: 'SCAN assignments', why: 'whole-table scan', keys: [null] });
+const WORKER_SQL = "SELECT status,sum(count) count FROM status_assignment_counts WHERE status<>'queued' GROUP BY status";
+const worker = ALLOWED.find(a => a.sql === WORKER_SQL);
+const asRead = sql => ({ table: 'status_assignment_counts', sql, detail: 'SCAN status_assignment_counts', why: 'whole-table scan', keys: [null] });
 {
   const silent = console.log; console.log = () => {};
   const same = judgeReads([asRead(worker.sql)], [worker]);
-  const extended = judgeReads([asRead(`${worker.sql} WHERE target_worker<>'x'`)], [worker]);
+  const extended = judgeReads([asRead(`${worker.sql} HAVING count>0`)], [worker]);
   console.log = silent;
   assert.equal(same.unexpected.length, 0);
   assert.equal(extended.unexpected.length, 1, 'a statement that only starts like an allowed one must not pass');
   console.log('ok an allowed statement with an extra clause is not allowed');
 }
-assert.throws(() => judgeReads([], [{ ...worker, sql: /^SELECT DISTINCT target_worker worker FROM assignments$/ }]), /whole statement string/);
+assert.throws(() => judgeReads([], [{ ...worker, sql: /^SELECT status,sum\(count\) count FROM status_assignment_counts WHERE status<>'queued' GROUP BY status$/ }]), /whole statement string/);
 console.log('ok an allow entry written as a pattern is refused');
 {
   const via = ALLOWED.find(a => a.via);

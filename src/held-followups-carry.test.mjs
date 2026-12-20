@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { followCarry, PRIOR_RESULT_MAX_BYTES } from './held-followups.mjs';
+import { followCarry, isLiteralBrief, submitAfter, withPriorResult, PRIOR_RESULT_MAX_BYTES } from './held-followups.mjs';
 import { instructionBytes, submissionLimits } from './submission-policy.mjs';
 
 // R-108: a follow-up is marked as carrying its predecessor's result only when some of that result reached the brief.
@@ -30,4 +30,13 @@ test('a follow-up with no room for any result text is sent as it was, not marked
   assert.equal(out.carried, false);
   assert.equal(out.assignment, assignment);
   assert.ok(!out.assignment.brief.includes('prior-result.md'));
+});
+
+test('a literal brief with a stray stop rule is refused at submit, before any hold is written', () => {
+  const assignment = { request_id: 'next_job_03', brief: 'Next step.', stop_rule: 'Stop when done.', expected_output: 'a report' };
+  assert.equal(isLiteralBrief(assignment), false);
+  assert.equal(isLiteralBrief({ brief: 'Next step.' }), true);
+  assert.throws(() => withPriorResult(assignment, 'prior_job_1', null, 'completed'), /pass_result_requires_brief/);
+  // validateAfter runs before the store is touched, so a refusal here proves no hold was written.
+  assert.throws(() => submitAfter({}, { assignment, owner_token: 'owner-token', after: { prior_id: 'prior_job_1', prior_token: 'token', pass_result: true } }), /pass_result_requires_brief/);
 });

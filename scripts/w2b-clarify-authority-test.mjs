@@ -127,3 +127,23 @@ test('V2-85: the advertised limit is the refusal count, shared across a rooted c
   assert.throws(()=>store.askQuestion('req_c_f3',c3,'q3','Third?'),e=>e.code==='question_limit_reached'&&e.question_limit.remaining===0&&e.question_limit.limit===2&&e.question_limit.used===2);
   assert.equal(store.advertisedQuestionLimit('req_c_f3').remaining,0);
 });
+
+test('model-answer readback falls back to owner scope when no subagent binding exists',t=>{
+  const store=fresh(t);
+  asked(store,'req_c_unbound','q1');
+  const handle='sg_'+'u'.repeat(26);
+  const view=store.continuingModelAnswerReadback('req_c_unbound',owner,handle,'q1');
+  assert.equal(view.model_answer_replay,1);
+  assert.equal(view.subagent_id,handle);
+  assert.equal(view.state,'parked');
+  assert.throws(()=>store.continuingModelAnswerReadback('req_c_unbound','wrong-owner',handle,'q1'),
+    /invalid owner capability|scope unavailable/);
+  // A binding to a different handle is still out of scope.
+  store.db.prepare('INSERT INTO continuing_subagents(subagent_id,owner_hash,target_worker) VALUES(?,?,?)')
+    .run('sg_'+'v'.repeat(26),'fixture-hash','dot');
+  store.db.prepare('INSERT INTO continuing_subagent_jobs(request_id,subagent_id) VALUES(?,?)')
+    .run('req_c_unbound','sg_'+'v'.repeat(26));
+  assert.throws(()=>store.continuingModelAnswerReadback('req_c_unbound',owner,handle,'q1'),
+    /continuing question scope unavailable/);
+  assert.equal(store.continuingModelAnswerReadback('req_c_unbound',owner,'sg_'+'v'.repeat(26),'q1').subagent_id,'sg_'+'v'.repeat(26));
+});

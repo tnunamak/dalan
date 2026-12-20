@@ -178,8 +178,8 @@ if (!process.argv.includes('--store-only')) {
   const begin=src.indexOf('const terminalWaiters=new Map();');
   const end=src.indexOf('// Stored only for this process',begin);
   assert.ok(begin>=0&&end>begin);
-  const breakBegin=src.indexOf('function activeBreakWait(row) {');
-  const breakEnd=src.indexOf('function waitSummary(',breakBegin);
+  const breakBegin=src.indexOf('function activeBreakWait(row');
+  const breakEnd=src.indexOf('function hostCheckSummary(',breakBegin);
   assert.ok(breakBegin>=0&&breakEnd>breakBegin);
   const handlers=src.slice(breakBegin,breakEnd)+src.slice(begin,end)+'\n;({attachTerminalWaiter,attachWaiter})';
   const replies=[], timers=[], attributed=[], logged=[];
@@ -196,6 +196,7 @@ if (!process.argv.includes('--store-only')) {
     recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
     recordConsumed(){consumedCalls++;},
     continuingAttribution(id){attributed.push(id);return {};},
+    ownerQuestionFields:()=>({}),
   };
   const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
     store,waiters,performance:{now:()=>now},ownerWaitResponses:{check:()=>true,current:()=>true},requesterStatus:status=>status,verificationFields:()=>({}),log:entry=>logged.push({...entry}),queuedRepositoryBlocker:()=>null,sealing:()=>false,
@@ -220,7 +221,7 @@ if (!process.argv.includes('--store-only')) {
   assert.equal(consumedCalls,0,'a failed read mark must not consume the result');
 
   status='claimed';failRecord=false;
-  const waiting=attachWaiter(new EventEmitter(),new EventEmitter(),'pending-destination',1000,true);
+  const waiting=attachWaiter(Object.assign(new EventEmitter(),{headers:{}}),new EventEmitter(),'pending-destination',1000,true);
   assert.equal(enteredDestination,true);
   status='finished';
   resumeDestination({});
@@ -263,6 +264,7 @@ if (!process.argv.includes('--store-only')) {
     const store={
       verificationSettling:()=>false,
       requesterRelationshipEnded:()=>false,
+      ownerQuestionFields:()=>({}),
       get:()=>({request_id:'fixture',status,target_worker:'dot',delivery_mode:'none'}),
       recordFetched:()=>calls.push('fetched'),
       recordConsumed:()=>calls.push('consumed'),
@@ -281,7 +283,7 @@ if (!process.argv.includes('--store-only')) {
       waitSummary:()=>{if(failSummary){failSummary=false;throw Error('fixture summary read failed');}return report;},
       setTimeout(fn){timers.push(fn);return {unref(){}};},clearTimeout(){},
     });
-    const request=()=>new EventEmitter(), response=()=>new EventEmitter();
+    const request=()=>Object.assign(new EventEmitter(),{headers:{}}), response=()=>new EventEmitter();
     if(path==='immediate') await assert.rejects(attachWaiter(request(),response(),'fixture',1000),/fixture summary read failed/);
     else if(path==='post-destination') {
       const attached=attachWaiter(request(),response(),'fixture',1000);

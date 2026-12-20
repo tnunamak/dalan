@@ -9,8 +9,10 @@ export function acquireUpdateLock(home) {
 }
 
 export function acquirePrivateLock(file, busyMessage) {
-  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
-  fs.closeSync(fd);
+  // Closing a raw descriptor to an existing inode can drop a lock held
+  // by this process. Only open a raw descriptor when creating the inode.
+  try { fs.closeSync(fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600)); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
   const info = fs.lstatSync(file);
   if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o600) throw new Error('service lock must be a private regular file');
   const db = new DatabaseSync(file);

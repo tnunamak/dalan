@@ -123,7 +123,7 @@ try {
   const held=repoJob('req_scope_held','acme/other','CANARY ungranted repository.');
   const first=await submit(held);
   assert.equal(first.status,409,JSON.stringify(first.body));assert.equal(first.body.code,'confirmation_required');
-  assert.match(first.body.error,/^confirmation_required: /);assert.equal(first.body.request_certainty,'declined');
+  assert.equal(first.body.error,'The exact preview needs owner confirmation.');assert.equal(first.body.request_certainty,'declined');
   const preview=first.body.confirmation,snap=preview.snapshot;
   assert.equal(preview.state,'pending');assert.match(preview.revision,/^sha256:[a-f0-9]{64}$/);assert.equal(snap.revision,preview.revision);
   assert.equal(snap.operation,'submit');assert.equal(snap.operation_id,held.request_id);assert.equal(snap.worker,'alpha');

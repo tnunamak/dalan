@@ -447,7 +447,7 @@ test('default delivery spawns t3-post: argv, stdin message, exit 3 keeps queue, 
     fake.setExit(1);
     time += 11 * 60_000;
     let err; try { await send({ kind: 'question', text: 'x' }); } catch (e) { err = e; }
-    assert.equal(err.code, 'handler_failed');
+    assert.equal(err.code, 'outcome_uncertain');
     assert(!String(err.message).includes(fake.errorToken));
     assert.equal(store.db.prepare('SELECT count(*) n FROM tool_outbox WHERE sent_at IS NULL').get().n, 1);
   });
@@ -898,9 +898,9 @@ test('owner_message exit 3: the same key retries without a duplicate outbox row;
   assert.equal(store.db.prepare('SELECT count(*) n FROM tool_post_log').get().n, 2, 'both attempts are logged and count against the budget');
   time.ms += 11 * 60_000;
   behaviour.fail = Object.assign(new Error('exit 1'), { exitCode: 1 });
-  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'other' }, 'key-1'))).code, 'handler_failed');
+  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'other' }, 'key-1'))).code, 'outcome_uncertain');
   behaviour.fail = null;
-  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'other' }, 'key-1'))).code, 'handler_failed', 'delivery unknown: no re-run under the same key');
+  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'other' }, 'key-1'))).code, 'outcome_uncertain', 'delivery unknown: no re-run under the same key');
 });
 
 const settleSoon = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); };
@@ -938,7 +938,7 @@ test('timer retries of a failing post stay inside the hourly and daily budget', 
 test('a post that may have been delivered is marked uncertain, surfaced and not retried by the timer', async () => {
   let attempts = 0;
   const { time, send, t3, registry, store } = leadFixture({ post: async () => { attempts++; throw Object.assign(new Error('timed out'), { exitCode: 1 }); } });
-  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'maybe' }))).code, 'handler_failed');
+  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'maybe' }))).code, 'outcome_uncertain');
   for (let minute = 1; minute <= 120; minute++) { time.ms += 60_000; await t3.flushDue(); }
   assert.equal(attempts, 1);
   assert.equal(t3.hasHeld(), false);
@@ -1129,7 +1129,7 @@ test('lease: a database with the old table shape gains the column and an old pen
   first.db.close();
   const store = new Store(dbPath);
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('tool_idempotency') WHERE name='lease_expires_at'").get());
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,92);
   let runs = 0;
   const registry = createToolRegistry({ store, now: () => Date.parse('2026-11-05T00:00:01Z'), handlers: { echo: { run: async () => { runs++; return {}; } } } });
   registry.register(spec()); registry.grant('echo_tool', 'dot');

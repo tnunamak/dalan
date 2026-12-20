@@ -206,14 +206,19 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
           statusMessage: `Work ${requestId}: a worker already accepted this job, so it was not cancelled. Choose one: wait for the result `
             + `(keep reading this task), or withdraw it with dalan_cancel request_id ${requestId}. A withdrawal does not prove the worker `
             + 'stopped; the task shows cancelled only after the bridge records it.' });
+        const unresolved = () => ({ ...complete, ...describeJob(row, params.taskId), status: 'working',
+          statusMessage: `Work ${requestId}: acceptance_unresolved. This reply does not confirm acceptance or withdrawal. `
+            + `Read the original request with dalan_result (request ID ${requestId}) in the same bridge home.` });
         if (terminal(row)||row.status==='checking') return complete;
-        if (row.status === 'claimed') return accepted();
+        if (row.status === 'claimed') return row.offer?.state === 'unresolved' ? unresolved() : accepted();
         const reply = await withdraw(requestId);
-        const disposition = reply.isError ? undefined : reply.structuredContent?.disposition;
+        const receipt = reply.isError ? undefined : reply.structuredContent;
+        const disposition = receipt?.request_id === requestId ? receipt.disposition : undefined;
         if (disposition === 'withdrawn_while_queued') return complete;
-        if (disposition === 'already_accepted' || disposition === 'acceptance_unresolved') return accepted();
+        if (disposition === 'already_accepted') return accepted();
+        if (disposition === 'acceptance_unresolved') return unresolved();
         // The worker can finish between the read and the withdrawal. Keep the report in that case.
-        if (terminal(checkRead(await readJob(requestId, { peek: true })))) return complete;
+        if (terminal(matchedRead(await readJob(requestId, { peek: true }),requestId))) return complete;
         throw new TaskError(-32603, 'Dalan could not withdraw the task. Check the job state before retrying.');
       }
 

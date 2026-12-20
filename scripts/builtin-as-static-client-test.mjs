@@ -58,7 +58,8 @@ class Bridge {
     this.config = path.join(this.home, '.config/dot-bridge');
   }
   get env() {
-    if(localJourney) return { ...process.env, HOME:this.home, NODE_ENV:'production',
+    // The private-webhook receiver of step 5 is a fixture capability; it is honoured only outside NODE_ENV=production.
+    if(localJourney) return { ...process.env, HOME:this.home, NODE_ENV:'test',
       DALAN_PORT:String(this.port), DALAN_AUTH_MODE:'builtin', DALAN_LOOPBACK:'1', DALAN_ALLOW_PRIVATE_WEBHOOKS:'1',
       DALAN_TEST_OAUTH:undefined, DOT_BRIDGE_TEST_OAUTH:undefined, DOT_BRIDGE_PORT:undefined, DOT_BRIDGE_AUTH_MODE:undefined };
     return { ...process.env, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: 'builtin',

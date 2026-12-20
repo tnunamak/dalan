@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import http from 'node:http';
 // The four T3 worker tools t3_thread_create, t3_thread_send, t3_thread_wait and t3_thread_set are top-level MCP tools again.
 // With DALAN_ENABLE_T3_TOOLS=1 they are advertised with the descriptions and input schemas frozen in the T3-on golden file,
 // plus the catalog v2 annotations; with it off they are absent and refused. The test reads only the files in this tree, so it
@@ -33,24 +34,32 @@ let stdin = '';
 process.stdin.on('data', chunk => stdin += chunk);
 process.stdin.on('end', () => {
   require('node:fs').appendFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), stdin }) + '\\n');
-  console.log(JSON.stringify({ ok: true, data: { thread: { id: 'thread_x' }, message: { messageId: 'message_1' } } }));
+  console.log(JSON.stringify({ ok: true, data: { runtime: {environmentId:'fixture-environment'}, thread: { id: 'thread_x' }, message: { messageId: 'message_1' } } }));
 });
 `, { mode: 0o755 });
   let port = null;
   const env = { ...process.env, HOME: home, PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE: 'stable',
     DALAN_ENABLE_T3_TOOLS: enabled ? '1' : '0', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
     NODE_ENV: 'test', DALAN_T3CODE_BIN: path.join(home, 'bin', 't3code'), T3CODE_HOME: path.join(home, '.t3-unused') };
+  const descriptor=http.createServer((req,res)=>{
+    if(req.url!=='/.well-known/t3/environment') return res.writeHead(404).end();
+    res.end(JSON.stringify({orchestrationProtocolVersion:2,serverVersion:'fixture-server',environmentId:'fixture-environment'}));
+  });
+  await new Promise(resolve=>descriptor.listen(0,'127.0.0.1',resolve));
+  fs.mkdirSync(path.join(env.T3CODE_HOME,'userdata'),{recursive:true});
+  fs.writeFileSync(path.join(env.T3CODE_HOME,'userdata','server-runtime.json'),JSON.stringify({version:1,origin:`http://127.0.0.1:${descriptor.address().port}`,serverVersion:'fixture-server'}));
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let ready = false, output='';
   child.stdout.on('data', c => { output+=String(c);port=portFromListeningBanner(output);if(port)ready=true; });
   child.stderr.on('data', () => {});
   for (let i = 0; i < 400 && !ready && child.exitCode === null; i++) await new Promise(r => setTimeout(r, 50));
+  if(!ready) descriptor.close();
   assert(ready, 'server startup');
   const secret = fs.readFileSync(path.join(home, '.config/dot-bridge/env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const rpc = async (method, params = {}) => (await (await fetch(`http://127.0.0.1:${port}/${secret}/mcp`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result;
   const invocations = () => fs.existsSync(record) ? fs.readFileSync(record, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
-  const stop = async () => { child.kill('SIGTERM'); if (child.exitCode === null) await new Promise(r => child.once('exit', r)); fs.rmSync(home, { recursive: true, force: true }); };
+  const stop = async () => { descriptor.close(); child.kill('SIGTERM'); if (child.exitCode === null) await new Promise(r => child.once('exit', r)); fs.rmSync(home, { recursive: true, force: true }); };
   const grantThread=(thread,arguments_)=>{
     const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));
     const payload={schema_version:1,request_id:'req_local_scope',brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};

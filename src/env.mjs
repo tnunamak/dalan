@@ -17,3 +17,25 @@ export function readEnv(name, env=process.env) {
   }
   return undefined;
 }
+
+// Test preloads install these in-process capabilities. Environment variables
+// express a fixture's choice, but cannot authorize that capability by themselves.
+export const fixtureRuntimeEnabled = (env=process.env) =>
+  process.env.NODE_ENV!=='production' && env.NODE_ENV!=='production' &&
+  globalThis[Symbol.for('dalan.fixture.runtime')]===true;
+
+export function readFixtureEnv(name, env=process.env) {
+  return fixtureRuntimeEnabled(env)?readEnv(name,env):undefined;
+}
+
+// Both external and built-in OAuth share this test-only HTTP exception.
+export const fixtureOAuthHttpAllowed = (env=process.env) => readFixtureEnv('DALAN_TEST_OAUTH',env)==='1';
+
+export function fixtureClockOptions(env=process.env) {
+  if(!fixtureRuntimeEnabled(env))return undefined;
+  const elapsedNow=globalThis[Symbol.for('dalan.fixture.clock')];
+  return typeof elapsedNow==='function'?{elapsedNow,bootId:'conformance-clock'}:undefined;
+}
+
+// Fixture mode is not a delivery acknowledgment. Share the switch at selection and effect boundaries.
+export const t3DeliveryDryRun=(env=process.env)=>readEnv('DALAN_T3_DRY_RUN',env)==='1';

@@ -57,7 +57,7 @@ const forms = new Map([
   ['dalan claims --json', ['claims', /'--json'/]],
   ['dalan as-rotate-keys', ['as-rotate-keys', /\brotateKeys\(/]],
 ]);
-assert.match(cli, /\bjson\s*=\s*args\.includes\('--json'\)/, 'global --json parsing is missing');
+assert.match(cli, /\bjson\s*=\s*parsedArgs\s*\?\s*parsedArgs\.has\('--json'\)\s*:\s*command==='cancel'\s*\?\s*cancelJsonRequested\(args\)\s*:\s*args\.includes\('--json'\)/, 'global --json parsing is missing');
 
 const codeSpans = text => [...text.matchAll(/\x60([^\x60\n]+)\x60/g)].map(match => match[1]);
 function checkCommand(command) {

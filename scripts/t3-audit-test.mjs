@@ -24,3 +24,18 @@ assert(listT3Audit(db, equivalentOffset).some(row => row.id === rows[0].id));
 assert.throws(() => db.exec('DELETE FROM t3_audit'), /append-only/);
 assert.throws(() => db.exec("UPDATE t3_audit SET subject='other'"), /append-only/);
 console.log('PASS append-only T3 audit rows, text digest, argument summary and IDs');
+
+// Only demonstrably closed fields retain their known values.
+const visible = { workspaceMode:'local', status:'active', mode:'queue', turns:2, wakeSettled:true };
+assert.deepEqual(JSON.parse(prepareT3Audit('fixture',visible).args_summary),visible);
+const privateLabel='synthetic-label';
+const privateFields=Object.fromEntries(['workspaceMode','status','mode','provider','thinkingEffort','permission',
+  'interactionMode','speedMode','environmentMode','projectPolicy','cwd','model'].map(field=>[field,privateLabel]));
+privateFields.provider='local'; // A real enum value for a different field must not make a provider ID public.
+privateFields.workspaceMode='queue';
+const projected=JSON.parse(prepareT3Audit('fixture',privateFields).args_summary);
+for(const [field,value] of Object.entries(privateFields)) {
+  const serialized=JSON.stringify(value);
+  assert.deepEqual(projected[field],{sha256:createHash('sha256').update(serialized).digest('hex'),bytes:Buffer.byteLength(serialized)},field);
+}
+console.log('PASS T3 audit retains only field-specific enums and fingerprints all other fixture strings');

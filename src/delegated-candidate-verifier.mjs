@@ -1,6 +1,7 @@
 import { publicCompanionReceipt, publicOwnerCheckReceipt } from './check-companions.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { prioritizeMaterializedAreas } from './area-coverage.mjs';
 import { deriveResultFields } from './delegated-result-fields.mjs';
 
 const id = value => typeof value === 'string' && value.length > 0 && value === value.trim();
@@ -76,7 +77,7 @@ export function parseTestSummary(output) {
  * The injected runner must isolate source-derived outputs and return only after
  * the process has stopped. A pre/post digest does not replace workspace isolation.
  */
-export async function verifyMaterializedCandidate({frozen, candidate, stillPermitted, readTreeDigest, runCheck} = {}) {
+export async function verifyMaterializedCandidate({frozen, candidate, stillPermitted, readTreeDigest, runCheck, reserveRunId = () => randomUUID()} = {}) {
   const { plan, acceptance } = frozen ?? {};
   const planInput = plan == null ? null : {
     id: plan.id,
@@ -119,6 +120,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     return empty('verifier_unavailable');
   }
 
+  const routing=prioritizeMaterializedAreas(frozen,candidate,required);
   const receipts = [];
   const comments = new Map();
   let treeProblem = null;
@@ -136,7 +138,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
   const compare = observed => observed === null ? 'candidate_digest_unavailable'
     : observed !== seal.tree_digest ? 'candidate_changed' : null;
 
-  for (const check_id of required) {
+  for (const check_id of routing?.order??required) {
     if (stopUncertainty) {
       comments.set(check_id, stopUncertainty);
       continue;
@@ -161,7 +163,11 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       continue;
     }
 
-    const run_id = randomUUID();
+    const run_id = reserveRunId(check_id);
+    if (!run_id) {
+      comments.set(check_id, 'verification_interrupted_unconfirmed');
+      continue;
+    }
     const started_at = new Date().toISOString();
     let output, runnerLost = false;
     try {
@@ -236,6 +242,8 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       ...verification,
       ...(treeProblem ? {state: 'not_run', reason: treeProblem} : {}),
       ...(stopUncertainty ? {state:'not_run',reason:treeProblem??stopUncertainty,host_stop:'unverified'} : {}),
+      ...(routing?{area_routing:{mode:routing.mode,reason:routing.reason,prioritized_checks:routing.prioritized_checks,
+        full_plan_required:true}}:{}),
       checks: ownerChecks.map(row),
       acceptance: mandatory.map(row)
     },

@@ -1,4 +1,6 @@
+import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
+import {assignmentAttemptsSchema,validateAssignmentAttempts,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
@@ -17,6 +19,7 @@ import path from 'node:path';
 import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
+import { OLDER_UNREAD_CONTINUATION } from './inbox.mjs';
 import { encodeRequesterResult, isOwnerWorkReply } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
@@ -24,10 +27,10 @@ import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
-import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
-import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
+import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
+import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
-import { publicationReasonHelp, shellWord } from './patch-apply.mjs';
+import { REFUSED_BEFORE_WRITE, publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
@@ -62,7 +65,7 @@ const inboxWorker = { type: 'string', minLength: 1, description: 'Optional worke
 const inboxText = { type: 'string', minLength: 1, description: 'Message text. The CLI does not accept a leading dash.' };
 const messageId = { ...requestId, description: 'The message_id returned by dalan_tell.' };
 
-const workExecutionScopes = ['read-only','implementation'];
+const workExecutionScopes = SUBMIT_SCOPES;
 // What a job left out gets, the same as `dalan submit --brief TEXT`. Every default is listed back in the reply's filled_in.
 const ASSIGNMENT_DEFAULTS = { schema_version: 1, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' };
 const submitProperties = {
@@ -70,12 +73,13 @@ const submitProperties = {
     required: [], properties: { request_id: requestId, schema_version: { type: 'integer', enum: [1, 2] }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
       expected_output: { type: 'string', description: 'What the report should contain.' },
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
+      attempts: assignmentAttemptsSchema,
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128,
           pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' }, examples: [['unit']],
         description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs. Put free-text acceptance wishes in assignment.brief.' },
-      publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
+      publication: { type: 'string', enum: SUBMIT_PUBLICATIONS, description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
-  priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
+  priority_class: { type: 'string', enum: SUBMIT_PRIORITIES, description: 'Queue priority (default normal).' },
   consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
@@ -84,7 +88,7 @@ const submitProperties = {
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit, unless the owner set pr_base for the repository; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
-  execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Omit to use the bridge policy. Only host requests owner-host checks, subject to authorization. Worker checks are worker-attested; none requests no execution.' }
+  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Omit to use the bridge policy. Only host requests owner-host checks, subject to authorization. Worker checks are worker-attested; none requests no execution.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
@@ -101,7 +105,7 @@ export const TOOLS = [
       tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
       follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Records the link only; use after with pass_result to also pass its result.' },
       after: { ...existingRequestId, description: 'Hold this job until this job (one this bridge home owns) ends, then submit it. Workers do not see it while it is held; the reply has status held. Not combinable with follows.' },
-      pass_result: { type: 'boolean', description: 'With after: add the earlier job\'s summary and result to this job\'s brief as prior-result.md (up to 64 KiB, truncated with a marker).' },
+      pass_result: { type: 'boolean', description: 'With after: add the earlier job\'s summary and result to this job\'s brief as prior-result.md (up to 64 KiB, truncated with a marker). Only with a plain literal brief (top-level brief/task or assignment.brief) and no assignment.objective/stop_rule: a structured objective is refused before anything is sent, so put the objective and stop rule into the brief text, or omit pass_result.' },
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
@@ -150,7 +154,7 @@ export const TOOLS = [
       expected_result_digest: { type: 'string', pattern: '^[a-fA-F0-9]{64}$', description: 'Optional digest of the exact result you judged; the verdict is refused with result_changed if the current result differs.' } } },
     annotations: { title: 'Accept or reject a job result', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_correct', title: 'Correct an earlier job',
-    description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. A running worker on the earlier job is sent a note: read dalan_result owner_notes[].receipt to see queued, delivered (with time and claim epoch) or superseded. Returns the new request_id and verdict.',
+    description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. A running worker on the earlier job is sent a note: read dalan_result owner_notes[].receipt to see queued, delivered, seen, applied, not_applied (with reason), or superseded. Acknowledgment names the exact claim and epoch. Returns the new request_id and verdict.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['revises'], properties: {
       revises: existingRequestId, ...jobProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
@@ -181,7 +185,7 @@ export const TOOLS = [
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_note', title: 'Add an owner note to a job',
-    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. The reply carries a receipt (state queued). dalan_result shows owner_notes[].receipt turn delivered, with time and claim epoch, once the worker’s response carried it, or superseded if the job ended first. A note on a finished or cancelled job is refused; use dalan_correct. A note is not an answer to an identified question; use dalan_answer for that.',
+    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. The reply carries a receipt (state queued). dalan_result shows owner_notes[].receipt turn delivered, with time and claim epoch, once the worker’s response carried it, or superseded if the job ended first; a worker can mark seen, applied, or not_applied (with reason) on its exact claim and epoch. A note on a finished or cancelled job is refused; use dalan_correct. A note is not an answer to an identified question; use dalan_answer for that.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
       request_id: existingRequestId,
       text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,
@@ -295,8 +299,10 @@ function validate(tool, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw fail('arguments must be an object');
   const { properties = {}, required = [] } = tool.inputSchema;
   for (const key of Object.keys(args)) if (!(key in properties)) throw fail(`unknown argument ${shown(key)} for ${tool.name}`);
+  if (properties.assignment&&properties.priority_class) validateMcpSubmitControls(args);
   for (const key of required) if (args[key] === undefined) throw fail(`missing required argument "${key}"`);
   for (const [key, value] of Object.entries(args)) {
+    if(tool.name==='dalan_cancel'&&key==='reason') { validateRequesterCancelReason(value); continue; }
     const spec = properties[key];
     if (spec.type === 'object' ? !value || typeof value !== 'object' || Array.isArray(value)
       : spec.type === 'integer' ? !Number.isInteger(value) : spec.type === 'array' ? !Array.isArray(value) : typeof value !== spec.type) throw fail(`argument "${key}" must be ${spec.type === 'object' ? 'an object' : `a ${spec.type}`}`);
@@ -304,6 +310,10 @@ function validate(tool, args) {
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
     if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" ${patternMessages.get(spec) ?? 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)'}`);
     if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
+  }
+  if (args.assignment && Object.hasOwn(args.assignment,'attempts')) {
+    try { validateAssignmentAttempts(args.assignment.attempts); }
+    catch (error) { throw fail(error.message,{code:error.code,verdict:error.verdict,reasons:error.reasons}); }
   }
   return args;
 }
@@ -398,8 +408,54 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
+// Reserve a working continuation before selecting rows. Generic byte
+// truncation can hide it and turn the entire result into unstructured text.
+// A windowed inbox continues to the all-time inbox; an oversized all-time
+// inbox has no window continuation, so it names the exact shell command
+// that reads every item outside the MCP frame limit. Neither marks read.
+function inboxResult(value) {
+  if (!Array.isArray(value?.items) ||
+      Buffer.byteLength(encodeRequesterResult(value)) <= RESULT_CAP_BYTES) return asResult({value});
+  const rows = value.items;
+  const header = {
+    ...(value.scope === 'all' ? {scope:'all'} : {}),
+    ...(Number.isSafeInteger(value.total) && value.total >= 0 ? {total:value.total} : {}),
+    inbox_truncated:true,
+    omitted_items:rows.length,
+    ...(value.older_unread_continuation?.checked === false
+      ? {older_unread_continuation:OLDER_UNREAD_CONTINUATION}
+      : {inbox_continuation:{next:'dalan inbox --all --since all --json',
+          note:'The full all-time inbox exceeds the MCP frame limit; run the next command to read every item. Nothing was marked read.'}}),
+    ...(value.partial_read || value.inbox_recent_more || value.inbox_more || value.inbox_stream_error
+      ? {inbox_read_incomplete:true} : {}),
+  };
+  const items = [];
+  let used = Buffer.byteLength(encodeRequesterResult({...header,items}));
+  for (const row of rows) {
+    if (!isRecord(row)) break;
+    const bytes = Buffer.byteLength(encodeRequesterResult(row)) + (items.length ? 1 : 0);
+    if (used + bytes > RESULT_CAP_BYTES) break;
+    used += bytes;
+    items.push(row);
+  }
+  const bounded = {...header,omitted_items:rows.length-items.length,items};
+  return asResult({value:Buffer.byteLength(encodeRequesterResult(bounded))<=RESULT_CAP_BYTES
+    ?bounded:{...header,items:[]}});
+}
+
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
+const costProjection = cost => {
+  const figures = ['tokens', 'cost_usd', 'wall_ms'];
+  const result = pick(cost, ['source', 'finished', 'reported', 'accepted_reported', 'other_model_reports']);
+  for (const key of ['totals', 'per_accepted']) if (isRecord(cost[key])) result[key] = pick(cost[key], figures);
+  if (isRecord(cost.coverage)) result.coverage = Object.fromEntries(figures.filter(key => isRecord(cost.coverage[key])).map(key =>
+    [key, pick(cost.coverage[key], ['reported', 'finished', 'accepted_reported', 'accepted_finished', 'per_accepted_label',
+      'outliers_excluded', 'incomplete_excluded', 'accepted_outliers_excluded', 'accepted_incomplete_excluded', 'state'])]));
+  if (isRecord(cost.models)) result.models = Object.fromEntries(Object.entries(cost.models)
+    .filter(([,count]) => Number.isSafeInteger(count) && count > 0).slice(0,5));
+  return result;
+};
 const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
 const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'accepted_by_actor_kind', 'decisions_by_actor_kind', 'check_passed']),
   ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
@@ -410,6 +466,7 @@ const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window
     evidence:pick(record.could_not_check.evidence,['bridge_verified','worker_attested']),
   } } : {}),
   ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
+  ...(isRecord(record.cost_per_accepted) ? { cost_per_accepted: costProjection(record.cost_per_accepted) } : {}),
   ...(isRecord(record.unable_to_run_reasons) ? { unable_to_run_reasons: pick(record.unable_to_run_reasons, failureTypes) } : {}),
   ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
 export function projectAdmission(admission) {
@@ -513,6 +570,7 @@ function withResolvedConsumer(args, options) {
 const noBindingReason = returnTo => returnTo === 'none' ? RETURN_BINDING_OPTED_OUT : RETURN_BINDING_NO_SESSION;
 
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
+  if(forecast)validateMcpSubmitControls({...rawArgs,dry_run:true});
   try { rawArgs = withResolvedConsumer(rawArgs); }
   catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
   let args = rawArgs, filled = [];
@@ -549,8 +607,8 @@ async function cliMutation(command, args, requestId) {
 }
 
 function ownerTransition(command, id, flag, text) {
-  if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
-  return cliMutation(command, [id, ...(text === undefined ? [] : [flag, text])], id);
+  const reason=validateRequesterCancelReason(text);
+  return cliMutation(command, [id, ...(reason===null ? [] : [flag, reason])], id);
 }
 
 // The CLI does not have a literal-argument delimiter for these commands.
@@ -574,6 +632,14 @@ const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--pee
 const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
   if (args.after === undefined && (args.pass_result !== undefined || args.on_failure !== undefined)) throw fail('pass_result and on_failure need after (the request ID of the job to wait for)');
+  // The prior result is appended to a literal brief (held-followups withPriorResult); a structured objective has no
+  // brief to append to and the bridge refuses it. Say so here, before anything is sent, with the way out.
+  if (args.pass_result === true) {
+    const a = args.assignment ?? {};
+    const plainBrief = typeof args.brief === 'string' || typeof args.task === 'string' || typeof a.brief === 'string';
+    if (!plainBrief || a.objective !== undefined || a.stop_rule !== undefined)
+      throw fail('pass_result_requires_brief: pass_result needs a plain literal brief (top-level brief/task or assignment.brief) with no assignment.objective/stop_rule; put the objective and stop rule into the brief text and remove assignment.objective/stop_rule, or omit pass_result. Nothing was sent.');
+  }
   return submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : []), ...(args.after ? ['--after', args.after] : []),
     ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : []),
     ...(args.worker_push === true ? ['--worker-push'] : [])]);
@@ -596,7 +662,7 @@ const handlers = {
   async dalan_inbox(args) {
     const run=await runCli(['inbox','--all','--since',args.since??'7d']);
     const value=run.code===0||run.code===1?parseJson(run.stdout):undefined;
-    return value!==undefined?asResult({value}):asResult(cliError(run,'inbox'));
+    return value!==undefined?inboxResult(value):asResult(cliError(run,'inbox'));
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
   dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),
@@ -690,6 +756,24 @@ const handlers = {
     const id = args.request_id, dryRun = args.dry_run !== false;
     // Never --approve: only a standing grant publishes from here.
     const run = await runCli(['materialize', id, '--dir', args.dir, ...(dryRun ? ['--dry-run'] : [])], { timeoutMs: 90_000 });
+    // The CLI writes the exact pre-write refusal receipt to stdout and now
+    // exits 1. This is an error reply, not a successful publication result.
+    if (!dryRun && run.code === 1 && !run.signal && !run.termination && !lastJsonLine(run.stderr ?? '')) {
+      const receipt = parseJson(run.stdout);
+      if (isRecord(receipt) && receipt.request_id === id && /^[-\w]{8,128}$/.test(id) &&
+          receipt.outcome === REFUSED_BEFORE_WRITE && receipt.patch_available === true &&
+          !receipt.pr_url && !receipt.verified_head_sha && !receipt.published &&
+          isRecord(receipt.decision) && receipt.decision.push === false && receipt.decision.draft_pr === false &&
+          receipt.decision.needs_approval === false && receipt.decision.reason === receipt.refusal &&
+          typeof receipt.refusal === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(receipt.refusal)) {
+        const help = publicationReasonHelp(receipt.refusal, shellWord(id), shellWord(args.dir));
+        const reason = help ? receipt.refusal : 'publication_refused';
+        return asResult({ isError: true, value: { code:'not_published', request_id:id, reason,
+          outcome:REFUSED_BEFORE_WRITE, refusal:reason, patch_available:true,
+          error:help ? 'Not published: ' + reason + '. ' + help : 'The publication was refused before writing.',
+          fix:[help || 'Read the original job with dalan get ' + shellWord(id) + ' and review its publication evidence.'] } });
+      }
+    }
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     if (value === undefined) return asResult(cliError(run, 'materialize', id));
     const decision = value.decision ?? {};
@@ -762,6 +846,7 @@ function localWorkLink() {
     returnRoute:requesterWakeDecision,
     readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
     savedOwnerCredential:id=>savedWorkOwnerCredential(path.join(dataDir,'receipts'),id),
+    answerReceiptsDir:path.join(dataDir,'receipts'),
     capture:(selection,maxBytes,credentialPathTerms=[])=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
@@ -810,7 +895,7 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest}) {
+export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest,answerReceiptsDir}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
   function receiptStatus(id,token,delivery='none') {
@@ -897,11 +982,17 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     let mutationSent=false;
     let pendingOffer=null, pendingWithdraw=null;
     const correcting=name==='dalan_work_correct';
+    const submitsAssignment=name==='dalan_work_offer'||name==='dalan_work_follow'||correcting;
     let args=rawArgs, filled=[];
     try {
+      // Refuse the raw format before consumer or repository completion, context capture, or credential access.
+      if(submitsAssignment&&isRecord(rawArgs?.assignment)&&!isSupportedAssignmentVersion(rawArgs.assignment.schema_version)) {
+        const refusal=assignmentVersionRefusal(rawArgs.assignment.schema_version);
+        return asResult({isError:true,value:{...refusal,request_certainty:'not_sent',selected_worker:null}});
+      }
       try { rawArgs=args=withResolvedConsumer(rawArgs,name==='dalan_work_recover'?{otherSession:'keep'}:undefined); }
       catch(e) { throw unavailable(e.code??'invalid_consumer',e.message,{fix:e.fix}); }
-      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
+      if(submitsAssignment) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
         if(rawArgs.local_context_file!==undefined) {
@@ -938,7 +1029,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const refusal=workOfferRepositoryRefusal(rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
       }
-      if(rawArgs.assignment!==undefined&&(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting)) {
+      if(rawArgs.assignment!==undefined&&submitsAssignment) {
         try { ({args,filled}=await complete(rawArgs)); }
         catch(e) { throw unavailable(['invalid_repo','invalid_base','base_unresolved','repo_not_allowed'].includes(e?.code)?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
       }
@@ -946,17 +1037,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(offering&&a)portable(a,args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
-      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting){
+      if(submitsAssignment){
         if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');
-        // A missing version is listed with the other missing fields below; a wrong one gets the typed refusal.
-        if(a.schema_version!==undefined&&!isSupportedAssignmentVersion(a.schema_version)) {
-          const { code, error, fix, ...detail } = assignmentVersionRefusal(a.schema_version);
-          throw unavailable(code, `${error}. ${fix} No request was submitted.`, detail);
-        }
         const nonblank=v=>typeof v==='string'&&v.trim().length>0;
         const structured=a.objective!==undefined||a.stop_rule!==undefined;
         const invalid=[
-          a.schema_version===undefined&&`schema_version (must be one of ${SUPPORTED_ASSIGNMENT_VERSIONS.join(', ')})`,
           !Array.isArray(a.inputs)&&'inputs (use [] when no repo is selected)',
           typeof a.expected_output!=='string'&&'expected_output (a string)',
           !workExecutionScopes.includes(a.execution_scope)&&'execution_scope (choose read-only or implementation explicitly)',
@@ -1051,7 +1136,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
           ...(readable.length?{requester_advice:readable}:{}),...(notice?{session_notice:notice}:{})}});
       }
       const root=a?.request_id;
@@ -1138,7 +1223,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
           ...(result.subagent_id===handle?{subagent_id:handle}:{}),...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }
@@ -1146,13 +1231,23 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
-        // v3 W2.3: this tool is a model's route, so it says so and names exact authority (request, question, epoch, answer digest).
-        // The bridge answers only when the owner has opted in and budget remains; otherwise the question stays parked for the owner.
-        const listed=await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder);
-        const epoch=listed?.questions?.find?.(q=>q?.question_id===args.question_id)?.epoch;
-        mutationSent=true;
-        return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text,answered_by:'model',
-          authority:{request_id:work,question_id:args.question_id,epoch,answer_digest:createHash('sha256').update(args.text).digest('hex')}},holder)});
+        try {
+          const value=await answerContinuingModel({job:work,handle,questionId:args.question_id,text:args.text,
+            receiptsDir:answerReceiptsDir,
+            readQuestion:()=>sendOwner(work,'/questions'+suffix+'&model_answer_replay=1&subagent_id='+esc(handle)+
+              '&question_id='+esc(args.question_id),token,'GET',undefined,holder),
+            post:envelope=>{
+              mutationSent=true;
+              return send('/answer',holder.token,'POST',envelope);
+            }});
+          return asResult({value});
+        } catch(error) {
+          if(error instanceof AnswerJournalError)
+            throw unavailable(error.code,
+              error.code==='answer_journal_corrupt'?'Could not read the saved attempt. Nothing new was sent.':error.message,
+              error.fix?.length?{fix:error.fix}:undefined);
+          throw error;
+        }
       }
       if(name==='dalan_work_use') {
         mutationSent=true;
@@ -1231,6 +1326,11 @@ async function invokeTool(tool, rawArgs, call) {
   }
   catch (error) {
     if (error instanceof TaskError) throw error;
+    if (error instanceof SafeError && error.detail?.code===INVALID_ATTEMPT_CONTROLS)
+      return asResult({isError:true,value:{error:error.message,...error.detail,request_certainty:'not_sent'}});
+    if (error?.code===INVALID_SUBMIT_CONTROLS) return asResult({isError:true,value:{code:error.code,error:error.message,
+      verdict:error.verdict,reasons:error.reasons,request_certainty:'not_sent'}});
+    if (error?.code==='invalid_cancel_reason') return asResult({isError:true,value:{code:error.code,error:error.message,request_certainty:'not_sent'}});
     if (error instanceof SafeError) return asResult({ message: error.message });
     // Python MCP SDK pattern: the client gets the tool name and an error id; the redacted detail goes to the local log.
     const id = randomUUID().slice(0, 8);

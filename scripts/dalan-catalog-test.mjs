@@ -7,6 +7,7 @@ import {spawn,spawnSync} from 'node:child_process';
 import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {SOCKET_PATH_LIMIT} from '../src/admin-socket.mjs';
+import {FIXTURE_PRELOAD_NODE_OPTIONS} from '../src/test-support/fixture-env.mjs';
 
 const root=path.resolve(new URL('..',import.meta.url).pathname);
 // Linux's socket path limit is bytes, not characters, and the fixture adds
@@ -20,12 +21,16 @@ const packageVersion=JSON.parse(fs.readFileSync(new URL('../package.json',import
 const parentTools=JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.pre-dalan.schemas.json',import.meta.url))).map(tool=>tool.name!=='list_files'?tool:{...tool,description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,cursor:{type:'string',maxLength:1024}}}});
 // Announced changes: optional/long finish summary, long progress note, a 90-second modern T3 wait bound, the optional run_check test_files selector, and the optional t3_thread_send idempotency_key (M-515).
 const announcedWait=tool=>({...tool,description:'Wait at most 90 seconds for a T3 turn; returns partial state on timeout.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,timeoutMs:{...tool.inputSchema.properties.timeoutMs,maximum:90000}}}});
+const announcedFailure=tool=>({...tool,inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,failure_type:{type:'string',enum:['worker_blocked','usage_break','usage_cap','provider_refusal','guardian_denied','transport_error','adapter_error'],description:'Optional worker-reported failure type for an unsuccessful finish.'}}}});
+const NOTE_ACKS_SENTENCE=' Send up to 16 note_acks from exact get; malformed list shape rejects the entire call.';
+const announcedNoteAcks=tool=>({...tool,description:tool.description+NOTE_ACKS_SENTENCE,inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
+  note_acks:{type:'array',maxItems:16,items:{type:'object'},description:'Optional note acknowledgments: note_id, revision_seq, disposition (seen/applied/not_applied), reason_code when not_applied; see ack_results.'}}}});
 const announced={
  run_check:tool=>({...tool,description:'Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,test_files:{type:'array',items:{type:'string'},minItems:1,maxItems:16}}}}),
  t3_thread_wait:announcedWait,
  t3_thread_send:tool=>({...tool,inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,idempotency_key:{type:'string',minLength:1,maxLength:128}}}}),
- finish:tool=>({...tool,description:tool.description+' summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,required:tool.inputSchema.required.filter(name=>name!=='summary'),properties:{...tool.inputSchema.properties,summary:{...tool.inputSchema.properties.summary,maxLength:262144}}}}),
- progress:tool=>({...tool,description:tool.description+' A note over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,note:{...tool.inputSchema.properties.note,maxLength:262144}}}}),
+ finish:tool=>announcedNoteAcks(announcedFailure({...tool,description:tool.description+' summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,required:tool.inputSchema.required.filter(name=>name!=='summary'),properties:{...tool.inputSchema.properties,summary:{...tool.inputSchema.properties.summary,maxLength:262144}}}})),
+ progress:tool=>announcedNoteAcks({...tool,description:tool.description+' A note over 4096 bytes is cut.',inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,note:{...tool.inputSchema.properties.note,maxLength:262144}}}}),
 };
 const v1Surface=tool=>{const {annotations,...rest}=tool;return rest;};
 const legacy=JSON.parse(fs.readFileSync(new URL('./fixtures/catalog.legacy-v46.tools.json',import.meta.url)));
@@ -50,7 +55,9 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
  async function start(codeRoot,home,profile,enable,extra={}) {
   if(process.platform==='linux')assert.ok(Buffer.byteLength(path.join(home,'.local/share/dot-bridge/admin.sock'))<=SOCKET_PATH_LIMIT,
     'Linux catalog fixture should fit the ordinary admin socket path without its production fallback');
-  const env={HOME:home, DALAN_LEGACY_PROFILE: '1',PATH:process.env.PATH,NODE_ENV:'test',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_CATALOG_PROFILE:profile,DALAN_T3CODE_BIN:t3Stub,T3CODE_HOME:path.join(home,'.t3-unused'),...extra};
+  const env={HOME:home, DALAN_LEGACY_PROFILE: '1',PATH:process.env.PATH,NODE_ENV:'test',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_CATALOG_PROFILE:profile,DALAN_T3CODE_BIN:t3Stub,T3CODE_HOME:path.join(home,'.t3-unused'),
+  // The fake T3 binary is a fixture override: only the current tree has the preload that enables it.
+  ...(process.env.DALAN_TEST_UPGRADE_FROM?{}:{NODE_OPTIONS:FIXTURE_PRELOAD_NODE_OPTIONS}),...extra};
   if(enable!==undefined)env[profile==='questions-v1'?'DOT_BRIDGE_ENABLE_T3_TOOLS':'DALAN_ENABLE_T3_TOOLS']=enable;
   const child=spawn(process.execPath,['src/server.mjs'],{cwd:codeRoot,env,stdio:['ignore','pipe','pipe']});running.add(child);
   let output='',errors='',port;
@@ -70,7 +77,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
    let beforeTools=profile==='stable'?parentTools:null;
    let before=profile==='stable'?frozen:profile==='legacy-v46'?schemas(legacy):null;
    if(process.env.DALAN_TEST_UPGRADE_FROM) {
-    const old=await start(process.env.DALAN_TEST_UPGRADE_FROM,home,profile);beforeTools=(await old.tools()).filter(tool=>parentTools.some(kept=>kept.name===tool.name));if(profile!=='legacy-v46')beforeTools=beforeTools.map(tool=>tool.name==='t3_thread_wait'?announcedWait(tool):tool);before=schemas(beforeTools);await old.stop();
+    const old=await start(process.env.DALAN_TEST_UPGRADE_FROM,home,profile);beforeTools=(await old.tools()).filter(tool=>parentTools.some(kept=>kept.name===tool.name));if(profile!=='legacy-v46')beforeTools=beforeTools.map(tool=>tool.name==='t3_thread_wait'?announcedWait(tool):tool.name==='finish'?announcedFailure(tool):tool);before=schemas(beforeTools);await old.stop();
    }
    const off=await start(root,home,profile),offTools=await off.tools();
    assert.match(off.stderr,/startup WARNING: worker "dot".*DALAN_ENABLE_T3_TOOLS=1/,profile+' silently removed reverse control');

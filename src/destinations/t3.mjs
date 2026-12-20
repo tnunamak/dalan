@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
-import { readEnv } from '../env.mjs';
+import { fixtureRuntimeEnabled, t3DeliveryDryRun } from '../env.mjs';
 import * as t3 from '../t3.mjs';
+import {T3DispatchFenceRefused} from '../t3-transport.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 
@@ -68,6 +69,20 @@ const STARTS_TURN=['t3','blocker','watch','break'];
 const noContinuation={claimThread:()=>({state:'refused',reason:'inbox_only:continuation_unavailable'}),settleThread:()=>({ok:false})};
 // Every dependency is injectable so the transition table can be driven without T3 or process state.
 // `w2Wake` is the W2 wake service (src/w2-wake-service.mjs): its claimThread/settleThread gate every turn this destination starts.
+// A retry needs a positive ledger reply, not just a transport refusal.
+// Terminal non-dispatch additionally needs the exact durable rejection.
+function rejectedT3Delivery(settlement,attempt,max,preAccept) {
+  if(attempt<max&&settlement.ok===true&&settlement.retry===true) {
+    const label=preAccept?'pre-accept auth rejection':'T3 failed before dispatch';
+    return {state:'pending',reason:`${label} (attempt ${attempt}/${max}), will retry`,retryInMs:settlement.retryInMs};
+  }
+  if(settlement.rejectionSettled===true) {
+    return {state:'suppressed',reason:settlement.reason??
+      'T3 did not accept delivery; retry exhausted. The result remains in the inbox.'};
+  }
+  return {state:'uncertain',reason:'T3 send unconfirmed'};
+}
+
 export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
   const quietItem=(item,reason)=>{ store.quietDelivery(item.id,reason); notify(item.request_id); };
   // A held parent keeps the wake in Dalan's durable wait queue, where dalan inbox and dalan wait still show it. releaseHeld
@@ -131,6 +146,12 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     argv:(item,row)=>t3.sendArgs(row.thread_id,item.kind),
     // A quieted item reports 'pending', but finishAttempt is then a no-op: quietDelivery already moved it out of 'sending'.
     async send(item,{started}) {
+      if(t3DeliveryDryRun(env)) {
+        // A dry run is a fixture's choice; outside the fixture runtime it is held and nothing is attempted.
+        if(!fixtureRuntimeEnabled(env))return {state:'suppressed',reason:'T3 dry-run is fixture-only; no send was attempted',sendStarted:false};
+        log({kind:'t3_dry_run',event_id:item.id,state:'preview'});
+        return {state:'preview',reason:'T3 fixture dry run; nothing sent',sendStarted:false};
+      }
       // retryInMs: when the W2 ledger scheduled the next try of a T3 start, the earliest it may run (drain waits at least that long).
       let state='failed',reason='',sendStarted=false,retryInMs;
       try {
@@ -149,8 +170,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
             if(prior&&ackLedger.has(prior))return {state:'delivered',reason:'recovered from durable T3 acceptance acknowledgment',sendStarted};
             return {state:'uncertain',reason:'legacy T3 send unconfirmed; original readback only',sendStarted};
           }
-          if(readEnv('DALAN_T3_DRY_RUN',env)==='1') { state='delivered'; log({kind:'t3_dry_run',event_id:item.id,state}); }
-          else {
+          {
             const target=await inspectThread(row.thread_id,row.environment_id);
             const current=store.get(item.request_id);
             const currentQuietReason=quiet(current);
@@ -209,7 +229,33 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 sendStarted=true;
                 const settle=(outcome,options)=>{ try { return claimed?w2Wake.settleThread(claimed.effectKey,outcome,options):{ok:true,retry:true}; } catch { return {ok:false,reason:'inbox_only:ledger_unavailable'}; } };
                 // Only results and worker questions use the transport with stable command/message IDs.
-                const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
+                let frameRefusal=null;
+                const beforeSend=()=>{
+                  const reject=(state,reason,retry=false)=>{
+                    frameRefusal={state,reason,retry};return false;
+                  };
+                  try {
+                    const current=store.get(item.request_id);
+                    const question=questionDeliveryRefusal(store,item);
+                    if(question)return reject('suppressed',question);
+                    if(!sameParent(row,current))return reject('suppressed','inbox_only:parent_binding_changed');
+                    if(resolvedBeforeSend(current,item)||moot(item))return reject('suppressed','request resolved before transport send');
+                    if(store.deliveryAttemptIsCurrent&&!store.deliveryAttemptIsCurrent(item.id,started.attempt_id))
+                      return reject('pending','delivery attempt changed before transport send');
+                    if(store.paused())return reject('pending','bridge paused before transport send',true);
+                    if(quiet(current))return reject('pending','delivery quieted before transport send',true);
+                    if(row.revision!==current.revision)return reject('pending',staleRevision,true);
+                    const proof=proveW2WakeArchive(store,current,item,started,proved.reference);
+                    if(!proof.ok)return reject('suppressed',proof.reason);
+                    if(wakeMessage(current,proof)!==finalMessage)
+                      return reject('pending','T3 delivery body changed before transport send',true);
+                    return true;
+                  } catch {
+                    return reject('pending','delivery authority unavailable before transport send',true);
+                  }
+                };
+                const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,
+                  jobId:final.request_id,effectId:item.id,transportOptions:{beforeSend}}:undefined;
                 try {
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
@@ -220,25 +266,21 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                     else { state='uncertain'; reason='T3 send unconfirmed'; }
                 }
                 catch(error) {
+                  if(resultDelivery&&frameRefusal&&error instanceof T3DispatchFenceRefused&&t3.preDispatchFailure(error)) {
+                    const settled=settle('rejected',{retry:frameRefusal.retry});
+                    if(settled.ok!==true||(frameRefusal.retry&&settled.retry!==true))
+                      return {state:'uncertain',reason:'T3 pre-frame refusal settlement unconfirmed',sendStarted:false};
+                    return {state:frameRefusal.state,reason:frameRefusal.reason,sendStarted:false,
+                      ...(frameRefusal.retry&&Number.isSafeInteger(settled.retryInMs)&&settled.retryInMs>0?{retryInMs:settled.retryInMs}:{})};
+                  }
                   const attempt=started.attempts+1;
                   // A typed refusal before dispatch sent nothing: the ledger records it as rejected before accept, and a retry
                   // is allowed only while both this destination's bound and the ledger's (attempts, backoff, window) allow it.
                   const preAccept=resultDelivery&&t3.preAcceptAuthRejection(error);
                   const preDispatch=resultDelivery&&!preAccept&&t3.preDispatchFailure(error);
                   if(preAccept||preDispatch) {
-                    const again=settle('rejected',{retry:attempt<authRetryMax()});
-                    // The next try waits for the ledger's backoff, so an early try does not spend one of this destination's attempts.
-                    retryInMs=again.retryInMs;
-                    if(attempt<authRetryMax()&&!again.ok) { state='suppressed'; reason=again.reason; }
-                    else if(preAccept) {
-                      if(attempt<authRetryMax()) { state='pending'; reason=`pre-accept auth rejection (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                      else { state='uncertain'; reason=`pre-accept auth rejection persisted for ${attempt} attempts`; }
-                    } else {
-                      // A typed failure before dispatch sent nothing, and the delivery ids are stable, so a retry is safe. After the
-                      // bound it ends uncertain, as any unconfirmed send does.
-                      if(attempt<authRetryMax()) { state='pending'; reason=`T3 failed before dispatch (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                      else { state='uncertain'; reason=`T3 failed before dispatch for ${attempt} attempts`; }
-                    }
+                    const max=authRetryMax(),again=settle('rejected',{retry:attempt<max});
+                    ({state,reason,retryInMs}=rejectedT3Delivery(again,attempt,max,preAccept));
                   } else { settle('unknown'); state='uncertain'; reason='T3 send unconfirmed'; }
                 }
                 }
@@ -262,6 +304,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     // Each call looks at one page of held rows and the next call starts after it, wrapping to the oldest at the end. A fixed
     // oldest-first page would never reach the 21st wake while the first 20 parents stay held.
     async releaseHeld({limit=20}={}) {
+      if(t3DeliveryDryRun(env)) return [];
       const released=[], seen=new Map();
       let page=store.heldDeliveries(limit,heldCursor);
       if(page.length<limit&&heldCursor) page=page.concat(store.heldDeliveries(limit-page.length).filter(row=>!page.some(p=>p.id===row.id)));
@@ -296,6 +339,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     async reconcile(item,row) {
       const local=await this.reconcilePositiveAck(item,row);
       if(local.state==='confirmed'||local.reason==='T3 accepted; W2 receipt repair pending') return local;
+      if(t3DeliveryDryRun(env)) return {state:'deferred',reason:'T3 fixture dry run; no remote observation'};
       try { return await reconcileMarker(row.thread_id,row.environment_id,item.id); }
       catch { return {state:'ambiguous',reason:'T3 reconciliation unavailable'}; }
     },

@@ -25,6 +25,8 @@ export function fixtureEnv(home, extra={}) {
     DOT_BRIDGE_T3_DRY_RUN:'1',DALAN_LEGACY_PROFILE:'1',DALAN_CONSUMER:'owner-digest',
     // A fixture bridge's jobs come from one caller route, qualified for the hosted workers, unless a test says otherwise
     // (DALAN_ROUTE_RECORDS_DIR or DALAN_TEST_REQUESTER_ROUTE in extra).
+    // Fixture-only environment choices take effect only in a process that carries the fixture runtime (src/env.mjs).
+    NODE_OPTIONS:FIXTURE_PRELOAD_NODE_OPTIONS,
     DALAN_TEST_REQUESTER_ROUTE:FIXTURE_CALLER,
     DALAN_ROUTE_RECORDS_DIR:writeRouteRecords(path.join(home,'route-records'),{callers:[FIXTURE_CALLER]}),
     // t3: consumers are admitted only while every T3 route is qualified for this checkout's facade (src/caller-route-status.mjs).

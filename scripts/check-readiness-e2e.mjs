@@ -39,7 +39,7 @@ const submit=a=>admin('/submit',{delivery:'none',assignment:a,owner_token:owner,
 async function blocked(a,pattern) {const r=await submit(a);assert.equal(r.code,400,JSON.stringify(r));assert.match(r.body.error,pattern);assert.equal(rows(a.request_id),0,'blocked submit must not queue a row');}
 let service,serviceClosed;
 try {
-  fs.mkdirSync(path.join(home,'.local/share/dot-bridge'),{recursive:true});
+  fs.mkdirSync(path.join(home,'.local/share/dot-bridge'),{recursive:true,mode:0o700});
   fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true});
   fs.writeFileSync(path.join(home,'.config/dot-bridge/workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:["test/fixture","test/self"]}}}),{mode:0o600});
   fs.mkdirSync(fixture,{recursive:true});

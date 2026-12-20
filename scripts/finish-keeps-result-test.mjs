@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -26,8 +26,9 @@ function run(argv, input) {
     child.stdin.end(input ?? '');
   });
 }
-async function startService() {
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+async function startService(extraEnv = {}) {
+  port = undefined;
+  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: { ...env, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child);
   let output = '';
   child.stdout.setEncoding('utf8').on('data', c => { output += c; const m = output.match(/MCP listening on 127\.0\.0\.1:(\d+)/); if (m) port = Number(m[1]); });
@@ -65,8 +66,114 @@ const reportOf = async requestId => (await stored(requestId)).report;
 
 async function main() {
   await mkdir(join(home, '.config', 'dot-bridge'), { recursive: true });
+  // Two jobs are held at once below, so the worker's lane capacity must allow it.
+  await writeFile(join(home, '.config', 'dot-bridge', 'limits.json'), JSON.stringify({ max_claimed_outer_assignments: 4, worker_lane_capacity: 4 }), { mode: 0o600 });
   let service = await startService();
   secret = (await readFile(join(home, '.config', 'dot-bridge', 'env'), 'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+
+  // Terminal worker classifications survive the actual tool boundary and the owner get.
+  const sendTyped = (j, more) => call('finish',{
+    request_id:j.requestId,claim_id:j.claimId,outcome:'failed',result:'A fixture failure.',...more,
+  });
+  const trackProbe = async label => {
+    const payload = { schema_version: 1, request_id: `req_${randomUUID()}`, brief: `track probe: ${label}`, inputs: [], expected_output: 'one line', execution_scope: 'read-only' };
+    const submit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--deliver', 'none', '--stdin', '--json'], JSON.stringify(payload));
+    assert(submit.code === 0, `track probe submit failed ${submit.stderr}`);
+    const admission = JSON.parse(submit.stdout).admission;
+    assert(admission?.track_record, `track probe has no track_record: ${submit.stdout}`);
+    return admission.track_record;
+  };
+  const trackBefore = await trackProbe('before typed finishes');
+  const completedTyped = await newClaim('completed with failure type');
+  const completedRefused = await call('finish', { request_id: completedTyped.requestId, claim_id: completedTyped.claimId,
+    outcome: 'completed', result: 'done', failure_type: 'usage_cap' });
+  assert.equal(completedRefused.isError, true, completedRefused.text);
+  assert.equal(completedRefused.structured?.code, 'invalid_failure_type');
+  assert.equal((await stored(completedTyped.requestId)).report, null);
+  const completedClean = await call('finish', { request_id: completedTyped.requestId, claim_id: completedTyped.claimId, outcome: 'completed', result: 'done' });
+  assert(!completedClean.isError, `completed finish after label rejection failed ${completedClean.text}`);
+  const typed = await newClaim('canonical failure type');
+  for (const bridgeOnly of ['expired','owner_cancelled','lease_expired','skipped_by_bridge','check_failed','unknown']) {
+    const refused = await sendTyped(typed,{failure_type:bridgeOnly});
+    assert.equal(refused.isError,true,bridgeOnly);
+    assert.equal(refused.structured?.code,'invalid_failure_type',bridgeOnly);
+    assert.equal((await stored(typed.requestId)).report,null);
+  }
+  assert.equal((await sendTyped(typed,{failureType:'usage_cap'})).isError,true);
+  const accepted = await sendTyped(typed,{failure_type:'usage_cap'});
+  assert.equal(accepted.isError,false,accepted.text);
+  assert.equal((await sendTyped(typed,{failure_type:'usage_cap'})).data?.receipt_id,accepted.data.receipt_id);
+  assert.match((await sendTyped(typed,{failure_type:'usage_break'})).text,/already_accepted/);
+  const cap = await stored(typed.requestId);
+  assert.equal(cap.report.failure_type,'usage_cap');
+  assert.equal(cap.failure_type_source,'worker_reported_structured');
+  assert.ok(cap.requester_advice?.some(a=>a.code==='usage_cap'&&/reset/.test(a.fix)));
+
+  const reporter = await newClaim('structured provider refusal advice');
+  const actual = await sendTyped(reporter,{failure_type:'provider_refusal'});
+  assert.equal(actual.isError,false,actual.text);
+  assert.ok((await stored(reporter.requestId)).requester_advice?.some(a=>a.code==='provider_refusal'));
+  const refusedByProvider = await newClaim('provider outcome outranks the label');
+  const refusalResult=await sendTyped(refusedByProvider,{outcome:'blocked',failure_type:'usage_break',
+    result:'The claim tool result did not pass the safety check.'});
+  assert.equal(refusalResult.isError,false,refusalResult.text);
+  const provider = await stored(refusedByProvider.requestId);
+  assert.equal(provider.failure_type,'provider_refusal');
+  assert.equal(provider.report.failure_type,'provider_refusal');
+  assert.equal(provider.failure_type_source,'worker_reported_outcome');
+  assert.ok(!provider.requester_advice?.some(a=>a.code==='usage_break'));
+
+  for(const [result,expected] of [['quota exceeded, retry in 60s','usage_break'],['retry cap reached','unknown']]){
+    const j=await newClaim('older worker fallback');
+    const accepted=await sendTyped(j,{result});
+    assert.equal(accepted.isError,false,accepted.text);
+    const old=await stored(j.requestId);
+    assert.equal(old.failure_type,expected);
+    assert.equal(old.failure_type_source,'worker_text_inference');
+    assert.equal(old.report.failure_type,undefined);
+  }
+  const trackAfter = await trackProbe('after typed finishes');
+  const reasonDelta = type => (trackAfter.unable_to_run_reasons[type] ?? 0) - (trackBefore.unable_to_run_reasons[type] ?? 0);
+  assert.equal(trackAfter.outcomes.owner_cancelled - trackBefore.outcomes.owner_cancelled, 0,
+    'a rejected owner_cancelled label must never count as owner_cancelled');
+  assert.equal(trackAfter.outcomes.refused_by_provider - trackBefore.outcomes.refused_by_provider, 1,
+    'only the provider-refusal outcome counts as refused_by_provider, not the provider_refusal label');
+  assert.equal(reasonDelta('usage_cap'), 1);
+  assert.equal(reasonDelta('provider_refusal'), 1, 'the provider_refusal label counts only as an unable_to_run reason');
+  assert.equal(reasonDelta('usage_break'), 1);
+  assert.equal(reasonDelta('unknown'), 1);
+  assert.equal(trackAfter.outcomes.unable_to_run - trackBefore.outcomes.unable_to_run, 4);
+  console.log('PASS canonical failure_type validates, persists, reaches requester advice, and counts in the track record');
+
+  // A protocol job's typed finish and replay go through the server too (protocol-v0 profile).
+  await stopService(service);
+  service = await startService({ DALAN_CATALOG_PROFILE: 'protocol-v0' });
+  const protocolId = `req_${randomUUID()}`;
+  const protocolPayload = { schema_version: 1, request_id: protocolId, brief: 'protocol typed finish', inputs: [], scope_paths: [],
+    execution_scope: 'read-only', expected_output: 'evidence',
+    protocol: { profile: 'job-v0', source: 'source', scope: 'scope', policy: 'policy', destination: 'owner', retain_until_ms: Date.now() + 86400000 } };
+  const protocolSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--deliver', 'none', '--stdin', '--json'], JSON.stringify(protocolPayload));
+  assert(protocolSubmit.code === 0, `protocol submit failed ${protocolSubmit.stderr} ${protocolSubmit.stdout}`);
+  const protocolRevision = async () => (await stored(protocolId)).protocol_revision;
+  const protocolClaim = await call('claim', { request_id: protocolId, claimant: 'fake-worker',
+    command_key: 'claim-typed', expected_revision: await protocolRevision() });
+  assert(!protocolClaim.isError, `protocol claim failed ${protocolClaim.text}`);
+  const protocolFinish = label => call('finish', { request_id: protocolId, claim_id: protocolClaim.data.claim_id,
+    outcome: 'failed', summary: 'Fixture worker failure',
+    result: JSON.stringify({ source: 'source', policy: 'policy', deliverable: 'offline result' }),
+    failure_type: label, command_key: 'finish-typed', expected_revision: 2, epoch: protocolClaim.data.epoch });
+  const protocolReceipt = await protocolFinish('usage_cap');
+  assert(!protocolReceipt.isError, `protocol typed finish failed ${protocolReceipt.text}`);
+  const protocolReplay = await protocolFinish('usage_cap');
+  assert(!protocolReplay.isError, `protocol typed replay failed ${protocolReplay.text}`);
+  assert.equal(protocolReplay.data.receipt_id, protocolReceipt.data.receipt_id);
+  assert.match((await protocolFinish('usage_break')).text, /already_accepted/);
+  const protocolStored = await stored(protocolId);
+  assert.equal(protocolStored.report.failure_type, 'usage_cap');
+  assert.equal(protocolStored.failure_type_source, 'worker_reported_structured');
+  await stopService(service);
+  service = await startService();
+  console.log('PASS protocol job typed finish and replay via server');
 
   // 1. No summary at all: the report is stored with a summary taken from the first non-empty line of the result.
   let job = await newClaim('missing summary');
@@ -86,6 +193,32 @@ async function main() {
   const late = await call('progress', { request_id: job.requestId, claim_id: job.claimId, note: 'late' });
   assert(late.isError && /finished or cancelled.*list_pending/is.test(late.text), `terminal progress text: ${late.text}`);
   console.log('PASS finish without summary keeps the result');
+
+  const usageJob=await newClaim('worker usage is validated before first finish and read only once');
+  const otherUsageJob=await newClaim('unrelated usage claim');
+  const usageBody={request_id:usageJob.requestId,claim_id:usageJob.claimId,outcome:'completed',result:'A fictional result'};
+  const invalidUsage=await call('finish',{...usageBody,usage:{model:'two\nlines'}});
+  assert(invalidUsage.isError || invalidUsage.data?.status==='refused', 'invalid usage must refuse first finish');
+  assert.equal((await stored(usageJob.requestId)).report,null);
+  assert.equal((await stored(usageJob.requestId)).worker_usage,undefined);
+  const foreignUsage=await call('finish',{...usageBody,claim_id:otherUsageJob.claimId,usage:{cost_usd:5}});
+  assert(foreignUsage.isError || foreignUsage.data?.status==='refused', 'another claim cannot store telemetry');
+  assert.equal((await stored(otherUsageJob.requestId)).worker_usage,undefined);
+  const usageReceipt=await call('finish',{...usageBody,usage:{model:'fixture',cost_usd:1.25}});
+  assert.equal(usageReceipt.isError,false,usageReceipt.text);
+  const ownerView=await stored(usageJob.requestId);
+  assert.equal(ownerView.worker_usage?.cost_usd,1.25);
+  for(const usage of [{model:'two\nlines'},{cost_usd:9}]){
+    const replay=await call('finish',{...usageBody,usage});
+    assert.equal(replay.isError,false,replay.text);
+    assert.equal(replay.data.receipt_id,usageReceipt.data.receipt_id);
+    assert.equal(replay.data.duplicate,true);
+  }
+  assert.equal((await stored(usageJob.requestId)).worker_usage?.cost_usd,1.25);
+  assert.equal((await stored(job.requestId)).worker_usage,undefined,'older finish sends no usage');
+  const cleanup=await call('finish',{request_id:otherUsageJob.requestId,claim_id:otherUsageJob.claimId,outcome:'completed',result:'Another fictional result'});
+  assert.equal(cleanup.isError,false,cleanup.text);
+  console.log('PASS MCP finish usage, rejection, foreign claim and replay');
 
   // 2. Empty and blank summary behave the same.
   for (const blank of ['', '   ']) {

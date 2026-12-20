@@ -14,6 +14,7 @@ async function fixture(run) {
   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
   let now=origin,store,skipped=0,pause=0,mode='ok';
+  let stale={count:0,max_idle_ms:0},denied={count:0,request_ids:[]};
   const attempts=[],accepted=[],logged=[],closedBodies=[];
   const response=status=>new Response(new ReadableStream({
     cancel() {
@@ -37,13 +38,14 @@ async function fixture(run) {
       skipped_by_worker:{count:skipped,request_ids:skipped?['fixture-job']:[]},
       claimed_outer_count:0,max_claimed_outer_assignments:2,
       subscription:{expires_at:null,auth_failures:0},subscriptions_active:1,
-      stale_claims:{count:0,max_idle_ms:0},unclaimed_after_reannounce:{count:0,oldest_age_ms:0},worker_silence_ms:0});
+      stale_claims:stale,claim_denied:denied,unclaimed_after_reannounce:{count:0,oldest_age_ms:0},worker_silence_ms:0});
     store.overEstimate=()=>[];
     store.denialNotes=()=>({matches:[]});store.ackDenialNotes=()=>{};
   }
   const h={
     get store(){return store;},get now(){return now;},set now(value){now=value;},
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
+    stale:value=>{stale=value;},denied:value=>{denied=value;},
     publisher:value=>{mode=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
     // Drive the alert loop with the test publisher. Owner-thread routing and its receipts are tested separately.
@@ -52,7 +54,8 @@ async function fixture(run) {
     reopen:()=>{store.db.close();open();},
     queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report',execution_scope:'read-only'},{mode:'none'},null,'owner'),
     count:(title,prefix)=>accepted.filter(n=>n.title===`Dalan ${title}`&&n.body.startsWith(prefix)).length,
-    logCount:(title,prefix)=>logged.filter(n=>n.title===`Dalan ${title}`&&n.message.startsWith(prefix)).length,
+    // Local log events carry only the closed alert class, never the title or text. A recovery notice has no class of its own.
+    logCount:(title,prefix)=>logged.filter(n=>n.kind==='alert'&&n.alert_class===(title==='attention'?prefix.replace(/:$/,''):'attention')).length,
     row:()=>store.db.prepare("SELECT * FROM alert_episodes WHERE condition='skipped_by_worker'").get()
   };
   try {await configure(true);open();await run(h);}
@@ -117,7 +120,7 @@ await test('publisher uses UTF-8 text and bounded ASCII title headers without sp
   assert.equal(h.accepted[0].contentType,'text/plain; charset=utf-8');
   assert.equal(h.accepted[0].body,'Back online — café 🚦');
   assert.equal(decode(h.accepted[0].title),title);
-  assert.equal(h.logged[0].title,title,'logs retain the readable title');
+  assert.deepEqual(h.logged[0],{kind:'alert',alert_class:'attention'},'logs carry only the alert class, never the title');
   const long='🚦'.repeat(2000);
   assert.equal(await publish(long,long),true);
   const bounded=h.accepted[1],displayTitle=decode(bounded.title);
@@ -284,6 +287,31 @@ await test('inferred breaks also require a sustained queued-work interval',()=>f
   h.store.clearBreak();await h.tick();assert.equal(h.count('recovered','worker_break resolved:'),1);
 }));
 
+await test('stale claim notice reports observed inactivity without inferring lease or takeover state',()=>fixture(async h=>{
+  h.stale({count:1,max_idle_ms:20*MIN});
+  await h.tick();
+  h.advance(31*MIN);
+  await h.tick();
+  assert.equal(h.count('attention','stale_claims:'),1);
+  const notice=h.accepted.find(n=>n.body.startsWith('stale_claims:')).body;
+  assert.match(notice,/no progress or job-specific tool activity observed for up to 20 min/i);
+  assert.doesNotMatch(notice,/leases have expired|take them over|does not abandon/i);
+}));
+
+for(const hold of [false,true]) await test(`claim denial notice attributes the report and separates any active hold: ${hold}`,()=>fixture(async h=>{
+  const until=new Date(h.now+45*MIN).toISOString();
+  h.denied({count:1,request_ids:['fixture-denied'],...(hold?{capacity_hold_until:until}:{})});
+  await h.tick();
+  h.advance(31*MIN);
+  await h.tick();
+  assert.equal(h.count('attention','claim_denied:'),1);
+  const notice=h.accepted.find(n=>n.body.startsWith('claim_denied:')).body;
+  assert.match(notice,/worker reported a claim denial.*fixture-denied/i);
+  assert.doesNotMatch(notice,/reviewer|will not retry|no longer re-wakes|capacity overrun/i);
+  assert.equal(notice.includes('A bridge re-wake hold is active'),hold);
+  if(hold) assert.ok(notice.includes(until));
+}));
+
 await test('pause suspicion requires queued work for the whole delay',()=>fixture(async h=>{
   h.pause(1);await h.tick();h.advance(35*MIN);await h.tick();
   assert.equal(h.count('attention','pause_suspected:'),0);
@@ -296,7 +324,7 @@ await test('pause suspicion requires queued work for the whole delay',()=>fixtur
 
 await test('schema49 episode rows survive additive migration without invented publication',()=>fixture(async h=>{
   const db=h.store.db;
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version,90);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version,92);
   h.store.setBreak('legacy fixture break');h.store.clearBreak();
   // The helper also restores the original break table name, as at that version.
   dropEmptyPost54FixtureState(db);
@@ -308,7 +336,7 @@ await test('schema49 episode rows survive additive migration without invented pu
   db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at) VALUES(?,1,?,?)').run('skipped_by_worker',h.store.stamp(),h.store.stamp());
   const before=db.prepare('SELECT * FROM dot_breaks').get();
   h.reopen();
-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,90);
+  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,92);
   assert.equal(h.store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   const after=h.store.db.prepare('SELECT * FROM worker_breaks').get();
   assert.deepEqual({...after,alert_first_observed_at:undefined,attention_published_at:undefined},
@@ -323,7 +351,7 @@ await test('historical migration fixtures retain columns already present on repl
   // Test-owned legacy fixtures rewind selected schema sections, retaining unrelated columns.
   dropEmptyPost54FixtureState(h.store.db);
   h.store.db.exec('PRAGMA user_version=49;');h.reopen();
-  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,90);
+  assert.equal(h.store.db.prepare('PRAGMA user_version').get().user_version,92);
   assert.deepEqual(h.row(),row,'replayed migration must preserve existing success evidence');
   await h.tick();assert.equal(h.count('attention','skipped_by_worker:'),1);
 }));

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { copyFile, rm } from 'node:fs/promises';
+import { copyFile, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes, createHmac } from 'node:crypto';
 import { harness } from './fault-cancel-finish-e2e.mjs';
@@ -56,7 +56,7 @@ async function main() {
     assert.ok(oldClaim.claim_id,'post-snapshot claim failed');
     await h.stop();
     await rm(h.dbPath+'-wal',{force:true});await rm(h.dbPath+'-shm',{force:true});
-    await copyFile(snapshot,h.dbPath);
+    await copyFile(snapshot,h.dbPath);await chmod(h.dbPath,0o600); // a restored database keeps the private mode the bridge requires
     await h.start();
     await h.waitFor(async()=>{
       if(callbackError)throw callbackError;
@@ -80,7 +80,7 @@ async function main() {
     await rm(join(h.home,'.local/share/dalan/delivery-acks.db'),{force:true});
     await rm(join(h.home,'.local/share/dalan/delivery-acks.db-wal'),{force:true});
     await rm(join(h.home,'.local/share/dalan/delivery-acks.db-shm'),{force:true});
-    await copyFile(snapshot2,h.dbPath); await h.start();
+    await copyFile(snapshot2,h.dbPath);await chmod(h.dbPath,0o600); await h.start();
     await h.waitFor(async()=>deliveries.length>=3&&(await h.ownerGet(second)).delivery.some(n=>n.id===eventId2&&n.state==='delivered'),'ACK-loss retry');
     assert.equal(deliveries.length,3,'losing both DB state and ACK evidence remains at-least-once');
     assert.equal(deliveries[2].body.eventId,eventId2,'ACK-loss retry keeps event ID');
@@ -120,9 +120,11 @@ async function main() {
     await new Promise(r=>setTimeout(r,1100));
     assert.deepEqual(await h.sends(),before,'restart replayed terminal owner wake');
     assert.deepEqual(deliveries.map(d=>d.body.eventId),callbacksBeforeCleanRestart,'clean restart replayed an acknowledged webhook');
-    row=await h.get(f.id);assert.equal(row.report.receipt_id,report.receipt_id);
-    assert.equal(Object.hasOwn(row.claim,'claim_id'),false,'worker get exposes claim_id');
-    assert.equal(Object.hasOwn(row.claim.activity,'acquisition_id'),false,'worker get exposes acquisition_id');
+    // The worker's own read of a finished job is status only; the receipt is read as the owner.
+    const workerRow=await h.get(f.id);
+    row=await h.ownerGet(f);assert.equal(row.report.receipt_id,report.receipt_id);
+    assert.equal(Object.hasOwn(workerRow.claim??{},'claim_id'),false,'worker get exposes claim_id');
+    assert.equal(Object.hasOwn(workerRow.claim?.activity??{},'acquisition_id'),false,'worker get exposes acquisition_id');
     assert.equal((await h.ownerGet(f)).claim.claim_id,claim.claim_id,'owner get changed claim identity');
     assert.equal(row.status,'finished');
     console.log('PASS DB-only restore with ACK suppresses callback replay; loss of both DB and ACK replays once (at-least-once); stale-claim fencing and terminal owner-wake preservation');

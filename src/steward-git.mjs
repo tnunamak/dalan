@@ -8,6 +8,7 @@ import path from 'node:path';
 import { gitEnv } from './git-env.mjs';
 import { ghEnv } from './gh-env.mjs';
 import { githubPushRepo, listPatchFiles, publicationBudget, scanPublicationText, verifyPreparedBlobs, verifyPreparedEntries } from './patch-apply.mjs';
+import { writableScope } from './workspace.mjs';
 import { publisherCommitIdentity } from './publisher-credential.mjs';
 import { plainBranchName } from './publication-binding.mjs';
 
@@ -71,10 +72,23 @@ function remoteTip(clone, remote, ref, env) {
   return cols[0];
 }
 
+const scopeRefusal = (code, detail) => Object.assign(new Error(detail), { local_code: code });
+
+export function assertStewardFixPaths(original, files, tracked) {
+  if (!original || !['implementation','read-only'].includes(original.execution_scope) ||
+      ['scope_paths','output_paths','scope_excluded','deny_path_terms'].some(key => original[key] != null && !Array.isArray(original[key])))
+    throw scopeRefusal('steward_fix_scope_unverified', 'the original job’s writable scope could not be verified');
+  let writable;
+  try { writable = writableScope(original); }
+  catch { throw scopeRefusal('steward_fix_scope_unverified', 'the original job’s writable scope could not be verified'); }
+  if (writable && files.some(name => !writable(name, tracked)))
+    throw scopeRefusal('steward_fix_outside_scope', 'the fix touches a path outside the original job’s writable scope; nothing was applied');
+}
+
 // Returns {sha, ready:true} when the commit was built (and is held under refs/dalan/fix-ready/ in the clone), {sha, already:true}
 // when it was built before, or {stale:true} when the branch no longer points at the commit the patch was made against. The only
 // remote calls are reads: ls-remote and fetch.
-export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes, message, commitDate = null, timeoutMs = 120000, publisher = null, repo = 'this repository' }) {
+export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes, originalAssignment, message, commitDate = null, timeoutMs = 120000, publisher = null, repo = 'this repository' }) {
   if (typeof clone !== 'string' || !path.isAbsolute(clone)) throw new Error('steward: a fix needs an absolute clone path');
   if (!branchName.test(branch) || !sha40.test(expectedSha)) throw new Error('steward: a fix needs a dalan branch and the exact commit it was made against');
   // The publisher and its commit identity are judged before any local preparation, so a configuration refusal costs nothing else.
@@ -96,6 +110,25 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-'));
   try {
     const files = listPatchFiles(temp, body, undefined, budget.git);
+    const tracked = new Set();
+    // A later branch may contain paths that were not tracked by the original
+    // job. For name-term exceptions, only the original exact tree is proof.
+    if (Array.isArray(originalAssignment?.deny_path_terms) && originalAssignment.deny_path_terms.length > 0) {
+      const base = (Array.isArray(originalAssignment.inputs) ? originalAssignment.inputs.find(input => typeof input?.github_repo === 'string' && input.github_repo.toLowerCase() === repo.toLowerCase() && sha40.test(input.base_sha ?? '')) : undefined)?.base_sha;
+      if (!sha40.test(base ?? ''))
+        throw scopeRefusal('steward_fix_scope_unverified', 'the original job does not name a valid exact tree');
+      if (!has(base)) {
+        run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, base], { env: netEnv, label: 'fetch the original commit' });
+        if (!has(base)) throw scopeRefusal('steward_fix_scope_retry', 'the original job’s exact tree is unavailable');
+      }
+      for (const file of files) {
+        const r = run(clone, ['--literal-pathspecs', 'ls-tree', '-z', base, '--', file],
+          { env: localEnv, label: 'read only the original path entry', encoding: 'buffer' });
+        if (r.error || r.status !== 0) throw scopeRefusal('steward_fix_scope_retry', 'the original job’s exact tree could not be read');
+        if (r.stdout.length) tracked.add(file);
+      }
+    }
+    assertStewardFixPaths(originalAssignment, files, tracked);
     const indexEnv = { ...localEnv, GIT_INDEX_FILE: path.join(temp, 'index') };
     must(clone, ['read-tree', expectedSha], { env: indexEnv, label: 'read the base tree' });
     for (const phase of [['--check'], []]) {
@@ -108,6 +141,7 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
     const changed = run(clone, ['diff-tree', '-r', '--raw', '--no-abbrev', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-relative', baseTree, tree],
       { env: localEnv, label: 'list the changed files', encoding: 'buffer' });
     const prepared = verifyPreparedEntries(changed, files);
+    assertStewardFixPaths(originalAssignment, prepared.paths, tracked);
     for (const name of prepared.paths) scanPublicationText(Buffer.from(name), budget);
     scanPublicationText(Buffer.from(message), budget);
     verifyPreparedBlobs(clone, prepared.objects, budget, localEnv);

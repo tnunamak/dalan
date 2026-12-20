@@ -3,6 +3,7 @@
 // the home (restore-witness.mjs). A restore stages the copy, checks it, and only then moves the current database aside under a kept name and swaps
 // the copy in, while a fence keeps every other writer out of the Store; nothing here deletes a database.
 import {assertManagedRestoreCoverage,activateStagedDatabase,assertBridgeDatabaseOpen,openBridgeDatabase,openExistingBridgeDatabase,present,restoreRecoveryRequired,withBridgeDatabaseNamespace} from './restore-start-fence.mjs';
+import {witnessCopyFailure} from './witness-write-outcome.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -21,8 +22,44 @@ const SIDECARS = ['-wal', '-shm', '-journal'];
 const isoOfStamp = s => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T${s.slice(9, 11)}:${s.slice(11, 13)}:${s.slice(13, 15)}Z`;
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
+// Version labels are diagnostic data, not restore authority. In particular,
+// the copy maker does not necessarily write the schema inside that copy.
+const releaseLabel=value=>typeof value==='string'&&value.length<=80&&
+  /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(value)?value:null;
+function releaseField(record,key) {
+  const raw=record?.[key], value=releaseLabel(raw);
+  return {value,unreadable:value===null&&(raw!=null||record?.[`${key}_unreadable`]===true)};
+}
+function readStagedSchemaRelease(db) {
+  try {
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_state'").get())return {};
+    const row=db.prepare('SELECT value FROM bridge_state WHERE key=?').get('schema_written_by_release');
+    if(!row)return {};
+    const field=releaseField({schema_release:row.value},'schema_release');
+    return {schema_release:field.value,...(field.unreadable?{schema_release_unreadable:true}:{})};
+  } catch { return {schema_release:null,schema_release_unreadable:true}; }
+}
+export function restoreReleaseFields(header,staged) {
+  const made=releaseField(header,'created_by_release');
+  const writer=releaseField(header??staged,'schema_release');
+  const stagedUnreadable=(!header||writer.value===null&&!writer.unreadable)&&
+    releaseField(staged,'schema_release').unreadable;
+  return {created_by_release:made.value,...(made.unreadable?{created_by_release_unreadable:true}:{}),
+    schema_release:writer.value,...(writer.unreadable||stagedUnreadable?{schema_release_unreadable:true}:{}),
+    ...(stagedUnreadable?{schema_release_unreadable_source:'staged_database'}:{})};
+}
+export function restoreWriterAdvice(schema,releases) {
+  const writer=releaseLabel(releases.schema_release);
+  if(writer)return `Dalan ${writer}, the release that wrote schema ${schema}`;
+  if(releases.schema_release_unreadable) {
+    const where=releases.schema_release_unreadable_source==='staged_database'?'the staged database':'the copy header';
+    return `the Dalan version that wrote that schema (its writer record in ${where} is unreadable)`;
+  }
+  return 'the Dalan version that wrote that schema (its writer is not recorded in this copy)';
+}
+
 // Read what a database file holds without changing it. A file that is not a SQLite database gives `error`.
-export function inspectDatabase(file, { integrity = false } = {}) {
+export function inspectDatabase(file, { integrity = false, writerIfNewerThan } = {}) {
   let db;
   try {
     const sealed = readSealedHeader(file);
@@ -32,6 +69,8 @@ export function inspectDatabase(file, { integrity = false } = {}) {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
     const info = { schema, has_jobs_table: tables.has('assignments'), size: fs.statSync(file).size, archive: isArchive(db) };
     if (integrity) info.integrity = db.prepare('PRAGMA integrity_check').get().integrity_check;
+    if(info.integrity==='ok'&&info.has_jobs_table&&!info.archive&&schema>writerIfNewerThan)
+      Object.assign(info,readStagedSchemaRelease(db));
     return info;
   } catch (error) {
     return { error: error.message, size: fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0 };
@@ -91,12 +130,12 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   } finally {
     if (scratchMade) discardScratch(scratch);
   }
-  // Only a completely written, authenticated and namespace-synced copy
-  // reaches this step. A witness exception is not proof it never linked.
+  // An uncertain link can already name the exact copy; keep it for reconciliation.
   let witness;
-  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
-  catch(error) {throw fail(error.code??'backup_failed',`${error.message} The copy at ${dest} was kept; verify its checkpoint before relying on it.`);}
-  return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
+  try { witness=writeWitness(witnessRoot??defaultWitnessRoot(dbFile,{adopt:true}),homeIdOf(dbFile),{kind:'backup',state,issuer,copy:path.basename(dest)}); }
+  catch(error) {throw witnessCopyFailure(error,dest,()=>fs.unlinkSync(dest));}
+  return {path:dest,size:fs.statSync(dest).size,schema:info.schema,encrypted:true,witness_generation:witness.witness_generation,
+    ...(witness.witness_prune_pending?{witness_prune_pending:true}:{})};
 }
 
 // Pre-upgrade copies and manual backups beside the database (and in `extraDirs`), newest first.
@@ -251,13 +290,17 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
   const stage = stageCopy(file, dbFile, apply&&!archive?null:scratchDirectory);
   let keepStage=false;
   try {
-    const found = inspectDatabase(stage.staged, { integrity: true });
+    const found = inspectDatabase(stage.staged, { integrity: true, writerIfNewerThan: supported });
     if (found.error) throw fail('restore_unreadable', `${file} is not a readable SQLite database (${found.error}); nothing was changed`);
     if (found.integrity !== 'ok') throw fail('restore_corrupt', `${file} failed SQLite integrity_check (${String(found.integrity).split('\n')[0]}); nothing was changed. Try an older copy: dalan restore --list`);
     if (found.archive) throw archiveRefusal();
     if (!found.has_jobs_table || found.schema < 1) throw fail('restore_not_bridge', `${file} is a SQLite database but not a Dalan bridge database; nothing was changed`);
-    if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install the Dalan version that created it, or pick an older copy: dalan restore --list`);
-    const candidate = historyState(stage.staged), { header } = stage;
+    const {header}=stage;
+    if (found.schema > supported) {
+      const writer=restoreWriterAdvice(found.schema,restoreReleaseFields(header,found));
+      throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install ${writer}, or pick an older copy: dalan restore --list`);
+    }
+    const candidate = historyState(stage.staged);
     if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
     const backup = { path: file, schema: found.schema, size: fs.statSync(file).size, encrypted: !!header, jobs: candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };
     if (archive) return archiveCopy(stage, backup, path.resolve(archive), dir, now);

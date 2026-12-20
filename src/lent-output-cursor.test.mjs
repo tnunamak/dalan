@@ -14,7 +14,9 @@ function fixture(t, { state = 'succeeded', sensitiveValues = [] } = {}) {
   const log = path.join(dir, 'out.log');
   const tools = createLentTools({
     store: { db: {} },
-    lent: { row: id => id === row.id ? row : null, reconcile: async () => row },
+    lent: { row: id => id === row.id ? row : null, reconcile: async () => row,
+      // The run log is opened through the owner's descriptor-anchored seam; a missing log reads as no log.
+      openRunLog: r => { try { return fs.openSync(path.join(r.dir, 'out.log'), 'r'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } } },
     environments: { environment: () => ({ version: 'one', secretValues: sensitiveValues }) },
     now: () => observedAt,
   });

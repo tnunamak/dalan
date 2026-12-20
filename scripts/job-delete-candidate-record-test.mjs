@@ -45,7 +45,7 @@ try {
   const record = requestId => store.db.prepare('SELECT state,outcome,candidate FROM job_deleted_candidates WHERE request_id=?').get(requestId);
   const complete = (options = {}) => completeDeletedCandidates(store.db, { root, recheck: recheckDelegatedCandidate, remove: removeDelegatedCandidate, ...options });
 
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 90, 'a new store is at schema 90');
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 92, 'a new store is at schema 92');
 
   // A delete that rolls back leaves no record: the record is written inside the delete transaction.
   const rolledBack = finishedWithCandidate('cand-rollback');
@@ -119,7 +119,7 @@ try {
   legacy.close();
   const witness = fs.mkdtempSync(path.join(home, 'witness-')), config = fs.mkdtempSync(path.join(home, 'config-'));
   store = new Store(file, { upgradeSnapshot: { witnessDir: witness, configDir: config } });
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 90);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 92);
   assert.ok(store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='job_deleted_candidates'").get(), 'the migration creates the record table');
   assert.ok(fs.readdirSync(home).some(name => /^bridge\.db\.pre-v89-\d{8}T\d{6}Z(?:-\d+)?\.bak$/.test(name)), 'the upgrade kept a pre-upgrade copy of schema 89');
   console.log('PASS durable candidate cleanup: exact and unrelated removed, changed/busy/replacement retained by the composed sweep, schema 90 index reopens, and pre-upgrade copy kept');

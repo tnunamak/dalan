@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -25,9 +25,19 @@ export class NotifyLedger {
     this.db=new DatabaseSync(file);
     this.inFlight=new Map();
     try {
-      this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS sent(key_sha256 TEXT PRIMARY KEY,result_json TEXT,state TEXT NOT NULL DEFAULT \'delivered\',sent_at INTEGER NOT NULL,reconcile_evidence TEXT) WITHOUT ROWID;');
+      this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS sent(key_sha256 TEXT PRIMARY KEY,result_json TEXT,state TEXT NOT NULL DEFAULT \'delivered\',sent_at INTEGER NOT NULL,reconcile_evidence TEXT,attempt_id TEXT) WITHOUT ROWID;');
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('sent') WHERE name='state'").get()) this.db.exec("ALTER TABLE sent ADD COLUMN state TEXT NOT NULL DEFAULT 'delivered'");
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('sent') WHERE name='reconcile_evidence'").get()) this.db.exec('ALTER TABLE sent ADD COLUMN reconcile_evidence TEXT');
+      // The identifier is assigned only to newly started attempts. Existing
+      // pending rows remain reconcilable and delivered rows remain readable.
+      const hasAttempt=()=>this.db.prepare("SELECT 1 FROM pragma_table_info('sent') WHERE name='attempt_id'").get();
+      if(!hasAttempt()) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          if(!hasAttempt())this.db.exec('ALTER TABLE sent ADD COLUMN attempt_id TEXT');
+          this.db.exec('COMMIT');
+        } catch(error) { this.db.exec('ROLLBACK'); throw error; }
+      }
       if(this.db.prepare('PRAGMA integrity_check').get().integrity_check!=='ok') throw new Error('integrity check failed');
     } catch(error) { this.db.close(); throw new Error('notification ledger unavailable',{cause:error}); }
   }
@@ -55,11 +65,14 @@ export class NotifyLedger {
         if(result?.notified!==true||Object.keys(result).length!==1) throw new Error('invalid notification ledger result');
         return result;
       }
+      const attempt=randomUUID();
+      const conflict=()=>Object.assign(new Error('uncertain notification: the exact reservation changed before settlement'),
+        {code:'notification_attempt_conflict',notifyOutcome:'uncertain'});
       if(row?.state==='retryable') {
-        const changed=this.db.prepare("UPDATE sent SET state='pending',result_json='{}',sent_at=?,reconcile_evidence=NULL WHERE key_sha256=? AND state='retryable'").run(Date.now(),hash);
+        const changed=this.db.prepare("UPDATE sent SET state='pending',result_json='{}',sent_at=?,reconcile_evidence=NULL,attempt_id=? WHERE key_sha256=? AND state='retryable'").run(Date.now(),attempt,hash);
         if(changed.changes!==1) throw new Error('uncertain notification: another sender reserved this key');
       } else {
-        const reservation=this.db.prepare("INSERT INTO sent(key_sha256,result_json,state,sent_at) VALUES(?,'{}','pending',?) ON CONFLICT(key_sha256) DO NOTHING").run(hash,Date.now());
+        const reservation=this.db.prepare("INSERT INTO sent(key_sha256,result_json,state,sent_at,attempt_id) VALUES(?,'{}','pending',?,?) ON CONFLICT(key_sha256) DO NOTHING").run(hash,Date.now(),attempt);
         if(reservation.changes!==1) throw new Error('uncertain notification: another sender reserved this key');
       }
       try {
@@ -68,10 +81,14 @@ export class NotifyLedger {
         if(published!==true) throw new Error('uncertain notification: publisher returned no acceptance proof');
         const result={notified:true};
         // One synchronous autocommit; never a transaction held across publish.
-        this.db.prepare("UPDATE sent SET result_json=?,state='delivered',sent_at=?,reconcile_evidence=NULL WHERE key_sha256=? AND state='pending'").run(JSON.stringify(result),Date.now(),hash);
+        const settled=this.db.prepare("UPDATE sent SET result_json=?,state='delivered',sent_at=?,reconcile_evidence=NULL WHERE key_sha256=? AND state='pending' AND attempt_id=?").run(JSON.stringify(result),Date.now(),hash,attempt);
+        if(settled.changes!==1) throw conflict();
         return result;
       } catch(error) {
-        if(error?.notifyOutcome==='not_accepted') this.db.prepare("UPDATE sent SET state='retryable',reconcile_evidence=? WHERE key_sha256=? AND state='pending'").run(String(error.message).slice(0,2000),hash);
+        if(error?.notifyOutcome==='not_accepted') {
+          const settled=this.db.prepare("UPDATE sent SET state='retryable',reconcile_evidence=? WHERE key_sha256=? AND state='pending' AND attempt_id=?").run(String(error.message).slice(0,2000),hash,attempt);
+          if(settled.changes!==1) throw conflict();
+        }
         throw error;
       }
     });

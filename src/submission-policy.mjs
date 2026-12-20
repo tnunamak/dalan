@@ -3,6 +3,7 @@ import { serviceHomeFor } from './default-home.mjs';
 import { secretContent, secretContentRule, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -136,7 +137,16 @@ export function renderAssignment(assignment) {
   requesterBriefByRenderedAssignment.set(rendered,requesterBrief);
   return rendered;
 }
-function loadPolicy() {
+// Canonical digest of the loaded, normalized policy: the auditable policy identity (file version is constant 1).
+// Key order in the file cannot change it; raw policy is never stored or exposed.
+export function policyDigest(policy) {
+  const canonical=value=>Array.isArray(value)?value.map(canonical)
+    :value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])):value;
+  const body=canonical({sensitive_paths:policy?.sensitive_paths??[],exceptions:policy?.exceptions??[],
+    sandbox_source_exemptions:policy?.sandbox_source_exemptions??[]});
+  return 'sha256:'+createHash('sha256').update(JSON.stringify(body)).digest('hex');
+}
+export function loadPolicy() {
   const policyName='.config/dot-bridge/submission-policy.json';
   const serviceHome=serviceHomeFor(process.env);
   const file=defaultPath(serviceHome,policyName);
@@ -169,7 +179,7 @@ function loadPolicy() {
   } catch { throw unreadable(); }
   if(!entry) {
     if(legacyEntry) throw legacyLocation();
-    return {version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]};
+    const empty={version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]}; return {...empty,digest:policyDigest(empty)};
   }
   if(resolvedLegacy&&resolved===resolvedLegacy) throw legacyLocation();
   const relative=path.relative(canonicalHome,resolved);
@@ -203,7 +213,7 @@ function loadPolicy() {
     if(normalized!==e.path||e.path.length>256||e.path.split('/').some(part=>!part||part==='.'||part==='..'||part==='.git')||!isSourceExemptionPath(e.path)) throw new Error('invalid sandbox source exemption path');
     return {github_repo:e.github_repo,path:e.path,blob_sha:e.blob_sha,reason:e.reason};
   });
-  return {version:1,sensitive_paths:(p.sensitive_paths||[]).map(s=>paths([s],'sensitive_paths')[0]),exceptions:(p.exceptions||[]).map(e=>({...e,path:paths([e.path],'exception path')[0]})),sandbox_source_exemptions:sourceExemptions};
+  const loaded={version:1,sensitive_paths:(p.sensitive_paths||[]).map(s=>paths([s],'sensitive_paths')[0]),exceptions:(p.exceptions||[]).map(e=>({...e,path:paths([e.path],'exception path')[0]})),sandbox_source_exemptions:sourceExemptions}; return {...loaded,digest:policyDigest(loaded)};
 }
 // Known secret locations and file formats. A word in an ordinary source or
 // documentation filename is not evidence of a secret.
@@ -658,12 +668,13 @@ function validateSubmissionChecked(assignment,options) {
   }
   return validateSubmissionBase(assignment,options,false);
 }
-function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[]}={},inertOwnerProse=false,requesterSnapshot=null) {
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[],onPolicy}={},inertOwnerProse=false,requesterSnapshot=null) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
   if(assignment&&Object.hasOwn(assignment,'filtered_host_read')) throw new Error('only the bridge can authorize a filtered host check');
   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
+  onPolicy?.({version:p.version,digest:p.digest});
   let rendered=renderAssignment(assignment);
   // Every read-back path (correct, resubmit, CLI and MCP reuse of a stored brief) passes through admission
   // here, so strip the bridge's own appended suffix before scanning; admission re-appends a fresh suffix below
@@ -1226,7 +1237,7 @@ export async function validateSubmissionAsync(assignment,options={}) {
   if(assignment.execution_scope!=='implementation'&&!assignment.inputs?.some(input=>input.github_repo!==undefined)) return validateSubmission(assignment,options);
   let worker;
   // A worker-thread copy cannot keep the in-memory rendering provenance.
-  try { worker=new Worker(new URL(import.meta.url),{workerData:{operation:'submission',assignment:unrenderAssignment(assignment),options:{...options,warnings:undefined},secrets:registeredSecrets()}}); }
+  try { worker=new Worker(new URL(import.meta.url),{workerData:{operation:'submission',assignment:unrenderAssignment(assignment),options:{...options,warnings:undefined,onPolicy:undefined},secrets:registeredSecrets()}}); }
   catch(error) { throw infrastructureError(error.message); }
   return awaitSubmissionScanner(worker, assignment, options);
 }
@@ -1238,7 +1249,7 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
-    worker.once('message',message=>{replied=true;clearTimeout(timer);if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},message.pinnedSourceUnavailable===true?{pinnedSourceUnavailable:true}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
+    worker.once('message',message=>{replied=true;clearTimeout(timer);if(message.policy) options.onPolicy?.(message.policy); if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},message.pinnedSourceUnavailable===true?{pinnedSourceUnavailable:true}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
     worker.once('error',error=>{clearTimeout(timer);reject(infrastructureError(error.message));});
     worker.once('exit',code=>{
       clearTimeout(timer);
@@ -1252,6 +1263,7 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
 // while projects.mjs is still initialising, and fail with "Cannot access 'mirrorRoot' before initialization".
 if(!isMainThread&&workerData?.operation==='submission') setImmediate(()=>{
   for(const secret of workerData.secrets??[]) registerSecret(secret);
-  try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings}),warnings});}
-  catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true});}
+  let policy;
+  try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings,onPolicy:value=>{policy=value;}}),warnings,policy});}
+  catch(error) {parentPort.postMessage({error:error.message,code:error.code,policy,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true});}
 });

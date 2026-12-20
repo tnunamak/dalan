@@ -67,9 +67,10 @@ export function assertManagedRestoreCoverage(file,{managedHome,io=fs}={}) {
 }
 
 // Read-only observation: callers opening or replacing the Store recheck under the namespace lock.
-export function assertRestoreTreeClear(destination,io=fs) {
+// `allow` names parked trees the caller has already verified exactly (an interrupted config rollback's own aside).
+export function assertRestoreTreeClear(destination,io=fs,{allow=[]}={}) {
   try {
-    if(entries(path.dirname(destination),io).some(name=>isTreeResidue(name,path.basename(destination))))throw restoreRecoveryRequired();
+    if(entries(path.dirname(destination),io).some(name=>!allow.includes(name)&&isTreeResidue(name,path.basename(destination))))throw restoreRecoveryRequired();
   } catch(error) {if(error.code==='restore_recovery_required')throw error;throw restoreRecoveryRequired(error);}
 }
 
@@ -255,7 +256,7 @@ const privateKeptDirectory=(stat,uid)=>stat.isDirectory()&&(stat.mode&0o077n)===
 // Caller serializes this with the existing update lock. A missing active
 // directory is not evidence of archival: find one exact journal-linked copy.
 export const UPDATE_CLEANUP_UNCONFIRMED='update_cleanup_unconfirmed';
-export function retainUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.getuid())}) {
+export function retainUpdateFallback(home,{io=fs,name,verify,retainExtra,retireJournal=true,uid=BigInt(process.getuid())}) {
   const active=path.join(home,'update-backup'), journal=path.join(home,'update-transaction.json');
   try {
     const journalIdentity=statNamed(journal,io);
@@ -295,6 +296,7 @@ export function retainUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.
     if(!privateKeptDirectory(statNamed(kept,io),uid)||!privateKeptDirectory(expected,uid)||
         !sameInode(expected,statNamed(retained,io)))throw restoreRecoveryRequired();
     verify(retained); // Recheck the existing snapshot inventory at the retained name.
+    retainExtra?.({kept,syncTree:file=>syncRollbackTree(file,io),syncDirectory:file=>syncNamedDirectory(file,io)});
     syncRollbackTree(retained,io);
     syncNamed(saved,statNamed(saved,io),io);
     syncNamedDirectory(kept,io);
@@ -304,6 +306,7 @@ export function retainUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.
       throw restoreRecoveryRequired();
     // At this point the exact fallback and its marker are durably retained.
     // An unconfirmed retirement cannot authorize rollback or disposal.
+    if(!retireJournal)return kept;
     let journalUnlinked=false;
     try { io.unlinkSync(journal);journalUnlinked=true;syncNamedDirectory(home,io); }
     catch(cause) {

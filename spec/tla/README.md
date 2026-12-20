@@ -1,5 +1,17 @@
 # Job connection authority state paths
 
+## Executor readiness and workspace reclaim
+
+Run the Amendment 14 controls with Everystate 0.4.2 and an empty receipt directory:
+
+```sh
+python spec/tla/check-executor-readiness.py --checker /path/to/everystate --receipts NEW_DIR
+```
+
+The positive controls deliberately falsify named reachability predicates. The safety run must pass and each planted mutant must fail its own named invariant. The model covers two grant epochs and one old disposable workspace; its observations are not installed-host attestations.
+
+Additional [bounded boundary checks](EXECUTOR-READINESS-BOUNDARIES.md) cover acquisition replay, workspace restart and identity, the five modeled admission entry points, and conditional chooser progress.
+
 ## Current status
 
 This directory records which authority rules hold in the code and which are known limits. Run the Node suites and the TLC configs below to check it. Nothing here depends on an earlier baseline.
@@ -172,3 +184,41 @@ npx -y everystate@0.4.2 -config spec/tla/W1Scan.cfg spec/tla/W1.tla   # scan gat
 The test also requires that the two checked-in configs together name all five gates and that both pass as written. With `Fault` set to a mutant name in a copy of `W1.cfg` (for example `"uncharged"` or `"over-budget"`), the checker reports the matching invariant as violated with a trace.
 
 The test runs the model per scenario and then each mutant (the `Fault` constant), and requires the named property to fail with a trace: exit 12 for an invariant, 13 for the scan property. It does not prove the code; it checks the model at these bounds (5 jobs, K = 2, scan window 2).
+
+## Attempt-aware hand-over (Amendment 13)
+
+Use the independently verified, offline Everystate 0.4.2 executable. The
+historical Commitment checker and its byte pin are unchanged.
+
+    python3 spec/tla/check-attempts.py "$EVERYSTATE_BIN" --receipts EMPTY_DIR
+
+The four primary scenarios use one job each, two approved workers, one
+excluded worker and cap 2 including the initial offer: mixed safety, failure-only
+progress, pinning as an independent narrowing of a two-worker allowlist, and
+a pre-deadline restart rehearsal. A fifth case runs two jobs with cap 1 to
+check cross-job claim identity and separation of search and fetch evidence. The
+model offers and discloses separately,
+then verifies exact stop/non-start before closure. A cancelled job may retain
+a held attempt. Report cases enter the same transition with distinct claim,
+worker and epoch inputs, including old epochs of the same logical claim.
+
+The failure-only property includes a safe expired attempt still open and is
+checked with fair bridge closure/settlement, not fair provider stop. The restart
+property uses a controlled valid beta observation and a pre-deadline horizon;
+two mutants remove observation or re-offer and must exhibit liveness failures.
+The deliberate PostRestartHandoverUnreachable invariant must also fail, proving
+a post-restart successor grant is reachable. This is a witness, not a safety
+failure in the clean model. The committed receipt is
+results/attempts-everystate-0.4.2.out.
+
+Falsifier scope: repository, execution class and effect eligibility are
+abstracted by the initial approved set; current grant revocation and exact tool
+observations are separate, but cryptographic or installed provider proof is
+not modeled. Stop/non-start receipt validity is an independent observation,
+never a deadline proxy; its physical production is not modeled. No claim is
+made about FIFO, cross-job lane/account arbitration, simultaneous worker pools,
+cap scales beyond the configured bounds, public response parsing, or actual
+delivery of job-view receipts. The model checks the exact terminal attempt
+snapshot and alternative set; it does not qualify implementation or display.
+The restart witness deliberately holds the horizon open and supplies the proof;
+outage, unproved stop, and real clocks are not assumed to terminate.

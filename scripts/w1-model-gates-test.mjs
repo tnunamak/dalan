@@ -60,11 +60,16 @@ function run(dir, scenario, tenancy, fault, only) {
   return { code: res.status, result };
 }
 
-test('checker is everystate 0.4.2', () => {
+let checkerVerified = false;
+function verifyChecker() {
+  if (checkerVerified) return;
   const [cmd, pre] = checker();
   const res = spawnSync(cmd, [...pre, '--version'], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(res.status, 0, `checker unavailable: ${res.error ?? ''} ${res.stdout ?? ''} ${res.stderr ?? ''}`);
   assert.match(res.stdout, /\b0\.4\.2\b/, `unexpected checker: ${res.stdout}${res.stderr}`);
-});
+  checkerVerified = true;
+}
+test('checker is everystate 0.4.2', verifyChecker);
 
 const dir = mkdtempSync(join(tmpdir(), 'dalan-w1-model-'));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -102,3 +107,35 @@ test('W1.cfg and W1Scan.cfg together name all five gates, and both pass as check
     assert.equal(result.status, 'ok');
   }
 });
+
+// W2 migration uses the same pinned checker as W1. Missing or invalid checker
+// evidence fails the test, including when the migration cases are run alone.
+const migrationSpec = join(dirname(spec), 'W2Migration.tla');
+const migrationConfig = join(dirname(spec), 'W2Migration.cfg');
+for (const [fault, expected] of [
+  ['none', null],
+  ['GiveLegacyEffectNewKey', 'LegacyKeyStable'],
+  ['DropUnresolvedLegacyAttention', 'PendingAttentionRetained'],
+  ['AckBlocksReleasedWorker', 'ReleasedCreditIndependent'],
+]) {
+  test(`W2 migration ${fault}: ${expected ?? 'all gates hold'}`, () => {
+    verifyChecker();
+    const cfg = join(dir, `W2Migration.${fault}.cfg`);
+    writeFileSync(cfg, readFileSync(migrationConfig, 'utf8').replace('Fault = "none"', `Fault = "${fault}"`));
+    const [cmd, pre] = checker();
+    const {status, stdout, stderr, error} = spawnSync(cmd, [...pre, '-json', '-workers', '2', '-config', cfg, migrationSpec],
+      { cwd: dir, encoding: 'utf8', timeout: 45000 });
+    assert.ifError(error);
+    let result;
+    try { result = JSON.parse((stdout ?? '').trim().split('\n').at(-1)); }
+    catch { assert.fail(`no JSON from checker (exit ${status}): ${stdout}${stderr}`); }
+    assert.equal(status, expected ? 12 : 0, `${stdout}\n${stderr}`);
+    assert.equal(result.status, expected ? 'invariant' : 'ok');
+    if (expected) {
+      assert.equal(result.name, expected);
+      assert.ok(result.trace?.length, 'named invariant requires a counterexample');
+    } else {
+      assert.ok(result.distinct > 0);
+    }
+  });
+}

@@ -145,6 +145,8 @@ try {
   };
   const assertWorkerGet=(response,grant=null)=>{
     const approval=response.destination_approval;
+    // A caller that is not the live holder gets a status-only view: no approval record, claim or actor at all.
+    if(approval===undefined&&!grant) { assertNoActor(response); assert.equal(response.claim,undefined); assert.equal(response.report??null,null); return response; }
     assert.deepEqual(Object.keys(approval).sort(),['approved_at','revision','snapshot']);
     assertNoActor(approval);
     if(response.destination_changed)assertNoActor(response.destination_changed);

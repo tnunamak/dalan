@@ -130,8 +130,10 @@ test('W6a-34 a result destination is read again when sending: one no longer regi
     bridge.side.db.prepare("UPDATE assignments SET delivery='smtp:other' WHERE request_id='req_w6a34_t3_gone'").run();
     bridge.side.db.prepare("UPDATE operator_state SET paused_at=NULL,reason=NULL WHERE id=1").run();
     await bridge.tick();
-    await waitFor(() => rows('req_w6a34_t3_ok')[0].state !== 'pending' && rows('req_w6a34_t3_gone')[0].state !== 'pending', 'both results dispatched or refused');
-    assert.equal(rows('req_w6a34_t3_ok')[0].state, 'delivered', 'a registered destination is still sent to');
+    // The harness runs T3 as a dry run, which sends nothing and never reports delivered (r092-dry-run-not-delivered): the registered
+    // destination's notice stays queued with no attempt, while the withdrawn one is refused before any attempt.
+    await waitFor(() => rows('req_w6a34_t3_gone')[0].state !== 'pending', 'the withdrawn destination is refused');
+    assert.deepEqual(rows('req_w6a34_t3_ok').map(r => [r.state, r.attempts]), [['pending', 0]], 'a dry run neither sends nor reports delivered');
     const gone = rows('req_w6a34_t3_gone')[0];
     assert.equal(gone.state, 'suppressed');
     assert.match(gone.last_error, /^destination unavailable: /);

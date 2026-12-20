@@ -96,9 +96,14 @@ export function configureA2aRequester({db,settings,config,build}) {
 }
 
 export function createA2aRequester({db,endpoint,worker,authorize,credential,existingCredential,contextCredential,admin,redact=x=>x,recoveryRefusal=()=>null,continueAccepted=(_payload,_stillPending,send)=>send()}) {
-  const recoveryError=refusal=>new A2AError({message:refusal.error,metadata:{
-    code:refusal.code,retry_after_seconds:String(refusal.retry_after_seconds??1),request_certainty:'declined',
-  }});
+  const recoveryReply=Symbol('qualified recovery refusal');
+  const recoveryMessage='New work is paused while Dalan verifies its recovery point. Retry the same request after the indicated delay.';
+  const recoveryError=(ctx,delay)=>{
+    const seconds=Number.isSafeInteger(delay)?Math.max(1,Math.min(900,delay)):1;
+    ctx.state.set(recoveryReply,{reason:'RECOVERY_POINT_UNVERIFIED',domain:'dalan',
+      metadata:{code:'recovery_point_unverified',request_certainty:'declined',retry_after_seconds:String(seconds)}});
+    return new A2AError({message:recoveryMessage});
+  };
   const uri=new URL(endpoint);
   if(uri.protocol!=='https:'||uri.username||uri.password||uri.search||uri.hash)throw Error('A2A requester endpoint must be canonical HTTPS');
   const cardFields={name:'Dalan',description:'Offer scoped text work and retrieve its original durable result.',version:'1',
@@ -157,13 +162,9 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
     if(got.request_id!==row.task_id||got.subagent_id!==row.context_id)throw new TaskNotFoundError();
     if(!row.submitted)db.prepare('UPDATE inbound_a2a_tasks SET submitted=1 WHERE task_id=?').run(row.task_id);
     const events=Array.isArray(got.lifecycle_events)?got.lifecycle_events:[];
-    const sandbox=got.sandbox_stop&&typeof got.sandbox_stop==='object'?got.sandbox_stop:null;
-    // /get's compute_stopped is always false, so derive it: a cancelled task with no host
-    // sandboxes left, none unverified, and either a sandbox-stop reason other than
-    // 'not_cancelled' or no active claim has no compute running.
-    const computeStopped=got.compute_stopped===true||(got.status==='cancelled'&&sandbox?.host_sandboxes===0&&
-      (!Array.isArray(sandbox.unverified)||sandbox.unverified.length===0)&&
-      (sandbox.reason!=='not_cancelled'||!got.claim||got.claim.state!=='active'));
+    // An empty sandbox list, inactive claim, and a cancel acknowledgment do
+    // not observe a worker's process. Only the bridge's verified stop can.
+    const computeStopped=got.compute_stopped===true;
     if(got.status==='cancelled')return view(row,TaskState.TASK_STATE_CANCELED,null,{
       compute_stopped:computeStopped,cancellation_reason:got.cancelled_reason==='expired'?'expired':'cancelled'});
     if(got.status==='finished'){
@@ -239,7 +240,8 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
           if(!allowed(actor(ctx),'submit'))throw new TaskNotFoundError();
         }
         const refusal=recoveryRefusal();
-        if(refusal)throw recoveryError(refusal);
+        if(refusal?.code==='recovery_point_unverified')throw recoveryError(ctx,refusal.retry_after_seconds);
+        if(refusal)throw new A2AError({message:'New work is temporarily unavailable.'});
         if(!requested)db.prepare('INSERT OR IGNORE INTO inbound_a2a_contexts VALUES(?,?)').run(contextId,key);
         db.prepare('INSERT OR IGNORE INTO inbound_a2a_tasks(task_id,context_id,principal_key,op_key,intent_hash,prior_task) VALUES(?,?,?,?,?,?)')
           .run(taskId,contextId,key,op,digest,prior?.task_id??null);
@@ -270,8 +272,8 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
           admitted=await continueAccepted(payload,stillPending,acceptedRecoveryReplay=>
             admin('/submit',{method:'POST',token:owner,subagentOwner,payload,acceptedRecoveryReplay}));
         } catch(e){
-          if(e.kind==='http'&&e.code==='recovery_point_unverified')
-            throw recoveryError({error:e.message,code:e.code,retry_after_seconds:e.retry_after_seconds});
+          if(e.kind==='http'&&e.http_status===503&&e.code==='recovery_point_unverified'&&e.request_certainty==='declined')
+            throw recoveryError(ctx,e.retry_after_seconds);
           if(e.kind==='http'&&e.request_certainty==='declined')throw invalid();
           // A lost reply may have been a commit. Verify the exact original
           // receipt/handle before selecting a state; never create another task.
@@ -313,6 +315,10 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
     if(version!==undefined&&!['1.0','0.3','0.3.0'].includes(version))throw unsupported();
     const legacyMode=version!=='1.0';
     const context=new ServerCallContext({requestedVersion:legacyMode?'0.3':'1.0',state:new Map([['verifiedPrincipal',principal]])});
-    return (legacyMode?legacy:v1).handle(body,context);
+    const response=await (legacyMode?legacy:v1).handle(body,context);
+    // The compatibility SDK does not preserve generic A2A error metadata.
+    // Only this call's qualified internal signal may supply fixed public data.
+    const recovery=context.state.get(recoveryReply);
+    return response?.error&&recovery?{...response,error:{code:response.error.code,message:recoveryMessage,data:[recovery]}}:response;
   }};
 }

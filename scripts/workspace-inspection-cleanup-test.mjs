@@ -67,7 +67,7 @@ try {
     };
     const row = { request_id: 'request-unknown', path: workspace };
     const receiver = {
-      store: { db: { prepare(sql) { return { all: () => sql.includes('FROM workspaces') ? [row] : [] }; } } },
+      store: { stamp: () => new Date().toISOString(), db: { prepare(sql) { return { all: () => sql.includes('FROM workspaces') ? [row] : [] }; } } },
       freeBytes: async () => 0,
     };
     const removed = await Workspace.prototype.sweepMirrors.call(receiver, true, 1);
@@ -97,7 +97,7 @@ try {
     let deleted = false;
     const row = { request_id: 'request-expired', path: workspace, fetched_at: 'now', status: 'finished', finished_at: new Date(0).toISOString(), cancelled_at: null };
     const receiver = {
-      store: { db: { prepare(sql) { return {
+      store: { stamp: () => new Date().toISOString(), db: { prepare(sql) { return {
         all: () => sql.includes('FROM workspaces') ? [row] : [],
         get: () => row,
         run: () => { deleted = true; },

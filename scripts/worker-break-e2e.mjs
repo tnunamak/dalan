@@ -107,12 +107,17 @@ try {
   assert.deepEqual((await ok('learned','--json')).over_estimate.map(o=>[o.name,o.limit]),[['tool_calls_per_hour',5]],'learned --json over_estimate');
   // response-byte estimate against a second bridge: max_response_bytes_per_hour 100000, a fake t3code with 60 KB reads
   { const exited=new Promise(resolve=>service.once('exit',resolve));service.kill('SIGTERM');await exited; }
-  const home2=await mkdtemp(join(tmpdir(),'dalan-break-bytes-e2e-')), root2=join(home2,'.local/share/dot-bridge'); let port2=null;
+  let t3Descriptor;const home2=await mkdtemp(join(tmpdir(),'dalan-break-bytes-e2e-')), root2=join(home2,'.local/share/dot-bridge'); let port2=null;
   try {
-    const env2={...env,HOME:home2, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DALAN_T3CODE_BIN:join(home2,'t3code'),T3CODE_HOME:join(home2,'.t3-unused'),NODE_ENV:'test'};
+    const env2={...env,HOME:home2, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DALAN_T3CODE_BIN:join(home2,'t3code'),T3CODE_HOME:join(home2,'.t3'),NODE_ENV:'test'};
+    // The bridge asks the local T3 for its environment id before any granted read, so the fixture answers that descriptor.
+    t3Descriptor=http.createServer((req,res)=>{res.setHeader('content-type','application/json');res.end(JSON.stringify({orchestrationProtocolVersion:2,serverVersion:'0.0.0-fixture',environmentId:'fake-environment'}));});
+    await new Promise(r=>t3Descriptor.listen(0,'127.0.0.1',r));
+    await mkdir(join(home2,'.t3/userdata'),{recursive:true});
+    await writeFile(join(home2,'.t3/userdata/server-runtime.json'),JSON.stringify({version:1,origin:`http://127.0.0.1:${t3Descriptor.address().port}`,serverVersion:'0.0.0-fixture'}));
     await mkdir(join(home2,'.config/dot-bridge'),{recursive:true});
     await writeFile(join(home2,'.config/dot-bridge/limits.json'),JSON.stringify({max_claimed_outer_assignments:10,background_max_in_flight:10,max_claims_per_hour:1000,max_tool_calls_per_hour:100000,max_response_bytes_per_hour:100000}),{mode:0o600});
-    await writeFile(join(home2,'t3code'),`#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{thread:{id:'thread_fake',status:'active',messages:[{role:'assistant',text:'x'.repeat(60000)}]}}}));\n`,{mode:0o755});
+    await writeFile(join(home2,'t3code'),`#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'fake-environment'},thread:{id:'thread_fake',status:'active',messages:[{role:'assistant',text:'x'.repeat(60000)}]}}}));\n`,{mode:0o755});
     const run2=(argv,input='')=>new Promise((resolve,reject)=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:env2,stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.on('error',reject);child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>resolve({code,stdout,stderr}));child.stdin.end(input);});
     const status2=async()=>{const r=await run2([process.execPath,'bin/dalan.mjs','status','--json']);assert.equal(r.code,0,r.stderr);return JSON.parse(r.stdout);};
     let ready2=false,output2='';service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:env2,stdio:['ignore','pipe','pipe']});service.stdout.on('data',b=>{output2+=b;port2=portFromListeningBanner(output2);if(port2)ready2=true;});service.stderr.on('data',b=>{output+=b;output2+=b;});
@@ -120,7 +125,7 @@ try {
     const secret2=(await readFile(join(home2,'.config/dot-bridge/env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     const scopedStore=new Store(join(root2,'bridge.db'));
     const scopedJob={schema_version:1,request_id:'req_break_scope',brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};
-    scopedStore.submit(scopedJob,'thread_fake',null,'owner');
+    scopedStore.submit(scopedJob,'thread_fake','fake-environment','owner');
     scopedStore.claim(scopedJob.request_id,'fixture','local-principal',6,null,'dot');scopedStore.db.close();
     let received=0;
     const read=async()=>{const text=await (await fetch(`http://127.0.0.1:${port2}/${secret2}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name:'t3_thread_read',arguments:{threadId:'thread_fake'}}})})).text();assert.equal(JSON.parse(text).result.isError,false,text.slice(0,300));received+=Buffer.byteLength(text);};
@@ -133,6 +138,6 @@ try {
     assert(explained.stdout.includes(` bytes=1h:${received}/100000,24h:${received}/`)&&explained.stdout.includes(' over_estimate=response_bytes_per_hour')&&!explained.stdout.includes('holding:'),'explain lacks bytes or the reached estimate: '+explained.stdout);
     // the worker's own calls are never refused over the limit
     await read();assert.equal((await status2()).throttle.response_bytes_last_hour,received,'a call over the byte limit was refused or not counted');
-  } finally { if(service&&service.exitCode===null&&service.signalCode===null){const exited=new Promise(resolve=>service.once('exit',resolve));service.kill('SIGTERM');await exited;} await rm(home2,{recursive:true,force:true}); }
+  } finally { if(service&&service.exitCode===null&&service.signalCode===null){const exited=new Promise(resolve=>service.once('exit',resolve));service.kill('SIGTERM');await exited;} t3Descriptor?.close();await rm(home2,{recursive:true,force:true}); }
   console.log('PASS break e2e: CLI break/breaks with validation, status --json/--explain, auto-end on tool call, refill held by an owner break and not by an inferred one, tool-call and response-byte over_estimate status (nothing held), request-log backfill (operator key, complete lines, merge, idempotent)');
 } finally { if(service&&service.exitCode===null&&service.signalCode===null){const exited=new Promise(resolve=>service.once('exit',resolve));service.kill('SIGTERM');await exited;} await rm(home,{recursive:true,force:true}); }

@@ -40,6 +40,38 @@ export function parseWorkerSession(session, nowMs) {
   return { started_at: new Date(start).toISOString(), ended_at: new Date(end).toISOString(), duration_ms: end - start };
 }
 
+// What one job cost the worker that ran it: the model, the tokens, the money and the wall time it spent. Every field is
+// optional and is the worker's own statement (worker_reported): the bridge cannot see a provider's meter.
+export const USAGE_FIELDS = ['model', 'input_tokens', 'output_tokens', 'cost_usd', 'wall_ms'];
+export const USAGE_MODEL_MAX = 128, USAGE_TOKENS_MAX = 1e12, USAGE_COST_USD_MAX = 1e6;
+export function parseWorkerUsage(usage, redact = value => value) {
+  if (usage === undefined) return null;
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage) || Object.keys(usage).some(key => !USAGE_FIELDS.includes(key)))
+    throw new Error(`invalid usage: expected {${USAGE_FIELDS.join(', ')}}`);
+  const count = (label, max) => {
+    const value = usage[label];
+    if (value === undefined) return null;
+    if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new Error(`invalid usage: ${label} must be a whole number from 0 to ${max}`);
+    return value;
+  };
+  const { model } = usage;
+  if (model !== undefined && (typeof model !== 'string' || !model.trim() || Buffer.byteLength(model) > USAGE_MODEL_MAX || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(model)))
+    throw new Error(`invalid usage: model must be a non-empty single-line string of at most ${USAGE_MODEL_MAX} bytes`);
+  const cost = usage.cost_usd;
+  if (cost !== undefined && (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0 || cost > USAGE_COST_USD_MAX))
+    throw new Error(`invalid usage: cost_usd must be a number from 0 to ${USAGE_COST_USD_MAX}`);
+  const parsed = { model: model === undefined ? null : redact(model), input_tokens: count('input_tokens', USAGE_TOKENS_MAX),
+    output_tokens: count('output_tokens', USAGE_TOKENS_MAX), cost_usd: cost ?? null, wall_ms: count('wall_ms', SESSION_MAX_MS) };
+  if (Object.values(parsed).every(value => value === null)) throw new Error(`invalid usage: name at least one of ${USAGE_FIELDS.join(', ')}`);
+  return parsed;
+}
+
+// Usage is ancillary evidence. Once the authenticated finish has a stored result, replay
+// checks that result in Store; a second copy of usage neither replaces it nor revalidates it.
+export function parseFinishUsage(usage, existingReport, redact) {
+  return existingReport ? null : parseWorkerUsage(usage, redact);
+}
+
 // Requester views reuse stored, redacted evidence. Keep the raw bounded record in get --json;
 // display only a small inert preview so a worker tail cannot create new report headings.
 const RUN_PREVIEW_BYTES = 512;

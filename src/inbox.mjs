@@ -8,6 +8,8 @@ import { terminalSafeLine } from './terminal-safe.mjs';
 import { isSessionNoticeConsumer } from './consumer.mjs';
 // How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
 export const UNKNOWN_IDS_SHOWN=5;
+export const OLDER_UNREAD_CONTINUATION=Object.freeze({checked:false,next:'dalan inbox --all --since all',
+    note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'});
 export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
@@ -45,6 +47,15 @@ function ownerItem(state,v) {
   // Only observed consumption may advance to a decision prompt. An already known decision does not re-enter review.
   if(state.status==='finished'&&v.consumed===true&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[`dalan decide ${state.request_id} ${decideWords}`]};
   if(state.status==='cancelled'&&!v.read&&!v.cancelled_by_owner) return {group:'cancelled_unread',...base,...failure,...(v.failure_type==='expired'?{expired:true}:{}),status:state.status,reason:v.cancelled_reason,updated_at:v.cancelled_at,next:[get]};
+  if (v.waiting_on_answer) {
+    const q=v.waiting_on_answer, waiting=v.waiting_on_answers??[q];
+    return {group:'question',...base,status:'waiting_on_answer',question_id:q.question_id,
+      // The wait notice leads; the first line of the question itself still follows it, as the inbox always showed it.
+      text:v.unanswered_blocker?`${q.message}: ${firstLine(v.unanswered_blocker.text)}`:q.message,updated_at:q.since,waiting_on_answer:q,waiting_on_answers:waiting,
+      next:[`dalan questions ${state.request_id} --json`,...waiting.map(question=>question.human_only
+        ? 'A human must take the required operator action.'
+        : `dalan answer ${state.request_id} ${question.question_id} "..." --json`)]};
+  }
   if(!['finished','cancelled','checking'].includes(state.status)&&v.unanswered_blocker) {
     const question=/^\s*QUESTION:/im.test(v.unanswered_blocker.text);
     const next=question?[
@@ -73,7 +84,10 @@ export function parseWhen(text,now=Date.now()) {
 }
 const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&Date.parse(item.updated_at)<cutoff;
 
-// Old receipt-only results are counted, not listed. Stream rows and unanswered questions are not age-filtered.
+// Old receipt-only results are counted, not listed, when they were fetched. Stream rows and unanswered questions are
+// not age-filtered. A windowed read may never fetch an older receipt-only result at all (the recent-window route
+// omits it), so hidden_older alone cannot prove none exist: every windowed inbox therefore carries an explicit,
+// unchecked continuation instead of silently implying the window is the whole unread list. It marks nothing read.
 export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const all=states.map(inboxItem).filter(Boolean).sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
   const items=all.filter(i=>streamIds.has(i.request_id)||!stale(i,cutoff)), hidden_older=all.length-items.length;
@@ -82,7 +96,9 @@ export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
   const verification_pending=states.filter(s=>!s.error&&s.status==='checking'&&s.verification_evidence)
     .map(s=>({request_id:s.request_id,verification_evidence:s.verification_evidence}));
-  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(verification_pending.length?{verification_pending}:{}),...(unknown.length?{unknown}:{})};
+  const older_unread_continuation=cutoff===null?null:OLDER_UNREAD_CONTINUATION;
+  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(verification_pending.length?{verification_pending}:{}),
+    ...(older_unread_continuation?{older_unread_continuation}:{}),...(unknown.length?{unknown}:{})};
 }
 
 
@@ -163,6 +179,8 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
 
 export function formatInbox(inbox) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
+  const continuation=inbox.older_unread_continuation&&!inbox.hidden_older?
+    `older unread results outside this window were not checked and may exist; run ${inbox.older_unread_continuation.next} to list them (nothing was marked read)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
@@ -175,7 +193,7 @@ export function formatInbox(inbox) {
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
-  if(!inbox.total) return [partial||(gaps.length||unrecognised?'':'inbox empty'),...gaps,unrecognised,hidden].filter(Boolean).join('\n');
+  if(!inbox.total) return [partial||(gaps.length||unrecognised?'':'inbox empty'),...gaps,unrecognised,hidden,continuation].filter(Boolean).join('\n');
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
@@ -203,7 +221,7 @@ export function formatInbox(inbox) {
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+delivered+superseded+held+verification;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
-  lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${unrecognised?`; ${unrecognised}`:''}`);
+  lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');
 }
 

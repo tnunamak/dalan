@@ -63,7 +63,10 @@ function admin(route,body,headers={},method='POST') {
 let call=0,secret;
 async function rpc(name,args={}) {
   const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name,arguments:args}})});
-  const b=await r.json();assert.equal(r.status,200,JSON.stringify(b));return b.result;
+  const b=await r.json();
+  // A sealed bridge refuses at the front door with a typed 503 problem; a draining one answers with a tool error.
+  if(r.status===503&&b.code==='bridge_quiescing')return {isError:true,structuredContent:{code:b.code}};
+  assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
 const ids=['req_quiesce_1','req_quiesce_2'];
@@ -133,9 +136,11 @@ try {
   assert.equal(toggled.status,200);
   assert.equal(toggled.body.admitted_in_flight,1);
   assert.equal(toggled.body.phase,'sealing');
-  const lateGet=await rpc('get',{request_id:ids[0],claim_id:claim.claim_id});
-  assert.equal(lateGet.isError,true);
-  assert.equal(lateGet.structuredContent.code,'bridge_quiescing');
+  // While sealing, a late call is refused at the front door as a typed 503 problem.
+  const lateRaw=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name:'get',arguments:{request_id:ids[0],claim_id:claim.claim_id}}})});
+  const lateBody=await lateRaw.json();
+  assert.equal(lateRaw.status,503,JSON.stringify(lateBody));
+  assert.equal(lateBody.code??lateBody.result?.structuredContent?.code,'bridge_quiescing');
   fs.writeFileSync(barrier,'release');
   parse(await held);
   const sealed=await admin('/quiesce',undefined,op,'GET');

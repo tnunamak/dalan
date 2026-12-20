@@ -519,7 +519,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
    *  never under-counts). False when not reserved, past the window (then retired), out of attempts or before the next attempt time. */
   function markSending(effectKey,options) { return startSending(effectKey,options).ok; }
   /** markSending with its cause: {ok:true}, or {ok:false,reason} where reason is the typed refusal (window_expired, retry_route_limit, ...). */
-  function startSending(effectKey,{fence}={}) {
+  function startSending(effectKey,{fence,reportAttempt=false}={}) {
     const now=clock(), refusal=sendRefusal(effectKey,now,{fence});
     if(refusal==='window_expired') {
       db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
@@ -541,7 +541,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     db.prepare('INSERT INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,current.binding_id,now);
     const moved=db.prepare("UPDATE w2_effects SET state='sending',next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
     if(!moved) db.prepare('DELETE FROM w2_attempts WHERE effect_key=? AND n=?').run(effectKey,n);
-    return moved?{ok:true}:{ok:false,reason:'not_reserved'};
+    return moved?{ok:true,...(reportAttempt?{attempt:n}:{})}:{ok:false,reason:'not_reserved'};
   }
 
   /** v3:468: try an effect again after a definite pre-accept refusal (rejected_before_accept), never after unknown acceptance. The
@@ -582,11 +582,13 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return {retired,noted};
   }
 
-  /** Compare-and-set along an allowed edge. False when the row is not in `from`; throws on an edge that does not exist. */
-  function transition(effectKey,from,to,reason=null) {
+  /** Compare-and-set along an allowed edge, optionally bound to the exact started attempt. */
+  function transition(effectKey,from,to,reason=null,{attempt}={}) {
     if(!ALLOWED_TRANSITIONS[from]?.includes(to)) throw new Error('w2_effect_transition_refused');
-    const write=()=>db.prepare('UPDATE w2_effects SET state=?,reason=COALESCE(?,reason),updated_ms=? WHERE effect_key=? AND state=?')
-      .run(to,reason,clock(),effectKey,from).changes===1;
+    if(attempt!==undefined&&(!NAT(attempt)||attempt===0))throw new Error('w2_effect_attempt_invalid');
+    const write=()=>db.prepare(`UPDATE w2_effects SET state=?,reason=COALESCE(?,reason),updated_ms=? WHERE effect_key=? AND state=?`
+      +(attempt===undefined?'':' AND ?=(SELECT MAX(n) FROM w2_attempts WHERE effect_key=w2_effects.effect_key)'))
+      .run(to,reason,clock(),effectKey,from,...(attempt===undefined?[]:[attempt])).changes===1;
     if(to!=='uncertain') return write();
     // W4 effect_reconcile: an effect whose acceptance is unknown gets its deadline row in the same transaction.
     return inObligationTransaction(db,()=>{ const changed=write(); if(changed) openW2EffectReconcile(db,effectKey); return changed; });
@@ -617,6 +619,26 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return {state:'ready',bytes:Buffer.from(bytes)};
   }
 
+  /** Measure the cap's rolling reservation window. Host acceptance is not evidence that a person saw a notice.
+   * A superseded suppression remains in the receipt history but no longer counts as cap-held. */
+  function attentionMeasured(owner,since) {
+    const byBinding=new Map();
+    const total={accepted_alerts_24h:0,cap_suppressed_24h:0};
+    for(const {binding_id,...counts} of db.prepare(`SELECT e.binding_id,
+      count(*) FILTER (WHERE e.state IN ('host_accepted','turn_started','used')) AS accepted_alerts_24h,
+      count(*) FILTER (WHERE e.state='suppressed' AND e.reason GLOB 'suppressed:attention_cap*'
+        AND NOT EXISTS (SELECT 1 FROM w2_effects newer WHERE newer.owner_ref=e.owner_ref
+          AND newer.request_id=e.request_id AND newer.event_id=e.event_id
+          AND newer.action_kind=e.action_kind AND newer.revision>e.revision)) AS cap_suppressed_24h
+      FROM w2_effects e WHERE e.owner_ref=? AND e.action_kind='attention' AND e.reserved_ms>?
+      GROUP BY e.binding_id`).all(owner,since)) {
+      byBinding.set(binding_id,counts);
+      total.accepted_alerts_24h+=counts.accepted_alerts_24h;
+      total.cap_suppressed_24h+=counts.cap_suppressed_24h;
+    }
+    return {total,byBinding};
+  }
+
   /** For `dalan status`: counters used and remaining per kind, and the last 20 dispositions (v3:360 "exact distinct reason"). */
   function status(owner,now=clock()) {
     const since=now-DAY_MS;
@@ -625,12 +647,14 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
       const used=db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(owner,kind,since).n;
       const ownerLimit=limits.owner24h, bindingLimit=limits.binding24h;
+      const measured=kind==='attention'?attentionMeasured(owner,since):null;
       const bindings=db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? ORDER BY route').all(owner,kind).map(b=>{
         const n=db.prepare(`SELECT count(*) n FROM w2_effects WHERE binding_id=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(b.binding_id,since).n;
-        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n)};
+        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n),
+          ...(measured?(measured.byBinding.get(b.binding_id)??{accepted_alerts_24h:0,cap_suppressed_24h:0}):{})};
       });
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
-        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h}),bindings};
+        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,...measured.total}),bindings};
     }
     const hostRows=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_host_receipts'").get();
     out.recent=db.prepare(`SELECT e.effect_key,e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e

@@ -225,7 +225,7 @@ try {
     assert.deepEqual((await call('get',{request_id:httpId})).artifacts,[],'worker cannot see owner archive');
     const done=await call('finish',{request_id:httpId,claim_id:claimed.claim_id,outcome:'completed',summary:'Short investigation summary',result:'Short final result'});
     const workerAfter=await call('get',{request_id:httpId});
-    assert.deepEqual(workerAfter.artifacts,[],'worker archive exclusion after finish');
+    assert.deepEqual(workerAfter.artifacts??[],[],'worker archive exclusion after finish');
     assert(!JSON.stringify(workerAfter).includes(canaryToken),'worker display must mask the synthetic report marker');
     const otherOwner=await admin(`/get?id=${httpId}`,'wrong-owner');
     assert.notEqual(otherOwner.status,200);

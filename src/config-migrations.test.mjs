@@ -3,10 +3,12 @@ import { after, test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CONFIG_MIGRATIONS, migrationsBetween, planConfigMigrations, applyConfigMigrations, compareVersions } from './config-migrations.mjs';
+import { CONFIG_MIGRATIONS, migrationsBetween, planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, compareVersions } from './config-migrations.mjs';
 import { attestationProblem } from './publisher-credential.mjs';
 import { Store, loadRedeliveryLimits } from './store.mjs';
-import { updateService } from './service-update.mjs';
+import { updateService, recoverService, snapshotMarker } from './service-update.mjs';
+import { acquireUpdateLock } from './service-update-lock.mjs';
+import { updateWindowOpen } from './service-update-gate.mjs';
 import { updateFixture } from './test-support/service-update-fixture.mjs';
 
 // The real path: the update checks the candidate's path against its real path, and a temp folder can sit behind a link.
@@ -235,4 +237,210 @@ test('future migration planners cannot remove a key or replace an explicit scala
     assert.throws(()=>run(candidate),/would change an owner-set value/);
   assert.deepEqual(h.read('limits.json'),value);
   assert.equal(h.list().length,1);
+});
+
+test('a stale config plan refuses without overwriting the newer owner file',()=>{
+  const h=home({'limits.json':legacyLimits});
+  const original=CONFIG_MIGRATIONS[1], newer={...legacyLimits,max_claimed_outer_assignments:11};
+  const migration={...original,plan(value){
+    fs.writeFileSync(h.file('limits.json'),JSON.stringify(newer));
+    return original.plan(value);
+  }};
+  assert.throws(()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91',migrations:[migration]}),
+    {code:'config_migration_stale'});
+  assert.deepEqual(h.read('limits.json'),newer);
+});
+
+test('rollback keeps a newer file instead of restoring over a changed post-image',()=>{
+  const h=home({'publisher.json':legacyPublisher,'limits.json':legacyLimits});
+  const newer={...legacyPublisher,generation:7}, rename=fs.renameSync;
+  fs.renameSync=(from,to)=>{
+    if(to===h.file('limits.json')) {
+      fs.writeFileSync(h.file('publisher.json'),JSON.stringify(newer));
+      throw Object.assign(new Error('fixture second write failed'),{code:'EIO'});
+    }
+    return rename(from,to);
+  };
+  try {
+    assert.throws(()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91'}),{code:'config_migration_stale'});
+  } finally { fs.renameSync=rename; }
+  assert.deepEqual(h.read('publisher.json'),newer);
+  assert.deepEqual(h.read('limits.json'),legacyLimits);
+});
+
+test('service snapshot rollback accepts only saved or migration config images',()=>{
+  const live=home({'limits.json':legacyLimits}), saved=home({'limits.json':legacyLimits});
+  const options={home:live.dir,snapshot:saved.dir,fromVersion:'0.9.90',toVersion:'0.9.91'};
+  assert.doesNotThrow(()=>assertConfigRollbackImages(options));
+  applyConfigMigrations({...options,expectedHome:saved.dir});
+  assert.doesNotThrow(()=>assertConfigRollbackImages(options));
+  fs.writeFileSync(live.file('limits.json'),JSON.stringify({...legacyLimits,max_claimed_outer_assignments:12}));
+  assert.throws(()=>assertConfigRollbackImages(options),{code:'config_migration_stale'});
+});
+
+test('standalone config migration shares the service update lock',()=>{
+  const h=home({'limits.json':legacyLimits}), release=acquireUpdateLock(h.dir);
+  const apply=()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91'});
+  try {
+    assert.throws(apply,/another service update is already running/);
+    assert.throws(apply,/another service update is already running/,'a refused contender must not drop ownership');
+    assert.deepEqual(h.read('limits.json'),legacyLimits);
+  } finally { release(); }
+  assert.equal(apply().find(entry=>entry.id===LIM).status,'applied');
+});
+
+
+test('a post-rename sync failure rolls back the image actually installed',()=>{
+  const h=home({'limits.json':legacyLimits}), rename=fs.renameSync, sync=fs.fsyncSync;
+  let published=false, injected=false;
+  fs.renameSync=(from,to)=>{
+    const result=rename(from,to);
+    if(to===h.file('limits.json'))published=true;
+    return result;
+  };
+  fs.fsyncSync=fd=>{
+    if(published&&!injected) {
+      injected=true;
+      throw Object.assign(new Error('fixture sync failed after publication'),{code:'EIO'});
+    }
+    return sync(fd);
+  };
+  try {
+    assert.throws(()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91'}),{code:'EIO'});
+  } finally { fs.renameSync=rename; fs.fsyncSync=sync; }
+  assert.equal(injected,true);
+  assert.deepEqual(h.read('limits.json'),legacyLimits);
+});
+
+test('recovery resumes exact config aside and leaves unknown parked edits alone',()=>{
+  for(const state of ['exact','edited','unmarked']) {
+    const f=crossingFixture(), txDir=path.join(f.home,'update-backup'), snapshot=path.join(txDir,'snapshot');
+    const config=path.join(f.home,'.config'), journal=path.join(f.home,'update-transaction.json');
+    const receipt=JSON.parse(fs.readFileSync(path.join(f.config,'service-install.json'),'utf8'));
+    fs.mkdirSync(snapshot,{recursive:true,mode:0o700}); fs.chmodSync(txDir,0o700);
+    fs.cpSync(config,path.join(snapshot,'.config'),{recursive:true});
+    fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':false})));
+    fs.writeFileSync(journal,JSON.stringify({home:f.home,oldRepo:f.repo,snapshot,unitFile:path.join(receipt.unit_dir,receipt.unit+'.service'),
+      oldVersion:'0.9.90',oldReceipt:receipt,oldCatalogs:{},phase:'switched',config_migration_target:'0.9.91'}),{mode:0o600});
+    applyConfigMigrations({home:f.home,fromVersion:'0.9.90',toVersion:'0.9.91'});
+    const rename=fs.renameSync;
+    let aside;
+    fs.renameSync=(from,to)=>{
+      if(from===config && to.startsWith(config+'.previous-')) {
+        rename(from,to);
+        aside=to;
+        // Also prevent activation and the handler's ordinary undo, leaving the exact crash layout.
+        throw new Error('fixture stopped after moving config aside');
+      }
+      return rename(from,to);
+    };
+    try { assert.throws(()=>recoverService({home:f.home}),error=>/fixture stopped/.test(error.message)||/fixture stopped/.test(error.cause?.message??'')); }
+    finally { fs.renameSync=rename; }
+    assert.equal(fs.existsSync(config),false);
+    assert.ok(aside);
+    const asideLimits=path.join(aside,'dot-bridge','limits.json');
+    if(state==='unmarked')fs.unlinkSync(path.join(txDir,'config-rollback-aside.json'));
+    if(state!=='exact') {
+      const before=JSON.parse(fs.readFileSync(asideLimits,'utf8'));
+      if(state==='edited')fs.writeFileSync(path.join(aside,'owner-note'),'new owner edit');
+      assert.throws(()=>recoverService({home:f.home}),{code:'config_migration_stale'});
+      assert.equal(fs.existsSync(config),false);
+      assert.deepEqual(JSON.parse(fs.readFileSync(asideLimits,'utf8')),before);
+      if(state==='edited')assert.equal(fs.readFileSync(path.join(aside,'owner-note'),'utf8'),'new owner edit');
+    } else {
+      assert.equal(recoverService({home:f.home}).outcome,'recovered');
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.config,'limits.json'),'utf8')),legacyLimits);
+    }
+  }
+});
+
+
+test('a keep-forward interruption retains the active fence on either side of the snapshot move',()=>{
+  for(const moved of [false,true]) {
+    const f=crossingFixture(), txDir=path.join(f.home,'update-backup'), snapshot=path.join(txDir,'snapshot');
+    const config=path.join(f.home,'.config'), journal=path.join(f.home,'update-transaction.json');
+    const receipt=JSON.parse(fs.readFileSync(path.join(f.config,'service-install.json'),'utf8'));
+    const candidate=path.join(f.home,'versions','fixture-candidate');
+    fs.mkdirSync(candidate,{recursive:true});fs.writeFileSync(path.join(candidate,'package.json'),JSON.stringify({version:'0.9.91'}));
+    fs.unlinkSync(path.join(f.home,'current'));fs.symlinkSync(candidate,path.join(f.home,'current'));
+    fs.mkdirSync(snapshot,{recursive:true,mode:0o700}); fs.chmodSync(txDir,0o700);
+    fs.cpSync(config,path.join(snapshot,'.config'),{recursive:true});
+    fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':false})));
+    fs.writeFileSync(journal,JSON.stringify({home:f.home,oldRepo:f.repo,candidate,snapshot,unitFile:path.join(receipt.unit_dir,receipt.unit+'.service'),
+      oldVersion:'0.9.90',oldReceipt:receipt,oldCatalogs:{},phase:'switched',fence_release:'0.9.91'}),{mode:0o600});
+    const rename=fs.renameSync, previous=process.env.DALAN_WITNESS_DIR;
+    process.env.DALAN_WITNESS_DIR=config; // Exact replaced-root witness refusal, no witness file is opened.
+    let kept;
+    fs.renameSync=(from,to)=>{
+      if(from!==txDir)return rename(from,to);
+      kept=path.dirname(to);
+      if(moved)rename(from,to);
+      throw new Error('fixture interrupted forward archive');
+    };
+    try {
+      // Retention is recorded as its own journal phase before anything moves, and the interruption is the recorded cause.
+      assert.throws(()=>recoverService({home:f.home}),error=>error.code==='restore_recovery_required'&&/fixture interrupted forward archive/.test(error.cause?.message));
+      assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).phase,'forward_retaining');
+      assert.equal(fs.realpathSync(path.join(f.home,'current')),candidate);
+      fs.renameSync=rename;
+      assert.equal(updateWindowOpen(f.home,{onAbandoned:()=>{}}),true);
+      const forward=recoverService({home:f.home,automatic:true});
+      assert.equal(forward.outcome,'rolled_forward');
+      // After a move the retry finds that exact archive; before one it makes a fresh archive name.
+      if(moved)assert.equal(forward.kept,kept);
+      assert.equal(fs.existsSync(path.join(forward.kept,'update-backup','snapshot','.snapshot-complete.json')),true);
+      assert.equal(fs.existsSync(path.join(forward.kept,'update-transaction.json')),true);
+      assert.equal(fs.existsSync(journal),false);
+    } finally { fs.renameSync=rename;if(previous===undefined)delete process.env.DALAN_WITNESS_DIR;else process.env.DALAN_WITNESS_DIR=previous; }
+  }
+});
+
+
+test('a legacy switched config crossing holds an unknown owner edit before replacing anything',()=>{
+  const f=crossingFixture(), txDir=path.join(f.home,'update-backup'), snapshot=path.join(txDir,'snapshot');
+  const config=path.join(f.home,'.config'), journal=path.join(f.home,'update-transaction.json');
+  const candidate=path.join(f.home,'versions','fixture-candidate');
+  fs.mkdirSync(candidate,{recursive:true});fs.writeFileSync(path.join(candidate,'package.json'),JSON.stringify({version:'0.9.91'}));
+  fs.unlinkSync(path.join(f.home,'current'));fs.symlinkSync(candidate,path.join(f.home,'current'));
+  const receipt=JSON.parse(fs.readFileSync(path.join(f.config,'service-install.json'),'utf8'));
+  fs.mkdirSync(snapshot,{recursive:true,mode:0o700});fs.chmodSync(txDir,0o700);
+  fs.cpSync(config,path.join(snapshot,'.config'),{recursive:true});
+  fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':false})));
+  fs.writeFileSync(journal,JSON.stringify({home:f.home,oldRepo:f.repo,candidate,snapshot,unitFile:path.join(receipt.unit_dir,receipt.unit+'.service'),
+    oldVersion:'0.9.90',oldReceipt:receipt,oldCatalogs:{},phase:'switched',fence_release:'0.9.91'}),{mode:0o600});
+  const file=path.join(f.config,'limits.json'), newer={...legacyLimits,max_claimed_outer_assignments:42};
+  fs.writeFileSync(file,JSON.stringify(newer));
+  assert.throws(()=>recoverService({home:f.home}),{code:'config_migration_stale'});
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),newer);
+  assert.equal(fs.realpathSync(path.join(f.home,'current')),candidate);
+  assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).fence_release,'0.9.91');
+});
+
+test('legacy recovery records the inferred config target and old release in the same fence write',async()=>{
+  for(const managedPreStart of [false,true]) {
+    const f=crossingFixture(), txDir=path.join(f.home,'update-backup'), snapshot=path.join(txDir,'snapshot');
+    const config=path.join(f.home,'.config'), journal=path.join(f.home,'update-transaction.json');
+    // A legacy journal with no separately recorded target must keep the
+    // candidate version from its fence even as it transfers that fence.
+    fs.mkdirSync(snapshot,{recursive:true,mode:0o700});fs.chmodSync(txDir,0o700);
+    fs.cpSync(config,path.join(snapshot,'.config'),{recursive:true});
+    fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':false})));
+    fs.writeFileSync(journal,JSON.stringify({home:f.home,oldRepo:f.repo,snapshot,unitFile:f.unit,
+      oldVersion:'0.9.90',oldReceipt:f.receipt(),oldCatalogs:{},phase:'switched',fence_release:'0.9.93'}),{mode:0o600});
+    const fsRename=fs.renameSync, current=path.join(f.home,'current'), recorded=[];
+    fs.renameSync=(from,to)=>{
+      if(to===current)throw new Error('fixture stopped before selecting old release');
+      const result=fsRename(from,to);
+      if(to===journal)recorded.push(JSON.parse(fs.readFileSync(journal,'utf8')));
+      return result;
+    };
+    try {
+      if(managedPreStart)assert.throws(()=>recoverService({home:f.home}),/fixture stopped/);
+      else await assert.rejects(updateService({home:f.home},f.seams),/fixture stopped/);
+    } finally {fs.renameSync=fsRename;}
+    assert.deepEqual(recorded.map(({fence_release,config_migration_target})=>[fence_release,config_migration_target]),[['0.9.90','0.9.93']]);
+    assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).fence_release,'0.9.90');
+    assert.equal(fs.readFileSync(path.join(f.config,'limits.json'),'utf8'),JSON.stringify(legacyLimits));
+    assert.deepEqual(f.events,managedPreStart?[]:['stop']);
+  }
 });

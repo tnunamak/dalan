@@ -18,7 +18,8 @@ try {
   now+=100;
   const breakState=store.setBreak('long usage break',new Date(now-31*60_000).toISOString());
   store.observeBreakAlert(breakState.id,new Date(now-31*60_000).toISOString());
-  const isStart=event=>event.message?.startsWith('worker_break:');
+  // Local log events carry only the closed alert class.
+  const isStart=event=>event.kind==='alert'&&event.alert_class==='worker_break';
   const expiredLogs=[];
   await checkAlerts(store,event=>expiredLogs.push(event));
   assert.equal(expiredLogs.filter(isStart).length,0,
@@ -35,7 +36,7 @@ try {
   assert.equal(store.hasQueuedFor(['dot']),true,'the positive fixture queues fresh Dot work');
   const liveLogs=[];
   await checkAlerts(store,event=>liveLogs.push(event));
-  assert.equal(liveLogs.filter(event=>event.message?.startsWith('dot_break:')).length,0,
+  assert.equal(liveLogs.filter(event=>event.kind==='alert'&&event.alert_class==='dot_break').length,0,
     'red control: the previous matcher misses the real start alert');
   assert.equal(liveLogs.filter(isStart).length,1,'fresh queued work emits precisely one real start alert');
   await checkAlerts(store,event=>liveLogs.push(event));

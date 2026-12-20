@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
+import { defaultPath, ownerReceiptFile, workspaceRoot } from '../src/paths.mjs';
 import { buildInbox } from '../src/inbox.mjs';
 import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
@@ -18,7 +18,8 @@ try {
   await h.start();
   const auth = f => ({ 'x-owner-capability': f.owner });
   const row = (sql, ...args) => h.inspect(s => s.db.prepare(sql).get(...args));
-  const dir = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'job-delete-'));
+  const dir = path.join(workspaceRoot(h.home), 'artifacts');
+  fs.mkdirSync(dir, {mode:0o700, recursive:true});
   const f = h.fixture(); await h.submit(f);
   const claim = h.inspect(s => s.claim(f.id, 'dot'));
   h.inspect(s => s.finish(f.id, claim.claim_id, 'completed', 'the summary', 'the result text'));
@@ -40,7 +41,7 @@ try {
   // A queued job is not deletable: cancel it first.
   const queued = h.fixture(); await h.submit(queued);
   const notYet = await h.admin('/delete', { id: queued.id }, auth(queued));
-  assert.equal(notYet.status, 400, JSON.stringify(notYet)); assert.match(notYet.body.error, /cancel it first/);
+  assert.equal(notYet.status, 409, JSON.stringify(notYet)); assert.equal(notYet.body.code, 'delete_not_terminal'); assert.match(notYet.body.fix.join(' '), /cancel it/);
   // W1 (v3:210): cancel it as the refusal says; left queued, this older job
   // correctly blocks every later exact-ID claim with allocation_order.
   assert.equal((await h.cancel(queued)).status, 200);
@@ -56,7 +57,7 @@ try {
   const done = await h.admin('/delete', { id: f.id }, auth(f));
   assert.equal(done.status, 200, JSON.stringify(done));
   assert.equal(done.body.deleted, true);
-  assert.ok(!fs.existsSync(file), 'the artifact bytes are gone from disk');
+  assert.equal(fs.existsSync(file), process.platform!=='linux', 'physical cleanup requires a qualified root anchor');
   assert.equal(row('SELECT count(*) n FROM artifacts WHERE request_id=?', f.id).n, 0);
   const report = row('SELECT summary,result FROM reports WHERE request_id=?', f.id);
   assert.deepEqual([report.summary, report.result], ['', ''], 'the stored result text is gone');
@@ -121,8 +122,8 @@ try {
   assert.equal(shown.code, 'deleted', JSON.stringify(shown));
   assert.equal(shown.http_status, 410);
 
-  // W2a-61 review 4: a crash between the commit and the unlinks leaves tombstoned files; the retry removes those inside the
-  // artifact directory and never touches a path outside it.
+  // A migrated legacy tombstone retains its pathname as a locator, but without
+  // recorded generation evidence it cannot authorize deletion, even inside the root.
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'job-delete-root-'));
   const inside = path.join(root, 'art_crashleftover01'), outside = path.join(dir, 'outside-file'), linked = path.join(root, 'link');
   fs.writeFileSync(inside, 'left behind'); fs.writeFileSync(outside, 'not ours');
@@ -135,14 +136,13 @@ try {
       s.db.prepare('INSERT INTO job_deleted_artifacts(artifact_id,request_id,path) VALUES(?,?,?)').run(id, crashed.id, p);
   });
   const retried = h.inspect(s => s.retryDeletedFileUnlinks(root));
-  assert.ok(!fs.existsSync(inside), 'the leftover file inside the root is removed');
+  assert.ok(fs.existsSync(inside), 'a legacy locator cannot authorize deleting the file');
   assert.ok(fs.existsSync(outside), 'a tombstone path outside the root is never touched');
-  assert.equal(retried.removed, 1);
-  assert.deepEqual(retried.refused.sort(), [outside, viaLink].sort());
-  assert.equal(row('SELECT path FROM job_deleted_artifacts WHERE artifact_id=?', 'art_crashleftover01').path, null, 'a removed file is not retried');
-  assert.equal(h.inspect(s => s.retryDeletedFileUnlinks(root)).removed, 0, 'a second retry has nothing to do');
+  assert.equal(retried.removed, 0);
+  assert.deepEqual(retried.refused.sort(), [inside, outside, viaLink].sort());
+  assert.equal(row('SELECT path FROM job_deleted_artifacts WHERE artifact_id=?', 'art_crashleftover01').path, inside);
+  assert.equal(h.inspect(s => s.retryDeletedFileUnlinks(root)).removed, 0, 'a retry cannot infer a generation');
   fs.rmSync(root, { recursive: true, force: true });
-  fs.rmSync(dir, { recursive: true, force: true });
   console.log('PASS job delete: bytes removed at once, typed deleted refusal on get, artifact and inbox, non-owner refused');
   passed = true;
 } finally { if (passed) h.beginPassedTeardown(); await h.close(); }

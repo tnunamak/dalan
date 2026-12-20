@@ -39,7 +39,7 @@ export function assertPrivateDir(dir) {
 }
 
 // Publish a complete file (0600 by default). A create-only writer keeps any existing file.
-export function writeAtomic(file, text, {createOnly=false,mode=0o600}={}) {
+export function writeAtomic(file, text, {createOnly=false,mode=0o600,beforeReplace,afterReplace}={}) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const fd = fs.openSync(temp, 'wx', mode);
   try {
@@ -56,13 +56,14 @@ export function writeAtomic(file, text, {createOnly=false,mode=0o600}={}) {
     try { fs.linkSync(temp, file); }
     finally { fs.rmSync(temp, { force: true }); }
   } else {
-    try { fs.renameSync(temp, file); }
+    try { beforeReplace?.(temp); fs.renameSync(temp, file); }
     catch (error) {
       // Publication failed: remove only our unpublished sibling, without
       // replacing the original file or masking the rename failure.
       try { fs.rmSync(temp, { force: true }); } catch { /* best effort */ }
       throw error;
     }
+    afterReplace?.();
   }
   const dirFd = fs.openSync(path.dirname(file), 'r');
   try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }

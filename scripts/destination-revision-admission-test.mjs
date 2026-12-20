@@ -1234,7 +1234,9 @@ for(const native of [false,true]) {
     assert.deepEqual(changedColumns(before.claims[0],after.claims[0]),['last_seen_note_seq']);
     // Moving the cursor records that both notes reached this claim (correction receipts); nothing else changes.
     assert.equal(after.note_deliveries.length,before.note_deliveries.length+2,'note_deliveries');
-    for(const table of Object.keys(before).filter(x=>x!=='claims'&&x!=='note_deliveries'))assert.deepEqual(after[table],before[table],table);
+    // Each note also leaves one carrier record naming this claim and epoch, which later note acknowledgments must match.
+    assert.equal(after.note_ack_carriers.length,before.note_ack_carriers.length+2,'note_ack_carriers');
+    for(const table of Object.keys(before).filter(x=>!['claims','note_deliveries','note_ack_carriers'].includes(x)))assert.deepEqual(after[table],before[table],table);
   });
   test('note cursor: a rolled-back caller transaction takes the cursor back with it ('+mode+')',t=>{
     const id='req_cursor_tx_'+mode,{f}=heldFixture(t,{native,id});

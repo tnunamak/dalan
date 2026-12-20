@@ -26,7 +26,7 @@ const spawnRun=(args,env)=>new Promise((resolve,reject)=>{
 });
 // A child killed by the guard (or any signal) has code null, which notEqual(code,0) would accept as a refusal without proving one.
 const run=async(args,env)=>{const result=await spawnRun(args,env);assert.equal(result.signal,null,`child was killed by ${result.signal}: ${result.stderr}`);return result;};
-const dbFixture=(file,version=53)=>{fs.mkdirSync(path.dirname(file),{recursive:true});const db=new DatabaseSync(file);db.exec(`CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('preserve'); PRAGMA user_version=${version};`);db.close();};
+const dbFixture=(file,version=53)=>{fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});fs.chmodSync(path.dirname(file),0o700);const db=new DatabaseSync(file);fs.chmodSync(file,0o600);db.exec(`CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('preserve'); PRAGMA user_version=${version};`);db.close();fs.chmodSync(file,0o600);};
 const version=file=>{const db=new DatabaseSync(file,{readOnly:true});try{return db.prepare('PRAGMA user_version').get().user_version;}finally{db.close();}};
 const digest=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const clean=()=>fs.rmSync(scratch,{recursive:true,force:true});

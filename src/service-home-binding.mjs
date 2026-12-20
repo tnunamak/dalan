@@ -4,6 +4,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeAtomic } from './as-files.mjs';
+import { readStartupCredential } from './private-startup-files.mjs';
 
 export function serviceHomeDirectoryDigest(home, config) {
   if (!path.isAbsolute(home) || ![path.join(home, '.config', 'dalan'), path.join(home, '.config', 'dot-bridge')].includes(config) ||
@@ -72,6 +73,13 @@ export function assertManagedServicePin(receipt) {
 }
 const ownerRecord=data=>path.join(data,'service-owner-binding');
 export const readStoredServiceOwner=(data,options)=>readPrivate(ownerRecord(data),128,options);
+// Serving startup never uses compatibility repair for either of these inputs.
+function readServingRecord(file,max) {
+  try { return readStartupCredential(file,max)?.trim()??null; }
+  catch {
+    throw Object.assign(new Error('The managed Dalan startup record is unsafe; restore a private regular file owned by this user (0600, one link) before starting the service.'),{code:'service_owner_binding_mismatch'});
+  }
+}
 function readPrivate(file, max, {repair=true}={}) {
   let fd;
   try { fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK); }
@@ -92,7 +100,8 @@ function readPrivate(file, max, {repair=true}={}) {
   } finally { fs.closeSync(fd); }
 }
 export function readManagedInstallReceipt(config,data=null,options) {
-  const text=readPrivate(path.join(config,'service-install.json'),1024*1024,options);
+  const file=path.join(config,'service-install.json');
+  const text=options?.startup?readServingRecord(file,1024*1024):readPrivate(file,1024*1024,options);
   if(text===null){
     if(options?.managedLaunch||(data!==null&&readStoredServiceOwner(data,options)!==null))throw mismatch();
     return null;
@@ -110,7 +119,7 @@ function legacyStartupOwnerProof(home,config,selectedData,receipt) {
     const scope=serviceHomeDirectoryDigest(home,config);
     if(!scope||receipt.home!==home||!matchesStoredServiceHome(receipt,scope))throw unpinned();
     const data=managedServiceDataPath(home,selectedData,receipt);
-    const key=readServiceOperatorKey(config,{repair:false});
+    const key=readServiceOperatorKey(config,{repair:false,startup:true});
     // An updater from before pins rewrites the receipt from its own copy after the new release has started, dropping the pin that start
     // recorded but not the stored owner. A stored owner equal to the one this key and home prove is that lost pin; any other refuses.
     const stored=readStoredServiceOwner(data,{repair:false});
@@ -120,7 +129,7 @@ function legacyStartupOwnerProof(home,config,selectedData,receipt) {
   } catch {throw unpinned();}
 }
 export function inspectManagedServiceStartup(home, config, selectedData, {managedLaunch=false}={}) {
-  const receipt=readManagedInstallReceipt(config,selectedData,{repair:false,managedLaunch});
+  const receipt=readManagedInstallReceipt(config,selectedData,{repair:false,managedLaunch,startup:true});
   if(!receipt)return {receipt:null,data:selectedData};
   if(!Object.hasOwn(receipt,'install_owner_sha256')) {
     const {data}=legacyStartupOwnerProof(home,config,selectedData,receipt);
@@ -135,22 +144,22 @@ export function inspectManagedServiceStartup(home, config, selectedData, {manage
 // Only the serving process calls this while holding its exact home-owner
 // lock. A committed pin with no stored owner is already a supported retry.
 export function pinManagedServiceOwnerOnStart(home,config,selectedData,expected) {
-  const receipt=readManagedInstallReceipt(config,selectedData,{repair:false,managedLaunch:true});
+  const receipt=readManagedInstallReceipt(config,selectedData,{repair:false,managedLaunch:true,startup:true});
   if(JSON.stringify(receipt)!==JSON.stringify(expected)||Object.hasOwn(receipt,'install_owner_sha256'))throw mismatch();
   const {data,scope,owner}=legacyStartupOwnerProof(home,config,selectedData,receipt);
   const next={...receipt,install_home_sha256:receipt.install_home_sha256??scope,install_owner_sha256:owner};
   writeAtomic(path.join(config,'service-install.json'),JSON.stringify(next,null,2)+'\n');
-  const confirmed=readManagedInstallReceipt(config,data,{repair:false,managedLaunch:true});
+  const confirmed=readManagedInstallReceipt(config,data,{repair:false,managedLaunch:true,startup:true});
   if(JSON.stringify(confirmed)!==JSON.stringify(next))throw mismatch();
   return confirmed;
 }
-export function readServiceOperatorKey(config,{create=false,repair=true}={}) {
+export function readServiceOperatorKey(config,{create=false,repair=true,startup=false}={}) {
   const file=path.join(config,'operator.key');
-  if(create&&readPrivate(file,256,{repair})===null) {
+  if(!startup&&create&&readPrivate(file,256,{repair})===null) {
     try {writeAtomic(file,randomBytes(32).toString('hex')+'\n',{createOnly:true});}
     catch(error) {if(error.code!=='EEXIST')throw error;}
   }
-  const key=readPrivate(file,256,{repair});
+  const key=startup?readServingRecord(file,256):readPrivate(file,256,{repair});
   if(!key||!/^[a-f0-9]{64}$/.test(key))throw mismatch();
   return key;
 }

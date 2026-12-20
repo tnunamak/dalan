@@ -57,7 +57,7 @@ git('add', 'source.mjs', 'material.mjs', 'long-material.mjs', 'long-armor.mjs', 
 const base = git('rev-parse', 'HEAD');
 process.env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE = repo;
 const data = path.join(home, '.local/share/dot-bridge');
-fs.mkdirSync(data, { recursive: true });
+fs.mkdirSync(data,{recursive:true,mode:0o700});
 const store = new Store(path.join(data, 'bridge.db'), { allowDefaultHomeMigration: true });
 // Each case opens a claimed job and finishes none. The owner's worker cap sets the worker's pool cap K (src/w1-pool.mjs).
 store.limits = { ...store.limits, workerMaxClaims: { dot: 1000 } };
@@ -460,7 +460,8 @@ test('I5: real MCP denials are bounded and rate-limited per principal before arg
     trusted: { connections: [{ issuer, subject: 'trusted-subject', client_id: 'fixture' }, { issuer, subject: 'reader-subject', client_id: 'fixture' }], capabilities: ['t3'] },
   } }), { mode: 0o600 });
   const stub = path.join(home, 't3code');
-  fs.writeFileSync(stub, '#!/usr/bin/env node\nrequire("fs").appendFileSync(process.env.HOME+"/invoked","yes\\n"); console.log(JSON.stringify({ok:true,data:{threads:[]}}));\n', { mode: 0o700 });
+  // The bridge runs the T3 CLI with a scrubbed environment (no caller HOME), so the stub names its marker by absolute path.
+  fs.writeFileSync(stub, `#!/usr/bin/env node\nrequire("fs").appendFileSync(${JSON.stringify(path.join(home, 'invoked'))},"yes\\n"); console.log(JSON.stringify({ok:true,data:{threads:[]}}));\n`, { mode: 0o700 });
   const env = { ...process.env, NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DALAN_ENABLE_T3_TOOLS: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_PORT: String(port), DALAN_T3CODE_BIN: stub, T3CODE_HOME: path.join(home, '.t3-unused') };
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = ''; child.stderr.on('data', b => stderr += b);
@@ -524,7 +525,9 @@ test('I5: real MCP denials are bounded and rate-limited per principal before arg
     assert(readerRows.every(row=>row.result_status==='denied: insufficient_scope'));
     const allowed = await call('trusted-subject', 'dot-bridge.read', 't3_thread_list');
     assert.equal(allowed.isError, false, JSON.stringify(allowed));
-    assert(fs.existsSync(path.join(home, 'invoked')));
+    // The allowed worker holds no thread grant (r092-route-authz): its list is empty and the T3 CLI is still never reached.
+    assert.deepEqual(JSON.parse(allowed.content[0].text).threads, []);
+    assert.equal(fs.existsSync(path.join(home, 'invoked')), false, 'a read with no granted thread never runs the T3 CLI');
     assert.equal((await call('fixture-subject', 'dot-bridge.read', 'list_pending')).isError, false);
   } finally {
     if (child.exitCode === null && child.signalCode === null) { child.kill('SIGTERM'); await new Promise(resolve => child.once('exit', resolve)); }

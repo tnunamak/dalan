@@ -12,7 +12,7 @@ import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { fixtureEnv, FIXTURE_PRELOAD_NODE_OPTIONS } from '../src/test-support/fixture-env.mjs';
 import './runtime-loopback-guard.mjs';
 import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
 
@@ -41,7 +41,7 @@ class Bridge {
   constructor(name) { this.home = path.join(root, name); this.config = path.join(this.home, '.config/dot-bridge'); bridges.push(this); }
   async init() {
     this.port = await port(); this.url = `http://127.0.0.1:${this.port}`;
-    this.env = fixtureEnv(this.home, { NODE_ENV: 'test', NODE_OPTIONS: `--import=${guard}`, DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_TEST_HIDE_BWRAP: '1', DOT_BRIDGE_MIN_FREE_BYTES: '0', DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_WORKSPACE_ROOT: path.join(this.home, 'work') });
+    this.env = fixtureEnv(this.home, { NODE_ENV: 'test', NODE_OPTIONS: `${FIXTURE_PRELOAD_NODE_OPTIONS} --import=${guard}`, DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_TEST_HIDE_BWRAP: '1', DOT_BRIDGE_MIN_FREE_BYTES: '0', DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_WORKSPACE_ROOT: path.join(this.home, 'work') });
     fs.mkdirSync(this.config, { recursive: true });
     fs.writeFileSync(path.join(this.config, 'workers.json'), JSON.stringify({ workers: { dot: {workspaceAllowed:true,repos:['test/runtime']}, lark: {workspaceAllowed:true,repos:['test/runtime']}, duet: {workspaceAllowed:true,repos:['test/runtime']} } }), { mode: 0o600 });
     must(this.cli(['as-init', '--public-url', this.url]).code === 0, 'as-init failed (output withheld)');
@@ -174,7 +174,8 @@ try {
     const refusalText = JSON.stringify(refused); must(refused.ok && refused.value.status === 'capability_not_available' && /execution=none; run_check needs execution=host/.test(refused.value.reason), `run_check refusal unclear: ${refusalText}`);
     const result = await bridge.tool(A.access, 'workspace_result', args); must(result.ok, 'workspace_result failed');
     must(JSON.stringify(result.value).includes('patched without a sandbox'), 'workspace_result does not show the diff');
-    const bytes = Buffer.from(patch), artifact = `art_${randomUUID()}`, digest = createHash('sha256').update(bytes).digest('hex');
+    // A dirty workspace plus a named upload that is itself a unified diff is ambiguous and finish refuses it, so the upload is a plain note.
+    const bytes = Buffer.from('attached note without a sandbox\n'), artifact = `art_${randomUUID()}`, digest = createHash('sha256').update(bytes).digest('hex');
     const chunk = await bridge.tool(A.access, 'artifact_chunk', { ...args, artifact_id: artifact, offset: 0, data_base64: bytes.toString('base64'), final: true, sha256: digest }); must(chunk.ok, `artifact_chunk failed: ${chunk.error}`);
     const finished = await bridge.tool(A.access, 'finish', { ...args, outcome: 'completed', summary: 'patched', result: 'patch attached', artifact_ids: [artifact] }); must(finished.ok, `finish failed: ${finished.error}`);
     // `wait` alone must record the artifact owner: no `get` runs before `artifact`.

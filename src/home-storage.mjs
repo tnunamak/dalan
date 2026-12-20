@@ -68,8 +68,12 @@ function observeType(dir, platform, statfs) {
   let at = path.resolve(dir), stat = null;
   for (;;) {
     try { stat = statfs(at); break; } catch (error) {
+      if (['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(error?.code)) break;
+      // Only absence permits an ancestor fallback. An operational failure
+      // says nothing about the mount that would actually hold the home.
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR')
+        return { fstype: 'unknown', inspection_failed: true };
       if (path.dirname(at) === at) break;
-      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') break;
       at = path.dirname(at);
     }
   }
@@ -81,7 +85,7 @@ function observeType(dir, platform, statfs) {
 }
 
 export function observeHomeStorage(dir, { platform = process.platform, statfs = fs.statfsSync, exists = lstatExists } = {}) {
-  const { fstype, magic } = observeType(dir, platform, statfs);
+  const { fstype, magic, inspection_failed } = observeType(dir, platform, statfs);
   let sync_markers;
   try { sync_markers = syncMarkers(dir, exists); }
   catch {
@@ -95,6 +99,9 @@ export function observeHomeStorage(dir, { platform = process.platform, statfs = 
   } else if (sync_markers.length) {
     supported = false;
     reason = `${dir} is inside synced storage (${sync_markers.join('; ')})`;
+  } else if (inspection_failed) {
+    return { path: dir, fstype, sync_markers, supported: 'unknown', inspection_failed: true,
+      reason: `the filesystem holding ${dir} could not be inspected` };
   } else if (fstype === 'unknown') {
     supported = 'unknown';
     reason = `the storage type of ${dir} could not be observed on ${platform}`;

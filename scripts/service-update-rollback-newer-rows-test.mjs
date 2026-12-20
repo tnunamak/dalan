@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { updateService, recoverService, serviceStatus, snapshotMarker } from '../src/service-update.mjs';
+import { updateService, recoverService, serviceStatus, snapshotMarker, configWriterPostimage } from '../src/service-update.mjs';
 import { isServiceHomeEntry } from '../src/service.mjs';
 import { historyState } from '../src/restore-witness.mjs';
 import { migrationEffect } from '../src/service-update-rehearsal.mjs';
@@ -278,8 +278,10 @@ test('recovery at service start moves the install record to the selected release
   const oldReceipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
   fs.unlinkSync(path.join(f.home, 'current')); fs.symlinkSync(path.relative(f.home, candidate), path.join(f.home, 'current'));
   const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
-  fs.writeFileSync(path.join(f.config, 'service-catalog.json'), JSON.stringify({ version: '0.7.0', catalogs }));
-  fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, candidate_integrity: 'sha512-test', snapshot, unitFile, oldUnit: fs.readFileSync(unitFile, 'utf8'), oldCatalogs: catalogs, oldVersion: '0.6.0', oldReceipt, phase: 'switched' }), { mode: 0o600 });
+  const catalogText=JSON.stringify({ version:'0.7.0',catalogs });
+  const config_postimages={[path.join('dot-bridge','service-catalog.json')]:configWriterPostimage(catalogText)};
+  fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, candidate_integrity: 'sha512-test', snapshot, unitFile, oldUnit: fs.readFileSync(unitFile, 'utf8'), oldCatalogs: catalogs, oldVersion: '0.6.0', oldReceipt, phase: 'switched', config_postimages }), { mode: 0o600 });
+  fs.writeFileSync(path.join(f.config,'service-catalog.json'),catalogText,{mode:0o600});
   const db = openDb(f.dbFile); db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"); db.close();
   assert.equal(recoverService({ home: f.home }).outcome, 'rolled_forward');
   const receipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
@@ -412,4 +414,22 @@ test('a saved copy with a live -wal and -shm is rolled back, and reading it leav
   assert.equal(recoverService({ home: f.home }).outcome, 'recovered');
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo), 'the old release is selected again');
   assert.ok(!fs.existsSync(path.join(f.home, 'update-transaction.json')));
+});
+
+
+test('refused rollback leaves a later catalog revision byte-identical', async () => {
+  const bytes='{"fixture":"later catalog revision"}\n';
+  const f=fixture(file=>{
+    const db=openDb(file);
+    try {db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)");}
+    finally {db.close();}
+    fs.writeFileSync(path.join(f.config,'service-catalog.json'),bytes);
+  });
+  await assert.rejects(updateService({home:f.home},f.seams),error=>{
+    assert.match(error.message,/rollback_past_new_commit/);
+    assert.match(error.message,/service-catalog.json/);
+    assert.match(error.message,/dalan service install/);
+    return true;
+  });
+  assert.equal(fs.readFileSync(path.join(f.config,'service-catalog.json'),'utf8'),bytes);
 });

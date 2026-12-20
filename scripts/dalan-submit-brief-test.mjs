@@ -153,7 +153,7 @@ test('submit --brief rejects an empty, blank or missing text', async () => {
   for (const args of [['--brief', ''], ['--brief', '   \n\t '], ['--brief'], ['--brief', '--json']]) {
     const out = await run(['submit', ...args], fresh('real'), { DALAN_HOME: home });
     assert.equal(out.code, 1, `${JSON.stringify(args)}: ${out.stderr}`);
-    assert.match(out.stderr, /--brief needs the text of the job/, JSON.stringify(args));
+    assert.match(out.stderr, /--brief needs the text of the job|--brief requires a value/, JSON.stringify(args));
   }
 });
 

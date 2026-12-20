@@ -241,7 +241,7 @@ try {
     const handlers = new Map(), messages = [];
     let newTurns = 0, saves = 0, taken = 0;
     const agent = { onRequest(name, fn) { handlers.set(name, fn); return this; } };
-    const acp = { methods: { agent: { session: {load:'load',setConfigOption:'config',prompt:'prompt'} },
+    const acp = { RequestError: class RequestError extends Error {}, methods: { agent: { session: {load:'load',setConfigOption:'config',prompt:'prompt'} },
       client: {session:{update:'update'}} } };
     const continuation = bridge.CONTINUE_PROMPT;
     assert.ok(continuation);
@@ -249,7 +249,7 @@ try {
     // The prompt handler calls the module's own completedReplay when it exists; run the real one beside the extracted handlers.
     const replaySource = replayAt >= 0 && replayEnd > replayAt ? ';\n' + source.slice(replayAt, replayEnd) : '';
     runInNewContext('agent' + source.slice(start,end) + replaySource, {
-      agent, acp, AbortController, WORKER:'dot', parsePrompt, CONTINUE_PROMPT: continuation, isContinuation:text=>text.trim().replace(/\s+/g,' ')===continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
+      agent, acp, AbortController, WORKER:'dot', Refusal: class Refusal extends Error {}, refuse:(message,data)=>Object.assign(new Error(message),data), transient:()=>false, cancellationLocator:()=>({read:()=>null}), parsePrompt, CONTINUE_PROMPT: continuation, isContinuation:text=>text.trim().replace(/\s+/g,' ')===continuation, sessionFile:()=>{}, readJsonPrivate:()=>null, cancellationFile:()=>{}, withdrawSavedCancellation:async()=>null,
       touchSession:()=>state, configOptions:()=>[], lockSession:async()=>({release(){}}),
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},
@@ -503,7 +503,7 @@ try {
       const got=adapter.text('agent_message_chunk');
       const exact=`[worker outcome: refused_by_provider]\n${result}`;
       assert.equal(got.slice(0,exact.length),exact);
-      assert.match(got.slice(exact.length),/^\n\nThe worker reported being blocked[\s\S]+The execution provider refused the work\./);
+      assert.match(got.slice(exact.length),/^\n\nThe execution provider refused the work\. Next: [\s\S]+policy refusal does not change/);
     } finally { adapter.kill('SIGKILL'); }
   });
   for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {

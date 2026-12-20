@@ -148,7 +148,19 @@ export async function runHostBudget(options) {
   } catch(error) { if(spawned) error.hostInvoked=true;throw error; }
 }
 
-async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, companionMount = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
+// Every immutable attempt checks its original inputs immediately before the
+// cache lookup. Ordinary runs and owner setup keep their existing semantics.
+export function resolveHostPreparedInputs(dir,{setupCache=null,executionInputSha256=null,verifyDependencyInputs}={},
+  {resolveNode=resolvePreparedNodeModules,resolvePnpm=resolvePreparedPnpm,resolveGo=resolvePreparedGoModules}={}) {
+  if(setupCache!==null)return {dependencies:null,goModules:null,baseLockfileVerified:false};
+  const pinned=executionInputSha256!==null;
+  if(pinned&&verifyDependencyInputs?.(dir)!==true)
+    throw Object.assign(new Error('setup_input_unverified: original dependency inputs were not verified'),{code:'setup_input_unverified'});
+  const dependencies=resolveNode(dir)??resolvePnpm(dir), goModules=resolveGo(dir);
+  return {dependencies,goModules,baseLockfileVerified:pinned&&!!(dependencies||goModules)};
+}
+
+async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, maskPaths = [], sourceExemptions = [], executionInputSha256 = null, verifyDependencyInputs, checkRunId, receiptDir, setupCache = null, setupMaxBytes = null, preparedEnv = null, companionMount = null, toolchain = null, cancelled = () => false, onStarted, onOutputStarted, enabled = readEnv('DALAN_HOST_CHECKS') === '1', now = () => performance.now() }, onSpawned) {
   if (!enabled) throw new Error('host_execution_disabled: set DALAN_HOST_CHECKS=1 to opt in');
   if (process.platform !== 'linux') throw new Error(`host budget backend unavailable on ${process.platform}`);
   budgets = parseHostBudget(budgets);
@@ -172,8 +184,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const receipts=prepareHostReceipts({checkRunId,receiptDir});
   const workingDir=fs.realpathSync(dir);
   // Setup sees the bare base commit: no prepared tree is mounted, and the guest skips the dependency-input checks.
-  const dependencies=setupCache!==null?null:resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);
-  const goModules=setupCache!==null?null:resolvePreparedGoModules(workingDir);
+  const {dependencies,goModules,baseLockfileVerified}=resolveHostPreparedInputs(workingDir,{setupCache,executionInputSha256,verifyDependencyInputs});
   const tools=normalizeToolchain(toolchain);
   const npmMount=resolveGuestNpmMount(process.execPath);
   if (toolchain && Object.hasOwn(toolchain, 'guestNpmMount') && toolchain.guestNpmMount!==npmMount)
@@ -355,5 +366,5 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const bytes = Buffer.concat(phaseResults.map(p => p.bytes)).subarray(0, budgets.output_bytes);
   const notStarted=provesHostNotStarted({spawnError:exit.error,pid,stopped}); // stderr is not trusted for this decision.
   const usage = message?.usage ? { ...partialUsage, ...message.usage } : partialUsage;
-  return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, ...(executionInputSha256?{executionInputSha256:typeof message?.executionInputSha256==='string'&&/^[a-f0-9]{64}$/.test(message.executionInputSha256)?message.executionInputSha256:null}:{}), dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
+  return { ...(busy ? {[busyBeforeStart]:true} : {}), unit, ...(baseLockfileVerified?{baseLockfileVerified:true}:{}), ...(executionInputSha256?{executionInputSha256:typeof message?.executionInputSha256==='string'&&/^[a-f0-9]{64}$/.test(message.executionInputSha256)?message.executionInputSha256:null}:{}), dependencies: dependencies ? {lock_sha256:dependencies.lock_sha256,manifest_sha256:dependencies.manifest_sha256,runtime:dependencies.runtime,...(dependencies.kind?{kind:dependencies.kind,workspace_yaml_sha256:dependencies.workspace_yaml_sha256}:{}),...(dependencies.workspaces?{workspaces:dependencies.workspaces}:{})} : null, go_modules: goModules ? {go_mod_sha256:goModules.go_mod_sha256,go_sum_sha256:goModules.go_sum_sha256,runtime:goModules.runtime} : null, exit: error ? { code: 125 } : message?.exit ?? { code: 125 }, error, budgets, usage, usage_complete: !!message?.usage && !!message?.phases?.length && stopped?.result !== 'timeout' && !stopped?.oom_kill, bytes, phases: phaseResults, stop, notStarted, timedOut: error === 'budget exceeded: wall', cancelled: !!message?.cancelled, truncated: error === 'budget exceeded: output', duration_ms: Math.round(performance.now()-started) };
 }

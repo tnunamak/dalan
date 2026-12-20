@@ -151,7 +151,7 @@
    },
    {
     "name": "progress",
-    "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+    "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut. Send up to 16 note_acks from exact get; malformed list shape rejects the entire call.",
     "inputSchema": {
      "type": "object",
      "properties": {
@@ -167,6 +167,14 @@
       },
       "blocker": {
        "type": "boolean"
+      },
+      "note_acks": {
+       "type": "array",
+       "maxItems": 16,
+       "items": {
+        "type": "object"
+       },
+       "description": "Optional note acknowledgments: note_id, revision_seq, disposition (seen/applied/not_applied), reason_code when not_applied; see ack_results."
       }
      },
      "required": [
@@ -202,6 +210,35 @@
       "note": {
        "type": "string",
        "maxLength": 4096
+      },
+      "end_context": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "end_kind",
+        "detail"
+       ],
+       "properties": {
+        "end_kind": {
+         "type": "string",
+         "enum": [
+          "handed_back",
+          "tool_unavailable"
+         ]
+        },
+        "detail": {
+         "type": "string",
+         "enum": [
+          "run_ending",
+          "no_worker_started",
+          "refused",
+          "checkpoint_partial",
+          "unspecified",
+          "workspace_unavailable",
+          "required_tool_missing"
+         ]
+        }
+       }
       }
      },
      "required": [
@@ -266,7 +303,7 @@
    },
    {
     "name": "finish",
-    "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+    "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut. Send up to 16 note_acks from exact get; malformed list shape rejects the entire call.",
     "inputSchema": {
      "type": "object",
      "properties": {
@@ -292,12 +329,33 @@
        "type": "string",
        "maxLength": 262144
       },
+      "note_acks": {
+       "type": "array",
+       "maxItems": 16,
+       "items": {
+        "type": "object"
+       },
+       "description": "Optional note acknowledgments: note_id, revision_seq, disposition (seen/applied/not_applied), reason_code when not_applied; see ack_results."
+      },
       "artifact_ids": {
        "type": "array",
        "items": {
         "type": "string"
        },
        "maxItems": 8
+      },
+      "failure_type": {
+       "type": "string",
+       "enum": [
+        "worker_blocked",
+        "usage_break",
+        "usage_cap",
+        "provider_refusal",
+        "guardian_denied",
+        "transport_error",
+        "adapter_error"
+       ],
+       "description": "Optional worker-reported failure type for an unsuccessful finish."
       }
      },
      "required": [

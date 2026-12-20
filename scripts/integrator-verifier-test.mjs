@@ -7,13 +7,15 @@ import childProcess, { execFileSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { Store } from '../src/store.mjs';
 import { hostReadiness } from '../src/execution.mjs';
-import { loadSealedResult, runEvidencePlan, verifySealedResult } from '../src/integrator.mjs';
-await import('./require-integrator-host-budget.mjs');
-
 const scratchRoot = path.join(os.homedir(), '.tmp', 'dalan-integrator');
 fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o700 });
 const fixture = fs.mkdtempSync(path.join(scratchRoot, 'verifier-'));
 process.on('exit', () => fs.rmSync(fixture, { recursive: true, force: true }));
+// The workspace artifact directory is fixed when workspace.mjs loads, so name the root before anything imports it.
+process.env.DALAN_WORKSPACE_ROOT = path.join(fixture, 'workspace-root');
+await import('./require-integrator-host-budget.mjs');
+
+const { loadSealedResult, runEvidencePlan, verifySealedResult } = await import('../src/integrator.mjs');
 const repo = path.join(fixture, 'repo');
 fs.mkdirSync(repo);
 const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=integrator test', '-c', 'user.email=integrator@example.invalid', ...args], { encoding: 'utf8' }).trim();
@@ -91,10 +93,13 @@ assert.equal(original.linked_from, null);
 assert.throws(() => store.db.prepare('UPDATE integration_candidates SET target_sha=? WHERE candidate_id=?').run(patchBaseSha, verified.candidate.candidate_id), /immutable/);
 assert.throws(() => store.db.prepare('UPDATE integration_verifications SET status=? WHERE candidate_id=?').run('failed', verified.candidate.candidate_id), /append-only/);
 
-const loadedArtifactPath = path.join(fixture, 'stored-patch.diff');
-fs.writeFileSync(loadedArtifactPath, patch);
-const storedReport = { assignment: sealedResult.assignment, review: false, report: { workspace_evidence: { base_sha: patchBaseSha, patch_artifact: { artifact_id: 'art_test', sha256: digest(patch) } } } };
-const artifactRow = { id: 'art_test', request_id: sealedResult.request_id, kind: 'patch', path: loadedArtifactPath, size: patch.length, sha256: digest(patch), sealed: 1 };
+// Sealed bytes are read only from the workspace artifact directory, under the artifact id.
+const artifactDirectory = path.join(fixture, 'workspace-root', 'artifacts');
+fs.mkdirSync(artifactDirectory, { recursive: true, mode: 0o700 });
+const loadedArtifactPath = path.join(artifactDirectory, 'art_test_patch');
+fs.writeFileSync(loadedArtifactPath, patch, { mode: 0o600 });
+const storedReport = { assignment: sealedResult.assignment, review: false, report: { workspace_evidence: { base_sha: patchBaseSha, patch_artifact: { artifact_id: 'art_test_patch', sha256: digest(patch) } } } };
+const artifactRow = { id: 'art_test_patch', request_id: sealedResult.request_id, kind: 'patch', path: loadedArtifactPath, size: patch.length, sha256: digest(patch), sealed: 1 };
 const availabilityCalls = [];
 let retentionRefusal = null;
 const artifactStore = {
@@ -109,7 +114,7 @@ const { Workspace } = await import('../src/workspace.mjs');
 const artifactReader = Object.create(Workspace.prototype);
 artifactReader.store = artifactStore;
 const wrongArtifactIdRejected = (() => { try { artifactReader.artifact('art_other', sealedResult.request_id); return false; } catch { return true; } })();
-const wrongRequestIdRejected = (() => { try { artifactReader.artifact('art_test', 'req_other'); return false; } catch { return true; } })();
+const wrongRequestIdRejected = (() => { try { artifactReader.artifact('art_test_patch', 'req_other'); return false; } catch { return true; } })();
 assert.deepEqual({ wrongArtifactIdRejected, wrongRequestIdRejected }, { wrongArtifactIdRejected: true, wrongRequestIdRejected: true },
   'the artifact fixture must enforce both artifact ID and request ID binding');
 assert.deepEqual(availabilityCalls,[sealedResult.request_id,'req_other'], 'artifact reads check retention for the exact request before binding lookup');
@@ -121,7 +126,7 @@ assert(availabilityCalls.length>0,'sealed loading must check protocol availabili
 assert(availabilityCalls.every(id=>id===sealedResult.request_id));
 retentionRefusal=new Error('TOMBSTONE');
 try {
-  assert.throws(()=>artifactReader.artifact('art_test',sealedResult.request_id),error=>error===retentionRefusal);
+  assert.throws(()=>artifactReader.artifact('art_test_patch',sealedResult.request_id),error=>error===retentionRefusal);
   await assert.rejects(()=>loadSealedResult(artifactStore,sealedResult.request_id),error=>error===retentionRefusal);
 } finally { retentionRefusal=null; }
 const alteredArtifactBytes=Buffer.from(patch);

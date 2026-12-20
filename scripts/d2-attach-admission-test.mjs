@@ -159,7 +159,7 @@ function verifyReservationContention() {
   } finally { store.db.close(); }
 }
 
-const env={HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
+const env={NODE_OPTIONS:process.env.NODE_OPTIONS,HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
   DALAN_AUTH_MODE:'builtin',DALAN_TEST_OAUTH:'1',DALAN_LEGACY_PROFILE:'1',DALAN_ENABLE_WORKSPACE:'0',DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:secretFile,
   DOT_ACP_WORKER:'dot',DOT_ACP_STATE_DIR:join(home,'sessions'),DOT_ACP_HEARTBEAT_MS:'50'};
 const serverEnv={...env,PATH:process.env.PATH,DALAN_W1_LIVE:'1'};

@@ -35,7 +35,7 @@ test('read-only fallback recovers an exact draft after the local audit append fa
   let forgeCalls=0;
   const opt={grantFile:grant,now:NOW,readOperation:async ()=>op,readPull:()=>{forgeCalls++;return pr;},
     read:()=>({checkRuns:{total_count:1,check_runs:[{head_sha:NEW,name:'unit',status:'completed',conclusion:'success'}]},
-      status:{sha:NEW,statuses:[]}}),readHead:()=>NEW};
+      status:{sha:NEW,total_count:0,statuses:[]}}),readHead:()=>NEW};
   const recover=readJobVerificationWithRecovery;
   const found=await recover(job(),opt);
   assert.equal(found.label,'forge_ci');

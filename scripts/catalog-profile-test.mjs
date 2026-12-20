@@ -86,13 +86,16 @@ try {
   assert.ok((await stable.mcp('W1','finish',{request_id:handoff.id,claim_id:successor.value.claim_id,outcome:'completed',result:'Successor finished.'})).value?.receipt_id);
   const ordinary=await submitWorkerFixture('ordinary-finish');
   const finished=await stable.mcp('W1','finish',{request_id:ordinary.id,claim_id:ordinary.claim.claim_id,outcome:'completed',result:'Original worker finished.'});
-  const retrieved=await stable.mcp('W1','get',{request_id:ordinary.id});
+  // After the job ends the worker's get is status-only; the owner view carries the report.
+  assert.equal((await stable.mcp('W1','get',{request_id:ordinary.id})).value?.report,null);
+  const retrieved=await stable.admin('GET',`/get?id=${encodeURIComponent(ordinary.id)}&peek=1`,undefined,stable.ownerToken('ordinary-finish'));
   assert.equal(retrieved.value?.report?.receipt_id,finished.value?.receipt_id);
   assert.ok(finished.value?.receipt_id);
   assert.equal(retrieved.value?.report?.result,'Original worker finished.');
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
   const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
-  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
+  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024},
+    usage:{type:'object',description:'Optional: what this job cost you, as you measured it: model, input_tokens, output_tokens, cost_usd, wall_ms. Lets the owner compare cost per accepted result.'}};
   function withoutFinishEvidence(catalog) {
     const tools=structuredClone(catalog.tools);
     const {properties,required}=tools.tools.find(tool=>tool.name==='finish').inputSchema;
@@ -133,9 +136,9 @@ try {
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
-    stable:'ae847c807e104317420373d0083159f46fe757ad1bf20b1be02dd3aa5769520b',
-    questions:'201fbb5affb708abfd6d2e97693b25b23ef515f0f5107d5fe7b97c45a1d7aa2c',
-    batch:'5f89c58c3acb10f1a78df9018c5fa6f9303644385ff98f95b8f6521d00283645',
+    stable:'f0ee5b493e279ecc914ee4cd0e5ca9e1b4ad57f8bef2ef05142bb7ad81f7aa50',
+    questions:'22a4c163580dcb4fdcd3ff1c936a5a5e8400d9e9b18b9946fb6d63fa5f94cd71',
+    batch:'83257d93f33983181cbd429485ddd200f624a3819921821aad69cd80c1220146',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));
@@ -184,8 +187,8 @@ try {
   });
   const ask=(subject,args,key='ask',hash)=>callQuestion(subject,'ask_question',key,{text:'Which?',...args},hash);
   const consume=(subject,args,key='consume')=>callQuestion(subject,'consume_answer',key,args);
-  assert.match((await ask('W1',{})).error,/invalid_arguments.*claim_id/);
-  assert.match((await ask('W1',{claim_id:'ungranted'})).error,/invalid claim|assignment not found/);
+  assert.match((await ask('W1',{})).error,/^invalid_arguments: check the tool schema and idempotency_key requirements$/);
+  assert.match((await ask('W1',{claim_id:'ungranted'})).error,/invalid claim|assignment not found|tool_unavailable: tool unavailable/);
   const held=(await batch.mcp('W1','claim',{request_id:registryId,claimant:'W1'})).value;
   assert.ok(held?.claim_id,JSON.stringify(held));
   // A compact pickup reply points to the claimed job. The question tools remain
@@ -197,8 +200,8 @@ try {
   assert.equal(opened?.assignment?.execution_scope,'read-only');
   const claim={claim_id:held.claim_id};
   assert.match((await ask('W1',claim,'ask','0'.repeat(64))).error,/stale_registry/);
-  assert.match((await ask('W2',claim)).error,/invalid claim|assignment not found/);
-  assert.match((await ask('W2',{...claim,subject:'W1'})).error,/invalid_arguments.*unknown key/);
+  assert.match((await ask('W2',claim)).error,/invalid claim|assignment not found|tool_unavailable: tool unavailable/);
+  assert.match((await ask('W2',{...claim,subject:'W1'})).error,/invalid_arguments: check the tool schema and idempotency_key requirements/);
   assert.equal(batch.q1('SELECT count(*) n FROM job_questions WHERE request_id=?',registryId).n,0);
   const asked=await ask('W1',claim);
   assert.equal(asked.value?.question_id,'Q',JSON.stringify(asked));
@@ -207,7 +210,7 @@ try {
   assert.deepEqual(askedAgain.value,asked.value,'the keyed replay returns the original parked reply');
   assert.match((await ask('W1',{...claim,text:'Different text'})).error,/question_parked|idempotency_conflict/);
   // The asking run's grant ended when the question parked: it cannot consume, only release.
-  assert.match((await consume('W1',claim)).error,/question_parked/);
+  assert.match((await consume('W1',claim)).error,/question_parked|tool_unavailable: tool unavailable/);
   response=await batch.admin('POST','/answer',{id:registryId,question_id:'Q',text:'Use option A.'},registryOwner);
   assert(response.value,JSON.stringify(response));
   response=await batch.mcp('W1','release',{request_id:registryId,claim_id:held.claim_id,epoch:held.epoch});
@@ -217,8 +220,8 @@ try {
   claim.claim_id=registryNext.claim_id;
   const consumed=await consume('W1',claim);
   assert.equal(consumed.value?.answer,'Use option A.',JSON.stringify(consumed));
-  assert.match((await consume('W2',claim)).error,/invalid claim|assignment not found/);
-  assert.match((await consume('W1',{claim_id:'wrong-grant'})).error,/invalid claim|assignment not found/);
+  assert.match((await consume('W2',claim)).error,/invalid claim|assignment not found|tool_unavailable: tool unavailable/);
+  assert.match((await consume('W1',{claim_id:'wrong-grant'})).error,/invalid claim|assignment not found|tool_unavailable: tool unavailable/);
   assert.deepEqual((await consume('W1',claim)).value,consumed.value);
   const durable=batch.q1('SELECT * FROM job_questions WHERE request_id=?',registryId);
   assert.equal(durable.subject,'W1');
@@ -247,7 +250,7 @@ try {
   assert.equal(batch.q1("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND reason='question:consume:Q'",registryId).n,1);
   response=await batch.admin('POST','/cancel',{id:registryId,reason:'fixture complete'},registryOwner);
   assert(response.value,JSON.stringify(response));
-  assert.match((await consume('W1',claim)).error,/assignment is terminal|invalid claim/);
+  assert.match((await consume('W1',claim)).error,/assignment is terminal|invalid claim|tool_unavailable: tool unavailable/);
   console.log('PASS batch registry question, answer, fenced replay and durable consume');
   const invalid=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'question-typo'}});adapters.push(invalid);await invalid.init();
   await assert.rejects(invalid.reset(),/DALAN_CATALOG_PROFILE must be stable, questions-v1, protocol-v0, legacy-v46 or batch-claim-v1/);

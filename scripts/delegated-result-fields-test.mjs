@@ -424,7 +424,9 @@ test('exact original obligation holds uncertain stop after stored candidate repl
   try {
     db.exec(`CREATE TABLE reports(receipt_id,request_id,late);
       CREATE TABLE delegated_results(report_id,request_id,fields);
-      CREATE TABLE delegated_result_obligations(report_id,request_id,operation_id,kind,state,receipt,updated_at);`);
+      CREATE TABLE delegated_result_obligations(report_id,request_id,operation_id,kind,state,receipt,updated_at);
+      CREATE TABLE delegated_verification_attempts(report_id,request_id,operation_id UNIQUE,attempt_id UNIQUE,binding,reserved_at);
+      CREATE TABLE delegated_verification_attempt_runs(attempt_id,check_id,run_id UNIQUE,reserved_at,PRIMARY KEY(attempt_id,check_id));`);
     const candidate={...materialized,state:'materialized'};
     const {request_id:requestId,report_id:reportId}=candidate;
     db.prepare('INSERT INTO reports VALUES (?,?,0)').run(reportId,requestId);

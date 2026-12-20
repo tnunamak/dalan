@@ -42,6 +42,18 @@ function finish(id,c,ctx,result=body,outcome='completed',who=subject,worker='dot
 try {
   store=open();
   {
+    const id='native-typed-failure',claim=submit(id),cmd=context(id,'finish-typed',claim.epoch);
+    const viaStore=label=>store.finish(id,claim.claim_id,'failed','Fixture worker failure',body,
+      subject,null,'dot',cmd,null,null,[],[],label);
+    unchanged(id,()=>viaStore('lease_expired'),/invalid_failure_type/);
+    const receipt=viaStore('usage_break');
+    assert.equal(viaStore('usage_break').receipt_id,receipt.receipt_id);
+    unchanged(id,()=>viaStore('usage_cap'),/already_accepted/);
+    assert.equal(store.get(id).failure_type,'usage_break');
+    assert.equal(store.get(id).failure_type_source,'worker_reported_structured');
+    assert.equal(store.get(id).report.failure_type,'usage_break');
+  }
+  {
     const id='strict-patches-rejected',claim=submit(id,'implementation'),cmd=context(id,'finish-once',claim.epoch);
     store.recordPatchAttempt(id,claim.claim_id,'rejected','rejected fixture',subject,'dot');
     const got=finish(id,claim,cmd);

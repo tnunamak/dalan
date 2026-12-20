@@ -1,6 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {workOfferFingerprint} from '../src/owner-capability.mjs';
+import {inspectJournalFile, answerContinuingModel} from '../src/answer-journal.mjs';
+import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {requesterEvidenceOffer} from '../src/requester-evidence-offer.mjs';
 import {Store} from '../src/store.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
@@ -293,4 +299,366 @@ test('a waiting --after row does not gain an implicit continuing-correction rout
   assert.equal(f.store.hasAssignment(candidate),false);
   assert.equal(heldView(f.store.db,candidate),null);
   assert.deepEqual(heldView(f.store.db,waiting),before);
+});
+
+test('a lost model-answer response resumes the exact saved attempt without a second mutation',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-replay-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-answer-job', question='exact:q', text='Choose Cedar';
+  let ownerProof=true, epoch=1, state='parked', committed=null, lost=true, commitOnLost=true;
+  const posts=[];
+  const bridge=(route,{method,payload})=>{
+    if(!ownerProof)throw Object.assign(new Error('owner unavailable'),{owner_access_unavailable:true});
+    if(method==='GET')return {request_id:work,subagent_id:handle,questions:[{question_id:question,epoch}],
+      question_id:question,epoch,state,purpose:'clarification',model_answer_replay:1,...(committed?{model_receipt:committed}:{})};
+    assert.equal(route,'/answer');
+    posts.push(structuredClone(payload));
+    if(!lost||commitOnLost) committed={epoch,answer_digest:payload.authority.answer_digest};
+    if(lost){lost=false;throw Object.assign(new Error('fixture lost reply'),{kind:'transport'});}
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=(answer=text,directory=dir)=>createRequesterWorkRoute({credential:()=>owner,call:bridge,answerReceiptsDir:directory})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text:answer});
+  const first=await dispatch();
+  assert.equal(first.isError,true);
+  const second=await dispatch();
+  assert.equal(posts.length,1,'committed lost reply must be recovered by owner readback');
+  assert.equal(second.structuredContent.confirmed,true);
+  const filenames=fs.readdirSync(path.join(dir,work+'.answers'));
+  assert.equal(filenames.length,1);
+  assert.match(filenames[0],/^\+model\+/);
+  assert.equal(inspectJournalFile(dir,work,filenames[0],{validateLegacy:true}).state,'committed');
+  assert.doesNotMatch(fs.readFileSync(path.join(dir,work+'.answers',filenames[0]),'utf8'),/Choose Cedar/);
+  assert.equal((await dispatch('Choose Birch')).structuredContent.code,'answer_text_mismatch');
+  ownerProof=false;
+  assert.equal((await dispatch()).isError,true,'a saved answer cannot bypass current scope');
+  assert.equal(posts.length,1);
+
+  ownerProof=true;epoch=2;state='parked';committed=null;lost=true;commitOnLost=false;
+  const pending=path.join(dir,'pending');
+  assert.equal((await dispatch(text,pending)).isError,true);
+  const exact=posts.at(-1);
+  assert.equal((await dispatch(text,pending)).structuredContent.answered,true);
+  assert.deepEqual(posts.at(-1),exact,'proved pending may reuse only the saved envelope');
+  assert.ok(exact.command_key);
+  assert.equal(exact.expected_revision,2);
+
+  epoch=3;state='parked';committed=null;lost=true;
+  const stale=path.join(dir,'stale');
+  assert.equal((await dispatch(text,stale)).isError,true);
+  const attempted=posts.length;
+  epoch=4;state='parked';
+  assert.equal((await dispatch(text,stale)).structuredContent.disposition,'stale');
+  assert.equal(posts.length,attempted,'a fresh epoch must not silently receive the old answer');
+});
+
+test('a definitively refused model answer can be revised; ended and answered states settle clearly',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-refused-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-refused-job', question='exact:q';
+  let state='parked', committed=null, refuse=true, legacy=false;
+  const posts=[];
+  const bridge=(route,{method,payload})=>{
+    if(method==='GET'){
+      if(legacy) return {request_id:work,questions:[{question_id:question,epoch:1}]};
+      return {request_id:work,subagent_id:handle,question_id:question,epoch:1,state,
+        purpose:'clarification',model_answer_replay:1,...(committed?{model_receipt:committed}:{})};
+    }
+    posts.push(structuredClone(payload));
+    if(refuse) throw Object.assign(new Error('model_answer_not_opted_in: owner has not opted in'),
+      {kind:'http',http_status:403,code:'model_answer_not_opted_in'});
+    committed={epoch:1,answer_digest:payload.authority.answer_digest};
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=(answer,directory=dir)=>createRequesterWorkRoute({credential:()=>owner,call:bridge,answerReceiptsDir:directory})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text:answer});
+  const savedState=()=>{
+    const file=fs.readdirSync(path.join(dir,work+'.answers')).find(name=>name.startsWith('+model+'));
+    return inspectJournalFile(dir,work,file).state;
+  };
+  assert.equal((await dispatch('Choose Cedar')).isError,true,'definitive refusal surfaces');
+  assert.equal(savedState(),'stale','a definitive refusal settles the saved attempt');
+  refuse=false;
+  const revised=await dispatch('Choose Birch');
+  assert.equal(revised.structuredContent.answered,true,'revised text supersedes the refused journal');
+  assert.equal(posts.at(-1).text,'Choose Birch');
+  assert.equal(savedState(),'committed');
+  // A differing recorded receipt is a conflict, not unknown.
+  committed={epoch:1,answer_digest:'0'.repeat(64)};
+  assert.equal((await dispatch('Choose Birch',path.join(dir,'other'))).structuredContent.code,'answer_conflict');
+  committed=null;
+  for(const ended of ['timed_out','superseded']){
+    state=ended;
+    assert.equal((await dispatch('Choose Cedar',path.join(dir,ended))).structuredContent.disposition,'stale',ended);
+  }
+  for(const answeredState of ['answered','input_ready']){
+    state=answeredState;
+    assert.equal((await dispatch('Choose Cedar',path.join(dir,answeredState))).structuredContent.code,'answer_conflict',answeredState);
+  }
+  state='parked';legacy=true;
+  const legacyReply=await dispatch('Choose Cedar',path.join(dir,'legacy'));
+  assert.equal(legacyReply.structuredContent.code,'answer_replay_unsupported');
+  assert.match(legacyReply.structuredContent.error,/upgrade the bridge/);
+});
+
+test('two different answers cannot replace the same journal while the first post is in flight', async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-race-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-model-race', question='race:q', sent=[];
+  let refuse=true, committed, sawFirst, resume;
+  const firstPosted=new Promise(resolve=>{sawFirst=resolve;});
+  const firstWaits=new Promise(resolve=>{resume=resolve;});
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return {request_id:work,subagent_id:handle,question_id:question,epoch:1,state:'parked',
+      purpose:'clarification',model_answer_replay:1,...(committed?{model_receipt:committed}:{})};
+    if(refuse) throw Object.assign(new Error('model_answer_not_opted_in'),{kind:'http',http_status:403});
+    sent.push(payload.text);
+    if(payload.text==='Cedar'){sawFirst();await firstWaits;}
+    committed={epoch:1,answer_digest:payload.authority.answer_digest};
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=text=>createRequesterWorkRoute({credential:()=>owner,call,answerReceiptsDir:dir})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text});
+  assert.equal((await dispatch('Seed')).isError,true);
+  refuse=false;
+  const first=dispatch('Cedar');
+  let rival;
+  try { await firstPosted; rival=await dispatch('Birch'); }
+  finally { resume(); }
+  assert.equal((await first).structuredContent.answered,true);
+  assert.equal(rival.structuredContent.code,'answer_busy');
+  assert.deepEqual(sent,['Cedar']);
+  // After release the busy rival reaches a definitive outcome, not busy again:
+  // its different text is refused against the recorded answer and nothing reposts.
+  assert.equal((await dispatch('Birch')).structuredContent.code,'answer_text_mismatch','busy rival retry settles after release');
+  assert.deepEqual(sent,['Cedar']);
+  assert.equal((await dispatch('Cedar')).structuredContent.confirmed,true,'retry reads the same answer once the lock releases');
+});
+
+test('same answer digest from an earlier epoch is stale without rewriting the prepared journal',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-old-epoch-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-old-model-epoch', question='epoch:q';
+  let epoch=1, receipt, posts=0;
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return {request_id:work,subagent_id:handle,question_id:question,epoch,state:'parked',
+      purpose:'clarification',model_answer_replay:1,...(receipt?{model_receipt:receipt}:{})};
+    posts++;
+    receipt={epoch:1,answer_digest:payload.authority.answer_digest};
+    throw Object.assign(new Error('lost fixture reply'),{kind:'transport'});
+  };
+  const dispatch=()=>createRequesterWorkRoute({credential:()=>owner,call,answerReceiptsDir:dir})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text:'Cedar'});
+  assert.equal((await dispatch()).isError,true);
+  const directory=path.join(dir,work+'.answers');
+  const file=fs.readdirSync(directory).find(name=>name.startsWith('+model+'));
+  const before=fs.readFileSync(path.join(directory,file),'utf8');
+  epoch=2;
+  assert.equal((await dispatch()).structuredContent.disposition,'stale');
+  assert.equal(fs.readFileSync(path.join(directory,file),'utf8'),before);
+  assert.equal(posts,1);
+});
+
+const sha256=text=>createHash('sha256').update(text,'utf8').digest('hex');
+const modelView=(work,question,extra={})=>({request_id:work,subagent_id:handle,question_id:question,epoch:1,
+  state:'parked',purpose:'clarification',model_answer_replay:1,...extra});
+const answerDispatch=(dir,work,question,call)=>text=>createRequesterWorkRoute(
+  {credential:()=>owner,call,answerReceiptsDir:dir})('dalan_work_answer',
+  {subagent_id:handle,request_id:work,question_id:question,text});
+const savedModelState=(dir,work)=>{
+  const file=fs.readdirSync(path.join(dir,work+'.answers')).find(name=>name.startsWith('+model+'));
+  return inspectJournalFile(dir,work,file).state;
+};
+
+test('killing the lock holder mid-post frees the rival, which then answers exactly once',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-crash-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-model-crash', question='crash:q';
+  let committed, posts=0;
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return modelView(work,question,committed?{model_receipt:committed}:{});
+    posts++; committed={epoch:1,answer_digest:payload.authority.answer_digest};
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=answerDispatch(dir,work,question,call);
+  const script=`
+    const {answerContinuingModel}=await import(process.env.FXL3_JOURNAL);
+    await answerContinuingModel({receiptsDir:process.env.FXL3_DIR,job:process.env.FXL3_JOB,
+      handle:process.env.FXL3_HANDLE,questionId:'crash:q',text:'Cedar',
+      readQuestion:async()=>({request_id:process.env.FXL3_JOB,subagent_id:process.env.FXL3_HANDLE,
+        question_id:'crash:q',epoch:1,state:'parked',purpose:'clarification',model_answer_replay:1}),
+      post:async()=>{process.stdout.write('IN-POST\\n');setInterval(()=>{},1000);await new Promise(()=>{});}});`;
+  const child=spawn(process.execPath,['--input-type=module','-e',script],{env:{...process.env,
+    FXL3_JOURNAL:new URL('../src/answer-journal.mjs',import.meta.url).pathname,
+    FXL3_DIR:dir,FXL3_JOB:work,FXL3_HANDLE:handle},stdio:['ignore','pipe','pipe']});
+  t.after(()=>{try{child.kill('SIGKILL');}catch{}});
+  let stderr=''; child.stderr.on('data',chunk=>{stderr+=chunk;});
+  await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(new Error('holder never reached post: '+stderr)),15_000);
+    child.stdout.on('data',chunk=>{if(String(chunk).includes('IN-POST')){clearTimeout(timer);resolve();}});
+    child.on('exit',()=>{clearTimeout(timer);reject(new Error('holder exited early: '+stderr));});
+  });
+  assert.equal((await dispatch('Cedar')).structuredContent.code,'answer_busy','rival is busy while the holder is in the post');
+  child.kill('SIGKILL');
+  await new Promise(resolve=>child.on('exit',resolve));
+  assert.equal((await dispatch('Cedar')).structuredContent.answered,true,'rival succeeds after the holder is killed');
+  assert.equal(posts,1,'the saved attempt is posted exactly once');
+  assert.equal((await dispatch('Cedar')).structuredContent.confirmed,true);
+  assert.equal(posts,1);
+});
+
+test('the lock is per question and a hung holder releases it at the hold bound',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-per-question-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-per-question';
+  // Two questions that shared one of the old 256 lock stripes.
+  const stripe=question=>sha256(JSON.stringify([work,handle,question])).slice(0,2);
+  const first='stripe:0';
+  let second; for(let i=1;!second;i++) if(stripe(`stripe:${i}`)===stripe(first)) second=`stripe:${i}`;
+  let resume, sawPost;
+  const inPost=new Promise(resolve=>{sawPost=resolve;});
+  const held=new Promise(resolve=>{resume=resolve;});
+  const holder=answerContinuingModel({receiptsDir:dir,job:work,handle,questionId:first,text:'Cedar',
+    readQuestion:async()=>modelView(work,first),
+    post:async()=>{sawPost();await held;return {request_id:work,question_id:first,answered:true};}});
+  await inPost;
+  const rival=await answerContinuingModel({receiptsDir:dir,job:work,handle,questionId:second,text:'Birch',
+    readQuestion:async()=>modelView(work,second),
+    post:async()=>({request_id:work,question_id:second,answered:true})});
+  assert.equal(rival.answered,true,'an unrelated question is not wedged by the holder');
+  resume();
+  assert.equal((await holder).answered,true);
+  // A post that never answers cannot hold its question past the bound.
+  const hung='fixture-hung-holder';
+  await assert.rejects(answerContinuingModel({receiptsDir:dir,job:hung,handle,questionId:'hung:q',text:'Cedar',
+    lockHoldTimeoutMs:50,readQuestion:async()=>modelView(hung,'hung:q'),post:()=>new Promise(()=>{})}),
+    error=>error.code==='answer_state_unknown');
+  const retry=await answerContinuingModel({receiptsDir:dir,job:hung,handle,questionId:'hung:q',text:'Cedar',
+    readQuestion:async()=>modelView(hung,'hung:q'),
+    post:async()=>({request_id:hung,question_id:'hung:q',answered:true})});
+  assert.equal(retry.answered,true,'the question is answerable again after the bound');
+});
+
+test('a lock folder or file restored with the wrong mode is repaired; an unsafe one is explained',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-lock-mode-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-lock-mode', question='mode:q';
+  const call=async (_route,{method})=>method==='GET'?modelView(work,question)
+    :{request_id:work,question_id:question,answered:true};
+  const lockDir=path.join(dir,'.model-answer-locks');
+  fs.mkdirSync(lockDir); fs.chmodSync(lockDir,0o755);
+  const lockFile=path.join(lockDir,`${sha256(JSON.stringify([work,handle,question]))}.sqlite`);
+  fs.writeFileSync(lockFile,''); fs.chmodSync(lockFile,0o644);
+  assert.equal((await answerDispatch(dir,work,question,call)('Cedar')).structuredContent.answered,true,
+    'a 0755 lock folder restored from backup does not wedge answers');
+  assert.equal(fs.lstatSync(lockDir).mode&0o777,0o700);
+  assert.equal(fs.lstatSync(lockFile).mode&0o777,0o600);
+  // A symlinked lock folder is not repaired through the link; the refusal
+  // names the path and the mode to set.
+  const unsafe=path.join(dir,'unsafe');
+  fs.mkdirSync(path.join(dir,'elsewhere'));
+  fs.mkdirSync(unsafe);
+  fs.symlinkSync(path.join(dir,'elsewhere'),path.join(unsafe,'.model-answer-locks'));
+  const refused=await answerDispatch(unsafe,work,question,call)('Cedar');
+  assert.equal(refused.structuredContent.code,'answer_state_unknown');
+  const guidance=[refused.structuredContent.error,...(refused.structuredContent.fix??[])].join(' ');
+  assert.match(guidance,/\.model-answer-locks/);
+  assert.match(guidance,/0700/);
+});
+
+test('a receipt confirming this text at the current epoch settles a mismatched journal',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-receipt-settle-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  // Saved revision differs from the current epoch, receipt epoch matches it.
+  const work='fixture-receipt-revision', question='receipt:q';
+  let epoch=1, receipt, posts=0;
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return modelView(work,question,{epoch,...(receipt?{model_receipt:receipt}:{})});
+    posts++; receipt={epoch,answer_digest:payload.authority.answer_digest};
+    throw Object.assign(new Error('lost fixture reply'),{kind:'transport'});
+  };
+  const dispatch=answerDispatch(dir,work,question,call);
+  assert.equal((await dispatch('Cedar')).isError,true);
+  epoch=2; receipt={epoch:2,answer_digest:sha256('Cedar')};
+  assert.equal((await dispatch('Cedar')).structuredContent.confirmed,true,
+    'receipt epoch matching the current epoch confirms, despite the saved revision');
+  assert.equal(savedModelState(dir,work),'stale','the mismatched entry is settled, not left prepared');
+  assert.equal(posts,1);
+  // Saved text differs from the confirmed digest.
+  const other='fixture-receipt-text';
+  let otherReceipt, otherPosts=0;
+  const otherCall=async (_route,{method,payload})=>{
+    if(method==='GET') return modelView(other,question,otherReceipt?{model_receipt:otherReceipt}:{});
+    otherPosts++;
+    throw Object.assign(new Error('lost fixture reply'),{kind:'transport'});
+  };
+  const otherDispatch=answerDispatch(dir,other,question,otherCall);
+  assert.equal((await otherDispatch('Cedar')).isError,true);
+  otherReceipt={epoch:1,answer_digest:sha256('Birch')};
+  assert.equal((await otherDispatch('Birch')).structuredContent.confirmed,true);
+  assert.equal(savedModelState(dir,other),'stale','the different-text entry is settled, not left prepared');
+  assert.equal(otherPosts,1);
+});
+
+test('a timed-out model answer holds its exact saved envelope until the late durable receipt',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-inflight-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-late-receipt',question='fixture:q',posts=[];
+  let receipt, releaseFirst;
+  const pending=new Promise(resolve=>{releaseFirst=resolve;});
+  const opts={receiptsDir:dir,job:work,handle,questionId:question,
+    readQuestion:async()=>modelView(work,question,receipt?{model_receipt:receipt}:{})};
+  const reply={request_id:work,question_id:question,answered:true};
+  try{
+    await assert.rejects(answerContinuingModel({...opts,text:'Cedar',lockHoldTimeoutMs:50,
+      post:async envelope=>{posts.push(envelope);await pending;
+        receipt={epoch:envelope.expected_revision,answer_digest:envelope.authority.answer_digest};return reply;}}),
+      {code:'answer_state_unknown'});
+    assert.equal(savedModelState(dir,work),'prepared');
+    const savedDir=path.join(dir,work+'.answers'), savedName=fs.readdirSync(savedDir).find(name=>name.startsWith('+model+'));
+    const journal=()=>fs.readFileSync(path.join(savedDir,savedName),'utf8'), original=journal();
+    const rejectTransport=async envelope=>{posts.push(envelope);throw Object.assign(new Error('fixture dropped reply'),{kind:'transport'});};
+    const different=await answerContinuingModel({...opts,text:'Birch',post:rejectTransport}).catch(e=>e);
+    assert.equal(posts.length,1,'no second POST with a differing digest while the first is possible');
+    assert.equal(different.code,'answer_state_unknown');
+    assert.match(different.message,/same text|original text/);
+    assert.equal(journal(),original,'different input cannot replace the prepared journal');
+    await assert.rejects(answerContinuingModel({...opts,text:'Cedar',post:rejectTransport}),{kind:'transport'});
+    assert.deepEqual(posts[1],posts[0],'same-text retry reuses the full exact envelope and idempotency key');
+    assert.equal(journal(),original);
+    releaseFirst(); await pending;
+    const readOnly={...opts,post:()=>assert.fail('a durable receipt must not repost')};
+    assert.deepEqual(await answerContinuingModel({...readOnly,text:'Cedar'}),{...reply,confirmed:true});
+    assert.equal(savedModelState(dir,work),'committed');
+    await assert.rejects(answerContinuingModel({...readOnly,text:'Birch'}),{code:'answer_text_mismatch'});
+    assert.equal(posts.length,2);
+  }finally{releaseFirst();}
+});
+
+test('a refusal of the same-key retry cannot retire the possible first model answer',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-retry-refused-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-retry-refusal',question='fixture:q',sent=[];
+  let releaseFirst,receipt;
+  const pending=new Promise(resolve=>{releaseFirst=resolve;});
+  const opts={receiptsDir:dir,job:work,handle,questionId:question,text:'Cedar',
+    readQuestion:async()=>modelView(work,question,receipt?{model_receipt:receipt}:{})};
+  const reply={request_id:work,question_id:question,answered:true};
+  try{
+    await assert.rejects(answerContinuingModel({...opts,lockHoldTimeoutMs:50,post:async envelope=>{
+      sent.push(envelope);await pending;receipt={epoch:1,answer_digest:envelope.authority.answer_digest};return reply;
+    }}),{code:'answer_state_unknown'});
+    await assert.rejects(answerContinuingModel({...opts,post:async envelope=>{
+      sent.push(envelope);
+      throw Object.assign(new Error('model_answer_not_opted_in: fixture denied this replay'),
+        {kind:'http',code:'model_answer_not_opted_in'});
+    }}),{code:'model_answer_not_opted_in'});
+    assert.deepEqual(sent[1],sent[0]);
+    assert.equal(savedModelState(dir,work),'prepared','the other request could still have committed');
+    await assert.rejects(answerContinuingModel({...opts,text:'Birch',post:()=>assert.fail('different text must not post')}),
+      {code:'answer_state_unknown'});
+    releaseFirst(); await pending;
+    assert.deepEqual(await answerContinuingModel({...opts,post:()=>assert.fail('readback must not post')}),{...reply,confirmed:true});
+    assert.equal(savedModelState(dir,work),'committed');
+  }finally{releaseFirst();}
 });

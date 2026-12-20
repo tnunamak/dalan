@@ -6,10 +6,10 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {Store} from '../src/store.mjs';
-import {prepare,journalPath} from '../src/answer-journal.mjs';
+import {answerContinuingModel,prepare,journalPath} from '../src/answer-journal.mjs';
 import {assertJournalAllowed,pruneExpiredAnswerJournals,sweepAnswerJournalRetention} from '../src/answer-journal-retention.mjs';
 
-const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'answer-retention-'));
+const root=fs.realpathSync(fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'answer-retention-')));
 let now=1800000000000;
 const store=new Store(path.join(root,'state.sqlite'),{now:()=>now});
 // The receipts folder sits beside a database that already exists; created first it would look like a lost database.
@@ -32,6 +32,11 @@ try {
   await save(live);await save(expired,'Q.:one');
   const expiredLong=await save(expired,longQuestion);
   assert.match(path.basename(expiredLong.file),/^~[a-f0-9]{64}\.json$/u);
+  const handle='sg_'+'m'.repeat(26), modelQuestion='model-fixture';
+  await answerContinuingModel({receiptsDir,job:expired,handle,questionId:modelQuestion,text:'synthetic model answer',
+    readQuestion:async()=>({request_id:expired,subagent_id:handle,question_id:modelQuestion,epoch:1,model_answer_replay:1,state:'parked',purpose:'clarification'}),
+    post:async()=>({request_id:expired,question_id:modelQuestion,answered:true})});
+  assert.ok(fs.readdirSync(path.join(receiptsDir,expired+'.answers')).some(n=>n.startsWith('+model+')));
   const outside=path.join(root,'outside');fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside,'Q.json'),'outside sentinel');
   fs.symlinkSync(outside,path.join(receiptsDir,linked+'.answers'),'dir');
@@ -112,6 +117,7 @@ import http from 'node:http';
 import {EventEmitter} from 'node:events';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { withAnswerReceipt } from ${JSON.stringify(new URL('../src/answer-owner-receipt.mjs',import.meta.url).href)};
 http.request=(options,callback)=>{
   const req=new EventEmitter();
   req.setTimeout=()=>req;
@@ -137,7 +143,7 @@ http.request=(options,callback)=>{
       assert.equal(saved.text,body.text);
       assert.equal(saved.key,body.command_key);
       assert.equal(saved.expected_revision,body.expected_revision);
-      value={answered:true};
+      value=withAnswerReceipt({request_id:body.id,question_id:body.question_id,answered:true},body);
     }else throw new Error('unexpected fake bridge route '+options.method+' '+options.path);
     const res=new EventEmitter();res.statusCode=status;callback(res);
     res.emit('data',JSON.stringify(value));res.emit('end');
