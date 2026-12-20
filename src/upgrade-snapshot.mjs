@@ -120,24 +120,49 @@ function publishSnapshot(dest,io,produce,verify=null) {
 
 // Encrypt the private source into a private sibling, then publish a complete
 // copy at the requested name. The v1 header and frame encoding are unchanged.
-export function sealFile(plainFile,destFile,key,meta,{io=fs}={}) {
+export function sealFile(plainFile,destFile,key,meta,{io=fs,noFollow=false,expected=null}={}) {
+  return sealSnapshot(destFile,key,meta,io,consume=>{
+    const input=io.openSync(plainFile,noFollow?fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK:'r');
+    let primary;
+    try {
+      const before=io.fstatSync(input),size=before.size;
+      if(!before.isFile()||(noFollow&&before.nlink!==1))throw snapshotIOError();
+      consume(size,(buffer,length,position)=>{
+        const read=io.readSync(input,buffer,0,length,position);
+        if(read===0&&position<size)throw new Error(`sealFile: ${plainFile} shrank during the read (ended before ${size} bytes, at ${position}); the sealed copy was not finished.`);
+        return read;
+      });
+      const after=io.fstatSync(input);
+      if(!sameSnapshot(before,after))
+        throw new Error(`sealFile: ${plainFile} changed during the read (size ${before.size} to ${after.size}); the sealed copy was not finished.`);
+    } catch(error) {primary=error;throw error;}
+    finally {try {io.closeSync(input);} catch(error) {if(!primary)throw error;}}
+  },expected);
+}
+
+// Small manifests stay in memory: the custody volume never holds a plaintext manifest.
+export function sealSnapshotBytes(bytes,destFile,key,meta,{io=fs}={}) {
+  if(!Buffer.isBuffer(bytes))throw new TypeError('snapshot input must be bytes');
+  return sealSnapshot(destFile,key,meta,io,consume=>{
+    consume(bytes.length,(buffer,length,position)=>bytes.copy(buffer,0,position,position+length));
+  });
+}
+
+function sealSnapshot(destFile,key,meta,io,source,expected=null) {
   const prefix=randomBytes(8);
   const raw=Buffer.from(JSON.stringify({...meta,v:1,key_id:keyId(key),chunk:CHUNK,nonce_prefix:prefix.toString('base64')}));
   const headerHash=createHash('sha256').update(raw).digest();
   return publishSnapshot(destFile,io,write=>{
-    const input=io.openSync(plainFile,'r');
-    let primary;
-    try {
-      const before=io.fstatSync(input),size=before.size,front=Buffer.alloc(4);
-      front.writeUInt32BE(raw.length);
-      write(Buffer.concat([MAGIC,front,raw]));
+    const front=Buffer.alloc(4);
+    front.writeUInt32BE(raw.length);
+    write(Buffer.concat([MAGIC,front,raw]));
+    source((size,read)=>{
       const buffer=Buffer.alloc(CHUNK);
       let position=0,counter=0;
       do {
-        const length=io.readSync(input,buffer,0,Math.min(CHUNK,size-position),position);
-        if(!Number.isSafeInteger(length)||length<0||length>Math.min(CHUNK,size-position))throw snapshotIOError();
-        if(length===0&&position<size)
-          throw new Error(`sealFile: ${plainFile} shrank during the read (ended before ${size} bytes, at ${position}); the sealed copy was not finished.`);
+        const want=Math.min(CHUNK,size-position);
+        const length=read(buffer,want,position);
+        if(!Number.isSafeInteger(length)||length<0||length>want||(length===0&&position<size))throw snapshotIOError();
         position+=length;
         const final=position>=size;
         const cipher=createCipheriv('aes-256-gcm',key,ivOf(prefix,counter));
@@ -148,15 +173,8 @@ export function sealFile(plainFile,destFile,key,meta,{io=fs}={}) {
         counter+=1;
         if(final)break;
       } while(true);
-      const after=io.fstatSync(input);
-      if(!sameSnapshot(before,after))
-        throw new Error(`sealFile: ${plainFile} changed during the read (size ${before.size} to ${after.size}); the sealed copy was not finished.`);
-    } catch(error) {primary=error;throw error;}
-    finally {
-      // A failed close of the source fails an otherwise good seal, but never hides the failure that stopped it.
-      try {io.closeSync(input);} catch(error) {if(!primary)throw error;}
-    }
-  },stage=>verifySealedFile(stage,key,{io}));
+    });
+  },stage=>verifySealedFile(stage,key,{io,expected}));
 }
 
 // The same v1 authenticated reader serves normal opens and no-output integrity
@@ -199,12 +217,27 @@ function readAuthenticatedSnapshot(file,key,io,consume,noFollow) {
     return header;
   } finally {io.closeSync(input);}
 }
-export function verifySealedFile(file,key,{io=fs}={}) {
-  return readAuthenticatedSnapshot(file,key,io,()=>{},true);
+export function verifySealedFile(file,key,{io=fs,expected=null}={}) {
+  if(expected===null)return readAuthenticatedSnapshot(file,key,io,()=>{},true);
+  const h=createHash('sha256');let size=0;
+  const header=readAuthenticatedSnapshot(file,key,io,bytes=>{h.update(bytes);size+=bytes.length;},true);
+  if(size!==expected.size||h.digest('hex')!==expected.sha256)throw snapshotIOError();
+  return header;
 }
 
 // The authenticated plaintext is written completely to an exclusive sibling;
 // nothing reaches the requested name until all chunks and final size verify.
-export function openSealed(file,key,outFile,{io=fs}={}) {
-  return publishSnapshot(outFile,io,write=>readAuthenticatedSnapshot(file,key,io,write,false));
+export function openSealed(file,key,outFile,{io=fs,noFollow=false}={}) {
+  return publishSnapshot(outFile,io,write=>readAuthenticatedSnapshot(file,key,io,write,noFollow));
+}
+
+export function readSnapshotBytes(file,key,maxBytes,{io=fs}={}) {
+  let size=0;
+  const parts=[];
+  const header=readAuthenticatedSnapshot(file,key,io,part=>{
+    size+=part.length;
+    if(size>maxBytes)throw snapshotIOError();
+    parts.push(part);
+  },true);
+  return {header,bytes:Buffer.concat(parts,size)};
 }

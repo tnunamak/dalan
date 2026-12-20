@@ -4,6 +4,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+- Added private recovery-set capture and isolated readback primitives for a future managed update. No service switch or new upgrade path is enabled.
 - Backup and restore now ask you to retry if an update is already using the same service. A managed schema change still requires verified recovery and a qualified host; no new upgrade path is enabled.
 
 ## 0.9.94
