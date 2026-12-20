@@ -2,12 +2,13 @@
 // enrollment, production caller, recovery receipt, or upgrade authority.
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { assertHeldUpdateLock } from './service-update-lock.mjs';
 import { MANAGED_SCHEMA_FENCE } from './managed-schema-fence.mjs';
 import { openSealed, readSnapshotBytes, sealFile, sealSnapshotBytes, snapshotKey, verifySealedFile } from './upgrade-snapshot.mjs';
 import { observeHomeStorage } from './home-storage.mjs';
+import { loadKeys, parseAsConfig } from './as-files.mjs';
 
 const MAX_MANIFEST=16*1024*1024;
 const NAME=/^[a-zA-Z0-9_.-]{1,255}$/u;
@@ -16,8 +17,19 @@ const DIGEST=/^[a-f0-9]{64}$/u;
 const DB=new Set(['data/bridge.db','data/delivery-acks.db','data/notify-sent.db','config/as.sqlite','config/workers-audit-checkpoint.sqlite']);
 const ROOTS=['config','data','state','artifacts'];
 const DIRS=new Set([...ROOTS,'data/bridge.db.secrets','data/receipts','data/artifact-index']);
-const CONFIG=new Set(('env operator.key workers.json workers-repos.json workers-audit.jsonl workers-audit-checkpoint.sqlite limits.json alerts.env oauth.env as.json as-jwks.json as-cookie-keys.json as-storage.key as.sqlite checks.json lent-exec.json materialize.json publisher.json route-reference.json service-catalog.json service-install.json service-migration.json steward.json').split(' '));
-const REQUIRED=['data/bridge.db','data/bridge.db.secrets/storage.key','config/operator.key','config/as.sqlite','config/as.json','config/as-jwks.json','config/as-cookie-keys.json','config/as-storage.key'];
+// Closed normalized profile. Do not copy executable service config, connection
+// rosters, external OAuth, alert routing, worker runners or install metadata.
+// Later profiles must explicitly validate their own location/identity schemas.
+const CONFIG=new Set('env operator.key workers-audit.jsonl workers-audit-checkpoint.sqlite as.json as-jwks.json as-cookie-keys.json as-storage.key as.sqlite'.split(' '));
+const REQUIRED=['data/bridge.db','data/delivery-acks.db','data/notify-sent.db','data/bridge.db.secrets/storage.key',
+  'config/operator.key','config/as.sqlite','config/as.json','config/as-jwks.json','config/as-cookie-keys.json','config/as-storage.key',
+  'config/workers-audit-checkpoint.sqlite','config/workers-audit.jsonl','state/requests.jsonl'];
+const REQUIRED_DIRS=[...ROOTS,'data/receipts','data/artifact-index'];
+const LOCALLY_SAFE_ENV=new Map([
+  ['LANG',/^(?:C|POSIX|[a-z]{2,3}(?:_[A-Z]{2})?)(?:\.UTF-8)?$/u],
+  ['LC_ALL',/^(?:C|POSIX|[a-z]{2,3}(?:_[A-Z]{2})?)(?:\.UTF-8)?$/u],
+  ['TZ',/^UTC$/u], // Other values can be timezone-file locations.
+]);
 const SAFE={ recovery_set_invalid:'The recovery set or its normalized generation could not be verified.',
   recovery_set_stale:'The recovery set does not match the current fenced capture.',
   recovery_set_key:'The separately held owner recovery key is missing or does not open this set.',
@@ -37,13 +49,40 @@ const inside=(outer,inner)=>outer===inner||inner.startsWith(outer+path.sep);
 const validName=s=>NAME.test(s)&&s!=='.'&&s!=='..';
 const compare=(a,b)=>a<b?-1:a>b?1:0;
 
+const identity=st=>st&&st.isDirectory()&&st.ino>0n?String(st.dev)+':'+String(st.ino):null;
+const validIdentity=s=>typeof s==='string'&&/^\d+:[1-9]\d*$/u.test(s);
+function ancestry(dir) {
+  const result=[];
+  for(let at=dir;;at=path.dirname(at)){
+    const id=identity(stat(at));
+    if(!id||result.includes(id))throw fail('recovery_set_roots');
+    result.push(id);
+    if(path.dirname(at)===at)return result;
+  }
+}
+const unescapeMount=s=>s.replace(/\\([0-7]{3})/gu,(_,oct)=>String.fromCharCode(Number.parseInt(oct,8)));
+function rejectSubtreeMounts(paths) {
+  // A bind of an interior directory hides its original ancestors from lstat.
+  // Unsupported subtree mounts (including bind aliases and subvolumes) refuse.
+  if(process.platform!=='linux')throw fail('recovery_set_roots');
+  for(const line of fs.readFileSync('/proc/self/mountinfo','utf8').trim().split('\n')){
+    const fields=line.split(' ');
+    if(fields.length<10||!fields.includes('-'))throw fail('recovery_set_roots');
+    const [root,where]=fields.slice(3,5).map(unescapeMount);
+    if(root!=='/'&&where!=='/'&&paths.some(dir=>inside(where,dir)||inside(dir,where)))throw fail('recovery_set_roots');
+  }
+}
 function roots(...values) {
   for(const dir of values) {
     if(typeof dir!=='string'||!path.isAbsolute(dir)||path.resolve(dir)!==dir||
         fs.realpathSync(dir)!==dir||!privateDir(stat(dir))||observeHomeStorage(dir).supported!==true)throw fail('recovery_set_roots');
   }
+  rejectSubtreeMounts(values);
+  const chain=values.map(ancestry);
   for(let i=0;i<values.length;i++)for(let j=i+1;j<values.length;j++)
-    if(inside(values[i],values[j])||inside(values[j],values[i]))throw fail('recovery_set_roots');
+    if(inside(values[i],values[j])||inside(values[j],values[i])||
+       chain[i].includes(chain[j][0])||chain[j].includes(chain[i][0]))throw fail('recovery_set_roots');
+  return chain;
 }
 function readPinned(file,take) {
   const before=stat(file);
@@ -70,12 +109,71 @@ function ownerKey(keyFile,dirs) {
     if(typeof keyFile!=='string'||!path.isAbsolute(keyFile)||path.resolve(keyFile)!==keyFile||
        dirs.some(dir=>inside(dir,keyFile)))throw fail('recovery_set_key');
     const parent=path.dirname(keyFile);
-    if(fs.realpathSync(parent)!==parent||!privateDir(stat(parent)))throw fail('recovery_set_key');
+    if(fs.realpathSync(parent)!==parent||!privateDir(stat(parent))||observeHomeStorage(parent).supported!==true)throw fail('recovery_set_key');
+    rejectSubtreeMounts([parent]);
+    const keyAncestry=ancestry(parent);
+    if(dirs.some(dir=>keyAncestry.includes(ancestry(dir)[0])))throw fail('recovery_set_key');
     key=small(keyFile,32);
     if(key.length!==32)throw fail('recovery_set_key');
-    return snapshotKey(key);
+    const derived=snapshotKey(key);
+    const raw=key;key=null;
+    return {raw,derived};
   } catch { throw fail('recovery_set_key'); }
   finally {key?.fill(0);}
+}
+function equalSecret(raw, candidate) {
+  try {return candidate.length===raw.length&&timingSafeEqual(raw,candidate);}
+  finally {candidate.fill(0);}
+}
+function jsonSmall(file) {
+  return JSON.parse(small(file,1024*1024).toString('utf8'));
+}
+function schemaObject(value,known) {
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!known.includes(k)))
+    throw fail('recovery_set_roots');
+}
+function separateSecrets(dir,raw) {
+  for(const file of ['data/bridge.db.secrets/storage.key','config/as-storage.key']){
+    const b=small(path.join(dir,file),32);
+    const length=b.length;
+    if(equalSecret(raw,b))throw fail('recovery_set_key');
+    if(length!==32)throw fail('recovery_set_invalid');
+  }
+  const operator=small(path.join(dir,'config/operator.key'),128);
+  let hex;
+  try {
+    if(equalSecret(raw,Buffer.from(operator)))throw fail('recovery_set_key');
+    hex=operator.toString('utf8').trim();
+    if(!/^[a-fA-F0-9]{64}$/u.test(hex))throw fail('recovery_set_invalid');
+    if(equalSecret(raw,Buffer.from(hex,'hex')))throw fail('recovery_set_key');
+  } finally {operator.fill(0);}
+  // Siblings: retained AS cookie and private signing material. Only canonical
+  // containers are accepted. The decoder never reports values or key IDs.
+  const cookie=jsonSmall(path.join(dir,'config/as-cookie-keys.json'));
+  schemaObject(cookie,['keys']);
+  const jwks=jsonSmall(path.join(dir,'config/as-jwks.json'));
+  schemaObject(jwks,['signing_kid','retired','keys']);
+  if(!Array.isArray(cookie.keys)||!cookie.keys.length||!Array.isArray(jwks.keys)||!jwks.keys.length||
+     typeof jwks.signing_kid!=='string'||!jwks.keys.some(x=>x?.kid===jwks.signing_kid))throw fail('recovery_set_invalid');
+  for(const item of cookie.keys){
+    schemaObject(item,['key','retired_at']);
+    if(typeof item.key!=='string'||!/^[A-Za-z0-9_-]{43}$/u.test(item.key)||
+       (item.retired_at!==undefined&&item.retired_at!==null&&!Number.isSafeInteger(item.retired_at)))throw fail('recovery_set_invalid');
+    if(equalSecret(raw,Buffer.from(item.key,'base64url')))throw fail('recovery_set_key');
+  }
+  for(const item of jwks.keys){
+    schemaObject(item,['kty','crv','x','y','d','use','alg','kid','key_ops','ext']);
+    if(item.kty!=='EC'||item.crv!=='P-256'||typeof item.d!=='string'||!/^[A-Za-z0-9_-]{43}$/u.test(item.d))throw fail('recovery_set_invalid');
+    if(equalSecret(raw,Buffer.from(item.d,'base64url')))throw fail('recovery_set_key');
+  }
+  if(jwks.retired!==undefined){
+    if(!jwks.retired||typeof jwks.retired!=='object'||Array.isArray(jwks.retired))throw fail('recovery_set_invalid');
+    for(const [kid,when] of Object.entries(jwks.retired))
+      if(!jwks.keys.some(x=>x.kid===kid)||(when!==null&&!Number.isSafeInteger(when)))throw fail('recovery_set_invalid');
+  }
+  // Existing built-in key parser verifies that the retained signing keys work.
+  // It has no network, registration, or service lifecycle work.
+  try {loadKeys(path.join(dir,'config'));} catch {throw fail('recovery_set_invalid');}
 }
 function fence(home,lock,phase) {
   assertHeldUpdateLock(home,lock);
@@ -140,7 +238,7 @@ function inventory(dir,{allowShm=false}={}) {
   return members;
 }
 function required(entries) {
-  for(const d of ROOTS)if(!entries.some(e=>e.path===d&&e.type==='dir'))throw fail('recovery_set_invalid');
+  for(const d of REQUIRED_DIRS)if(!entries.some(e=>e.path===d&&e.type==='dir'))throw fail('recovery_set_invalid');
   for(const p of REQUIRED)if(!entries.some(e=>e.path===p&&e.type==='file'))throw fail('recovery_set_invalid');
   const map=new Map(entries.map(e=>[e.path,e]));
   for(const e of entries) {
@@ -151,16 +249,26 @@ function required(entries) {
 function checkOverrides(dir) {
   const e=path.join(dir,'config','env');
   if(stat(e)){
-    const payload=small(e,1024*1024).toString('utf8');
+    const payload=small(e,1024*1024).toString('utf8'),seen=new Set();
     for(const line of payload.split(/\r?\n/u)) {
       if(!line.trim()||line.trimStart().startsWith('#'))continue;
-      const kv=/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/u.exec(line);
-      if(!kv||/^(?:DALAN|DOT_BRIDGE)_(?:.*(?:ISSUER|ARTIFACT|DATABASE|WORKSPACE|CONFIG|WITNESS|RECEIPT)|DB(?:_|$))/u.test(kv[1]))throw fail('recovery_set_roots');
+      const kv=/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*([A-Za-z0-9_.-]+)\s*$/u.exec(line);
+      if(!kv||seen.has(kv[1])||!LOCALLY_SAFE_ENV.get(kv[1])?.test(kv[2]))throw fail('recovery_set_roots');
+      seen.add(kv[1]);
     }
   }
+  const as=jsonSmall(path.join(dir,'config','as.json'));
+  schemaObject(as,['version','public_url','callbacks','limits']);
+  let cfg;
+  try {cfg=parseAsConfig(as,{loopback:true,allowLoopback:false,stored:false});}
+  catch {throw fail('recovery_set_roots');}
+  // The historical data is validated, never started. This profile does not
+  // accept any external issuer origin or callback route even as configuration.
+  if(!['127.0.0.1','localhost','[::1]'].includes(new URL(cfg.public_url).hostname)||cfg.callbacks.length)
+    throw fail('recovery_set_roots');
 }
-function manifest(f,source,entries) {
-  const result={v:1,id:f.id,oldGeneration:f.oldGeneration,captureSequence:f.sequence,artifactOrigin:source,entries};
+function manifest(f,source,sourceAncestry,entries) {
+  const result={v:2,id:f.id,oldGeneration:f.oldGeneration,captureSequence:f.sequence,artifactOrigin:source,sourceAncestry,entries};
   if(Buffer.byteLength(JSON.stringify(result))>MAX_MANIFEST)throw fail('recovery_set_invalid');
   return result;
 }
@@ -176,9 +284,11 @@ function checkedBundle(dir,key,f) {
   const {bytes,header}=readSnapshotBytes(file,key,MAX_MANIFEST);
   if(header.kind!=='managed-recovery-manifest')throw fail('recovery_set_invalid');
   const m=JSON.parse(bytes.toString('utf8'));
-  if(m.v!==1||m.id!==f.id||m.oldGeneration!==f.oldGeneration||!Number.isSafeInteger(m.captureSequence)||
+  if(m.v!==2||m.id!==f.id||m.oldGeneration!==f.oldGeneration||!Number.isSafeInteger(m.captureSequence)||
      m.captureSequence<1||m.captureSequence>f.sequence||typeof m.artifactOrigin!=='string'||
-     !path.isAbsolute(m.artifactOrigin)||path.resolve(m.artifactOrigin)!==m.artifactOrigin)throw fail('recovery_set_stale');
+     !path.isAbsolute(m.artifactOrigin)||path.resolve(m.artifactOrigin)!==m.artifactOrigin||
+     !Array.isArray(m.sourceAncestry)||m.sourceAncestry.length<2||m.sourceAncestry.length>128||
+     !m.sourceAncestry.every(validIdentity))throw fail('recovery_set_stale');
   if(!Array.isArray(m.entries)||m.entries.length>50_000||JSON.stringify(m)!==bytes.toString('utf8'))throw fail('recovery_set_invalid');
   const expected=['manifest.sealed'];let prior='';
   for(const [i,e] of m.entries.entries()) {
@@ -224,7 +334,7 @@ function syncDir(dir) {
   const fd=fs.openSync(dir,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
   try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
 }
-function publish(parent,name,work) {
+function publish(parent,name,work,validate) {
   const target=path.join(parent,name);
   const stage=fs.mkdtempSync(path.join(parent,'.recovery-stage-'));
   let moved=false;
@@ -232,11 +342,19 @@ function publish(parent,name,work) {
     if(!privateDir(stat(stage))||stat(stage).dev!==stat(parent).dev)throw fail('recovery_set_roots');
     const value=work(stage);
     syncDir(stage);
+    const expected=identity(stat(stage)),parentId=identity(stat(parent));
+    if(!expected||!parentId)throw fail('recovery_set_roots');
+    validate();
     if(stat(target))throw fail('recovery_set_stale');
     fs.renameSync(stage,target);
     moved=true;
-    try {syncDir(parent);}
-    catch {throw fail('recovery_set_publish');}
+    try {
+      const readback=stat(target);
+      if(!privateDir(readback)||identity(readback)!==expected||identity(stat(parent))!==parentId)throw fail('recovery_set_publish');
+      syncDir(parent);
+      validate();
+      if(identity(stat(target))!==expected||identity(stat(parent))!==parentId)throw fail('recovery_set_publish');
+    } catch {throw fail('recovery_set_publish');}
     return value;
   } finally {
     if(!moved)try {fs.rmSync(stage,{force:true,recursive:true});} catch { /* retain private residue */ }
@@ -244,11 +362,13 @@ function publish(parent,name,work) {
 }
 function keyAndState(options,phase) {
   const {home,lock,custody,ownerKeyFile}=options;
-  roots(home,custody,...(phase==='seal'?[options.source]:[options.restoreParent]));
-  return {f:fence(home,lock,phase),key:ownerKey(ownerKeyFile,[home,custody,options.source,options.restoreParent].filter(Boolean))};
+  const rootPaths=[home,custody,phase==='seal'?options.source:options.restoreParent];
+  const chains=roots(...rootPaths);
+  return {f:fence(home,lock,phase),keys:ownerKey(ownerKeyFile,rootPaths),rootPaths,chains};
 }
-function stableFence(options,before,phase) {
-  if(JSON.stringify(fence(options.home,options.lock,phase))!==JSON.stringify(before))throw fail('recovery_set_stale');
+function stableFence(options,state,phase) {
+  if(!sameInventory(fence(options.home,options.lock,phase),state.f)||
+     !sameInventory(roots(...state.rootPaths),state.chains))throw fail('recovery_set_stale');
 }
 function errorFor(error) {
   if(error?.code==='owner_key_required')return fail('recovery_set_key');
@@ -259,42 +379,91 @@ function errorFor(error) {
   return fail('recovery_set_invalid');
 }
 function sameInventory(a,b) {return JSON.stringify(a)===JSON.stringify(b);}
+function syncPrivate(file) { readPinned(file,fd=>fs.fsyncSync(fd)); }
 function checkPayload(header,i) {
   if(header.kind!=='managed-recovery-entry'||header.index!==i)throw fail('recovery_set_invalid');
 }
 export function sealManagedRecoverySet(options) {
-  let key;
+  let key,raw;
   try {
     const {source,custody}=options;
-    const state=keyAndState(options,'seal');key=state.key;
-    const {f}=state,bundle=path.join(custody,f.id),origin=path.join(source,'artifacts');
-    checkOverrides(source);
+    const state=keyAndState(options,'seal');({raw,derived:key}=state.keys);
+    const {f}=state,bundle=path.join(custody,f.id),origin=path.join(source,'artifacts'),sourceChain=state.chains[2];
     const entries=inventory(source,{allowShm:true});
+    checkOverrides(source);
+    separateSecrets(source,raw);
+    const recheck=()=>stableFence(options,state,'seal');
     if(stat(bundle)){
       const {m,manifestDigest}=checkedBundle(bundle,key,f);
-      if(m.artifactOrigin!==origin||!sameInventory(m.entries,entries))throw fail('recovery_set_stale');
-      for(const [i,e] of m.entries.entries())if(e.type==='file')checkPayload(verifySealedFile(archived(bundle,i),key,{expected:e}),i);
-      stableFence(options,f,'seal');
+      if(m.artifactOrigin!==origin||!sameInventory(m.sourceAncestry,sourceChain)||!sameInventory(m.entries,entries))throw fail('recovery_set_stale');
+      for(const [i,e] of m.entries.entries())if(e.type==='file'){
+        const file=archived(bundle,i);
+        checkPayload(verifySealedFile(file,key,{expected:e}),i);syncPrivate(file);
+      }
+      syncPrivate(path.join(bundle,'manifest.sealed'));
+      recheck();
       if(!sameInventory(entries,inventory(source,{allowShm:true})))throw fail('recovery_set_stale');
-      syncDir(bundle);syncDir(custody);
+      syncDir(bundle);syncDir(custody);recheck();
       return {bundleId:f.id,manifestDigest,reused:true};
     }
     // Only this normalized, already-isolated source is supported. A fence
     // record is not positive proof that all real service writers are stopped.
-    const m=manifest(f,origin,entries),bytes=Buffer.from(JSON.stringify(m));
+    const m=manifest(f,origin,sourceChain,entries),bytes=Buffer.from(JSON.stringify(m));
     space(custody,entries,bytes.length,true);
     return publish(custody,f.id,stage=>{
       for(const [i,e] of entries.entries())if(e.type==='file'){
         sealFile(pointer(source,e),archived(stage,i),key,outerHeader('managed-recovery-entry',i),{noFollow:true,expected:e});
       }
-      stableFence(options,f,'seal');
+      separateSecrets(source,raw);
+      recheck();
       if(!sameInventory(entries,inventory(source,{allowShm:true})))throw fail('recovery_set_stale');
       sealSnapshotBytes(bytes,path.join(stage,'manifest.sealed'),key,outerHeader('managed-recovery-manifest'));
       return {bundleId:f.id,manifestDigest:hash(bytes),reused:false};
-    });
-  } catch(error){throw errorFor(error);} finally{key?.fill(0);}
+    },recheck);
+  } catch(error){throw errorFor(error);} finally{raw?.fill(0);key?.fill(0);}
 }
 
+const DB_SCHEMA={
+  'data/bridge.db':[
+    ['jobs',{}],['artifacts',{path:'TEXT',size:'INTEGER',sha256:'TEXT',sealed:'INTEGER'}],
+  ],
+  'config/as.sqlite':[
+    ['oidc',{model:'TEXT',id:'TEXT',payload:'TEXT',grant_id:'TEXT'}],
+    ['connections',{connection_id:'TEXT',grant_id:'TEXT',worker:'TEXT',client_id:'TEXT'}],
+    ['as_storage_meta',{id:'INTEGER',state:'TEXT',verifier:'TEXT'}],
+  ],
+  'data/delivery-acks.db':[['acknowledgments',{event_id:'TEXT',binding_sha256:'TEXT',body_sha256:'TEXT',acknowledged_at:'TEXT'}]],
+  'data/notify-sent.db':[['sent',{key_sha256:'TEXT',result_json:'TEXT',state:'TEXT',sent_at:'INTEGER'}]],
+  'config/workers-audit-checkpoint.sqlite':[['checkpoint',{id:'INTEGER',size:'INTEGER',sha256:'TEXT',last_event_id:'TEXT'}]],
+};
+function checkSchema(db,name) {
+  for(const [table,columns] of DB_SCHEMA[name]){
+    const t=db.prepare("SELECT type FROM sqlite_master WHERE name=?").get(table);
+    if(t?.type!=='table')throw fail('recovery_set_invalid');
+    const found=new Map(db.prepare('SELECT name,type FROM pragma_table_info(?)').all(table).map(x=>[x.name,x.type.toUpperCase()]));
+    for(const [column,type] of Object.entries(columns))if(found.get(column)!==type)throw fail('recovery_set_invalid');
+  }
+}
+function checkAuditCheckpoint(db,stage) {
+  const rows=db.prepare('SELECT id,size,sha256 FROM checkpoint').all();
+  if(rows.length!==1||rows[0].id!==1||!Number.isSafeInteger(rows[0].size)||rows[0].size<0||!DIGEST.test(rows[0].sha256??''))
+    throw fail('recovery_set_invalid');
+  const {size,sha256}=rows[0];
+  readPinned(path.join(stage,'config/workers-audit.jsonl'),(fd,st)=>{
+    if(BigInt(size)>st.size)throw fail('recovery_set_invalid');
+    const h=createHash('sha256'),b=Buffer.alloc(65536);
+    let remaining=size;
+    while(remaining){
+      const n=fs.readSync(fd,b,0,Math.min(remaining,b.length),null);
+      if(n<=0)throw fail('recovery_set_invalid');
+      h.update(b.subarray(0,n));remaining-=n;
+    }
+    if(h.digest('hex')!==sha256)throw fail('recovery_set_invalid');
+  });
+}
+const VERIFIED_DOMAINS=Object.freeze(['store','authorization','delivery_acknowledgments','notification_ledger',
+  'workers_audit_checkpoint_and_log','requests_journal_bytes','receipts_directory_bytes','artifact_index_directory_bytes',
+  'retained_artifact_associations_and_bytes','isolated_configuration_and_separate_opening_key']);
 function checkSqlite(stage,m) {
   const entries=new Map(m.entries.map(e=>[e.path,e]));
   for(const dbName of DB){
@@ -303,17 +472,18 @@ function checkSqlite(stage,m) {
     const db=new DatabaseSync(file,{readOnly:true});
     try {
       db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
-      if(db.prepare('PRAGMA integrity_check').all().some(row=>row.integrity_check!=='ok'))throw fail('recovery_set_invalid');
+      const checks=db.prepare('PRAGMA integrity_check').all();
+      if(checks.length!==1||checks[0].integrity_check!=='ok')throw fail('recovery_set_invalid');
+      checkSchema(db,dbName);
+      if(dbName==='config/workers-audit-checkpoint.sqlite')checkAuditCheckpoint(db,stage);
       if(dbName!=='data/bridge.db')continue;
-      if(db.prepare('PRAGMA user_version').get().user_version<1||
-        !db.prepare("SELECT 1 FROM sqlite_master WHERE name='jobs' AND type='table'").get())throw fail('recovery_set_invalid');
-      if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='artifacts' AND type='table'").get())throw fail('recovery_set_invalid');
+      if(db.prepare('PRAGMA user_version').get().user_version<1)throw fail('recovery_set_invalid');
       const associated=new Set();
       for(const a of db.prepare('SELECT path,size,sha256,sealed FROM artifacts').iterate()){
         const leaf=typeof a.path==='string'&&path.posix.basename(a.path);
         const e=leaf&&entries.get('artifacts/'+leaf);
         // Do not reinterpret unsealed uploads or external roots at readback.
-        if(!e||a.path!==path.join(m.artifactOrigin,leaf)||a.sealed!==1||e.size!==a.size||
+        if(!e||associated.has(leaf)||a.path!==path.join(m.artifactOrigin,leaf)||a.sealed!==1||e.size!==a.size||
           e.sha256!==a.sha256)throw fail('recovery_set_invalid');
         associated.add(leaf);
       }
@@ -328,18 +498,22 @@ function checkSqlite(stage,m) {
 }
 
 export function restoreManagedRecoverySet(options) {
-  let key;
+  let key,raw;
   try {
     const {custody,restoreParent,restoreId}=options;
     if(!ID.test(restoreId??''))throw fail('recovery_set_invalid');
-    const state=keyAndState(options,'restore');key=state.key;
+    const state=keyAndState(options,'restore');({raw,derived:key}=state.keys);
     const {f}=state,bundle=path.join(custody,f.id);
     const {m,manifestDigest}=checkedBundle(bundle,key,f);
     const oldSource=path.dirname(m.artifactOrigin);
-    if(inside(oldSource,restoreParent)||inside(restoreParent,oldSource))throw fail('recovery_set_roots');
+    const targetChain=state.chains[2],keyChain=ancestry(path.dirname(options.ownerKeyFile));
+    if(keyChain.includes(m.sourceAncestry[0]))throw fail('recovery_set_key');
+    if(inside(oldSource,restoreParent)||inside(restoreParent,oldSource)||
+       targetChain.includes(m.sourceAncestry[0])||m.sourceAncestry.includes(targetChain[0]))throw fail('recovery_set_roots');
     if(typeof options.expectedManifestDigest!=='string'||manifestDigest!==options.expectedManifestDigest||
         stat(path.join(restoreParent,restoreId)))throw fail('recovery_set_stale');
     space(restoreParent,m.entries,0,false);
+    const recheck=()=>stableFence(options,state,'restore');
     return publish(restoreParent,restoreId,stage=>{
       for(const [i,e] of m.entries.entries()) {
         const target=pointer(stage,e);
@@ -352,12 +526,12 @@ export function restoreManagedRecoverySet(options) {
         }
       }
       checkOverrides(stage);
+      separateSecrets(stage,raw);
       checkSqlite(stage,m);
       if(!sameInventory(m.entries,inventory(stage)))throw fail('recovery_set_invalid');
       const dirs=m.entries.filter(e=>e.type==='dir').reverse();
       for(const e of dirs)syncDir(pointer(stage,e));
-      stableFence(options,f,'restore');
-      return {bundleId:f.id,restoreId,manifestDigest};
-    });
-  } catch(error){throw errorFor(error);} finally {key?.fill(0);}
+      return {bundleId:f.id,restoreId,manifestDigest,verifiedDomains:[...VERIFIED_DOMAINS]};
+    },recheck);
+  } catch(error){throw errorFor(error);} finally {raw?.fill(0);key?.fill(0);}
 }

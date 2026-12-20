@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { writeManagedSchemaHoldUnderLock } from '../src/managed-schema-fence.mjs';
@@ -41,8 +41,10 @@ function fixture(t,{body=Buffer.from('retained fixture body'),fenced=true}={}){
   privateFile(ownerKeyFile,randomBytes(32));
   privateFile(path.join(source,'data/bridge.db.secrets/storage.key'),randomBytes(32));
   const configs={
-    'operator.key':'private-fixture-text', 'as.json':'{"fixture":"builtin"}',
-    'as-jwks.json':'{"generation":"fixture-v1"}','as-cookie-keys.json':'{}','as-storage.key':randomBytes(32),
+    'operator.key':randomBytes(32).toString('hex'), 'as.json':'{"version":1,"public_url":"http://127.0.0.1:8787","callbacks":[]}',
+    'as-jwks.json':JSON.stringify({signing_kid:'fixture-v1',retired:{},keys:[{...generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({format:'jwk'}),kid:'fixture-v1',use:'sig',alg:'ES256'}]}),
+    'as-cookie-keys.json':JSON.stringify({keys:[{key:randomBytes(32).toString('base64url')}]}),
+    'as-storage.key':randomBytes(32),env:'LANG=C.UTF-8\nTZ=UTC\n',
   };
   for(const [name,data] of Object.entries(configs))privateFile(path.join(source,'config',name),data);
   privateFile(path.join(source,'data/receipts','receipt.json'),'{"result":"owned fixture"}');
@@ -54,8 +56,14 @@ function fixture(t,{body=Buffer.from('retained fixture body'),fenced=true}={}){
   db.prepare('INSERT INTO jobs VALUES(?,zeroblob(?))').run('historical-wal',2*1024*1024);
   db.prepare('INSERT INTO artifacts VALUES(?,?,?,1)').run(artifact,body.length,hash(body));
   t.after(()=>db.close());
-  sql(path.join(source,'config','as.sqlite'),"CREATE TABLE generations(id TEXT); INSERT INTO generations VALUES('fixture-issuer-v1');").close();
-  sql(path.join(source,'data','delivery-acks.db'),"CREATE TABLE acks(id TEXT); INSERT INTO acks VALUES('fixture-positive-ack');").close();
+  sql(path.join(source,'config','as.sqlite'),"CREATE TABLE oidc(model TEXT,id TEXT,payload TEXT,grant_id TEXT); CREATE TABLE connections(connection_id TEXT,grant_id TEXT,worker TEXT,client_id TEXT); CREATE TABLE as_storage_meta(id INTEGER,state TEXT,verifier TEXT); INSERT INTO connections VALUES('fixture-issuer-v1','fixture-grant','fixture-worker','fixture-client');").close();
+  sql(path.join(source,'data','delivery-acks.db'),"CREATE TABLE acknowledgments(event_id TEXT,binding_sha256 TEXT,body_sha256 TEXT,acknowledged_at TEXT); INSERT INTO acknowledgments VALUES('fixture-positive-ack','binding','body','time');").close();
+  sql(path.join(source,'data','notify-sent.db'),"CREATE TABLE sent(key_sha256 TEXT,result_json TEXT,state TEXT,sent_at INTEGER); INSERT INTO sent VALUES('notice','{}','delivered',1);").close();
+  const journal=Buffer.from('{"fixture":"worker audit"}\n');
+  privateFile(path.join(source,'config','workers-audit.jsonl'),journal);
+  const checkpoint=sql(path.join(source,'config','workers-audit-checkpoint.sqlite'),"CREATE TABLE checkpoint(id INTEGER,size INTEGER,sha256 TEXT,last_event_id TEXT);");
+  checkpoint.prepare('INSERT INTO checkpoint VALUES(1,?,?,?)').run(journal.length,hash(journal),'fixture-audit');checkpoint.close();
+  privateFile(path.join(source,'state','requests.jsonl'),'{"fixture":"request"}\n');
   const lock=fenced?acquireUpdateLock(home):null;if(lock)t.after(lock);
   let sequence=0;
   const advance=phase=>writeManagedSchemaHoldUnderLock(home,{V:1,id:identifier,oldGeneration,candidate,sequence:++sequence,phase},lock);
@@ -88,8 +96,11 @@ test('sealed WAL, issuer, protected ACK, receipts, index and body survive isolat
   assert.deepEqual(fs.readFileSync(manifest),original);
   x.advance('sealed');
   const before=tree(home);
-  assert.deepEqual(restore(x,s),{bundleId:identifier,restoreId:rid,manifestDigest:s.manifestDigest});
-  assert.deepEqual(restore(x,s,{restoreId:'e'.repeat(32)}),{bundleId:identifier,restoreId:'e'.repeat(32),manifestDigest:s.manifestDigest});
+  const verifiedDomains=['store','authorization','delivery_acknowledgments','notification_ledger',
+    'workers_audit_checkpoint_and_log','requests_journal_bytes','receipts_directory_bytes','artifact_index_directory_bytes',
+    'retained_artifact_associations_and_bytes','isolated_configuration_and_separate_opening_key'];
+  assert.deepEqual(restore(x,s),{bundleId:identifier,restoreId:rid,manifestDigest:s.manifestDigest,verifiedDomains});
+  assert.deepEqual(restore(x,s,{restoreId:'e'.repeat(32)}),{bundleId:identifier,restoreId:'e'.repeat(32),manifestDigest:s.manifestDigest,verifiedDomains});
   const out=path.join(restoreParent,rid);
   assert.deepEqual(tree(home),before);
   assert.deepEqual(fs.readFileSync(path.join(out,'data','bridge.db-wal')),fs.readFileSync(path.join(source,'data','bridge.db-wal')));
@@ -101,7 +112,10 @@ test('sealed WAL, issuer, protected ACK, receipts, index and body survive isolat
   assert.deepEqual(fs.readFileSync(path.join(out,'data/receipts/receipt.json')),fs.readFileSync(path.join(source,'data/receipts/receipt.json')));
   assert.deepEqual(fs.readFileSync(path.join(out,'data/artifact-index/artifact.json')),fs.readFileSync(path.join(source,'data/artifact-index/artifact.json')));
   for(const [db,query,value] of [
-    ['config/as.sqlite','SELECT id FROM generations','fixture-issuer-v1'],['data/delivery-acks.db','SELECT id FROM acks','fixture-positive-ack'],
+    ['config/as.sqlite','SELECT connection_id AS id FROM connections','fixture-issuer-v1'],
+    ['data/delivery-acks.db','SELECT event_id AS id FROM acknowledgments','fixture-positive-ack'],
+    ['data/notify-sent.db','SELECT key_sha256 AS id FROM sent','notice'],
+    ['config/workers-audit-checkpoint.sqlite','SELECT last_event_id AS id FROM checkpoint','fixture-audit'],
   ]){
     const v=new DatabaseSync(path.join(out,db),{readOnly:true});
     try{assert.equal(v.prepare(query).get().id,value);}finally{v.close();}
@@ -127,7 +141,7 @@ test('an exact lock and fence are required; override, symlink, hard link and unc
   const x=fixture(t);if(!x)return;
   const {source,custody}=x.opts;
   assert.throws(()=>sealManagedRecoverySet({...x.opts,lock:()=>{}}),{code:'update_lock_required'});
-  const env=path.join(source,'config','env');privateFile(env,'DALAN_WORKSPACE_ROOT=/not-ours\n');
+  const env=path.join(source,'config','env');fs.writeFileSync(env,'DALAN_WORKSPACE_ROOT=/not-ours\n');
   assert.throws(()=>seal(x),{code:'recovery_set_roots'});fs.unlinkSync(env);
   const extra=path.join(source,'config','unclassified');privateFile(extra,'private-fixture-text');
   assert.throws(()=>seal(x),e=>e.code==='recovery_set_invalid'&&secretFree(e,x.base));fs.unlinkSync(extra);
@@ -237,4 +251,149 @@ test('separate owner key is not accepted from a restore or custody root',t=>{
   fs.copyFileSync(x.opts.ownerKeyFile,key);fs.chmodSync(key,0o600);
   assert.throws(()=>restore(x,s,{ownerKeyFile:key}),{code:'recovery_set_key'});
   assert.deepEqual(tree(x.opts.restoreParent),['do-not-use']);
+});
+
+test('closed environment allowlist refuses home, XDG, runtime/loader, network, and unknown names',t=>{
+  const x=fixture(t);
+  const env=path.join(x.opts.source,'config','env');
+  for(const name of ['DALAN_HOME','DOT_BRIDGE_HOME','HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','NODE_OPTIONS','PATH','DALAN_AS_ISSUER',
+    'DALAN_DB','DALAN_ARTIFACT_ROOT','DALAN_WORKSPACE_ROOT','DALAN_BIND_HOST','HTTP_PROXY','UNKNOWN_LOCATION']){
+    fs.writeFileSync(env,name+'=/not-ours\n');
+    assert.throws(()=>seal(x),{code:'recovery_set_roots'},name);
+  }
+  for(const content of ['TZ=/usr/share/zoneinfo/UTC\n','LANG=C\nLANG=POSIX\n','LANG=$(not-run)\n']){
+    fs.writeFileSync(env,content);
+    assert.throws(()=>seal(x),{code:'recovery_set_roots'});
+  }
+  fs.writeFileSync(env,'LANG=C.UTF-8\nLC_ALL=POSIX\nTZ=UTC\n');
+  assert.equal(seal(x).reused,false);
+});
+test('configuration refuses external origin, callback and unknown property',t=>{
+  const x=fixture(t);
+  const file=path.join(x.opts.source,'config','as.json');
+  const as={version:1,public_url:'http://127.0.0.1:8787',callbacks:[]};
+  for(const bad of [{...as,public_url:'https://elsewhere.example'}, {...as,callbacks:['https://elsewhere.example/cb']},
+    {...as,home:'/elsewhere'}, {...as,limits:{registrations:5,db_path:'/elsewhere'}}]){
+    fs.writeFileSync(file,JSON.stringify(bad));assert.throws(()=>seal(x),{code:'recovery_set_roots'});
+  }
+  fs.writeFileSync(file,JSON.stringify(as));
+  privateFile(path.join(x.opts.source,'config','service-install.json'),'{"home":"/elsewhere"}');
+  assert.throws(()=>seal(x),{code:'recovery_set_invalid'});
+  assert.deepEqual(tree(x.opts.custody),[]);
+});
+for(const domain of [
+  'data/delivery-acks.db','data/notify-sent.db','config/workers-audit-checkpoint.sqlite','data/receipts','data/artifact-index','state/requests.jsonl','config/workers-audit.jsonl',
+]){
+  test('required inventory domain cannot silently disappear: '+domain,t=>{
+    const x=fixture(t);
+    fs.rmSync(path.join(x.opts.source,domain),{recursive:true,force:true});
+    assert.throws(()=>seal(x),{code:'recovery_set_invalid'});
+    assert.deepEqual(tree(x.opts.custody),[]);
+  });
+}
+for(const [domain,write] of [
+  ['Store storage', (base,key)=>fs.writeFileSync(path.join(base,'data/bridge.db.secrets/storage.key'),key)],
+  ['operator signing', (base,key)=>fs.writeFileSync(path.join(base,'config/operator.key'),key.toString('hex')+'\n')],
+  ['authorization storage', (base,key)=>fs.writeFileSync(path.join(base,'config/as-storage.key'),key)],
+  ['authorization cookie sibling',(base,key)=>fs.writeFileSync(path.join(base,'config/as-cookie-keys.json'),JSON.stringify({keys:[{key:key.toString('base64url')}]}))],
+  ['authorization signing sibling',(base,key)=>fs.writeFileSync(path.join(base,'config/as-jwks.json'),JSON.stringify({signing_kid:'fixture',keys:[{kid:'fixture',kty:'EC',crv:'P-256',d:key.toString('base64url')}]}))],
+]){
+  test('opening key bytes equal a captured secret: '+domain,t=>{
+    const x=fixture(t);
+    const key=fs.readFileSync(x.opts.ownerKeyFile);
+    try {
+      write(x.opts.source,key);
+      assert.throws(()=>seal(x),e=>e.code==='recovery_set_key'&&secretFree(e,x.base)&&!e.message.includes(key.toString('hex')));
+      assert.deepEqual(tree(x.opts.custody),[]);
+    } finally {key.fill(0);}
+  });
+}
+test('private apparent parents cannot alias custody or old generation by symlink or inode',t=>{
+  const x=fixture(t);const s=seal(x);x.advance('sealed');
+  const {source,custody,restoreParent}=x.opts;
+  const alias=path.join(x.base,'alias');
+  fs.symlinkSync(custody,alias);
+  assert.throws(()=>restore(x,s,{restoreParent:alias}),{code:'recovery_set_roots'});
+  const lstat=fs.lstatSync;
+  for(const target of [custody,source]){
+    const identity=lstat(target,{bigint:true});
+    const mock=t.mock.method(fs,'lstatSync',(file,options)=>{
+      const st=lstat(file,options);
+      return file===restoreParent&&options?.bigint&&st?new Proxy(st,{get:(o,k)=>['dev','ino'].includes(k)?identity[k]:Reflect.get(o,k)}):st;
+    });
+    assert.throws(()=>restore(x,s),{code:'recovery_set_roots'});
+    mock.mock.restore();
+  }
+  assert.deepEqual(tree(restoreParent),[]);
+});
+for(const [domain,badSql] of [
+  ['config/as.sqlite','DROP TABLE as_storage_meta'],
+  ['data/delivery-acks.db','ALTER TABLE acknowledgments RENAME COLUMN body_sha256 TO missing_body'],
+  ['data/notify-sent.db','ALTER TABLE sent RENAME COLUMN state TO missing_state'],
+  ['config/workers-audit-checkpoint.sqlite','ALTER TABLE checkpoint RENAME COLUMN sha256 TO missing_digest'],
+]){
+  test('SQLite integrity alone cannot verify required schema: '+domain,t=>{
+    const x=fixture(t);
+    const db=new DatabaseSync(path.join(x.opts.source,domain));
+    db.exec(badSql);db.close();
+    const s=seal(x);x.advance('sealed');
+    assert.throws(()=>restore(x,s),{code:'recovery_set_invalid'});
+    assert.deepEqual(tree(x.opts.restoreParent),[]);
+  });
+}
+test('duplicated artifact rows are refused in isolated readback',t=>{
+  const x=fixture(t);
+  x.db.exec('INSERT INTO artifacts SELECT * FROM artifacts');
+  const s=seal(x);x.advance('sealed');
+  assert.throws(()=>restore(x,s),{code:'recovery_set_invalid'});
+  assert.deepEqual(tree(x.opts.restoreParent),[]);
+});
+test('an authentic workers audit checkpoint cannot bless a changed journal',t=>{
+  const x=fixture(t);
+  fs.writeFileSync(path.join(x.opts.source,'config/workers-audit.jsonl'),'{"fixture":"different audit"}\n');
+  const s=seal(x);x.advance('sealed');
+  assert.throws(()=>restore(x,s),{code:'recovery_set_invalid'});
+  assert.deepEqual(tree(x.opts.restoreParent),[]);
+});
+test('reuse syncs payloads and post-rename fence change yields no confirmed publication',t=>{
+  const x=fixture(t);
+  const fsync=fs.fsyncSync;let files=0;
+  const sync=t.mock.method(fs,'fsyncSync',fd=>{
+    if(fs.fstatSync(fd).isFile())files++;
+    return fsync(fd);
+  });
+  const s=seal(x);files=0;
+  assert.equal(seal(x).reused,true);
+  assert.equal(files,tree(path.join(x.opts.custody,identifier)).length);
+  sync.mock.restore();x.advance('sealed');
+  const rename=fs.renameSync;
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    const result=rename(from,to);
+    if(to===path.join(x.opts.restoreParent,rid))x.advance('restore-one');
+    return result;
+  });
+  assert.throws(()=>restore(x,s),{code:'recovery_set_publish'});
+  assert.deepEqual(tree(x.opts.restoreParent),[rid]);
+});
+
+test('a subtree mount that hides its original ancestry is refused',t=>{
+  const x=fixture(t);const s=seal(x);x.advance('sealed');
+  const read=fs.readFileSync;
+  t.mock.method(fs,'readFileSync',(file,...args)=>{
+    if(file==='/proc/self/mountinfo')return read(file,...args)+'999999 1 0:1 /hidden/subtree '+x.opts.restoreParent+' rw - tmpfs tmpfs rw\n';
+    return read(file,...args);
+  });
+  assert.throws(()=>restore(x,s),{code:'recovery_set_roots'});
+  assert.deepEqual(tree(x.opts.restoreParent),[]);
+});
+test('an unexpected inode at the published name is not a confirmed generation',t=>{
+  const x=fixture(t);const s=seal(x);x.advance('sealed');
+  const target=path.join(x.opts.restoreParent,rid);
+  const lstat=fs.lstatSync;
+  t.mock.method(fs,'lstatSync',(file,options)=>{
+    const st=lstat(file,options);
+    return file===target&&options?.bigint&&st?new Proxy(st,{get:(o,k)=>k==='ino'?o.ino+1n:Reflect.get(o,k)}):st;
+  });
+  assert.throws(()=>restore(x,s),{code:'recovery_set_publish'});
+  assert.deepEqual(tree(x.opts.restoreParent),[rid]); // visible but unresolved, never selected or removed
 });
