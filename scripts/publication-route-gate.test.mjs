@@ -3,6 +3,24 @@ import test from 'node:test';
 import { inspectPublicationContent } from '../src/publication-content.mjs';
 import { assessOfflinePublicationRoute } from '../src/publication-authority.mjs';
 
+test('forge repository and owner identity must fit exactly before a binding is accepted',async()=>{
+  const {readPublicationTarget}=await import('../src/publication-target.mjs');
+  const {buildPublicationBinding}=await import('../src/publication-binding.mjs');
+  const read=(repo,owner)=>readPublicationTarget(args=>{
+    if(args[1]==='user')return 'fixture-user';
+    if(args[1].endsWith('/rules/branches/dalan/fixture'))return '0';
+    if(args[1].endsWith('/branches/dalan/fixture'))return 'false';
+    return `private ${repo} ${owner}`;
+  },{repo:'fixture/repo',branch:'dalan/fixture'});
+  const max=String(Number.MAX_SAFE_INTEGER),above=(BigInt(max)+1n).toString();
+  assert.equal(read(max,max).repo_id,Number.MAX_SAFE_INTEGER);
+  assert.equal(read(max,max).owner_id,Number.MAX_SAFE_INTEGER);
+  for(const [repo,owner] of [[above,'42'],['42',above],['01','42']])
+    assert.equal(read(repo,owner).problem?.code,'namespace_unavailable');
+  assert.throws(()=>buildPublicationBinding({target:{repo_id:Number(above),owner_id:42},publisher:{attestation:{}}}),
+    {code:'namespace_unavailable'});
+});
+
 const expected={route:'fixture-route',route_version:2,namespace:'fixture-namespace',principal:'fixture-principal',
   credential_epoch:7,transport_class:'inert-fixture/v1',binding_sha256:'a'.repeat(64),policy_sha256:'b'.repeat(64),operation:'branch'};
 const fixture=()=>({

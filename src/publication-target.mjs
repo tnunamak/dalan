@@ -35,7 +35,13 @@ export function readPublicationTarget(gh, { repo, branch }) {
   // the admin-gated classic reads would refuse every publication, which R-122 rules out.
   const login = api('user', '.login', 'read the publisher login');
   if (!VISIBILITIES.has(visibility)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not say whether ' + repo + ' is public or private' } };
-  if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
+  const exactId=value=>{
+    const max=String(Number.MAX_SAFE_INTEGER);
+    return typeof value==='string'&&/^[1-9]\d*$/.test(value)&&
+      (value.length<max.length||(value.length===max.length&&value<=max));
+  };
+  if(extra.length||!exactId(repoId)||!exactId(ownerId))
+    return {problem:{code:'namespace_unavailable',detail:'GitHub did not give supported exact numeric repository and owner IDs for '+repo}};
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
   // An absent branch has no readable classic-protection answer: record that unavailable state (null /
