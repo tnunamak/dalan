@@ -34,3 +34,59 @@ test('the owner and holder retain their view; a non-holder gets status, and only
   assert.equal(unrelated.assignment,undefined);
   assert.equal((await owner()).report?.result,'Synthetic report body');
 });
+
+test('request-only get follows the current authenticated claim, including after reclaim',async()=>{
+  const name='reclaim-worker-status-projection',id=adapter.requestId(name),token=adapter.ownerToken(name);
+  const brief='Synthetic multi-attempt work context';
+  const assignment={schema_version:1,request_id:id,brief,inputs:[],execution_scope:'read-only',expected_output:'fixture'};
+  ok(await adapter.admin('POST','/submit',{assignment,delivery:'none',owner_token:token,consumer:'owner-digest'}));
+  const rpc=async(subject,name,args={})=>ok(await adapter.mcp(subject,name,{request_id:id,...args}));
+  const claim=(subject,attempt)=>rpc(subject,'claim',{claimant:'fixture worker',acquisition_id:'projection-reclaim-'+attempt,lease_ms:60000});
+  const expire=async()=>{
+    await adapter.control({op:'advance',to:adapter.now+61000});
+    await adapter.tick();
+    assert.equal((await rpc('W1','get')).status,'queued');
+  };
+  const statusOnly=(view)=>{
+    for(const field of ['claim','owner_notes','questions','progress','artifacts','lifecycle_events','recovery','guidance','checks_pending'])
+      assert.equal(view[field],undefined,field);
+    assert.equal(view.report,null);
+  };
+  const queued=await rpc('W1','get');
+  assert.equal(queued.status,'queued');
+  assert.deepEqual(Object.keys(queued.assignment??{}),['brief']);
+  statusOnly(queued);
+
+  const first=await claim('W1',1);
+  const before=await rpc('W1','get');
+  assert.equal(before.assignment?.brief,brief);
+  assert.equal(before.checks_pending,false);
+  assert.equal(typeof before.guidance,'string');
+  await expire();
+
+  const second=await claim('W1',2);
+  assert.equal(second.epoch,2);
+  assert.notEqual(second.claim_id,first.claim_id);
+  const same=await rpc('W1','get');
+  assert.equal(same.assignment?.brief,brief);
+  assert.equal(same.claim?.epoch,2);
+  assert.equal(same.checks_pending,false);
+  assert.equal(typeof same.guidance,'string');
+  await expire();
+
+  const third=await claim('W2',3);
+  const old=await rpc('W1','get');
+  assert.equal(old.status,'claimed');
+  assert.equal(old.assignment,undefined);
+  statusOnly(old);
+  const current=await rpc('W2','get');
+  assert.equal(current.assignment?.brief,brief);
+  assert.equal(current.claim?.epoch,third.epoch);
+  assert.equal(typeof current.guidance,'string');
+
+  ok(await adapter.admin('POST','/cancel',{id,reason:'fixture cancellation'},token));
+  const canceled=await rpc('W2','get');
+  assert.ok(canceled.status==='cancelled'||canceled.cancellation_requested);
+  assert.equal(canceled.assignment,undefined);
+  statusOnly(canceled);
+});

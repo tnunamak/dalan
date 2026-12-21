@@ -2661,9 +2661,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const requestId=id(a.request_id);
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const row=store.get(requestId);
-      // Match the current grant and pairing before delivering notes, input,
-      // progress, artifacts or result. A request ID alone is only enough for epoch one.
-      const proofClaimId=a.claim_id??(row.claim?.epoch===1?row.claim.claim_id:null);
+      // Request-only reads are supported by the legacy schema. Project private
+      // data only after matching the single active grant to this exact caller.
+      const activeProofs=a.claim_id==null?store.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND state='active' LIMIT 2").all(requestId):[];
+      const proofClaimId=a.claim_id??(activeProofs.length===1?activeProofs[0].claim_id:null);
       let privateGrant=null;
       if(proofClaimId&&row.status==='claimed'&&!row.cancellation_requested&&!row.authority_revoked&&row.target_worker===worker) {
         try {
