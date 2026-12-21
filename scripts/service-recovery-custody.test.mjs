@@ -6,14 +6,14 @@ import path from 'node:path';
 import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION as schema } from '../src/store.mjs';
 import { backupDatabase, restoreDatabase } from '../src/db-backup.mjs';
-import { openSealed, readOwnerKey, sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
+import { openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { revokeRoles } from '../src/service-roles.mjs';
 import { uninstallService } from '../src/service.mjs';
-import { requireRecoveryReadback, verifyRecoveryArtifacts, requireUpgradeCustody, recoveryConfigGeneration } from '../src/service-recovery-custody.mjs';
+import { requireRecoveryReadback, verifyRecoveryArtifacts, requireUpgradeCustody, recoveryConfigGeneration, legacyRecoveryConfigGeneration } from '../src/service-recovery-custody.mjs';
 import { AsStore } from '../src/as-store.mjs';
 import { snapshotSqlite } from '../src/as-snapshot.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 function make(t) {
   const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-restore-custody-')));
@@ -26,25 +26,202 @@ function make(t) {
 const privateFile=(file,data)=>fs.writeFileSync(file,data,{mode:0o600});
 const plan=(h)=>restoreDatabase(h.db,h.copy,{supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot});
 
-test('maintenance custody classifies only finished, expired unfinished uploads as nonpublished',t=>{
+// Artifacts that the check may excuse (maintenance mode, schema 90) and the ones it never may.
+const SEALED_HASH=bytes=>createHash('sha256').update(bytes).digest('hex');
+const EXPIRED='2020-01-01T00:00:00.000Z', FUTURE='2999-01-01T00:00:00.000Z';
+function artifactRow(h,s,{id,kind='text',sealed=1,body=Buffer.from('retained body'),write=true,retention=EXPIRED,request='row-job',claim='row-claim'}) {
+  const file=path.join(h.artifacts,id);
+  if(!s.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(request))
+    s.submit({schema_version:1,request_id:request,brief:'inert artifact fixture',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  if(write)privateFile(file,body);
+  s.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run(id,request,claim,kind,file,sealed?body.length:0,sealed?SEALED_HASH(body):null,sealed,s.stamp(),retention);
+  return {id,file,body};
+}
+const maintenance=(candidate,live,options={})=>verifyRecoveryArtifacts(candidate,live,{maintenance:true,...options});
+const refused=fn=>assert.throws(fn,{code:'restore_artifact_unverified'});
+const copyOf=(s,file)=>{s.db.prepare('VACUUM INTO ?').run(file);return file;};
+// The hourly clean-up of the bridge, run for real in a child process (its workspace folder is read when the module loads).
+function sweepForReal(h) {
+  const code=`const {Store}=await import(${JSON.stringify(new URL('../src/store.mjs',import.meta.url).href)});
+    const {Workspace}=await import(${JSON.stringify(new URL('../src/workspace.mjs',import.meta.url).href)});
+    const s=new Store(${JSON.stringify(h.db)});process.stdout.write(JSON.stringify(await new Workspace(s,false).sweepExpired(()=>{})));s.db.close();`;
+  const run=spawnSync(process.execPath,['--disable-warning=ExperimentalWarning','--input-type=module','-e',code],
+    {env:{...process.env,DALAN_WORKSPACE_ROOT:path.join(h.home,'.tmp/dalan'),DALAN_MIN_FREE_BYTES:'0',DOT_BRIDGE_MIN_FREE_BYTES:'0'},encoding:'utf8'});
+  assert.equal(run.status,0,run.stderr);
+  return JSON.parse(run.stdout);
+}
+const admission=h=>restoreDatabase(h.db,h.copy,{supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot,verifyAdmissionSnapshot:true,verifyStagedTimeoutMs:60_000});
+
+test('an upload that was never sealed was never accepted, whatever its job or claim is doing',t=>{
   const h=make(t),s=new Store(h.db);
-  const id='finished-upload-fixture';
-  s.submit({schema_version:1,request_id:id,brief:'inert upload fixture',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
-  const claim=s.claim(id,'dot','fixture-subject',60).claim_id;
-  s.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
-  s.db.prepare("UPDATE claims SET lease_deadline_at=? WHERE claim_id=?").run('2020-01-01T00:00:00Z',claim);
-  const missing=path.join(h.artifacts,'art_unfinished_fixture');
-  s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,?,?,0,?)")
-    .run('art_unfinished_fixture',id,claim,'upload',missing,0,null,s.stamp());
-  const policy={allowEndedUnfinished:true,at:Date.parse('2026-01-01T00:00:00Z')};
-  assert.doesNotThrow(()=>verifyRecoveryArtifacts(h.db,h.db,policy));
-  assert.throws(()=>verifyRecoveryArtifacts(h.db,h.db),{code:'restore_artifact_unverified'});
-  s.db.prepare("UPDATE claims SET lease_deadline_at=? WHERE claim_id=?").run('2030-01-01T00:00:00Z',claim);
-  assert.throws(()=>verifyRecoveryArtifacts(h.db,h.db,policy),{code:'restore_artifact_unverified'});
-  s.db.prepare("UPDATE claims SET lease_deadline_at=? WHERE claim_id=?").run('2020-01-01T00:00:00Z',claim);
-  s.db.prepare("UPDATE artifacts SET sealed=1,sha256=? WHERE id=?").run('a'.repeat(64),'art_unfinished_fixture');
-  assert.throws(()=>verifyRecoveryArtifacts(h.db,h.db,policy),{code:'restore_artifact_unverified'});
+  const row=artifactRow(h,s,{id:'art_open_upload',kind:'upload',sealed:0,write:false,retention:FUTURE,request:'upload-job'});
+  const claim=s.claim('upload-job','dot','fixture-subject',3600).claim_id;
+  s.db.prepare('UPDATE artifacts SET claim_id=? WHERE id=?').run(claim,row.id);
+  // Lease still running, upload in progress.
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'in progress, lease running');
+  // A second claim of the same job.
+  s.db.prepare("UPDATE artifacts SET claim_id='first-claim-of-the-job' WHERE id=?").run(row.id);
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'second claim');
+  // A cancelled job.
+  s.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id='upload-job'").run(s.stamp());
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'cancelled job');
+  // Its partial file may exist; it is not checked either.
+  privateFile(row.file,'partial');
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'partial file present');
+  // Outside maintenance the old rule holds.
+  fs.rmSync(row.file);
+  refused(()=>verifyRecoveryArtifacts(h.db,h.db));
+  // Only schema 90 gets the exception.
+  const old=copyOf(s,path.join(h.home,'old.db')),db=new DatabaseSync(old);db.exec('PRAGMA user_version=89');db.close();
+  refused(()=>maintenance(old,h.db));
+  // Any other unsealed kind, and a sealed upload with its file gone and its time not up, still refuse.
+  s.db.prepare("DELETE FROM artifacts WHERE id=?").run(row.id);
+  artifactRow(h,s,{id:'art_open_patch',kind:'patch',sealed:0,write:false,retention:FUTURE,request:'upload-job'});
+  refused(()=>maintenance(h.db,h.db));
   s.db.close();
+});
+
+test('a missing body is excused only when the clean-up could have removed it, and every other row keeps the present rule',t=>{
+  const h=make(t),s=new Store(h.db);
+  const gone=artifactRow(h,s,{id:'art_gone_fixture',write:false});
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'expired, unpromised, missing');
+  // Not outside maintenance, and not at another schema.
+  refused(()=>verifyRecoveryArtifacts(h.db,h.db));
+  // The time has not passed.
+  s.db.prepare('UPDATE artifacts SET retention_until=? WHERE id=?').run(FUTURE,gone.id);
+  refused(()=>maintenance(h.db,h.db));
+  // No retention time at all (null <= now is true in JavaScript), or one that is not a time.
+  s.db.prepare('UPDATE artifacts SET retention_until=NULL WHERE id=?').run(gone.id);
+  refused(()=>maintenance(h.db,h.db));
+  s.db.prepare("UPDATE artifacts SET retention_until='' WHERE id=?").run(gone.id);
+  refused(()=>maintenance(h.db,h.db));
+  s.db.prepare('UPDATE artifacts SET retention_until=? WHERE id=?').run(EXPIRED,gone.id);
+  assert.doesNotThrow(()=>maintenance(h.db,h.db));
+  // The artifacts folder is gone.
+  const kept=path.join(h.home,'.tmp/dalan/artifacts-kept');
+  fs.renameSync(h.artifacts,kept);
+  refused(()=>maintenance(h.db,h.db));
+  fs.renameSync(kept,h.artifacts);
+  // A file that exists is fully hashed, expired or not.
+  privateFile(gone.file,Buffer.alloc(gone.body.length,42));
+  refused(()=>maintenance(h.db,h.db));
+  privateFile(gone.file,gone.body);
+  assert.doesNotThrow(()=>maintenance(h.db,h.db));
+  // A link in place of the file refuses, even to a file that would have matched.
+  fs.rmSync(gone.file);fs.writeFileSync(path.join(h.home,'elsewhere'),gone.body);fs.symlinkSync(path.join(h.home,'elsewhere'),gone.file);
+  refused(()=>maintenance(h.db,h.db));
+  fs.rmSync(gone.file);
+  // The live Store still has the row, under a longer retention.
+  const candidate=copyOf(s,path.join(h.home,'candidate.db'));
+  assert.doesNotThrow(()=>maintenance(candidate,h.db));
+  s.db.prepare('UPDATE artifacts SET retention_until=? WHERE id=?').run(FUTURE,gone.id);
+  refused(()=>maintenance(candidate,h.db));
+  // The live Store no longer has the row at all: the clean-up took it.
+  s.db.prepare('DELETE FROM artifacts WHERE id=?').run(gone.id);
+  assert.doesNotThrow(()=>maintenance(candidate,h.db));
+  s.db.close();
+});
+
+// Each hold the clean-up respects, in a home of its own: a missing body is still required while it stands, and excused once it lapses.
+for(const [name,hold] of Object.entries({
+  'a W2 return promise':(s,id,until)=>{
+    s.db.exec('PRAGMA foreign_keys=OFF');
+    s.db.prepare("INSERT INTO w2_return_terminal(request_id,outcome,occurred_ms,artifact_id,artifact_size,artifact_sha256,expires_ms) VALUES('row-job','finished',1,?,1,'x',?)").run(id,until);
+  },
+  'an input binding':(s,id,until)=>s.db.prepare(`INSERT INTO job_input_bindings(request_id,alias,kind,input_id,store_id,owner_hash,scope,issuer,generation,audience,projection,immutable_mode,due_ms,hold_until_ms,binding_sha256,bound_at)
+    VALUES('row-job','notes','artifact_file',?,'s','o','sc','i',1,'a','p','m',1,?,'b',?)`).run(id,until,s.stamp()),
+})) {
+  test(`a missing body is still required while ${name} holds it`,t=>{
+    const lapsed=make(t),promised=make(t);
+    for(const [h,until,ok] of [[lapsed,Date.now()-1000,true],[promised,Date.now()+3_600_000,false]]) {
+      const s=new Store(h.db),row=artifactRow(h,s,{id:'art_held_fixture',write:false});
+      hold(s,row.id,until);
+      if(ok)assert.doesNotThrow(()=>maintenance(h.db,h.db),'a lapsed hold holds nothing');
+      else refused(()=>maintenance(h.db,h.db));
+      s.db.close();
+    }
+  });
+}
+
+test('a missing body is still required while its job is claimed',t=>{
+  const h=make(t),s=new Store(h.db);
+  artifactRow(h,s,{id:'art_claimed_fixture',write:false});
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'no claim');
+  s.claim('row-job','dot','fixture-subject',3600);
+  refused(()=>maintenance(h.db,h.db));
+  s.db.prepare("UPDATE assignments SET status='finished' WHERE request_id='row-job'").run();
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'a finished job holds nothing');
+  s.db.close();
+});
+
+test('the clock is read after the file is found missing, and only then',t=>{
+  const h=make(t),s=new Store(h.db);
+  const row=artifactRow(h,s,{id:'art_clock_fixture',write:true,retention:'2026-01-01T00:00:00.000Z'});
+  let reads=0;
+  const clock=at=>()=>{reads++;return at;};
+  assert.doesNotThrow(()=>maintenance(h.db,h.db,{clock:clock(0)}));
+  assert.equal(reads,0,'a file that exists never reads the clock');
+  fs.rmSync(row.file);
+  refused(()=>maintenance(h.db,h.db,{clock:clock(Date.parse('2025-12-31T23:59:59.999Z'))}));
+  assert.equal(reads,1);
+  assert.doesNotThrow(()=>maintenance(h.db,h.db,{clock:clock(Date.parse('2026-01-01T00:00:00.000Z'))}),'at the retention time itself');
+  refused(()=>maintenance(h.db,h.db,{clock:()=>NaN}));
+  s.db.close();
+});
+
+test('a file deleted while it is being read is judged by its bytes and the same condition, not by its change time',t=>{
+  const h=make(t),s=new Store(h.db);
+  const row=artifactRow(h,s,{id:'art_vanish_fixture',write:true});
+  const real=fs.lstatSync;
+  t.after(()=>{fs.lstatSync=real;});
+  // The file is removed between the end of the hash and the final look at its name.
+  const vanishing=()=>{fs.lstatSync=function(file,...rest){if(file===row.file){fs.lstatSync=real;fs.rmSync(file);}return real.call(fs,file,...rest);};};
+  vanishing();
+  assert.doesNotThrow(()=>maintenance(h.db,h.db),'deleting a file changes its change time; that is not a difference');
+  // Its time is not up: still refused.
+  privateFile(row.file,row.body);
+  s.db.prepare('UPDATE artifacts SET retention_until=? WHERE id=?').run(FUTURE,row.id);
+  vanishing();
+  refused(()=>maintenance(h.db,h.db));
+  // The bytes it had still must match.
+  s.db.prepare('UPDATE artifacts SET retention_until=? WHERE id=?').run(EXPIRED,row.id);
+  privateFile(row.file,Buffer.alloc(row.body.length,9));
+  vanishing();
+  refused(()=>maintenance(h.db,h.db));
+  s.db.close();
+});
+
+test('the real clean-up runs between the backup and its check, and the check still verifies',t=>{
+  const h=make(t),s=new Store(h.db);
+  const row=artifactRow(h,s,{id:'art_swept_fixture'});
+  s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(sweepForReal(h).artifacts_removed,1);
+  assert.equal(fs.existsSync(row.file),false,'the real sweep removed the body');
+  assert.equal(admission(h).witness.ok,true,admission(h).witness.message);
+  // A real restore is still refused by the unchanged history check: the live Store dropped rows the copy has.
+  assert.equal(plan(h).witness.code,'restore_unverified');
+  assert.match(plan(h).witness.message,/rollback_past_new_commit/);
+});
+
+test('a full in-place restore verifies when the file is gone and the row is still in both Stores',t=>{
+  const h=make(t),s=new Store(h.db);
+  const row=artifactRow(h,s,{id:'art_restored_fixture'});
+  s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  fs.rmSync(row.file); // the body is gone; both Stores still list it, past its retention time
+  assert.equal(plan(h).witness.ok,true,plan(h).witness.message);
+  const applied=restoreDatabase(h.db,h.copy,{apply:true,supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(applied.applied,true);
+  const reopened=new Store(h.db);
+  assert.equal(reopened.db.prepare('SELECT count(*) n FROM artifacts').get().n,1);
+  reopened.db.close();
+  const swept=sweepForReal(h);
+  assert.equal(swept.errors,0,'a second sweep works');
+  const again=path.join(h.home,'again.bak');
+  backupDatabase(h.db,{out:again,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan({...h,copy:again}).witness.ok,true,'a second backup check works');
 });
 
 test('a sealed database backup cannot borrow a different configuration or changed retained body',t=>{
@@ -393,4 +570,184 @@ test('a token database held under an exclusive lock ends in a bounded, named ref
   assert.ok(Date.now()-started<5000);
   assert.deepEqual(fs.readdirSync(h.home).filter(name=>name.startsWith('dalan-as-snapshot-')),[],'no private copy is left behind');
   holder.exec('ROLLBACK');holder.close();
+});
+
+// An upgrade does not change the login-token database, so a token store that cannot be proved must not stop it.
+const upgradeFrom89=(h,options)=>{
+  const db=new DatabaseSync(h.db);db.exec('PRAGMA user_version=89');db.close();
+  return new Store(h.db,{upgradeSnapshot:{configDir:h.config,witnessDir:h.witnessRoot,...options}});
+};
+const preUpgradeCopy=h=>{
+  const names=fs.readdirSync(h.data).filter(name=>/\.pre-v89-/.test(name));
+  assert.equal(names.length,1);
+  return readSealedHeader(path.join(h.data,names[0])).header;
+};
+for(const [kind,setup,code] of [
+  ['a marker still in its cleanup state',h=>{tokenStore(h).close();const d=new DatabaseSync(path.join(h.config,'as.sqlite'));d.exec("UPDATE as_storage_meta SET state='cleanup'");d.close();},'token_store_unverified'],
+  ['no marker table',h=>{tokenStore(h).close();const d=new DatabaseSync(path.join(h.config,'as.sqlite'));d.exec('DROP TABLE as_storage_meta');d.close();},'token_store_unverified'],
+  ['an empty as.sqlite',h=>{tokenStore(h).close();privateFile(path.join(h.config,'as.sqlite'),'');for(const tail of ['-wal','-shm'])fs.rmSync(path.join(h.config,'as.sqlite'+tail),{force:true});},'token_store_unverified'],
+  ['a leftover -wal without the main file',h=>{tokenStore(h).close();dropStore(h);privateFile(path.join(h.config,'as.sqlite-wal'),'');},'token_store_missing'],
+  ['a missing as-storage.key',h=>{tokenStore(h).close();fs.rmSync(path.join(h.config,'as-storage.key'));},'token_store_key_invalid'],
+]) {
+  test(`an upgrade goes ahead with ${kind}, and its copy is archive-only`,t=>{
+    const h=make(t);new Store(h.db).db.close();
+    setup(h);
+    // The same store is refused by the automatic backup and `dalan backup`, by name.
+    assert.throws(()=>backupDatabase(h.db,{out:path.join(h.home,'refused.bak'),configRoot:h.config,witnessRoot:h.witnessRoot}),{code});
+    const opened=upgradeFrom89(h);
+    assert.equal(opened.db.prepare('PRAGMA user_version').get().user_version,schema);
+    opened.db.close();
+    const header=preUpgradeCopy(h);
+    assert.equal(header.config_manifest_version,4);
+    assert.equal(header.config_generation,null,'no configuration was proved');
+    assert.equal(header.token_store_binding,undefined);
+    const copy=fs.readdirSync(h.data).find(name=>/\.pre-v89-/.test(name));
+    assert.equal(plan({...h,copy:path.join(h.data,copy)}).witness.code,'restore_config_unverified','archive-only');
+  });
+}
+
+test('an upgrade with a provable token store still records its mark; another refusal still stops the upgrade without advice about disk space',t=>{
+  const h=make(t);new Store(h.db).db.close();tokenStore(h).close();
+  upgradeFrom89(h).db.close();
+  const header=preUpgradeCopy(h);
+  assert.match(header.config_generation,/^[0-9a-f]{64}$/);
+  assert.match(header.token_store_binding,/^[0-9a-f]{64}$/);
+  const other=make(t);new Store(other.db).db.close();
+  fs.rmSync(other.config,{recursive:true});privateFile(other.config,'not a folder');
+  let error;
+  try { upgradeFrom89(other); } catch(caught) { error=caught; }
+  assert.match(error?.message??'',/^pre_upgrade_backup_failed/);
+  assert.doesNotMatch(error.message,/disk space/i,'a cause that is not disk space does not advise freeing disk space');
+  assert.equal(new DatabaseSync(other.db,{readOnly:true}).prepare('PRAGMA user_version').get().user_version,89,'the database was not upgraded');
+});
+
+// Backups of manifest version 2 and 3 keep their rule: the login-token database is bound by its bytes, so a real restore must not
+// touch the settings folder before it compares (reading it through SQLite can create -wal and -shm files, which version 3 would see).
+const listing=dir=>fs.readdirSync(dir).sort().map(name=>{const st=fs.statSync(path.join(dir,name));return [name,st.size,st.mtimeMs].join(':');});
+for(const version of [2,3]) {
+  test(`a version ${version} backup of a cleanly stopped home restores in place and leaves the settings folder as it found it`,t=>{
+    const h=make(t),store=tokenStore(h);store.upsert('AccessToken','tok-1',{aud:'x',accountId:'owner'},600);store.close();
+    new Store(h.db).db.close();
+    backupDatabase(h.db,{out:path.join(h.home,'base.bak'),configRoot:h.config,witnessRoot:h.witnessRoot});
+    for(const tail of ['-wal','-shm'])fs.rmSync(path.join(h.config,'as.sqlite'+tail),{force:true}); // a clean stop leaves none
+    const key=snapshotKey(readOwnerKey(h.db)),plain=path.join(h.home,`plain-v${version}.db`);
+    const {token_store_binding,...old}=openSealed(path.join(h.home,'base.bak'),key,plain);
+    assert.ok(token_store_binding);
+    sealFile(plain,h.copy,key,{...old,config_manifest_version:version,
+      config_generation:version===2?legacyRecoveryConfigGeneration(h.config,key):recoveryConfigGeneration(h.config,key,{version})});
+    const found=listing(h.config);
+    const options={supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot};
+    assert.equal(restoreDatabase(h.db,h.copy,{...options,verifyStaged:true,verifyStagedTimeoutMs:60_000}).witness.ok,true,'the preview, with its staged configuration check');
+    assert.deepEqual(listing(h.config),found,'the preview leaves the settings folder as found');
+    const applied=restoreDatabase(h.db,h.copy,{...options,apply:true});
+    assert.equal(applied.applied,true);
+    assert.deepEqual(listing(h.config),found,'the real restore leaves the settings folder as found');
+    const reopened=new Store(h.db);reopened.db.close();
+  });
+}
+
+test('a version 4 backup is read through a snapshot, a version 3 backup is not',t=>{
+  const h=make(t),store=tokenStore(h);store.close();
+  new Store(h.db).db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  for(const tail of ['-wal','-shm'])fs.rmSync(path.join(h.config,'as.sqlite'+tail),{force:true});
+  assert.equal(restoreDatabase(h.db,h.copy,{supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot,verifyStaged:true,verifyStagedTimeoutMs:60_000}).witness.ok,true);
+  assert.ok(fs.existsSync(path.join(h.config,'as.sqlite-shm'))||fs.existsSync(path.join(h.config,'as.sqlite-wal')),'version 4 reads through SQLite, which may create its sidecars; its binding ignores them');
+});
+
+// The refusals of the report-only check, each by its own name.
+test('the report-only check names each reason it refuses a recovery point',t=>{
+  const h=make(t),s=new Store(h.db);
+  s.submit({schema_version:1,request_id:'admission-1',brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(admission(h).witness.ok,true);
+  const options={supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot,verifyAdmissionSnapshot:true,verifyStagedTimeoutMs:60_000};
+  const reason=settings=>restoreDatabase(h.db,h.copy,{...options,...settings}).witness.message.match(/^restore_unverified: (\w+):/)?.[1];
+  // Older than a day.
+  assert.equal(reason({now:Date.now()+25*3600e3}),'admission_snapshot_unverified','stale');
+  // A used-up time budget is a timeout, not an unverifiable backup.
+  assert.equal(restoreDatabase(h.db,h.copy,{...options,verifyStagedTimeoutMs:0}).witness.code,'restore_check_timeout','no time left');
+  // Not a sealed backup window.
+  assert.equal(restoreDatabase(h.db,h.copy,{...options,verifyStagedTimeoutMs:181_000}).witness.code,'admission_snapshot_unverified','unbounded window');
+  // The serving Store holds fewer rows than the copy's boundary.
+  const live=new DatabaseSync(h.db);live.exec('PRAGMA foreign_keys=OFF');live.exec('DELETE FROM assignments');live.close();
+  assert.equal(reason({}),'admission_boundary_unverified','boundary');
+  // A newer checkpoint than the copy records: the copy is no longer the exact recovery point.
+  const again=new Store(h.db);
+  again.submit({schema_version:1,request_id:'admission-2',brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  again.db.close();
+  backupDatabase(h.db,{out:path.join(h.home,'newer.bak'),configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(reason({}),'admission_snapshot_unverified','a newer checkpoint');
+});
+
+test('the snapshot-only check can never be combined with a real restore, an archive, or a missing configuration',t=>{
+  const h=make(t);new Store(h.db).db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  const before=fs.readFileSync(h.db);
+  const base={supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot,verifyAdmissionSnapshot:true};
+  assert.throws(()=>restoreDatabase(h.db,h.copy,{...base,apply:true}),{code:'admission_snapshot_unverified'});
+  assert.throws(()=>restoreDatabase(h.db,h.copy,{...base,archive:path.join(h.home,'out.db')}),{code:'admission_snapshot_unverified'});
+  assert.throws(()=>restoreDatabase(h.db,h.copy,{...base,configRoot:null}),{code:'admission_snapshot_unverified'});
+  assert.deepEqual(fs.readFileSync(h.db),before,'the live Store was not touched');
+  assert.equal(fs.existsSync(path.join(h.home,'out.db')),false);
+  assert.equal(readdirNames(h.data).some(name=>/replaced/.test(name)),false);
+});
+const readdirNames=dir=>fs.readdirSync(dir);
+
+test('a token store that stops being provable after the backup refuses the preview with its own name',t=>{
+  const h=make(t),store=backupWithStore(h);store.close();
+  const d=new DatabaseSync(path.join(h.config,'as.sqlite'));d.exec("UPDATE as_storage_meta SET state='cleanup'");d.close();
+  assert.equal(plan(h).witness.code,'token_store_unverified');
+});
+
+// Private snapshot folders left by a process that stopped are removed by the rule every other scratch copy follows.
+test('a login-token snapshot folder left by a stopped process is removed by the next start, backup or check; one in use is kept',t=>{
+  const h=make(t);
+  const dead=spawnSync(process.execPath,['-e','0']).pid;
+  const name=(pid,at,tail='AbC123')=>`dalan-as-snapshot-${pid}-${at}-${tail}`;
+  const leave=(dir,folder)=>{fs.mkdirSync(path.join(dir,folder),{mode:0o700});privateFile(path.join(dir,folder,'as.sqlite'),'private copy');return folder;};
+  const present=(dir,folder)=>fs.existsSync(path.join(dir,folder));
+  const now=Date.now();
+  const folders=dir=>({
+    stopped:leave(dir,name(dead,now-1000)),
+    stoppedLongAgo:leave(dir,name(process.pid,now-25*3600e3,'DeF456')),
+    stampFromTheFuture:leave(dir,name(process.pid,now+25*3600e3,'GhI789')),
+    runningOther:leave(dir,name(process.ppid,now-1000,'JkL012')),
+    thisProcess:leave(dir,name(process.pid,now-1000,'MnO345')),
+    foreignName:leave(dir,'dalan-as-snapshot-notmine'),
+  });
+  const expectSwept=(dir,f)=>{
+    for(const gone of ['stopped','stoppedLongAgo','stampFromTheFuture'])assert.equal(present(dir,f[gone]),false,gone);
+    for(const kept of ['runningOther','thisProcess','foreignName'])assert.equal(present(dir,f[kept]),true,kept);
+    for(const keep of ['runningOther','thisProcess','foreignName'])fs.rmSync(path.join(dir,f[keep]),{recursive:true});
+  };
+  // Start: opening the Store sweeps the data folder.
+  let f=folders(h.data);new Store(h.db).db.close();expectSwept(h.data,f);
+  // Backup: the snapshot of the token store sweeps the folder it works in.
+  tokenStore(h).close();
+  f=folders(h.data);backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});expectSwept(h.data,f);
+  // Check: the check's own scratch folder.
+  const scratch=path.join(h.home,'scratch');fs.mkdirSync(scratch);
+  f=folders(scratch);snapshotSqlite(path.join(h.config,'as.sqlite'),{scratchDirectory:scratch}).cleanup();expectSwept(scratch,f);
+  // A folder is always asked for: the system temp folder is never a default.
+  assert.throws(()=>snapshotSqlite(path.join(h.config,'as.sqlite')),{code:'token_store_unreadable'});
+});
+
+test('a token database with more than one hard link is refused by name',t=>{
+  const h=make(t),store=tokenStore(h);store.close();
+  new Store(h.db).db.close();
+  fs.linkSync(path.join(h.config,'as.sqlite'),path.join(h.home,'second-name.sqlite'));
+  assert.throws(()=>backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot}),{code:'token_store_unreadable',message:/hard link/});
+});
+
+test('an unreadable settings folder is named as unsupported, not as something the check could change',t=>{
+  const h=make(t),store=tokenStore(h);store.close();
+  for(const tail of ['-wal','-shm'])fs.rmSync(path.join(h.config,'as.sqlite'+tail),{force:true});
+  if(process.getuid()===0)return;
+  fs.chmodSync(h.config,0o500);
+  try {
+    assert.throws(()=>snapshotSqlite(path.join(h.config,'as.sqlite'),{scratchDirectory:h.home}),
+      {code:'token_store_unreadable',message:/read-only is not supported.*does not change it/});
+  } finally { fs.chmodSync(h.config,0o700); }
 });

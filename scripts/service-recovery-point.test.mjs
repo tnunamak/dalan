@@ -11,6 +11,7 @@ import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecove
 
 import {formatStatusSummary} from '../src/status-summary.mjs';
 import {AsStore} from '../src/as-store.mjs';
+import {DatabaseSync} from 'node:sqlite';
 
 test('isolated check allows twenty minutes without changing the child kill fence', async ()=>{
   const result=await runIsolatedRecoveryCheck({dbFile:'fixture'},(_node,_args,options,done)=>{
@@ -69,6 +70,31 @@ test('the backup check verifies a backup while the login-token database is open 
     live.upsert('AccessToken','a'+(++n),{aud:'x',accountId:'owner'},600);
     live.consume('AccessToken','a'+n);
   }
+});
+
+test('the check keeps its login-token snapshots in its own scratch folder, never the system temp folder',t=>{
+  const h=setup(t);
+  new AsStore(path.join(h.configRoot,'as.sqlite')).close();
+  const scratch=path.join(h.data,'.service-recovery-work','scratch');
+  const made=[],real=fs.mkdtempSync;
+  fs.mkdtempSync=(prefix,...rest)=>{if(path.basename(prefix).startsWith('dalan-as-snapshot-'))made.push(path.dirname(prefix));return real(prefix,...rest);};
+  t.after(()=>{fs.mkdtempSync=real;});
+  for(const reportOnly of [true,false])verifyServiceRecoveryPoint({...h,reportOnly});
+  fs.mkdtempSync=real;
+  assert.ok(made.length>=4,'the check, its recheck and the backup each take a snapshot');
+  assert.deepEqual(made.filter(dir=>dir!==scratch&&!dir.startsWith(scratch+path.sep)),[],'every snapshot is inside the check\'s scratch folder');
+});
+
+test('a refusal about the login-token database reaches the owner\'s status by its name',async t=>{
+  const h=setup(t);
+  new AsStore(path.join(h.configRoot,'as.sqlite')).close();
+  const d=new DatabaseSync(path.join(h.configRoot,'as.sqlite'));d.exec("UPDATE as_storage_meta SET state='cleanup'");d.close();
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,check:runIsolatedRecoveryCheck,schedule:()=>{}});
+  await gate.attempt();
+  assert.equal(gate.status().state,'held');
+  assert.match(gate.status().reason,/token_store_unverified/,'named in the status');
+  assert.match(gate.status().reason,/login-token database/);
+  assert.equal(fs.existsSync(path.join(h.data,'.service-recovery-work','scratch')),false,'no private copy is left');
 });
 
 test('report-only cooldown persists across callers and an unverified staged copy is removed, one copy per attempt',t=>{

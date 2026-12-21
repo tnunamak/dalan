@@ -60,22 +60,23 @@ export function createAcceptedRecoveryReplay() {
 
 // Rebind the worker's proof to the same retained bytes, exact owner config,
 // current Store history and newest authenticated witness before admission opens.
-function reportRecoveryPointState({dbFile,configRoot,witnessRoot},file,version) {
+// The login-token snapshot goes into the caller's scratch folder (the check's own private one), never the system temp folder; without one, beside the database.
+function reportRecoveryPointState({dbFile,configRoot,witnessRoot},file,version,{scratchDirectory=path.dirname(dbFile)}={}) {
   const file_id=fileIdentity(file),key=snapshotKey(readOwnerKey(dbFile));
-  const config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version});
+  const config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version,scratchDirectory});
   if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
   const witness=latestBackupWitness(witnessRoot,homeIdOf(dbFile));
   if(!witness)throw new Error(RECOVERY_POINT_REQUIRED);
   return {file_id,config,witness:witness.witness_generation};
 }
 
-export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version) {
+export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version,{scratchDirectory=path.dirname(dbFile)}={}) {
   const file_id=fileIdentity(file);
   const live=historyState(dbFile);
   const key=snapshotKey(readOwnerKey(dbFile));
   let config;
   try {
-    config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version});
+    config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version,scratchDirectory});
   } finally { key.fill(0); }
   if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
   const witness=latestWitness(witnessRoot,homeIdOf(dbFile));
@@ -164,7 +165,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       const version=readSealedHeader(file)?.header.config_manifest_version;
       if(version!==2&&version!==3&&version!==4)return null;
       const stateOf=reportOnly?reportRecoveryPointState:recoveryPointState;
-      const before=stateOf(options,file,version);
+      const before=stateOf(options,file,version,{scratchDirectory:scratch});
       const verifyStagedTimeoutMs=Math.max(0,Math.min(180_000,Math.floor(deadline-performance.now())));
       const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyStaged:!reportOnly,
         verifyAdmissionSnapshot:reportOnly,verifyStagedTimeoutMs,scratchDirectory:scratch});
@@ -175,7 +176,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         return null;
       }
       if(plan.witness.generation!==before.witness)return null;
-      const after=stateOf(options,file,version);
+      const after=stateOf(options,file,version,{scratchDirectory:scratch});
       if(!equal(before,after)) {
         const code=before.file_id!==after.file_id?'recovery_backup_changed':
           before.config!==after.config?'restore_config_unverified':
@@ -406,7 +407,9 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   try { process.stdout.write(JSON.stringify(verifyServiceRecoveryPoint(JSON.parse(process.argv[2])))); }
   catch(error) {
+    // A refusal about the login-token database reaches the owner's status by its name, not as a generic hold.
     if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
+    else if(error?.code?.startsWith('token_store_'))process.stderr.write(`${error.code}: ${error.message}`);
     process.exitCode=1;
   }
 }

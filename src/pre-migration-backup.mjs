@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sealFile, ownerKeyRequired, verifySealedFile } from './upgrade-snapshot.mjs';
+import { SCRATCH_STALE_MS, scratchRemovable } from './scratch-rules.mjs';
+import { sweepStaleSnapshots } from './as-snapshot.mjs';
 import { defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness, witnessedBackupCopies } from './restore-witness.mjs';
 
 const KEEP = 3;
@@ -38,28 +40,22 @@ export function discardScratch(file) {
   throw Object.assign(new Error(`scratch_not_removed: the plain scratch copy ${file} could not be removed (${failure.message}). Remove it by hand.`), { code: 'scratch_not_removed' });
 }
 
-// A sealing run takes seconds to minutes. A scratch copy whose name stamps a start time older than this is stale whatever process now holds its pid
-// (a pid is reused by any long-lived process, which would otherwise keep a plain copy of the database forever). A stamp implausibly far in the
-// future (clock set ahead at creation, then corrected) is likewise stale, or it would not become "old" until wall time passed stamp + this.
-export const SCRATCH_STALE_MS = 24 * 3600e3;
+// A sealing run takes seconds to minutes; the rule for when a copy left by a stopped process may go is in scratch-rules.mjs.
+export { SCRATCH_STALE_MS };
 
 // The scratch copies a process that stopped mid-copy left beside `filename` (`.bridge.db.sealing-<pid>-<ms>` from the pre-upgrade copy,
-// `.bridge.db.backup-sealing-<pid>-<ms>` from `dalan backup`) are plain copies of the database that nothing else removes. The Store removes them
-// when it opens. A copy whose process still runs (or is this one) and whose stamp is recent is being written now and is kept.
+// `.bridge.db.backup-sealing-<pid>-<ms>` from `dalan backup`) are plain copies of the database that nothing else removes, and so are the
+// private login-token snapshot folders (`dalan-as-snapshot-<pid>-<ms>-*`, as-snapshot.mjs). The Store removes them when it opens.
 export function sweepStaleScratch(filename, { now = Date.now() } = {}) {
   const dir = path.dirname(filename), pattern = new RegExp(`^\\.${path.basename(filename).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(?:backup-)?sealing-(\\d+)-(\\d+)$`);
   let names;
   try { names = fs.readdirSync(dir); } catch { return; }
   for (const name of names) {
     const found = pattern.exec(name), pid = Number(found?.[1] ?? 0), stamp = Number(found?.[2] ?? 0);
-    if (!pid) continue;
-    const old = now - stamp > SCRATCH_STALE_MS || stamp - now > SCRATCH_STALE_MS;
-    if (!old) {
-      if (pid === process.pid) continue;
-      try { process.kill(pid, 0); continue; } catch (error) { if (error.code !== 'ESRCH') continue; }
-    }
+    if (!scratchRemovable(pid, stamp, now)) continue;
     try { discardScratch(path.join(dir, name)); } catch { /* retried at the next open */ }
   }
+  sweepStaleSnapshots(dir, { now });
 }
 
 // A consistent, encrypted copy of the database, taken before an upgrade changes its schema: `bridge.db.pre-v<old>-<UTC stamp>.bak`, mode 0600.
@@ -78,8 +74,15 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
   for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}${tag}.bak`);
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
   const witnesses=()=>witnessRoot??defaultWitnessRoot(filename,{adopt:true});
+  const configProofOrNull=()=>{
+    try { return recoveryConfigProof(configRoot,key,{scratchDirectory:dir}); }
+    catch(error) { if(error.code?.startsWith('token_store_'))return null; throw error; }
+  };
   try {
-    const proof=recoveryConfigProof(configRoot,key,{scratchDirectory:dir}), config_generation=proof?.generation??null;
+    // The login-token database is not something this upgrade changes. When it cannot be proved (marker in cleanup, no marker table, an empty
+    // file, a leftover sidecar without the file, a missing storage key, busy, unreadable), the copy records no configuration generation:
+    // it is archive-only, which is what a copy with no configuration proof already means. Every other refusal still stops the upgrade.
+    const proof=configProofOrNull(), config_generation=proof?.generation??null;
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
     fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
     db.prepare('VACUUM INTO ?').run(scratch);
@@ -87,12 +90,15 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const issuer = issuerGeneration(configRoot);
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
-    if((recoveryConfigProof(configRoot,key,{scratchDirectory:dir})?.generation??null)!==config_generation)throw new Error('owner configuration changed during the snapshot');
+    if((configProofOrNull()?.generation??null)!==config_generation)throw new Error('owner configuration changed during the snapshot');
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(proof?.token_store?{token_store_binding:proof.token_store}:{}), schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     writeWitness(witnesses(), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     if(['witness_unavailable','owner_key_required','snapshot_publication_unconfirmed'].includes(error.code))
       throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded. Existing copies were kept; verify custody before using them.`),{code:error.code});
+    // A named refusal (not a disk error such as ENOSPC) has a cause that more disk space does not fix.
+    if(/^[a-z][a-z_]*$/.test(error.code??''))
+      throw Object.assign(new Error(`pre_upgrade_backup_failed: the database (schema ${oldVersion}) was not upgraded: ${error.message}`),{code:error.code});
     throw new Error(`pre_upgrade_backup_failed: could not copy the database (schema ${oldVersion}) to ${dest} before upgrading it, so it was not upgraded: ${error.message}. Free disk space in ${dir} or make it writable, then start again.`);
   } finally {
     discardScratch(scratch);
