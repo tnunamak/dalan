@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
-import { historyState, homeIdOf, latestWitness } from './restore-witness.mjs';
+import { historyState, homeIdOf, latestBackupWitness, latestWitness } from './restore-witness.mjs';
 import { readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { stampOf } from './pre-migration-backup.mjs';
@@ -60,6 +60,15 @@ export function createAcceptedRecoveryReplay() {
 
 // Rebind the worker's proof to the same retained bytes, exact owner config,
 // current Store history and newest authenticated witness before admission opens.
+function reportRecoveryPointState({dbFile,configRoot,witnessRoot},file,version) {
+  const file_id=fileIdentity(file),key=snapshotKey(readOwnerKey(dbFile));
+  const config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key);
+  if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
+  const witness=latestBackupWitness(witnessRoot,homeIdOf(dbFile));
+  if(!witness)throw new Error(RECOVERY_POINT_REQUIRED);
+  return {file_id,config,witness:witness.witness_generation};
+}
+
 export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version) {
   const file_id=fileIdentity(file);
   const live=historyState(dbFile);
@@ -154,9 +163,11 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     const certify=file=>{
       const version=readSealedHeader(file)?.header.config_manifest_version;
       if(version!==2&&version!==3)return null;
-      const before=recoveryPointState(options,file,version);
+      const stateOf=reportOnly?reportRecoveryPointState:recoveryPointState;
+      const before=stateOf(options,file,version);
       const verifyStagedTimeoutMs=Math.max(0,Math.min(180_000,Math.floor(deadline-performance.now())));
-      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyStaged:true,verifyStagedTimeoutMs,scratchDirectory:scratch});
+      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyStaged:!reportOnly,
+        verifyAdmissionSnapshot:reportOnly,verifyStagedTimeoutMs,scratchDirectory:scratch});
       if(!plan.witness.ok) {
         const code=plan.witness.code;
         if(['restore_artifact_unverified','restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(code))
@@ -164,8 +175,13 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         return null;
       }
       if(plan.witness.generation!==before.witness)return null;
-      const after=recoveryPointState(options,file,version);
-      if(!equal(before,after))throw new Error(RECOVERY_POINT_REQUIRED);
+      const after=stateOf(options,file,version);
+      if(!equal(before,after)) {
+        const code=before.file_id!==after.file_id?'recovery_backup_changed':
+          before.config!==after.config?'restore_config_unverified':
+          before.witness!==after.witness?'recovery_witness_changed':'recovery_serving_state_changed';
+        throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code});
+      }
       return {file,version,state:after};
     };
     const contentHash=file=>{

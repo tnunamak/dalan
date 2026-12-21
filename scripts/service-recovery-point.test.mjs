@@ -91,6 +91,27 @@ function setup(t) {
   return {home,data,dbFile,configRoot,witnessRoot,supported};
 }
 
+test('the report-only check follows its witnessed copy while new jobs and claims arrive',t=>{
+  const h=setup(t);
+  let n=0;
+  const recordWork=()=>{
+    const id='busy-restore-fixture-'+(++n),store=new Store(h.dbFile);
+    try {
+      store.submit({schema_version:1,request_id:id,brief:'synthetic busy work',inputs:[],expected_output:'result',
+        execution_scope:'read-only'},{mode:'none'},null,'fixture-owner');
+      assert.ok(store.claim(id,'dot','fixture-worker',30).claim_id);
+    } finally {store.db.close();}
+  };
+  recordWork();
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},{
+    backup(file,options){const copy=backupDatabase(file,options);recordWork();return copy;},
+    preview(db,copy,options){recordWork();const result=restoreDatabase(db,copy,options);recordWork();return result;},
+  });
+  assert.ok(proof.file);
+  assert.ok(n>=6,'both staged and retained verification saw new work');
+  assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.code,'rollback_past_new_commit');
+});
+
 test('startup replaces the manifest-less recovery gap and reuses the verified point on restart',async t=>{
   const h=setup(t);
   // Construct the manifest-less release format while keeping a genuine
