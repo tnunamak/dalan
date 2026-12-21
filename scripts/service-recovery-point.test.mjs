@@ -91,12 +91,22 @@ function setup(t) {
   return {home,data,dbFile,configRoot,witnessRoot,supported};
 }
 
+// A reopened synthetic store must pass the real clock gate before it admits a job (as in backup-restore-test.mjs).
+function qualifyFixtureClock(store) {
+  const first=store.settlement.drain();
+  if(first.status==='unverified'&&store.settlement.readClock().reason==='anchor_missing') {
+    assert.equal(store.settlement.attestClock('isolated recovery fixture').status,'draining');
+    assert.equal(store.settlement.drain().status,'verified');
+  }
+}
+
 test('the report-only check follows its witnessed copy while new jobs and claims arrive',t=>{
   const h=setup(t);
   let n=0;
   const recordWork=()=>{
     const id='busy-restore-fixture-'+(++n),store=new Store(h.dbFile);
     try {
+      qualifyFixtureClock(store);
       store.submit({schema_version:1,request_id:id,brief:'synthetic busy work',inputs:[],expected_output:'result',
         execution_scope:'read-only'},{mode:'none'},null,'fixture-owner');
       assert.ok(store.claim(id,'dot','fixture-worker',30).claim_id);
@@ -109,7 +119,7 @@ test('the report-only check follows its witnessed copy while new jobs and claims
   });
   assert.ok(proof.file);
   assert.ok(n>=6,'both staged and retained verification saw new work');
-  assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.code,'rollback_past_new_commit');
+  assert.match(restoreDatabase(h.dbFile,proof.file,h).witness.message,/rollback_past_new_commit/);
 });
 
 test('startup replaces the manifest-less recovery gap and reuses the verified point on restart',async t=>{
