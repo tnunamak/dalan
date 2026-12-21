@@ -135,9 +135,10 @@ if (mode === 'files') {
   // arg: root-stays | root-exits. A detached (setsid) grandchild B ignores SIGTERM/SIGINT and writes hb.txt every 200 ms for at most 45 s.
   const exe = process.execPath;
   const beat = 'process.on("SIGTERM",()=>{});process.on("SIGINT",()=>{});const fs=require("fs");const p=process.cwd()+"/hb.txt";let n=0;const end=Date.now()+45000;' +
-    'setInterval(()=>{if(Date.now()>end)process.exit(0);fs.writeFileSync(p,String(++n)+" "+Date.now())},200);';
+    'setInterval(()=>{if(Date.now()>end)process.exit(0);fs.writeFileSync(p,String(++n)+" "+Date.now());if(n===1)process.title=process.argv[1]+"_WRITER"},200);';
   const aCode = 'const {spawn}=require("child_process");spawn(process.execPath,["-e",process.argv[1],process.argv[2]],{detached:true,stdio:["ignore","inherit","inherit"]}).unref();setTimeout(()=>process.exit(0),100);';
   spawn(exe, ['-e', aCode, beat, marker], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }).unref();
+  process.title = marker + '_ROOT';
   console.log('ROOT STARTED CHAIN');
   if (arg === 'root-stays') setInterval(() => {}, 1000);
   else setTimeout(() => process.exit(0), 1500);

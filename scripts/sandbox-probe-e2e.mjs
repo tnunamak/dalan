@@ -6,6 +6,7 @@
 // With --json the human lines go to stderr and stdout carries one JSON object {suite,backend,probes,capabilities,summary}:
 // scripts/capability-table-test.mjs compares its capabilities with the declared table in src/execution.mjs.
 import fs from 'node:fs';
+import { waitForOwnedHeartbeat } from './sandbox-owned-heartbeat.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
@@ -392,8 +393,10 @@ try {
     const mk = newMarker(), a = await newAssignment();
     setCheck(a, { argv: probeArgv('hb', 'root-stays', mk), timeout_ms: 60000 });
     const started = ws.check(a.id, a.claim, 'subject', 'default');
-    const runningPids = await waitForMarker(mk);
-    const pidsDuring = markerPids(mk).length;
+    // An argv marker can appear in a wrapper before the payload is alive.
+    // Count it only after the owned writer has written its first heartbeat.
+    const runningPids = await waitForOwnedHeartbeat(mk, { sleep }) ?? [];
+    const pidsDuring = runningPids.length === 2 ? markerPids(mk).length : 0;
     const tCancel = Date.now();
     const cancelRet = store.cancel(a.id, 'probe cancel');
     const atCancel = store.get(a.id);
