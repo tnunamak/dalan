@@ -1,136 +1,262 @@
 // Copyright The Dalan Contributors
 // SPDX-License-Identifier: Apache-2.0
-// Bounded design model; no host, systemd, live Store or actual upgrade calls.
+// Bounded state model only; no systemd, filesystem or live upgrade effects.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-// Durable barriers: idle, reserve, stopped, masked, census, locked, fenced,
-// captured, copied, verified, compared, selected, healthy, committed, admitted, aborted.
-const initial={p:0,old:0,cap:-1,image:-1,selected:'old',mask:false,lock:false,fence:false,
-  fd:false,verified:false,healthy:false,live:false,private:false,committed:false,newAck:false,
-  crashAt:-1,cuts:0,short:false,late:false,bad:false,hook:false,oldOpen:false,helper:false,
-  cliWrite:false,half:false,abortedOld:-1,timer:false};
-const guards={
-  reserve:'reserve bypass',
-  mask:'legacy recovery hook ran',
-  'fd-census':'open descriptor at freeze',
-  lock:'second updater entered freeze',
-  fence:'old server opened frozen data',
-  'recovery-envelope':'old server opened frozen data',
-  compare:'lost acknowledged old write',
-  verify:'selected unverified bytes',
-  atomic:'split active generation',
-  private:'admission before commit',
-  health:'committed without private health',
-  'no-old-rollback':'old selected after commit',
-  'abort-bytes':'abort changed old bytes',
-  'new-cli':'new CLI wrote while fenced',
-  timer:'automation timer reopened without owner',
-};
-function next(s,remove='',legacyException=false){
+const phases=['idle','intent','stopped','service-masked','timer-masked','all-masked',
+  'census','locked','sentinel-written','fenced','captured','copied','verified','compared',
+  'selection-intent','old-quarantined','selected','post-selection-proof','healthy',
+  'committed','admitted','aborted'];
+const at=Object.fromEntries(phases.map((p,i)=>[p,i]));
+const initial={phase:'idle',serviceMask:false,timerMask:false,shimMask:false,lock:false,
+  fenceRelease:null,oldName:'live',oldBytes:0,cap:null,oldHandle:false,updateHelper:false,wrote:false,
+  selected:'old',complete:false,post:false,health:false,commit:false,admission:false,
+  newAck:false,crashed:false,cut:false,repair:false,handback:null,split:false,
+  maintenanceTouched:false,recoveryTouched:false,timerEnabled:true};
+const is=(s,a,b=a)=>at[a]<=at[s.phase]&&at[s.phase]<=at[b];
+const active=s=>is(s,'intent','committed');
+
+function next(s,remove='',exception=false){
   const out=[];
-  const add=(name,d)=>out.push({name,s:{...s,...d}});
-  const to=(p,d={})=>add('phase '+p,{...d,p});
-  const off=g=>remove===g;
-  const abort=()=>to(15,{selected:'old',mask:false,lock:false,fence:false,oldOpen:false,
-    abortedOld:s.old,old:s.old+Number(off('abort-bytes'))});
-  if(s.p>=0&&s.p<16&&s.crashAt<0&&!s.cuts){
-    for(const name of ['crash','reboot']){
-      add(name+' after '+s.p,{crashAt:s.p,cuts:1,lock:false,live:false});
+  const off=x=>remove===x;
+  const edge=(name,state={})=>out.push({name,s:{...s,...state}});
+  const to=(phase,state={})=>edge(phase,{...state,phase});
+  const abort=()=>to('aborted',{selected:'old',oldName:'live',handback:s.oldBytes,
+    oldBytes:s.oldBytes+Number(off('preserve-handback')),fenceRelease:null,
+    serviceMask:false,timerMask:false,shimMask:false,lock:false,
+    admission:false,health:false,timerEnabled:true,repair:false});
+  // Recovery repeats barriers; it never trusts a lost process-local lock or health.
+  if(!s.cut){
+    for(const action of ['crash','reboot'])edge(action+' at '+s.phase,{
+      cut:true,crashed:true,lock:false,health:false,admission:false,
+    });
+  }
+  if(s.crashed){
+    const phase=s.phase==='admitted'?'committed':s.phase==='healthy'?'post-selection-proof':s.phase;
+    if(is(s,'sentinel-written','post-selection-proof')&&!s.commit&&
+       (s.oldHandle||(s.cap!==null&&s.cap!==s.oldBytes))){
+      // Still fenced with a suspect old generation; the resumed locked path aborts.
+      to(phase,{crashed:false,lock:true,repair:true});
+    }else to(phase,{crashed:false,lock:is(s,'locked','committed')||s.commit});
+  }
+
+  // P1-D: queued activation is modeled even while the timer unit is masked,
+  // just after reboot, and after reopening with the timer intentionally disabled.
+  if(s.timerMask&&s.serviceMask){
+    edge('update timer fires: updater and service masked',
+      off('masks')?{recoveryTouched:true}:{});
+  }else if(s.serviceMask){
+    edge('update timer fires: updater may start, service masked',{updateHelper:true});
+  }else if(s.timerEnabled&&s.oldName==='live'){
+    edge('update timer fires: ordinary old startup before full masks',{oldHandle:true,updateHelper:true});
+  }else edge('update timer fires: updater disabled or candidate-only');
+
+  // P1-A: raw old binary does not rely on systemd. Before a readable sentinel
+  // it may open the old generation; afterwards an existing handle can still write.
+  if(is(s,'census','committed')&&!s.fenceRelease&&s.oldName==='live'&&!s.oldHandle)
+    edge('manually start 0.9.92 against old database',{oldHandle:true});
+  if(s.fenceRelease)
+    edge('manually start 0.9.92: version mismatch refuses before open');
+  if(s.oldHandle&&!s.wrote&&active(s)&&!s.commit)
+    edge('previously opened legacy descriptor acknowledges write',
+      {oldBytes:s.oldBytes+1,wrote:true});
+  if(s.updateHelper&&is(s,'stopped','locked'))
+    edge('old updater exits before interlock check',{updateHelper:false});
+  if(s.oldHandle&&is(s,'stopped','locked'))
+    edge('old process closes after servicing old generation',{oldHandle:false});
+
+  if(s.fenceRelease){
+    for(const verb of ['backup','restore']){
+      edge('new CLI '+verb+(s.lock?': interlock busy; refuses':': takes interlock; sentinel refuses'),
+        off('cli-interlock')?{maintenanceTouched:true}:{});
     }
   }
-  if(s.crashAt>=0){
-    const p=s.p===12 ? 11 : s.p===14 ? 13 : s.p;
-    add('reconcile '+s.crashAt,{p,crashAt:-1,lock:p>=5&&p<=13&&!off('lock')});
-  }
-  if(s.p>=3&&s.p<=13&&!s.committed&&!s.mask&&!s.hook) add('scheduled legacy pre-start',{hook:true});
-  if(s.p>=6&&s.p<=12&&!s.fence&&s.selected==='old'&&!s.oldOpen) add('accidental old server start',{oldOpen:true});
-  if(s.p>=6&&s.p<=12&&s.fence&&off('recovery-envelope')) add('legacy recover consumes native-shaped prepared journal',{fence:false});
-  if(s.p>=6&&s.p<=12&&!s.lock&&!s.helper&&s.crashAt<0) add('delayed legacy updater gets native lock',{helper:true});
-  if(s.p>=6&&s.p<=12&&s.fd&&!s.late) add('held descriptor writes after census',{old:s.old+1,late:true});
-  if(s.p>=6&&s.p<=12&&off('new-cli')&&!s.cliWrite) add('new backup or restore bypasses fence',{cliWrite:true});
-  if(legacyException&&s.p===10&&!s.late) add('exception: manually invoke old 0.9.92 restore after final digest',{old:s.old+1,late:true});
-  if(s.p===11&&!s.private&&!s.newAck) add('new health process admits prematurely',{newAck:true});
-  if(s.crashAt>=0)return out;
-  if(s.p===14){
-    if(!s.newAck)add('acknowledge new write',{newAck:true});
-    if(s.newAck&&off('no-old-rollback'))abort();
-  }
-  switch(s.p){
-    case 0:
-      if(!s.short)add('space or inode reserve unavailable',{short:true});
-      if(!s.short||off('reserve'))to(1);
+  if(exception&&is(s,'compared','selection-intent')&&!s.wrote)
+    edge('forbidden command: hand-run old 0.9.92 restore before quarantine',
+      {oldBytes:s.oldBytes+1,wrote:true});
+  if(exception&&is(s,'old-quarantined','committed'))
+    edge('forbidden command: hand-run old CLI cannot resolve quarantined generation');
+  if(s.crashed)return out;
+
+  switch(s.phase){
+    case 'idle': to('intent');break;
+    case 'intent':to('stopped',{oldHandle:false});break;
+    case 'stopped':to('service-masked',{serviceMask:true});break;
+    case 'service-masked':to('timer-masked',{timerMask:true});break;
+    case 'timer-masked':to('all-masked',{shimMask:true});break;
+    case 'all-masked':
+      if(s.oldHandle||s.updateHelper)abort();else to('census');break;
+    case 'census':
+      if(s.oldHandle||s.updateHelper)abort();else to('locked',{lock:true});break;
+    case 'locked':
+      // The publishing check is after durable sentinel write, not merely before it.
+      if(!s.lock||s.updateHelper||!s.serviceMask||!s.timerMask||!s.shimMask)abort();
+      else to('sentinel-written',{fenceRelease:'candidate'});
       break;
-    case 1: to(2); break;
-    case 2:
-      if(!s.fd)add('discover existing descriptor or restart in stop-to-mask gap',{fd:true});
-      to(3,{mask:!off('mask')}); break;
-    case 3: if(s.fd&&!off('fd-census'))abort();else to(4);break;
-    case 4: to(5,{lock:!off('lock')}); break;
-    case 5: to(6,{fence:!off('fence')}); break;
-    case 6: to(7,{cap:s.old}); break;
-    case 7:
-      if(!s.late)add('detectable side-domain change before final digest',{old:s.old+1,late:true});
-      to(8,{image:s.cap}); break;
-    case 8:
-      if(!s.bad)add('migration integrity failure',{bad:true});
-      if(s.bad&&!off('verify'))abort();else to(9,{verified:!s.bad}); break;
-    case 9: if(s.cap!==s.old&&!off('compare'))abort();else to(10); break;
-    case 10: to(11,{selected:'new',half:off('atomic'),private:!off('private')}); break;
-    case 11:
-      abort();
-      if(!off('health'))to(12,{healthy:true,live:true});else to(12,{live:true});
+    case 'sentinel-written':
+      if((s.oldHandle||s.repair)&&!off('fence-re-census'))abort();else to('fenced');break;
+    case 'fenced':
+      if(s.repair&&!off('fence-re-census'))abort();else to('captured',{cap:s.oldBytes});break;
+    case 'captured':to('copied');break;
+    case 'copied':
+      abort(); // failed verification or incomplete/torn candidate
+      to('verified',{complete:!off('candidate-integrity')});
       break;
-    case 12: abort();if(s.live)to(13,{committed:true});break;
-    case 13:
-      if(!s.live)add('forward-only re-probe of committed candidate',{live:true});
-      else to(14,{mask:false,lock:false,timer:off('timer')});
+    case 'verified':
+      if((s.oldHandle||s.oldBytes!==s.cap||s.repair)&&!off('final-proof'))abort();
+      else to('compared');
+      break;
+    case 'compared':to('selection-intent');break;
+    case 'selection-intent':
+      to('old-quarantined',{oldName:'quarantine'});break;
+    case 'old-quarantined':
+      to('selected',{selected:'new',split:off('atomic-selection')});
+      break;
+    case 'selected':
+      if((s.oldHandle||s.oldBytes!==s.cap||s.repair)&&!off('post-selection-proof'))abort();
+      else to('post-selection-proof',{post:true});
+      break;
+    case 'post-selection-proof':
+      if(s.repair&&!off('post-selection-proof'))abort();
+      else {
+        abort(); // failed private health, no public writes
+        to('healthy',{health:true,...(off('private-admission')?{newAck:true}:{})});
+      }
+      break;
+    case 'healthy':
+      if(s.oldHandle||s.repair||s.oldBytes!==s.cap) {
+        if(!off('post-selection-proof'))abort();
+      }else to('committed',{commit:true});
+      if(off('post-selection-proof')&&(s.oldHandle||s.repair||s.oldBytes!==s.cap))
+        to('committed',{commit:true});
+      break;
+    case 'committed':
+      if(off('forward-only'))abort();
+      if(!s.health)edge('probe committed candidate privately',{health:true});
+      else to('admitted',{admission:true,serviceMask:false,shimMask:false,
+        lock:false,timerEnabled:false});
+      break;
+    case 'admitted':
+      if(!s.newAck)edge('acknowledge candidate write',{newAck:true});
       break;
   }
   return out;
 }
-function broken(s){
-  if(s.short&&s.p>=2&&s.p<15)return 'reserve bypass';
-  if(s.hook)return 'legacy recovery hook ran';
-  if(s.fd&&s.p>=4&&s.p<15)return 'open descriptor at freeze';
-  if(s.helper)return 'second updater entered freeze';
-  if(s.oldOpen)return 'old server opened frozen data';
-  if(s.cliWrite)return 'new CLI wrote while fenced';
-  if(s.half)return 'split active generation';
-  if(s.selected==='new'&&!s.verified)return 'selected unverified bytes';
-  if(s.selected==='new'&&s.image!==s.old)return 'lost acknowledged old write';
-  if(s.newAck&&!s.committed)return 'admission before commit';
-  if(s.committed&&!s.healthy)return 'committed without private health';
-  if(s.committed&&s.selected!=='new')return 'old selected after commit';
-  if(s.p===14&&s.crashAt<0&&!s.live)return 'opened without current private health';
-  if(s.p===15&&s.old!==s.abortedOld)return 'abort changed old bytes';
-  if(s.timer)return 'automation timer reopened without owner';
+
+function invariant(s){
+  if(s.recoveryTouched)return 'legacy recovery housekeeping ran during masks';
+  if(s.maintenanceTouched)return 'new CLI touched fenced data';
+  if(s.split)return 'active generation was not selected as one unit';
+  if(s.handback!==null&&s.oldBytes!==s.handback)return 'abort lost an old write';
+  if(s.commit&&(s.selected!=='new'||s.oldName!=='quarantine'))return 'rollback after commit';
+  if(s.newAck&&!s.commit)return 'candidate write before commit';
+  if(s.admission&&(!s.commit||!s.health||!s.post))return 'admission without proof';
+  if(s.commit&&!s.complete)return 'commit selected an incomplete generation';
+  if(s.commit&&s.oldBytes!==s.cap)return 'commit lost an acknowledged old write';
+  if(is(s,'sentinel-written','admitted'))assert.equal(s.fenceRelease,'candidate');
 }
-function explore(remove='',legacyException=false){
-  const todo=[{s:initial,trace:[]}],seen=new Set(),cuts=new Set();let edges=0,aborts=0,admitted=0;
+
+function explore(remove='',exception=false){
+  let edges=0,aborts=0,admitted=0;
+  const todo=[{s:initial,trace:[]}],seen=new Set(),cuts=new Set(),events=new Set();
   for(let i=0;i<todo.length;i++){
-    const {s,trace}=todo[i],key=JSON.stringify(s);
+    const {s,trace}=todo[i], key=JSON.stringify(s);
     if(seen.has(key))continue;seen.add(key);
-    if(s.p===14)admitted++;
-    if(s.p===15)aborts++;
-    const violation=broken(s);
+    if(s.phase==='admitted')admitted++;
+    if(s.phase==='aborted')aborts++;
+    const violation=invariant(s);
     if(violation)return {violation,trace,states:seen.size,edges};
-    for(const e of next(s,remove,legacyException)){
-      edges++;if(/^(crash|reboot) /.test(e.name))cuts.add(e.name);
+    for(const e of next(s,remove,exception)){
+      edges++;events.add(e.name);
+      if(/^(crash|reboot) at /.test(e.name))cuts.add(e.name);
       todo.push({s:e.s,trace:[...trace,e.name]});
     }
   }
-  return {states:seen.size,edges,cuts:[...cuts].sort(),aborts,admitted};
+  return {states:seen.size,edges,cuts:[...cuts].sort(),aborts,admitted,events};
 }
-test('attended migration preserves generations at every modeled crash or reboot boundary',()=>{
+const step=(s,name,remove='',exception=false)=>{
+  const event=next(s,remove,exception).find(e=>e.name===name);
+  assert.ok(event,`missing ${name} from ${s.phase}`);
+  return event.s;
+};
+const until=(phase,remove='')=>phases.slice(1,at[phase]+1).reduce((s,name)=>step(s,name,remove),initial);
+
+test('attended migration checks every reachable single crash/reboot cut',()=>{
   const r=explore();assert.equal(r.violation,undefined,JSON.stringify(r));
-  assert.equal(r.cuts.length,32);assert.ok(r.aborts&&r.admitted);
-  console.log(`attended model: ${r.states} states, ${r.edges} transitions, ${r.cuts.length} crash/reboot boundary events, ${r.aborts} aborted states, ${r.admitted} admitted states`);
+  assert.equal(r.cuts.length,phases.length*2);assert.ok(r.aborts&&r.admitted);
+  console.log(`attended model: ${r.states} states, ${r.edges} transitions, ${r.cuts.length} crash/reboot events, ${r.aborts} aborted states, ${r.admitted} admitted states`);
 });
-for(const [gate,expected] of Object.entries(guards))test('negative control: '+gate,()=>{
-  const r=explore(gate);assert.equal(r.violation,expected,JSON.stringify(r));
+test('A: old server opens after census; publication re-census aborts without losing its write',()=>{
+  const opened=step(until('locked'),'manually start 0.9.92 against old database');
+  const fenced=step(opened,'sentinel-written');
+  const wrote=step(fenced,'previously opened legacy descriptor acknowledges write');
+  const stopped=step(wrote,'aborted');
+  assert.equal(stopped.oldBytes,1);
+  assert.equal(stopped.selected,'old');
+  assert.equal(invariant(stopped),undefined);
+
+  // A weakened re-census really can let that handle write after the capture.
+  let late=step(step(fenced,'fenced','fence-re-census'),'captured','fence-re-census');
+  late=step(late,'previously opened legacy descriptor acknowledges write','fence-re-census');
+  for(const name of ['copied','verified','aborted'])late=step(late,name,'fence-re-census');
+  assert.equal(late.oldBytes,1);
 });
-test('a manually invoked old CLI restore after final digest remains an exception',()=>{
-  const r=explore('',true);assert.equal(r.violation,'lost acknowledged old write',JSON.stringify(r));
-  assert.ok(r.trace.some(step=>step.startsWith('exception:')));
+for(const verb of ['backup','restore']){
+  test(`B/C: new CLI ${verb} refuses at every fenced cut, before and after reboot`,()=>{
+    for(const phase of phases.slice(at['sentinel-written'],at.admitted+1)){
+      const s=until(phase);
+      for(const v of [s,step(s,'reboot at '+phase)]){
+        const label='new CLI '+verb+(v.lock?': interlock busy; refuses':': takes interlock; sentinel refuses');
+        assert.deepEqual(step(v,label),v);
+      }
+    }
+  });
+}
+test('C: old offline CLI is forbidden; post-selector proof rescues a pre-quarantine write',()=>{
+  let s=until('selection-intent');
+  s=step(s,'forbidden command: hand-run old 0.9.92 restore before quarantine','',true);
+  s=step(step(s,'old-quarantined'),'selected');
+  assert.equal(s.oldName,'quarantine');
+  assert.deepEqual(step(s,'forbidden command: hand-run old CLI cannot resolve quarantined generation','',true),s);
+  s=step(s,'aborted');
+  assert.equal(s.oldBytes,1);
+  assert.equal(s.oldName,'live');
+  assert.equal(s.selected,'old');
+  assert.equal(invariant(s),undefined);
 });
+test('D: queued update timer tries each phase and immediately after reboot',()=>{
+  for(const phase of phases.slice(0,at.admitted+1)){
+    const s=until(phase);
+    for(const v of [s,step(s,'reboot at '+phase)]){
+      const timer=next(v).filter(e=>e.name.startsWith('update timer fires:'));
+      assert.equal(timer.length,1,phase);
+      if(v.timerMask&&v.serviceMask)
+        assert.match(timer[0].name,/updater and service masked/u);
+      assert.equal(timer[0].s.selected,v.selected);
+      assert.equal(timer[0].s.oldBytes,v.oldBytes);
+    }
+  }
+});
+for(const [gate,expected] of Object.entries({
+  'candidate-integrity':'commit selected an incomplete generation',
+  'atomic-selection':'active generation was not selected as one unit',
+  'preserve-handback':'abort lost an old write',
+  'private-admission':'candidate write before commit',
+  'forward-only':'rollback after commit',
+  'post-selection-proof':'commit lost an acknowledged old write',
+})){
+  test('data invariant control: '+gate,()=>{
+    const r=explore(gate,gate==='post-selection-proof');
+    assert.equal(r.violation,expected,JSON.stringify(r));
+  });
+}
+for(const [gate,expected] of Object.entries({
+  masks:'legacy recovery housekeeping ran during masks',
+  'cli-interlock':'new CLI touched fenced data',
+})){
+  test('wiring check only: '+gate,()=>{
+    const r=explore(gate);
+    assert.equal(r.violation,expected,JSON.stringify(r));
+  });
+}
