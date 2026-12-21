@@ -21,10 +21,16 @@ const fail = message => { removeScratch(); process.stderr.write(`restore-check: 
 // is an unfinished write and still is.
 // The flag is only a flag before the positionals, and only once: a path or request id literally named `--live-config` later is data, not eaten.
 const args = process.argv.slice(2);
-let liveConfig = false;
-if (args[0] === '--live-config') { liveConfig = true; args.shift(); if (args[0] === '--live-config') fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]'); }
+let liveConfig = false, rawTokenStore = false;
+// `--raw-token-store` (with `--live-config`) keeps the historical read of the login-token database for backups of manifest version 2 and 3, which are bound to its file bytes.
+const USAGE = 'usage: restore-check.mjs [--live-config [--raw-token-store]] DATA_ROOT CONFIG_ROOT [REQUEST_ID]';
+if (args[0] === '--live-config') {
+  liveConfig = true; args.shift();
+  if (args[0] === '--raw-token-store') { rawTokenStore = true; args.shift(); }
+  if (args[0] === '--live-config' || args[0] === '--raw-token-store') fail(USAGE);
+}
 const [dataRoot, configRoot, requestId, extra] = args;
-if (!dataRoot || !configRoot || extra !== undefined || (requestId?.startsWith('-') && requestId !== '--live-config')) fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
+if (!dataRoot || !configRoot || extra !== undefined || (requestId?.startsWith('-') && requestId !== '--live-config')) fail(USAGE);
 // The sidecar relaxation keys on the config root; if both roots are one folder it would relax the staged candidate too.
 if (liveConfig) {
   const canon = r => { try { return fs.realpathSync(r); } catch { return path.resolve(r); } };
@@ -130,7 +136,7 @@ function openConfigStore(file, basename) {
   }
   // The login-token database of a live settings folder is rewritten by the running service, so a raw read can mix two states. SQLite's
   // own reader gives a private consistent copy, and only that copy is opened here. Archives and copied folders keep the raw path below.
-  if (liveConfig && basename === 'as.sqlite') {
+  if (liveConfig && !rawTokenStore && basename === 'as.sqlite') {
     try {
       const snapshot = snapshotSqlite(file, { scratchDirectory: os.tmpdir() });
       scratchDirs.add(path.dirname(snapshot.path));

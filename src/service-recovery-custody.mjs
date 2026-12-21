@@ -7,7 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 import { SubscriptionCodec } from './subscription-storage.mjs';
 import { PUBLISHER_CREDENTIAL_DIR } from './publisher-credential.mjs';
-import { tokenStoreBinding } from './as-snapshot.mjs';
+import { TOKEN_STORE_FILE, tokenStoreBinding } from './as-snapshot.mjs';
+import { asOwnerLockNames } from './as-files.mjs';
+import { EXPIRED_ARTIFACT_CONDITION, expiredArtifactParams } from './artifact-expiry.mjs';
 
 const refuse=(code,message)=>Object.assign(new Error(message),{code});
 const notReady=()=>refuse('upgrade_custody_unverified','This managed schema change needs a verified owner-encrypted snapshot of the exact Store, configuration, authorization state and retained artifacts. The current database-only backup is not that snapshot. No service switch was started.');
@@ -35,7 +37,8 @@ export function requireUpgradeCustody(dbFile,rehearsal) {
 // Version 4 binds the login-token database by its own mark (as-snapshot.mjs) instead of its file times and bytes, which the
 // running service rewrites every few minutes. Versions 2 and 3 keep their exact rules and are never read under another's.
 export const RECOVERY_CONFIG_MANIFEST_VERSION = 4;
-const TOKEN_FILES = new Set(['as.sqlite','as-owner.sqlite'].flatMap(name=>[name,name+'-wal',name+'-shm',name+'-journal']));
+// The token database and the owner lock (named by as-files.mjs, which alone owns the lock path) are runtime state, bound by the mark below and never by bytes or times.
+const TOKEN_FILES = new Set([...[TOKEN_STORE_FILE].flatMap(name=>[name,name+'-wal',name+'-shm',name+'-journal']),...asOwnerLockNames()]);
 const sameDirStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.mode===b?.mode&&a?.uid===b?.uid;
 const sameStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.ctimeNs===b?.ctimeNs
   &&a?.mtimeNs===b?.mtimeNs&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.size===b?.size&&a?.nlink===b?.nlink;
@@ -189,7 +192,15 @@ export function requireRecoveryReadback(data,config) {
 // A database-only package cannot carry an artifact body. In-place use is possible only
 // when each indexed immutable body still exists with the exact recorded bytes at the
 // owner Store's local workspace; anything else remains a read-only archive.
-export function verifyRecoveryArtifacts(candidate,dbFile,{allowEndedUnfinished=false,at=Date.now()}={}) {
+// `maintenance` (the automatic check and a real restore of a version 3 or 4 backup, schema 90 only) adds two exceptions, and no others:
+//  1. An upload that was never sealed (kind 'upload', sealed 0) was never accepted: every reader and the finish path use sealed uploads only,
+//     so its file is not checked.
+//  2. A sealed body whose file is gone (ENOENT only) because the hourly clean-up (workspace.mjs sweepExpired) removed it after the backup was
+//     made. It is excused only when the clean-up's own condition (artifact-expiry.mjs) holds for that row in the backup at the moment the
+//     missing file is found, the live Store does not hold the row under a longer retention, and nothing is promised to anybody: a file still
+//     held by a claimed job, a W2 return promise or an input binding is still required. A file that exists is always fully hashed.
+// `clock` is read only after a file is found missing.
+export function verifyRecoveryArtifacts(candidate,dbFile,{maintenance=false,clock=Date.now}={}) {
   const unavailable=()=>refuse('restore_artifact_unverified','A retained artifact body cannot be verified against the saved Store. The current Store was not changed. This copy is archive-only.');
   const dir=path.dirname(dbFile), share=path.dirname(dir), local=path.dirname(share), home=path.dirname(local);
   const knownHome=['dalan','dot-bridge'].includes(path.basename(dir))&&path.basename(share)==='share'&&path.basename(local)==='.local';
@@ -197,20 +208,30 @@ export function verifyRecoveryArtifacts(candidate,dbFile,{allowEndedUnfinished=f
   const buffer=Buffer.alloc(65536);
   try {
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='artifacts' AND type='table'").get())return;
-    const maintenance=allowEndedUnfinished&&Number.isSafeInteger(at)&&db.prepare('PRAGMA user_version').get().user_version===90;
-    const rows=maintenance
-      ? db.prepare(`SELECT a.path,a.size,a.sha256,a.sealed,a.kind,j.status AS job_status,c.lease_deadline_at
-        FROM artifacts a LEFT JOIN assignments j ON a.request_id=j.request_id
-        LEFT JOIN claims c ON c.claim_id=a.claim_id AND c.request_id=a.request_id`)
-      : db.prepare('SELECT path,size,sha256,sealed FROM artifacts');
+    const sweepable=maintenance&&db.prepare('PRAGMA user_version').get().user_version===90;
+    const rows=db.prepare(sweepable?'SELECT id,path,size,sha256,sealed,kind,retention_until FROM artifacts':'SELECT path,size,sha256,sealed FROM artifacts');
+    // True only when the clean-up could have removed this row's file after the backup was made.
+    const sweptAway=row=>{
+      const now=clock();
+      const retained=Date.parse(row.retention_until??'');
+      if(!Number.isSafeInteger(now)||!Number.isFinite(retained)||retained>now)return false;
+      const held=`SELECT 1 FROM artifacts x WHERE x.id=? AND ${EXPIRED_ARTIFACT_CONDITION}`, params=[row.id,...expiredArtifactParams(now)];
+      if(!db.prepare(held).get(...params))return false;
+      const live=new DatabaseSync(dbFile,{readOnly:true});
+      try {
+        if(!live.prepare("SELECT 1 FROM sqlite_master WHERE name='artifacts' AND type='table'").get())return true;
+        if(!live.prepare('SELECT 1 FROM artifacts WHERE id=?').get(row.id))return true;
+        return !!live.prepare(held).get(...params); // the live Store still has it: it must be expired there too
+      } finally { live.close(); }
+    };
     for(const row of rows.iterate()) {
-      const endedAt=typeof row.lease_deadline_at==='string'?Date.parse(row.lease_deadline_at):NaN;
-      // An unpublished upload on a finished assignment with an expired lease is not an immutable body.
-      if(maintenance&&row.kind==='upload'&&row.sealed===0&&row.job_status==='finished'&&Number.isFinite(endedAt)&&endedAt<=at)continue;
+      if(sweepable&&row.kind==='upload'&&row.sealed===0)continue;
       if(!knownHome||row.sealed!==1||!Number.isSafeInteger(row.size)||row.size<0||!/^[0-9a-f]{64}$/.test(row.sha256??'')||typeof row.path!=='string')throw unavailable();
       const root=path.dirname(row.path), roots=['dalan','dot-bridge'].map(name=>path.join(home,'.tmp',name,'artifacts'));
       if(!roots.includes(root)||fs.realpathSync(root)!==root)throw unavailable();
-      const fd=fs.openSync(row.path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+      let fd;
+      try { fd=fs.openSync(row.path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK); }
+      catch(error) { if(sweepable&&error.code==='ENOENT'&&sweptAway(row))continue; throw unavailable(); }
       try {
         const stat=fs.fstatSync(fd,{bigint:true});
         if(!stat.isFile()||stat.uid!==BigInt(process.getuid())||stat.size!==BigInt(row.size))throw unavailable();
@@ -221,8 +242,15 @@ export function verifyRecoveryArtifacts(candidate,dbFile,{allowEndedUnfinished=f
           if(n===0)throw unavailable();
           offset+=n;h.update(buffer.subarray(0,n));
         }
-        const after=fs.fstatSync(fd,{bigint:true}), at=fs.lstatSync(row.path,{bigint:true});
-        if(after.ctimeNs!==stat.ctimeNs||after.mtimeNs!==stat.mtimeNs||at.ino!==stat.ino||at.dev!==stat.dev||h.digest('hex')!==row.sha256)throw unavailable();
+        let named;
+        try { named=fs.lstatSync(row.path,{bigint:true}); } catch(error) { if(error.code!=='ENOENT')throw error; }
+        if(named===undefined) {
+          // Removed while it was being read. Deleting a file changes its change time, so that is not compared; the bytes still must match.
+          if(!sweepable||h.digest('hex')!==row.sha256||!sweptAway(row))throw unavailable();
+          continue;
+        }
+        const after=fs.fstatSync(fd,{bigint:true});
+        if(after.ctimeNs!==stat.ctimeNs||after.mtimeNs!==stat.mtimeNs||named.ino!==stat.ino||named.dev!==stat.dev||h.digest('hex')!==row.sha256)throw unavailable();
       } finally { fs.closeSync(fd); }
     }
   } catch { throw unavailable(); } finally { db.close(); }

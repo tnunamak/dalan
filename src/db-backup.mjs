@@ -228,12 +228,15 @@ function stageCopy(file, dbFile, scratchDirectory = null) {
 
 const liveState = dbFile => { try { return historyState(dbFile); } catch { return null; } };
 
-function checkStagedConfig(stage, dbFile, configRoot, timeout) {
+// `rawTokenStore` keeps the historical reading of the login-token database for backups of manifest version 2 and 3: those were bound to
+// file bytes and times, so reading the live file through SQLite (which may create -wal and -shm files beside it) would make them fail
+// the very next comparison. Only version 4 is bound by the token store's own mark and is read through a snapshot.
+function checkStagedConfig(stage, dbFile, configRoot, timeout, { rawTokenStore = false } = {}) {
   try {
     const keyFile = `${path.join(fs.realpathSync(path.dirname(dbFile)),path.basename(dbFile))}.secrets/storage.key`;
     if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
-    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], {
-      encoding: 'utf8', timeout, ...(timeout===undefined?{}:{env:{...process.env,TMPDIR:stage.stageDir}}),
+    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', ...(rawTokenStore?['--raw-token-store']:[]), stage.stageDir, configRoot], {
+      encoding: 'utf8', timeout, env: { ...process.env, TMPDIR: stage.stageDir },
     });
     if(check.error?.code==='ETIMEDOUT')throw fail('restore_check_timeout','The staged configuration check reached its time limit. Nothing was changed.');
     const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout)?.trim() ?? '';
@@ -298,19 +301,21 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
           throw fail(proof.token_store==='absent'?'token_store_missing':'token_store_changed','The login-token database is not the one this backup was made with. The current Store was not changed. This copy is archive-only.');
         throw unproved();
       }
-      verifyRecoveryArtifacts(stage.staged,dbFile,{allowEndedUnfinished:true,at:now});
+      verifyRecoveryArtifacts(stage.staged,dbFile,{maintenance:true});
     };
     if(verifyAdmissionSnapshot) {
       try {
-        if(header?.kind!=='backup'||!Number.isSafeInteger(verifyStagedTimeoutMs)||verifyStagedTimeoutMs<=0||verifyStagedTimeoutMs>180_000)
+        if(header?.kind!=='backup'||!Number.isSafeInteger(verifyStagedTimeoutMs)||verifyStagedTimeoutMs>180_000)
           throw fail('admission_snapshot_unverified','Require a sealed backup and a bounded verification window.');
+        // A used-up budget is a timeout, not an unverifiable backup.
+        if(verifyStagedTimeoutMs<=0)throw fail('restore_check_timeout','No time budget remains for the staged configuration check. Nothing was changed.');
         const certify=()=>{
           assertConfig();
           return checkAdmissionSnapshot({witnessRoot:root,homeId,candidate,issuer,live:liveState(dbFile),
             now,createdAt:header.created_at});
         };
         certify();
-        checkStagedConfig(stage,dbFile,configRoot,verifyStagedTimeoutMs);
+        checkStagedConfig(stage,dbFile,configRoot,verifyStagedTimeoutMs,{rawTokenStore:header.config_manifest_version!==4});
         const record=certify();
         plan.witness={ok:true,generation:record.witness_generation,at:record.at};
         plan.recovery_point_only=true;
@@ -327,7 +332,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
         try {
           if(!Number.isSafeInteger(verifyStagedTimeoutMs)||verifyStagedTimeoutMs<=0||verifyStagedTimeoutMs>180_000)
             throw fail('restore_check_timeout','No time budget remains for the staged configuration check. Nothing was changed.');
-          checkStagedConfig(stage,dbFile,configRoot,verifyStagedTimeoutMs);
+          checkStagedConfig(stage,dbFile,configRoot,verifyStagedTimeoutMs,{rawTokenStore:header?.config_manifest_version!==4});
           seen=verdict(liveState(dbFile));
         }
         catch(error) { seen={ok:false,code:error.code??'restore_check_failed',message:error.message}; }
@@ -349,7 +354,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
       try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
       catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
       if (configRoot) {
-        const output = checkStagedConfig(stage, dbFile, configRoot);
+        const output = checkStagedConfig(stage, dbFile, configRoot, undefined, { rawTokenStore: header?.config_manifest_version !== 4 });
         // Embed the check report with this restore's qualification, not the standalone check's
         // archive-only label: the witness verdict above is what qualifies the restored home.
         let reportOutput = output;

@@ -231,12 +231,17 @@ export function loadKeys(dir) {
   const ordered = [jwks.keys.find(k => k.kid === jwks.signing_kid), ...jwks.keys.filter(k => k.kid !== jwks.signing_kid)];
   return { jwks: { keys: ordered }, signingKid: jwks.signing_kid, cookieKeys: cookies.keys.map(e => e.key) };
 }
+// The top-level settings-folder names that are the owner lock's own runtime state; see acquireAsOwner's `namesOnly`.
+export const asOwnerLockNames = () => acquireAsOwner(null, { namesOnly: true });
 const newEcKey = () => ({ ...generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' }), use: 'sig', alg: 'ES256', kid: randomUUID() });
 
 // ---- exclusive ownership of the AS state -------------------------------------------------------------------------
 // Hold this exclusive transaction for the owner's lifetime. The kernel releases it on exit, SIGTERM or SIGKILL.
 // Never unlink this database: every starter and rotation must contend on the same inode.
-export function acquireAsOwner(dir) {
+// `namesOnly` opens nothing: it answers which top-level names of the settings folder are the lock itself and its SQLite sidecars. They are runtime
+// state, not configuration, so a caller that fingerprints the settings folder (service-recovery-custody.mjs) leaves them out. The lock path stays here.
+export function acquireAsOwner(dir, { namesOnly = false } = {}) {
+  if (namesOnly) return ['as-owner.sqlite'].flatMap(name => [name, `${name}-wal`, `${name}-shm`, `${name}-journal`]);
   assertPrivateDir(dir);
   if (process.platform === 'linux') {
     const type = Number(fs.statfsSync(dir).type) >>> 0;
