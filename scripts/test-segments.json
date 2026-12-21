@@ -348,6 +348,7 @@
   "node scripts/sandbox-source-exemption-test.mjs",
   "node scripts/check-cancel-await-test.mjs",
   "node scripts/capability-table-test.mjs",
+  "node --test scripts/sandbox-owned-heartbeat.test.mjs",
   "node scripts/sandbox-stop-test.mjs",
   "node --test scripts/host-stop-path-audit-test.mjs",
   "node scripts/capability-gate.mjs",
