@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {test} from 'node:test';
+import {newerThanLatest} from './check-release-newer-than-latest.mjs';
 
 const load = name => fs.readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
 // These workflows use flow-list branches and indentation-delimited named steps.
@@ -34,4 +35,18 @@ test('tag publication keeps the exact push Tests and release gates on both eligi
     assert.ok(workflow.includes(check),'missing release gate '+check);
   }
   assert.match(step(workflow,'Publish'),/if: github\.ref_type == 'tag'\n\s+run: npm publish --provenance --access public --tag latest/u);
+});
+
+test('a release never moves npm latest backwards',()=>{
+  const guard=step(load('publish'),'Release is newer than npm latest');
+  assert.match(guard,/npm view @tnunamak\/dalan dist-tags\.latest/u);
+  assert.match(guard,/node scripts\/check-release-newer-than-latest\.mjs/u);
+  const workflow=load('publish');
+  assert.ok(workflow.indexOf('Release is newer than npm latest')<workflow.indexOf('      - name: Publish'),'the guard runs before Publish');
+  assert.equal(newerThanLatest('0.9.95','0.9.94'),true);
+  assert.equal(newerThanLatest('0.9.96','0.9.97'),false,'a maintenance tag after a newer main release is refused');
+  assert.equal(newerThanLatest('0.9.95','0.9.95'),false);
+  assert.equal(newerThanLatest('0.10.0','0.9.99'),true);
+  assert.throws(()=>newerThanLatest('0.9.95',''),/not a stable release version/u,'an unreadable latest fails closed');
+  assert.throws(()=>newerThanLatest('0.9.95-rc.1','0.9.94'),/not a stable release version/u);
 });

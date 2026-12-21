@@ -8,7 +8,8 @@ This maintenance build stays on database schema 90. The background backup check 
 
 ### Before you update
 
-If you run 0.9.93 or 0.9.94, do not install 0.9.95 with npm i -g; stay on your version. Its managed updater refuses 0.9.95 and keeps serving.
+- **From 0.9.92.** Take the update as usual; the managed updater installs 0.9.95 and keeps your data.
+- **From 0.9.93 or 0.9.94.** Do not install 0.9.95 with npm i -g; stay on your version. Its managed updater refuses 0.9.95 and keeps serving.
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
