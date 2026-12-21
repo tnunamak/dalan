@@ -2661,7 +2661,41 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const requestId=id(a.request_id);
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const row=store.get(requestId);
-      if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
+      // Match the current grant and pairing before delivering notes, input,
+      // progress, artifacts or result. A request ID alone is only enough for epoch one.
+      const proofClaimId=a.claim_id??(row.claim?.epoch===1?row.claim.claim_id:null);
+      let privateGrant=null;
+      if(proofClaimId&&row.status==='claimed'&&!row.cancellation_requested&&!row.authority_revoked&&row.target_worker===worker) {
+        try {
+          const live=store.liveHeldClaim(requestId,proofClaimId,subject,worker);
+          if(live&&!store.workerRunCapEnded(live)&&!store.parkedClaim(requestId,proofClaimId)) {
+            store.assertWorkerConnection(requestId,proofClaimId,subject,worker,connectionId);
+            store.assertRetryConnection(requestId,live,worker,connectionId);
+            privateGrant=live;
+          }
+        } catch { /* A read without the exact live authority remains status only. */ }
+      }
+      if(!privateGrant) {
+        const fields=['request_id','status','target_worker','execution','review','created_at','valid_until','cancellation_requested','authority_revoked'];
+        const status=Object.fromEntries(fields.filter(field=>Object.hasOwn(row,field)).map(field=>[field,row[field]]));
+        const {holds_your_slot,uses_your_lane}=store.workerSlotFacts(row,worker,subject);
+        const offered=row.status==='queued'?store.listPending(worker,{generation:pollGeneration(principal),withMessages:false,assignmentsOnly:true,workerPoll:true})
+          .find(item=>item.request_id===requestId&&!item.blocked&&!item.resume):null;
+        // Match the claim that actually submitted this stored report, not any
+        // historical claim for the job. The lifecycle event rules out a bridge-generated report.
+        // Built-ins need the recorded pairing. On the existing external OAuth
+        // surface, a verified allowed issuer/subject owns a legacy NULL-pairing claim.
+        const legacyOAuth=!principal.builtin&&!principal.local&&!!externalOauth&&principal.issuer===externalOauth.OAUTH_ISSUER;
+        const recordedIdentity=connectionId?true:connectionId===null&&legacyOAuth;
+        const receipt=row.report&&recordedIdentity?store.db.prepare(`SELECT r.receipt_id,r.outcome,r.summary FROM reports r
+          JOIN claims c ON c.request_id=r.request_id AND c.claim_id=r.claim_id
+          WHERE r.request_id=? AND c.subject=? AND c.worker=? AND c.connection_id IS ?
+          AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=r.request_id
+            AND e.claim_id=r.claim_id AND e.type='completed' AND e.actor=?)`).get(requestId,subject,worker,connectionId,`worker:${subject}`):null;
+        return {...status,holds_your_slot,uses_your_lane,report:receipt??null,
+          ...(offered?{assignment:{brief:offered.title}}:{}),
+          ...(receipt?{owner_evidence:'not_visible_after_grant_ended'}:{})};
+      }
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       // The stable get takes no claim_id: the holder's own active grant is the one recovery is projected for.
       const recoveryClaim=a.claim_id??store.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND state='active'").get(requestId)?.claim_id;
