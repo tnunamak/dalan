@@ -19,7 +19,7 @@ const begin={phase:'idle',selected:LEGACY,epoch:0,route:LEGACY,oldOpen:true,sock
   lastFenceSource:null, canonicalDenied:false, selectedProof:true, foreignAccepted:false,
   restoredOld:false, changedDuringHold:false, abortImage:null, abortExpected:null, schema:90,
   remoteLegacyWriter:false, backupTouched:false, pathOwner:LEGACY, bootAuthorityFloor:0,
-  undoProbe:false, hookEpoch:0, retiredWakeAccepted:false};
+  undoProbe:false, hookEpoch:0, retiredWakeAccepted:false, privateBridge:false, privateDetected:false, privateJobs:0};
 const copy = image => ({...image});
 const fullJobs = image => image.base|image.wal;
 const active = s => s[s.selected];
@@ -27,7 +27,8 @@ const target = s => s.intent === 'enroll' ? MANAGED : LEGACY;
 const same = (a,b)=>a!==null&&b!==null&&fullJobs(a)===fullJobs(b)&&a.receipts===b.receipts&&a.links===b.links;
 const valid = i => i!==null&&fullJobs(i)===i.receipts&&i.receipts===i.links;
 const writerHold = s => s.admitted===null;
-const legacyCanOpen = s => s.pathOwner===LEGACY && !s.cut && !writerHold(s);
+// A recreated owner path can open a private Store, not the retired enrolled Store.
+const legacyCanOpen = s => s.pathOwner===LEGACY && !s.privateBridge && !s.cut && !writerHold(s);
 const phases=['idle','intent','drained','cold','captured','staged','verified','retired','undo-proved','committed','admitted',
   'abort-staged','abort-restored','abort-verified','aborted'];
 const routeKinds=['old-window','old-helper','timer','wake-hook','restore-history','backup-history','other-home'];
@@ -65,8 +66,11 @@ function edges(s, mutation='') {
     if(legacyCanOpen(s)&&!s.oldFd)add('legacy opens write-capable handle',{oldFd:true});
     if(s.epoch>0&&s.hookEpoch===s.epoch)
       add('previous ingress epoch reaches the current endpoint',{retiredWakeAccepted:mutation==='stale-webhook'});
-    if(s.selected===MANAGED&&mutation==='replaceable-legacy-parent')
-      add('legacy parent can be replaced',{pathOwner:LEGACY});
+    if(s.selected===MANAGED&&s.admitted===MANAGED&&!s.privateBridge)
+      add('legacy parent replaced: detect empty private bridge',{pathOwner:LEGACY,privateBridge:true,
+        privateDetected:mutation!=='missed-private-status',privateJobs:0});
+    if(s.privateBridge&&s.admitted===MANAGED&&mutation==='replaceable-legacy-parent')
+      add('bad enrolled fallback to the recreated path',{route:'foreign',foreignAccepted:true});
   }
   for(const kind of routeKinds) {
     // All legacy route attempts are explicit. Before old cutoff, ordinary sanctioned mutations still land in the old
@@ -112,7 +116,7 @@ function edges(s, mutation='') {
     if(['drop-wal','drop-receipt','drop-artifact','undo-stale-copy'].includes(mutation))
       add('bad publication skips full verification',{phase:'verified',stageProof:true});
   }
-  if(s.phase==='verified')go('retired',{canonicalDenied:true,pathOwner:'root'});
+  if(s.phase==='verified')go('retired',{canonicalDenied:true,pathOwner:'root',privateBridge:false,privateDetected:false,privateJobs:0});
   // Undo validates the exact staged old-release binding under the restricted boot, not by opening the public route.
   if(s.phase==='retired'&&s.intent==='undo'&&s.stageProof)go('undo-proved',{undoProbe:true});
   if((s.phase==='retired'&&s.intent==='enroll'||s.phase==='undo-proved'&&s.undoProbe)&&s.stageProof) {
@@ -138,7 +142,9 @@ function edges(s, mutation='') {
 }
 function violation(s) {
   if (s.oldOpen && s.socketOpen)return 'two writers';
-  if (s.selected===MANAGED&&legacyCanOpen(s))return 'legacy path still permits a writer';
+  if (s.selected===MANAGED&&legacyCanOpen(s))return 'retired enrolled Store still permits a legacy writer';
+  if (s.privateBridge&&(!s.privateDetected||s.privateJobs!==0||s.selected!==MANAGED||s.route!==MANAGED))
+    return 'recreated owner Store is not detected, empty and unreachable';
   if (s.retiredWakeAccepted)return 'retired ingress credential accepted';
   if (s.epoch!==s.bootAuthorityFloor)return 'authority rolled behind the independent witness';
   if (s.admitted===LEGACY&&s.epoch===2&&!s.undoProbe)return 'legacy authority without undo probe';
@@ -157,7 +163,7 @@ function violation(s) {
 const selectedAfterCold=s=>s.intent!==null&&s.lastFenceSource!==null&&s.phase!=='admitted';
 function explore(mutation='') {
   const seen=new Set(), states=[{s:begin,trace:[]}], cuts=new Set(), tried=new Set();
-  let transitions=0, forward=false,undo=false,refusedNewer=false;
+  let transitions=0, forward=false,undo=false,refusedNewer=false,privateDetected=false;
   for(let i=0;i<states.length;i++){
     const {s,trace}=states[i],key=JSON.stringify(s);
     if(seen.has(key))continue;
@@ -165,6 +171,7 @@ function explore(mutation='') {
     const error=violation(s);
     if(error)return { error, trace, states:seen.size };
     forward ||= s.admitted===MANAGED&&s.epoch===1;
+    privateDetected ||= s.privateBridge&&s.privateDetected&&s.route===MANAGED&&s.privateJobs===0;
     undo ||= s.admitted===LEGACY&&s.epoch===2&&(s.seenAck&4)!==0;
     for(const [name,next] of edges(s,mutation)){
       transitions++;
@@ -177,12 +184,12 @@ function explore(mutation='') {
       if(JSON.stringify(next)!==key)states.push({s:next,trace:[...trace,name]});
     }
   }
-  return {states:seen.size,transitions,cuts,tried,forward,undo,refusedNewer};
+  return {states:seen.size,transitions,cuts,tried,forward,undo,refusedNewer,privateDetected};
 }
 test('safe cutovers exhaust crash+reboot boundaries, old routes, both directions and schema-92 undo refusal',()=>{
   const proof=explore();
   assert.equal(proof.error,undefined,JSON.stringify(proof.trace));
-  assert.ok(proof.forward&&proof.undo&&proof.refusedNewer);
+  assert.ok(proof.forward&&proof.undo&&proof.refusedNewer&&proof.privateDetected);
   assert.deepEqual([...proof.tried].sort(),[...routeKinds].sort());
   for(const direction of ['enroll','undo'])for(const phase of phases.slice(1,-1))for(const fault of supported) {
     if(direction==='enroll'&&phase==='undo-proved')continue;
@@ -192,7 +199,7 @@ test('safe cutovers exhaust crash+reboot boundaries, old routes, both directions
 });
 for(const mutant of ['drop-wal','drop-receipt','drop-artifact','undo-stale-copy','rewind-after-commit',
   'alternate-client-route','backup-before-fence','live-fd-write','remote-legacy-authority','admit-before-commit','abort-stale',
-  'replaceable-legacy-parent','stale-webhook']) {
+  'replaceable-legacy-parent','missed-private-status','stale-webhook']) {
   test('counterexample: '+mutant,()=>{const result=explore(mutant);assert.ok(result.error,mutant);assert.ok(result.trace.length);});
 }
 
