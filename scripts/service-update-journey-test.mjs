@@ -14,8 +14,8 @@ import { defaultPath } from '../src/paths.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
-const scratch = path.join(os.homedir(), '.tmp');
-fs.mkdirSync(scratch, { recursive: true });
+// The installer requires real ancestors; a runner's home may be a symlink.
+const scratch = fs.realpathSync(os.tmpdir());
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('isolated two-worker bridge stages, switches with consent, and restores data on restart failure', { timeout: 90000 }, async () => {
@@ -53,12 +53,49 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     assert.equal(result.status, 0, result.stderr || result.stdout);
     return JSON.parse(result.stdout);
   };
+  function signalGroup(pid, signal) {
+    try { process.kill(-pid, signal); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
+  function groupHasLiveProcess(pid) {
+    const result = spawnSync('ps', ['-axo', 'pgid=,stat='], { encoding: 'utf8', timeout: 1000 });
+    assert.equal(result.status, 0, result.stderr || 'could not verify fixture process group');
+    return result.stdout.split('\n').some(line => {
+      const [group, state] = line.trim().split(/\s+/u);
+      return Number(group) === pid && state && !state.startsWith('Z');
+    });
+  }
   async function stop() {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = new Promise(resolve => child.once('exit', resolve));
-    child.kill('SIGTERM');
-    const timer = setTimeout(() => child.kill('SIGKILL'), 4000);
-    await exited; clearTimeout(timer); child = null;
+    const bridge = child;
+    if (!bridge) return;
+    const { pid } = bridge;
+    if (!pid) { child = null; return; }
+    if (process.platform === 'win32') {
+      if (bridge.exitCode === null && bridge.signalCode === null) {
+        const exited = new Promise(resolve => bridge.once('exit', resolve));
+        bridge.kill('SIGTERM');
+        const timer = setTimeout(() => bridge.kill('SIGKILL'), 4000);
+        try { await exited; }
+        finally { clearTimeout(timer); }
+      }
+      child = null;
+      return;
+    }
+    // The recovery-point subprocess inherits this group but can outlive the bridge.
+    // Drain the fixture-owned group even when the leader has already exited.
+    signalGroup(pid, 'SIGTERM');
+    const deadline = Date.now() + 7000;
+    const forceAt = deadline - 3000;
+    let forced = false;
+    while (groupHasLiveProcess(pid)) {
+      if (Date.now() >= deadline) throw new Error('fixture bridge process group did not stop');
+      if (!forced && Date.now() >= forceAt) {
+        signalGroup(pid, 'SIGKILL');
+        forced = true;
+      }
+      await delay(25);
+    }
+    child = null;
   }
   async function start({ awaitRecoveryPoint = false } = {}) {
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
@@ -66,7 +103,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     child = spawn(process.execPath, [path.join(selected, 'src/server.mjs')], { cwd: selected, env: {
       PATH: process.env.PATH, HOME: home, NODE_ENV: 'test', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0',
       DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1',
-    }, stdio: ['ignore', 'ignore', 'pipe'] });
+    }, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'pipe'] });
     errors = ''; child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
     // The first recovery point is a separate backup run; give it room on a loaded machine.
     for (let i = 0; i < (awaitRecoveryPoint ? 600 : 120); i++) {
