@@ -10,6 +10,7 @@ import { SubscriptionCodec } from './subscription-storage.mjs';
 import { openAsValue } from './as-store.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME } from './lost-keys.mjs';
+import { watchRestoreParent } from './restore-check-watch.mjs';
 
 // Scratch folders hold a copy of an owner store; every exit path removes them (process.exit skips `finally`).
 const scratchDirs = new Set();
@@ -22,7 +23,12 @@ const fail = message => { removeScratch(); process.stderr.write(`restore-check: 
 const args = process.argv.slice(2);
 let liveConfig = false;
 if (args[0] === '--live-config') { liveConfig = true; args.shift(); if (args[0] === '--live-config') fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]'); }
+const ownedWatchdog = liveConfig && args[0] === '--owned-watchdog';
+if (ownedWatchdog) args.shift();
+const storageKeyFd = liveConfig && args[0] === '--storage-key-fd' ? (args.shift(), 3) : undefined;
 const [dataRoot, configRoot, requestId, extra] = args;
+if (!dataRoot || !configRoot || extra !== undefined || (requestId?.startsWith('-') && requestId !== '--live-config')) fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
+if (ownedWatchdog) watchRestoreParent(4);
 if (!dataRoot || !configRoot || extra !== undefined || (requestId?.startsWith('-') && requestId !== '--live-config')) fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
 // The sidecar relaxation keys on the config root; if both roots are one folder it would relax the staged candidate too.
 if (liveConfig) {
@@ -36,10 +42,10 @@ const failLostKeys = detail => {
   fail(`${detail}. ${LOST_KEYS_SENTENCE}`);
 };
 
-function readKey(file, what) {
+function readKey(file, what, inheritedFd) {
   let fd,key,issue;
   try {
-    fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    fd=inheritedFd??fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
     const stat=fs.fstatSync(fd);
     if(!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o777)!==0o600||stat.size!==32)issue=`${what} must be an owner-owned 32 byte regular file with mode 0600: ${file}`;
     else {
@@ -175,7 +181,7 @@ try {
   if (report.warning) process.stderr.write(`restore-check: warning: ${report.warning}\n`);
   // The same test the bridge applies when it opens the store: schema 52 or newer, or the storage marker table, means encrypted.
   if (version >= 52 || hasTable(db, 'subscription_storage_meta')) {
-    const codec = new SubscriptionCodec(readKey(path.join(`${fs.realpathSync(file)}.secrets`, 'storage.key'), 'subscription storage key'));
+    const codec = new SubscriptionCodec(readKey(path.join(`${fs.realpathSync(file)}.secrets`, 'storage.key'), 'subscription storage key', storageKeyFd));
     try {
       const marker = db.prepare('SELECT verifier FROM subscription_storage_meta WHERE id=1').get();
       if (!marker || codec.open(marker.verifier, 'verifier') !== 'dot-bridge subscriptions v1') throw new Error();
