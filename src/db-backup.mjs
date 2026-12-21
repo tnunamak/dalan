@@ -230,7 +230,10 @@ function checkStagedConfig(stage, dbFile, configRoot, timeout) {
   try {
     const keyFile = `${path.join(fs.realpathSync(path.dirname(dbFile)),path.basename(dbFile))}.secrets/storage.key`;
     if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
-    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8', timeout });
+    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], {
+      encoding: 'utf8', timeout, ...(timeout===undefined?{}:{env:{...process.env,TMPDIR:stage.stageDir}}),
+    });
+    if(check.error?.code==='ETIMEDOUT')throw fail('restore_check_timeout','The staged configuration check reached its time limit. Nothing was changed.');
     const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout)?.trim() ?? '';
     if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
     return output;
@@ -241,7 +244,7 @@ function checkStagedConfig(stage, dbFile, configRoot, timeout) {
 // A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
-export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), scratchDirectory = null, managedHome } = {}) {
+export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, verifyStagedTimeoutMs = 30_000, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), scratchDirectory = null, managedHome } = {}) {
   if(!archive)assertManagedRestoreCoverage(dbFile,{managedHome});
   if(apply&&!archive)assertBridgeDatabaseOpen(dbFile,{managedHome});
   const file = path.resolve(source);
@@ -285,13 +288,18 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
         ||header.issuer_generation!==issuerGeneration(configRoot)
         ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)))!==header.config_generation)
         throw fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
-      verifyRecoveryArtifacts(stage.staged,dbFile);
+      verifyRecoveryArtifacts(stage.staged,dbFile,{allowEndedUnfinished:true,at:now});
     };
     const verdict = live => { try { assertConfig(); const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
     if (!apply) {
       let seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
       if(verifyStaged&&seen.ok&&configRoot) {
-        try { checkStagedConfig(stage,dbFile,configRoot,30_000); seen=verdict(liveState(dbFile)); }
+        try {
+          if(!Number.isSafeInteger(verifyStagedTimeoutMs)||verifyStagedTimeoutMs<=0||verifyStagedTimeoutMs>180_000)
+            throw fail('restore_check_timeout','No time budget remains for the staged configuration check. Nothing was changed.');
+          checkStagedConfig(stage,dbFile,configRoot,verifyStagedTimeoutMs);
+          seen=verdict(liveState(dbFile));
+        }
         catch(error) { seen={ok:false,code:error.code??'restore_check_failed',message:error.message}; }
       }
       plan.witness = { ok: seen.ok, ...(seen.ok ? { generation: seen.generation, at: seen.at } : { code: seen.code, message: seen.message }) };

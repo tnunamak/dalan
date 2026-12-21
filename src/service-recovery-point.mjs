@@ -150,17 +150,42 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     fs.rmSync(scratch,{recursive:true});
     privateDirectory(scratch);
     scratchOwned=true;
+    const deadline=performance.now()+19*60_000;
     const certify=file=>{
       const version=readSealedHeader(file)?.header.config_manifest_version;
       if(version!==2&&version!==3)return null;
       const before=recoveryPointState(options,file,version);
-      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyStaged:true,scratchDirectory:scratch});
-      if(!plan.witness.ok||plan.witness.generation!==before.witness)return null;
+      const verifyStagedTimeoutMs=Math.max(0,Math.min(180_000,Math.floor(deadline-performance.now())));
+      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyStaged:true,verifyStagedTimeoutMs,scratchDirectory:scratch});
+      if(!plan.witness.ok) {
+        const code=plan.witness.code;
+        if(['restore_artifact_unverified','restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(code))
+          throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code});
+        return null;
+      }
+      if(plan.witness.generation!==before.witness)return null;
       const after=recoveryPointState(options,file,version);
       if(!equal(before,after))throw new Error(RECOVERY_POINT_REQUIRED);
       return {file,version,state:after};
     };
-    const contentHash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    const contentHash=file=>{
+      const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+      try {
+        const before=fs.fstatSync(fd,{bigint:true});
+        if(!before.isFile()||before.uid!==BigInt(process.getuid()))throw new Error(RECOVERY_POINT_REQUIRED);
+        const hash=createHash('sha256'),buffer=Buffer.alloc(256*1024);
+        let count=0n;
+        for(let n;(n=fs.readSync(fd,buffer,0,buffer.length,null))>0;) {
+          count+=BigInt(n);
+          if(count>before.size)throw new Error(RECOVERY_POINT_REQUIRED);
+          hash.update(buffer.subarray(0,n));
+        }
+        const after=fs.fstatSync(fd,{bigint:true}),at=fs.lstatSync(file,{bigint:true});
+        const stamp=s=>[s.dev,s.ino,s.size,s.ctimeNs,s.mtimeNs,s.uid,s.mode].join(':');
+        if(count!==before.size||stamp(after)!==stamp(before)||stamp(at)!==stamp(before))throw new Error(RECOVERY_POINT_REQUIRED);
+        return hash.digest('hex');
+      } finally {fs.closeSync(fd);}
+    };
     const publish=(candidate,proof)=>{
       const base=path.basename(candidate,'.bak');
       let file=null;
@@ -212,10 +237,12 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       return finalProof;
     };
     const checkCandidate=file=>{
-      let proof;
+      let proof,code;
       try { proof=certify(file); }
       catch(error) {
-        if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new'].includes(error.code)) throw error;
+        if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
+          'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)) throw error;
+        code=error.code;
       }
       if(proof)return publish(file,proof);
       // Only a never-published, unqualified file in this check's private stage is removed.
@@ -224,7 +251,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       fs.unlinkSync(file);
       syncDirectory(staged);
       // Report-only makes at most one several-GB copy per attempt: the next copy waits for the next check.
-      if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} did not verify and was removed; the next check makes a new one.`);
+      if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} did not verify and was removed (${code??'restore_unverified'}); the next check makes a new one.`);
       return null;
     };
     const names=fs.readdirSync(staged).sort();

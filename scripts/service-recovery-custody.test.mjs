@@ -9,7 +9,7 @@ import { backupDatabase, restoreDatabase } from '../src/db-backup.mjs';
 import { openSealed, readOwnerKey, sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { revokeRoles } from '../src/service-roles.mjs';
 import { uninstallService } from '../src/service.mjs';
-import { requireRecoveryReadback, requireUpgradeCustody } from '../src/service-recovery-custody.mjs';
+import { requireRecoveryReadback, verifyRecoveryArtifacts, requireUpgradeCustody } from '../src/service-recovery-custody.mjs';
 
 function make(t) {
   const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-restore-custody-')));
@@ -21,6 +21,27 @@ function make(t) {
 }
 const privateFile=(file,data)=>fs.writeFileSync(file,data,{mode:0o600});
 const plan=(h)=>restoreDatabase(h.db,h.copy,{supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot});
+
+test('maintenance custody classifies only finished, expired unfinished uploads as nonpublished',t=>{
+  const h=make(t),s=new Store(h.db);
+  const id='finished-upload-fixture';
+  s.submit({schema_version:1,request_id:id,brief:'inert upload fixture',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  const claim=s.claim(id,'dot','fixture-subject',60).claim_id;
+  s.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
+  s.db.prepare("UPDATE claims SET lease_deadline_at=? WHERE claim_id=?").run('2020-01-01T00:00:00Z',claim);
+  const missing=path.join(h.artifacts,'art_unfinished_fixture');
+  s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,?,?,0,?)")
+    .run('art_unfinished_fixture',id,claim,'upload',missing,0,null,s.stamp());
+  const policy={allowEndedUnfinished:true,at:Date.parse('2026-01-01T00:00:00Z')};
+  assert.doesNotThrow(()=>verifyRecoveryArtifacts(h.db,h.db,policy));
+  assert.throws(()=>verifyRecoveryArtifacts(h.db,h.db),{code:'restore_artifact_unverified'});
+  s.db.prepare("UPDATE claims SET lease_deadline_at=? WHERE claim_id=?").run('2030-01-01T00:00:00Z',claim);
+  assert.throws(()=>verifyRecoveryArtifacts(h.db,h.db,policy),{code:'restore_artifact_unverified'});
+  s.db.prepare("UPDATE claims SET lease_deadline_at=? WHERE claim_id=?").run('2020-01-01T00:00:00Z',claim);
+  s.db.prepare("UPDATE artifacts SET sealed=1,sha256=? WHERE id=?").run('a'.repeat(64),'art_unfinished_fixture');
+  assert.throws(()=>verifyRecoveryArtifacts(h.db,h.db,policy),{code:'restore_artifact_unverified'});
+  s.db.close();
+});
 
 test('a sealed database backup cannot borrow a different configuration or changed retained body',t=>{
   const h=make(t),s=new Store(h.db), bytes=Buffer.from('private inert fixture');

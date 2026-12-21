@@ -168,7 +168,7 @@ export function requireRecoveryReadback(data,config) {
 // A database-only package cannot carry an artifact body. In-place use is possible only
 // when each indexed immutable body still exists with the exact recorded bytes at the
 // owner Store's local workspace; anything else remains a read-only archive.
-export function verifyRecoveryArtifacts(candidate,dbFile) {
+export function verifyRecoveryArtifacts(candidate,dbFile,{allowEndedUnfinished=false,at=Date.now()}={}) {
   const unavailable=()=>refuse('restore_artifact_unverified','A retained artifact body cannot be verified against the saved Store. The current Store was not changed. This copy is archive-only.');
   const dir=path.dirname(dbFile), share=path.dirname(dir), local=path.dirname(share), home=path.dirname(local);
   const knownHome=['dalan','dot-bridge'].includes(path.basename(dir))&&path.basename(share)==='share'&&path.basename(local)==='.local';
@@ -176,7 +176,16 @@ export function verifyRecoveryArtifacts(candidate,dbFile) {
   const buffer=Buffer.alloc(65536);
   try {
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='artifacts' AND type='table'").get())return;
-    for(const row of db.prepare('SELECT path,size,sha256,sealed FROM artifacts').iterate()) {
+    const maintenance=allowEndedUnfinished&&Number.isSafeInteger(at)&&db.prepare('PRAGMA user_version').get().user_version===90;
+    const rows=maintenance
+      ? db.prepare(`SELECT a.path,a.size,a.sha256,a.sealed,a.kind,j.status AS job_status,c.lease_deadline_at
+        FROM artifacts a LEFT JOIN assignments j ON a.request_id=j.request_id
+        LEFT JOIN claims c ON c.claim_id=a.claim_id AND c.request_id=a.request_id`)
+      : db.prepare('SELECT path,size,sha256,sealed FROM artifacts');
+    for(const row of rows.iterate()) {
+      const endedAt=typeof row.lease_deadline_at==='string'?Date.parse(row.lease_deadline_at):NaN;
+      // An unpublished upload on a finished assignment with an expired lease is not an immutable body.
+      if(maintenance&&row.kind==='upload'&&row.sealed===0&&row.job_status==='finished'&&Number.isFinite(endedAt)&&endedAt<=at)continue;
       if(!knownHome||row.sealed!==1||!Number.isSafeInteger(row.size)||row.size<0||!/^[0-9a-f]{64}$/.test(row.sha256??'')||typeof row.path!=='string')throw unavailable();
       const root=path.dirname(row.path), roots=['dalan','dot-bridge'].map(name=>path.join(home,'.tmp',name,'artifacts'));
       if(!roots.includes(root)||fs.realpathSync(root)!==root)throw unavailable();
