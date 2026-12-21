@@ -202,6 +202,74 @@ for(const mutant of ['drop-wal','drop-receipt','drop-artifact','undo-stale-copy'
   'replaceable-legacy-parent','missed-private-status','stale-webhook']) {
   test('counterexample: '+mutant,()=>{const result=explore(mutant);assert.ok(result.error,mutant);assert.ok(result.trace.length);});
 }
+// Finite logical model, not a simulation of GRUB, systemd, measured boot or process latency.
+// The VM owns evidence for those boundaries. Negative observations are inputs here.
+function bootGate(mutant='') {
+  const initial={phase:'move',saved:'restricted',boot:'restricted',pin:true,live:false,
+    ticket:0,epoch:0,writers:false,privatePath:false,notice:false,badClaim:false};
+  const seen=new Set(), queue=[{s:initial,trace:[]}];
+  let transitions=0, admitted=false, recovery=false, rejected=false;
+  for(let i=0;i<queue.length;i++){
+    const {s,trace}=queue[i],key=JSON.stringify(s);
+    if(seen.has(key))continue;
+    seen.add(key);
+    if((s.phase!=='settled'&&s.saved==='normal')||
+      (s.writers&&(!s.live||!s.pin||s.ticket!==s.epoch||s.phase!=='settled'))||
+      (s.notice&&!s.privatePath)||s.badClaim)return {error:true,trace};
+    admitted ||= s.writers;
+    recovery ||= s.phase==='recover'&&s.boot==='desktop';
+    const add=(name,delta={})=>{
+      transitions++;
+      const next={...s,...delta};
+      if(JSON.stringify(next)!==key)queue.push({s:next,trace:[...trace,name]});
+    };
+    if(s.phase!=='settled'){
+      add('saved entry unavailable on readback',{saved:mutant==='lost-saved-entry'?'normal':'unreadable',live:false,writers:false});
+      add('kernel/initrd evidence changed',{pin:false,live:false,writers:false});
+      add('desktop only without saving',{boot:'desktop',live:false,writers:false});
+      if(s.boot==='desktop'&&s.saved==='restricted')add('return to saved restricted boot',{boot:'restricted'});
+      const verified=s.saved==='restricted'&&s.boot==='restricted'&&s.pin;
+      if(verified||(mutant==='accept-kernel-change'&&s.saved==='restricted'&&s.boot==='restricted'))
+        add('verify and admit',{phase:'settled',saved:'normal',live:true,writers:true,ticket:s.epoch});
+      if(s.phase==='move')add('begin recovery',{phase:'recover',live:false,writers:false});
+      if(s.phase==='recover'){
+        add('power cut during recovery',{boot:'restricted',live:false,writers:mutant==='recovery-crash-reopens'});
+      }
+    }
+    if(s.live){
+      add('gate stops',{live:false,writers:mutant==='writers-outlive-gate'});
+      if(s.epoch===0)add('replace ticket epoch',{epoch:1,writers:mutant==='stale-ticket',live:mutant==='stale-ticket'});
+    }
+    const authorized=s.writers&&s.live&&s.pin&&s.ticket===s.epoch&&s.phase==='settled';
+    if(!authorized){
+      rejected=true;
+      add('manual or socket activation rejected');
+    }else{
+      add('selected enrolled route claims');
+    }
+    add('status read',{notice:s.privatePath||mutant==='premature-private-notice'});
+    if(!s.privatePath&&s.phase==='settled')add('recreate private path',{privatePath:true});
+    if(s.privatePath){
+      add('old-port private request',{badClaim:mutant==='old-port-accepted'});
+      add('retired wake credential',{badClaim:mutant==='retired-wake-accepted'});
+    }
+  }
+  return {states:seen.size,transitions,admitted,recovery,rejected};
+}
+test('boot and live gate model keeps unavailable evidence fenced',()=>{
+  const proof=bootGate();
+  assert.equal(proof.error,undefined);
+  assert.ok(proof.admitted&&proof.recovery&&proof.rejected);
+  console.log('system-pilot gate model:',proof.states,'states,',proof.transitions,'transitions');
+});
+for(const mutant of ['lost-saved-entry','accept-kernel-change','writers-outlive-gate','stale-ticket',
+  'old-port-accepted','retired-wake-accepted','premature-private-notice','recovery-crash-reopens']){
+  test('boot and live gate counterexample: '+mutant,()=>{
+    const outcome=bootGate(mutant);
+    assert.equal(outcome.error,true,mutant);
+    assert.ok(outcome.trace.length);
+  });
+}
 
 const sqlQuote=s=>"'"+s.replaceAll("'","''")+"'";
 const put=(db,id,claim,epoch,data)=>{
