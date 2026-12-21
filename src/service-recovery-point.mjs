@@ -219,22 +219,43 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
   }
 }
 
-function isolatedCheck(options) {
-  return new Promise((resolve,reject)=>execFile(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
-    {timeout:120_000,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
-      if(error){
-        const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
-        return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
-      }
-      try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
-    }));
+const activeChecks=new Set();
+let recoveryExitHook=false;
+export function stopRecoveryChecks() {
+  for(const child of activeChecks) {
+    try { child.kill('SIGKILL'); } catch { /* The owned child already exited. */ }
+  }
+  activeChecks.clear();
 }
+export function runIsolatedRecoveryCheck(options,launch=execFile) {
+  return new Promise((resolve,reject)=>{
+    let child,settled=false;
+    child=launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
+      {timeout:120_000,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
+        settled=true;
+        activeChecks.delete(child);
+        if(error){
+          const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
+          return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
+        }
+        try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
+      });
+    if(!settled&&child) {
+      activeChecks.add(child);
+      if(!recoveryExitHook) {
+        recoveryExitHook=true;
+        process.once('exit',stopRecoveryChecks);
+      }
+    }
+  });
+}
+
 
 export function confirmServiceRecoveryPoint(options,proof) {
   return equal(proof.state,recoveryPointState(options,proof.file,proof.version));
 }
 
-export function createRecoveryPointGate(options,{required,canCheck,check=isolatedCheck,
+export function createRecoveryPointGate(options,{required,canCheck,check=runIsolatedRecoveryCheck,
   confirm=proof=>confirmServiceRecoveryPoint(options,proof),
   schedule=(fn,ms)=>setTimeout(fn,ms).unref(),onState=()=>{},
 }={}) {

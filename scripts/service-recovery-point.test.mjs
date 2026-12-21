@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {spawnSync} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+import {createServer} from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +21,39 @@ function setup(t) {
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
   return {home,data,dbFile,configRoot,witnessRoot,supported};
 }
+
+for(const mode of ['SIGTERM','SIGINT','normal']) test('shutdown stops the owned recovery child: '+mode,{skip:process.platform==='win32'},async t=>{
+  const h=setup(t),socketPath=path.join(h.home,'write.sock');
+  let peer,supervisor;
+  const server=createServer();
+  t.after(()=>{peer?.destroy();if(supervisor?.exitCode===null&&supervisor.signalCode===null)supervisor.kill();server.close();});
+  server.listen(socketPath);
+  await once(server,'listening');
+  const joined=once(server,'connection',{signal:AbortSignal.timeout(5000)});
+  const verify=new URL('../src/service-recovery-point.mjs',import.meta.url).href;
+  const signals=new URL('../src/shutdown-signal.mjs',import.meta.url).href;
+  const childSource=`const socket=require('node:net').connect(process.argv[1],()=>socket.write('ready'));socket.on('end',()=>process.exit(0));`;
+  const supervisorSource=`
+    import {execFile} from 'node:child_process';
+    import {runIsolatedRecoveryCheck,stopRecoveryChecks} from ${JSON.stringify(verify)};
+    import {logShutdownSignals} from ${JSON.stringify(signals)};
+    logShutdownSignals(()=>{},{beforeExit:stopRecoveryChecks});
+    runIsolatedRecoveryCheck({},(_file,_args,options,done)=>
+      execFile(process.execPath,['-e',${JSON.stringify(childSource)},process.argv[1]],options,done)).catch(()=>{});
+    process.on('message',()=>process.exit(0));`;
+  supervisor=spawn(process.execPath,['--input-type=module','-e',supervisorSource,socketPath],{stdio:['ignore','ignore','ignore','ipc']});
+  const exited=once(supervisor,'exit',{signal:AbortSignal.timeout(5000)});
+  // Attach handlers immediately so an early supervisor exit cannot become an unhandled rejection.
+  void exited.catch(()=>{});
+  [peer]=await joined;
+  const [chunk]=await once(peer,'data',{signal:AbortSignal.timeout(5000)});
+  assert.equal(chunk.toString(),'ready');
+  const closed=once(peer,'close',{signal:AbortSignal.timeout(5000)});
+  if(mode==='normal')supervisor.send('exit'); else supervisor.kill(mode);
+  const [[code,signal]]=await Promise.all([exited,closed]);
+  assert.equal(signal,mode==='normal'?null:mode);
+  assert.equal(code,mode==='normal'?0:null);
+});
 
 test('startup replaces the manifest-less recovery gap and reuses the verified point on restart',async t=>{
   const h=setup(t);

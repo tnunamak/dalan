@@ -28,7 +28,7 @@ import { PENDING_WAIT_MAX_MS } from './workers.mjs';
 import { pendingWaitGate } from './pending-wait-gate.mjs';
 import { handoffSkipMarks } from './handoff-skip.mjs';
 import { updateWindowOpen, refuseDuringUpdate, pendingUpdate, pendingBackupMigration } from './service-update-gate.mjs';
-import { createAcceptedRecoveryReplay, confirmServiceRecoveryPoint, createRecoveryPointGate, RECOVERY_POINT_REQUIRED } from './service-recovery-point.mjs';
+import { createAcceptedRecoveryReplay, confirmServiceRecoveryPoint, createRecoveryPointGate, RECOVERY_POINT_REQUIRED, stopRecoveryChecks } from './service-recovery-point.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
 import {createSuccessorGate} from './successor-gate.mjs';
@@ -511,7 +511,7 @@ const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionSti
   const current=store.subscriptionConnection(sub);
   return current?.builtin===true&&current.connection_id===connectionId;
 }});
-logShutdownSignals(log);
+logShutdownSignals(log,{beforeExit:stopRecoveryChecks});
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
 const scopedInputIdentity = row => createHash('sha256')
