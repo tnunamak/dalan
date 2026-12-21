@@ -14,7 +14,7 @@ import { checkAdmissionSnapshot, checkRestore, defaultWitnessRoot, historyState,
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
-import { RECOVERY_CONFIG_MANIFEST_VERSION, legacyRecoveryConfigGeneration, recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
+import { RECOVERY_CONFIG_MANIFEST_VERSION, legacyRecoveryConfigGeneration, recoveryConfigProof, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
 
 const MANUAL_SUFFIX = /\.(?:update-)?backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -65,10 +65,12 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     throw fail('owner_key_required', `owner_key_required: ${detail} A backup is encrypted to the owner's storage key, so Dalan will not make one without it, and will not fall back to a plain copy. Restore bridge.db.secrets/storage.key from your key backup (see docs/operations.md#backups), then try again. Nothing was written.`);
   }
   const scratch = path.join(scratchDirectory??dir, `.${base}.backup-sealing-${process.pid}-${now}`);
-  let info, state, issuer, config_generation, scratchMade = false;
+  let info, state, issuer, config_generation, token_store_binding, scratchMade = false;
   try {
+    // A named refusal from the configuration or token-store proof keeps its own code.
+    const proof=recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir});
+    config_generation=proof?.generation??null; token_store_binding=proof?.token_store;
     try {
-      config_generation=recoveryConfigGeneration(configRoot,key);
       // SQLite accepts an empty target file, so the scratch copy never exists with wider permissions than 0600.
       fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
       scratchMade = true;
@@ -80,8 +82,8 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
-    if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
-    try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    if((recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir})?.generation??null)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
+    try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(token_store_binding?{token_store_binding}:{}), schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // The snapshot writer owns its temporary name; the destination could
       // predate this attempt or have landed with unconfirmed publication.
@@ -286,10 +288,16 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
         return;
       }
       if(!configRoot)return;
-      if(header?.config_manifest_version!==RECOVERY_CONFIG_MANIFEST_VERSION||!header.config_generation
-        ||header.issuer_generation!==issuerGeneration(configRoot)
-        ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)))!==header.config_generation)
-        throw fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
+      const version=header?.config_manifest_version, unproved=()=>fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
+      if((version!==3&&version!==4)||!header.config_generation||header.issuer_generation!==issuerGeneration(configRoot))throw unproved();
+      // Version 4 binds the login-token database by its own mark, read through SQLite; version 3 keeps its file-bytes rule.
+      const proof=recoveryConfigProof(configRoot,snapshotKey(readOwnerKey(dbFile)),{version,scratchDirectory:stage.stageDir});
+      if(proof?.generation!==header.config_generation) {
+        const then=header.token_store_binding;
+        if(version===4&&proof&&typeof then==='string'&&proof.token_store!==then)
+          throw fail(proof.token_store==='absent'?'token_store_missing':'token_store_changed','The login-token database is not the one this backup was made with. The current Store was not changed. This copy is archive-only.');
+        throw unproved();
+      }
       verifyRecoveryArtifacts(stage.staged,dbFile,{allowEndedUnfinished:true,at:now});
     };
     if(verifyAdmissionSnapshot) {

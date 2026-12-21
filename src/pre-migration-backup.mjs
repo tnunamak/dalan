@@ -1,4 +1,4 @@
-import { RECOVERY_CONFIG_MANIFEST_VERSION, recoveryConfigGeneration } from './service-recovery-custody.mjs';
+import { RECOVERY_CONFIG_MANIFEST_VERSION, recoveryConfigProof } from './service-recovery-custody.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -79,7 +79,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
   const witnesses=()=>witnessRoot??defaultWitnessRoot(filename,{adopt:true});
   try {
-    const config_generation=recoveryConfigGeneration(configRoot,key);
+    const proof=recoveryConfigProof(configRoot,key,{scratchDirectory:dir}), config_generation=proof?.generation??null;
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
     fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
     db.prepare('VACUUM INTO ?').run(scratch);
@@ -87,8 +87,8 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const issuer = issuerGeneration(configRoot);
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
-    if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw new Error('owner configuration changed during the snapshot');
-    sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
+    if((recoveryConfigProof(configRoot,key,{scratchDirectory:dir})?.generation??null)!==config_generation)throw new Error('owner configuration changed during the snapshot');
+    sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(proof?.token_store?{token_store_binding:proof.token_store}:{}), schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     writeWitness(witnesses(), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     if(['witness_unavailable','owner_key_required','snapshot_publication_unconfirmed'].includes(error.code))

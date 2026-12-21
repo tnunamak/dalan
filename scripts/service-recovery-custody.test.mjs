@@ -9,7 +9,11 @@ import { backupDatabase, restoreDatabase } from '../src/db-backup.mjs';
 import { openSealed, readOwnerKey, sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { revokeRoles } from '../src/service-roles.mjs';
 import { uninstallService } from '../src/service.mjs';
-import { requireRecoveryReadback, verifyRecoveryArtifacts, requireUpgradeCustody } from '../src/service-recovery-custody.mjs';
+import { requireRecoveryReadback, verifyRecoveryArtifacts, requireUpgradeCustody, recoveryConfigGeneration } from '../src/service-recovery-custody.mjs';
+import { AsStore } from '../src/as-store.mjs';
+import { snapshotSqlite } from '../src/as-snapshot.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { spawn } from 'node:child_process';
 
 function make(t) {
   const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-restore-custody-')));
@@ -204,7 +208,7 @@ function legacyFixture(t) {
   backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
   const key=snapshotKey(readOwnerKey(h.db)), plain=path.join(h.home,'plain.db');
   const header=openSealed(h.copy,key,plain);
-  assert.equal(header.config_manifest_version,3,'new backups remain v3');
+  assert.equal(header.config_manifest_version,4,'new backups write v4');
   assert.equal(plan(h).witness.ok,true);
   const mode=file=>String(fs.statSync(file).mode&0o777);
   const generation=createHmac('sha256',key).update('dalan-recovery-config-v2\0')
@@ -248,4 +252,145 @@ test('v2 backups without complete flat coverage remain archive-only',t=>{
   const witness=plan({...h,copy:incomplete}).witness;
   assert.equal(witness.code,'restore_config_unverified');
   assert.match(witness.message,/v2.*complete.*archive-only.*fresh backup/i);
+});
+
+// Login-token database: bound by its own mark (manifest v4), not by file times and bytes the running service rewrites.
+const tokenStore=h=>new AsStore(path.join(h.config,'as.sqlite'));
+const backupWithStore=h=>{
+  const store=tokenStore(h);
+  store.upsert('AccessToken','tok-1',{aud:'x',accountId:'owner'},600);
+  const s=new Store(h.db);s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(openSealed(h.copy,snapshotKey(readOwnerKey(h.db)),path.join(h.home,'plain-v4.db')).config_manifest_version,4);
+  assert.equal(plan(h).witness.ok,true);
+  return store;
+};
+const dropStore=(h,keep=false)=>{for(const tail of ['','-wal','-shm','-journal'])fs.rmSync(path.join(h.config,'as.sqlite'+tail),{force:true});};
+
+test('token rows added, used and revoked while the check runs and after it do not fail it',t=>{
+  const h=make(t),store=backupWithStore(h);
+  store.upsert('AccessToken','tok-2',{aud:'x',accountId:'owner',grantId:'g1'},600);
+  store.consume('AccessToken','tok-1');
+  store.revokeGrant('g1','owner revoked');
+  assert.equal(plan(h).witness.ok,true,'token traffic does not identify the store');
+  store.close();
+  assert.equal(plan(h).witness.ok,true,'still true after the service closed it');
+});
+
+test('another installation, a different key, a re-created store and a missing store each refuse with their own code',t=>{
+  const h=make(t),store=backupWithStore(h);store.close();
+  const keyFile=path.join(h.config,'as-storage.key'),key=fs.readFileSync(keyFile);
+  // Another installation that happens to share the key bytes: its store carries a different mark.
+  const other=make(t);privateFile(path.join(other.config,'as-storage.key'),key);
+  new AsStore(path.join(other.config,'as.sqlite')).close();
+  const mine=path.join(h.home,'mine.sqlite');
+  dropStore(h);
+  fs.copyFileSync(path.join(other.config,'as.sqlite'),path.join(h.config,'as.sqlite'));fs.chmodSync(path.join(h.config,'as.sqlite'),0o600);
+  assert.equal(plan(h).witness.code,'token_store_changed','another installation');
+  // Re-created with the very same key.
+  dropStore(h);new AsStore(path.join(h.config,'as.sqlite')).close();
+  assert.equal(plan(h).witness.code,'token_store_changed','re-created store');
+  // Missing: the main file, then the main file with a sidecar left behind.
+  dropStore(h);
+  assert.equal(plan(h).witness.code,'token_store_missing','missing store');
+  privateFile(path.join(h.config,'as.sqlite-wal'),'');
+  assert.equal(plan(h).witness.code,'token_store_missing','sidecar without its store');
+  dropStore(h);
+  // A different storage key cannot open the verifier of the right store.
+  fs.copyFileSync(path.join(other.config,'as.sqlite'),path.join(h.config,'as.sqlite'));fs.chmodSync(path.join(h.config,'as.sqlite'),0o600);
+  fs.rmSync(keyFile);privateFile(keyFile,Buffer.alloc(32,7));
+  assert.equal(plan(h).witness.code,'token_store_key_invalid','different key');
+  assert.ok(mine);
+});
+
+test('a token store that did not exist at backup time refuses once one exists',t=>{
+  const h=make(t),s=new Store(h.db);s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan(h).witness.ok,true);
+  tokenStore(h).close();
+  assert.equal(plan(h).witness.code,'token_store_changed');
+});
+
+test('the token database, its lock and their sidecars are bound only by the mark; other entries still bind',t=>{
+  const h=make(t),store=backupWithStore(h);
+  const dir=h.config;
+  // Sidecars coming and going, an unrelated lock file, and the folder's own times do not matter.
+  privateFile(path.join(dir,'as-owner.sqlite'),'lock');
+  privateFile(path.join(dir,'as-owner.sqlite-wal'),'x');
+  const backup2=path.join(h.home,'copy2.bak');
+  backupDatabase(h.db,{out:backup2,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan({...h,copy:backup2}).witness.ok,true);
+  privateFile(path.join(dir,'as-owner.sqlite'),'other lock bytes');
+  fs.rmSync(path.join(dir,'as-owner.sqlite-wal'));
+  const now=new Date();fs.utimesSync(dir,now,new Date(now.getTime()+5000));
+  assert.equal(plan({...h,copy:backup2}).witness.ok,true);
+  // Everything else still refuses.
+  for(const name of ['limits.json','operator.key','as-jwks.json','as-cookie-keys.json','future-input.json']) {
+    const file=path.join(dir,name),existed=fs.existsSync(file);
+    if(!existed)privateFile(file,'a');
+    const fresh=path.join(h.home,'fresh-'+name+'.bak');
+    backupDatabase(h.db,{out:fresh,configRoot:h.config,witnessRoot:h.witnessRoot});
+    assert.equal(plan({...h,copy:fresh}).witness.ok,true,name);
+    privateFile(file,'bb');
+    assert.equal(plan({...h,copy:fresh}).witness.code,'restore_config_unverified',name);
+    fs.rmSync(file);
+  }
+  // A link, a folder or a file owned by someone else in place of the token database is never bound by the mark.
+  store.close();
+  fs.renameSync(path.join(dir,'as.sqlite'),path.join(h.home,'real-as.sqlite'));
+  fs.symlinkSync(path.join(h.home,'real-as.sqlite'),path.join(dir,'as.sqlite'));
+  assert.equal(plan({...h,copy:backup2}).witness.code,'restore_config_unverified','link');
+  fs.rmSync(path.join(dir,'as.sqlite'));fs.mkdirSync(path.join(dir,'as.sqlite'));
+  assert.equal(plan({...h,copy:backup2}).witness.code,'restore_config_unverified','folder');
+});
+
+test('a version 3 backup keeps its version 3 result: the token database is still bound by its bytes',t=>{
+  const h=make(t),store=tokenStore(h);store.close();
+  const s=new Store(h.db);s.db.close();
+  backupDatabase(h.db,{out:path.join(h.home,'base.bak'),configRoot:h.config,witnessRoot:h.witnessRoot});
+  const key=snapshotKey(readOwnerKey(h.db)),plain=path.join(h.home,'plain-v3.db');
+  const header=openSealed(path.join(h.home,'base.bak'),key,plain);
+  const {token_store_binding,...v3}=header;
+  assert.ok(token_store_binding);
+  sealFile(plain,h.copy,key,{...v3,config_manifest_version:3,config_generation:recoveryConfigGeneration(h.config,key,{version:3})});
+  assert.equal(plan(h).witness.ok,true,'unchanged files pass under the v3 rule');
+  const writer=new AsStore(path.join(h.config,'as.sqlite'));
+  writer.upsert('AccessToken','later',{aud:'x',accountId:'owner'},600);writer.close();
+  assert.equal(plan(h).witness.code,'restore_config_unverified','a token write fails a v3 backup, as before');
+});
+
+test('a reader gets a consistent snapshot while a writer commits and checkpoints all the time',async t=>{
+  const h=make(t),store=backupWithStore(h);store.close();
+  const file=path.join(h.config,'as.sqlite');
+  const writer=spawn(process.execPath,['--disable-warning=ExperimentalWarning','-e',`
+    const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1]);db.exec('PRAGMA busy_timeout=5000');
+    let n=0;process.stdout.write('go\\n');
+    for(;;){db.exec("BEGIN IMMEDIATE");db.prepare("INSERT OR REPLACE INTO oidc(model,id,payload,created_at) VALUES('X',?,?,1)").run('r'+(n%50),'p'.repeat(500+n%700));db.exec("COMMIT");if(n++%5===0)db.exec('PRAGMA wal_checkpoint(TRUNCATE)');}
+  `,file],{stdio:['ignore','pipe','inherit']});
+  t.after(()=>writer.kill('SIGKILL'));
+  await new Promise(resolve=>writer.stdout.once('data',resolve));
+  for(let i=0;i<25;i++) {
+    const snap=snapshotSqlite(file,{scratchDirectory:h.home});
+    try {
+      const db=new DatabaseSync(snap.path,{readOnly:true});
+      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+      assert.equal(db.prepare('SELECT state FROM as_storage_meta WHERE id=1').get().state,'ready');
+      db.close();
+    } finally { snap.cleanup(); }
+    assert.equal(plan(h).witness.ok,true,'the check passes while the store is being written');
+  }
+});
+
+test('a token database held under an exclusive lock ends in a bounded, named refusal',t=>{
+  const h=make(t),store=backupWithStore(h);store.close();
+  const file=path.join(h.config,'as.sqlite');
+  const holder=new DatabaseSync(file);
+  holder.exec('PRAGMA locking_mode=EXCLUSIVE');
+  holder.exec("BEGIN EXCLUSIVE");
+  holder.exec("INSERT OR REPLACE INTO oidc(model,id,payload,created_at) VALUES('X','held','p',1)");
+  const started=Date.now();
+  assert.throws(()=>snapshotSqlite(file,{scratchDirectory:h.home,busyMs:200}),{code:'token_store_busy'});
+  assert.ok(Date.now()-started<5000);
+  assert.deepEqual(fs.readdirSync(h.home).filter(name=>name.startsWith('dalan-as-snapshot-')),[],'no private copy is left behind');
+  holder.exec('ROLLBACK');holder.close();
 });

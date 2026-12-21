@@ -210,7 +210,7 @@ test('regular backup and pre-migration callers never write a witness after termi
       snapshotKey:()=>fakeKey,readOwnerKey:()=>fakeKey,inspectDatabase:()=>({integrity:'ok',schema:106}),
       DatabaseSync:class {prepare(){return {get:()=>({integrity_check:'ok'})};}close(){}},
       historyState:()=>({history_digest:shortMeta.history_digest}),issuerGeneration:()=>null,
-      recoveryConfigGeneration:()=> 'legacy fixture',discardScratch:file=>f.files.delete(file),
+      recoveryConfigProof:()=>({generation:'legacy fixture'}),discardScratch:file=>f.files.delete(file),
       writeWitness(){assert.fail('checkpoint after failed write');},
       fail:(code,message)=>Object.assign(new Error(message),{code}),
     };

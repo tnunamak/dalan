@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 import { SubscriptionCodec } from './subscription-storage.mjs';
 import { PUBLISHER_CREDENTIAL_DIR } from './publisher-credential.mjs';
+import { tokenStoreBinding } from './as-snapshot.mjs';
 
 const refuse=(code,message)=>Object.assign(new Error(message),{code});
 const notReady=()=>refuse('upgrade_custody_unverified','This managed schema change needs a verified owner-encrypted snapshot of the exact Store, configuration, authorization state and retained artifacts. The current database-only backup is not that snapshot. No service switch was started.');
@@ -31,7 +32,11 @@ export function requireUpgradeCustody(dbFile,rehearsal) {
   finally { db?.close(); }
 }
 
-export const RECOVERY_CONFIG_MANIFEST_VERSION = 3;
+// Version 4 binds the login-token database by its own mark (as-snapshot.mjs) instead of its file times and bytes, which the
+// running service rewrites every few minutes. Versions 2 and 3 keep their exact rules and are never read under another's.
+export const RECOVERY_CONFIG_MANIFEST_VERSION = 4;
+const TOKEN_FILES = new Set(['as.sqlite','as-owner.sqlite'].flatMap(name=>[name,name+'-wal',name+'-shm',name+'-journal']));
+const sameDirStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.mode===b?.mode&&a?.uid===b?.uid;
 const sameStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.ctimeNs===b?.ctimeNs
   &&a?.mtimeNs===b?.mtimeNs&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.size===b?.size&&a?.nlink===b?.nlink;
 
@@ -47,29 +52,38 @@ const byteBoundConfig = new Set([
   PUBLISHER_CREDENTIAL_DIR+'/config.yml',
 ]);
 
-export function recoveryConfigGeneration(config, key) {
+export function recoveryConfigGeneration(config, key, options) { return recoveryConfigProof(config,key,options)?.generation??null; }
+
+// `version` 3 is the historical rule; the default is the current one. `token_store` is 'absent' or a keyed digest of the token store's mark.
+export function recoveryConfigProof(config, key, {version=RECOVERY_CONFIG_MANIFEST_VERSION,scratchDirectory=null}={}) {
   if(!config)return null;
+  if(version!==3&&version!==4)throw new Error('unsupported configuration manifest version');
+  const current=version===4;
   const unreadable=()=>refuse('restore_config_unverified','The exact owner configuration generation could not be verified. Use a verified backup or open the copy as an isolated archive.');
   const owner=BigInt(process.getuid()), stat=p=>fs.lstatSync(p,{bigint:true,throwIfNoEntry:false});
-  const hash=createHmac('sha256',key).update('dalan-recovery-config-v'+RECOVERY_CONFIG_MANIFEST_VERSION+'\0');
+  const hash=createHmac('sha256',key).update('dalan-recovery-config-v'+version+'\0');
   const record=(...fields)=>hash.update(JSON.stringify(fields)+'\0');
   try {
     const root=stat(config);
     if(!root)return null;
     if(!root.isDirectory()||root.uid!==owner)throw unreadable();
     const seen=[], buf=Buffer.alloc(65536);
-    const stable=()=>seen.every(([file,before])=>sameStat(before,stat(file)));
+    // The settings folder gains and loses sidecar files while the service runs; its own times do not identify it.
+    const same=(a,b)=>current&&a?.dev===root.dev&&a?.ino===root.ino?sameDirStat(a,b):sameStat(a,b);
+    const stable=()=>seen.every(([file,before])=>same(before,stat(file)));
     function cover(dir, relative, initial) {
       record('directory',relative,String(initial.mode&0o7777n));
       seen.push([dir,initial]);
       const entries=fs.readdirSync(dir,{encoding:'buffer'});
-      if(!sameStat(initial,stat(dir)))throw unreadable();
+      if(!same(initial,stat(dir)))throw unreadable();
       const names=entries.map(entry=>entry.toString('utf8'));
       if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return false;
       for(const name of names.sort()) {
         const file=path.join(dir,name), rel=relative?relative+'/'+name:name, expected=stat(file);
         if(!expected)throw unreadable();
         if(expected.uid!==owner)return false;
+        // The token database and its lock are bound by the token store's own mark below, never by file times or bytes.
+        if(current&&!relative&&TOKEN_FILES.has(name)) { if(!expected.isFile())return false; continue; }
         if(rel===PUBLISHER_CREDENTIAL_DIR) {
           if(!expected.isDirectory()||!cover(file,rel,expected))return false;
           continue;
@@ -85,7 +99,7 @@ export function recoveryConfigGeneration(config, key) {
         const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW);
         try {
           const before=fs.fstatSync(fd,{bigint:true});
-          if(!sameStat(before,expected)||!sameStat(initial,stat(dir))||!sameStat(root,stat(config)))throw unreadable();
+          if(!sameStat(before,expected)||!same(initial,stat(dir))||!same(root,stat(config)))throw unreadable();
           record('content',rel,size,mode);
           let count=0n;
           for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
@@ -96,8 +110,15 @@ export function recoveryConfigGeneration(config, key) {
     }
     if(!cover(config,'',root))return null;
     if(!stable())throw unreadable();
-    return hash.digest('hex');
-  } catch { throw unreadable(); }
+    let token_store;
+    if(current) {
+      // A named refusal from the token store passes through; any other fault is an unreadable configuration.
+      try { token_store=tokenStoreBinding(config,key,{scratchDirectory})??'absent'; }
+      catch(error) { error.tokenStore=true; throw error; }
+      record('token-store',token_store);
+    }
+    return {generation:hash.digest('hex'),token_store};
+  } catch(error) { if(error?.tokenStore)throw error; throw unreadable(); }
 }
 
 // Historical v2 binds file bytes, names, sizes and permission bits, not the

@@ -12,6 +12,7 @@ import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
+import { AsStore } from '../src/as-store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
@@ -300,19 +301,19 @@ test('the check runs on the staged copy first: a failing check leaves the curren
   const { home, data, db } = makeHome();
   const config = path.join(home, '.config/dalan');
   addJobs(db, ['v-1']);
-  // An authorization store that needs a key the home does not have fails the restore check.
-  const as = new DatabaseSync(path.join(config, 'as.sqlite'));
-  as.exec('CREATE TABLE as_storage_meta(id INTEGER PRIMARY KEY, verifier TEXT)');
-  as.close();
+  // A token row the key cannot open, written after the backup, does not change which store this is, so only the restore check on the staged copy refuses it.
+  const as = new AsStore(path.join(config, 'as.sqlite'));
   const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
+  as.db.prepare("INSERT INTO oidc(model,id,payload,created_at) VALUES('AccessToken','damaged','v1.AAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA.AA',1)").run();
+  as.close();
   const before = fs.readFileSync(db);
   const run = await restoreFail(home, copy, 'restore_check_failed');
-  assert.match(run.stderr, /authorization storage key is missing/);
+  assert.match(run.stderr, /authorization storage cannot be decrypted/);
   assert.match(run.stderr, /current database is still in place/);
   assert.ok(before.equals(fs.readFileSync(db)), 'the failed candidate was never installed');
   assert.deepEqual(asideFiles(data), []);
   assert.deepEqual(stageDirs(data), []);
-  fs.rmSync(path.join(config, 'as.sqlite'));
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path.join(config, `as.sqlite${suffix}`), { force: true });
   const repaired=await cli(home,'backup','--out',path.join(data,'repaired-fixture.bak'),'--json');
   assert.equal(repaired.status,0,repaired.stderr);
   assert.equal((await cli(home, 'restore', JSON.parse(repaired.stdout).path, '--yes')).status, 0);
@@ -511,9 +512,7 @@ test('restore --archive never deletes a file that is already at OUT, and archive
 function addAuthStore(home, { sidecars }) {
   const config = path.join(home, '.config/dalan');
   const asFile = path.join(config, 'as.sqlite');
-  const db = new DatabaseSync(asFile);
-  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS probe(id INTEGER); PRAGMA wal_checkpoint(TRUNCATE);');
-  db.close();
+  new AsStore(asFile).close();
   for (const suffix of sidecars) fs.writeFileSync(`${asFile}${suffix}`, '', { mode: 0o600 });
   return asFile;
 }
@@ -528,6 +527,27 @@ test('a restore still works when the stopped service left -wal and -shm beside i
   assert.equal(done.status, 0, done.stderr + done.stdout);
   assert.match(done.stdout, /restore-check \(run on the copy before it replaced anything\): ok/);
   assert.deepEqual(jobIds(db), ['job-1', 'job-2']);
+  fs.rmSync(copy, { force: true });
+});
+
+test('a full in-place restore succeeds after login tokens were added, used and revoked, and the restored database returns a job', async () => {
+  const { home, db } = makeHome();
+  addJobs(db, ['job-1', 'job-2']);
+  const config = path.join(home, '.config/dalan');
+  const live = new AsStore(path.join(config, 'as.sqlite')); // the running service keeps its token store open and writes to it
+  live.upsert('AccessToken', 'tok-1', { aud: 'x', accountId: 'owner', grantId: 'g-1' }, 600);
+  const copy = path.join(scratch, `token-traffic-${process.pid}.bak`);
+  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: config });
+  live.upsert('AccessToken', 'tok-2', { aud: 'x', accountId: 'owner', grantId: 'g-2' }, 600);
+  live.consume('AccessToken', 'tok-1');
+  live.revokeGrant('g-2', 'owner revoked');
+  const done = await cli(home, 'restore', copy, '--yes');
+  assert.equal(done.status, 0, done.stderr + done.stdout);
+  assert.match(done.stdout, /restore-check \(run on the copy before it replaced anything\): ok/);
+  live.close();
+  assert.deepEqual(jobIds(db), ['job-1', 'job-2']);
+  const store = openStore(db);
+  try { assert.equal(store.get('job-1').request_id, 'job-1'); } finally { store.db.close(); }
   fs.rmSync(copy, { force: true });
 });
 

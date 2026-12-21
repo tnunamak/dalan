@@ -10,6 +10,7 @@ import {openSealed,readOwnerKey,readSealedHeader,sealFile,snapshotKey} from '../
 import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint,runIsolatedRecoveryCheck,stopRecoveryChecks} from '../src/service-recovery-point.mjs';
 
 import {formatStatusSummary} from '../src/status-summary.mjs';
+import {AsStore} from '../src/as-store.mjs';
 
 test('isolated check allows twenty minutes without changing the child kill fence', async ()=>{
   const result=await runIsolatedRecoveryCheck({dbFile:'fixture'},(_node,_args,options,done)=>{
@@ -50,6 +51,24 @@ test('report-only still verifies and reports a real retained backup',async t=>{
   assert.equal(gate.status().enforced,false);
   assert.ok(gate.status().backup);
   assert.equal(gate.status().reason,null);
+});
+
+test('the backup check verifies a backup while the login-token database is open and written, in both modes',async t=>{
+  const h=setup(t);
+  const live=new AsStore(path.join(h.configRoot,'as.sqlite'));
+  t.after(()=>live.close());
+  live.upsert('AccessToken','t0',{aud:'x',accountId:'owner'},600);
+  let n=0;
+  // A backup made by the check itself, with token writes landing before, between and after its steps.
+  const backup=(file,options)=>{live.upsert('AccessToken','t'+(++n),{aud:'x',accountId:'owner'},600);return backupDatabase(file,options);};
+  for(const reportOnly of [true,false]) {
+    live.upsert('AccessToken','m'+(++n),{aud:'x',accountId:'owner'},600);
+    const proof=verifyServiceRecoveryPoint({...h,reportOnly},{backup});
+    assert.ok(proof.file);
+    assert.equal(readSealedHeader(proof.file).header.config_manifest_version,4);
+    live.upsert('AccessToken','a'+(++n),{aud:'x',accountId:'owner'},600);
+    live.consume('AccessToken','a'+n);
+  }
 });
 
 test('report-only cooldown persists across callers and an unverified staged copy is removed, one copy per attempt',t=>{
@@ -129,7 +148,7 @@ test('startup replaces the manifest-less recovery gap and reuses the verified po
   const source=backupDatabase(h.dbFile,h).path,plain=path.join(h.home,'plain.db');
   const key=snapshotKey(readOwnerKey(h.dbFile));
   const {config_manifest_version,config_generation,backup_scope,...old}=openSealed(source,key,plain);
-  assert.equal(config_manifest_version,3);
+  assert.equal(config_manifest_version,4);
   fs.unlinkSync(source);
   sealFile(plain,source,key,old); key.fill(0);
   assert.equal(restoreDatabase(h.dbFile,source,h).witness.code,'restore_config_unverified');
@@ -145,7 +164,7 @@ test('startup replaces the manifest-less recovery gap and reuses the verified po
   const copies=listCopies(h.dbFile,supported);
   assert.equal(copies.length,2);
   const created=copies.find(copy=>copy.path!==source);
-  assert.equal(readSealedHeader(created.path).header.config_manifest_version,3);
+  assert.equal(readSealedHeader(created.path).header.config_manifest_version,4);
   assert.equal(restoreDatabase(h.dbFile,created.path,h).witness.ok,true);
   const again=createRecoveryPointGate(h,{required:true,canCheck:()=>true,
     check:()=>verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('a qualifying copy must be reused')})});

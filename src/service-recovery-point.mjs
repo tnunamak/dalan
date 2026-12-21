@@ -62,7 +62,7 @@ export function createAcceptedRecoveryReplay() {
 // current Store history and newest authenticated witness before admission opens.
 function reportRecoveryPointState({dbFile,configRoot,witnessRoot},file,version) {
   const file_id=fileIdentity(file),key=snapshotKey(readOwnerKey(dbFile));
-  const config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key);
+  const config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version});
   if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
   const witness=latestBackupWitness(witnessRoot,homeIdOf(dbFile));
   if(!witness)throw new Error(RECOVERY_POINT_REQUIRED);
@@ -75,7 +75,7 @@ export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version)
   const key=snapshotKey(readOwnerKey(dbFile));
   let config;
   try {
-    config=(version===2?legacyRecoveryConfigGeneration:recoveryConfigGeneration)(configRoot,key);
+    config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version});
   } finally { key.fill(0); }
   if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
   const witness=latestWitness(witnessRoot,homeIdOf(dbFile));
@@ -162,7 +162,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     const deadline=performance.now()+19*60_000;
     const certify=file=>{
       const version=readSealedHeader(file)?.header.config_manifest_version;
-      if(version!==2&&version!==3)return null;
+      if(version!==2&&version!==3&&version!==4)return null;
       const stateOf=reportOnly?reportRecoveryPointState:recoveryPointState;
       const before=stateOf(options,file,version);
       const verifyStagedTimeoutMs=Math.max(0,Math.min(180_000,Math.floor(deadline-performance.now())));
@@ -170,7 +170,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         verifyAdmissionSnapshot:reportOnly,verifyStagedTimeoutMs,scratchDirectory:scratch});
       if(!plan.witness.ok) {
         const code=plan.witness.code;
-        if(['restore_artifact_unverified','restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(code))
+        if(['restore_artifact_unverified','restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(code)||code?.startsWith('token_store_'))
           throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code});
         return null;
       }
@@ -257,7 +257,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       try { proof=certify(file); }
       catch(error) {
         if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
-          'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)) throw error;
+          'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)&&!error.code?.startsWith('token_store_')) throw error;
         code=error.code;
       }
       if(proof)return publish(file,proof);
