@@ -1,0 +1,223 @@
+// Copyright The Dalan Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Exact bounded safety model for an enrolled schema-90 move and its inverse.
+// "Cold" is an assumed qualified boot-time OS exclusion, not evidence from a PID census.
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+
+const LEGACY='legacy', MANAGED='managed';
+const first={base:1,wal:0,receipts:1,links:1};
+const empty={base:0,wal:0,receipts:0,links:0};
+const begin={phase:'idle',selected:LEGACY,epoch:0,route:LEGACY,oldOpen:true,socketOpen:false,
+  intent:null,cut:false,quiesced:false,oldFd:false,boot:0,admitted:LEGACY,
+  legacy: first, managed:empty, escrow:null, stage:null, stageProof:false, seenAck:1,
+  lastFenceSource:null, canonicalDenied:false, selectedProof:true, foreignAccepted:false,
+  restoredOld:false, changedDuringHold:false, abortImage:null, abortExpected:null, schema:90,
+  remoteLegacyWriter:false, backupTouched:false};
+const copy = image => ({...image});
+const fullJobs = image => image.base|image.wal;
+const active = s => s[s.selected];
+const target = s => s.intent === 'enroll' ? MANAGED : LEGACY;
+const same = (a,b)=>a!==null&&b!==null&&fullJobs(a)===fullJobs(b)&&a.receipts===b.receipts&&a.links===b.links;
+const valid = i => i!==null&&fullJobs(i)===i.receipts&&i.receipts===i.links;
+const writerHold = s => s.admitted===null;
+const phases=['idle','intent','drained','cold','captured','staged','verified','retired','committed','admitted','aborted'];
+const routeKinds=['old-window','old-helper','timer','wake-hook','restore-history','backup-history','other-home'];
+const supported = ['crash','reboot'];
+
+function edges(s, mutation='') {
+  const out=[];
+  const add=(name,delta={})=>out.push([name,{...s,...delta}]);
+  const go=(phase,delta={})=>add(phase,{phase,...delta});
+  const idleOrSettled=s.intent===null && ['idle','admitted','aborted'].includes(s.phase);
+  const enrollmentBeforeCold=s.intent==='enroll'&&['intent','drained'].includes(s.phase);
+  const selectedRecord=s.lastFenceSource!==null;
+  if(!s.cut)for(const kind of supported) {
+    add(kind+' at '+s.phase,{cut:true,admitted:null,oldOpen:false,socketOpen:false,oldFd:false,
+      quiesced:s.quiesced && selectedRecord,selectedProof:s.selectedProof&&s.phase==='committed'});
+  }
+  if(s.cut) {
+    // Before cold there was no copied/relabelled authority. Resume a held intent only after a new barrier.
+    // Cuts after durable authority selection can only resume the selected tuple.
+    if(s.phase==='committed')add('recover committed forward',{cut:false,selectedProof:true});
+    else if(idleOrSettled)add('recover settled selection',{cut:false,selectedProof:true,
+      admitted:s.selected,oldOpen:s.selected===LEGACY,socketOpen:s.selected===MANAGED});
+    else if(s.lastFenceSource!==null)add('recover qualified boot with no writers',{cut:false,quiesced:true,oldFd:false});
+    else add('recover intent without migration',{cut:false,quiesced:false,oldFd:false});
+    if(mutation==='rewind-after-commit'&&s.phase==='committed')
+      add('bad reboot fallback to retained old',{cut:false,selected:LEGACY,route:LEGACY,admitted:LEGACY,oldOpen:true,canonicalDenied:false});
+    return out;
+  }
+  if(s.admitted!==null) {
+    const bit=s.admitted===LEGACY?(s.epoch===0?2:8):4;
+    const image=active(s);
+    if(!(s.seenAck&bit))add('acknowledged job '+bit,{[s.admitted]:{...image,wal:image.wal|bit,receipts:image.receipts|bit,links:image.links|bit},
+      seenAck:s.seenAck|bit});
+    if(s.seenAck&bit)add('replay acknowledged job '+bit);
+    if(s.admitted===LEGACY&&!s.oldFd)add('legacy opens write-capable handle',{oldFd:true});
+  }
+  for(const kind of routeKinds) {
+    // All legacy route attempts are explicit. Before old cutoff, ordinary sanctioned mutations still land in the old
+    // authoritative image through the writer, not an earlier copy. After cutoff, a private alternative root is not a route.
+    if(mutation==='backup-before-fence'&&writerHold(s)&&kind==='backup-history')
+      add(kind+' wrongly touches live files',{backupTouched:true});
+    else if(mutation==='alternate-client-route'&&s.selected===MANAGED&&kind==='other-home')
+      add(kind+' wrong client fallback',{route:'foreign',foreignAccepted:true});
+    else if(mutation==='remote-legacy-authority'&&s.selected===MANAGED&&kind==='wake-hook')
+      add(kind+' wrong remote durable writer',{remoteLegacyWriter:true});
+    else if(mutation==='live-fd-write'&&s.oldFd&&s.lastFenceSource!==null&&kind==='old-window')
+      add(kind+' mutates through surviving handle',{changedDuringHold:true});
+    else add(kind+' '+(s.admitted===LEGACY ? 'legacy authority' : 'refused as enrolled writer'));
+  }
+  if(idleOrSettled&&s.admitted===LEGACY&&s.epoch===0)
+    go('intent',{intent:'enroll',stage:null,stageProof:false,escrow:null,lastFenceSource:null,abortImage:null});
+  if(idleOrSettled&&s.admitted===MANAGED&&s.epoch===1) {
+    if(s.schema===90)go('intent',{intent:'undo',stage:null,stageProof:false,escrow:null,lastFenceSource:null,abortImage:null});
+    else add('undo refuses a newer schema');
+    if(s.schema===90)add('modeled later schema accepted',{schema:92});
+  }
+  if(s.intent===null)return out;
+  if(s.phase==='intent')
+    go('drained',{admitted:null,oldOpen:false,socketOpen:false,quiesced:true});
+  if(s.phase==='drained') {
+    // Cold boot means no inherited open file description; unlike chmod+rename it kills the last old FD.
+    go('cold',{admitted:null,oldOpen:false,socketOpen:false,oldFd:mutation==='live-fd-write'&&s.oldFd,
+      quiesced:true,boot:s.epoch+1,lastFenceSource:copy(active(s))});
+  }
+  if(s.phase==='cold')go('captured',{escrow:copy(active(s))});
+  if(s.phase==='captured') {
+    const src=mutation==='undo-stale-copy'&&s.intent==='undo'?first:s.escrow;
+    const staged=copy(src);
+    staged.base=mutation==='drop-wal'?staged.base:fullJobs(src);
+    staged.wal=0;
+    if(mutation==='drop-receipt')staged.receipts=0;
+    if(mutation==='drop-artifact')staged.links=0;
+    go('staged',{stage:staged});
+  }
+  if(s.phase==='staged') {
+    if(valid(s.stage)&&same(s.stage,s.lastFenceSource))go('verified',{stageProof:true});
+    else add('scope excludes a bad image', {});
+    if(['drop-wal','drop-receipt','drop-artifact','undo-stale-copy'].includes(mutation))
+      add('bad publication skips full verification',{phase:'verified',stageProof:true});
+  }
+  if(s.phase==='verified')go('retired',{canonicalDenied:s.intent==='enroll'||s.canonicalDenied});
+  if(s.phase==='retired'&&s.stageProof) {
+    const dest=target(s);
+    go('committed',{selected:dest,route:dest,[dest]:copy(s.stage),epoch:s.epoch+1,selectedProof:true});
+    if(mutation==='admit-before-commit')
+      add('wrong open before root selection',{admitted:dest,oldOpen:dest===LEGACY,socketOpen:dest===MANAGED});
+  }
+  if(s.phase==='committed'&&s.selectedProof)go('admitted',{intent:null,admitted:s.selected,
+    oldOpen:s.selected===LEGACY,socketOpen:s.selected===MANAGED,canonicalDenied:s.selected===MANAGED});
+  if(['cold','captured','staged','verified','retired'].includes(s.phase)) {
+    go('aborted',{abortImage:copy(mutation==='abort-stale'?first:active(s)),abortExpected:copy(active(s)),intent:null,admitted:s.selected,
+      oldOpen:s.selected===LEGACY,socketOpen:s.selected===MANAGED,
+      canonicalDenied:s.selected===MANAGED,restoredOld:s.intent==='enroll',selectedProof:true,stage:null,stageProof:false,lastFenceSource:null});
+  }
+  return out;
+}
+function violation(s) {
+  if (s.oldOpen && s.socketOpen)return 'two writers';
+  if (s.admitted!==null && s.admitted!==s.selected)return 'writer before durable selection';
+  if (s.selected!==s.route||s.foreignAccepted)return 'foreign route';
+  if (s.remoteLegacyWriter)return 'remote legacy writer';
+  if (s.backupTouched||s.changedDuringHold)return 'write during hold';
+  if (selectedAfterCold(s)&&s.oldFd)return 'surviving descriptor after cold boot';
+  if (!valid(active(s))||(fullJobs(active(s))&s.seenAck)!==s.seenAck)return 'lost acknowledged job, receipt or referenced artifact';
+  if (s.phase==='committed' && !same(s.stage,s.lastFenceSource))return 'unverified committed image';
+  if (s.phase==='committed' && s.admitted!==null)return 'candidate opened before safe publication';
+  if (s.abortImage!==null && !same(s.abortImage,s.abortExpected))return 'abort did not preserve source';
+  return undefined;
+}
+const selectedAfterCold=s=>s.intent!==null&&s.lastFenceSource!==null&&s.phase!=='admitted';
+function explore(mutation='') {
+  const seen=new Set(), states=[{s:begin,trace:[]}], cuts=new Set(), tried=new Set();
+  let transitions=0, forward=false,undo=false,refusedNewer=false;
+  for(let i=0;i<states.length;i++){
+    const {s,trace}=states[i],key=JSON.stringify(s);
+    if(seen.has(key))continue;
+    seen.add(key);
+    const error=violation(s);
+    if(error)return { error, trace, states:seen.size };
+    forward ||= s.admitted===MANAGED&&s.epoch===1;
+    undo ||= s.admitted===LEGACY&&s.epoch===2&&(s.seenAck&4)!==0;
+    for(const [name,next] of edges(s,mutation)){
+      transitions++;
+      if(name.startsWith('crash at ')||name.startsWith('reboot at '))cuts.add(s.intent+' '+name);
+      for(const route of routeKinds)if(name.startsWith(route+' '))tried.add(route);
+      refusedNewer ||= name==='undo refuses a newer schema';
+      if(JSON.stringify(next)!==key)states.push({s:next,trace:[...trace,name]});
+    }
+  }
+  return {states:seen.size,transitions,cuts,tried,forward,undo,refusedNewer};
+}
+test('safe cutovers exhaust crash+reboot boundaries, old routes, both directions and schema-92 undo refusal',()=>{
+  const proof=explore();
+  assert.equal(proof.error,undefined,JSON.stringify(proof.trace));
+  assert.ok(proof.forward&&proof.undo&&proof.refusedNewer);
+  assert.deepEqual([...proof.tried].sort(),[...routeKinds].sort());
+  for(const direction of ['enroll','undo'])for(const phase of phases.slice(1,9))for(const fault of supported)
+    assert.ok(proof.cuts.has(direction+' '+fault+' at '+phase),direction+' '+fault+' '+phase);
+  console.log('system-pilot model:', proof.states, 'states,',proof.transitions,'transitions,',proof.cuts.size,'phase crash/reboot cuts');
+});
+for(const mutant of ['drop-wal','drop-receipt','drop-artifact','undo-stale-copy','rewind-after-commit',
+  'alternate-client-route','backup-before-fence','live-fd-write','remote-legacy-authority','admit-before-commit','abort-stale']) {
+  test('counterexample: '+mutant,()=>{const result=explore(mutant);assert.ok(result.error,mutant);assert.ok(result.trace.length);});
+}
+
+const sqlQuote=s=>"'"+s.replaceAll("'","''")+"'";
+const put=(db,id,claim,epoch,data)=>{
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run(id,claim,epoch,data);
+    db.prepare('INSERT INTO acks VALUES (?,?)').run(id,'ack-'+id);
+    db.exec('COMMIT');
+  } catch(error) { db.exec('ROLLBACK'); throw error; }
+};
+const verify=(db, ids, dir)=>{
+  assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version,90);
+  const rows=db.prepare('SELECT j.id, j.claim, j.epoch, j.artifact, a.receipt FROM jobs j JOIN acks a USING(id) ORDER BY j.id').all();
+  assert.deepEqual(rows.map(r=>[r.id,r.claim,r.epoch,r.receipt]),ids.map(r=>[r[0],r[1],r[2],'ack-'+r[0]]));
+  for(const r of rows)assert.equal(readFileSync(join(dir,r.artifact),'utf8'),'bytes-'+r.id);
+};
+test('genuine SQLite controls: committed WAL, exact claims + acks + artifacts, reverse from current generation',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'dalan-system-model-'));
+  const oldPath=join(dir,'old.db'), wrongPath=join(dir,'bad-main-only.db'), currentPath=join(dir,'current.db'), undoPath=join(dir,'undo.db');
+  const databases=[];
+  const oldBlobs=join(dir,'legacy-artifacts'),currentBlobs=join(dir,'service-artifacts'),undoBlobs=join(dir,'undo-artifacts');
+  for(const p of [oldBlobs,currentBlobs,undoBlobs])mkdirSync(p,{mode:0o700});
+  const open=(p, options={})=>{const db=new DatabaseSync(p,options);databases.push(db);return db;};
+  const legacy=open(oldPath);
+  try {
+    legacy.exec('PRAGMA user_version=90; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; CREATE TABLE jobs(id TEXT PRIMARY KEY, claim TEXT, epoch INTEGER, artifact TEXT); CREATE TABLE acks(id TEXT PRIMARY KEY, receipt TEXT)');
+    put(legacy,'a','claim-a',7,'a.bin'); writeFileSync(join(oldBlobs,'a.bin'),'bytes-a');
+    legacy.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    put(legacy,'b','claim-b',11,'b.bin'); writeFileSync(join(oldBlobs,'b.bin'),'bytes-b');
+    const before=[['a','claim-a',7],['b','claim-b',11]];
+    copyFileSync(oldPath,wrongPath);
+    const stale=open(wrongPath,{readOnly:true});
+    assert.throws(()=>verify(stale,before,oldBlobs),'main file alone must omit the WAL-only committed job');
+    // SQLite creates a consistent, independent snapshot; WAL is still authoritative on the old connection.
+    legacy.exec('VACUUM INTO '+sqlQuote(currentPath));
+    const current=open(currentPath);
+    assert.throws(()=>verify(current,before,currentBlobs),'a good SQLite copy alone is not the full application state');
+    for(const [id] of before)copyFileSync(join(oldBlobs,id+'.bin'),join(currentBlobs,id+'.bin'));
+    verify(current,before,currentBlobs);
+    current.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL');
+    put(current,'c','claim-c',23,'c.bin'); writeFileSync(join(currentBlobs,'c.bin'),'bytes-c');
+    const after=[...before,['c','claim-c',23]];
+    assert.throws(()=>verify(legacy,after,oldBlobs),'old escrow is not an undo after a new acknowledgement');
+    current.exec('VACUUM INTO '+sqlQuote(undoPath));
+    for(const [id] of after)copyFileSync(join(currentBlobs,id+'.bin'),join(undoBlobs,id+'.bin'));
+    verify(open(undoPath,{readOnly:true}),after,undoBlobs);
+  } finally {
+    for(const db of databases.reverse())db.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
