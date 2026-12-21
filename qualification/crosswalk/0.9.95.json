@@ -207,14 +207,15 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "unknown",
-    "head_sha": "unknown",
-    "p1_count": null
+    "reviewer": "independent Muse gates of every 0.9.95 change, each 0 P1 at its head",
+    "review_id": "rvgm95-maint-0992-line, -2, -3, -4 (code) and rvgm95-maint-publish-workflow-2 (release workflow), plus final-head review of this evidence commit",
+    "head_sha": "416a6b4955a35f6866ecc4c238658793b0646cf1",
+    "p1_count": 0
   },
   "serving_identity": {
-    "version": "unknown",
-    "release_id": "unknown",
-    "commit": "unknown"
+    "version": "0.9.95",
+    "release_id": "v0.9.95",
+    "commit": "416a6b4955a35f6866ecc4c238658793b0646cf1"
   },
   "rollback_proof": {
     "status": "not_observed",
