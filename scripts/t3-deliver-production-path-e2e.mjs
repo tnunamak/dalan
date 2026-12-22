@@ -8,14 +8,14 @@
 //   3. With only a desktop-app-like `t3code` on PATH, the same submit is refused and nothing is stored.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { environmentId, startFakeT3 } from './lib/fake-t3-server.mjs';
 import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
@@ -24,63 +24,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const waitFor = async (test, label, limit = 15000) => { for (let t = 0; t < limit; t += 50) { if (await test()) return; await sleep(50); } throw new Error(`timed out waiting for ${label}`); };
 const assignment = request_id => ({ schema_version: 1, request_id, brief: 'T3 production path test', inputs: [], expected_output: 'result', execution_scope: 'read-only' });
 
-const version = 'fixture-3.0.0', environmentId = 'fixture-env', thread = '00000000-0000-4000-8000-0000000000a1';
-const token = 'fixture-session-token', ticket = 'fixture-ws-ticket', resultText = 'Exact result for the requester via the production path.';
-const sockets = new Set(), log = { bounded: 0, tickets: 0 }, dispatched = [];
-const messages = [{ id: 'm0', role: 'user', runId: `run:${thread}:1`, text: 'start' }];
-const projection = () => ({ projection: { thread: { id: thread, projectId: 'p1', title: 'T', archivedAt: null, deletedAt: null, settledAt: null },
-  runs: [{ id: `run:${thread}:1`, ordinal: 1, status: 'completed' }], messages } });
-
-const server = createServer((req, res) => {
-  const url = new URL(req.url, 'http://127.0.0.1');
-  const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-  if (url.pathname === '/.well-known/t3/environment') return json(200, { orchestrationProtocolVersion: 2, serverVersion: version, environmentId });
-  if (req.headers.authorization !== `Bearer ${token}`) return json(401, {});
-  if (url.pathname === `/api/orchestration/threads/${thread}/bounded`) { log.bounded++; return json(200, projection()); }
-  if (url.pathname === `/api/orchestration/threads/${thread}`) return json(200, projection());
-  if (url.pathname === '/api/auth/websocket-ticket' && req.method === 'POST') { log.tickets++; return json(200, { ticket }); }
-  json(404, {});
-});
-server.on('upgrade', (req, socket) => {
-  sockets.add(socket); socket.on('close', () => sockets.delete(socket)); socket.on('error', () => {});
-  const u = new URL(req.url, 'http://127.0.0.1');
-  if (u.pathname !== '/ws' || u.searchParams.get('wsTicket') !== ticket) return socket.destroy();
-  const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
-  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-  let buffer = Buffer.alloc(0);
-  socket.on('data', chunk => {
-    buffer = Buffer.concat([buffer, chunk]);
-    if (buffer.length < 2) return;
-    const len = buffer[1] & 0x7f, ext = len === 126 ? 2 : len === 127 ? 8 : 0, head = 2 + ext;
-    if (buffer.length < head + 4) return;
-    const size = len < 126 ? len : len === 126 ? buffer.readUInt16BE(2) : Number(buffer.readBigUInt64BE(2));
-    if (buffer.length < head + 4 + size) return;
-    socket.removeAllListeners('data');
-    const mask = buffer.subarray(head, head + 4), payload = Buffer.from(buffer.subarray(head + 4, head + 4 + size));
-    for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
-    const rpc = JSON.parse(payload.toString('utf8'));
-    dispatched.push({ tag: rpc.tag, command: rpc.payload });
-    // The message joins the thread, so the bridge can find its event marker on a later read.
-    messages.push({ id: rpc.payload.messageId, role: 'user', runId: `run:${thread}:1`, text: rpc.payload.text });
-    const body = Buffer.from(JSON.stringify({ _tag: 'Exit', requestId: rpc.id, exit: { _tag: 'Success', value: { sequence: dispatched.length } } }));
-    const header = body.length < 126 ? Buffer.from([0x82, body.length]) : Buffer.from([0x82, 126, body.length >> 8, body.length & 0xff]);
-    socket.write(Buffer.concat([header, body]));
-  });
-});
-server.listen(0, '127.0.0.1');
-await once(server, 'listening');
-
-// A matching `t3`: its version, and session issue/revoke. Nothing else.
-const t3Dir = join(root, 't3bin'), fakeT3 = join(t3Dir, 't3'), t3Home = join(root, 't3home');
-mkdirSync(t3Dir, { recursive: true }); mkdirSync(join(t3Home, 'userdata'), { recursive: true });
-writeFileSync(fakeT3, `#!${process.execPath}
-const a = process.argv.slice(2);
-if (a[0] === '--version') { process.stdout.write('t3 v${version}\\n'); process.exit(0); }
-if (a[0] === 'auth' && a[1] === 'session' && a[2] === 'issue') { process.stdout.write(JSON.stringify({ sessionId: 's1', token: ${JSON.stringify(token)} })); process.exit(0); }
-if (a[0] === 'auth' && a[1] === 'session' && a[2] === 'revoke') process.exit(0);
-process.exit(2);
-`, { mode: 0o755 }); chmodSync(fakeT3, 0o755);
-writeFileSync(join(t3Home, 'userdata', 'server-runtime.json'), JSON.stringify({ version: 1, origin: `http://127.0.0.1:${server.address().port}`, serverVersion: version }));
+const thread = '00000000-0000-4000-8000-0000000000a1';
+const resultText = 'Exact result for the requester via the production path.';
+const t3 = await startFakeT3(root, [thread]), { dispatched, log, command: fakeT3, home: t3Home } = t3;
 // The desktop app: no output, exit 0, whatever the arguments.
 const desktopDir = join(root, 'desktop'), desktopApp = join(desktopDir, 't3code');
 mkdirSync(desktopDir); writeFileSync(desktopApp, '#!/bin/sh\nexit 0\n', { mode: 0o755 }); chmodSync(desktopApp, 0o755);
@@ -168,7 +114,6 @@ try {
   console.log('PASS with only a desktop-app t3code on PATH, t3:<thread> submit is refused and nothing is stored');
 } finally {
   for (const bridge of bridges) if (bridge.child.exitCode === null) { const exited = once(bridge.child, 'exit'); bridge.child.kill('SIGTERM'); await exited; }
-  for (const socket of sockets) socket.destroy();
-  server.close();
+  t3.close();
   rmSync(root, { recursive: true, force: true });
 }

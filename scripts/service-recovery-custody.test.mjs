@@ -206,6 +206,17 @@ test('the real clean-up runs between the backup and its check, and the check sti
   assert.match(plan(h).witness.message,/rollback_past_new_commit/);
 });
 
+test('a patch that an older Dalan removed after 14 days does not fail the check of a newer one, which keeps patches longer',t=>{
+  const h=make(t),s=new Store(h.db), row=artifactRow(h,s,{id:'art_patch_fixture'});
+  s.db.prepare("UPDATE artifacts SET kind='patch',created_at=? WHERE id=?").run(new Date(Date.now()-20*86_400_000).toISOString(),row.id);
+  s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(sweepForReal(h).artifacts_removed,0,'this version keeps it');
+  fs.rmSync(row.file); assert.equal(admission(h).witness.ok,false,'a kept patch that is missing is a fault');
+  const live=new Store(h.db); live.db.prepare('DELETE FROM artifacts WHERE id=?').run(row.id); live.db.close(); // what the older clean-up did
+  assert.equal(admission(h).witness.ok,true,admission(h).witness.message);
+});
+
 test('a full in-place restore verifies when the file is gone and the row is still in both Stores',t=>{
   const h=make(t),s=new Store(h.db);
   const row=artifactRow(h,s,{id:'art_restored_fixture'});

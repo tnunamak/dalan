@@ -9,7 +9,7 @@ import { SubscriptionCodec } from './subscription-storage.mjs';
 import { PUBLISHER_CREDENTIAL_DIR } from './publisher-credential.mjs';
 import { TOKEN_STORE_FILE, tokenStoreBinding } from './as-snapshot.mjs';
 import { asOwnerLockNames } from './as-files.mjs';
-import { EXPIRED_ARTIFACT_CONDITION, expiredArtifactParams } from './artifact-expiry.mjs';
+import { EXPIRED_ARTIFACT_CONDITION, EXPIRED_WITHOUT_PATCH_RULE, expiredArtifactParams, expiredWithoutPatchRuleParams } from './artifact-expiry.mjs';
 
 const refuse=(code,message)=>Object.assign(new Error(message),{code});
 const inputsUnknown=()=>refuse('upgrade_inputs_unverified','The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.');
@@ -214,13 +214,13 @@ export function verifyRecoveryArtifacts(candidate,dbFile,{maintenance=false,cloc
       const now=clock();
       const retained=Date.parse(row.retention_until??'');
       if(!Number.isSafeInteger(now)||!Number.isFinite(retained)||retained>now)return false;
-      const held=`SELECT 1 FROM artifacts x WHERE x.id=? AND ${EXPIRED_ARTIFACT_CONDITION}`, params=[row.id,...expiredArtifactParams(now)];
-      if(!db.prepare(held).get(...params))return false;
+      const expired=(store,condition,params)=>!!store.prepare(`SELECT 1 FROM artifacts x WHERE x.id=? AND ${condition}`).get(row.id,...params);
+      if(!expired(db,EXPIRED_WITHOUT_PATCH_RULE,expiredWithoutPatchRuleParams(now)))return false;
       const live=new DatabaseSync(dbFile,{readOnly:true});
       try {
         if(!live.prepare("SELECT 1 FROM sqlite_master WHERE name='artifacts' AND type='table'").get())return true;
         if(!live.prepare('SELECT 1 FROM artifacts WHERE id=?').get(row.id))return true;
-        return !!live.prepare(held).get(...params); // the live Store still has it: it must be expired there too
+        return expired(live,EXPIRED_ARTIFACT_CONDITION,expiredArtifactParams(now)); // the live Store still has it: it must be expired there too
       } finally { live.close(); }
     };
     for(const row of rows.iterate()) {

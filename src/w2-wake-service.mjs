@@ -88,7 +88,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   // The production observer for worker routes: the serving worker release id, the host receipt protocol, and the paired
   // installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
   observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(servingReleaseOf(servingReleaseId))(inst,route),
-  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{}}) {
+  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{},threadTold=()=>false}) {
   // `servingReleaseId` is a string or a function returning it, read at each check: the server builds the worker release after this.
   const releaseId=()=>servingReleaseOf(servingReleaseId);
   const switchOn=autoContinuationEnabled===true;
@@ -464,6 +464,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     try { assertAutoContinuationEnabled({kind:'t3'},{enabled:switchOn}); }
     catch { return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`}; }
     const route=t3RouteOf(threadId);
+    if(threadTold(requestId,kind)) return {state:'refused',reason:'inbox_only:thread_message'}; // thread-messages.mjs tells this thread
     return tx(()=>{
       if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
       if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};

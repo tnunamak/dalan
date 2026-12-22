@@ -32,6 +32,29 @@ Quiet delivery (`none`) is the default. Only for an explicit visible task-thread
 
 After verifying the destination, submit with `dalan submit --worker NAME --execution none --deliver t3:THREAD_ID --file job.json --json`. Replace `NAME`, `THREAD_ID` and `job.json` with your worker, verified destination and assignment file. For an ordinary quiet job, keep `--deliver none` only with a reader who can take the result in: add `--wait` to the submit when this session is the consumer (a `dalan wait ID` run afterwards does not count: the check runs at submit), or name `--consumer owner-digest` and read the result with `dalan get` / `dalan wait`. A session consumer with `--deliver none` and no wait is refused (`consumer_unreachable`) from the release that turns the check on. A `t3:THREAD` consumer is admitted only while a T3 route is qualified in the route records; `--thread` and `--deliver t3:THREAD` are unchanged.
 
+<a id="carry-on-in-t3"></a>
+
+## An agent in T3 carries on when its results are ready
+
+An agent hands a job to Dalan and its turn ends. Without this setting the result waits until you write in the thread. With it, Dalan writes one short message in the thread, and the agent reads the result and goes on.
+
+```sh
+dalan wake policy --zone America/Chicago --quiet 22:00-07:00   # once; --quiet is optional
+dalan wake threads on --questions                              # leave out --questions for results only
+dalan wake threads status
+```
+
+- **It is off until you turn it on, and an update leaves it as it was.** Each started turn uses the plan of the account that the thread runs on.
+- **When.** A result that nobody read for 2 minutes. One message names everything that is ready for the thread; the next one about results comes at least 10 minutes later. A question does not wait for that.
+- **Limits.** 20 started turns per thread and 100 in all in 24 hours. The last 5 and 20 of them are for questions. A message into a running turn does not count.
+- **Never start these.** `dalan wake threads never add account:ID` excludes every thread on one T3 account (its provider instance ID in T3), and `never add thread:ID` excludes one thread. Their results wait in the inbox. `never remove` ends it.
+- **Stopped threads.** Dalan checks immediately before it sends, and a stopped, archived or settled thread gets nothing. A stop in that last moment can still give one turn.
+- **Nothing is lost.** Each result stays in the inbox, also when a message could not be sent. Results older than 3 days get no message.
+- **Which jobs.** Jobs sent with `dalan submit` or Dalan's agent tools from a program that T3 runs. Not jobs for `owner-digest` or `steward`, and not jobs sent with `--deliver none`.
+- **After you move a thread to another account** the agent there can read the results of the earlier one.
+
+`dalan wake threads status` shows the turns started in 24 hours, the threads that wait and why, and every started thread that read nothing within 10 minutes.
+
 <a id="main-thread-guard"></a>
 
 ## Main-thread guard

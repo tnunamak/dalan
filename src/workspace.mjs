@@ -43,11 +43,11 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { WorkspaceReclaimer, registerWorkspaceDirectory } from './workspace-reclaim.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
 import { completeDeletedCandidates as completeCandidateRecords, observeArtifactCleanup, pendingArtifactDeletion, retireAgedArtifactStage, retireArtifactGeneration } from './job-delete.mjs';
-import { EXPIRED_ARTIFACT_CONDITION } from './artifact-expiry.mjs';
+import { EXPIRED_ARTIFACT_CONDITION, expiredArtifactParams } from './artifact-expiry.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
-// How long the bridge keeps a workspace artifact. Also the longest a local attachment may stay readable.
+// How long the bridge keeps a workspace artifact; a finished patch stays longer (artifact-expiry.mjs). Also the longest a local attachment may stay readable.
 export const ARTIFACT_RETENTION_MS=14*86400000;
 const materializedCandidates=path.join(root,'materialized-candidates');
 const NO_CHANGE_TO_CHECK=Symbol('no change to check');
@@ -1652,7 +1652,7 @@ export class Workspace {
       try {
         this.store.transaction(()=>{
           const at=this.store.nowMs();
-          const row=expiredArtifact.get(id,new Date(at).toISOString(),at,at);
+          const row=expiredArtifact.get(id,...expiredArtifactParams(at));
           // A historical overlap may have a different generation recorded
           // under this ID or pathname. Do not replace its charge or the current index.
           if(!row||retiring.get(id,row.path)||tombstoned.get(id,row.path)) return;

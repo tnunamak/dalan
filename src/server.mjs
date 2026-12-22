@@ -63,6 +63,8 @@ import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
+import { createThreadMessages, THREAD_MESSAGE_RULES } from './thread-messages.mjs';
+import { isThreadId } from './requester-thread.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters, materializeProtocolWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -1493,7 +1495,10 @@ setInterval(()=>{
 // through the paired installation (src/w2-wake-service.mjs), which runs `dalan resume-run` after the Store accepts it; the
 // owner's switch, policy and installation are read from the Store on every check, and caps and permits are the W2 ledger's.
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
-const w2Wake=createW2Wake({store,
+// A finished job or a worker's question reaches the T3 thread that sent the job (src/thread-messages.mjs). A test may shorten the times.
+const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3DeliveryDryRun(),
+  rules:{...THREAD_MESSAGE_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_RULES')||'{}')}});
+const w2Wake=createW2Wake({store,threadTold:threadMessages.owns,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   checkHarnessAccount:args=>guardStockHarnessLaunch({dataDir,...args}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
@@ -3401,6 +3406,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // This is just response attribution; authority comes from the existing submit/owner fences.
       controlRequestId=typeof requestId==='string'&&/^[-\w]{8,128}$/.test(requestId)?requestId:null;
     }
+    // The T3 thread that waits for this job's result. It is not part of the job or of the offer's identity, so it leaves the body here. Only
+    // a program of this user reaches this socket; the A2A requester writes its own body for another party and names no thread.
+    const requesterThread=url.pathname==='/submit'&&isThreadId(body?.requester_thread)?body.requester_thread:null;
+    if(body?.requester_thread!==undefined) delete body.requester_thread;
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     else if(body.w2_return!==undefined&&(url.pathname==='/submit'||url.pathname==='/submit-preview'))assertW2OrdinarySubmission(body); // M-137: legacy path gets same ordinary gate
     log({kind:'admin_call',route:url.pathname,method:req.method});
@@ -3425,7 +3434,7 @@ const adminServer=http.createServer(async(req,res)=>{
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
       const reply=submitAfter(store,body,{admitNew:()=>recoveryPoint.assertOpen()});
-      if(reply) return json(res,200,reply);
+      if(reply) { if(requesterThread) threadMessages.record(id,requesterThread); return json(res,200,reply); } // held: its own result comes later
     } else if(url.pathname==='/submit'&&body.follows===undefined&&typeof body.assignment?.request_id==='string'&&hasHeldFollowup(store.db,body.assignment.request_id)) {
       // A retry of a held submit by its plain ID: same owner, same answer. The release replay carries follows, so it passes through.
       store.owner(body.assignment.request_id,body.owner_token);
@@ -3912,6 +3921,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,targetId); }
       }
       if(workerPushAsk&&!result.duplicate&&!dryRequested) store.recordWorkerPushAsk(payload.request_id,workerPushAsk.asked_by); // same synchronous step as the admission
+      if(requesterThread) threadMessages.record(payload.request_id,requesterThread);
       if(attachPrepared) log({kind:'tools_attached',request_id:payload.request_id,tools:attachPrepared.map(t=>t.name)});
       log({kind:'submit_admitted',...rejected,duplicate:result.duplicate,attempt_latency_ms:Date.now()-requestStartedAt,bytes:logSubmissionBytes(order?.bytes)});
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
@@ -4561,6 +4571,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const action=url.pathname.slice('/w2/wake/'.length);
       if(action==='status'&&req.method==='GET') return json(res,200,w2Wake.status());
+      if(action==='threads'&&req.method==='GET') return json(res,200,threadMessages.status());
       if(action==='w24'&&req.method==='GET') return json(res,200,w2Wake.w24Status());
       if(req.method!=='POST') return json(res,405,{error:'method not allowed'});
       if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref,route:body.route}));
@@ -4571,6 +4582,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());
+      if(action==='threads') return json(res,200,body.never?threadMessages.setNever(body.never):body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
       return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
@@ -5122,6 +5134,7 @@ const releaseHeldWakes=async()=>{
   finally { releasingHeld=false; }
 };
 setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
+setInterval(()=>{ if(!sealing()) void trackRestartEffect(()=>threadMessages.tick()); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
 reconcile();
 setInterval(reconcile,60000).unref();
