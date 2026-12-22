@@ -123,7 +123,7 @@ assert.equal(git(renameRollback, 'status', '--porcelain'), '');
 // Simulate extra permission flags in stat metadata only; no special mode is set on disk.
 if (typeof process.getuid === 'function') {
   const grant = path.join(renameRepo, 'fixture-grant.json');
-  fs.writeFileSync(grant, JSON.stringify({ grant: ['repo:fixture/repo'], policy_revision: 'fixture-1', mode: 'standing' }), { mode: 0o600 });
+  fs.writeFileSync(grant, JSON.stringify({ grant: ['repo:fixture/repo'], policy_revision: 'fixture-1', audience: 'public', mode: 'standing' }), { mode: 0o600 });
   assert.equal(readMaterializeGrant(grant).mode, 'standing');
   const stat = fs.fstatSync;
   try {
@@ -294,7 +294,7 @@ try {
   assert.equal(ungrantedPlan.dry_run,true);
   assert.equal(ungrantedPlan.published,false);
   for (const key of ['org:EXAMPLE-OWNER', 'repo:example-owner/EXAMPLE-REPO', 'repo:example-owner/other-repo', 'org:example-owne']) {
-    grantFile(JSON.stringify({grant:[key],policy_revision: 'fixture-1', mode: 'standing',draft:true}));
+    grantFile(JSON.stringify({grant:[key],policy_revision: 'fixture-1', audience: 'public', mode: 'standing',draft:true}));
     const trial = await preview();
     assert.equal(trial.code, 0, trial.stderr);
     const result = JSON.parse(trial.stdout);
@@ -306,7 +306,7 @@ try {
     if(key==='org:EXAMPLE-OWNER'||key==='repo:example-owner/EXAMPLE-REPO')
       assert.deepEqual([result.outcome,result.refusal,result.decision.reason,result.patch_available],['refused_before_write','w4_class_missing','w4_class_missing',true]);
   }
-  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', mode: 'per_pr'}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', audience: 'public', mode: 'per_pr'}));
   const prompted = await preview();
   assert.equal(prompted.code, 0, prompted.stderr);
   const promptedResult=JSON.parse(prompted.stdout);
@@ -384,10 +384,10 @@ try {
   assert.equal(denied.code,0,denied.stderr);
   assert.equal(JSON.parse(denied.stdout).decision.needs_approval,true);
   empty();
-  grantFile(JSON.stringify({grant:['repo:example-owner/other-repo'],policy_revision: 'fixture-1', mode: 'standing'}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/other-repo'],policy_revision: 'fixture-1', audience: 'public', mode: 'standing'}));
   assert.equal((await materialize('--approve')).code,0);
   empty();
-  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', mode: 'per_pr',draft:true}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', audience: 'public', mode: 'per_pr',draft:true}));
   fs.writeFileSync(fail,'');
   assert.notEqual((await materialize('--approve')).code,0);
   empty();
@@ -452,7 +452,7 @@ try {
 
   grantFile('{invalid');
   assert.notEqual((await preview()).code, 0);
-  grantFile(JSON.stringify({grant:['org:example-owner'],policy_revision: 'fixture-1', mode: 'standing'}), 0o644);
+  grantFile(JSON.stringify({grant:['org:example-owner'],policy_revision: 'fixture-1', audience: 'public', mode: 'standing'}), 0o644);
   const wide = await preview();
   assert.notEqual(wide.code, 0);
   assert.match(wide.stdout + wide.stderr, /materialize_grant_unsafe/);

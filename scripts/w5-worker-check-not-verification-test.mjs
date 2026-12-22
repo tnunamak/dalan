@@ -74,7 +74,7 @@ test('publication refuses a job whose only evidence is the worker\'s own check',
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'w5-09-'));
   process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
   const grantFile = path.join(dir, 'materialize.json');
-  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'per_pr', grant: ['repo:' + REPO], draft: true }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', audience: 'public', mode: 'per_pr', grant: ['repo:' + REPO], draft: true }), { mode: 0o600 });
   const got = job(); got.publication_authority = { relationship_id: 'rel1', publish_grant: ['repo:' + REPO] };
   const out = await materialize({ id: ID, got, dir, grantFile, approve: true, dryRun: true, download: async () => { throw new Error('must not download'); } });
   assert.equal(out.outcome, 'refused_before_write');

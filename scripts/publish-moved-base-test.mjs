@@ -62,7 +62,7 @@ try {
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile);
-  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
   // requirements are what admission froze with the job (W3-09, W3-11, W3-37): the declared intent, the branch the work was made on, base_advance.

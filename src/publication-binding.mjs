@@ -26,7 +26,7 @@ export const POLICY_REVISION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const grantRevision = grant => ({
   id: grant.policy_revision,
   digest: createHash('sha256').update(JSON.stringify({
-    mode: grant.mode, grant: [...new Set(grant.grant.map(entry => entry.toLowerCase()))].sort(), draft: grant.draft === true,
+    mode: grant.mode, grant: [...new Set(grant.grant.map(entry => entry.toLowerCase()))].sort(), draft: grant.draft === true, ...(grant.audience ? { audience: grant.audience } : {}),
   })).digest('hex'),
 });
 export const sameRevision = (a, b) => !!a && !!b && a.id === b.id && a.digest === b.digest;

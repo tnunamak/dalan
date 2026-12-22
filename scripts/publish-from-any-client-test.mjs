@@ -71,7 +71,7 @@ try {
 
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile, [repoName]);
-  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
   const row = id => exactChecks({ request_id: id, status: 'finished', publication_authority: authority,
@@ -137,7 +137,7 @@ try {
   assert.equal(lines().length, 1, 'a replay adds no audit line');
 
   // Every refusal reason the decision can return carries a meaning and a fix.
-  const owner = { policy_revision: 'fixture-1', mode: 'per_pr', grant: ['repo:' + repoName] };
+  const owner = { policy_revision: 'fixture-1', audience: 'public', mode: 'per_pr', grant: ['repo:' + repoName] };
   const reasons = new Set([
     materializeDecision(owner, repoName, 'anyclient_reason', authority).reason,
     materializeDecision(null, repoName, 'anyclient_reason', authority).reason,

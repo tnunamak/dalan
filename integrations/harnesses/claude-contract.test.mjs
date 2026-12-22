@@ -36,7 +36,7 @@ test('installed descriptions invite proactive repository handoff without moving 
     assert.match(text,/local services, devices, secrets, or interactive back-and-forth/);
   }
   assert.match(skill,/even when the user does not name Dalan or ask for delegation/);
-  assert.match(skill,/parent handles the authorized pull request/);
+  assert.match(skill,/the parent opens the draft with `dalan_publish` after the owner.s check has passed/);
   assert.match(agent,/parent alone handles an authorized pull request/);
 });
 

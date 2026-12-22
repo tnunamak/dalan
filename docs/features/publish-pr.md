@@ -19,20 +19,34 @@ This reads the finished result and verifies the sealed patch to list its files. 
 
 ### 2. Check both publication grants
 
-- **Owner policy.** In the bridge's config folder, `materialize.json` must cover the repository. A minimal example is `{"mode":"per_pr","grant":["repo:OWNER/REPO"],"policy_revision":"2026-12-15-1"}`. `policy_revision` is required: a short id you choose (letters, digits, `.`, `_`, `-`, at most 64) for the policy as you reviewed it. Change it whenever you change the grant. Dalan records the revision, with a digest of the grant it covers, in the publication record when the branch is reserved, and stops before the next write if the revision is not the same any more (an edit that keeps the id still changes the digest). A grant without it is refused as `materialize_grant_invalid`. The field also keeps a release older than 0.9.83, which reads only a two-key grant, from reading this file as permission to push. The policy must be a regular file owned by the current user, with mode 0600 and no symlink. An existing policy can cover an exact repository or an owner with `org:OWNER`. `per_pr` requires approval for each job; `standing` does not.
+- **Owner policy.** In the bridge's config folder, `materialize.json` must cover the repository. A minimal example is `{"mode":"standing","grant":["repo:OWNER/REPO"],"draft":true,"audience":"public","policy_revision":"2026-12-22-1"}`. `policy_revision` is required: a short id you choose (letters, digits, `.`, `_`, `-`, at most 64) for the policy as you reviewed it. Change it whenever you change the grant. Dalan records the revision, with a digest of the grant it covers, in the publication record when the branch is reserved, and stops before the next write if the revision is not the same any more (an edit that keeps the id still changes the digest). A grant without it is refused as `materialize_grant_invalid`. The field also keeps a release older than 0.9.83, which reads only a two-key grant, from reading this file as permission to push. The policy must be a regular file owned by the current user, with mode 0600 and no symlink. An existing policy can cover an exact repository or an owner with `org:OWNER`. `"audience":"public"` says that the permission is for a public repository. It is required: a permission that you gave while a repository was private must not cover it after it became public. A repository that is not public is refused. `standing` permits every job that qualifies. `per_pr` asks for your approval of each job, and this version cannot prove such an approval, so with `per_pr` nothing is published (`per_pr_unproved`).
 - **Work relationship grant.** The active relationship attached to this job must also grant publication for the repository. `dalan relationships list` shows relationships; see [relationship setup](../relationships.md) and use the grant controls only if you mean to change that relationship's access. A repository read grant does not grant publication.
 
 If either publication grant is missing, stop. `--approve` does not create a policy, grant publication to a relationship, or reopen an ended relationship.
 
-### 3. Approve this job when the policy asks
-
-When the preview reports `per_pr_approval_required` and you approve this patch, run:
+### 3. Publish
 
 ```sh
-dalan materialize REQUEST_ID --dir ~/code/REPO --approve
+dalan materialize REQUEST_ID --dir ~/code/REPO
 ```
 
 When the preview reports `standing_grant`, publication does not need `--approve`. Use `--standing-only` to publish only when standing permission already covers a successful, current result. Do not combine it with `--approve`. The preview does not reserve authority: Dalan checks the result and both grants again before the push and before opening the draft. A pushed branch is not confirmation that the draft was opened.
+
+## Which jobs can be published
+
+A job can become a branch or a draft only when all of this is true. The bridge reads it from its own records and your files when you hand the job over, when publishing starts, and again right before each write to GitHub. Nothing in a request can replace one of these facts.
+
+- The requester asked for it at hand-over (`publication` with a target branch), for one GitHub repository at one commit.
+- You permit it for that repository in `materialize.json`, and the work relationship grants it too.
+- The job started from that repository alone. A job with an inline diff, an attached file or an uncommitted snapshot, and a job that follows, corrects or replaces another one, stays a patch: it can hold text that was never public (`content_origin_not_public`).
+- The result is complete and current: not cancelled, replaced or corrected (`result_not_current`).
+- Exactly this patch passed the check that you approved.
+- It goes to the repository, branch and commit that the job named (`destination_not_input`).
+- The patch, the title and the text hold no known secret, and the patch does not add your home folder or the name of your computer (`private_content`).
+
+If you withdraw the permission between the branch and the draft, the branch stays on GitHub and no draft is opened.
+
+The brief is your requester's own text. A worker reads it and could repeat it in the change, so do not put private text in the brief of a job that asks to be published.
 
 ## What is bound, and the audit line
 
@@ -45,8 +59,8 @@ When the preview reports `standing_grant`, publication does not need `--approve`
 - **The requester says what to publish.** At submit, the requester states what Dalan may do with the checked patch: `dalan submit --publication patch_only|branch|draft`, or `publication` in the assignment. The bridge freezes it with the job, plan or no plan, so it cannot change later. `patch_only` is never pushed, `branch` pushes a branch and opens no pull request, and `draft` needs a draft pull request (refused as `draft_not_allowed` or `draft_route_unfenced` when none can open). A job that stated nothing is not published (`publication_intent_not_declared`); there is no default. A job whose repository has no owner check plan still keeps what it declared, but has no check receipt, so its publication is refused as `check_receipt_absent`. The editor adapter (ACP) declares `branch` for every build it sends. The owner can still publish less with `--branch-only`.
 - **Checks before publishing.** A job is published only when its own owner host checks passed (`dalan checks enable OWNER/REPO`). Without a passed check the result is `check_receipt_absent`; a failed check is `check_failed`. Nothing is pushed in either case. The repository's CI on the pull request is a second check on top.
 - **Drafts.** `"draft": true` in the grant asks for draft pull requests. A draft opens only on a fenced route: the one owner service, publishing to github.com with one gh login, the publisher login. When the publisher folder holds more than one github.com login, Dalan publishes the branch only and says `draft_route_unfenced`; a request that needs a draft is refused with `draft_route_unfenced` before any write. Sign the publisher folder out of the other accounts to fix it.
-- **Drafts are off by default.** A standing grant allows the branch push only. A draft pull request needs `"draft": true` on the grant; a missing field is false. Without it Dalan publishes the branch and no pull request. A full grant: `{"mode":"standing","grant":["repo:OWNER/REPO"],"draft":true,"policy_revision":"2026-12-15-1"}`.
-- **No worker text in the pull request.** The title is the assignment's title, at most 120 characters, scanned for secrets. The body holds only facts: the job id, the result digest, the base and head commits, the verification state and the line `dalan get REQUEST_ID`. Nothing the worker wrote.
+- **Drafts are off by default.** A standing grant allows the branch push only. A draft pull request needs `"draft": true` on the grant; a missing field is false. Without it Dalan publishes the branch and no pull request. A full grant: `{"mode":"standing","grant":["repo:OWNER/REPO"],"draft":true,"audience":"public","policy_revision":"2026-12-22-1"}`.
+- **No worker text in the pull request.** The title is the assignment's title, at most 120 characters, scanned for secrets; a title that names a local path, a private address or this computer is replaced by `Dalan patch REQUEST_ID`. The body holds only facts: the job id, the result digest, the base and head commits, the verification state and the line `dalan get REQUEST_ID`. Nothing the worker wrote.
 - **The binding of each publication.** When the branch is reserved, the publication record keeps, outside the branch name's hash, what the publication was read against: the forge (github.com), the repository and its owner by GitHub's numeric IDs (read once with the publisher login; a rename keeps them, a repository deleted and created again does not), the full base ref and the original base commit, the policy revision, the frozen `base_advance`, the route qualification state and receipt, the publisher principal and credential id, the digest of the commit that leaves and the version of the text scan. Reserving the same publication again (the draft after the branch, or a run after a crash) refuses with `binding_changed` if the repository or owner ID, base, policy revision, `base_advance` or publisher principal is not the stored one, and a pull request is adopted only if the stored principal opened it.
 - **Once per job.** A second call finds the same branch and draft and returns the same URL. The one exception is the owner's explicit `dalan materialize REQUEST_ID --dir DIR --new-operation`, which starts a separate publication of the same job on its own branch, linked to the earlier one, once every earlier publication is settled. Dalan only reads the earlier ones: it never closes the earlier draft or deletes the earlier branch, so both stay on GitHub until you remove them.
 - **Audit.** Each published job adds one line to `materialize-audit.jsonl`, next to `materialize.json`, with the time, request ID, repository, patch digest, branch, generation, head commit and draft URL. The generation counts the published branches of one job; the steward finds a job from its branch through this record, not by reading the branch name.
@@ -63,14 +77,21 @@ The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the
 | `publisher_attestation_invalid` | `publisher.json` is there but does not hold every required field (an older file lacks `custody`, `credential_kind` or `permissions`, say). The refusal names the first field that fails, never its value. Add or correct that field. |
 | `publisher_credential_scope` | The publisher login does not cover this repository: add it to the token and to `repositories` in `publisher.json`. |
 | `no_standing_grant` | The owner policy is absent or does not cover the repository. This reason also applies in per-job mode. |
+| `permission_audience_unstated` | The policy does not say `"audience":"public"`. Add it if you mean to publish to this public repository. |
+| `draft_not_allowed` | The policy does not have `"draft":true`. |
+| `per_pr_unproved` | The policy is `per_pr`, and this version cannot prove an approval of one job. Apply the patch yourself, or use `standing`. |
+| `content_origin_not_public` | The job received content other than one GitHub repository, which may be private. Review the patch and apply it yourself. |
+| `result_not_current` | The job was cancelled, replaced or corrected, or did not complete. |
+| `destination_not_input` | The destination is not the repository, branch and commit that the job worked on. |
 | `no_work_grant` | The job has no active relationship grant covering this repository. |
 | `relationship_ended` | The relationship attached to this job ended. A new connection does not restore publication authority for this result. |
 | `materialize_grant_unsafe` | The policy must be a regular, non-symlink file that the current user owns, with mode 0600. |
 | `materialize_grant_invalid` | The policy must contain a supported mode, valid repository or organization grant entries and a `policy_revision`. |
-| `per_pr_approval_required` | The policy asks for approval of each job. Run `dalan materialize REQUEST_ID --dir DIR --approve` if you approve this patch. |
+| `per_pr_approval_required` | The policy asks for approval of each job. See `per_pr_unproved`. |
 | `attachment_standing_publication_forbidden` | The job came through an attachment, which cannot publish on a standing grant. Review it, then approve it or apply it. |
 | `attachment_lineage_unverified` | The attachment the job came through could not be verified. Apply the patch yourself with `dalan apply`. |
 | `patch_outside_scope` | The patch changes files outside what the job was allowed to change. It is kept, not pushed. Review it and use `dalan apply`. |
+| `private_content` | A line or file name that the patch adds holds the home folder or the name of the computer that publishes. Nothing is pushed. Take it out with `dalan apply`, or send the work back. |
 | `report_not_completed` | The worker did not report a completed result. This holds with `--approve` too: no owner rule publishes any other outcome. Read it with `dalan result REQUEST_ID`. |
 | `check_receipt_absent`, `check_failed` | No passed owner host check is recorded for this result, or it failed. See *Checks before publishing*. |
 | `publication_intent_not_declared` | The requester did not say at submit what to do with the patch. See *The requester says what to publish*. Apply it yourself, or submit the work again with `--publication branch` or `--publication draft`. |

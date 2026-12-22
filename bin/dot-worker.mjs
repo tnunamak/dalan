@@ -1753,16 +1753,26 @@ async function main() {
       const workflow=parsed.has('--record-forge')?ownerForge(got,headers):null;
       let sealedPatchBinding=false;
       if(workflow) {try {await workflow.read();sealedPatchBinding=true;} catch {/* Older bridges still materialize with the previous ledger. */}}
+      // The proof is asked again with every read of the job. A bridge without this route gives none, and then nothing is published.
+      let proof=null;
+      const askProof=async job=>{
+        const effect=job?.report?.delegated_result?.requirements?.publication;
+        proof=null;
+        if(effect!=='branch'&&effect!=='draft') return;
+        const answer=await request('/publication/proof','POST',{id,effect:parsed.has('--branch-only')?'branch':effect},headers).catch(()=>null);
+        proof=answer?.proof??(answer?.code?{refusal:answer.code}:null);
+      };
+      await askProof(got);
       result=await materialize({id, got, grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
         standingOnly:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
         ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers),{sealedPatchBinding}), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'), newOperation:parsed.has('--new-operation'),
-        recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
+        recheck:async()=>{const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);await askProof(job);return job;},
         download:async art=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
           try { await download(art.artifact_id,file,headers); return fs.readFileSync(file); }
           finally { fs.rmSync(temp,{recursive:true,force:true}); }
-        }});
+        }},{verifyW4:()=>proof});
       // Keep the typed receipt, but make an explicit publication refusal fail for scripts.
       if(!parsed.has('--dry-run')&&result.outcome===REFUSED_BEFORE_WRITE) process.exitCode=1;
       if(parsed.has('--record-forge')&&result.pr_url&&result.published)

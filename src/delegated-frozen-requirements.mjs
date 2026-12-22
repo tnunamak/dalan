@@ -113,12 +113,21 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const ownerBase=pinnedBaseRef(assignment)===undefined?owned:undefined;
   return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
-// No qualified whole route exists for an admitted publication leg in this build.
-export function requirePublicationRoute(assignment) {
+// A branch or a draft is promised only when it can be kept: `bar` is the rule that publication itself applies (publicationBar in
+// patch-apply.mjs), asked for this repository and effect. With no rule to ask, or a job without exactly one repository, it is refused.
+// Is one GitHub repository all that this job brings? An inline diff can hold unpublished text, and a protocol job has its own inputs.
+export const bringsOneGithubInput=assignment=>Array.isArray(assignment?.inputs)&&assignment.inputs.length===1&&
+  typeof assignment.inputs[0]?.github_repo==='string'&&assignment.inputs[0].input_patch===undefined&&assignment.protocol===undefined;
+// `continues`: the job follows, corrects or replaces another job, so it can hold that job's result.
+export function requirePublicationRoute(assignment,bar=()=>({message:'this bridge has no publication route'}),{continues=false}={}) {
   const effect=publicationIntent(assignment);
   if(effect!=='branch'&&effect!=='draft') return;
+  const barred=continues?{message:'the job continues an earlier job, and only a job that starts from GitHub alone can be published'}
+    :!bringsOneGithubInput(assignment)?{message:'the job must bring exactly one GitHub repository, without an inline diff or other content'}
+      :bar(assignment.inputs[0].github_repo,effect);
+  if(!barred) return;
   throw Object.assign(refuse('publication_route_unqualified',
-    `Publication ${effect} needs a qualified route; this job was not admitted. No branch or draft will be created.`),
+    `Publication ${effect} is not available here: ${barred.message}. This job was not admitted. No branch or draft will be created.`),
     {fix:'If a sealed patch is enough, explicitly resubmit with publication: patch_only (CLI: --publication patch_only).'});
 }
 export function publicationScopeDigest(assignment) {

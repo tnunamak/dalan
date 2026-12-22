@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.102
+
+A code change that you ask for can come back as a draft pull request on GitHub, when you permit this for the repository and your check passed. Since 0.9.91 every job stayed a patch, also when you had permitted drafts.
+
+### Before you update
+
+- **From 0.9.101 or 0.9.100.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.102` in the commands.
+- **To permit drafts,** add `"audience": "public"` to `materialize.json`, beside `"draft": true` and `"mode": "standing"`. An older release refuses a file with this word, and then publishes nothing. Without the word this release publishes nothing either.
+
+### Changes
+
+- **Draft pull requests work again.** Ask for one when you hand the job over: publication `draft` and the target branch (`dalan submit --publication draft --base main`, or `publication` and `base_ref` from an agent). The default is still a patch only. Dalan opens drafts, never merges, and opens at most one for each job. See [which jobs can be published](docs/features/publish-pr.md#which-jobs-can-be-published).
+- **What is never published.** A job that carries anything other than one public GitHub repository: an inline diff, an attached file, an uncommitted snapshot, or the result of an earlier job. A patch that adds a known secret, your home folder or the name of your computer. A repository that is not public.
+- **Permission is read again before each write.** If you take it away while Dalan publishes, the next write does not happen.
+- **Refusals come early and say why.** A job that asks for a draft that is not possible is refused when you send it, before a worker starts, with what to change.
+- **Agents know how to ask.** The instructions for Claude Code and other agents, and the tool descriptions, say how to ask for a draft. If you installed the Claude Code plugin before, update it to get the new instructions.
+
 ## 0.9.101
 
 A code change that your coding agent hands over now comes back tested, when you have approved a check for that repository and this computer can run it. In 0.9.100 only jobs sent with `dalan submit` got that check by default; jobs from the Claude Code plugin and other agents came back untested. The answer to the hand-over says whether the job was accepted for your check (`execution` is `host`), and the result says whether the check ran and passed.

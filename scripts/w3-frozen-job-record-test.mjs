@@ -57,7 +57,7 @@ test('W3-09 without a plan, materialize still refuses check_receipt_absent and w
   const record = finished(store, job('intent_nocheck', { publication: 'draft' }, { base_ref: 'main' }));
   const grantFile = join(dir, 'materialize.json');
   installFixturePublisher(grantFile);
-  writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const patch = Buffer.from('diff --git a/a.txt b/a.txt\n');
   const got = { ...record, status: 'finished', publication_authority: { relationship_id: 'rel', ended: false, publish_grant: ['org:example-owner'] },
     report: { ...record.report, outcome: 'completed', created_at: '2026-12-14T10:00:00.000Z',

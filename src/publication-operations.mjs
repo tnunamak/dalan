@@ -423,7 +423,7 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
     // Insert the intent (first call) and claim the next stage. Granted only when nothing else can be in flight, nothing ended the
     // operation and the deadline allows a fresh dispatch. Every refusal leaves zero writes to the forge to be made by the caller.
     reserve: input => transaction(() => {
-      const denied=writeRefusal?.(input);
+      const denied=writeRefusal?.({request_id:input?.request_id,repo:input?.repo,effect:input?.stage,fields:input?.fields,binding:input?.binding});
       if(denied)return refuse(denied);
       const stage = input?.stage;
       if (stage !== 'branch' && stage !== 'draft') return refuse('stage_invalid');
@@ -513,7 +513,7 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
       op = sweep(op);
       if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
       if (!op.claim_id || op.claim_id !== input.claim || !Number.isSafeInteger(input.epoch) || op.epoch !== input.epoch) return refuse('claim_stale', { op: view(op) });
-      const denied=writeRefusal?.(view(op));
+      const denied=writeRefusal?.({request_id:op.request_id,repo:op.repo,effect:op.claim_stage,fields:JSON.parse(op.intent_fields),binding:op.binding?JSON.parse(op.binding):null});
       if(denied)return refuse(denied,{op:view(op)});
       if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });
       // v3:600: the issue deadline bounds the send itself, not only the claim. A claim granted just before it sends nothing after it.

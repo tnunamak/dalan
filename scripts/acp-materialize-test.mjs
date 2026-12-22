@@ -74,7 +74,7 @@ try {
     else process.exit(1);`);
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   installFixturePublisher(grant);
-  const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({policy_revision:'fixture-1',mode,draft:true,grant:['org:example-owner']}),{mode:0o600});
+  const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({policy_revision:'fixture-1', audience: 'public',mode,draft:true,grant:['org:example-owner']}),{mode:0o600});
   const rawRow={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
     worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft',pr_base:'main'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
@@ -178,7 +178,7 @@ try {
   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
   fs.mkdirSync(path.dirname(currentGrant),{recursive:true});
   installFixturePublisher(currentGrant);
-  fs.writeFileSync(currentGrant,JSON.stringify({policy_revision:'fixture-1',mode:'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
+  fs.writeFileSync(currentGrant,JSON.stringify({policy_revision:'fixture-1', audience: 'public',mode:'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
   const migratedLedger=testLedger();
   const migrated=await answer(exactChecks({...rawRow,request_id:'materialize_acp_newroot'}),work,migratedLedger);
   assert.match(migrated,/Branch: dalan\/v1\/[0-9a-f]{40}/);

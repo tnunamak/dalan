@@ -89,9 +89,9 @@ test('materialize rejects invalid or oversized sealed lengths before fixture I/O
   const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
   assert.ok(from >= 0 && end > from);
   const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
-    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationRouteQualified','publicationBase',
-    source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
-    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => ({qualified: true, fenced: true}),publicationBase,
+    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationBar','publicationBase',
+    source.slice(from, end).replaceAll(/^export /gm, '') + 'return budget; } return materialize;')(
+    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => null,publicationBase,
   );
   const row = size => ({request_id: 'fixture', status: 'finished',
     report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},
@@ -156,9 +156,9 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
-    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential', 'publisherAttestationProblem',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationBar', 'addsLocalIdentity', 'publicTitle', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential', 'publisherAttestationProblem',
     'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate', 'gitEnv', 'publisherProcessEnv',
-    source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
+    source.slice(start, end).replaceAll(/^export /gm, '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
     gates ? materializeDecision : (_grant, _repo, _id, authority) => ({ push: authority?.eligible === true, branch: 'dalan/materialize_fixture' }),
@@ -178,7 +178,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       return { pr_url: 'fixture-result-no-provider' };
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
-    publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
+    publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => null, () => false, title => title, 'refused_before_write',
     () => { credentialReads++; return gates?.missingCredential ? null : { dir: '/fixture-publisher', covers: () => true }; },
     () => null,
     'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, (_got,{destinations})=>destinations.every(repo=>typeof repo==='string')?
@@ -199,7 +199,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
 
 test('only an approved publication accesses dedicated publisher custody',async()=>{
   const authority={relationship_id:'relationship-fixture',publish_grant:['repo:fixture/repo']};
-  const policy={policy_revision:'fixture-1',mode:'per_pr',draft:true,grant:['repo:fixture/repo']};
+  const policy={policy_revision:'fixture-1', audience: 'public',mode:'per_pr',draft:true,grant:['repo:fixture/repo']};
   for(const options of [{dryRun:true},{},{standingOnly:true}]){
     const probe=materializeFenceProbe([],{publication_authority:authority},{policy});
     const result=await probe.run(options);
@@ -214,7 +214,7 @@ test('only an approved publication accesses dedicated publisher custody',async()
 
 test('a publication preview never writes, and a per-job approval cannot replace either grant', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
-  const perJob = { policy_revision: 'fixture-1', mode: 'per_pr', draft: true, grant: ['repo:fixture/repo'] };
+  const perJob = { policy_revision: 'fixture-1', audience: 'public', mode: 'per_pr', draft: true, grant: ['repo:fixture/repo'] };
   for (const policy of [perJob, { ...perJob, policy_revision: 'fixture-1', mode: 'standing' }]) {
     const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
     const preview = await probe.run({ dryRun: true });
@@ -249,7 +249,7 @@ test('a publication preview never writes, and a per-job approval cannot replace 
 
 test('publication needs the job\'s own passed owner check receipt, and refuses before any write without it (W3-12)', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
-  const policy = { policy_revision: 'fixture-1', mode: 'standing', grant: ['repo:fixture/repo'] };
+  const policy = { policy_revision: 'fixture-1', audience: 'public', mode: 'standing', grant: ['repo:fixture/repo'] };
   for (const [verification, reason] of [[undefined, 'check_receipt_absent'], [{ state: 'not_run', reason: 'owner_plan_not_recorded' }, 'check_receipt_absent'],
     [{ state: 'failed', checks: [{ check_id: 'unit', state: 'failed' }] }, 'check_failed']]) {
     const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
