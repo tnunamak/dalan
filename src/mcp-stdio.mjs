@@ -604,8 +604,8 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if (rawArgs.action !== undefined) flags.push('--action', String(rawArgs.action));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
-  const send = async job => {
-    const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(job) });
+  const send = async assignment => {
+    const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
     const value = run.code === null ? undefined : parseJson(run.stdout);
     return { run, value, error: value === undefined ? cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id) : undefined };
   };
