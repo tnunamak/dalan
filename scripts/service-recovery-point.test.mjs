@@ -22,6 +22,22 @@ test('isolated check allows twenty minutes without changing the child kill fence
   assert.deepEqual(result,{fixture:true});
 });
 
+test("the check child passes only a bounded cooldown into the report-only timer", async () => {
+  const full=6*60*60*1000;
+  for(const [remainingMs,expected] of [[2001,4000],[null,full],[0,full],[-1,full],[full+1,full],["2001",full]]) {
+    const delays=[];
+    const check=options=>runIsolatedRecoveryCheck(options,(_exe,_args,_opts,done)=>{
+      done(new Error("child refused"),"",JSON.stringify({kind:"report_only_cooldown",remainingMs}));
+    });
+    const gate=createRecoveryPointGate({dbFile:"fixture"},{required:true,enforced:false,canCheck:()=>true,
+      check,schedule:(_run,delay)=>delays.push(delay)});
+    await gate.attempt();
+    assert.deepEqual(delays,[expected],String(remainingMs));
+    assert.equal(gate.status().retry_after_seconds,expected/1000);
+    assert.match(gate.status().reason,/six-hour cooldown/i);
+  }
+});
+
 test('report-only continues intake while checking and after failure', async t=>{
   const h=setup(t),timers=[];
   const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
@@ -113,6 +129,33 @@ test('report-only cooldown persists across callers and an unverified staged copy
   now+=6*60*60*1000+1;
   assert.throws(check,/removed/i);
   assert.equal(runs,2,'one copy per attempt, after the cooldown');
+});
+
+test('the report-only gate retries at the persisted cooldown deadline, but not earlier after a clock rollback',async t=>{
+  const h=setup(t);
+  const root=path.join(h.data,'.service-recovery-work');
+  const hours=60*60*1000;
+  const last=Date.UTC(2026,11,21,22,0,29);
+  fs.mkdirSync(root,{mode:0o700});
+  const receipt=path.join(root,'report-check-at');
+  fs.writeFileSync(receipt,`${last}\n`,{mode:0o600});
+  const run=async now=>{
+    const timers=[];
+    const gate=createRecoveryPointGate(h,{
+      required:true,enforced:false,canCheck:()=>true,
+      check:options=>verifyServiceRecoveryPoint(options,{now:()=>now}),
+      schedule:(fn,delay)=>timers.push(delay),
+    });
+    await gate.attempt();
+    assert.match(gate.status().reason,/six-hour cooldown/i);
+    assert.equal(fs.readFileSync(receipt,'utf8'),`${last}\n`);
+    return {delays:timers,seconds:gate.status().retry_after_seconds};
+  };
+  assert.deepEqual(await run(last+3*hours+4*60*1000),{
+    delays:[3*hours-4*60*1000+1000],
+    seconds:(3*hours-4*60*1000+1000)/1000,
+  });
+  assert.deepEqual(await run(last-hours),{delays:[6*hours],seconds:6*hours/1000});
 });
 
 test('report-only removes a partial staged copy left by a stopped check', t=>{

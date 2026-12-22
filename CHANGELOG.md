@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.98
+
+- **Backup check.** After a restart, the next automatic check uses the time remaining on the previous cooldown instead of starting a fresh six-hour wait.
+
 ## 0.9.97
 
 Dalan takes new jobs again by itself after a restart or a long run. In 0.9.91 to 0.9.96 it could refuse every new job after the computer restarted, or after about seven days without a restart, until somebody ran a command. You saw `clock_unverified`, no new pairing, and jobs that stayed in the queue.
