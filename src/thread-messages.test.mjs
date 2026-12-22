@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from './store.mjs';
 import {createThreadMessages,messageText,THREAD_MESSAGE_RULES as RULES} from './thread-messages.mjs';
-import {threadView} from './thread-message-transport.mjs';
+import {threadView,turnOf} from './thread-message-transport.mjs';
 import {returnThread} from './requester-thread.mjs';
 import {sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
@@ -24,20 +24,20 @@ function world(t,{quiet=[]}={}) {
   cpSync(blankRoot,root,{recursive:true});
   const store=new Store(join(root,'state.db'),{now:()=>now});
   t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
-  const threads=new Map(), t3={down:false,loseAnswer:false,showsStart:true,beforeSend:null,sends:0};
+  const threads=new Map(), t3={down:false,loseAnswer:false,shows:true,beforeSend:null,sends:0};
   const thread=(id,state='idle',account='account-one')=>threads.set(id,{state,account,messages:[]}).get(id);
   thread(A); thread(B);
   const visit=async(id,work)=>{
     if(t3.down) throw new Error('down');
-    const row=threads.get(id), seen=[...row?.messages??[]];
+    const row=threads.get(id), seen=(row?.messages??[]).filter(x=>!x.hidden), turn=(list,m)=>{ const x=list.find(y=>y.messageId===m); return t3.shows&&x?x.started?'started':'joined':null; };
     return work({view:row?{state:row.state,reason:null,account:row.account}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
-      started:m=>t3.showsStart&&seen.some(x=>x.messageId===m&&x.started),
+      turn:m=>turn(seen,m),
       send:async({allowed,...message})=>{
         await t3.beforeSend?.(message); if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
         t3.sends++; const started=row.state!=='running';
         if(!row.messages.some(x=>x.messageId===message.messageId)) row.messages.push({...message,started});
         if(t3.loseAnswer) throw new Error('T3 closed before dispatch response');
-        return t3.showsStart?started:null;
+        return turn(row.messages,message.messageId);
       }});
   };
   const make=(extra={})=>createThreadMessages({store,visit,...extra});
@@ -211,20 +211,20 @@ test('a job does not get the thread of an earlier send of its ID that was refuse
   w.part.record('fixture_job_0002',A); await w.look(RULES.maxAgeMs+1); w.finish(w.submit()); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1,'refused, and sent again days later');
 });
 
-test('a start that T3 shows only later counts from then on, in the next look or in a later visit',async t=>{
-  for(const looks of [1,2]) {
-    const w=world(t); w.part.on(); w.at(1); done(w); w.threads.get(A).state='running'; w.t3.showsStart=false; w.t3.beforeSend=()=>{w.threads.get(A).state='idle';};
-    await w.look(RULES.graceMs); w.t3.beforeSend=null; const count=()=>w.part.status().last_24h.started;
-    if(looks===2) await w.look(RULES.lookAgainMs); assert.equal(count(),0); w.t3.showsStart=true;
-    if(looks===2) { w.threads.get(A).state='held'; done(w); }
-    await w.look(looks===2?HOUR:RULES.lookAgainMs); assert.deepEqual([w.texts(A).length,count(),w.t3.sends],[1,1,1]);
-    await w.look(RULES.windowMs-1); assert.equal(count(),1,'a full day from the moment it was seen'); await w.look(1); assert.equal(count(),0);
+test('a message counts as a start until T3 shows that it joined a turn, and T3 never gets it twice when it said yes',async t=>{
+  for(const joined of [true,false]) {
+    const w=world(t), count=()=>w.part.status().last_24h.started; w.part.on(); w.at(1); done(w); const row=w.threads.get(A); row.state='running'; w.t3.shows=false;
+    if(!joined) w.t3.beforeSend=()=>{row.state='idle';};
+    await w.look(RULES.graceMs); w.t3.beforeSend=null; assert.equal(count(),1,'not known yet'); await w.look(RULES.lookAgainMs); await w.look(HOUR); assert.deepEqual([count(),w.t3.sends],[1,1]);
+    row.messages[0].hidden=true; await w.look(HOUR); assert.equal(w.t3.sends,1,'T3 leaves it out of its short view'); row.messages[0].hidden=false;
+    done(w); await w.look(HOUR); assert.equal(w.t3.sends,2,'it does not hold back the next result');
+    w.t3.shows=true; await w.look(HOUR); assert.equal(count(),joined?0:2,'the second one went to the same thread'); assert.equal(w.t3.sends,2);
   }
 });
 
 test('a start is timed by its last send, and a message with an unknown end counts as a start',async t=>{
-  const w=world(t); w.part.on(); w.at(1); const id=done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null; await w.look(5*HOUR);
-  assert.equal(w.texts(A).length,1); await w.look(20*HOUR); assert.equal(w.part.status().last_24h.started,1,'not from when it was stored'); assert.ok(id);
+  const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null; await w.look(5*HOUR);
+  assert.equal(w.texts(A).length,1); await w.look(20*HOUR); assert.equal(w.part.status().last_24h.started,1,'not from when it was stored'); await w.look(5*HOUR); assert.equal(w.part.status().last_24h.started,0);
   const x=world(t); x.part.on(); x.at(1); const lost=done(x); x.threads.get(A).state='running'; x.t3.beforeSend=()=>{throw new Error('lost');}; await x.look(RULES.graceMs); decide(x,lost); await x.look(HOUR);
   assert.deepEqual([x.part.status().last_24h.unknown,x.part.status().last_24h.started],[1,1]);
 });

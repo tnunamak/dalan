@@ -23,12 +23,18 @@ export function threadView(projection) {
   return view(dispatchMode(projection).type==='steer_active'?'running':'idle');
 }
 
-// A message started a turn when a run names it as its first message; one that joined a running turn is only among the messages.
-const startedBy=(projection,messageId)=>(projection?.runs??[]).some(r=>r.userMessageId===messageId);
-const holds=(projection,messageId)=>(projection?.messages??[]).some(m=>m.id===messageId)||startedBy(projection,messageId);
+/** What T3's record says a message did: 'started' when a run names it as its first message, 'joined' when it names a run that another
+ *  message started, null when the record does not show it. T3 writes the message and its run in one step. */
+export function turnOf(projection,messageId) {
+  const runs=projection?.runs??[];
+  if(runs.some(r=>r.userMessageId===messageId)) return 'started';
+  const runId=(projection?.messages??[]).find(m=>m.id===messageId)?.runId;
+  return runs.some(r=>r.id===runId)?'joined':null;
+}
+const holds=(projection,messageId)=>(projection?.messages??[]).some(m=>m.id===messageId)||turnOf(projection,messageId)==='started';
 
-/** Runs `work({view,has,started,send})` with one short session. `send` asks `allowed()` directly before the message leaves and answers
- *  whether it started a turn (null: not known). `send` throws an error with `notSent` when
+/** Runs `work({view,has,turn,send})` with one short session. `send` asks `allowed()` directly before the message leaves and answers what
+ *  T3's record says it did (turnOf). `send` throws an error with `notSent` when
  *  nothing left this computer; after any other error of `send` the outcome is unknown. */
 export async function visitThread(threadId,work) {
   const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
@@ -42,7 +48,7 @@ export async function visitThread(threadId,work) {
     return await work({
       view:threadView(projection),
       has:messageId=>holds(projection,messageId),
-      started:messageId=>startedBy(projection,messageId),
+      turn:messageId=>turnOf(projection,messageId),
       async send({commandId,messageId,text,allowed}) {
         let ticket;
         try { ({ticket}=await authenticatedRequest(target.origin,session.token,'/api/auth/websocket-ticket','POST')); }
@@ -54,7 +60,7 @@ export async function visitThread(threadId,work) {
         await rpcRequest(url,'orchestration.dispatchCommand',{type:'message.dispatch',commandId,messageId,threadId,text,attachments:[],
           createdBy:'user',creationSource:'web',dispatchMode:dispatchMode(projection)},
           {beforeSend(){ if(!allowed()) throw Object.assign(new Error('the owner closed this thread'),{notSent:true}); return true; }});
-        try { return startedBy(await read(),messageId); } catch { return null; }
+        try { return turnOf(await read(),messageId); } catch { return null; }
       },
     });
   } finally { await revokeSession(command,target.baseDir,session.sessionId); }

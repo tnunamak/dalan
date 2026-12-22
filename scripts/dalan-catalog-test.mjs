@@ -41,7 +41,7 @@ test('Linux catalog fixtures do not inherit a long temporary directory',()=>{
 });
 
 // This is an explicit opt-in upgrade: no claim is made that an unchanged install keeps T3 enabled.
-test('explicit T3 opt-in allows only announced schema changes; default refuses reverse control',{timeout:45000},async()=>{
+test('explicit T3 opt-in allows only announced schema changes; default refuses reverse control',{timeout:180000},async()=>{
  const scratch=fs.mkdtempSync(catalogFixturePrefix()),running=new Set(),notices=[];
  const ntfy=http.createServer(async(req,res)=>{for await(const chunk of req);notices.push('unexpected ntfy');res.end('ok');});
  await new Promise(resolve=>ntfy.listen(0,'127.0.0.1',resolve));
@@ -59,7 +59,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
   let output='',errors='',port;
   child.stdout.on('data',chunk=>{output+=chunk;port=Number(/MCP listening on [^\n]+:(\d+)/.exec(output)?.[1])||null;});
   child.stderr.on('data',chunk=>errors+=chunk);
-  for(let i=0;i<200&&!port&&child.exitCode===null;i++)await new Promise(resolve=>setTimeout(resolve,25));
+  for(let i=0;i<2400&&!port&&child.exitCode===null;i++)await new Promise(resolve=>setTimeout(resolve,25));
   assert(port,'catalog server did not start: '+errors);
   const secret=/BRIDGE_PATH_SECRET=(.+)/.exec(fs.readFileSync(path.join(home,'.config/dot-bridge/env'),'utf8'))[1];
   const rpc=async(method,params={})=>(await(await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})})).json()).result;

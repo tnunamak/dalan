@@ -10,13 +10,13 @@ import test from 'node:test';
 
 const spec=resolve(dirname(fileURLToPath(import.meta.url)),'../spec/tla/ThreadMessages.tla'), dir=mkdtempSync(join(tmpdir(),'thread-messages-model-'));
 test.after(()=>rmSync(dir,{recursive:true,force:true}));
-const invariants=['TypeOK','ShownOnce','NamedOnce','OneMessageAtATime','StartsWithinLimit','StartsAreCounted'], properties=['NoSendToStopped','OffMeansOff','NothingForgotten'];
+const invariants=['TypeOK','ShownOnce','NamedOnce','OneMessageAtATime','StartsWithinLimit','StartsAreCounted'], properties=['NoSendToStopped','NoSecondSend','OffMeansOff','NothingForgotten'];
 const bin=process.env.EVERYSTATE_BIN, [command,first]=bin?[bin,[]]:['npx',['-y','everystate@0.4.2']];
 function check(name,fault,size,rules) {
   const cfg=join(dir,`${name}.cfg`), value={Items:'{i1, i2}',MaxMessages:2,MaxSends:2,Limit:1,MaxCrashes:1,MaxLosses:1,MaxStops:1,...size};
   writeFileSync(cfg,`SPECIFICATION Spec\nCONSTANTS\n${Object.entries(value).map(([k,v])=>`  ${k} = ${v}\n`).join('')}  Fault = "${fault}"\n`+
     `${rules.filter(r=>invariants.includes(r)).map(r=>`INVARIANT ${r}\n`).join('')}${rules.filter(r=>properties.includes(r)).map(r=>`PROPERTY ${r}\n`).join('')}CHECK_DEADLOCK FALSE\n`);
-  return new Promise(done=>execFile(command,[...first,'-json','-workers','2','-config',cfg,spec],{cwd:dir,encoding:'utf8',timeout:240000,maxBuffer:1<<26},(error,stdout,stderr)=>{
+  return new Promise(done=>execFile(command,[...first,'-json','-workers','4','-config',cfg,spec],{cwd:dir,encoding:'utf8',timeout:240000,maxBuffer:1<<26},(error,stdout,stderr)=>{
     let result; try { result=JSON.parse(stdout.trim().split('\n').at(-1)); } catch { assert.fail(`no JSON from the checker: ${stdout}${stderr}`.slice(0,2000)); }
     done({code:error?.code??0,result});
   }));
@@ -32,7 +32,8 @@ for(const [fault,size,rule] of [
   ['resend-to-stopped',{},'NoSendToStopped'],
   ['t3-forgets-ids',{},'ShownOnce'],
   ['no-last-check',{},'OffMeansOff'],
-  ['settle-too-early',{},'StartsAreCounted'],
+  ['count-when-shown',{},'StartsAreCounted'],
+  ['resend-accepted',{},'NoSecondSend'],
 ]) test(`the fault "${fault}" is caught by ${rule}`,async()=>{
   const {code,result}=await check(fault,fault,size,[rule]);
   assert.ok(code===12||code===13,`exit ${code}: ${JSON.stringify(result).slice(0,1000)}`); assert.equal(result.name,rule);

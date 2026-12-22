@@ -43,8 +43,8 @@ export function migrateThreadMessages(db) {
       request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, created_ms INTEGER NOT NULL, closed TEXT) WITHOUT ROWID; -- a held follow-up has no assignment yet
     CREATE INDEX IF NOT EXISTS thread_returns_open ON thread_returns(thread_id) WHERE closed IS NULL;
     CREATE TABLE IF NOT EXISTS thread_messages(
-      message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL, start_ms INTEGER, -- the latest moment it can have started a turn; null: it joined one
-      state TEXT NOT NULL CHECK(state IN ('sending','delivered','unknown')), sends INTEGER NOT NULL, created_ms INTEGER NOT NULL, next_ms INTEGER NOT NULL);
+      message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL, start_ms INTEGER, -- counts as a started turn from then; null: T3 showed that it joined one
+      state TEXT NOT NULL CHECK(state IN ('sending','accepted','delivered','unknown')), sends INTEGER NOT NULL, created_ms INTEGER NOT NULL, next_ms INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS thread_messages_recent ON thread_messages(created_ms);
     CREATE TABLE IF NOT EXISTS thread_message_items(
       request_id TEXT NOT NULL, question_id TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES thread_messages(message_id),
@@ -107,10 +107,11 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     for(const row of rows) if(row.why!==null) db.prepare('UPDATE thread_returns SET closed=? WHERE request_id=?').run(row.why,row.request_id);
   }
 
-  const starts=(at,threadId=null)=>db.prepare(`SELECT count(*) n FROM thread_messages WHERE start_ms>?${threadId===null?'':' AND thread_id=?'}`)
-    .get(at-rules.windowMs,...(threadId===null?[]:[threadId])).n;
-  const overLimit=(at,threadId,asks)=>starts(at,threadId)>=rules.startsPerThread-(asks?0:rules.keptForQuestions)||
-    starts(at)>=rules.startsTotal-(asks?0:rules.keptForQuestionsTotal);
+  // Every message counts as a start from the moment it is stored. Only T3's own record, that it joined a turn, takes it off again (learn).
+  const starts=(at,threadId=null,except='')=>db.prepare(`SELECT count(*) n FROM thread_messages WHERE start_ms>? AND message_id<>?${threadId===null?'':' AND thread_id=?'}`)
+    .get(at-rules.windowMs,except,...(threadId===null?[]:[threadId])).n;
+  const overLimit=(at,threadId,asks,except)=>starts(at,threadId,except)>=rules.startsPerThread-(asks?0:rules.keptForQuestions)||
+    starts(at,null,except)>=rules.startsTotal-(asks?0:rules.keptForQuestionsTotal);
   /** The owner's rules and the thread's own state, for a first send and for a repeated one. `view` is T3's answer; null before it is asked. */
   function closedTo(at,threadId,view,asks) {
     if(!isOn()) return 'off';
@@ -135,16 +136,12 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     return view?.state==='idle'&&overLimit(at,threadId,asks)?'limit':null;
   }
 
-  /** One start is counted once, at the latest moment that it can have happened, so it never leaves the limit too early. */
-  const countStart=messageId=>{ db.prepare('UPDATE thread_messages SET start_ms=coalesce(start_ms,?) WHERE message_id=?').run(now(),messageId); };
-  /** T3's run record says which messages started a turn. A message that joined a turn as far as T3 showed then is asked about again. */
-  function countLateStarts(threadId,started) {
-    for(const row of db.prepare("SELECT message_id FROM thread_messages WHERE thread_id=? AND state='delivered' AND start_ms IS NULL AND created_ms>?").all(threadId,now()-rules.windowMs))
-      if(started(ids(row.message_id).messageId)) countStart(row.message_id);
-  }
-  function settle(messageId,state) {
-    if(state==='unknown') countStart(messageId); // it may have started a turn
-    db.prepare("UPDATE thread_messages SET state=? WHERE message_id=? AND state='sending'").run(state,messageId);
+  const settle=(messageId,state)=>{ db.prepare("UPDATE thread_messages SET state=? WHERE message_id=? AND state IN ('sending','accepted')").run(state,messageId); };
+  /** T3 has the message. `turn` is what its record says: 'started', 'joined', or null while it does not show that. Without that answer the
+   *  message is not sent again, still counts as a start, and is looked for later. A start is timed by now, so it never leaves the limit early. */
+  function learn(messageId,turn) {
+    db.prepare('UPDATE thread_messages SET start_ms=? WHERE message_id=?').run(turn==='joined'?null:now(),messageId);
+    settle(messageId,turn===null?'accepted':'delivered');
   }
   const forget=messageId=>store.inTransaction(()=>{ // nothing was sent: the jobs are ready again
     db.prepare('DELETE FROM thread_message_items WHERE message_id=?').run(messageId);
@@ -157,12 +154,9 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     // The owner may have said no since the look, while T3 answered. Asked again directly before the message leaves.
     const allowed=()=>store.inTransaction(()=>closedTo(now(),message.thread_id,view,asksIn(message.message_id)))===null;
     try {
-      const started=await send({...ids(message.message_id),text:message.text,allowed});
-      if(started===true) countStart(message.message_id); // the running turn that the look saw had ended
-      // T3 took it, but does not show a turn that it started. It stays open for one more look (lookAgain), so a start that T3 shows later counts.
-      const known=db.prepare('SELECT start_ms FROM thread_messages WHERE message_id=?').get(message.message_id).start_ms!==null;
-      if(known) settle(message.message_id,'delivered');
-      log({kind:'thread_message',message_id:message.message_id,state:known?'delivered':'accepted',started});
+      const turn=await send({...ids(message.message_id),text:message.text,allowed});
+      store.inTransaction(()=>learn(message.message_id,turn));
+      log({kind:'thread_message',message_id:message.message_id,state:'delivered',turn});
       return 'delivered';
     } catch(error) {
       if(error?.notSent===true) return 'not_sent';
@@ -178,15 +172,14 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     if(first.reason!==null||wait&&wait.at>now()&&!(first.asks&&wait.reason==='limit'&&!wait.asks)) return null;
     let reason=null, stored=null;
     try {
-      await visit(threadId,async({view,started,send})=>{
+      await visit(threadId,async({view,send})=>{
         store.inTransaction(()=>{
-          countLateStarts(threadId,started);
           const at=now(), items=ready(at,threadId).slice(0,rules.itemsPerMessage);
           reason=refusal(at,threadId,items,view);
           if(reason!==null) return;
           const message_id=createHash('sha256').update(newId()).digest('hex').slice(0,32);
-          stored={message_id,thread_id:threadId,text:messageText(message_id,items),start_ms:view.state==='idle'?at:null};
-          db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,threadId,stored.text,stored.start_ms,at,at+rules.lookAgainMs);
+          stored={message_id,thread_id:threadId,text:messageText(message_id,items)};
+          db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,threadId,stored.text,at,at,at+rules.lookAgainMs);
           for(const item of items) db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
         });
         if(stored&&await dispatch(send,stored,view)==='not_sent') { forget(stored.message_id); stored=null; reason='t3_unavailable'; }
@@ -204,22 +197,22 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
   const unread=messageId=>db.prepare(`SELECT count(*) n FROM thread_message_items i JOIN assignments a USING(request_id) WHERE i.message_id=? AND CASE i.question_id
       WHEN '' THEN NOT ${SETTLED_RESULT} ELSE a.status='claimed' AND EXISTS(SELECT 1 FROM job_questions q
         WHERE q.request_id=i.request_id AND q.question_id=i.question_id AND q.answered_at IS NULL) END`).get(messageId).n>0;
-  /** A message whose answer was lost, or that an update or a crash interrupted. T3 keeps each message ID: when the thread shows it, it
+  /** A message whose answer was lost, that an update or a crash interrupted, or whose turn T3 did not show yet. T3 keeps each message ID: when the thread shows it, it
    *  arrived. When not, the same ID and text go again, and T3 takes one ID only once, so a message that did arrive is not repeated. */
   async function lookAgain(message) {
     const at=now(), age=at-message.created_ms;
-    if(age>rules.windowMs) return settle(message.message_id,'unknown');
+    if(age>rules.windowMs) return settle(message.message_id,message.state==='accepted'?'delivered':'unknown');
     db.prepare('UPDATE thread_messages SET next_ms=? WHERE message_id=?').run(at+Math.min(rules.lookAgainMaxMs,Math.max(rules.lookAgainMs,age)),message.message_id);
     try {
-      await visit(message.thread_id,async({view,has,started,send})=>{
+      await visit(message.thread_id,async({view,has,turn,send})=>{
         const again=store.inTransaction(()=>{
-          countLateStarts(message.thread_id,started);
-          if(has(ids(message.message_id).messageId)) { if(started(ids(message.message_id).messageId)) countStart(message.message_id); settle(message.message_id,'delivered'); return false; }
+          const id=ids(message.message_id).messageId;
+          if(has(id)) { if(turn(id)!==null||message.state==='sending') learn(message.message_id,turn(id)); return false; }
+          if(message.state==='accepted') return false; // T3 took it, so it never goes again
           if(message.sends>=rules.maxSends||!unread(message.message_id)) { settle(message.message_id,'unknown'); return false; }
-          const starting=view.state==='idle'&&message.start_ms===null;
           const asks=asksIn(message.message_id);
-          if(closedTo(now(),message.thread_id,view,asks)!==null||starting&&overLimit(now(),message.thread_id,asks)) return false;
-          db.prepare('UPDATE thread_messages SET sends=sends+1,start_ms=? WHERE message_id=?').run(starting||message.start_ms!==null?now():null,message.message_id);
+          if(closedTo(now(),message.thread_id,view,asks)!==null||view.state==='idle'&&overLimit(now(),message.thread_id,asks,message.message_id)) return false;
+          db.prepare('UPDATE thread_messages SET sends=sends+1,start_ms=? WHERE message_id=?').run(now(),message.message_id);
           return true;
         });
         if(again) await dispatch(send,message,view);
@@ -232,7 +225,7 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
   async function tick() {
     if(busy||stopping()||!isOn()) return; busy=true;
     try {
-      for(const message of db.prepare("SELECT * FROM thread_messages WHERE state='sending' AND next_ms<=? ORDER BY created_ms").all(now())) await lookAgain(message);
+      for(const message of db.prepare("SELECT * FROM thread_messages WHERE state IN ('sending','accepted') AND next_ms<=? ORDER BY created_ms").all(now())) await lookAgain(message);
       store.inTransaction(()=>close(now()));
       const threads=new Set(store.inTransaction(()=>ready(now())).map(item=>item.thread_id));
       for(const threadId of later.keys()) if(!threads.has(threadId)) later.delete(threadId);
