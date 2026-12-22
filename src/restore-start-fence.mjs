@@ -66,6 +66,10 @@ export function assertManagedRestoreCoverage(file,{managedHome,io=fs}={}) {
   } catch(error) {if(error.code==='restore_managed_data_uncovered')throw error;throw restoreRecoveryRequired(error);}
 }
 
+// What a cut-off replacement of this folder left beside it. The caller decides whether it may go.
+export const restoreTreeResidue=(destination,io=fs)=>entries(path.dirname(destination),io)
+  .filter(name=>isTreeResidue(name,path.basename(destination))).map(name=>path.join(path.dirname(destination),name));
+
 // Read-only observation: callers opening or replacing the Store recheck under the namespace lock.
 // `allow` names parked trees the caller has already verified exactly (an interrupted config rollback's own aside).
 export function assertRestoreTreeClear(destination,io=fs,{allow=[]}={}) {
@@ -218,7 +222,7 @@ function syncNamed(file,before,io) {
       throw restoreRecoveryRequired();
   } finally {io.closeSync(fd);}
 }
-function syncRollbackTree(file,io) {
+export function syncRollbackTree(file,io=fs) {
   const before=statNamed(file,io);
   if(before.isSymbolicLink())return; // The containing directory persists the entry; never open the target.
   if(before.isDirectory())for(const name of io.readdirSync(file))syncRollbackTree(path.join(file,name),io);
