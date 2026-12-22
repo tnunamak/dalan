@@ -502,8 +502,10 @@ test('a go-back killed at any point is finished by the next service start or by 
   const points = {
     copying: `const copy=fs.copyFileSync;fs.copyFileSync=(from,to,...rest)=>{copy(from,to,...rest);if(to.includes('.local.restore-'))stop();};`,
     'settings back, data not': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.config.restore-'))stop();};`,
+    'settings moved aside': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.config.previous-'))stop();};`,
     'data moved aside': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.local.previous-'))stop();};`,
     'data back': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.local.restore-'))stop();};`,
+    'older release selected': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.current-'))stop();};`,
   };
   for (const [at, patch] of Object.entries(points)) for (const finish of ['service start', 'command']) {
     const f = await updatedWithNewerData(t), label = `${at}, ${finish}`;
@@ -515,10 +517,52 @@ test('a go-back killed at any point is finished by the next service start or by 
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.home], { encoding: 'utf8', timeout: 30000 });
     assert.equal(child.signal, 'SIGKILL', `${label}: ${child.stderr}`);
     assert.equal(f.journal().owner_go_back, true, label);
+    // Only the newer release is sure to know this journal, so it stays selected until everything else is back.
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')) === f.oldRepo, at === 'older release selected', label);
     if (finish === 'command') assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back', label);
     else assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered', label);
     f.isBack(label);
   }
+});
+
+test('a go-back that cannot finish at one service start is finished by a later one', async t => {
+  const f = await updatedWithNewerData(t), copy = fs.copyFileSync;
+  const full = t.mock.method(fs, 'copyFileSync', (from, to, ...rest) => {
+    if (to.includes('.local.restore-')) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    return copy(from, to, ...rest);
+  });
+  await assert.rejects(goBackService({ home: f.home, yes: true }, f.seams), /no space left.*Run dalan service go-back --yes again|no space left/s);
+  for (const start of ['first', 'second']) assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'held', start);
+  assert.equal(f.journal().owner_go_back, true);
+  full.mock.restore();
+  assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered');
+  f.isBack('third start');
+});
+
+test('go-back works after an update that also converted a settings file, which the owner then edited', async t => {
+  const f = await updatedWithNewerData(t), limits = path.join(f.home, '.config/dot-bridge/limits.json');
+  // As if the update had come from 0.9.90: releases between it and this one convert limits.json.
+  const journal = path.join(f.done.kept, 'update-transaction.json'), tx = JSON.parse(fs.readFileSync(journal, 'utf8'));
+  const manifest = path.join(f.oldRepo, 'package.json');
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, 'utf8')), version: '0.9.90' }));
+  fs.writeFileSync(journal, JSON.stringify({ ...tx, oldVersion: '0.9.90' }), { mode: 0o600 });
+  fs.writeFileSync(limits, JSON.stringify({ worker_max_claims: { w: 3 } }), { mode: 0o600 });
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  assert.equal(fs.existsSync(limits), false, 'the settings are those from before the update');
+  f.isBack('after a converted settings file');
+});
+
+test('go-back does not start, or delete anything, while an earlier restore has left a folder', async t => {
+  const f = await updatedWithNewerData(t), left = path.join(f.home, '.local.restore-4242');
+  fs.mkdirSync(left); fs.writeFileSync(path.join(left, 'only-copy'), 'x');
+  await assert.rejects(goBackService({ home: f.home, yes: true }, f.seams), error => error.message.includes(left) && /Nothing was changed/.test(error.message));
+  assert.deepEqual(f.calls, [], 'the service was not touched');
+  assert.equal(f.journal(), null);
+  assert.equal(fs.readFileSync(path.join(left, 'only-copy'), 'utf8'), 'x');
+  assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'after');
+  fs.rmSync(left, { recursive: true });
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  f.isBack('after the folder was moved away');
 });
 
 test('the older release stays installed for as long as its saved copy exists', async t => {

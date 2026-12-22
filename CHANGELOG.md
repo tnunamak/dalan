@@ -7,7 +7,7 @@ Dalan is one version again. Until now 0.9.93 and 0.9.94 had features that 0.9.95
 ### Before you update
 
 - **From 0.9.98.** This update changes the format of your data (database schema 90 to 92). Run `dalan service update --yes`. Dalan keeps a full copy from before the update. `dalan service go-back` puts it back; the work done since is then lost. The update needs about twice the size of your settings and data as free disk space.
-- **From 0.9.91 to 0.9.97, without 0.9.93 and 0.9.94.** Install 0.9.98 first. The updater of these versions refuses a change of the data format.
+- **From 0.9.91 to 0.9.97, without 0.9.93 and 0.9.94.** The updater of these versions refuses a change of the data format: it changes nothing and your bridge keeps running. Use the updater of this release instead: run `npx @tnunamak/dalan@0.9.99 service update --yes`, with `--home` if your bridge is not in the default place. It keeps the same full copy, and `dalan service go-back` works afterwards.
 
 ### Changes
 
@@ -32,7 +32,7 @@ This maintenance build stays on database schema 90. It prepares the update to th
 ### Changes
 
 - **Updates that change the data format.** The daily run never makes such an update by itself. It tells you, and you run `dalan service update --yes`. Dalan stops the service, saves a full copy of your settings and data, compares it with the originals, and only then switches. It keeps that copy afterwards. The result and `dalan service status` show where it is and how large it is.
-- **Going back.** `dalan service go-back` puts back the older release with your settings and data from before such an update. The jobs and results that came after it are lost, so it asks for `--yes`. If the computer stops part way, the next start finishes it.
+- **Going back.** `dalan service go-back` puts back the older release with your settings and data from before such an update. The jobs and results that came after it are lost, so it asks for `--yes`. If the computer stops part way, the next start of the service finishes it. Until it is finished, the bridge serves nothing.
 - **Free disk space.** An update that does not fit on the disk stops before it changes anything and says how much space it needs. This is an estimate: about twice the size of your settings and data, because going back needs the same space again.
 - **Interrupted backup check.** If Dalan stops before a backup finishes, the next check removes its own incomplete file. Before, every later check refused until you deleted that file by hand.
 - **Newest backup.** A new backup that fails its check is no longer deleted while it is the newest one on record.

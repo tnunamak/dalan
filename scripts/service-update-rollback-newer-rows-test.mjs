@@ -104,7 +104,7 @@ test('a failed update with nothing committed since the snapshot rolls back as be
 
 // R-081: the restore replaces both `.config` and `.local`, and DALAN_WITNESS_DIR may name a folder in either.
 for (const root of ['.local', '.config']) {
-  test(`a rollback keeps a witness folder inside ${root} as it is now, so checkpoints written since the snapshot survive`, async () => {
+  test(`a rollback keeps a witness folder inside ${root} as it is now, so checkpoints written since the snapshot survive`, async t => {
     const saved = process.env.DALAN_WITNESS_DIR;
     let f;
     const witness = () => path.join(f.home, root, 'share', 'dalan-witness', 'home1');
@@ -113,7 +113,17 @@ for (const root of ['.local', '.config']) {
     try {
       fs.mkdirSync(witness(), { recursive: true });
       fs.writeFileSync(path.join(witness(), 'checkpoint-0000000001.json'), 'written before the snapshot');
+      // A power cut must not undo a move of the witness: its folders are synced before the saved state or the journal goes.
+      const steps = [], opened = new Map(), { openSync, fsyncSync, renameSync, rmSync } = fs;
+      t.mock.method(fs, 'openSync', (file, ...rest) => { const fd = openSync(file, ...rest); opened.set(fd, String(file)); return fd; });
+      t.mock.method(fs, 'fsyncSync', fd => { fsyncSync(fd); steps.push(`sync ${opened.get(fd)}`); });
+      t.mock.method(fs, 'renameSync', (from, to) => { renameSync(from, to); steps.push(path.basename(to) === 'witness-kept' ? 'parked' : path.basename(from) === 'witness-kept' ? 'returned' : path.basename(to) === root ? 'replaced' : 'other'); });
+      t.mock.method(fs, 'rmSync', (file, ...rest) => { rmSync(file, ...rest); if (path.basename(file) === 'update-transaction.json') steps.push('journal gone'); });
       await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+      t.mock.restoreAll();
+      const holder = path.dirname(process.env.DALAN_WITNESS_DIR), between = (from, to) => steps.slice(steps.indexOf(from), steps.indexOf(to, steps.indexOf(from)));
+      for (const moved of [between('parked', 'replaced'), between('returned', 'journal gone')])
+        assert.ok(moved.some(step => step.startsWith(`sync ${holder}`)) && moved.includes(`sync ${path.join(f.home, 'update-backup')}`), moved.join('\n'));
       assert.equal(outcomeOf(f.home), 'rolled_back');
       assert.deepEqual(fs.readdirSync(witness()).sort(), ['checkpoint-0000000001.json', 'checkpoint-0000000002.json'], 'the newer checkpoint was not rolled back');
       assert.ok(!fs.existsSync(path.join(f.home, 'update-backup', 'witness-kept')), 'nothing is left parked');
