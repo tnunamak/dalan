@@ -8,8 +8,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
-import {T3PreDispatchError} from './t3-transport.mjs';
-import {visitThread} from './thread-message-transport.mjs';
 import {isThreadId} from './requester-thread.mjs';
 
 const MINUTE=60_000, DAY=24*60*MINUTE;
@@ -56,6 +54,9 @@ export function migrateThreadMessages(db) {
 
 const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id) OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
   OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id))`;
+
+// Loaded at the first visit: a bridge without T3 never loads its T3 code.
+const visitThread=async(...args)=>(await import('./thread-message-transport.mjs')).visitThread(...args);
 
 export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSAGE_RULES,log=()=>{},stopping=()=>false,newId=randomUUID}) {
   const db=store.db, now=()=>store.nowMs(), iso=ms=>new Date(ms).toISOString();
@@ -142,7 +143,7 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
       log({kind:'thread_message',message_id:message.message_id,state:'delivered',started:message.started});
       return 'delivered';
     } catch(error) {
-      if(error instanceof T3PreDispatchError) return 'not_sent';
+      if(error?.notSent===true) return 'not_sent';
       log({kind:'thread_message',message_id:message.message_id,state:'answer_lost'}); // settled by lookAgain
       return 'answer_lost';
     }

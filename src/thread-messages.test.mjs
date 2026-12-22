@@ -7,7 +7,6 @@ import {Store} from './store.mjs';
 import {createThreadMessages,messageText,THREAD_MESSAGE_RULES as RULES} from './thread-messages.mjs';
 import {threadView} from './thread-message-transport.mjs';
 import {returnThread} from './requester-thread.mjs';
-import {T3PreDispatchError} from './t3-transport.mjs';
 import {sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
 
@@ -29,7 +28,7 @@ function world(t,{quiet=[]}={}) {
   const thread=(id,state='idle',account='account-one')=>threads.set(id,{state,account,messages:[]}).get(id);
   thread(A); thread(B);
   const visit=async(id,work)=>{
-    if(t3.down) throw new T3PreDispatchError('down');
+    if(t3.down) throw new Error('down');
     const row=threads.get(id), seen=[...row?.messages??[]];
     return work({view:row?{state:row.state,reason:null,account:row.account}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
       send:async message=>{
@@ -159,7 +158,7 @@ test('an update in the middle of a send: the next version finishes it once',asyn
 
 test('T3 is down or refuses before the send: nothing is recorded as told, and it goes when T3 is back',async t=>{
   const w=world(t); w.part.on(); w.at(1); done(w); done(w,B); w.t3.down=true; await w.look(RULES.graceMs); w.t3.down=false;
-  w.t3.beforeSend=()=>{throw new T3PreDispatchError('no ticket');}; await w.look(HOUR); w.t3.beforeSend=null;
+  w.t3.beforeSend=()=>{throw Object.assign(new Error('no ticket'),{notSent:true});}; await w.look(HOUR); w.t3.beforeSend=null;
   assert.equal(w.store.db.prepare('SELECT count(*) n FROM thread_messages').get().n,0); await w.look(HOUR); await w.look(HOUR); assert.equal(w.texts(A).length,1); assert.equal(w.texts(B).length,1);
 });
 

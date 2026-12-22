@@ -24,8 +24,8 @@ export function threadView(projection) {
 
 const holds=(projection,messageId)=>(projection?.messages??[]).some(m=>m.id===messageId)||(projection?.runs??[]).some(r=>r.userMessageId===messageId);
 
-/** Runs `work({view,has,send})` with one short session. An error from before the send is a T3PreDispatchError: nothing was sent. Any
- *  other error means that the outcome is unknown. */
+/** Runs `work({view,has,send})` with one short session. `send` throws an error with `notSent` when
+ *  nothing left this computer; after any other error of `send` the outcome is unknown. */
 export async function visitThread(threadId,work) {
   const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
   try {
@@ -39,8 +39,10 @@ export async function visitThread(threadId,work) {
       view:threadView(projection),
       has:messageId=>holds(projection,messageId),
       async send({commandId,messageId,text}) {
-        const {ticket}=await authenticatedRequest(target.origin,session.token,'/api/auth/websocket-ticket','POST');
-        if(typeof ticket!=='string'||!ticket) throw new T3PreDispatchError('T3 did not issue a WebSocket ticket');
+        let ticket;
+        try { ({ticket}=await authenticatedRequest(target.origin,session.token,'/api/auth/websocket-ticket','POST')); }
+        catch(error) { throw Object.assign(error,{notSent:true}); }
+        if(typeof ticket!=='string'||!ticket) throw Object.assign(new Error('T3 did not issue a WebSocket ticket'),{notSent:true});
         const url=new URL('/ws',target.origin);
         url.protocol=url.protocol==='https:'?'wss:':'ws:';
         url.searchParams.set('wsTicket',ticket); url.searchParams.set('orchestrationProtocol','2');
