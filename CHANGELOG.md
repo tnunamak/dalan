@@ -8,6 +8,7 @@ After Dalan had opened a draft pull request with GitHub's command-line program f
 - `dalan backup` and an update say at once when a new copy can only be read as an archive, and name the settings entry that is the reason.
 - An older copy is deleted only after the new one is proved. Before, an update could delete the last good one.
 - With no proved backup for 30 minutes, the owner gets one alert, `backup_unproved`, and one when it is over.
+- Every T3 thread can be the owner's thread for alerts (`owner_thread_id`). Before, the ID of a thread that a program had started was refused.
 - After a restart the automatic backup check waits only for the rest of its six hours, not for six more.
 ## 0.9.104
 
