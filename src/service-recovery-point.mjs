@@ -14,6 +14,8 @@ import { writeAtomic } from './as-files.mjs';
 
 export const MANAGED_RECOVERY_POINT_ENFORCED = false;
 const REPORT_ONLY_RETRY_MS = 6*60*60*1000;
+const REPORT_SETTINGS_RETRY_MS = 10*60*1000;
+const settingsRetryMs=value=>Number.isSafeInteger(value)&&value>0&&value<=REPORT_SETTINGS_RETRY_MS;
 const reportRemedy = 'The backup check has not verified a recovery point. Run `dalan backup` for this service home if a fresh backup is needed.';
 export const RECOVERY_POINT_REQUIRED = 'recovery_point_unverified';
 const remedy = 'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.';
@@ -125,8 +127,11 @@ function reserveReportCheck(root,now) {
     const previous=fs.readFileSync(file,'utf8').trim();
     if(!/^\d+$/.test(previous)||!Number.isSafeInteger(Number(previous)))
       throw operatorError('The report-only backup check cooldown receipt is unreadable.');
-    if(at-Number(previous)<REPORT_ONLY_RETRY_MS)
-      throw operatorError('The report-only backup check is in its six-hour cooldown after the previous attempt.');
+    const remaining=REPORT_ONLY_RETRY_MS-(at-Number(previous));
+    // A settings change leaves only a short wait (see the receipt write below), so the service is told when to return.
+    if(remaining>0)
+      throw Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),
+        settingsRetryMs(remaining)?{reportRetryMs:remaining}:{});
   }
   writeAtomic(file,`${at}\n`);
   return file;
@@ -166,7 +171,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
   privateDirectory(root);
   const unlock=acquirePrivateLock(path.join(root,'owner.sqlite'),'another recovery point check is running');
   const staged=path.join(root,'candidate'), scratch=path.join(root,'scratch');
-  let cooldownFile=null, verified=false, scratchOwned=false;
+  let cooldownFile=null, verified=false, scratchOwned=false, settingsChanged=false;
   const accept=proof=>{verified=true;return proof;};
   try {
     if(reportOnly)cooldownFile=reserveReportCheck(root,now);
@@ -178,7 +183,9 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     privateDirectory(scratch);
     scratchOwned=true;
     const deadline=performance.now()+19*60_000;
-    const certify=file=>{
+    // A newly sealed or just-certified copy has already matched the settings.
+    // A config refusal on that copy, unlike an arbitrary retained copy, means the settings moved.
+    const certify=(file,{knownConfig=false}={})=>{
       const version=readSealedHeader(file)?.header.config_manifest_version;
       if(version!==2&&version!==3&&version!==4)return null;
       const stateOf=reportOnly?reportRecoveryPointState:recoveryPointState;
@@ -189,7 +196,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(!plan.witness.ok) {
         const code=plan.witness.code;
         if(['restore_artifact_unverified','restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(code)||code?.startsWith('token_store_'))
-          throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code});
+          throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code,
+            ...(knownConfig&&code==='restore_config_unverified'?{ownerConfigurationChanged:true}:{})});
         return null;
       }
       if(plan.witness.generation!==before.witness)return null;
@@ -198,7 +206,9 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         const code=before.file_id!==after.file_id?'recovery_backup_changed':
           before.config!==after.config?'restore_config_unverified':
           before.witness!==after.witness?'recovery_witness_changed':'recovery_serving_state_changed';
-        throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code});
+        const onlyConfigChanged=before.config!==after.config&&equal({...before,config:after.config},after);
+        throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code,
+          ...(onlyConfigChanged?{ownerConfigurationChanged:true}:{})});
       }
       return {file,version,state:after};
     };
@@ -255,7 +265,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       syncDirectory(staged);
       // Linking/unlinking changes the inode metadata. Recheck the published path rather than returning a proof for scratch.
       let finalProof=null,recheckError=null;
-      try { finalProof=certify(file); } catch(error) { recheckError=error; }
+      try { finalProof=certify(file,{knownConfig:true}); } catch(error) { recheckError=error; }
       if(!finalProof||finalProof.version!==proof.version){
         // Keep the published copy: it certified in staging and deleting a
         // sealed backup on a state-movement race could lose the only point.
@@ -266,7 +276,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
           fs.writeFileSync(path.join(root,'last-publish-note.json'),
             JSON.stringify({file:path.basename(file),reason,at:new Date().toISOString()})+'\n',{mode:0o600});
         } catch { /* the note explains the hold; failing to write it must not delete the copy */ }
-        throw operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so ${reportOnly?'the backup check remains unverified':'new work stays on hold'} until the next recovery check re-verifies it. ${reason}.`);
+        throw Object.assign(operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so ${reportOnly?'the backup check remains unverified':'new work stays on hold'} until the next recovery check re-verifies it. ${reason}.`),
+          {ownerConfigurationChanged:recheckError?.ownerConfigurationChanged===true});
       }
       return finalProof;
     };
@@ -285,8 +296,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       return newest===null?backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),name)!=='absent':newest===name;
     };
     const checkCandidate=(file,{fresh=false}={})=>{
-      let proof,code;
-      try { proof=certify(file); }
+      let proof,code,ownerConfigurationChanged=false;
+      try { proof=certify(file,{knownConfig:fresh}); }
       catch(error) {
         // The first backup of this home stopped before its record was complete, so nothing vouches for this copy yet. With no record
         // it goes; with records but no head it stays until the next backup is recorded.
@@ -294,6 +305,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         if(!unrecorded&&!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
           'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)&&!error.code?.startsWith('token_store_')) throw error;
         code=unrecorded?error.reason:error.code;
+        ownerConfigurationChanged=error.ownerConfigurationChanged===true;
       }
       if(proof)return publish(file,proof);
       // Only a never-published, unqualified file in this check's private stage is removed.
@@ -301,12 +313,12 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       // wedge every later report-only check until an operator deleted it.
       if(mayBeNewest(file)) {
         // An earlier kept copy does not stop this check from making a new one, which then replaces it.
-        if(reportOnly&&fresh)throw operatorError(`The staged backup ${file} did not verify (${code??'restore_unverified'}). It was kept because the newest backup record names it; the next check makes a new one.`);
+        if(reportOnly&&fresh)throw Object.assign(operatorError(`The staged backup ${file} did not verify (${code??'restore_unverified'}). It was kept because the newest backup record names it; the next check makes a new one.`),{ownerConfigurationChanged});
         return null;
       }
       discard(file);
       // Report-only makes at most one several-GB copy per attempt: the next copy waits for the next check.
-      if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} did not verify and was removed (${code??'restore_unverified'}); the next check makes a new one.`);
+      if(reportOnly)throw Object.assign(operatorError(`The staged backup ${path.basename(file)} did not verify and was removed (${code??'restore_unverified'}); the next check makes a new one.`),{ownerConfigurationChanged});
       return null;
     };
     const names=[];
@@ -355,13 +367,20 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     const proof=checkCandidate(out,{fresh:true});
     if(!proof)throw new Error(RECOVERY_POINT_REQUIRED);
     return accept(proof);
+  } catch(error) {
+    if(reportOnly&&cooldownFile&&(error?.code==='owner_configuration_changed'||error?.ownerConfigurationChanged===true)) {
+      settingsChanged=true;
+      error.reportRetryMs=REPORT_SETTINGS_RETRY_MS;
+    }
+    throw error;
   } finally {
     try {
       if(scratchOwned&&fs.lstatSync(scratch,{throwIfNoEntry:false})?.isDirectory())fs.rmSync(scratch,{recursive:true,force:true});
       if(cooldownFile) {
         // The pre-call receipt survives a killed child or failed timestamp refresh.
         if(verified){fs.unlinkSync(cooldownFile);syncDirectory(root);}
-        else writeAtomic(cooldownFile,`${now()}\n`);
+        // After a settings change, date the receipt so only the short wait remains. It stays a plain time, which older releases read.
+        else writeAtomic(cooldownFile,`${now()-(settingsChanged?REPORT_ONLY_RETRY_MS-REPORT_SETTINGS_RETRY_MS:0)}\n`);
       }
     } finally {unlock();}
   }
@@ -383,6 +402,13 @@ export function runIsolatedRecoveryCheck(options,launch=execFile) {
       settled=true; activeChecks.delete(child);
       if(error){
         const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
+        if(!error.killed&&!error.signal&&error.code===1) {
+          try {
+            const cause=JSON.parse(detail);
+            if(cause?.kind==='owner_configuration_changed'&&settingsRetryMs(cause.retryAfterMs))
+              return reject(Object.assign(operatorError('Owner settings changed during the backup check; retrying.'),{reportRetryMs:cause.retryAfterMs}));
+          } catch { /* ordinary stderr remains the existing operator diagnostic */ }
+        }
         return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
       }
       try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
@@ -442,7 +468,7 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
         verified_at:new Date().toISOString()});
     }).catch(error=>{
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
-      const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):REPORT_ONLY_RETRY_MS;
+      const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):settingsRetryMs(error?.reportRetryMs)?error.reportRetryMs:REPORT_ONLY_RETRY_MS;
       set({state:'held',retry_after_seconds:delay/1000});
       retry(delay);
     }).finally(()=>{flight=null;});
@@ -458,7 +484,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   try { process.stdout.write(JSON.stringify(verifyServiceRecoveryPoint(JSON.parse(process.argv[2])))); }
   catch(error) {
     // A refusal about the login-token database reaches the owner's status by its name, not as a generic hold.
-    if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
+    if(settingsRetryMs(error?.reportRetryMs))process.stderr.write(JSON.stringify({kind:'owner_configuration_changed',retryAfterMs:error.reportRetryMs}));
+    else if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
     else if(error?.code?.startsWith('token_store_'))process.stderr.write(`${error.code}: ${error.message}`);
     process.exitCode=1;
   }

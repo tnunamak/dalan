@@ -45,6 +45,95 @@ test('report-only continues intake while checking and after failure', async t=>{
   assert.equal(timers[0]?.ms,6*60*60*1000);
 });
 
+test('owner settings change persists ten-minute retry; another failure retains six hours',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  let at=Date.now(),calls=0;
+  const check=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at,backup:()=>{
+    calls++;
+    if(calls===1)throw Object.assign(new Error('settings changed'),{code:'restore_config_unverified',ownerConfigurationChanged:true});
+    throw new Error('other failure');
+  }});
+  assert.throws(check,/settings changed/);
+  assert.deepEqual(fs.readdirSync(stage),[]);
+  at+=10*60_000-1;
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs>0&&e.reportRetryMs<=10*60_000);
+  assert.equal(calls,1);
+  at+=1;
+  assert.throws(check,/other failure/);
+  assert.equal(calls,2);
+  at+=10*60_000;
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===undefined);
+  assert.equal(calls,2);
+});
+
+for(const phase of ['after backup','before preview','after preview']) {
+  test('real backup settings change '+phase+' uses ten-minute retry without accumulating staged copies',t=>{
+    const h=setup(t),root=path.join(h.data,'.service-recovery-work'),stage=path.join(root,'candidate');
+    const receipt=path.join(root,'report-check-at');
+    let at=Date.now(),runs=0,fresh=null,changed=false;
+    const change=()=>{changed=true;fs.writeFileSync(path.join(h.configRoot,'service-install.json'),JSON.stringify({fixture:true,run:runs}),{mode:0o600});};
+    const check=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{
+      now:()=>at,
+      backup(file,options){
+        const copy=backupDatabase(file,options);runs++;fresh=copy.path;changed=false;
+        if(phase==='after backup')change();
+        return copy;
+      },
+      preview(db,file,options){
+        if(phase==='before preview'&&file===fresh&&!changed)change();
+        const plan=restoreDatabase(db,file,options);
+        if(phase==='after preview'&&file===fresh&&!changed)change();
+        return plan;
+      },
+    });
+    for(let run=1;run<=2;run++){
+      assert.throws(check,e=>e.reportRetryMs===10*60_000&&/was kept/i.test(e.message));
+      assert.equal(runs,run);
+      assert.equal(fs.readFileSync(receipt,'utf8'),`${at-(6*60-10)*60_000}\n`);
+      assert.deepEqual(fs.readdirSync(stage),[latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)).copy]);
+      at+=10*60_000-1;
+      assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs>0&&e.reportRetryMs<=10*60_000);
+      assert.equal(runs,run);
+      at++;
+    }
+    assert.ok(verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at}).file);
+    assert.deepEqual(fs.readdirSync(stage),[]);
+  });
+}
+
+test('real backup unrelated preview failure retains six-hour cooldown',t=>{
+  const h=setup(t),root=path.join(h.data,'.service-recovery-work'),stage=path.join(root,'candidate');
+  let at=Date.now(),runs=0;
+  const check=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{
+    now:()=>at,
+    backup(file,options){runs++;return backupDatabase(file,options);},
+    preview(db,file,options){
+      const plan=restoreDatabase(db,file,options);
+      assert.equal(plan.witness.ok,true);
+      return {...plan,witness:{...plan.witness,ok:false,code:'restore_check_failed'}};
+    },
+  });
+  assert.throws(check,e=>e.reportRetryMs===undefined&&/restore_check_failed/.test(e.message));
+  assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`${at}\n`);
+  assert.equal(fs.readdirSync(stage).length,1);
+  at+=10*60_000;
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===undefined);
+  assert.equal(runs,1);
+});
+
+test('isolated child settings refusal schedules only the remaining short delay',async t=>{
+  const h=setup(t),timers=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:options=>runIsolatedRecoveryCheck(options,(_node,_args,_opts,done)=>{
+      done(Object.assign(new Error('fixture refusal'),{code:1}),'',JSON.stringify({
+        kind:'owner_configuration_changed',retryAfterMs:100_000,
+      }));
+    }),schedule:(fn,ms)=>timers.push({fn,ms})});
+  await gate.attempt();
+  assert.equal(gate.status().retry_after_seconds,100);
+  assert.equal(timers[0]?.ms,100_000);
+});
+
 test('report-only still verifies and reports a real retained backup',async t=>{
   const h=setup(t);
   const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,check:verifyServiceRecoveryPoint});
@@ -111,13 +200,13 @@ test('report-only cooldown persists across callers; the newest recorded copy is 
   const first=fs.readdirSync(stage);
   assert.equal(first.length,1,'the newest backup record names this copy, so it is not deleted');
   assert.equal(latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)).copy,first[0]);
-  assert.throws(check,/six-hour cooldown/i);
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs>0&&e.reportRetryMs<=10*60_000);
   assert.equal(runs,1);
-  now+=6*60*60*1000+1;
+  now+=10*60_000+1;
   assert.throws(check,/was kept/i);
   assert.equal(runs,2,'the kept copy does not stop the next check from making a new one');
   assert.deepEqual(fs.readdirSync(stage),[latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)).copy],'only the newest recorded copy stays');
-  now+=6*60*60*1000+1;
+  now+=10*60_000+1;
   assert.ok(verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now}).file,'a later check verifies');
   assert.deepEqual(fs.readdirSync(stage),[],'nothing is left behind once a newer copy verifies');
 });
@@ -496,6 +585,26 @@ test('a published copy that fails the post-publish recheck is kept with a record
   const proof=verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('the kept copy must be reused')});
   assert.equal(proof.file,copies[0].path);
   assert.equal(listCopies(h.dbFile,supported).length,1,'repeated checks do not accumulate copies');
+});
+
+test('report-only settings change at published recheck retries sooner but keeps the published-copy guard',t=>{
+  const h=setup(t),root=path.join(h.data,'.service-recovery-work');
+  let at=Date.now(),previews=0;
+  assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at,
+    preview(db,file,options){
+      if(++previews===2)fs.writeFileSync(path.join(h.configRoot,'service-install.json'),'{"fixture":true,"changed":true}',{mode:0o600});
+      return restoreDatabase(db,file,options);
+    },
+  }),e=>e.reportRetryMs===10*60_000&&/published and kept/.test(e.message));
+  assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`${at-(6*60-10)*60_000}\n`);
+  const kept=listCopies(h.dbFile,supported);
+  assert.equal(kept.length,1);
+  at+=10*60_000;
+  assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at,
+    backup:()=>assert.fail('no second copy while published copy is kept unverified'),
+  }),e=>e.reportRetryMs===undefined&&/will not make another copy/.test(e.message));
+  assert.equal(listCopies(h.dbFile,supported).length,1);
+  assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`${at}\n`);
 });
 
 test('report-only never makes another copy while an earlier published copy is kept unverified', t=>{

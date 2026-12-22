@@ -121,7 +121,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
-    if((recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir})?.generation??null)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
+    if((recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir})?.generation??null)!==config_generation)throw Object.assign(fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.'),{ownerConfigurationChanged:true});
     try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(token_store_binding?{token_store_binding}:{}), schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // The snapshot writer owns its temporary name; the destination could
