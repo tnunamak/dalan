@@ -45,6 +45,40 @@ test('report-only continues intake while checking and after failure', async t=>{
   assert.equal(timers[0]?.ms,6*60*60*1000);
 });
 
+test('owner settings change persists ten-minute retry; another failure retains six hours',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  let at=Date.now(),calls=0;
+  const check=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>at,backup:()=>{
+    calls++;
+    if(calls===1)throw Object.assign(new Error('settings changed'),{code:'restore_config_unverified',ownerConfigurationChanged:true});
+    throw new Error('other failure');
+  }});
+  assert.throws(check,/settings changed/);
+  assert.deepEqual(fs.readdirSync(stage),[]);
+  at+=10*60_000-1;
+  assert.throws(check,/ten-minute cooldown/);
+  assert.equal(calls,1);
+  at+=1;
+  assert.throws(check,/other failure/);
+  assert.equal(calls,2);
+  at+=10*60_000;
+  assert.throws(check,/six-hour cooldown/);
+  assert.equal(calls,2);
+});
+
+test('isolated child settings refusal schedules only the remaining short delay',async t=>{
+  const h=setup(t),timers=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:options=>runIsolatedRecoveryCheck(options,(_node,_args,_opts,done)=>{
+      done(Object.assign(new Error('fixture refusal'),{code:1}),'',JSON.stringify({
+        kind:'owner_configuration_changed',retryAfterMs:100_000,
+      }));
+    }),schedule:(fn,ms)=>timers.push({fn,ms})});
+  await gate.attempt();
+  assert.equal(gate.status().retry_after_seconds,100);
+  assert.equal(timers[0]?.ms,100_000);
+});
+
 test('report-only still verifies and reports a real retained backup',async t=>{
   const h=setup(t);
   const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,check:verifyServiceRecoveryPoint});
