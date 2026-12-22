@@ -88,7 +88,7 @@ const submitProperties = {
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit, unless the owner set pr_base for the repository; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
-  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Omit to use the bridge policy. Only host requests owner-host checks, subject to authorization. Worker checks are worker-attested; none requests no execution.' }
+  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Omit to use the bridge policy: a new single-repository implementation may default to host when its owner-authorized check and route are ready; otherwise the profile applies. Explicit none, worker or host wins, and retries keep their admitted mode. Worker checks are worker-attested; none requests no execution.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.

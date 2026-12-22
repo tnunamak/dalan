@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { parseWorkers } from '../src/workers.mjs';
-import { admitHostExecution, hostBackend, hostReadiness } from '../src/execution.mjs';
+import { admitHostExecution, admissionExecution, mayObserveImplicitHost, hostBackend, hostReadiness } from '../src/execution.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
@@ -22,6 +22,21 @@ const unavailableHost = process.platform === 'linux' ? /capability_not_available
 
 // ---- unit: profile default, readiness, capability admission ----
 {
+  const base={requested:undefined,admitted:undefined,profileDefault:'none',isNew:true,ordinary:true,
+    assignment:{execution_scope:'implementation',inputs:[{github_repo:'test/fixture'}]}};
+  for(const [over,expected] of [[{},true],[{requested:'none'},false],[{requested:'host'},false],
+    [{admitted:'none'},false],[{isNew:false},false],[{ordinary:false},false],[{profileDefault:'worker'},false],
+    [{profileDefault:'host'},false],[{assignment:{execution_scope:'read-only',inputs:base.assignment.inputs}},false],
+    [{assignment:{execution_scope:'implementation',inputs:[]}},false],
+    [{assignment:{execution_scope:'implementation',inputs:[{},{}]}},false]]) {
+    assert.equal(mayObserveImplicitHost({...base,...over}),expected);
+  }
+  for(const [over,expected] of [[{implicitHostReady:true},'host'],[{implicitHostReady:false},'none'],
+    [{requested:'none',implicitHostReady:true},'none'],[{requested:'worker',implicitHostReady:true},'worker'],
+    [{admitted:'none',implicitHostReady:true},'none'],[{admitted:'host',implicitHostReady:true},'host'],
+    [{profileDefault:'worker',implicitHostReady:true},'worker']]) {
+    assert.equal(admissionExecution({...base,...over}).effective,expected);
+  }
   const one = { dot: { connections: [{ issuer: 'https://i.test', subject: 's', client_id: 'c' }] } };
   assert.equal(parseWorkers({ workers: one }).defaultExecution, 'none', 'profile mode without default_execution means none');
   assert.equal(parseWorkers({ workers: one, default_execution: 'host' }).defaultExecution, 'host');
@@ -57,21 +72,27 @@ const unavailableHost = process.platform === 'linux' ? /capability_not_available
 
 // ---- server ----
 const makeHome = () => fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-exec-cap-'));
-async function withServer({ port, workersFile, hideBwrap }, fn) {
+async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
   const home = makeHome(), fixture = path.join(home, 'fixture');
-  const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, ...(hideBwrap ? { DOT_BRIDGE_TEST_HIDE_BWRAP: '1' } : {}) };
+  const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, ...(hostFixture?{DALAN_HOST_CHECKS:'1'}:{}), ...(hideBwrap ? { DOT_BRIDGE_TEST_HIDE_BWRAP: '1' } : {}) };
   const git = (...args) => { const r = spawnSync('git', ['-C', fixture, ...args], { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   fs.mkdirSync(path.join(home, '.local/share/dot-bridge'),{recursive:true,mode:0o700});
   fs.mkdirSync(fixture, { recursive: true });
   git('init'); git('config', 'user.name', 'F'); git('config', 'user.email', 'f@example.test');
   fs.mkdirSync(path.join(fixture, 'src')); fs.writeFileSync(path.join(fixture, 'src/a.js'), 'export const a=1;\n');
   // The default check needs a binary that is not on this host: only a host job may be blocked by it.
-  fs.writeFileSync(path.join(fixture, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: ['sh', '-c', 'true'], prerequisites: { binaries: ['definitely-missing-binary-xyz'] } } } }));
+  fs.writeFileSync(path.join(fixture, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: ['sh', '-c', 'true'], prerequisites: { binaries: [hostFixture?'bash':'definitely-missing-binary-xyz'] } } } }));
   git('add', '-A'); git('commit', '-m', 'base');
   const base = git('rev-parse', 'HEAD');
   const profile=structuredClone(workersFile??{default_execution:'host',workers:{dot:{unmediated_effects:false,connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}]}}});
   for(const worker of Object.values(profile.workers))worker.repos??=['test/fixture'];
   fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true});fs.writeFileSync(path.join(home,'.config/dot-bridge/workers.json'),JSON.stringify(profile),{mode:0o600});
+  if(hostFixture) {
+    const budget={cpu_ms:1000,wall_ms:5000,memory_bytes:128*1024**2,processes:16,disk_write_bytes:1024**2,output_bytes:4096};
+    const config=path.join(home,'.config/dot-bridge');
+    fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'test/fixture':{check_read_scope:'repository',checks:{default:{argv:['sh','-c','true'],prerequisites:{binaries:['bash']},host_budget:budget}}}}),{mode:0o600});
+    fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'test/fixture',check_id:'default'}]}),{mode:0o600});
+  }
   const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const serviceExit = new Promise(resolve => service.once('exit', resolve));
   let ready = false, stderr = ''; service.stdout.on('data', b => { if (String(b).includes('MCP listening')) ready = true; }); service.stderr.on('data', b => stderr += b);
@@ -141,11 +162,28 @@ const dotWorker = { dot: { connections: [{ issuer: 'https://issuer.test', subjec
 await withServer({ port: 0, workersFile: { workers: dotWorker } }, async ({ submit, task, row }) => {
   const t = task(), r = await submit(t); assert.equal(r.code, 200, JSON.stringify(r)); assert.equal(r.body.execution, 'none'); assert.equal(row(t.request_id).execution, 'none');
   assert.equal((await submit(t)).code, 200, 'retry keeps the stored default');
+  assert.equal(row(t.request_id).execution,'none');
+  assert.ok(r.body.requester_advice?.some(a=>a.code==='implementation_untested'));
   const host = task(), h = await submit(host, { execution: 'host' }); assert.equal(h.code, 400, 'an explicit host job is refused while execution is disabled'); assert.match(h.body.error, unavailableHost);
 });
 await withServer({ port: 0, workersFile: { workers: dotWorker, default_execution: 'worker' } }, async ({ submit, task, row }) => {
   const t = task(), r = await submit(t); assert.equal(r.code, 200, JSON.stringify(r)); assert.equal(row(t.request_id).execution, 'worker');
 });
+
+// The real ordinary submit route sees owner policy and pinned prerequisites; no check is launched by this test.
+if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/systemd-run','/usr/bin/python3','/sys/fs/cgroup/cgroup.controllers'].every(p=>fs.existsSync(p))) {
+  await withServer({port:0,workersFile:{workers:dotWorker},hostFixture:true},async({submit,task,row,home})=>{
+    const job=task({scope_paths:['.']});
+    const got=await submit(job);
+    assert.equal(got.code,200,JSON.stringify(got));assert.equal(row(job.request_id).execution,'host');
+    assert.equal((await submit(job)).body.execution,'host','replay keeps admitted host');
+    const explicit=task({scope_paths:['.']});assert.equal((await submit(explicit,{execution:'none'})).body.execution,'none');
+    fs.unlinkSync(path.join(home,'.config/dot-bridge/host-check-allowlist.json'));
+    const fallback=task({scope_paths:['.']});assert.equal((await submit(fallback)).body.execution,'none');
+    assert.equal(row(fallback.request_id).execution,'none');
+    assert.equal((await submit(job)).body.execution,'host','owner policy change does not rewrite the existing admission');
+  });
+}else console.log('SKIP host-default submit positive control: host prerequisites unavailable');
 
 // worker_attested: a worker's own report is never labelled bridge_verified.
 {
