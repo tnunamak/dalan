@@ -207,15 +207,15 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "independent final-head review of 0.9.100, 0 P1",
-    "review_id": "one-dalan-review-r0100-3 (at f5292981df2f482b0bcfa5e7c061269277470fd6); earlier review of one part: one-dalan-review-tests-default-1",
-    "head_sha": "f5292981df2f482b0bcfa5e7c061269277470fd6",
+    "reviewer": "independent final-head review of 0.9.101, 0 P1",
+    "review_id": "one-dalan-review-r0101-3 (at 94e766682cba2f9e957b9680088d622e1c8b7647)",
+    "head_sha": "94e766682cba2f9e957b9680088d622e1c8b7647",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.101",
     "release_id": "v0.9.99",
-    "commit": "f5292981df2f482b0bcfa5e7c061269277470fd6"
+    "commit": "94e766682cba2f9e957b9680088d622e1c8b7647"
   },
   "rollback_proof": {
     "status": "not_observed",
