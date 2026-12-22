@@ -11,8 +11,8 @@ import { createAs } from '../src/as.mjs';
 const planOf = (as, code) => as.ops.pending().pending.find(p => p.code.replaceAll('-', '') === code.replaceAll('-', ''))?.plan_digest;
 
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'as-code-life-'));
-const realNow = Date.now; let offset = 0;
-Date.now = () => realNow() + offset;
+const realNow = Date.now; let offset = 0, frozenNow;
+Date.now = () => frozenNow ?? (realNow() + offset);
 let server;
 try {
   let as;
@@ -78,11 +78,11 @@ try {
   }
   const expired = await fresh();
   const expiresAt = as.store.find('AuthorizationCode', expired.code).exp;
-  offset = expiresAt * 1000 - realNow();
+  frozenNow = expiresAt * 1000;
   assert.ok(as.store.find('AuthorizationCode', expired.code), 'backing record remains during cleanup tolerance');
   const late = await exchange(client, expired.code, expired.flow.verifier);
   assert.equal(late.status, 400); assert.equal(late.body.error, 'invalid_grant'); assert.equal(late.body.access_token, undefined);
-  offset = 0;
+  frozenNow = undefined;
   const unknown = await hit(`${pub}/secret/oauth/interaction/not-a-real-session`);
   assert.equal(unknown.status, 404); const errorPage = await unknown.text();
   assert.match(errorPage, /Connection attempt unavailable/); assert.match(errorPage, /Ask the bridge owner to start a new one/);

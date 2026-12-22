@@ -438,7 +438,7 @@ try {
     };
     const samples=[1000,4000].map(metricsSample);
     try {
-      const [small,large]=cpuSamples(samples.map(fixture=>()=>lifecycleMetrics(fixture)));
+      const [small,large]=cpuSamples(samples.map(fixture=>()=>lifecycleMetrics(fixture)), 7);
       assert.ok(small>0&&large<6*small,`metrics grow faster than linearly: ${large.toFixed(1)} CPU ms for 4000 jobs vs ${small.toFixed(1)} CPU ms for 1000`);
     } finally {
       for(const fixture of samples) fixture.db.close();
