@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {ALLOWLIST_PATH,INSTALLED_SHIM,SHIM_INTERFACE,parseAllowlist} from './w2-wake-runner-shim.mjs';
+import {writeAtomic} from './as-files.mjs';
 
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const readOrNull=file=>{ try { return fs.readFileSync(file); } catch { return null; } };
@@ -14,6 +15,23 @@ const shellQuote=value=>`'${String(value).replaceAll("'","'\\''")}'`;
 /** Allowlist content for a release logic file, staged user-side for the sudo install. */
 export function allowlistFor(logicFile) {
   return {interface:SHIM_INTERFACE,logic:path.resolve(logicFile),sha256:[sha256(fs.readFileSync(logicFile))]};
+}
+
+// The shim already executes a verified private copy, so the release logic
+// must be standalone. Keep the versioned bytes outside the pruned releases.
+function stageReleaseLogic(home, releaseLogic) {
+  const bytes=fs.readFileSync(releaseLogic), digest=sha256(bytes);
+  const dir=path.resolve(home,'wake-runner-logic');
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  const directory=fs.lstatSync(dir);
+  if(!directory.isDirectory()||directory.isSymbolicLink()||(directory.mode&0o077)!==0)
+    throw new Error('The wake runner logic needs a private service-home directory.');
+  const logic=path.join(dir,`${digest}.mjs`);
+  const stat=fs.lstatSync(logic,{throwIfNoEntry:false});
+  if(stat && (!stat.isFile() || stat.isSymbolicLink()))
+    throw new Error('The wake runner logic path is not a regular file.');
+  if(!stat || sha256(fs.readFileSync(logic))!==digest) writeAtomic(logic,bytes);
+  return {interface:SHIM_INTERFACE,logic,sha256:[digest]};
 }
 
 function installedAllowlistMatches(file, wanted) {
@@ -34,7 +52,7 @@ export function wakeShimPreflight({home,releaseShim,releaseLogic,installedShim=I
   if(!installed&&!fs.existsSync(path.dirname(installedShim))) return {status:'not_installed'};
   const shimHash=sha256(release);
   const shimMatches=Boolean(installed&&sha256(installed)===shimHash);
-  const wanted=allowlistFor(releaseLogic);
+  const wanted=stageReleaseLogic(home,releaseLogic);
   if(shimMatches&&installedAllowlistMatches(allowlistPath,wanted)) return {status:'match',shim_sha256:shimHash};
   const status=shimMatches?'allowlist_update_required':installed?'differs':'missing';
   const identity=sha256(JSON.stringify([status,shimHash,wanted]));

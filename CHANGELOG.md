@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Dalan won't ask you to authorize the wake runner again just because an unchanged copy came with a new release.
+
 ## 0.9.96
 
 The automatic backup check can now pass on a busy bridge. In 0.9.95 it could fail every time on a home that was in use, even though the backup itself was good, so you never saw a verified backup.

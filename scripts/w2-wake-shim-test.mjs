@@ -82,7 +82,8 @@ test('matching shim still stages an allowlist for missing, moved, or changed log
   f.writeAllowlist(path.join(path.dirname(f.logic),'old-logic.mjs'));
   assert.equal(wakeShimPreflight(f.args).status,'allowlist_update_required');
   assert.equal(f.pages.length,1);
-  f.writeAllowlist();
+  const initial=JSON.parse(fs.readFileSync(missing.staged_allowlist,'utf8'));
+  f.writeAllowlist(initial.logic,initial.sha256);
   assert.equal(wakeShimPreflight(f.args).status,'match');
   fs.writeFileSync(f.logic,'// new inert release bytes\n');
   const fresh=wakeShimPreflight(f.args);
@@ -90,8 +91,23 @@ test('matching shim still stages an allowlist for missing, moved, or changed log
   assert.equal(f.pages.length,2);
   assert.notEqual(fresh.staged_allowlist,missing.staged_allowlist);
   assert.notDeepEqual(JSON.parse(fs.readFileSync(fresh.staged_allowlist)),JSON.parse(fs.readFileSync(missing.staged_allowlist)));
-  f.writeAllowlist();
+  const updated=JSON.parse(fs.readFileSync(fresh.staged_allowlist,'utf8'));
+  f.writeAllowlist(updated.logic,updated.sha256);
   assert.equal(wakeShimPreflight(f.args).status,'match');
+});
+
+test('identical wake logic from a different release keeps the installed allowlist useful after pruning',t=>{
+  const f=fixture(t);
+  fs.copyFileSync(SHIM,f.installedShim);
+  const first=wakeShimPreflight(f.args);
+  const pinned=JSON.parse(fs.readFileSync(first.staged_allowlist,'utf8'));
+  f.writeAllowlist(pinned.logic,pinned.sha256);
+  const next=path.join(path.dirname(f.logic),'next-release.mjs');
+  fs.copyFileSync(f.logic,next);
+  fs.unlinkSync(f.logic);
+  assert.equal(wakeShimPreflight({...f.args,releaseLogic:next}).status,'match');
+  assert.equal(verifiedLogic(pinned).ok,true);
+  assert.equal(f.pages.length,1);
 });
 
 test('an unavailable page cannot hide the owner install step',t=>{
