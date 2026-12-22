@@ -73,6 +73,31 @@ test('an unrelated or unconfigured marketplace is never enrolled or rewritten',f
   assert.deepEqual(requesterPluginStatus(home,'0.9.91').codex,{marketplace_version:null,installed_version:null,matches_bridge:null});
 }));
 
+test('status says exactly how to check a requester plugin with an unreadable match',()=>{
+  const lines=plugins=>formatStatusSummary({requester_plugins:plugins},{home:'/tmp'})
+    .split('\n').filter(line=>line.startsWith('Requester plugin '));
+  const claude_code={installed_version:null,marketplace_version:'0.9.91',matches_bridge:null};
+  const codex={installed_version:'0.9.86',marketplace_version:'0.9.91'};
+  assert.deepEqual(lines({claude_code,codex}),[
+    "Requester plugin Claude Code: can't tell whether it is up to date. If you use Dalan in Claude Code, open its plugin settings, update Dalan to 0.9.91 if it is older, then start a new session.",
+    "Requester plugin Codex: can't tell whether it is up to date. If you use Dalan in Codex, open its plugin settings, update Dalan to 0.9.91 if it is older, then start a new session.",
+  ]);
+  assert.deepEqual(lines({
+    claude_code:{...claude_code,marketplace_version:null},
+    codex:{...codex,marketplace_version:'unreadable'},
+  }),[
+    "Requester plugin Claude Code: can't tell whether it is up to date. If you use Dalan in Claude Code, open its plugin settings, update Dalan if an update is offered, then start a new session.",
+    "Requester plugin Codex: can't tell whether it is up to date. If you use Dalan in Codex, open its plugin settings, update Dalan if an update is offered, then start a new session.",
+  ]);
+  assert.deepEqual(lines({
+    claude_code:{installed_version:'0.9.91',marketplace_version:null,matches_bridge:true},
+    codex:{installed_version:'0.9.86',marketplace_version:null,matches_bridge:false},
+  }),[
+    'Requester plugin Claude Code: installed 0.9.91 (matches bridge); available version not readable',
+    'Requester plugin Codex: installed 0.9.86 (does not match bridge); available version not readable',
+  ]);
+});
+
 test('each failed revalidation reports its plan without rewriting that registration',fixture(async({home,claude,codex})=>{
   const first=await prepareRequesterPlugins({home,candidate,version:'0.9.91'});
   const claudePlan=first.find(({h})=>h==='claude_code');

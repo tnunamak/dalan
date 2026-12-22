@@ -131,9 +131,14 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for(const [key,label] of [['claude_code','Claude Code'],['codex','Codex']]) {
     const plugin=status?.requester_plugins?.[key];
     if(!plugin) continue;
-    const version=value=>typeof value==='string'&&/^\d+\.\d+\.\d+$/.test(value)?value:'unknown';
-    const match=plugin.matches_bridge===true?'matches bridge':plugin.matches_bridge===false?'does not match bridge':'match unverified';
-    lines.push(`Requester plugin ${label}: installed ${version(plugin.installed_version)} (${match}); marketplace ${version(plugin.marketplace_version)}`);
+    const version=value=>typeof value==='string'&&/^\d+\.\d+\.\d+$/.test(value)?value:null;
+    const available=version(plugin.marketplace_version);
+    if(plugin.matches_bridge!==true&&plugin.matches_bridge!==false) {
+      lines.push(`Requester plugin ${label}: can't tell whether it is up to date. If you use Dalan in ${label}, open its plugin settings, ${available?`update Dalan to ${available} if it is older`:'update Dalan if an update is offered'}, then start a new session.`);
+      continue;
+    }
+    const match=plugin.matches_bridge?'matches bridge':'does not match bridge';
+    lines.push(`Requester plugin ${label}: installed ${version(plugin.installed_version)??'unknown'} (${match}); ${available?`marketplace ${available}`:'available version not readable'}`);
   }
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
