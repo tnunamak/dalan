@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// An agent session keeps its `dalan mcp` program open while the owner updates Dalan twice. The second update removes the folder that the
+// An agent session keeps its `dalan mcp` program open while the owner updates Dalan several times. A later update removes the folder that the
 // program came from. Its tools must go on working, with the version that the service runs now.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
