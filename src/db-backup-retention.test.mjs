@@ -191,9 +191,10 @@ test('a plain database copy that a killed check left behind is removed by the ne
   fs.mkdirSync(path.join(left,'.restore-stage-Dummy9'),{recursive:true,mode:0o700});
   fs.writeFileSync(path.join(left,'.restore-stage-Dummy9','bridge.db'),'plain copy',{mode:0o600});
   fs.mkdirSync(other);
+  const alike=path.join(root,'.rotation-proof-Alike1');fs.mkdirSync(path.join(alike,'.restore-stage-Mine99'),{recursive:true,mode:0o700});fs.writeFileSync(path.join(left,'.made-by-dalan-rotation-proof'),'');
   const next=makeManagedBackup(file,{configRoot,witnessRoot,keep:1});
   assert.equal(next.backup_retention.deleted.length,1);
-  assert.deepEqual(fs.readdirSync(root).filter(name=>name.startsWith('.rotation-proof-')),[file2,own,other].map(name=>path.basename(name)),'only what the check itself made goes');
+  assert.deepEqual(fs.readdirSync(root).filter(name=>name.startsWith('.rotation-proof-')),[file2,alike,own,other].map(name=>path.basename(name)),'only what the check itself made goes');
 });
 
 test('the committed transaction fallback moves aside without restoring or overwriting it',t=>{
