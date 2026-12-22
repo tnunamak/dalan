@@ -213,9 +213,10 @@ async function mcpAcquisitions() {
     const retry=await claim('a'); assert.equal(retry.error,false); assert.equal(JSON.parse(retry.value).claim_id,current.claim_id);
     const read=await call('get',{request_id:'req_00000000-0000-4000-8000-000000000001'});
     assert.equal(read.error,false,read.value);
-    // After a rotation a request-only worker get is status-only: it carries no claim or activity at all.
-    assert.equal(JSON.parse(read.value).claim,undefined,'worker get shows a claim');
-    assert.equal(read.value.includes('acquisition_id'),false,'worker get shows the activity acquisition_id');
+    // This catalog has no claim_id on get, so after a rotation the holder still reads its own live claim, without the IDs that act on it.
+    assert.equal(JSON.parse(read.value).claim.epoch,2,'worker get shows its current claim');
+    assert.equal(read.value.includes(current.claim_id),false,'worker get shows the claim ID');
+    assert.equal(/"(acquisition_id|claim_id)"\s*:/.test(read.value),false,'worker get shows an acquisition or claim ID field');
     assert.equal(store.get('req_00000000-0000-4000-8000-000000000001').claim.activity.acquisition_id,'a');
     pass('MCP: acquisition schema, validation, busy errors, retry and activity survive dispatch');
   } finally {
