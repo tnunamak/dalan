@@ -183,6 +183,18 @@ test('retention keeps older manual and update backups when a new archive has no 
   assert.ok(fs.existsSync(oldUpdate.kept[0]));
 });
 
+test('a plain database copy that a killed check left behind is removed by the next backup that rotates',t=>{
+  const {root,file,witnessRoot,configRoot}=fixture(t);
+  makeManagedBackup(file,{configRoot,witnessRoot,keep:1});
+  const left=path.join(root,'.rotation-proof-Dummy9'), other=path.join(root,'.rotation-proof-kept-by-owner');
+  fs.mkdirSync(path.join(left,'.restore-stage-Dummy9'),{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(left,'.restore-stage-Dummy9','bridge.db'),'plain copy',{mode:0o600});
+  fs.mkdirSync(other);
+  const next=makeManagedBackup(file,{configRoot,witnessRoot,keep:1});
+  assert.equal(next.backup_retention.deleted.length,1);
+  assert.deepEqual(fs.readdirSync(root).filter(name=>name.startsWith('.rotation-proof-')),[path.basename(other)]);
+});
+
 test('the committed transaction fallback moves aside without restoring or overwriting it',t=>{
   // The updater's archive helper expects the already resolved service home.
   // Hosted TMPDIR can itself be an alias.

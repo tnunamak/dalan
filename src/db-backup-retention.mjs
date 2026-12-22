@@ -76,12 +76,16 @@ function prune(copies,key) {
   }catch(error){warnings.push('Could not remove a managed copy: '+copy.file+' ('+(error.code??'error')+')');}
   return warnings.length?{...result,warnings}:result;
 }
+const proofFolder=/^\.rotation-proof-[A-Za-z0-9]{6}$/;
 // Old copies go only when the new one passes the read-only proof of the service's own backup check (service-recovery-point.mjs).
 function pruneAfterProof(dbFile,copy,copies,key,{witnessRoot,configRoot}) {
   if(!copies.length)return none();
   let scratch;
   try {
-    scratch=fs.mkdtempSync(path.join(path.dirname(dbFile),'.rotation-proof-'));
+    const dir=path.dirname(dbFile);
+    // The caller holds the backup lock, so a folder with this name is from a process that was killed. It may hold a plain copy of the database.
+    for(const name of fs.readdirSync(dir))if(proofFolder.test(name))fs.rmSync(path.join(dir,name),{recursive:true,force:true});
+    scratch=fs.mkdtempSync(path.join(dir,'.rotation-proof-'));
     fs.chmodSync(scratch,0o700);
     const plan=restoreDatabase(dbFile,copy.path,{
       configRoot,witnessRoot,supported:copy.schema,scratchDirectory:scratch,
@@ -95,8 +99,8 @@ function pruneAfterProof(dbFile,copy,copies,key,{witnessRoot,configRoot}) {
       ?error.code:'proof unavailable';
     return {...none(),warnings:[`Older backup copies were kept because the new copy could not be proved (${reason}).`]};
   } finally {
-    // The directory and all names inside it belong to this preview alone.
-    if(scratch)try {fs.rmdirSync(scratch);} catch { /* never recursively remove a path */ }
+    // The preview removes its own plain copy. Whatever is still here is removed by the next proof.
+    if(scratch)try {fs.rmdirSync(scratch);} catch { /* not empty */ }
   }
 }
 const lock=dbFile=>acquirePrivateLock(path.join(path.dirname(dbFile),'.backup-retention.sqlite'),'another backup is already being prepared');
