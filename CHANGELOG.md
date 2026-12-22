@@ -16,6 +16,7 @@ This maintenance build stays on database schema 90.
 - **Backup check.** The check no longer fails because new work arrives, because somebody signs in, because an upload was never finished, or because the hourly clean-up removes files whose keep-until time has passed. It still refuses a backup that does not match this install, its settings or its results.
 - **Reasons.** When the check cannot verify a backup, `dalan status` names the cause.
 - **Older backups.** Backups made by earlier versions can be restored under the same rules as before.
+- **Safety copy before a database upgrade.** When an update must upgrade the database, Dalan first saves a copy of it. If the login-token database cannot be checked at that moment, for example because another program has it locked, the upgrade goes ahead, but you can use that copy only to read data back, not to restore in place. Updates from 0.9.92 or 0.9.95 do not upgrade the database, so this does not apply to them.
 
 ### What a verified backup means
 
