@@ -80,6 +80,8 @@ await test('a backup check that cannot prove a backup tells the owner once, acro
   h.reopen();h.recoveryPoint({state:'checking'});await h.tick();h.recoveryPoint({state:'held'});h.advance(HOUR);await h.tick();assert.deepEqual([count('attention'),count('recovered')],[1,0]);
   h.recoveryPoint({state:'verified'});await h.tick();await h.tick();assert.equal(count('recovered'),1);
   h.recoveryPoint({state:'held'});await h.tick();h.advance(5*MIN);h.recoveryPoint({state:'verified'});await h.tick();h.advance(HOUR);await h.tick();assert.equal(count('attention'),1,'a short hold tells nobody');
+  h.recoveryPoint({state:'held'});await h.tick();h.advance(HOUR);await h.tick();assert.equal(count('attention'),2);
+  h.recoveryPoint({state:'not_required'});await h.tick();assert.equal(count('recovered'),2,'a check that is no longer needed ends it');
 }));
 
 await test('a delivered wake keeps its deadline through a second wake and restart',()=>fixture(async h=>{

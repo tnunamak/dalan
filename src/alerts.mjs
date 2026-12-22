@@ -354,7 +354,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
   };
   // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
-  if(['held','verified'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
+  if(['held','verified','not_required'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
     message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
   Object.assign(conditions,workerPushMissingConditions(store,status));
   for(const [name,{active,message}] of Object.entries(conditions)) {
