@@ -46,7 +46,7 @@ dalan wake threads status
 
 - **It is off until you turn it on, and an update leaves it as it was.** Each started turn uses the plan of the account that the thread runs on.
 - **When.** A result that nobody read for 2 minutes. One message names everything that is ready for the thread, up to 20 jobs; the next one about results comes at least 10 minutes later. A question does not wait for that.
-- **Limits.** 20 started turns per thread and 100 in all in 24 hours. The last 5 and 20 of them are for questions. A message into a running turn does not count, unless that turn ended in the same moment and the message started a new one.
+- **Limits.** 20 started turns per thread and 100 in all in 24 hours. The last 5 and 20 of them are for questions. A message into a running turn does not count, unless that turn ended in the same moment and the message started a new one; Dalan counts that one when T3 shows it. A message that Dalan could not follow to its end counts as a started turn.
 - **Never start these.** `dalan wake threads never add account:ID` excludes every thread on one T3 account (its provider instance ID in T3), and `never add thread:ID` excludes one thread. Their results wait in the inbox. `never remove` ends it.
 - **Stopped threads.** Dalan checks immediately before it sends, and a stopped, archived or settled thread gets nothing. A stop in that last moment can still give one turn.
 - **Nothing is lost.** Each result stays in the inbox, also when a message could not be sent. Results older than 3 days get no message.

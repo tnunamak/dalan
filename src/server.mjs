@@ -3433,7 +3433,7 @@ const adminServer=http.createServer(async(req,res)=>{
         assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),selectReachabilityDisposition('held'));
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
-      if(requesterThread) threadMessages.record(id,requesterThread);
+      threadMessages.record(id,requesterThread);
       const reply=submitAfter(store,body,{admitNew:()=>recoveryPoint.assertOpen()});
       if(reply) return json(res,200,reply);
     } else if(url.pathname==='/submit'&&body.follows===undefined&&typeof body.assignment?.request_id==='string'&&hasHeldFollowup(store.db,body.assignment.request_id)) {
@@ -3902,7 +3902,7 @@ const adminServer=http.createServer(async(req,res)=>{
       let result;
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
-            if(requesterThread) threadMessages.record(payload.request_id,requesterThread);
+            threadMessages.record(payload.request_id,requesterThread);
             const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
             try {result=submitOnce();} catch(error) {
               // Local transactional insertion is the only fallback point. An

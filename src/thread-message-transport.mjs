@@ -7,7 +7,7 @@ import {heldRunStatuses,runnableRunStatuses} from './t3.mjs';
 const ENDED_RUNS=new Set(['completed','failed']);
 
 /** What a message would do in this thread now. `gone`: nobody works there. `held`: someone stopped it, or T3 reports a status Dalan
- *  does not know. `idle`: a message starts a turn. `running`: a message joins the turn that runs. */
+ *  does not know. `idle`: a message starts a turn, now or after the ones that wait. `running`: a message joins the turn that runs. */
 export function threadView(projection) {
   const thread=projection?.thread;
   if(!thread) return {state:'gone',reason:'not_found'};
@@ -19,7 +19,8 @@ export function threadView(projection) {
   const latest=[...(projection.runs??[])].sort((a,b)=>(b.ordinal??0)-(a.ordinal??0))[0];
   if(!latest||ENDED_RUNS.has(latest.status)) return view('idle');
   if(heldRunStatuses.includes(latest.status)) return view('held','stopped');
-  return runnableRunStatuses.includes(latest.status)?view('running'):view('held','unknown_status');
+  if(!runnableRunStatuses.includes(latest.status)) return view('held','unknown_status');
+  return view(dispatchMode(projection).type==='steer_active'?'running':'idle');
 }
 
 // A message started a turn when a run names it as its first message; one that joined a running turn is only among the messages.

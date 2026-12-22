@@ -32,6 +32,7 @@ for(const [fault,size,rule] of [
   ['resend-to-stopped',{},'NoSendToStopped'],
   ['t3-forgets-ids',{},'ShownOnce'],
   ['no-last-check',{},'OffMeansOff'],
+  ['settle-too-early',{},'StartsAreCounted'],
 ]) test(`the fault "${fault}" is caught by ${rule}`,async()=>{
   const {code,result}=await check(fault,fault,size,[rule]);
   assert.ok(code===12||code===13,`exit ${code}: ${JSON.stringify(result).slice(0,1000)}`); assert.equal(result.name,rule);

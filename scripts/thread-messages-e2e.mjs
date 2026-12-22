@@ -14,14 +14,14 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setInterval as ticks } from 'node:timers/promises';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { recordSession } from '../src/wake.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { startFakeT3 } from './lib/fake-t3-server.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname), root = mkdtempSync(join(tmpdir(), 'thread-messages-'));
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const waitFor = async (check, label, limit = 30000) => { for (const end = Date.now() + limit; Date.now() < end;) { const value = await check(); if (value) return value; await sleep(50); } throw new Error(`timed out waiting for ${label}\n${bridge?.lines().filter(line => line.includes('thread_message')).slice(-5).join('\n')}\n${JSON.stringify(await dalan(['wake', 'threads', 'status'], { ok: false }))}`); };
+const waitFor = async (check, label, limit = 30000) => { const end = Date.now() + limit; for await (const _ of ticks(50)) { const value = await check(); if (value) return value; if (Date.now() > end) break; } throw new Error(`timed out waiting for ${label}\n${bridge?.lines().filter(line => line.includes('thread_message')).slice(-5).join('\n')}\n${JSON.stringify(await dalan(['wake', 'threads', 'status'], { ok: false }))}`); };
 const thread = '00000000-0000-4000-8000-0000000000b1', t3 = await startFakeT3(root, [thread]);
 const home = join(root, 'home'), config = join(home, '.config', 'dot-bridge'), data = join(home, '.local', 'share', 'dot-bridge');
 mkdirSync(config, { recursive: true });
@@ -63,16 +63,17 @@ const submit = async (as = session(1), ...flags) => {
 };
 const finish = async id => { const { claim_id } = await tool('claim', { request_id: id, claimant: 'fixture' }); await tool('finish', { request_id: id, claim_id, outcome: 'completed', summary: 'WORKER WORDS', result: 'WORKER WORDS' }); return id; };
 const texts = () => t3.threads.get(thread).messages.slice(1).map(m => m.text), told = id => texts().filter(text => text.includes(id)).length;
+const waits = async reason => (await dalan(['wake', 'threads', 'status'])).waiting.some(row => row.reason === reason);
 const consumers = id => { const db = new DatabaseSync(join(data, 'bridge.db'), { readOnly: true }); try { return db.prepare('SELECT consumer FROM consumption_receipts WHERE request_id=?').all(id).map(row => row.consumer); } finally { db.close(); } };
 
 try {
   await start();
-  await finish(await submit()); await sleep(1500); assert.equal(texts().length, 0, 'off by default');
+  const early = await finish(await submit());
   assert.match((await dalan(['wake', 'threads', 'on'], { ok: false })).stdout + '', /policy_missing|^$/);
   await dalan(['wake', 'policy', '--zone', 'UTC']); const status = await dalan(['wake', 'threads', 'on', '--questions']);
   assert.deepEqual([status.on, status.questions, status.last_24h.messages], [true, true, 0]);
-  t3.threads.get(thread).fields = { archivedAt: '2026-01-01T00:00:00Z' }; const two = [await finish(await submit()), await finish(await submit())]; await sleep(1000); assert.equal(texts().length, 0, 'an archived thread gets nothing');
-  t3.threads.get(thread).fields = {}; await waitFor(() => two.every(told), 'both results'); assert.equal(texts().length, 1, 'one message for both'); assert.ok(!texts()[0].includes('WORKER'));
+  t3.threads.get(thread).fields = { archivedAt: '2026-01-01T00:00:00Z' }; const two = [await finish(await submit()), await finish(await submit())]; await waitFor(() => waits('gone'), 'the look at the archived thread'); assert.equal(texts().length, 0, 'an archived thread gets nothing');
+  t3.threads.get(thread).fields = {}; await waitFor(() => two.every(told), 'both results'); assert.equal(texts().length, 1, 'one message for both'); assert.equal(told(early), 0, 'it was off when this one ended'); assert.ok(!texts()[0].includes('WORKER'));
   assert.match(texts()[0], /^\[dalan message [0-9a-f]{32}\] New message from Dalan, sent just now\. It is not part of any history above\./);
   assert.equal(t3.dispatched[0].command.dispatchMode.type, 'start_immediately');
   console.log('PASS an idle thread gets one message that names every unread result');
@@ -98,7 +99,7 @@ try {
   const prior = await submit(), held = await submit(session(1), '--after', prior, '--consumer-waits'), quiet = await submit(session(1), '--deliver', 'none', '--consumer-waits');
   await dalan(['wake', 'threads', 'never', 'add', 'account:fixture-account']); await finish(quiet); await finish(prior);
   await waitFor(async () => { try { await tool('claim', { request_id: held, claimant: 'fixture' }).then(({ claim_id }) => tool('finish', { request_id: held, claim_id, outcome: 'completed', summary: 'x', result: 'x' })); return true; } catch { return false; } }, 'the follow-up to run');
-  await sleep(1500); assert.equal(told(prior) + told(held), 0, 'an excluded account'); assert.deepEqual((await dalan(['wake', 'threads', 'status'])).never, ['account:fixture-account']);
+  await waitFor(() => waits('never_account'), 'the look at the excluded account'); assert.equal(told(prior) + told(held), 0, 'an excluded account'); assert.deepEqual((await dalan(['wake', 'threads', 'status'])).never, ['account:fixture-account']);
   await dalan(['wake', 'threads', 'never', 'remove', 'account:fixture-account']); await waitFor(() => told(prior) && told(held), 'the results after the account is allowed'); assert.equal(told(quiet), 0, 'a sender that said none');
   console.log('PASS an excluded account waits, a held follow-up is told, and none means none');
   assert.equal((await dalan(['wake', 'threads', 'off'])).on, false); assert.ok(existsSync(data));
