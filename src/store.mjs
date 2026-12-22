@@ -10190,7 +10190,8 @@ export class Store {
     }
     return released;
   }); }
-  pendingDeliveryAlerts() { return this.db.prepare('SELECT x.*,n.message_id FROM uncertain_delivery_alerts x JOIN notifications n ON n.id=x.notification_id WHERE x.published_at IS NULL ORDER BY x.created_at,x.notification_id LIMIT 25').all(); }
+  /** Deliveries that became uncertain at sinceMs or later and that nobody was told of. Older ones stay in the record only. */
+  pendingDeliveryAlerts(sinceMs=0) { return this.db.prepare('SELECT x.*,n.message_id FROM uncertain_delivery_alerts x JOIN notifications n ON n.id=x.notification_id WHERE x.published_at IS NULL AND x.created_at>=? ORDER BY x.created_at,x.notification_id LIMIT 25').all(new Date(sinceMs).toISOString()); }
   deliveryAlertLogged(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET logged_at=? WHERE notification_id=? AND logged_at IS NULL').run(this.stamp(),id); }
   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
   // Use the live queue and delivery eligibility, not the IDs mentioned in a grouped wake.

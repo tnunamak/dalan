@@ -316,7 +316,8 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
     if(await send(n.title,n.message,n.key)) store.settlement.markIncidentNotice(n.incident_id,n.stage,n.monitor);
-  for(const alert of store.pendingDeliveryAlerts()) {
+  // An owner thread that is set today does not get what happened before: it would be one message for each old one.
+  for(const alert of store.pendingDeliveryAlerts(ownerAttention?.alertsSince?.()??0)) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
     if(!alert.logged_at) {
       log({kind:'alert',alert_class:'uncertain_delivery'});

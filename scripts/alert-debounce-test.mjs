@@ -5,6 +5,7 @@ import path from 'node:path';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
 import {checkAlerts,publishAlert} from '../src/alerts.mjs';
+import {bindOwnerAttention,ownerAttention} from '../src/owner-attention.mjs';
 import {dropEmptyPost54FixtureState} from '../src/test-support/pre-worker-fixture.mjs';
 
 const MIN=60_000,HOUR=60*MIN,origin=Date.parse('2026-10-27T12:00:00Z');
@@ -65,6 +66,25 @@ async function fixture(run) {
     await rm(root,{recursive:true,force:true});
   }
 }
+
+await test('an owner thread gets the uncertain deliveries from after it was set, also after a restart; another thread starts anew',()=>fixture(async h=>{
+  const sent=[],uncertain=id=>{
+    const at=new Date(h.now).toISOString();h.queue(id);h.store.db.prepare("INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,'message',?,?,'uncertain_terminal')").run(`notice-${id}`,id,at);
+    h.store.db.prepare("INSERT INTO uncertain_delivery_alerts(notification_id,request_id,created_at,reason) VALUES(?,?,?,'fixture')").run(`notice-${id}`,id,at);
+  };
+  const tick=async threadId=>{ // what a start of the service does, then one pass
+    const {store}=h;store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,threadId));
+    const alerts=ownerAttention({db:store.db,threadId,log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+      sanitize:(title,message)=>({title,message}),send:async({threadId,message})=>{const id=/uncertain_delivery: request (\S+),/.exec(message)?.[1];if(id)sent.push(`${threadId} ${id}`);return {accepted:true};}});
+    await checkAlerts(store,()=>{},alerts);
+  };
+  for(let i=0;i<30;i++)uncertain(`old-${i}`);
+  h.advance(MIN);await tick('first');assert.deepEqual(sent,[]);
+  h.advance(MIN);uncertain('new-1');await tick('first');assert.deepEqual(sent,['first new-1']);
+  uncertain('new-2');h.reopen();h.advance(MIN);await tick('first');assert.deepEqual(sent,['first new-1','first new-2']);
+  uncertain('new-3');h.advance(MIN);await tick('second');h.advance(MIN);uncertain('new-4');await tick('second');assert.deepEqual(sent.slice(2),['second new-4']);
+  assert.equal(h.store.pendingDeliveryAlerts().length,25,'the old ones stay in the record');
+}));
 
 await test('ntfy basic auth uses the configured owner publisher',()=>fixture(async h=>{
   await h.configure(true,'NTFY_USERNAME=fixture-user\nNTFY_PASSWORD=fixture-password\n');
