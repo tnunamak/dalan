@@ -686,7 +686,7 @@ function pinnedMetadataFiles(mirror, sha) {
     if (found.status === 0) files.set(file, found.stdout);
     else throw new Error(`cannot read check metadata: ${file}`);
   }
-  if (/^[0-9a-f]{40}$/.test(sha) && [...files.values()].reduce((sum, text) => sum + text.length, 0) <= CHECK_METADATA_MAX_BYTES) {
+  if (/^[0-9a-f]{40}$/.test(sha) && [...files.values()].reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= CHECK_METADATA_MAX_BYTES) {
     pinnedMetadata.set(key, files);
     if (pinnedMetadata.size > PINNED_METADATA_MAX) pinnedMetadata.delete(pinnedMetadata.keys().next().value);
   }

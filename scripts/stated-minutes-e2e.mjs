@@ -90,9 +90,10 @@ try {
   const look=kind=>observeHostChecks({inputs:[input],scope_paths:['.'],execution_scope:'implementation'},{input,mirror:process.cwd(),refuse:()=>null,readPinned:()=>kind,
     specs:{default:{id:'default',argv:['true'],prerequisites:{lockfile:'package-lock.json'}}}});
   assert.match(unfinishedLook({observation:look('unknown')}),/could not be read/);assert.equal(unfinishedLook({observation:look('regular')}),null);assert.equal(unfinishedLook({observation:look('absent')}),null);
-  // Slow reads do not add up: after five seconds no further one starts.
-  let clock=0,reads=0;observeHostChecks({inputs:[input],scope_paths:['.'],execution_scope:'implementation'},{input,mirror:process.cwd(),refuse:()=>null,now:()=>clock,readPinned:()=>{reads++;clock+=5000;return 'unknown';},
-    specs:Object.fromEntries(['a','b','c'].map(id=>[id,{id,argv:['true'],prerequisites:{lockfile:`${id}.lock`}}]))});assert.equal(reads,1);
+  // All reads together get five seconds: a later one gets only what is left, and time between the reads does not count.
+  let clock=0;const given=[];observeHostChecks({inputs:[input],scope_paths:['.'],execution_scope:'implementation'},{input,mirror:process.cwd(),refuse:()=>{clock+=9000;return null;},now:()=>clock,
+    readPinned:(mirror,sha,file,ms)=>{given.push(ms);clock+=Math.min(ms,2400);return 'unknown';},specs:Object.fromEntries(['a','b','c','d'].map(id=>[id,{id,argv:['true'],prerequisites:{lockfile:`${id}.lock`}}]))});
+  assert.deepEqual(given,[5000,2600,200]);
   assert.match(unfinishedLook({error:Object.assign(new Error('x'),{code:'ETIMEDOUT'})}),/in time/);assert.equal(unfinishedLook({error:new Error('BLOCKED: no lockfile')}),null);
 
   // One worker, and the job names none: also a job that is held for an earlier one.

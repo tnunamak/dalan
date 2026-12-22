@@ -26,8 +26,8 @@ export function unreadInRepository(db, { repository, nowMs, limit = LISTED }) {
 }
 
 /** The GitHub repository of a folder, from its `origin`, or null. Reads the git configuration only; nothing is contacted. */
-export function repositoryOf(directory, { run = spawnSync } = {}) {
-  const read = run('git', ['-C', directory, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: 1500, env: gitEnv(), stdio: ['ignore', 'pipe', 'ignore'] });
+export function repositoryOf(directory, { run = spawnSync, timeout = 1500 } = {}) {
+  const read = run('git', ['-C', directory, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8', timeout: Math.max(1, Math.min(1500, Math.ceil(timeout))), env: gitEnv(), stdio: ['ignore', 'pipe', 'ignore'] });
   const found = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(read.status === 0 ? read.stdout.trim() : '');
   return found && isRepository(found[1]) ? found[1] : null;
 }

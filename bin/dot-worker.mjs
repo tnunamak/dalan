@@ -779,7 +779,7 @@ async function repositoryNotice(deadline) {
   try {
     if(currentThread()?.startsWith('thread:delegated-task:')) return null;
     if(performance.now()>=deadline) return null;
-    const key=operator(), repository=repositoryOf(process.cwd()), turns=path.join(root,'repository-notices'), left=Math.ceil(deadline-performance.now());
+    const key=operator(), repository=repositoryOf(process.cwd(),{timeout:deadline-performance.now()}), turns=path.join(root,'repository-notices'), left=Math.ceil(deadline-performance.now());
     if(!repository||left<=0||turnTaken(turns,repository)) return null;
     // An empty, failed or late answer leaves the day's turn free. A process that stops between the turn and its output has used it: one line too few, never two.
     const line=unreadLine(await unreadFor(repository,left,key));
