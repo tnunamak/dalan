@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
-import { historyState, homeIdOf, latestBackupWitness, latestWitness } from './restore-witness.mjs';
+import { historyState, homeIdOf, latestBackupWitness, latestWitness, backupCheckpointPresence } from './restore-witness.mjs';
 import { readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { stampOf } from './pre-migration-backup.mjs';
@@ -270,7 +270,17 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       }
       return finalProof;
     };
-    const checkCandidate=file=>{
+    const discard=file=>{fs.unlinkSync(file);syncDirectory(staged);};
+    // The newest signed backup record may name a staged copy. Until a newer backup is recorded, that copy is the
+    // newest recovery point, verified or not, so it is never deleted. A record that cannot be read may name any copy.
+    const recordedName=()=>{
+      try { return latestBackupWitness(witnessRoot,homeIdOf(dbFile))?.copy??null; } catch { return null; }
+    };
+    const mayBeNewest=file=>{
+      const name=path.basename(file),newest=recordedName();
+      return newest===null?backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),name)!=='absent':newest===name;
+    };
+    const checkCandidate=(file,{fresh=false}={})=>{
       let proof,code;
       try { proof=certify(file); }
       catch(error) {
@@ -282,8 +292,12 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       // Only a never-published, unqualified file in this check's private stage is removed.
       // A stop during sealing leaves exactly such a partial file; keeping it would
       // wedge every later report-only check until an operator deleted it.
-      fs.unlinkSync(file);
-      syncDirectory(staged);
+      if(mayBeNewest(file)) {
+        // An earlier kept copy does not stop this check from making a new one, which then replaces it.
+        if(reportOnly&&fresh)throw operatorError(`The staged backup ${file} did not verify (${code??'restore_unverified'}). It was kept because the newest backup record names it; the next check makes a new one.`);
+        return null;
+      }
+      discard(file);
       // Report-only makes at most one several-GB copy per attempt: the next copy waits for the next check.
       if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} did not verify and was removed (${code??'restore_unverified'}); the next check makes a new one.`);
       return null;
@@ -302,6 +316,9 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
       names.push(name);
     }
+    // A check stopped between a new copy and the clean-up can leave the newest recorded copy and others: only that one matters.
+    const newest=names.length>1?recordedName():null;
+    if(names.includes(newest))for(const name of names.splice(0,names.length,newest))if(name!==newest)discard(path.join(staged,name));
     if(reportOnly&&names.length>1)throw operatorError('Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
     let stagedProof=null;
     for(const name of names){
@@ -309,7 +326,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(stagedProof){
         // A qualifying candidate already published; remaining staged copies
         // the service wrote are stale duplicates of the private stage.
-        fs.unlinkSync(file); syncDirectory(staged); continue;
+        if(!mayBeNewest(file))discard(file);
+        continue;
       }
       stagedProof=checkCandidate(file);
     }
@@ -323,7 +341,9 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     const out=path.join(staged,name);
     const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
-    const proof=checkCandidate(out);
+    // The new copy is sealed and recorded, so an older staged copy is no longer the newest recovery point.
+    if(recordedName()===name)for(const old of names)if(old!==name&&fs.existsSync(path.join(staged,old)))discard(path.join(staged,old));
+    const proof=checkCandidate(out,{fresh:true});
     if(!proof)throw new Error(RECOVERY_POINT_REQUIRED);
     return accept(proof);
   } finally {
