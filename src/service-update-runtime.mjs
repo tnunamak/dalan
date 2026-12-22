@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { defaultPath } from './paths.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { initAsFiles } from './as-files.mjs';
+import { WORKER_TOOL_LISTS } from './worker-tool-list.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
 const PACKAGE = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
@@ -70,6 +71,7 @@ function effectiveServiceEnvironment(receipt, options = {}) {
 // Only settings that shape the tool catalog reach the candidate; paths, ports, credentials and every other unit value stay behind.
 const CATALOG_SETTINGS = Object.freeze({
   DALAN_CATALOG_PROFILE: ['stable', 'questions-v1', 'protocol-v0', 'legacy-v46', 'batch-claim-v1'],
+  DALAN_WORKER_TOOL_LIST: WORKER_TOOL_LISTS,
   DALAN_GOZAR_SERVICE: ['0', '1'],
   DALAN_ENABLE_T3_TOOLS: ['0', '1'],
   DALAN_ENABLE_WORKSPACE: ['0', '1'],
