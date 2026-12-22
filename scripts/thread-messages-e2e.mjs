@@ -22,7 +22,7 @@ import { startFakeT3 } from './lib/fake-t3-server.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname), root = mkdtempSync(join(tmpdir(), 'thread-messages-'));
 const waitFor = async (check, label, limit = 30000) => { const end = Date.now() + limit; for await (const _ of ticks(50)) { const value = await check(); if (value) return value; if (Date.now() > end) break; } throw new Error(`timed out waiting for ${label}\n${bridge?.lines().filter(line => line.includes('thread_message')).slice(-5).join('\n')}\n${JSON.stringify(await dalan(['wake', 'threads', 'status'], { ok: false }))}`); };
-const thread = '00000000-0000-4000-8000-0000000000b1', t3 = await startFakeT3(root, [thread]);
+const thread = '00000000-0000-4000-8000-0000000000b1', t3 = await startFakeT3(root, [thread, 'another-thread-0001']);
 const home = join(root, 'home'), config = join(home, '.config', 'dot-bridge'), data = join(home, '.local', 'share', 'dot-bridge');
 mkdirSync(config, { recursive: true });
 writeFileSync(join(config, 'workers.json'), JSON.stringify({ default_execution: 'host', workers: { dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }] } } }), { mode: 0o600 });
@@ -108,6 +108,16 @@ try {
   await waitFor(async () => { try { await tool('claim', { request_id: held, claimant: 'fixture' }).then(({ claim_id }) => tool('finish', { request_id: held, claim_id, outcome: 'completed', summary: 'x', result: 'x' })); return true; } catch { return false; } }, 'the follow-up to run');
   await waitFor(() => waits('never_account'), 'the look at the excluded account'); assert.equal(told(prior) + told(held), 0, 'an excluded account'); assert.deepEqual((await dalan(['wake', 'threads', 'status'])).never, ['account:fixture-account']);
   await dalan(['wake', 'threads', 'never', 'remove', 'account:fixture-account']); await waitFor(() => told(prior) && told(held), 'the results after the account is allowed'); assert.equal(told(quiet), 0, 'a sender that said none');
+  for (const bad of [['only', 'add', 'account:fixture-account'], ['only', 'add'], ['never', 'add', 'model:']]) assert.notEqual((await dalan(['wake', 'threads', ...bad], { ok: false })).code, 0);
+  await dalan(['wake', 'threads', 'only', 'add', 'thread:another-thread-0001']); const alone = await finish(await submit()), named = await finish(await submit({ ...session(1), T3CODE_THREAD_ID: 'another-thread-0001' }));
+  await waitFor(() => t3.threads.get('another-thread-0001').messages.some(m => m.text.includes(named)), 'the later result of the named thread'); assert.equal(told(alone), 0, 'only the named thread');
+  assert.equal((await dalan(['wake', 'threads', 'never', 'add', 'model:fixture-model'])).in_t3, true); assert.deepEqual((await dalan(['wake', 'threads', 'only', 'remove', 'thread:another-thread-0001'])).only, []);
+  // An owner command of 0.9.104 (`never`) still works, and a request that this version does not know turns nothing off.
+  const post = body => new Promise((done, fail) => { const text = JSON.stringify(body); http.request({ socketPath: adminSocketPath(data), path: '/w2/wake/threads', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), 'x-operator-key': readFileSync(join(config, 'operator.key'), 'utf8').trim() } },
+    res => { let out = ''; res.on('data', b => out += b); res.on('end', () => done({ status: res.statusCode, body: JSON.parse(out) })); }).on('error', fail).end(text); });
+  assert.ok((await post({ never: { kind: 'account', id: 'earlier-form', add: true } })).body.never.includes('account:earlier-form')); await post({ never: { kind: 'account', id: 'earlier-form', add: false } });
+  assert.equal((await post({ unknown: true })).status, 400); assert.equal((await dalan(['wake', 'threads', 'status'])).on, true, 'still on');
+  await waitFor(() => waits('never_model'), 'the look at the excluded model'); assert.equal(told(alone), 0); await dalan(['wake', 'threads', 'never', 'remove', 'model:fixture-model']); await waitFor(() => told(alone), 'the result after the model is allowed');
   console.log('PASS an excluded account waits, a held follow-up is told, and none means none');
   assert.equal((await dalan(['wake', 'threads', 'off'])).on, false); assert.ok(existsSync(data));
 } finally { await stop(); t3.close(); rmSync(root, { recursive: true, force: true }); }

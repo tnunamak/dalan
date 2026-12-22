@@ -30,7 +30,7 @@ function world(t,{quiet=[]}={}) {
   const visit=async(id,work)=>{
     if(t3.down) throw new Error('down');
     const row=threads.get(id), seen=(row?.messages??[]).filter(x=>!x.hidden), turn=(list,m)=>{ const x=list.find(y=>y.messageId===m); return t3.shows&&x?x.started?'started':'joined':null; };
-    return work({view:row?{state:['held','gone'].includes(row.state)?row.state:'open',reason:null,account:row.account}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
+    return work({view:row?{state:['held','gone'].includes(row.state)?row.state:'open',reason:null,account:row.account,model:row.model??null}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
       turn:m=>turn(seen,m),
       send:async({allowed,...message})=>{
         await t3.beforeSend?.(message); if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
@@ -41,7 +41,7 @@ function world(t,{quiet=[]}={}) {
         return turn(row.messages,message.messageId);
       }});
   };
-  const make=(extra={})=>createThreadMessages({store,visit,list:async()=>{ if(t3.down) throw new Error('down'); return [...threads].map(([id,row])=>({id,account:row.account})); },...extra});
+  const make=(extra={})=>createThreadMessages({store,visit,list:async()=>{ if(t3.down) throw new Error('down'); return [...threads].map(([id,row])=>({id,account:row.account,model:row.model??null})); },...extra});
   let part=make();
   const w={store,threads,thread,t3,make,at:ms=>{now+=ms;},texts:id=>threads.get(id).messages.map(m=>m.text),
     get part() { return part; }, restart:(extra={})=>{ part=make(extra); return part; },
@@ -70,7 +70,7 @@ test('off until the owner turns it on; then only what ended afterwards is told',
 });
 
 test('a new Dalan version or a restart leaves it on, and nothing is told twice',async t=>{
-  const w=world(t); w.part.on({questions:true}); w.part.setNever({kind:'thread',id:B}); w.at(1); done(w); await w.look(RULES.graceMs);
+  const w=world(t); w.part.on({questions:true}); w.part.setRule({kind:'thread',id:B}); w.at(1); done(w); await w.look(RULES.graceMs);
   w.restart(); assert.deepEqual([w.part.status().on,w.part.status().questions,w.part.status().never],[true,true,[`thread:${B}`]]);
   await w.look(HOUR); assert.equal(w.texts(A).length,1); done(w); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,2);
 });
@@ -127,18 +127,18 @@ test('stopped between the look and the send: the decision uses the state read in
 });
 
 test('an excluded thread or account gets no message at all, running or idle, and an unknown account counts as excluded',async t=>{
-  const w=world(t); w.part.on({questions:true}); w.part.setNever({kind:'thread',id:B}); w.part.setNever({kind:'account',id:'reserved'}); w.at(1);
+  const w=world(t); w.part.on({questions:true}); w.part.setRule({kind:'thread',id:B}); w.part.setRule({kind:'account',id:'reserved'}); w.at(1);
   for(const [state,account] of [['idle','reserved'],['running','reserved'],['idle',null]]) { Object.assign(w.threads.get(A),{state,account}); done(w); done(w,B); await w.look(2*HOUR); assert.equal(w.t3.sends,0,`${state} ${account}`); }
-  w.part.setNever({kind:'account',id:'reserved',add:false}); w.threads.get(A).account='reserved'; await w.look(2*HOUR); assert.equal(w.texts(A).length,1); assert.equal(w.texts(B).length,0);
-  assert.equal(w.part.setNever({kind:'account',id:'two words'}).ok,false);
+  w.part.setRule({kind:'account',id:'reserved',add:false}); w.threads.get(A).account='reserved'; await w.look(2*HOUR); assert.equal(w.texts(A).length,1); assert.equal(w.texts(B).length,0);
+  assert.equal(w.part.setRule({kind:'account',id:'two words'}).ok,false);
 });
 
 test('a thread whose ID begins with thread: is excluded in both spellings, and the owner hears when an entry names nobody',async t=>{
   const child='thread:delegated-task:command%3Afixture';
   for(const id of [child,child.slice('thread:'.length)]) {
-    const w=world(t); w.thread(child); w.part.on(); assert.equal(w.part.setNever({kind:'thread',id}).ok,true); assert.equal(await w.part.inT3({kind:'thread',id}),true); w.at(1);
+    const w=world(t); w.thread(child); w.part.on(); assert.equal(w.part.setRule({kind:'thread',id}).ok,true); assert.equal(await w.part.inT3({kind:'thread',id}),true); w.at(1);
     w.finish(w.submit(child)); await w.look(2*HOUR); assert.equal(w.t3.sends,0,id);
-    for(const other of [child,child.slice('thread:'.length)]) { w.part.setNever({kind:'thread',id}); assert.deepEqual(w.part.setNever({kind:'thread',id:other,add:false}).never,[]); }
+    for(const other of [child,child.slice('thread:'.length)]) { w.part.setRule({kind:'thread',id}); assert.deepEqual(w.part.setRule({kind:'thread',id:other,add:false}).never,[]); }
     await w.look(2*HOUR); assert.equal(w.texts(child).length,1);
   }
   const w=world(t); assert.deepEqual([await w.part.inT3({kind:'account',id:'account-one'}),await w.part.inT3({kind:'account',id:'Account-One'}),await w.part.inT3({kind:'thread',id:'no-such-thread'})],[true,false,false]);
@@ -187,14 +187,14 @@ test('T3 is down or refuses before the send: nothing is recorded as told, and it
 });
 
 test('a waiting message is not sent again after the owner says no or the result was read',async t=>{
-  for(const change of [w=>w.part.off(),w=>w.part.setNever({kind:'thread',id:A}),w=>{w.threads.get(A).state='held';},decide]) {
+  for(const change of [w=>w.part.off(),w=>w.part.setRule({kind:'thread',id:A}),w=>{w.threads.get(A).state='held';},decide]) {
     const w=world(t); w.part.on(); w.at(1); const id=done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null;
     change(w,id); for(let i=0;i<30;i++) await w.look(HOUR); assert.equal(w.texts(A).length,0);
   }
 });
 
 test('the owner says no while T3 answers: nothing leaves, and the result is ready again',async t=>{
-  for(const [no,yes] of [[w=>w.part.off(),w=>w.part.on()],[w=>w.store.setPause('fixture'),w=>w.store.setPause(null)],[w=>w.part.setNever({kind:'account',id:'account-one'}),w=>w.part.setNever({kind:'account',id:'account-one',add:false})]]) {
+  for(const [no,yes] of [[w=>w.part.off(),w=>w.part.on()],[w=>w.store.setPause('fixture'),w=>w.store.setPause(null)],[w=>w.part.setRule({kind:'account',id:'account-one'}),w=>w.part.setRule({kind:'account',id:'account-one',add:false})]]) {
     const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{no(w);}; await w.look(RULES.graceMs); w.t3.beforeSend=null;
     assert.equal(w.t3.sends,0); assert.equal(w.store.db.prepare('SELECT count(*) n FROM thread_messages').get().n,0); yes(w);
     done(w); await w.look(2*HOUR); assert.equal(w.texts(A).length,1);
@@ -262,6 +262,21 @@ test('the ten minutes between two messages run from the last send',async t=>{
   await w.look(20*MIN); assert.equal(w.texts(A).length,1); done(w); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1,'the first one arrived two minutes ago'); await w.look(RULES.spacingMs-RULES.graceMs); assert.equal(w.texts(A).length,2);
 });
 
+test('while the only list names a thread, no other thread gets a message',async t=>{
+  const w=world(t); w.part.on(); w.at(1); w.part.setRule({list:'only',kind:'thread',id:A}); done(w,A); const other=done(w,B); await w.look(HOUR); assert.deepEqual([w.texts(A).length,w.texts(B).length],[1,0]);
+  w.restart(); assert.deepEqual([w.part.status().only,w.part.status().never],[[`thread:${A}`],[]]); await w.look(HOUR); assert.equal(w.texts(B).length,0);
+  w.part.setRule({kind:'thread',id:A}); done(w,A); await w.look(HOUR); assert.equal(w.texts(A).length,1,'never is stronger');
+  assert.equal(w.part.setRule({list:'only',kind:'account',id:'account-one'}).ok,false); assert.equal(w.part.setRule({list:'off',kind:'thread',id:A}).ok,false);
+  w.part.setRule({list:'only',kind:'thread',id:A,add:false}); await w.look(HOUR); assert.match(w.texts(B)[0],new RegExp(other),'the last entry is gone');
+});
+
+test('an excluded model: its threads get nothing, also when T3 names no model, and no other thread changes',async t=>{
+  const w=world(t); w.part.on(); w.at(1); w.part.setRule({kind:'model',id:'big-model'}); const a=w.threads.get(A), b=w.threads.get(B); a.model='big-model-5-2'; b.model='other-big-model'; done(w,A); done(w,B); await w.look(HOUR);
+  assert.deepEqual([w.texts(A).length,w.texts(B).length],[0,1]); assert.deepEqual(w.part.status().waiting,[{thread:A,reason:'never_model'}]); assert.equal(await w.part.inT3({kind:'model',id:'big'}),true); assert.equal(await w.part.inT3({kind:'model',id:'Big'}),false);
+  a.model=null; await w.look(2*HOUR); assert.deepEqual(w.part.status().waiting,[{thread:A,reason:'model_unknown'}]); w.part.setRule({kind:'model',id:'big-model',add:false}); await w.look(2*HOUR); assert.equal(w.texts(A).length,1);
+  assert.equal(threadView({thread:{id:A,providerInstanceId:'x',modelSelection:{model:'big-model-5-2'}},runs:[]}).model,'big-model-5-2');
+});
+
 test('a message counts as a start until T3 shows that it joined a turn, and T3 never gets it twice when it said yes',async t=>{
   for(const joined of [true,false]) {
     const w=world(t), count=()=>w.part.status().last_24h.started; w.part.on(); w.at(1); done(w); const row=w.threads.get(A); row.state='running'; w.t3.shows=false;
@@ -297,9 +312,9 @@ test('a question does not wait for a results message that waits for a place in t
 });
 
 test('excluded while T3 answers: the reason is named and the other threads are told at once',async t=>{
-  const w=world(t); w.part.on(); w.at(1); done(w); done(w,B); w.t3.beforeSend=()=>{w.part.setNever({kind:'thread',id:A});w.t3.beforeSend=null;};
+  const w=world(t); w.part.on(); w.at(1); done(w); done(w,B); w.t3.beforeSend=()=>{w.part.setRule({kind:'thread',id:A});w.t3.beforeSend=null;};
   await w.look(RULES.graceMs); assert.deepEqual([w.texts(A).length,w.texts(B).length],[0,1]); assert.deepEqual(w.part.status().waiting,[]);
-  w.part.setNever({kind:'thread',id:A,add:false}); await w.look(1); assert.equal(w.texts(A).length,1);
+  w.part.setRule({kind:'thread',id:A,add:false}); await w.look(1); assert.equal(w.texts(A).length,1);
 });
 
 test('a start is timed by its last send, and a message with an unknown end counts as a start',async t=>{

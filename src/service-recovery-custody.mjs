@@ -57,8 +57,9 @@ const byteBoundConfig = new Set([
 export function recoveryConfigGeneration(config, key, options) { return recoveryConfigProof(config,key,options)?.generation??null; }
 
 // `version` 3 is the historical rule; the default is the current one. `token_store` is 'absent' or a keyed digest of the token store's mark.
-export function recoveryConfigProof(config, key, {version=RECOVERY_CONFIG_MANIFEST_VERSION,scratchDirectory=null}={}) {
-  if(!config)return null;
+export function recoveryConfigProof(config, key, {version=RECOVERY_CONFIG_MANIFEST_VERSION,scratchDirectory=null,onIncomplete}={}) {
+  const incomplete=relative=>{onIncomplete?.(relative);return false;};
+  if(!config) {incomplete('.');return null;}
   if(version!==3&&version!==4)throw new Error('unsupported configuration manifest version');
   const current=version===4;
   const unreadable=()=>refuse('restore_config_unverified','The exact owner configuration generation could not be verified. Use a verified backup or open the copy as an isolated archive.');
@@ -67,7 +68,7 @@ export function recoveryConfigProof(config, key, {version=RECOVERY_CONFIG_MANIFE
   const record=(...fields)=>hash.update(JSON.stringify(fields)+'\0');
   try {
     const root=stat(config);
-    if(!root)return null;
+    if(!root) {incomplete('.');return null;}
     if(!root.isDirectory()||root.uid!==owner)throw unreadable();
     const seen=[], buf=Buffer.alloc(65536);
     // The settings folder gains and loses sidecar files while the service runs; its own times do not identify it.
@@ -79,19 +80,22 @@ export function recoveryConfigProof(config, key, {version=RECOVERY_CONFIG_MANIFE
       const entries=fs.readdirSync(dir,{encoding:'buffer'});
       if(!same(initial,stat(dir)))throw unreadable();
       const names=entries.map(entry=>entry.toString('utf8'));
-      if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return false;
+      if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return incomplete(relative||'.');
       for(const name of names.sort()) {
         const file=path.join(dir,name), rel=relative?relative+'/'+name:name, expected=stat(file);
         if(!expected)throw unreadable();
-        if(expected.uid!==owner)return false;
+        if(expected.uid!==owner)return incomplete(rel);
         // The token database and its lock are bound by the token store's own mark below, never by file times or bytes.
-        if(current&&!relative&&TOKEN_FILES.has(name)) { if(!expected.isFile())return false; continue; }
+        if(current&&!relative&&TOKEN_FILES.has(name)) { if(!expected.isFile())return incomplete(rel); continue; }
         if(rel===PUBLISHER_CREDENTIAL_DIR) {
-          if(!expected.isDirectory()||!cover(file,rel,expected))return false;
+          if(!expected.isDirectory())return incomplete(rel);
+          if(!cover(file,rel,expected))return false;
           continue;
         }
-        if(!expected.isFile()||expected.nlink!==1n)return false;
-        if(relative&&name!=='hosts.yml'&&!byteBoundConfig.has(rel))return false;
+        // gh keeps its running state here (a device ID), never a setting. A link with this name stays refused.
+        if(current&&relative===PUBLISHER_CREDENTIAL_DIR&&name==='.local') { if(!expected.isDirectory())return incomplete(rel); continue; }
+        if(!expected.isFile()||expected.nlink!==1n)return incomplete(rel);
+        if(relative&&name!=='hosts.yml'&&!byteBoundConfig.has(rel))return incomplete(rel);
         seen.push([file,expected]);
         const mode=String(expected.mode&0o7777n), size=String(expected.size);
         if(!byteBoundConfig.has(rel)) {

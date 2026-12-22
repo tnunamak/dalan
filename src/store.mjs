@@ -552,7 +552,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     Object.entries(heldRunRetirement).some(([worker,flag])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof flag!=='boolean'))
     throw new Error('invalid held_run_retirement');
   const ownerThreadId=value.owner_thread_id??null;
-  if(ownerThreadId!==null&&(typeof ownerThreadId!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(ownerThreadId)))
+  if(ownerThreadId!==null&&(typeof ownerThreadId!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._:%-]{0,1023}$/.test(ownerThreadId))) // the forms of a T3 thread ID
     throw new Error('invalid owner_thread_id');
   // W4 settlement: how many jobs may be open at once, and how long after submit a job is ended if nothing else ended it.
   const settlementCapacity=value.settlement_capacity;

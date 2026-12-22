@@ -25,7 +25,7 @@ export const THREAD_MESSAGE_RULES=Object.freeze({
   recheckMs:MINUTE, recheckMaxMs:10*MINUTE, recheckClosedMs:60*MINUTE, // a thread that cannot get a message now; the last: gone or excluded
 });
 
-const ACCOUNT=/^[A-Za-z0-9._-]{1,128}$/;
+const ACCOUNT=/^[A-Za-z0-9._-]{1,128}$/, MODEL=/^[A-Za-z0-9._:/@[\]-]{1,128}$/;
 const OUTCOMES=new Set(['completed','blocked','failed']);
 /** The one place with the words an agent gets. After a change of account T3 puts a long history before the message, so the first line
  *  says that it is new. It names jobs and commands only, never a word that a worker wrote. */
@@ -69,7 +69,9 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     :db.prepare('INSERT INTO thread_message_settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,value);
   const isOn=()=>setting('on')!==null, questionsOn=()=>isOn()&&setting('questions')!==null;
   // Some T3 thread IDs begin with `thread:` themselves. The owner may give such an ID as it is, or with the prefix of the command.
-  const never=(kind,id)=>id!==null&&(setting(`never:${kind}:${id}`)!==null||kind==='thread'&&id.startsWith('thread:')&&setting(`never:${id}`)!==null);
+  const listed=(list,kind,id)=>id!==null&&(setting(`${list}:${kind}:${id}`)!==null||kind==='thread'&&id.startsWith('thread:')&&setting(`${list}:${id}`)!==null);
+  const never=(kind,id)=>listed('never',kind,id);
+  const entries=list=>db.prepare('SELECT key FROM thread_message_settings WHERE substr(key,1,?)=? ORDER BY key').all(list.length+1,`${list}:`).map(row=>row.key.slice(list.length+1));
   const held=new Map(); // message -> {thread,reason}: a message that may have to go again, and why it does not go now
   const later=new Map(); // thread -> {at,wait}: a thread that could not get a message is looked at less and less often
 
@@ -122,12 +124,16 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     if(asks&&!questionsOn()) return 'questions_off';
     if(stopping()||store.paused()) return 'paused';
     if(never('thread',threadId)) return 'never_thread';
+    if(entries('only').length&&!listed('only','thread',threadId)) return 'not_in_only';
     const gate=continuationPolicyGate(db,{owner:W2_OWNER,now:at});
     if(!gate.ok) return gate.reason.replace(/^inbox_only:/,'');
     if(view===null) return null;
     if(view.state==='gone'||view.state==='held') return view.state;
     if(view.account===null) return 'account_unknown'; // it could be one that the owner excluded
-    return never('account',view.account)?'never_account':null;
+    if(never('account',view.account)) return 'never_account';
+    const models=entries('never').filter(key=>key.startsWith('model:')).map(key=>key.slice('model:'.length));
+    if(models.length&&!view.model) return 'model_unknown';
+    return models.some(name=>view.model.startsWith(name))?'never_model':null;
   }
   /** Why this thread gets no message about `items` now, or null. */
   function refusal(at,threadId,items,view=null) {
@@ -201,7 +207,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
         }
       });
     } catch { if(!stored) reason='t3_unavailable'; } // with a stored message only the end of the visit failed; its outcome is recorded
-    if(!stored&&['gone','held','never_account','account_unknown','t3_unavailable','limit'].includes(reason)) {
+    if(!stored&&['gone','held','never_account','account_unknown','never_model','model_unknown','t3_unavailable','limit'].includes(reason)) {
       const most=['held','t3_unavailable','limit'].includes(reason)?rules.recheckMaxMs:rules.recheckClosedMs;
       const next=Math.min(most,(wait?.wait??rules.recheckMs/2)*2);
       later.set(threadId,{at:now()+next,wait:next,reason,asks:first.asks});
@@ -263,17 +269,19 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     });
   }
   const off=()=>store.inTransaction(()=>{ put('on',null); return {ok:true,...status()}; });
-  function setNever({kind,id,add=true}) {
-    if(!(kind==='thread'?isThreadId(id):kind==='account'&&typeof id==='string'&&ACCOUNT.test(id))) return {ok:false,reason:'invalid_never',fix:'dalan wake threads never add thread:ID, or account:ID'};
+  /** `never`: a thread, an account or a model that gets no message. `only`: while it names a thread, no other thread gets one. */
+  function setRule({list='never',kind,id,add=true}) {
+    if(!(['never','only'].includes(list)&&(kind==='thread'?isThreadId(id):list==='never'&&typeof id==='string'&&(kind==='account'&&ACCOUNT.test(id)||kind==='model'&&MODEL.test(id)))))
+      return {ok:false,reason:'invalid_rule',fix:'dalan wake threads never add thread:ID, account:ID or model:NAME; dalan wake threads only add thread:ID'};
     return store.inTransaction(()=>{
-      put(`never:${kind}:${id}`,add?1:null);
-      if(!add&&kind==='thread') for(const same of [`thread:${id}`,...(id.startsWith('thread:')?[id.slice('thread:'.length)]:[])]) put(`never:thread:${same}`,null); // the other spelling
+      put(`${list}:${kind}:${id}`,add?1:null);
+      if(!add&&kind==='thread') for(const same of [`thread:${id}`,...(id.startsWith('thread:')?[id.slice('thread:'.length)]:[])]) put(`${list}:thread:${same}`,null); // the other spelling
       return {ok:true,...status()};
     });
   }
-  /** Whether T3 lists the thread, or a thread on the account, that `never` names: true, false, or null when T3 does not answer. */
+  /** Whether T3 lists the thread, or a thread on the account or model, that a rule names: true, false, or null when T3 does not answer. */
   async function inT3({kind,id}) {
-    try { return (await list()).some(row=>kind==='account'?row.account===id:row.id===id||row.id===`thread:${id}`); } catch { return null; }
+    try { return (await list()).some(row=>kind==='account'?row.account===id:kind==='model'?row.model?.startsWith(id)===true:row.id===id||row.id===`thread:${id}`); } catch { return null; }
   }
   function status() {
     const at=now(), since=at-rules.windowMs;
@@ -283,9 +291,9 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     return {on:isOn(),questions:questionsOn(),limits:{per_thread_24h:rules.startsPerThread,total_24h:rules.startsTotal},
       last_24h:{...counts,started:starts(at),started_but_not_read:notRead.length},not_read:notRead.slice(0,20).map(row=>({thread:row.thread_id,started_at:iso(row.start_ms)})),
       waiting:!isOn()?[]:[...held.values(),...[...later].map(([thread,row])=>({thread,reason:row.reason}))].slice(0,20),
-      never:db.prepare("SELECT key FROM thread_message_settings WHERE key LIKE 'never:%' ORDER BY key").all().map(row=>row.key.slice(6))};
+      never:entries('never'),only:entries('only')};
   }
-  return {record,threadOf,tick,on,off,setNever,inT3,status,isOn,
+  return {record,threadOf,tick,on,off,setRule,inT3,status,isOn,
     /** True when this part tells the thread about this job, so the older route must not. */
     owns:(requestId,kind='t3')=>(kind==='blocker'?questionsOn():isOn())&&threadOf(requestId)!==null};
 }

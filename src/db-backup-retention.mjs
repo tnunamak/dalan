@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {backupDatabase} from './db-backup.mjs';
+import {backupDatabase,restoreDatabase} from './db-backup.mjs';
 import {verifySealedFile,readOwnerKey,snapshotKey} from './upgrade-snapshot.mjs';
 import {homeIdOf,witnessedBackupCopies} from './restore-witness.mjs';
 import {acquirePrivateLock} from './service-update-lock.mjs';
@@ -76,6 +76,41 @@ function prune(copies,key) {
   }catch(error){warnings.push('Could not remove a managed copy: '+copy.file+' ('+(error.code??'error')+')');}
   return warnings.length?{...result,warnings}:result;
 }
+const PROOF_MARK='.made-by-dalan-rotation-proof';
+/** A folder that a killed proof left: it holds the mark that the proof writes first, and nothing else but restore stages. */
+function leftProof(dir,name) {
+  if(!/^\.rotation-proof-[A-Za-z0-9]{6}$/.test(name))return false;
+  const file=path.join(dir,name),stat=fs.lstatSync(file,{throwIfNoEntry:false});
+  return stat?.isDirectory()===true&&(stat.mode&0o777)===0o700&&(typeof process.getuid!=='function'||stat.uid===process.getuid())&&
+    fs.lstatSync(path.join(file,PROOF_MARK),{throwIfNoEntry:false})?.isFile()===true&&fs.readdirSync(file).every(inside=>inside===PROOF_MARK||inside.startsWith('.restore-stage-'));
+}
+// Old copies go only when the new one passes the read-only proof of the service's own backup check (service-recovery-point.mjs).
+function pruneAfterProof(dbFile,copy,copies,key,{witnessRoot,configRoot}) {
+  if(!copies.length)return none();
+  let scratch;
+  try {
+    const dir=path.dirname(dbFile);
+    // The caller holds the backup lock, so a folder with this name is from a process that was killed. It may hold a plain copy of the database.
+    for(const name of fs.readdirSync(dir))if(leftProof(dir,name))fs.rmSync(path.join(dir,name),{recursive:true,force:true});
+    scratch=fs.mkdtempSync(path.join(dir,'.rotation-proof-'));
+    fs.chmodSync(scratch,0o700);
+    fs.writeFileSync(path.join(scratch,PROOF_MARK),'',{flag:'wx',mode:0o600});
+    const plan=restoreDatabase(dbFile,copy.path,{
+      configRoot,witnessRoot,supported:copy.schema,scratchDirectory:scratch,
+      verifyStaged:false,verifyAdmissionSnapshot:true,verifyStagedTimeoutMs:180_000,
+    });
+    if(plan.witness?.ok!==true||plan.witness.generation!==copy.witness_generation)
+      throw Object.assign(new Error('The new backup could not be certified.'),{code:plan.witness?.code});
+    return prune(copies,key);
+  } catch(error) {
+    const reason=typeof error?.code==='string'&&/^[A-Za-z_][A-Za-z0-9_]{0,80}$/.test(error.code)
+      ?error.code:'proof unavailable';
+    return {...none(),warnings:[`Older backup copies were kept because the new copy could not be proved (${reason}).`]};
+  } finally {
+    // The preview removes its own plain copy. Whatever is still here is removed by the next proof.
+    if(scratch)try {if(fs.readdirSync(scratch).every(name=>name===PROOF_MARK))fs.rmSync(path.join(scratch,PROOF_MARK),{force:true});fs.rmdirSync(scratch);} catch { /* not empty */ }
+  }
+}
 const lock=dbFile=>acquirePrivateLock(path.join(path.dirname(dbFile),'.backup-retention.sqlite'),'another backup is already being prepared');
 
 const within = (root, target) => {
@@ -124,7 +159,7 @@ export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome
       const fresh=copies.find(row=>row.file===copy.path&&row.proof.witness_generation===copy.witness_generation);
       if(!fresh)throw new Error('the new copy was not verified for retention');
       const others=copies.filter(row=>row!==fresh);
-      const pruned=prune(others.slice(limit-1),key);
+      const pruned=pruneAfterProof(dbFile,copy,others.slice(limit-1),key,{witnessRoot,configRoot});
       return {...copy,backup_retention:disclose({...pruned,...keptSummary(copies,pruned.deleted)},refusals)};
     }catch(error){return {...copy,backup_retention:{...none(),warnings:[(out?'Kept backups could not be counted: ':'Retention skipped: ')+error.message]}};}finally{key?.fill(0);}
   }finally{release();}
@@ -156,6 +191,9 @@ export function retainVerifiedUpdateBackup(dbFile,{commit,migration,witnessRoot,
     const pre=migrated?matchingPre(copies):[];
     if(migrated&&pre.length!==1)throw missingPre();
     return {kept:[copy.path,...pre.map(row=>row.file)],
-      ...disclose(prune(copies.filter(row=>row!==fresh&&!pre.includes(row)),key),refusals)};
+      ...(() => {
+        const rotation=disclose(pruneAfterProof(dbFile,copy,copies.filter(row=>row!==fresh&&!pre.includes(row)),key,{witnessRoot,configRoot}),refusals);
+        return copy.warnings?.length?{...rotation,warnings:[...copy.warnings,...(rotation.warnings??[])]}:rotation;
+      })()};
   }finally{key?.fill(0);release();}
 }

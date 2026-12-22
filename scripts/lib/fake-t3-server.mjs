@@ -16,7 +16,7 @@ export async function startFakeT3(root, threadIds) {
   const fake = { threads, dispatched: [], log: { bounded: 0, tickets: 0 }, loseAnswer: false, refuse: false }, refused = new Set();
   const sockets = new Set();
   const projection = id => { const t = threads.get(id); return { projection: {
-    thread: { id, projectId: 'p1', title: 'T', providerInstanceId: 'fixture-account', archivedAt: null, deletedAt: null, settledAt: null, ...t.fields },
+    thread: { id, projectId: 'p1', title: 'T', providerInstanceId: 'fixture-account', modelSelection: { model: 'fixture-model-1' }, archivedAt: null, deletedAt: null, settledAt: null, ...t.fields },
     runs: [{ id: `run:${id}:1`, ordinal: 1, status: t.status }, ...(t.runs ?? []).map(run => ({ ...run, status: t.status }))], messages: t.messages } }; };
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');

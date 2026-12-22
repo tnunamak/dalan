@@ -104,10 +104,10 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     throw fail('owner_key_required', `owner_key_required: ${detail} A backup is encrypted to the owner's storage key, so Dalan will not make one without it, and will not fall back to a plain copy. Restore bridge.db.secrets/storage.key from your key backup (see docs/operations.md#backups), then try again. Nothing was written.`);
   }
   const scratch = path.join(scratchDirectory??dir, `.${base}.backup-sealing-${process.pid}-${now}`);
-  let info, state, issuer, config_generation, token_store_binding, scratchMade = false;
+  let info, state, issuer, config_generation, token_store_binding, incompleteConfig='.', scratchMade = false;
   try {
     // A named refusal from the configuration or token-store proof keeps its own code.
-    const proof=recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir});
+    const proof=recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir,onIncomplete:relative=>{incompleteConfig=relative;}});
     config_generation=proof?.generation??null; token_store_binding=proof?.token_store;
     try {
       // SQLite accepts an empty target file, so the scratch copy never exists with wider permissions than 0600.
@@ -137,6 +137,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   try { witness=writeWitness(witnessRoot??defaultWitnessRoot(dbFile,{adopt:true}),homeIdOf(dbFile),{kind:'backup',state,issuer,copy:path.basename(dest)}); }
   catch(error) {throw witnessCopyFailure(error,dest,()=>fs.unlinkSync(dest));}
   return {path:dest,size:fs.statSync(dest).size,schema:info.schema,encrypted:true,witness_generation:witness.witness_generation,
+    ...(config_generation===null?{warnings:[`This database copy can be read as an isolated archive, but Dalan will not restore it in place: the settings entry ${JSON.stringify(incompleteConfig)} could not be verified.`]}:{}),
     ...(witness.witness_prune_pending?{witness_prune_pending:true}:{})};
 }
 

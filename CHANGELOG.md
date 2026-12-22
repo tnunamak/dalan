@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.105
+
+After Dalan had opened a draft pull request with GitHub's command-line program from version 2.108 or later, no new backup could be restored in place any more, and nothing said so.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.105` in the commands.
+
+### Changes
+
+- The files that `gh` keeps for itself no longer spoil a backup, and Dalan tells `gh` not to write them.
+- `dalan backup` and an update say at once when a new copy can only be read as an archive, and name the settings entry that is the reason.
+- An older copy is deleted only after the new one is proved. Before, an update could delete the last good one.
+- With no proved backup for 30 minutes, the owner gets one alert, `backup_unproved`, and one when it is over.
+- Every T3 thread can be the owner's thread for alerts (`owner_thread_id`). Before, the ID of a thread that a program had started was refused.
+- After a restart the automatic backup check waits only for the rest of its six hours, not for six more.
+- **Agents in T3 threads carry on, but only the ones you choose.** `dalan wake threads only add thread:ID` limits it to the threads that you name. `dalan wake threads never add model:NAME` excludes every thread on a model.
+
 ## 0.9.104
 
 An agent in T3 Code can carry on by itself when its result is ready. Before, it stopped after it had handed a job over, and the result waited until you wrote to it.

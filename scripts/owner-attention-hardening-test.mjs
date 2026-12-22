@@ -3,6 +3,10 @@ import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {attentionStatus,bindOwnerAttention} from '../src/owner-attention.mjs';
+import {loadRedeliveryLimits} from '../src/store.mjs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {migrateW2Effects,createW2Effects} from '../src/w2-effects.mjs';
 import {ownerAttention as realOwnerAttention,backfillAttentionReceipts} from '../src/owner-attention.mjs';
 const ledgerFor=(db,clock)=>{
@@ -272,4 +276,17 @@ test('the original notify callback cannot settle a successor reservation with th
   } finally { releaseNext.resolve(); await successor.catch(()=>{}); }
   assert.deepEqual(await successor,{notified:true});
   assert.deepEqual(await original.send('fixture-worker','synthetic','same-key',()=>assert.fail('must replay durable result')),{notified:true});
+});
+
+test('the owner thread can be any T3 thread, also one that a program started, and gets the alert',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'dalan-owner-thread-')),file=join(dir,'limits.json');t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const load=owner_thread_id=>{writeFileSync(file,JSON.stringify({owner_thread_id}),{mode:0o600});return loadRedeliveryLimits(file).ownerThreadId;};
+  for(const bad of ['',' x','a b','a/b','-x',':x','a\nb','x'.repeat(1025),7])assert.throws(()=>load(bad),/invalid owner_thread_id/);
+  for(const id of ['a','00000000-0000-4000-8000-000000000001','mcp:launch:0f0f','thread:delegated-task:command%3Amcp%3A1:ordinal.1']) {
+    const fixture=notice(t),sent=[],threadId=load(id);assert.equal(threadId,id);
+    bindOwnerAttention(fixture.db,fixture.effects,threadId);
+    const attention=realOwnerAttention({...fixture,threadId,send:async message=>{sent.push(message.threadId);return {accepted:true,state:'accepted'};}});
+    assert.equal(await attention.alert('Notice','synthetic','alert:attention:backup_unproved:2026-12-01T00:00:00.000Z'),true);
+    assert.deepEqual(sent,[id]);assert.equal(attentionStatus(fixture.db,threadId).state,'accepted');
+  }
 });

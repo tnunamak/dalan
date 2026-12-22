@@ -120,6 +120,7 @@ const publisherPath=[path.dirname(process.execPath),'/usr/local/bin','/usr/bin',
 export const publisherProcessEnv = home => ({PATH:publisherPath,HOME:home,LANG:'C.UTF-8',LC_ALL:'C.UTF-8'});
 export const publisherGhEnv = credential => ({
   ...publisherProcessEnv(credential.dir),GH_CONFIG_DIR:credential.dir,GH_HOST:'github.com',GH_PROMPT_DISABLED:'1',
+  GH_TELEMETRY:'false',GH_NO_UPDATE_NOTIFIER:'1',
   GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'https',
 });
 

@@ -27,7 +27,7 @@ export function logSubmissionBytes(value) {
 const alertClasses=new Set(['uncertain_delivery','settlement_fault','runner_gone','parent_stale','claim_denied','skipped_by_worker',
   'usage_over_estimate','worker_break','paused','pause_suspected','stale_claims','unclaimed_queued','steward_stale','steward_failing',
   'steward_publication_refused','transport_failing','worker_push_missing','held_stop_unproved','legacy_stranded','worker_push_held_lane',
-  'settlement_service_unverified','clock_unverified','pickup_deadline','dot_liveness','denial_mentioned']);
+  'settlement_service_unverified','clock_unverified','backup_unproved','pickup_deadline','dot_liveness','denial_mentioned']);
 export const localAlertEvent=message=>{
   const prefix=typeof message==='string'?/^[a-z_]+(?=:)/.exec(message)?.[0]:undefined;
   return {kind:'alert',alert_class:alertClasses.has(prefix)?prefix:'attention'};

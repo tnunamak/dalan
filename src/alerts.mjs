@@ -254,13 +254,14 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
 }
 
 const activeChecks=new WeakMap();
-export function checkAlerts(store,log,ownerAttention) {
+/** `recoveryPoint` is the state of the automatic backup check (service-recovery-point.mjs), or null for a bridge without one. */
+export function checkAlerts(store,log,ownerAttention,{recoveryPoint=null}={}) {
   if(activeChecks.has(store)) return activeChecks.get(store);
-  const run=checkAlertsNow(store,log,ownerAttention).finally(()=>activeChecks.delete(store));
+  const run=checkAlertsNow(store,log,ownerAttention,recoveryPoint).finally(()=>activeChecks.delete(store));
   activeChecks.set(store,run);
   return run;
 }
-async function checkAlertsNow(store,log,ownerAttention) {
+async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   const limits=loadRedeliveryLimits();
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
@@ -352,6 +353,9 @@ async function checkAlertsNow(store,log,ownerAttention) {
     steward_failing:{active:steward.enabled&&steward.failing,message:()=>`steward_failing: the last steward pass finished with an error${firstError?`: ${redactNote(firstError.object?`${firstError.object}: ${firstError.message}`:firstError.message??'unknown').slice(0,200)}`:''}. ${stewardFix}`},
     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
   };
+  // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
+  if(['held','verified','not_required'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
+    message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
   Object.assign(conditions,workerPushMissingConditions(store,status));
   for(const [name,{active,message}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
