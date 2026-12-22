@@ -56,7 +56,14 @@ function inventory(dbFile,witnessRoot,kinds,key) {
 }
 const disclose=(result,refusals)=>refusals.length?{...result,refusals,warnings:[...(result.warnings??[]),
   'Some matching backup files were not rotated because their ownership and history could not be verified. They were kept.']}:result;
-const none=()=>({deleted:[],bytes_freed:0});
+const none=()=>({deleted:[],bytes_freed:0,kept_count:null,kept_bytes:null});
+// Backups the product considers kept: verified managed copies still on disk
+// after rotation. Partial, unrelated and unverified lookalike files (the
+// refusals above) are not counted; a custom --out archive is not a kept
+// rotating backup either.
+const keptSummary=(copies,deleted)=>{const gone=new Set(deleted.map(item=>item.path));
+  const kept=copies.filter(row=>!gone.has(row.file));
+  return {kept_count:kept.length,kept_bytes:kept.reduce((sum,row)=>sum+row.stat.size,0)};};
 function prune(copies,key) {
   const result=none(),warnings=[];
   for(const copy of copies)try{
@@ -77,16 +84,18 @@ export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome
   const limit=backupKeep(keep),release=lock(dbFile);
   try{
     const copy=backupDatabase(dbFile,{out,witnessRoot,configRoot,managedHome});
-    if(out)return {...copy,backup_retention:none()};
     let key;
     try{
       key=snapshotKey(readOwnerKey(dbFile));
       const {copies,refusals}=inventory(dbFile,witnessRoot,['backup'],key);
+      // --out rotates nothing, so it reports the count without rotation warnings.
+      if(out)return {...copy,backup_retention:{...none(),...keptSummary(copies,[])}};
       const fresh=copies.find(row=>row.file===copy.path&&row.proof.witness_generation===copy.witness_generation);
       if(!fresh)throw new Error('the new copy was not verified for retention');
       const others=copies.filter(row=>row!==fresh);
-      return {...copy,backup_retention:disclose(prune(others.slice(limit-1),key),refusals)};
-    }catch(error){return {...copy,backup_retention:{...none(),warnings:['Retention skipped: '+error.message]}};}finally{key?.fill(0);}
+      const pruned=prune(others.slice(limit-1),key);
+      return {...copy,backup_retention:disclose({...pruned,...keptSummary(copies,pruned.deleted)},refusals)};
+    }catch(error){return {...copy,backup_retention:{...none(),warnings:[(out?'Kept backups could not be counted: ':'Retention skipped: ')+error.message]}};}finally{key?.fill(0);}
   }finally{release();}
 }
 
