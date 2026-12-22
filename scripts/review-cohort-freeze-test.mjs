@@ -5,12 +5,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
 
 const script = new URL('./review-cohort-freeze.mjs', import.meta.url).pathname;
 const T = n => new Date(Date.parse('2026-12-15T17:00:00Z') + n * 60000).toISOString();
-const dir = mkdtempSync(join(process.env.TMPDIR ?? '/home/tnunamak/.tmp', 'cohort-'));
+const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'cohort-'));
 const dbFile = join(dir, 'b.db');
 const s = new Store(dbFile, { now: () => Date.parse('2026-12-15T18:00:00Z'), capacity: 8 });
 const job = (id, { review = 0, kind = null, payloadKind, at = 0 } = {}) => {

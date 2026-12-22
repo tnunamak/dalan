@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.102
+
+A code change that you ask for can come back as a draft pull request on GitHub, when you permit this for the repository and your check passed. Since 0.9.91 every job stayed a patch, also when you had permitted drafts.
+
+### Before you update
+
+- **From 0.9.101 or 0.9.100.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.102` in the commands.
+- **To permit drafts,** add `"audience": "public"` to `materialize.json`, beside `"draft": true` and `"mode": "standing"`. An older release refuses a file with this word, and then publishes nothing. Without the word this release publishes nothing either.
+
+### Changes
+
+- **Draft pull requests work again.** Ask for one when you hand the job over: publication `draft` and the target branch (`dalan submit --publication draft --base main`, or `publication` and `base_ref` from an agent). The default is still a patch only. Dalan opens drafts, never merges, and publishing a job again gives you the same draft. Only `dalan materialize --new-operation` starts a separate one. `dalan materialize` and `dalan_publish` open the draft; the steward and the editor adapter publish nothing yet. See [which jobs can be published](docs/features/publish-pr.md#which-jobs-can-be-published).
+- **What is never published.** A job that carries anything other than one public GitHub repository: an inline diff, an attached file, an uncommitted snapshot, or the result of an earlier job. A patch that adds a known secret, your home folder or the name of your computer. A repository that is not public.
+- **Permission is read again before each write.** If you take it away while Dalan publishes, the next check before a write stops it. Only a withdrawal in the moment between that check and GitHub's answer is too late.
+- **You learn at once when a draft is not possible.** A job that your coding agent sends is then accepted as a patch, and the answer says why. `dalan submit` and the editor adapter refuse the job before a worker starts, with what to change.
+- **Open agent sessions keep working after updates.** When an agent session stayed open over two or three updates, its Dalan tools could still send a job but no longer wait for it or read it ("The bridge reply is unavailable"). Sessions started with this release keep working. Restart older sessions once after the update.
+- **Agents know how to ask.** The instructions for Claude Code and other agents, and the tool descriptions, say how to ask for a draft. If you installed the Claude Code plugin before, update it to get the new instructions.
+
 ## 0.9.101
 
 A code change that your coding agent hands over now comes back tested, when you have approved a check for that repository and this computer can run it. In 0.9.100 only jobs sent with `dalan submit` got that check by default; jobs from the Claude Code plugin and other agents came back untested. The answer to the hand-over says whether the job was accepted for your check (`execution` is `host`), and the result says whether the check ran and passed.

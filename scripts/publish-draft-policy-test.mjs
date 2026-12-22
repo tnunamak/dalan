@@ -60,7 +60,7 @@ try {
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile);
-  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
   const ROWTITLE = 'Change line five';
@@ -84,7 +84,7 @@ try {
   const titleOf = () => drafts().at(-1)[drafts().at(-1).indexOf('--title') + 1];
 
   // 1. A standing grant with no draft field pushes the branch and opens nothing else.
-  writeGrant({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] });
+  writeGrant({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', grant: ['org:example-owner'] });
   const decision = materializeDecision(readMaterializeGrant(grantFile), 'example-owner/example-repo', 'draft_none_1', authority);
   assert.equal(decision.push, true); assert.equal(decision.draft_pr, false);
   const branchOnlyResult = await publish(makeRow('draft_none_1', 'branch'));
@@ -94,18 +94,18 @@ try {
   assert.equal(readPublication(grantFile, 'draft_none_1'), null, 'a branch with no pull request has no pull request record');
 
   // 2. draft: false is the same as a missing field.
-  writeGrant({ policy_revision: 'fixture-1', mode: 'standing', draft: false, grant: ['org:example-owner'] });
+  writeGrant({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: false, grant: ['org:example-owner'] });
   assert.equal((await publish(makeRow('draft_false_1', 'branch'), { baseAdvanceFor: () => undefined })).pr_url, null);
   assert.equal(drafts().length, 0);
 
   // 3. A draft value that is not true or false is refused as a bad grant, never read as true.
-  writeGrant({ policy_revision: 'fixture-1', mode: 'standing', draft: 'yes', grant: ['org:example-owner'] });
+  writeGrant({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: 'yes', grant: ['org:example-owner'] });
   assert.throws(() => readMaterializeGrant(grantFile), /materialize_grant_invalid/);
-  writeGrant({ policy_revision: 'fixture-1', mode: 'standing', draft: 1, grant: ['org:example-owner'] });
+  writeGrant({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: 1, grant: ['org:example-owner'] });
   assert.throws(() => readMaterializeGrant(grantFile), /materialize_grant_invalid/);
 
   // 4. A request that needs a draft, under a grant that does not allow one, is refused before any write.
-  writeGrant({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] });
+  writeGrant({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', grant: ['org:example-owner'] });
   const writesBefore = pushes(), branchesBefore = remoteBranches();
   await assert.rejects(publish(makeRow('draft_required_1'), { requireDraft: true }), error => error.local_code === 'draft_not_allowed');
   assert.equal(pushes(), writesBefore, 'no push'); assert.equal(drafts().length, 0, 'no draft');
@@ -117,7 +117,7 @@ try {
   // 5. Drafts need a qualified, fenced route (v3:447, v3:476 as amended: one owner service, one gh login). A route that is not
   //    qualified, or a gh with more than one github.com login, publishes the branch only with the reason named, and a request that
   //    needs a draft is refused before any write.
-  writeGrant({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] });
+  writeGrant({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner'] });
   const unqualified = { routeQualified: () => false };
   const unfenced = materializeDecision(readMaterializeGrant(grantFile), 'example-owner/example-repo', 'draft_unfenced_1', authority, unqualified.routeQualified);
   assert.equal(unfenced.push, true); assert.equal(unfenced.draft_pr, false); assert.equal(unfenced.draft_refused, 'draft_route_unfenced');

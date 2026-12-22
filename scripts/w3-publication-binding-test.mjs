@@ -28,7 +28,7 @@ const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPat
 const lines = n => Array.from({ length: n }, (_, i) => 'line ' + (i + 1)).join('\n') + '\n';
 const gitIn = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 const tmp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
-const GRANT = { mode: 'standing', draft: true, grant: ['org:example-owner'], policy_revision: 'rev-1' };
+const GRANT = { mode: 'standing', draft: true, grant: ['org:example-owner'], policy_revision: 'rev-1', audience: 'public' };
 
 function fixture(root) {
   process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME, { recursive: true });
@@ -128,7 +128,7 @@ test('W3-22 every grant the current reader accepts is refused by the pre-0.9.83 
     const fromDocs = ['docs/features/publish-pr.md', 'docs/usage.md'].flatMap(doc => [...fs.readFileSync(new URL('../' + doc, import.meta.url), 'utf8').matchAll(/\{"mode":"[^`]*?\}(?=[`.\s])/g)].map(m => m[0]))
       .map(text => { try { return JSON.parse(text); } catch { return null; } }).filter(Boolean);
     assert.ok(fromDocs.length >= 3, 'the docs show grant examples');
-    const fixtures = [...fromDocs, GRANT, { ...GRANT, mode: 'per_pr' }, { ...GRANT, draft: false }, { mode: 'standing', grant: ['repo:a/b'], policy_revision: 'x' }];
+    const fixtures = [...fromDocs, GRANT, { ...GRANT, mode: 'per_pr' }, { ...GRANT, draft: false }, { mode: 'standing', grant: ['repo:a/b'], policy_revision: 'x', audience: 'public' }];
     for (const grant of fixtures) {
       fs.writeFileSync(file, JSON.stringify(grant), { mode: 0o600 });
       const current = readMaterializeGrant(file);

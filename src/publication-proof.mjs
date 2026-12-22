@@ -1,0 +1,54 @@
+// Amendment 15 (v3): the Store is the only issuer of the proof that one finished job may be published. The answer rests on the Store's own
+// records and the owner's two files, read at the moment it is asked. A caller names a job and an effect; nothing it sends can turn a no
+// into a yes. The answer is never stored and never reused for another write.
+import { checkReceiptProblem } from './owner-check-receipt.mjs';
+import { bringsOneGithubInput } from './delegated-frozen-requirements.mjs';
+import { workGrantProblem } from './publication-authority.mjs';
+import { readPublicationSealedPatch } from './publication-operations.mjs';
+import { localAttachmentPublicationRestriction } from './local-attachment-result.mjs';
+
+// Did the job receive content from Dalan other than its one GitHub input? Such content can be private, and a public pull request would
+// show it. A job that continues another (follow-up, correction, replacement) received that job's result.
+export function foreignContent(db, id, assignment) {
+  if (!bringsOneGithubInput(assignment)) return true;
+  if (localAttachmentPublicationRestriction(db, id)) return true;
+  return !!db.prepare(`SELECT 1 FROM job_revisions WHERE request_id=? UNION SELECT 1 FROM job_follows WHERE request_id=?
+    UNION SELECT 1 FROM submit_supersedes WHERE request_id=?`).get(id, id, id);
+}
+
+const EFFECTS = ['branch', 'draft'];
+const no = code => ({ code });
+/**
+ * `got` is the Store's own current row for the job (Store.get), `bar` the shared rule of permission and route (publicationBar) with the
+ * owner's files read now, `write` what a reserve or check wants to send. Returns {proof} or {code}.
+ * Without `write` the proof is only an answer to "may this start?" (bound_to_write false); reserve and check always pass their write.
+ */
+export function issuePublicationProof({ db, got, effect, bar, write = null }) {
+  const id = got?.request_id, assignment = got?.assignment, source = got?.publication_source, input = assignment?.inputs?.[0];
+  const result = got?.report?.delegated_result, declared = result?.requirements?.publication;
+  if (got?.status !== 'finished' || got.revised_by || got.cancellation_requested || got.authority_revoked ||
+      got.report?.outcome !== 'completed' || got.report.late || ![undefined, true].includes(got.report.result_authority)) return no('result_not_current');
+  // A job that asked for a branch never gets a pull request. One that asked for a draft gets its branch first.
+  if (!source || source.operation !== declared || !EFFECTS.includes(declared) || !EFFECTS.includes(effect) ||
+      effect === 'draft' && declared !== 'draft') return no('publication_not_requested');
+  if (!source.base_ref) return no('publication_binding_unavailable');
+  if (foreignContent(db, id, assignment)) return no('content_origin_not_public');
+  const sealed = readPublicationSealedPatch(db, id);
+  if (!sealed || !/^[a-f0-9]{40}$/.test(input.base_sha) || checkReceiptProblem(got, { id, sha256: sealed.patch_sha256, baseSha: input.base_sha })) return no('check_receipt_absent');
+  const repo = input.github_repo.toLowerCase();
+  if (write) {
+    const [, , owner, name, , , ref, base] = write.fields ?? [], outgoing = write.binding?.outgoing;
+    if (write.repo?.toLowerCase() !== repo || owner + '/' + name !== repo || ref !== 'refs/heads/' + source.base_ref || base !== input.base_sha)
+      return no('destination_not_input');
+    // The commit that is sent holds exactly the tree that the owner's check ran on.
+    if (outgoing?.tree !== result.candidate.git_tree || outgoing.parent !== input.base_sha) return no('check_receipt_absent');
+  }
+  const barred = bar(input.github_repo, effect);
+  if (barred) return no(barred.code);
+  const work = workGrantProblem(got.publication_authority, input.github_repo);
+  if (work) return no(work);
+  return { proof: Object.freeze({ work: id, repo, source: input.base_sha, report: got.report.receipt_id,
+    relationship: got.publication_authority.relationship_id, execution: got.execution, delivery: source.delivery_adapter,
+    operation: declared, source_sha256: source.source_sha256, effect, bound_to_write: write !== null,
+    execution_qualified: true, delivery_qualified: true, publication_qualified: true }) };
+}

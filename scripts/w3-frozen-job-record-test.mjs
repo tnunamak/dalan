@@ -57,7 +57,7 @@ test('W3-09 without a plan, materialize still refuses check_receipt_absent and w
   const record = finished(store, job('intent_nocheck', { publication: 'draft' }, { base_ref: 'main' }));
   const grantFile = join(dir, 'materialize.json');
   installFixturePublisher(grantFile);
-  writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const patch = Buffer.from('diff --git a/a.txt b/a.txt\n');
   const got = { ...record, status: 'finished', publication_authority: { relationship_id: 'rel', ended: false, publish_grant: ['org:example-owner'] },
     report: { ...record.report, outcome: 'completed', created_at: '2026-12-14T10:00:00.000Z',
@@ -106,8 +106,8 @@ test('M-509 a job that must be published and names no target branch is refused a
     const id = 'target_missing_' + publication;
     assert.throws(() => submit(store, job(id, { publication })), error => {
       assert.equal(error.code, 'publication_binding_unavailable');
-      assert.equal(error.fix, 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json');
-      assert.deepEqual(reasonsFromError(error), [{ verdict: 'reject', code: 'publication_binding_unavailable', field: 'base_ref', message: error.message, fix: 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json' }]);
+      assert.equal(error.fix, 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input');
+      assert.deepEqual(reasonsFromError(error), [{ verdict: 'reject', code: 'publication_binding_unavailable', field: 'base_ref', message: error.message, fix: 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input' }]);
       return true;
     }, publication);
     assert.equal(store.hasAssignment(id), false, publication + ': no job was created');

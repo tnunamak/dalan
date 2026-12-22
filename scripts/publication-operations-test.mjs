@@ -76,7 +76,7 @@ function fixture(root) {
       console.log(['${REPO}',sha,name,'${REPO}','main','open','true'].join(' '));
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
-  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   installFixturePublisher(grantFile);
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   // The job names its base branch at submit (frozen as pr_base, M-048); `prBase: null` makes a job that names none.

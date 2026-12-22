@@ -60,6 +60,7 @@ import {isReleaseProbeRow} from './release-probe.mjs';
 import {migrateArtifactJournal} from './artifact-journal.mjs';
 import {migrateResultBindings} from './result-binding.mjs';
 import {migrateLocalAttachments} from './local-attachment-authority.mjs';
+import {issuePublicationProof} from './publication-proof.mjs';
 import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBoundary,hasLocalAttachment} from './local-attachment-result.mjs';
 import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
 import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,LOCAL_ATTACHMENT_ENVELOPE} from './local-attachment-result-route.mjs';
@@ -695,6 +696,8 @@ export class Store {
     this.readBaseAdvance=options.readBaseAdvance??(()=>undefined);
     // The owner's enrolled target branch (steward pr_base) for one repository, read at admission (M-509). undefined: none bound.
     this.readPrBase=options.readPrBase??(()=>undefined);
+    // Why this repository and effect cannot be published now, or null (publicationBar). undefined: this Store admits no publication.
+    this.publicationBar=options.publicationBar;
     this.onVerificationConfigWarning=options.onVerificationConfigWarning??(()=>{});
     this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
@@ -861,9 +864,15 @@ export class Store {
   // The W3 publication ledger: every call is one short transaction under the Store clock.
   get publication() {
     return this.publicationLedger??=createPublicationOperations({db:this.db,clock:()=>this.nowMs(),transaction:fn=>this.inTransaction(fn),readSealedPatch:id=>readPublicationSealedPatch(this.db,id),verifyOwner:(id,capability)=>this.owner(id,capability),
-      // W4 currently issues no independently qualified exact publication class. A request's owner token grants
-      // inspection and reconciliation, not publication class authority. Never accept a caller-supplied replacement.
-      writeRefusal:()=> 'w4_class_missing'});
+      // Amendment 15: the Store issues the proof itself, in the same transaction as the reserve or the check. A request's owner
+      // token grants inspection and reconciliation, not this proof. Never accept a caller-supplied replacement.
+      writeRefusal:write=>this.publicationProof(write.request_id,write.effect,write).code??null});
+  }
+  // May this job be published now, and with what proof? {proof} or {code}. A Store without the owner's rule never issues one.
+  publicationProof(id,effect,write=null) {
+    if(typeof this.publicationBar!=='function') return {code:'w4_class_missing'};
+    try { return this.inTransaction(()=>issuePublicationProof({db:this.db,got:this.get(id),effect,bar:this.publicationBar,write})); }
+    catch { return {code:'w4_class_missing'}; }
   }
   // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.
   get w2Effects() {
@@ -3080,9 +3089,9 @@ export class Store {
   publicationTarget(requestId) {
     return readFrozenPublication(this.db,requestId)?.base_ref??null;
   }
-  requirePublicationAdmission(payload) {
+  requirePublicationAdmission(payload,{continues=false}={}) {
     requirePublicationTarget(payload,{ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
-    requirePublicationRoute(payload);
+    requirePublicationRoute(payload,this.publicationBar,{continues});
   }
   verificationRequirements(payload,execution,{warn=true}={}) {
     // M-509: a job that must be published and has no selected target is refused here, at admission and in its preview alike.
@@ -3143,7 +3152,8 @@ export class Store {
     // A retry under an existing request_id returned above and keeps its admitted consumer.
     if((consumer==null||consumer===UNNAMED_LEGACY)&&w1LegacyAdmissionClosed(this.w1Release)) throw consumerRequiredError();
     admitInputKinds(payload); // W4: only typed inputs; an exact retry returned above (w4-route.mjs)
-    if(acceptedFrozenRequirements!==undefined) this.requirePublicationAdmission(payload); // Precomputed verification must not skip admission.
+    const continues=!!(follows||revises||supersedes);
+    if(continues||acceptedFrozenRequirements!==undefined) this.requirePublicationAdmission(payload,{continues}); // Precomputed verification must not skip admission.
     identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
     if(inheritedOwnerHash) {

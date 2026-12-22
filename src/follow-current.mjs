@@ -60,6 +60,14 @@ export function followTarget({ ownBin, env = process.env, argv = [], readHome = 
   return target !== own ? target : null;
 }
 
+// The CLI script that a long-lived program runs: its own package's, or the service's `current` one when an update has removed that package.
+// An agent session can stay open over several updates, and the updater keeps only the last versions.
+export function programFile(ownBin, { env = process.env, readHome = readDefaultHome } = {}) {
+  if (fs.existsSync(ownBin)) return ownBin;
+  const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readHome(env);
+  return (home && real(path.join(home, 'current', 'bin', 'dalan.mjs'))) || ownBin;
+}
+
 // Runs the other package with the same arguments and exits with its status. Never returns.
 export function handOver(target, { argv = process.argv.slice(2), env = process.env } = {}) {
   const child = spawn(process.execPath, [target, ...argv], { stdio: 'inherit', env: { ...env, DALAN_FOLLOWED: '1' } });

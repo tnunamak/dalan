@@ -96,7 +96,7 @@ test('local preparation refuses checked-tree disagreement, unsupported entries, 
         "if(a[0]==='auth')process.exit(0);process.exit(1);",{mode:0o700});
       const grantFile=path.join(tools,'materialize.json');
       installFixturePublisher(grantFile);
-      writeFileSync(grantFile,JSON.stringify({mode:'standing',grant:['repo:'+repo],policy_revision:'fixture'}),{mode:0o600});
+      writeFileSync(grantFile,JSON.stringify({mode:'standing',grant:['repo:'+repo],policy_revision:'fixture', audience: 'public'}),{mode:0o600});
       const sealed=[];
       const run=(diff,tree)=>{
         const row=bindCheckReceipts({request_id:id,status:'finished',publication_authority:{relationship_id:'fixture',ended:false,publish_grant:['repo:'+repo]},

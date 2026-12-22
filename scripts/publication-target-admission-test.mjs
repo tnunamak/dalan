@@ -17,7 +17,7 @@ import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publi
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-publication-target-'));
 const fixture = path.join(home, 'repo');
-const FIX = 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json';
+const FIX = 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input';
 const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', CLAUDE_CODE_SESSION_ID: '',
   CODEX_THREAD_ID: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
   DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, DALAN_CONSUMER: 'owner-digest', DALAN_TEST_NO_GITHUB: '1' };
@@ -108,7 +108,7 @@ try {
       assert.equal(recentRow(plain.request_id).target_branch, null);
     }
 
-    // MCP dalan_submit goes through the same admission, with distinct typed target and route refusals.
+    // MCP dalan_submit goes through the same admission, with a typed target refusal; a draft that is not possible becomes a patch.
     for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
     Object.assign(process.env, env);
     const { callTool } = await import('../src/mcp-stdio.mjs');
@@ -121,11 +121,10 @@ try {
     assert.ok(JSON.stringify(mcpRefused.structuredContent).includes(FIX));
     assert.equal(stored(mcpMissing), false, 'MCP: no job was created');
     const mcpNamed = `req_${randomUUID()}`;
-    const mcpRouteRefused = await callTool('dalan_submit', { ...mcpJob(mcpNamed), base_ref:'main' });
-    assert.equal(mcpRouteRefused.isError,true,JSON.stringify(mcpRouteRefused.structuredContent));
-    assert.match(JSON.stringify(mcpRouteRefused.structuredContent),/publication_route_unqualified/);
-    assert.match(JSON.stringify(mcpRouteRefused.structuredContent),/patch_only/);
-    assert.equal(stored(mcpNamed),false);
+    const mcpPatch = await callTool('dalan_submit', { ...mcpJob(mcpNamed), base_ref:'main' });
+    assert.ok(!mcpPatch.isError,JSON.stringify(mcpPatch.structuredContent));
+    assert.deepEqual([mcpPatch.structuredContent.publication.asked,mcpPatch.structuredContent.publication.given],['draft','patch_only']);
+    assert.equal(stored(mcpNamed),true,'MCP: a draft that is not possible is accepted as a patch');
 
     // ACP's default build is patch-only regardless of the session branch.
     const { prepareAssignmentWithContext } = await import('../src/acp-bridge.mjs');

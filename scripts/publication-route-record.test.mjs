@@ -60,7 +60,7 @@ before(() => {
       const sha=spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+name],{encoding:'utf8'}).stdout.trim();
       console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
     } else process.exit(1);`);
-  fs.writeFileSync(grantFile, JSON.stringify({policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner']}), {mode: 0o600});
+  fs.writeFileSync(grantFile, JSON.stringify({policy_revision: 'fixture-1', audience: 'public', mode: 'standing', draft: true, grant: ['org:example-owner']}), {mode: 0o600});
   installFixturePublisher(grantFile);
 });
 after(() => fs.rmSync(root, {recursive: true, force: true}));

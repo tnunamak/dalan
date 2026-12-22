@@ -140,7 +140,7 @@ test('expiry before accept refuses a new accept; revocation before finish leaves
 
 test('a bound job is refused publication even with a standing grant and --approve; a published-only job is not', async t=>{
   const f=fixture(t), h=harness(t,f);h.finish();
-  const grantFile=path.join(f.root,'materialize.json');fs.writeFileSync(grantFile,JSON.stringify({policy_revision: 'fixture-1', mode: 'standing',grant:['repo:fixture/repo']}),{mode:0o600});
+  const grantFile=path.join(f.root,'materialize.json');fs.writeFileSync(grantFile,JSON.stringify({policy_revision: 'fixture-1', audience: 'public', mode: 'standing',grant:['repo:fixture/repo']}),{mode:0o600});
   const got=(id,extra)=>({request_id:id,status:'finished',assignment:{inputs:[{github_repo:'fixture/repo',base_sha:f.base}],execution_scope:'implementation'},
     report:{outcome:'completed',workspace_evidence:{base_sha:f.base,patch_artifact:{artifact_id:'art_worker_delta',size:f.delta.length,sha256:sha(f.delta)},...extra}},
     publication_authority:h.s.publicationAuthority(id)});

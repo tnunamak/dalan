@@ -145,7 +145,7 @@ A command tool (the owner's or the submitter's file; same shape for both, and th
     "environment": "conformance-live",
     "checkouts": { "kit": {"repo": "vana-com/personal-server-ts", "sha_param": "kit_sha"},
                    "suite": {"repo": "vana-com/pdpp", "claim_or_sha": {"mode_param": "suite_source", "sha_param": "suite_sha"}} },
-    "argv": ["/home/tnunamak/.local/state/pdpp-conformance/offload/bin/rcheck",
+    "argv": ["/home/you/.local/state/pdpp-conformance/offload/bin/rcheck",
              {"checkout": "kit"}, {"checkout": "suite"}, "--cases", "7.21-21b", "--out", {"out": true}],
     "resources": ["pco-hosts"], "wall_ms": 7200000, "requireIdempotencyKey": true }
 }
@@ -182,7 +182,7 @@ Number of bridge approvals during this: none.
 1. Dot is `trusted`. The job asked for a code change in `vana-com/pdpp`.
 2. Dot calls `run_exec {argv: ["pnpm", "-r", "test"], source: {claim: ...}, environment: "default"}`. The bridge commits the claimed workspace to a throwaway branch, starts the unit with 8 GiB, 4 h, network on, and returns a run id.
 3. Dot follows output with `run_follow`, sees a failing test, fixes it with `apply_patch`, and starts `run_exec` again. Each run is separate and keeps its own log.
-4. It can also call `run_exec {argv: ["ssh","-F","/home/tnunamak/.local/state/pdpp-conformance/offload/ssh_config","pco1","tail -n 100 /var/log/..."]}` to inspect a test VM. No definition was written for it.
+4. It can also call `run_exec {argv: ["ssh","-F","/home/you/.local/state/pdpp-conformance/offload/ssh_config","test-vm","tail -n 100 /var/log/..."]}` to inspect a test VM. No definition was written for it.
 
 ## 9. Decisions, prior art and falsifiers
 

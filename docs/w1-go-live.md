@@ -20,7 +20,7 @@ of that commit, run `DALAN_W1_LIVE=1 npm test -- --full` in the release-test env
 with `DALAN_W1_LIVE=1`, and the full-suite outcome in the release evidence. A green default Tests run or a passing
 subset does not satisfy this precondition: the default run does not turn on the W1-only fixture branches.
 
-Precondition: check the live `limits.json` (under `/home/tnunamak/.local/share/dalan-one/.config/dalan/`) for
+Precondition: check the live `limits.json` (under `/home/you/.local/share/dalan-one/.config/dalan/`) for
 `worker_max_claims`. W1's pool cap K for each worker is its `worker_max_claims` entry. Without one, K is
 `max_claimed_outer_assignments` on a bridge with workers.json, and 8 on a legacy bridge without workers.json
 (`Store.workerClaimLimit`, src/store.mjs; the 8 is deliberate). On 12-14 the live file set no `worker_max_claims` and
@@ -35,7 +35,7 @@ off, a contract-v1 submit with no consumer is refused, and a queued job or pull 
 (`legacy_admission_closed`). Such orders are not chosen as a pull domain's head, so they never hold back named orders.
 Turn it on and write the route widths in the same step, so no poll runs with W1 on
 and the widths unset: with W1 on, a worker with no route-width record runs at width 1, so do steps 0 to 3 right after the
-restart into the new build. Run the dalan commands from `/home/tnunamak/.local/share/dalan-one` (a script
+restart into the new build. Run the dalan commands from `/home/you/.local/share/dalan-one` (a script
 file under ~/.tmp sets HOME there).
 
 0. Add `Environment=DALAN_W1_LIVE=1` to the bridge service's drop-in (the `dalan-<id>.service` unit, today `dalan-8c1e92d4d7.service`; for example

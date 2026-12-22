@@ -17,10 +17,12 @@ import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { hasDraftDispatchEvidence, hasLegacyTerminalDraftHistory, publicationOperationId } from './publication-operations.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
-import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, bindingMismatch, buildPublicationBinding, grantRevision, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, plainBranchName as validPrBase } from './publication-binding.mjs';
+import { publicationRouteReceipt } from '../qualification/publication-routes.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, bindingMismatch, buildPublicationBinding, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, plainBranchName as validPrBase } from './publication-binding.mjs';
 import { checkReceiptProblem } from './owner-check-receipt.mjs';
-export { checkReceiptProblem, BASE_ADVANCE, validPrBase };
+import { addsLocalIdentity, publicTitle } from './public-text.mjs';
+import { DRAFT_ROUTE, REFUSED_BEFORE_WRITE, draftRouteQualified, grantCovers, grantError, materializeRepo, publicationBar, readMaterializeGrant, refusedBeforeWrite } from './publication-permission.mjs';
+export { checkReceiptProblem, BASE_ADVANCE, validPrBase, DRAFT_ROUTE, REFUSED_BEFORE_WRITE, draftRouteQualified, publicationBar, readMaterializeGrant };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
 export function publicationVerificationLine(verification) {
@@ -37,14 +39,6 @@ export function publicationVerificationLine(verification) {
 export const movedBaseLine = moved => 'Base advanced since verification: this is the original verified commit, made on `' + moved.original_base.slice(0, 12)
   + '`; `' + moved.branch + '` was at `' + moved.observed_tip.slice(0, 12) + '`, ' + moved.commits_behind + ' commit' + (moved.commits_behind === 1 ? '' : 's')
   + ' later, when it was published. It was not rebased, and nothing checked it against the current base.';
-// A draft pull request needs a qualified, fenced route (v3:447, v3:476). Amendment to v3:476 (Lead, 12-14): on a one-owner host the
-// GitHub route is qualified and fenced when takeover is disabled: one owner service, one gh login. Dalan has no second publisher
-// service and no publisher takeover, so a github.com repository qualifies here; the publish itself then refuses a draft when gh holds
-// anything other than one positively identified github.com login. Other
-// routes stay unqualified and an optional draft falls back to branch only.
-export const DRAFT_ROUTE = 'github_one_owner_one_login';
-// The route record (qualification/publication-routes/github-create-once.json) decides: a draft needs a fenced route.
-export const draftRouteQualified = (repo, {recordFile} = {}) => typeof repo === 'string' && materializeRepo.test(repo) && publicationRouteQualified(repo, {recordFile}).fenced === true;
 export function ghLoginCount(text) {
   const lines = String(text ?? '').split(/\r?\n/).filter(line => /Logged in to github\.com\b/.test(line));
   const account = /^\s*(?:[✓✔]\s+)?Logged in to github\.com (?:account|as) [A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?: \([^)\r\n]+\))?\s*$/;
@@ -56,57 +50,12 @@ const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((en
 
 const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
 const MAX_PUBLICATION_GENERATION_SCAN = 1024;
-const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
-const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
-const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
-// Every refusal before a publication write carries the same three facts (v3:491): its cause, that nothing was written, and that
-// the sealed patch is still there to apply by hand.
-export const REFUSED_BEFORE_WRITE = 'refused_before_write';
-const refusedBeforeWrite = (error, refusal) => Object.assign(error, { outcome: REFUSED_BEFORE_WRITE, refusal, patch_available: true });
-const grantError = (local_code, message) => refusedBeforeWrite(Object.assign(new Error(local_code + ': ' + message), {local_code}), local_code);
-
-export function readMaterializeGrant(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw grantError('materialize_grant_unsafe', 'cannot safely open the owner grant file');
-  }
-  try {
-    const state = fs.fstatSync(fd);
-    if (!state.isFile() || typeof process.getuid !== 'function' || state.uid !== process.getuid() || (state.mode & 0o7777) !== 0o600) {
-      throw grantError('materialize_grant_unsafe', 'the owner grant must be a regular owner-owned mode 0600 file');
-    }
-    let parsed;
-    try {
-      if (state.size > 16 * 1024) throw new Error('too large');
-      parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
-    } catch {
-      throw grantError('materialize_grant_invalid', 'expected a small JSON grant document');
-    }
-    // An absent draft field is false: the grant allows the branch only until the owner says draft: true.
-    if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).some(key => !['mode', 'grant', 'draft', 'policy_revision'].includes(key)) ||
-        !('mode' in parsed) || !('grant' in parsed) || ('draft' in parsed && typeof parsed.draft !== 'boolean') ||
-        !['standing', 'per_pr'].includes(parsed.mode) || !Array.isArray(parsed.grant) ||
-        !parsed.grant.every(entry => typeof entry === 'string' && materializeEntry.test(entry))) {
-      throw grantError('materialize_grant_invalid', 'expected mode standing or per_pr, exact org: or repo: entries, a policy_revision and an optional draft true or false');
-    }
-    // W3-06, W3-22: every grant carries the owner's policy revision (v3:447). It is also the third key every valid grant has, which a
-    // release before 0.9.83 (it accepts exactly two keys) refuses, so an old process can never read this file as permission to push.
-    if (!('policy_revision' in parsed) || typeof parsed.policy_revision !== 'string' || !POLICY_REVISION_ID.test(parsed.policy_revision)) {
-      throw grantError('materialize_grant_invalid', 'the grant needs a "policy_revision": a short id you choose for this reviewed policy, such as "2026-12-15-1" (letters, digits, . _ -, at most 64); change it whenever you change the grant');
-    }
-    return { ...parsed, revision: grantRevision(parsed) };
-  } finally { fs.closeSync(fd); }
-}
 
 export function materializeDecision(grant, repo, requestId, authority, routeQualified = draftRouteQualified) {
   if (typeof repo !== 'string' || !materializeRepo.test(repo) || !/^[-\w]{8,128}$/.test(requestId)) {
     throw grantError('materialize_result_invalid', 'expected one exact repository and a valid request ID');
   }
-  const [org] = repo.toLowerCase().split('/');
-  const ownerPolicyCoversRepo = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
+  const ownerPolicyCoversRepo = grantCovers(grant, repo);
   // Both the owner's publication policy and the work's publication grant must cover the repository.
   const workProblem = workGrantProblem(authority, repo);
   const eligible = ownerPolicyCoversRepo && !workProblem;
@@ -124,12 +73,19 @@ export function materializeDecision(grant, repo, requestId, authority, routeQual
 // What each closed reason code of a refused decision means and what to do. Wording follows docs/features/publish-pr.md.
 const reasonHelp = {
   per_pr_approval_required: ['this job needs your approval to publish', id => 'if you approve this patch, run: dalan materialize ' + id + ' --dir DIR --approve'],
-  no_standing_grant: ['the owner policy is absent or does not cover this repository', () => 'add {"mode":"per_pr","grant":["repo:OWNER/REPO"],"policy_revision":"2026-12-15-1"} to materialize.json in the bridge config folder (a regular file you own, mode 0600)'],
+  no_standing_grant: ['the owner policy is absent or does not cover this repository', () => 'add {"mode":"standing","grant":["repo:OWNER/REPO"],"audience":"public","policy_revision":"2026-12-15-1"} to materialize.json in the bridge config folder (a regular file you own, mode 0600)'],
+  per_pr_unproved: ['the owner policy asks for approval of each publication (mode per_pr), and this version of Dalan cannot prove such an approval, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; or the owner sets mode standing in materialize.json'],
+  permission_audience_unstated: ['the owner policy does not say that it is for a public repository, so nothing was pushed', id => 'the owner adds "audience": "public" to materialize.json; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  draft_not_allowed: ['the owner policy does not allow draft pull requests, so nothing was pushed', id => 'the owner adds "draft": true to materialize.json; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  result_not_current: ['this result was cancelled, replaced or corrected later, or it is not a completed result, so nothing was pushed', id => 'read the job with dalan get ' + id + ' and publish the job that replaced it, or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  destination_not_input: ['the destination is not the repository, branch and commit that this job worked on, so nothing was pushed', id => 'publish to the repository and base branch that the job names, or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  content_origin_not_public: ['the job received content other than one GitHub repository (an attached file, a local snapshot, an inline diff or the result of an earlier job), which may be private, so nothing was pushed', id => 'review the patch, then apply it yourself with dalan apply ' + id + ' --dir DIR'],
   no_work_grant: ['the job has no active relationship grant covering this repository', () => 'run dalan relationships list, and grant publication on the relationship only if you mean to'],
   relationship_ended: ['the relationship attached to this job ended', id => 'a new connection does not restore publication for this result; apply it yourself with dalan apply ' + id + ' --dir DIR'],
   attachment_standing_publication_forbidden: ['this job came through an attachment, which cannot publish on a standing grant', id => 'review it, then run dalan materialize ' + id + ' --dir DIR --approve, or apply it with dalan apply ' + id + ' --dir DIR'],
   attachment_lineage_unverified: ['the attachment this job came through could not be verified', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   patch_outside_scope: ['the patch changes files outside what the job was allowed to change, so it is kept and not pushed', id => 'review it and apply it with dalan apply ' + id + ' --dir DIR'],
+  private_content: ['a line or file name that the patch adds holds the home folder or the name of this computer, so nothing was pushed', id => 'take it out: apply the patch yourself with dalan apply ' + id + ' --dir DIR, or send the work back with that request'],
   report_not_completed: ['the worker did not report a completed result', id => 'read the result with dalan result ' + id],
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
@@ -150,7 +106,7 @@ const reasonHelp = {
   visibility_changed: ['the repository changed between public and private while Dalan was publishing, so the next write was not made', id => 'check who can see the repository now; if you still mean to publish, run dalan materialize ' + id + ' --dir DIR again'],
   publisher_identity_mismatch: ['the login the publisher folder is signed in as is not the account named in publisher.json, so nothing was pushed', id => 'sign the publisher folder in as the account publisher.json names, or correct publisher.json; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   ledger_missing: ['no publication record is available, so nothing was pushed (the record is mandatory before any write)', id => 'publish through dalan materialize ' + id + ' --dir DIR on a running bridge, or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
-  publication_binding_unavailable: ['no base branch is named for this job, and Dalan never targets the repository\'s default branch on its own, so nothing was pushed', id => 'CLI override: dalan materialize ' + id + ' --dir DIR --base BRANCH; dalan_publish (MCP) has no base option and uses the base_ref frozen at submit; for a steward run the owner sets pr_base in steward.json; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  publication_binding_unavailable: ['no base branch is named for this job, and Dalan never targets the repository\'s default branch on its own, so nothing was pushed', id => 'send the work again with its target branch (CLI: dalan submit --base BRANCH; MCP: base_ref on the repository input), or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   earlier_publication_differs: ['an earlier publication of this job holds another commit on the same base, so no second branch was started and nothing was pushed', id => 'to publish a separate branch anyway, run dalan materialize ' + id + ' --dir DIR --new-operation; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   earlier_publication_unresolved: ['an earlier publication of this job is still running, ended without a confirmed result, or ended in a conflict, so a later selection was not started and nothing was pushed', id => 'read it with dalan publication show ' + id + '~N (N is the generation the refusal names); settle an unconfirmed one with dalan publication resolve ' + id + '~N accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT; then run dalan materialize ' + id + ' --dir DIR --new-operation for a separate branch'],
   earlier_publication_scan_exceeded: ['this job already has more earlier publication generations than one materialize run may scan, so the next free generation was not looked for and nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
@@ -254,8 +210,8 @@ function publicationBudget(timeoutMs) {
 // run id, exit code), and the report names the sealed candidate (patch sha256, base, Git tree). Publication needs, for every check the
 // frozen plan names (and every frozen acceptance check), a receipt that is exactly this job's, this report's, this artifact's, this
 // base's and this candidate tree's, under the frozen plan id and version, from a run that passed. Anything else is not a receipt.
-// This build has no authenticated issuer for exact W4 execution, delivery and publication authority. Neither matching
-// repo names, an owner publication setting, a requester flag nor a worker report is that evidence. Keep the sealed patch.
+// The proof comes from the bridge's Store (Amendment 15, publication-proof.mjs) and is asked again before every write. Matching repo
+// names, an owner publication setting, a requester flag or a worker report is not that proof. Without it the sealed patch is kept.
 export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
   const refuse={refusal:'w4_class_missing'};
   if(typeof verify!=='function'||!Array.isArray(destinations)||!destinations.length||
@@ -272,6 +228,8 @@ export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
     operation,source_sha256:binding.source_sha256};
   let proof;
   try { proof=verify(Object.freeze({...expected})); } catch { return refuse; }
+  // The issuer's own reason, when it gave one that Dalan can explain.
+  if(typeof proof?.refusal==='string'&&Object.hasOwn(reasonHelp,proof.refusal)) return {refusal:proof.refusal};
   if(!proof||proof.execution_qualified!==true||proof.delivery_qualified!==true||proof.publication_qualified!==true||
     Object.keys(expected).some(k=>proof[k]!==expected[k]))return refuse;
   return {label:'exact W4 class verified'};
@@ -380,13 +338,12 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     if(admission.refusal)return refused(result,decision,admission.refusal);
     result.disclosure=admission.label;
   }
-  // The publication route must be qualified (v3:445, v3:503): an unqualified route writes nothing, not even a branch.
-  if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
+  // The rule that admitted the job, read again now (v3:445, v3:503): an unqualified route writes nothing, not even a branch.
+  const barFor=current=>publicationBar({grant:current,repo,effect:requireDraft&&!branchOnly?'draft':'branch',recordFile:routeRecordFile,fenced:draftRoute});
+  const barred=couldWrite?barFor(grant):null;
+  if(['no_standing_grant','route_unqualified','permission_audience_unstated'].includes(barred?.code)) return refused(result,decision,barred.code);
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
-  if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
-    if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
-    throw grantError('draft_not_allowed','this request needs a draft pull request, and the owner grant does not allow one (add "draft": true to materialize.json, or publish the branch only)');
-  }
+  if(barred && (decision.push || decision.needs_approval && approve)) throw grantError(barred.code,barred.message);
   // W3-31 (v3 Amendment 8): the ledger is mandatory. A write without one refuses here, before any temp file, push or pull request.
   if(!ledger && !dryRun && (decision.push || decision.needs_approval && approve)) return refused(result,decision,'ledger_missing');
   if(art.size>MAX_MATERIALIZE_PATCH_BYTES) throw new Error(`materialize patch exceeds the ${MAX_MATERIALIZE_PATCH_BYTES} byte limit`);
@@ -402,6 +359,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
     const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
     if(outside.length) return refused(result,decision,'patch_outside_scope',{outside_scope:outside});
+    if(couldWrite && addsLocalIdentity(body.toString('utf8'),result.files)) return refused(result,decision,'private_content');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // Custody is for the actual, already-approved publication only. Preview
       // and approval-required results never open the dedicated credential.
@@ -413,7 +371,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       if(!publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
 
       // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.
-      const title=String(got.assignment?.title ?? '').split(/\r?\n/,1)[0].trim().slice(0,120) || 'Dalan patch '+id;
+      const title=publicTitle(got.assignment?.title,id);
       const introduction='The requester can review the changes a worker made and decide whether to merge them.';
       const unverified='Dalan has not verified this change on this head; merge only after the repository\'s own required checks pass on this exact head.';
       // Only these facts, each one a value Dalan holds itself: ids, digests, commits and the verification state.
@@ -449,10 +407,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
              (standingOnly && !completed(current))) {
             throw publicationError('selection','materialize result changed before publication; '+after);
           }
-          if(w4DisclosureGate(current,{inputRepo:repo,destinations:[repo],verify:verifyW4}).refusal) {
-            const refusal=Object.assign(publicationError('authority','w4_class_missing: publication authority is no longer verified; '+after),
-              {local_code:'w4_class_missing'});
-            throw phase==='pr'?refusal:refusedBeforeWrite(refusal,'w4_class_missing');
+          const unproved=w4DisclosureGate(current,{inputRepo:repo,destinations:[repo],verify:verifyW4}).refusal;
+          if(unproved) {
+            const refusal=Object.assign(publicationError('authority',unproved+': publication authority is no longer verified; '+after),
+              {local_code:unproved});
+            throw phase==='pr'?refusal:refusedBeforeWrite(refusal,unproved);
           }
           if(checkReceiptProblem(current,{id,sha256:art.sha256,baseSha:base_sha})) {
             throw publicationError('selection','materialize check receipt changed before publication; '+after);
@@ -461,17 +420,17 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
           if(currentlyWritable && result.files.some(file=>!currentlyWritable(file,patchEditedFiles(body.toString('utf8'))))) {
             throw publicationError('selection','materialize scope changed before publication; '+after);
           }
+          const currentGrant=readMaterializeGrant(grantFile);
           const nowRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
-          if(!publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified||nowRoute.state!==startRoute.state||nowRoute.receipt_id!==startRoute.receipt_id) {
+          if(barFor(currentGrant)?.code==='route_unqualified'||nowRoute.state!==startRoute.state||nowRoute.receipt_id!==startRoute.receipt_id) {
             const stopped=publicationError('authority','route_unqualified: the publication route is no longer the qualified one it started on; '+after);
             throw phase==='pr'?stopped:refusedBeforeWrite(stopped,'route_unqualified');
           }
-          const currentGrant=readMaterializeGrant(grantFile);
           const currentDecision=materializeDecision(currentGrant,repo,id,current.publication_authority,draftRoute);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
             throw publicationError('authority','materialize authority changed before publication ('+currentDecision.reason+(currentDecision.reason==='relationship_ended'?': '+adviceFor('relationship_ended').fix:'')+'); '+after);
           }
-          if(decision.draft_pr && !currentDecision.draft_pr) {
+          if(decision.draft_pr && !currentDecision.draft_pr || barFor(currentGrant)) {
             throw publicationError('authority','materialize draft permission changed before publication; '+after);
           }
           // W3-06: the grant is the reviewed policy revision recorded at reserve. Any other revision, even one that still allows this, stops here.
