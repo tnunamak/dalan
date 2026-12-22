@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Execution capability: the per-job `execution` field (none|worker|host), its defaults, retry conflicts, executor-aware admission,
 // required_capabilities, and the worker_attested label. Drives the real server over the admin socket.
+import { startAdapter } from './acp-client.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -12,9 +13,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseWorkers } from '../src/workers.mjs';
 import { admitHostExecution, admissionExecution, mayObserveImplicitHost, hostBackend, hostReadiness } from '../src/execution.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { childOutput, directoryChanges, until } from '../src/test-support/until.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 // `dalan doctor` words the darwin case for the operator ("unavailable on macOS; ..."); the admission and
 // hostReadiness() paths keep the "no host executor on darwin" wording. Each assertion uses its own pattern.
 const unavailableReason = process.platform === 'linux' ? /resource_limits_unavailable/ : /unavailable on macOS: host checks are not available; jobs can still be delegated with --execution none \(no host checks\)/;
@@ -97,7 +98,8 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
   const serviceExit = new Promise(resolve => service.once('exit', resolve));
   let ready = false, stderr = ''; service.stdout.on('data', b => { if (String(b).includes('MCP listening')) ready = true; }); service.stderr.on('data', b => stderr += b);
   try {
-    for (let i = 0; i < 200 && !ready; i++) await sleep(25);
+    // Up to 30 s for a busy machine; it continues the moment the server listens or ends.
+    await until(() => ready || service.exitCode !== null, childOutput(service), { timeoutMs: 30_000, label: 'the fixture server listens' });
     assert(ready, stderr);
     const admin = (route, body) => new Promise((resolve, reject) => { const req = http.request({ socketPath: path.join(home, '.local/share/dot-bridge/admin.sock'), path: route, method: 'POST', headers: { 'content-type': 'application/json' } }, res => { let b = ''; res.on('data', s => b += s); res.on('end', () => resolve({ code: res.statusCode, body: JSON.parse(b) })); }); req.on('error', reject); req.end(JSON.stringify(withConsumer(route,body))); });
     const db = () => new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db'));
@@ -107,6 +109,26 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
     await fn({ submit, task, row, admin, home });
   } finally { if (service.exitCode === null) service.kill('SIGTERM'); await serviceExit; fs.rmSync(home, { recursive: true, force: true }); }
 }
+
+// The caller's own session must not decide where a fixture job's result goes.
+const requesterEnv = home => { const env = { ...process.env, HOME: home, DALAN_HOME: home }; for (const name of ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) delete env[name]; return env; };
+
+// Call one requester tool in a real `dalan mcp` process, the program that every agent plugin starts, and return its answer.
+async function agentTool(home, name, args) {
+  const child = spawn(process.execPath, ['bin/dalan.mjs', 'mcp'], { cwd: repo, env: requesterEnv(home), stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '', err = ''; child.stderr.on('data', b => err += b);
+  const answer = new Promise((resolve, reject) => {
+    child.stdout.on('data', b => { out += b; for (const line of out.split('\n').slice(0, -1)) { const m = JSON.parse(line); if (m.id === 2) { if (m.result.isError) console.error(name, JSON.stringify(m.result.structuredContent)); resolve(m.result.structuredContent); } } });
+    child.once('exit', () => reject(new Error(`dalan mcp ended: ${err}`)));
+  });
+  const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+  send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } });
+  send({ method: 'notifications/initialized' });
+  send({ id: 2, method: 'tools/call', params: { name, arguments: args } });
+  try { return await answer; } finally { child.kill('SIGTERM'); }
+}
+
+const handOver = (home, args) => agentTool(home, 'dalan_work_offer', { return_to: 'none', ...args });
 
 // Legacy profile (no workers.json): host is the default, exactly as before this slice.
 await withServer({ port: 0 }, async ({ submit, task, row, admin, home }) => {
@@ -172,7 +194,7 @@ await withServer({ port: 0, workersFile: { workers: dotWorker, default_execution
 
 // The real ordinary submit route sees owner policy and pinned prerequisites; no check is launched by this test.
 if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/systemd-run','/usr/bin/python3','/sys/fs/cgroup/cgroup.controllers'].every(p=>fs.existsSync(p))) {
-  await withServer({port:0,workersFile:{workers:dotWorker},hostFixture:true},async({submit,task,row,home})=>{
+  await withServer({port:0,workersFile:{workers:{dot:{...dotWorker.dot,auto_implementation:true}}},hostFixture:true},async({submit,task,row,home})=>{
     const job=task({scope_paths:['.']});
     const got=await submit(job);
     assert.equal(got.code,200,JSON.stringify(got));assert.equal(row(job.request_id).execution,'host');
@@ -194,9 +216,74 @@ if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/syste
       const seen=body.check_readiness?.host_check_observation;
       if(seen)assert.equal(seen.execution,'host',JSON.stringify(body.check_readiness));
     }
+    // The same through the tool that a coding agent uses to hand work over, as its own process speaks it.
+    // Once with the worker named, and once as a plain request, where Dalan picks the worker.
+    for(const args of [{worker:'dot',assignment:task({scope_paths:['.']})},{assignment:task({scope_paths:['.']})}]) {
+      const offered=await handOver(home,args);
+      assert.equal(offered.execution,'host',JSON.stringify(offered));assert.equal(row(offered.request_id).execution,'host');
+      const again=await handOver(home,args);
+      assert.equal(again.request_id,offered.request_id);assert.equal(again.execution,'host','the same hand-over sent again gives the same job');
+    }
+    // Every other way to hand a code change over. Each row returns the ID of the job that it made.
+    // Codex, Cursor, the `dalan` subagent and the other agent plugins start the same `dalan mcp` program and use these tools.
+    // Left out on purpose: routing policies (they refuse host checks), requests from other bridges and `dalan try` (text only),
+    // and the steward (it always names the execution).
+    const change=(extra={})=>task({scope_paths:['.'],...extra});
+    const cli=(...args)=>new Promise((resolve,reject)=>{
+      const child=spawn(process.execPath,['bin/dalan.mjs',...args,'--json'],{cwd:repo,env:requesterEnv(home),stdio:['ignore','pipe','pipe']});
+      let out='',err='';child.stdout.on('data',b=>out+=b);child.stderr.on('data',b=>err+=b);
+      child.once('exit',code=>code===0?resolve(JSON.parse(out)):reject(new Error(`dalan ${args[0]}: ${err}${out}`)));
+    });
+    const file=assignment=>{const to=path.join(home,`${assignment.request_id}.json`);fs.writeFileSync(to,JSON.stringify(assignment));return to;};
+    const stored=async(id,label)=>{
+      await until(()=>row(id),directoryChanges(path.join(home,'.local/share/dot-bridge')),{timeoutMs:15_000,label:`${label}: job ${id}`});
+      return id;
+    };
+    const markFinished=id=>{
+      const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'));
+      try{db.exec('PRAGMA busy_timeout=5000');assert.equal(db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id).changes,1);}finally{db.close();}
+    };
+    const ways={
+      'dalan submit':async()=>(await cli('submit','--file',file(change()),'--worker','dot','--deliver','none','--consumer','owner-digest')).request_id,
+      'dalan submit --after, released later':async()=>{
+        const first=(await cli('submit','--file',file(change()),'--worker','dot','--deliver','none','--consumer','owner-digest')).request_id, later=change();
+        await cli('submit','--file',file(later),'--worker','dot','--deliver','none','--consumer','owner-digest','--after',first,'--on-failure','run');
+        assert.equal(row(later.request_id),undefined,'the job waits for the one before it');
+        markFinished(first);
+        return stored(later.request_id,'held job');
+      },
+      'dalan_submit':async()=>(await agentTool(home,'dalan_submit',{return_to:'none',consumer:'owner-digest',worker:'dot',assignment:change()})).request_id,
+      'dalan_work_correct':async()=>{
+        const first=await handOver(home,{worker:'dot',assignment:change()});
+        return (await agentTool(home,'dalan_work_correct',{subagent_id:first.subagent_id,prior_request_id:first.request_id,assignment:change()})).request_id;
+      },
+      'dalan_work_follow':async()=>{
+        const first=await handOver(home,{worker:'dot',assignment:change()});
+        markFinished(first.request_id);
+        return (await agentTool(home,'dalan_work_follow',{return_to:'none',subagent_id:first.subagent_id,prior_request_id:first.request_id,assignment:change()})).request_id;
+      },
+      'a T3 child task (editor adapter)':async()=>{
+        const checkout=path.join(home,'checkout'),git=(...args)=>{const r=spawnSync('git',args,{encoding:'utf8',env:{...process.env,HOME:home}});assert.equal(r.status,0,r.stderr);};
+        git('clone','-q',path.join(home,'fixture'),checkout);git('-C',checkout,'remote','set-url','origin','https://github.com/test/fixture.git');
+        fs.writeFileSync(path.join(home,'.config/dot-bridge/producer.json'),JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}));
+        const adapter=startAdapter({HOME:home,DALAN_HOME:home,DOT_ACP_WORKER:'dot',DOT_ACP_BUILD_OWNERS:'test'},checkout);
+        try {
+          await adapter.init();const session=(await adapter.newSession(checkout)).sessionId;
+          const turn=adapter.prompt(session,'[dot-decision:dec_default_test_1]\n[dot-build] src/a.js\nIn src/a.js, change 1 to 2.');
+          return await Promise.race([stored('dec_default_test_1','adapter build'),turn.then(r=>{throw new Error(JSON.stringify(r));})]);
+        } finally {adapter.child.kill('SIGTERM');await adapter.exited;}
+      },
+    };
+    // One at a time: the bridge refuses a job while it fetches the same repository for another.
+    for(const [way,send] of Object.entries(ways)) {
+      const id=await send();assert.ok(id&&row(id),`${way}: no job was made`);
+      assert.equal(row(id).execution,'host',`${way}: tested by default`);
+    }
     const explicit=task({scope_paths:['.']});assert.equal((await submit(explicit,{execution:'none'})).body.execution,'none');
     fs.unlinkSync(path.join(home,'.config/dot-bridge/host-check-allowlist.json'));
     const fallback=task({scope_paths:['.']});assert.equal((await submit(fallback)).body.execution,'none');
+    const unapproved=await handOver(home,{worker:'dot',assignment:task({scope_paths:['.']})});
+    assert.equal(unapproved.execution,'none',JSON.stringify(unapproved));assert.equal(row(unapproved.request_id).execution,'none');
     assert.equal(row(fallback.request_id).execution,'none');
     assert.equal((await submit(job)).body.execution,'host','owner policy change does not rewrite the existing admission');
   });
