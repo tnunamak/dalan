@@ -207,15 +207,15 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "PENDING",
-    "review_id": "PENDING",
-    "head_sha": "0000000000000000000000000000000000000000",
+    "reviewer": "independent Muse release gate of the full 0.9.95 to 0.9.96 change, and a separate final-head review of the backup fix, each 0 P1",
+    "review_id": "rvgm96m-release-gate (full release at this commit) and the round 5 backup-check review (at 338769f5453a14312857b79ad43655734a03782a)",
+    "head_sha": "eb3c1fda71122f04670ba4e195b7a311bf3051be",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.96",
     "release_id": "v0.9.96",
-    "commit": "0000000000000000000000000000000000000000"
+    "commit": "eb3c1fda71122f04670ba4e195b7a311bf3051be"
   },
   "rollback_proof": {
     "status": "not_observed",
