@@ -180,7 +180,11 @@ if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/syste
     // The same new job sent again and again while the first send is still looked at: one job, and no reply describes the checks
     // for an execution the job does not have. A send that meets the repository fetch of another one is told to come back.
     const twin=task({scope_paths:['.']});
-    const replies=await Promise.all(Array.from({length:24},(_,i)=>sleep(i*12).then(()=>submit(twin))));
+    // One more send each time the server has answered a small question, so that they arrive at different moments of the first one.
+    const answered=()=>new Promise((resolve,reject)=>http.get({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:`/admission?id=${twin.request_id}`},res=>{res.resume();res.on('end',resolve);}).on('error',reject));
+    const sends=[];
+    for(let i=0;i<24;i++){sends.push(submit(twin));await answered();}
+    const replies=await Promise.all(sends);
     const taken=replies.filter(x=>x.code===200);
     assert(replies.every(x=>x.code===200||/fetch already in progress/.test(x.body.reason)),JSON.stringify(replies.map(x=>x.body.reason??x.body.error)));
     assert(taken.length>1,'some sends met the stored or half-admitted job');

@@ -208,6 +208,25 @@ The updated service updater also refreshes existing local Dalan-only Claude Code
 
 The `dalan` command on your PATH normally follows the service's current package, so `dalan --version` prints the version it is using. Run `DALAN_NO_FOLLOW=1 dalan --version` to check the copy installed on your PATH instead.
 
+### Switch on the newer tool list
+
+A hosted client keeps the tool list that you approved. When the list changes, the client can refuse every call until you refresh the connector there. So a new release of Dalan leaves the list as it is, and you choose when to change it.
+
+The newer list, `0.9.99`, lets a worker confirm the messages it read, say why a job failed, report its token use and say that its session ends. Every other function works with the default list.
+
+1. Wait until no worker has a job.
+2. On Linux, run `systemctl --user edit UNIT` with the unit name that `dalan service status` shows, and add:
+
+   ```ini
+   [Service]
+   Environment=DALAN_WORKER_TOOL_LIST=0.9.99
+   ```
+
+3. Run `systemctl --user restart UNIT`.
+4. Refresh the connector in each hosted client, as described in [Living with updates](#living-with-updates), before you send new jobs.
+
+To go back, remove the line, restart the service and refresh the connectors again. Later updates keep your choice.
+
 ## Steward schedule
 
 The steward publishes finished patches and repairs Dalan's own failing pull requests. `dalan service steward on` installs a systemd user timer that runs one pass (`dalan steward tick`) every five minutes, with up to 30 seconds of random delay. A missed run happens when the user manager next starts. The steward needs `gh` (signed in with `gh auth login`) and `git` on your PATH when you turn it on; the timer unit records their folders. A reinstall or update of the service writes the units again while the schedule is on. It is Linux only for now; on macOS the command refuses and changes nothing.

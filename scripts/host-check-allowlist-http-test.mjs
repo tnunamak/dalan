@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { stopChild } from '../src/test-support/process.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 import { seedPinnedFixtureMirror } from '../src/test-support/pinned-fixture-mirror.mjs';
 
 // Keep the socket short and the cache under private owner-controlled parents.
@@ -37,9 +38,9 @@ const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'host-policy-test', u
 const jwks = http.createServer((req, res) => res.end(JSON.stringify({ keys: [jwk] })));
 await new Promise(resolve => jwks.listen(0, '127.0.0.1', resolve));
 const jwksPort = jwks.address().port, issuer = `http://127.0.0.1:${jwksPort}/realm`;
-fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({default_execution:'host',workers:{dot:{workspaceAllowed:true,connections:[{issuer,subject:'dot',client_id:'fixture-client'}],repos:['example-owner/fixture']}}}),{mode:0o600});
+fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{dot:{workspaceAllowed:true,connections:[{issuer,subject:'dot',client_id:'fixture-client'}],repos:['example-owner/fixture']}}}),{mode:0o600});
 fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`, { mode: 0o600 });
-const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repo };
+const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repo, DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: repo };
 const service = spawn(process.execPath, ['src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
 let ready = false, stderr = '';
 let stdout = '';
@@ -108,8 +109,42 @@ try {
     assert.equal(good.evidence.host_budget.dependencies.lock_sha256,prepared.lock_sha256);
     assert.equal(good.evidence.host_budget.stop.verified,true);assert.deepEqual(good.evidence.host_budget.stop.remaining_pids,[]);
     assert.equal(fs.existsSync(path.join(repo,'node_modules')),false,'owner preparation must not install in the checkout');
-    // A lockfile the host cannot prepare fails every host check, so the claim offers none and says why.
     await call('finish',{request_id:freshId,claim_id:freshClaim.claim_id,outcome:'completed',summary:'Prepared check ran',result:'The prepared check completed.'});
+    // A job that names no execution gets host checks by default, but only those on the owner's approved list. `extra` has the
+    // same definition and budget as `default`; the only difference is that the owner did not approve it.
+    const ready={...check,prerequisites:{binaries:['bash']}};
+    fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{default:ready,extra:ready}}}),{mode:0o600});
+    const submit=assignment=>new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify(withConsumer('/submit',{delivery:'none',owner_token:'default-owner',assignment})));});
+    const unnamed=async()=>{
+      const assignment={...freshAssignment,request_id:`req_${randomUUID()}`,expected_output:'patch',scope_paths:['.']};
+      const sent=await submit(assignment);assert.equal(sent.code,200,JSON.stringify(sent));
+      const claimed=await call('claim',{request_id:assignment.request_id,claimant:'dot'});assert(claimed.claim_id,JSON.stringify(claimed));
+      return {id:assignment.request_id,execution:sent.body.execution,claimed,
+        run:check_id=>call('run_check',{request_id:assignment.request_id,claim_id:claimed.claim_id,check_id}),
+        started:()=>{const s=new Store(dbPath);try{return s.db.prepare('SELECT check_id FROM check_jobs WHERE request_id=?').all(assignment.request_id).map(r=>r.check_id);}finally{s.db.close();}},
+        stop:()=>call('finish',{request_id:assignment.request_id,claim_id:claimed.claim_id,outcome:'blocked',summary:'reason: scope_denied, fixture ends here',result:'The fixture ends here.'})};
+    };
+    const approved=await unnamed();
+    assert.equal(approved.execution,'host');
+    assert.deepEqual(approved.claimed.available_checks,['default'],'only the approved check is offered');
+    const other=await approved.run('extra');
+    assert.equal(other.status,'capability_not_available',JSON.stringify(other));assert.match(other.reason,/host_check_not_allowlisted/);
+    assert.deepEqual(approved.started(),[],'the check without approval did not start');
+    const ran=await approved.run('default');
+    assert.equal(ran.status,'completed',JSON.stringify(ran));assert.equal(ran.exit_code,0,JSON.stringify(ran));
+    assert.equal(ran.evidence.host_budget.stop.verified,true,'the same limits and isolation as for a job that asks for host');
+    assert.deepEqual(approved.started(),['default']);
+    await approved.stop();
+    // No approved check for this repository: the job is what it was before, and nothing runs on this computer.
+    fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/another',check_id:'default'}]}),{mode:0o600});
+    const without=await unnamed();
+    assert.equal(without.execution,'none');
+    for(const id of ['default','extra'])assert.equal((await without.run(id)).status,'capability_not_available');
+    assert.deepEqual(without.started(),[]);
+    await without.stop();
+    fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/fixture',check_id:'default'}]}),{mode:0o600});
+    console.log('PASS a job that names no execution runs only the approved check; without an approved check nothing runs');
+    // A lockfile the host cannot prepare fails every host check, so the claim offers none and says why.
     const workspaceManifest={...manifest,workspaces:['packages/*']};
     fs.writeFileSync(path.join(repo,'package.json'),JSON.stringify(workspaceManifest));
     git('add','.');git('commit','-qm','workspaces');
