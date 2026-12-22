@@ -392,6 +392,26 @@ export function witnessedBackupCopies(witnessRoot,homeId) {
   return copies;
 }
 
+// Reconcile a possibly-linked exact basename before managed staging discards
+// it. An incomplete/unreadable checkpoint inventory is not proof of absence.
+export function backupCheckpointPresence(witnessRoot,homeId,copy) {
+  const dir=path.join(witnessRoot,homeId);
+  try {
+    const names=listNames(dir,{allowMissing:true});
+    if(names.length===0)return fs.lstatSync(path.join(dir,HEAD),{throwIfNoEntry:false})?'unknown':'absent';
+    latestWitness(witnessRoot,homeId);
+    const key=witnessKey(dir,false);
+    if(!key)return 'unknown';
+    let found=false;
+    for(const name of names) {
+      const row=readRecord(dir,name,key)?.record;
+      if(!row||row.home_id!==homeId)return 'unknown';
+      if(row.copy===copy)found=true;
+    }
+    return found?'present':'absent';
+  } catch {return 'unknown';}
+}
+
 // The freshness monitor measures the last witnessed backup, not the last
 // pre-upgrade copy. Start at the existing verified head and follow only
 // exact signed links in the retained window; a missing link proves nothing.

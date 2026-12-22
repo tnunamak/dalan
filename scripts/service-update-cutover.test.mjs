@@ -449,6 +449,11 @@ test('a change of the data format is not switched without --yes, and the owner i
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
   assert.equal(f.journal(), null);
   assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false, 'the release is not marked failed');
+  // A release that also changes the tool lists asks for --yes for that reason first; the owner still learns about the format.
+  f.seams.probeService = async () => ({ version: '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false });
+  f.seams.probeCandidate = async () => ({ version: '1.0.1', catalogs: { w: [{ name: 'new' }] }, schema_version: SUPPORTED_SCHEMA_VERSION + 1 });
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'connector_refresh_required');
+  assert.match(f.result().message, /tool catalogs changed\. Release 1\.0\.1 changes the format of your data/);
 });
 
 test('a change of the data format keeps the full copy from before, and its printed steps bring that state back', async t => {

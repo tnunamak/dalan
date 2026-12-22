@@ -854,6 +854,7 @@ function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal
     throw incompatible('store','The running, candidate or migrated Store format does not agree with the migration rehearsal.');
   return legacyOmission ? storedIssuer : newReading;
 }
+const formatChangeNote = (next, old) => `Release ${next} changes the format of your data. Release ${old} cannot read the new format, so going back later means putting back a full copy saved before the update and losing the work done since.`;
 function failedUpdate(error, phase) {
   if(error.code==='restore_recovery_required'||error.code===UPDATE_CLEANUP_UNCONFIRMED)
     return {outcome:error.code,code:error.code,phase,message:error.message,
@@ -983,7 +984,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (!completeCatalogs(legacy ? tested : base, tested, workers)) fail('candidate self-check failed or worker catalogs are incomplete');
     const changedCatalog = !legacy && !catalogsEqual(base, tested, workers);
     if (changedCatalog && !yes) {
-      result = { outcome: 'connector_refresh_required', current_version: oldVersion, candidate_version: r.version, connector_refresh_required: true, message: 'Worker tool catalogs changed. Run dalan service update --yes with the same --home to switch, then refresh hosted connectors.' };
+      result = { outcome: 'connector_refresh_required', current_version: oldVersion, candidate_version: r.version, connector_refresh_required: true, message: `Worker tool catalogs changed.${tested.schema_version > base.schema_version ? ' ' + formatChangeNote(r.version, oldVersion) : ''} Run dalan service update --yes with the same --home to switch, then refresh hosted connectors.` };
       pruneVersions(home, oldVersion, r.version, receipt.repo);
       return result;
     }
@@ -999,7 +1000,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
     const formatChange = rehearsal?.ok === true && rehearsal.schema_to > rehearsal.schema_from;
     if (formatChange && !yes) {
-      result = { outcome: 'data_format_change_requires_yes', current_version: oldVersion, candidate_version: r.version, message: `Release ${r.version} changes the format of your data (from ${rehearsal.schema_from} to ${rehearsal.schema_to}). Release ${oldVersion} cannot read the new format, so going back later means putting back a full copy saved before the update and losing the work done since. The change worked on a private copy of your data. Nothing was switched. To update, run dalan service update --yes with the same --home.` };
+      result = { outcome: 'data_format_change_requires_yes', current_version: oldVersion, candidate_version: r.version, message: `${formatChangeNote(r.version, oldVersion)} The change worked on a private copy of your data. Nothing was switched. To update, run dalan service update --yes with the same --home.` };
       pruneVersions(home, oldVersion, r.version, receipt.repo);
       return result;
     }
