@@ -1,5 +1,5 @@
 {
-  "version": "0.10.0",
+  "version": "0.9.99",
   "items": [
     {
       "id": "P1",
@@ -213,8 +213,8 @@
     "p1_count": 0
   },
   "serving_identity": {
-    "version": "0.10.0",
-    "release_id": "v0.10.0",
+    "version": "0.9.99",
+    "release_id": "v0.9.99",
     "commit": "0000000000000000000000000000000000000000"
   },
   "rollback_proof": {

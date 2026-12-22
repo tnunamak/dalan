@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0
+## 0.9.99
 
 Dalan is one version again. Until now 0.9.93 and 0.9.94 had features that 0.9.95 to 0.9.98 lacked, and the later ones had fixes that the earlier ones lacked. This release has both.
 
