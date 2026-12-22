@@ -284,8 +284,9 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       let proof,code;
       try { proof=certify(file); }
       catch(error) {
-        // No record at all: the first backup of this home stopped before it was recorded, so nothing vouches for this copy yet.
-        const unrecorded=error.code==='restore_unverified'&&error.reason==='restore_witness_missing';
+        // The first backup of this home stopped before its record was complete, so nothing vouches for this copy yet. With no record
+        // it goes; with a first record but no head it stays until the next backup is recorded.
+        const unrecorded=error.code==='restore_unverified'&&(error.reason==='restore_witness_missing'||error.firstRecordWithoutHead===true);
         if(!unrecorded&&!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
           'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)&&!error.code?.startsWith('token_store_')) throw error;
         code=unrecorded?error.reason:error.code;

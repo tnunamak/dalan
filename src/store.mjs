@@ -4226,7 +4226,7 @@ export class Store {
   unstartedClaimAdvice(subject,worker,excludeId=null) {
     return this.holdsUnworkedClaim(subject,worker,excludeId)
       ?'you hold a job with no work on it yet; post progress on it, finish it or release it before claiming another'
-      :'you hold as many unstarted jobs as you may; start one with a call in its workspace, finish it or release it before claiming another (a progress note does not start a job)';
+      :'you hold as many unstarted jobs as you may; start one (a call in its workspace or a question to the owner), finish it or release it before claiming another (a progress note does not start a job)';
   }
   assertUnstartedClaimRoom(subject,worker,id) {
     if(this.maxUnstartedClaims(worker)===0&&this.startWindowMs(worker)===null)return;

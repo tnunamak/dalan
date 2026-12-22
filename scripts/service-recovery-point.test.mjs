@@ -153,30 +153,42 @@ test('report-only removes a partial staged copy left by a stopped check', t=>{
   assert.ok(verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>Date.now()+7*60*60*1000}).file,'the next check after the cooldown verifies a fresh copy');
 });
 
-test('a first backup killed before it was recorded does not block later checks, in both modes', t=>{
-  for(const reportOnly of [true,false]) {
-    const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+test('a first backup killed before its record is complete does not block later checks, in both modes', t=>{
+  // Each stop is a real SIGKILL just after one file lands: a short signing key, the sealed copy, the first record without its head.
+  const stops={
+    key:`const write=fs.writeFileSync;fs.writeFileSync=(file,...rest)=>{if(!String(file).includes('witness.key'))return write(file,...rest);write(file,'',rest.at(-1));stop();};`,
+    copy:`const link=fs.linkSync;fs.linkSync=(from,to)=>{link(from,to);if(path.basename(path.dirname(to))==='candidate')stop();};`,
+    record:`const link=fs.linkSync;fs.linkSync=(from,to)=>{link(from,to);if(path.basename(to).startsWith('checkpoint-'))stop();};`,
+  };
+  for(const [at,patch] of Object.entries(stops))for(const reportOnly of [true,false]) {
+    const label=`${at}, reportOnly ${reportOnly}`, h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
     const script=`
       import fs from 'node:fs';
       import path from 'node:path';
       import {verifyServiceRecoveryPoint} from ${JSON.stringify(new URL('../src/service-recovery-point.mjs',import.meta.url).href)};
-      const link=fs.linkSync;
-      fs.linkSync=(from,to)=>{link(from,to);if(path.basename(path.dirname(to))==='candidate')process.kill(process.pid,'SIGKILL');};
+      const stop=()=>process.kill(process.pid,'SIGKILL');
+      ${patch}
       verifyServiceRecoveryPoint(JSON.parse(process.argv[1]));
     `;
     const child=spawnSync(process.execPath,['--input-type=module','-e',script,JSON.stringify({...h,reportOnly})],{encoding:'utf8',timeout:30000});
-    assert.equal(child.signal,'SIGKILL',child.stderr);
-    assert.equal(fs.readdirSync(stage).filter(name=>name.endsWith('.bak')).length,1,'the sealed copy landed');
-    assert.throws(()=>latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)),{reason:'restore_witness_missing'});
+    assert.equal(child.signal,'SIGKILL',`${label}: ${child.stderr}`);
+    const left=fs.readdirSync(stage).filter(name=>name.endsWith('.bak'));
+    assert.equal(left.length,1,`${label}: the sealed copy landed`);
+    assert.throws(()=>latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)),{code:'restore_unverified'},label);
     let now=Date.now()+7*60*60*1000;
-    const check=()=>verifyServiceRecoveryPoint({...h,reportOnly},{now:()=>now});
-    if(reportOnly) {
-      assert.throws(check,/was removed \(restore_witness_missing\); the next check makes a new one/);
+    const check=options=>verifyServiceRecoveryPoint({...h,reportOnly},{now:()=>now,...options});
+    if(at==='record') {
+      assert.throws(()=>check({backup:()=>{throw new Error('no space');}}),/no space/);
+      assert.deepEqual(fs.readdirSync(stage),left,`${label}: the recorded copy stays until a newer one is recorded`);
+      now+=7*60*60*1000;
+    } else if(reportOnly) {
+      assert.throws(()=>check(),/was removed \(restore_witness_missing\); the next check makes a new one/,label);
       now+=7*60*60*1000;
     }
-    assert.ok(check().file,'a check makes, records and verifies a new copy');
-    assert.deepEqual(fs.readdirSync(stage),[]);
-    assert.equal(listCopies(h.dbFile,supported).length,1);
+    const proof=check();
+    assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.ok,true,label);
+    assert.deepEqual(fs.readdirSync(stage),[],label);
+    assert.equal(listCopies(h.dbFile,supported).length,1,label);
   }
 });
 
