@@ -339,6 +339,23 @@ test('restore preview binds the supported publisher layout without opening crede
   privateFile(replacement,'inert fixture\n');
 
   const opened=watchProtectedFiles(t,[hosts]);
+  const key=snapshotKey(readOwnerKey(h.db)), runtime=path.join(publisher,'.local');
+  const without=recoveryConfigGeneration(h.config,key);
+  assert.ok(without);
+  const ghState=path.join(runtime,'state','gh');
+  fs.mkdirSync(ghState,{recursive:true,mode:0o700});
+  privateFile(path.join(ghState,'device-id'),'synthetic device\n');
+  assert.equal(recoveryConfigGeneration(h.config,key),without);
+  const unknownDir=path.join(publisher,'unexpected-runtime');
+  fs.mkdirSync(unknownDir,{mode:0o700});
+  assert.equal(recoveryConfigGeneration(h.config,key),null);
+  fs.rmdirSync(unknownDir);
+  const moved=path.join(h.home,'state-fixture');
+  fs.renameSync(runtime,moved);
+  fs.symlinkSync(moved,runtime);
+  assert.equal(recoveryConfigGeneration(h.config,key),null);
+  fs.unlinkSync(runtime);
+  fs.renameSync(moved,runtime);
   backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
   assert.equal(plan(h).witness.ok,true);
   privateFile(policy,'prompt: enabled!\n'); // Same size; bind the actual non-secret bytes.

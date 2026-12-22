@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+After Dalan had opened a draft pull request with GitHub's command-line program from version 2.108 or later, no new backup could be restored in place any more, and nothing said so.
+
+- The files that `gh` keeps for itself no longer spoil a backup, and Dalan tells `gh` not to write them.
+- `dalan backup` and an update say at once when a new copy can only be read as an archive, and name the settings entry that is the reason.
+- An older copy is deleted only after the new one is proved. Before, an update could delete the last good one.
+- With no proved backup for 30 minutes, the owner gets one alert, `backup_unproved`, and one when it is over.
+- After a restart the automatic backup check waits only for the rest of its six hours, not for six more.
 ## 0.9.104
 
 An agent in T3 Code can carry on by itself when its result is ready. Before, it stopped after it had handed a job over, and the result waited until you wrote to it.

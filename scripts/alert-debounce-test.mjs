@@ -7,13 +7,13 @@ import {Store} from '../src/store.mjs';
 import {checkAlerts,publishAlert} from '../src/alerts.mjs';
 import {dropEmptyPost54FixtureState} from '../src/test-support/pre-worker-fixture.mjs';
 
-const MIN=60_000,origin=Date.parse('2026-10-27T12:00:00Z');
+const MIN=60_000,HOUR=60*MIN,origin=Date.parse('2026-10-27T12:00:00Z');
 async function fixture(run) {
   const root=await mkdtemp(path.join(os.tmpdir(),'dalan-alert-'));
   const originalFile=process.env.DOT_BRIDGE_ALERTS_FILE,originalFetch=globalThis.fetch;
   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
-  let now=origin,store,skipped=0,pause=0,mode='ok';
+  let now=origin,store,skipped=0,pause=0,mode='ok',recoveryPoint=null;
   let stale={count:0,max_idle_ms:0},denied={count:0,request_ids:[]};
   const attempts=[],accepted=[],logged=[],closedBodies=[];
   const response=status=>new Response(new ReadableStream({
@@ -46,11 +46,11 @@ async function fixture(run) {
     get store(){return store;},get now(){return now;},set now(value){now=value;},
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
     stale:value=>{stale=value;},denied:value=>{denied=value;},
-    publisher:value=>{mode=value;},configure,attempts,accepted,logged,closedBodies,
+    publisher:value=>{mode=value;},recoveryPoint:value=>{recoveryPoint=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
     // Drive the alert loop with the test publisher. Owner-thread routing and its receipts are tested separately.
     tick:()=>checkAlerts(store,notice=>logged.push(notice),{alert:(title,message,idempotencyKey)=>
-      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})}),
+      publishAlert(title,message,notice=>logged.push(notice),{idempotencyKey,skipLog:idempotencyKey.startsWith('alert:uncertain:')})},{recoveryPoint}),
     reopen:()=>{store.db.close();open();},
     queue:id=>store.submit({schema_version:1,request_id:id,brief:'fixture queued work',inputs:[],expected_output:'report',execution_scope:'read-only'},{mode:'none'},null,'owner'),
     count:(title,prefix)=>accepted.filter(n=>n.title===`Dalan ${title}`&&n.body.startsWith(prefix)).length,
@@ -71,6 +71,15 @@ await test('ntfy basic auth uses the configured owner publisher',()=>fixture(asy
   assert.equal(await publishAlert('Notice','fixture',()=>{},{requirePublisher:true}),true);
   assert.equal(h.accepted.length,1);
   assert.equal(h.accepted[0].authorization,'Basic '+Buffer.from(['fixture-user','fixture-password'].join(':')).toString('base64'));
+}));
+
+await test('a backup check that cannot prove a backup tells the owner once, across restarts, and says when it is over',()=>fixture(async h=>{
+  await h.configure(true);const count=title=>h.count(title,'backup_unproved');
+  h.recoveryPoint({state:'held',message:'The settings entry could not be verified.'});await h.tick();h.advance(29*MIN);await h.tick();assert.equal(count('attention'),0);
+  h.advance(MIN);await h.tick();await h.tick();assert.equal(count('attention'),1);assert.match(h.accepted.at(-1).body,/no backup that it has proved.*settings entry/);
+  h.reopen();h.recoveryPoint({state:'checking'});await h.tick();h.recoveryPoint({state:'held'});h.advance(HOUR);await h.tick();assert.deepEqual([count('attention'),count('recovered')],[1,0]);
+  h.recoveryPoint({state:'verified'});await h.tick();await h.tick();assert.equal(count('recovered'),1);
+  h.recoveryPoint({state:'held'});await h.tick();h.advance(5*MIN);h.recoveryPoint({state:'verified'});await h.tick();h.advance(HOUR);await h.tick();assert.equal(count('attention'),1,'a short hold tells nobody');
 }));
 
 await test('a delivered wake keeps its deadline through a second wake and restart',()=>fixture(async h=>{

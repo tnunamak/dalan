@@ -5154,7 +5154,7 @@ sweepW2Notices(); setInterval(sweepW2Notices,3600000).unref();
 // A crash between a delete's commit and its unlinks leaves tombstoned files; retry at start and hourly, inside the artifact directory only.
 const retryDeletedFiles=()=>{if(sealing())return;try{const r=store.retryDeletedFileUnlinks(path.join(workspaceRoot(home),'artifacts'));if(r.removed||r.refused.length||r.failed.length)log({kind:'deleted_file_retry',removed:r.removed,refused:r.refused.length,failed:r.failed.length});}catch(error){log({kind:'deleted_file_retry_error',reason:error.message});}};
 retryDeletedFiles(); setInterval(retryDeletedFiles,3600000).unref();
-setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices)).catch(e=>log({kind:'alert_error',error_class:'attention_unconfirmed'}));},60000).unref();
+setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices,{recoveryPoint:recoveryPoint.status()})).catch(e=>log({kind:'alert_error',error_class:'attention_unconfirmed'}));},60000).unref();
 setInterval(()=>{
   if(sealing())return;
   try {

@@ -62,7 +62,7 @@ test('owner settings change persists ten-minute retry; another failure retains s
   assert.throws(check,/other failure/);
   assert.equal(calls,2);
   at+=10*60_000;
-  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===undefined);
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===5*60*60_000+50*60_000);
   assert.equal(calls,2);
 });
 
@@ -116,8 +116,8 @@ test('real backup unrelated preview failure retains six-hour cooldown',t=>{
   assert.throws(check,e=>e.reportRetryMs===undefined&&/restore_check_failed/.test(e.message));
   assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`${at}\n`);
   assert.equal(fs.readdirSync(stage).length,1);
-  at+=10*60_000;
-  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===undefined);
+  at+=5*60*60_000;
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===60*60_000);
   assert.equal(runs,1);
 });
 

@@ -16,6 +16,7 @@ export const MANAGED_RECOVERY_POINT_ENFORCED = false;
 const REPORT_ONLY_RETRY_MS = 6*60*60*1000;
 const REPORT_SETTINGS_RETRY_MS = 10*60*1000;
 const settingsRetryMs=value=>Number.isSafeInteger(value)&&value>0&&value<=REPORT_SETTINGS_RETRY_MS;
+const reportRetryMs=value=>Number.isSafeInteger(value)&&value>0&&value<=REPORT_ONLY_RETRY_MS;
 const reportRemedy = 'The backup check has not verified a recovery point. Run `dalan backup` for this service home if a fresh backup is needed.';
 export const RECOVERY_POINT_REQUIRED = 'recovery_point_unverified';
 const remedy = 'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.';
@@ -128,10 +129,9 @@ function reserveReportCheck(root,now) {
     if(!/^\d+$/.test(previous)||!Number.isSafeInteger(Number(previous)))
       throw operatorError('The report-only backup check cooldown receipt is unreadable.');
     const remaining=REPORT_ONLY_RETRY_MS-(at-Number(previous));
-    // A settings change leaves only a short wait (see the receipt write below), so the service is told when to return.
     if(remaining>0)
       throw Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),
-        settingsRetryMs(remaining)?{reportRetryMs:remaining}:{});
+        reportRetryMs(remaining)?{reportRetryMs:remaining,reportRetryKind:'cooldown'}:{});
   }
   writeAtomic(file,`${at}\n`);
   return file;
@@ -407,6 +407,8 @@ export function runIsolatedRecoveryCheck(options,launch=execFile) {
             const cause=JSON.parse(detail);
             if(cause?.kind==='owner_configuration_changed'&&settingsRetryMs(cause.retryAfterMs))
               return reject(Object.assign(operatorError('Owner settings changed during the backup check; retrying.'),{reportRetryMs:cause.retryAfterMs}));
+            if(cause?.kind==='report_only_cooldown'&&reportRetryMs(cause.retryAfterMs))
+              return reject(Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),{reportRetryMs:cause.retryAfterMs}));
           } catch { /* ordinary stderr remains the existing operator diagnostic */ }
         }
         return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
@@ -468,7 +470,7 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
         verified_at:new Date().toISOString()});
     }).catch(error=>{
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
-      const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):settingsRetryMs(error?.reportRetryMs)?error.reportRetryMs:REPORT_ONLY_RETRY_MS;
+      const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):reportRetryMs(error?.reportRetryMs)?error.reportRetryMs:REPORT_ONLY_RETRY_MS;
       set({state:'held',retry_after_seconds:delay/1000});
       retry(delay);
     }).finally(()=>{flight=null;});
@@ -484,7 +486,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   try { process.stdout.write(JSON.stringify(verifyServiceRecoveryPoint(JSON.parse(process.argv[2])))); }
   catch(error) {
     // A refusal about the login-token database reaches the owner's status by its name, not as a generic hold.
-    if(settingsRetryMs(error?.reportRetryMs))process.stderr.write(JSON.stringify({kind:'owner_configuration_changed',retryAfterMs:error.reportRetryMs}));
+    if(error?.reportRetryKind==='cooldown'&&reportRetryMs(error.reportRetryMs))process.stderr.write(JSON.stringify({kind:'report_only_cooldown',retryAfterMs:error.reportRetryMs}));
+    else if(settingsRetryMs(error?.reportRetryMs))process.stderr.write(JSON.stringify({kind:'owner_configuration_changed',retryAfterMs:error.reportRetryMs}));
     else if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
     else if(error?.code?.startsWith('token_store_'))process.stderr.write(`${error.code}: ${error.message}`);
     process.exitCode=1;

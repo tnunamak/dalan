@@ -17,6 +17,8 @@ test('publisher children receive only a closed environment and HTTPS Git',()=>{
     assert.notEqual(env.PATH,hostileFields.PATH);
     assert.equal(env.HOME,publisher.dir);
     assert.equal(env.GH_CONFIG_DIR,publisher.dir);
+    assert.equal(env.GH_TELEMETRY,'false');
+    assert.equal(env.GH_NO_UPDATE_NOTIFIER,'1');
   }
   assert.equal(publisherGitEnv(publisher,hostileFields).GIT_ALLOW_PROTOCOL,'https');
 });

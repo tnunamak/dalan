@@ -32,7 +32,9 @@ function fixture(t) {
       return backupBeforeMigration(db,file,plan.schema_from,{now,key:snapshotKey(key),witnessRoot,managedUpdate:true,updateBackupId:plan.update_id});
     } finally {db.exec('PRAGMA user_version='+schema);db.close();}
   };
-  return {root,file,witnessRoot,pre};
+  const configRoot=path.join(root,'config');
+  fs.mkdirSync(configRoot,{mode:0o700});
+  return {root,file,witnessRoot,configRoot,pre};
 }
 
 test('manual backup refuses the automatic recovery workspace before writing', t => {
@@ -54,9 +56,9 @@ test('manual backup refuses the automatic recovery workspace before writing', t 
 });
 
 test('a verified second update keeps its witnessed post-copy and new pre-copy, leaving unknown lookalikes alone',t=>{
-  const f=fixture(t),{root,file,witnessRoot,pre}=f;
+  const f=fixture(t),{root,file,witnessRoot,configRoot,pre}=f;
   const original=migration('a'),firstPre=pre(oldTime,original);
-  const first=retainVerifiedUpdateBackup(file,{commit,migration:original,witnessRoot});
+  const first=retainVerifiedUpdateBackup(file,{configRoot,commit,migration:original,witnessRoot});
   assert.equal(first.kept.length,2);
   assert.ok(first.kept.includes(firstPre));
   const boundary=migration('b'),nextPre=pre(oldTime+1000,boundary);
@@ -70,7 +72,7 @@ test('a verified second update keeps its witnessed post-copy and new pre-copy, l
   fs.linkSync(arbitrary,hardlink);
   const legacy=backupDatabase(file,{out:path.join(root,'bridge.db.backup-20200101T000003Z.bak'),witnessRoot}).path;
   const bytes=first.kept.reduce((sum,name)=>sum+fs.statSync(name).size,0);
-  const second=retainVerifiedUpdateBackup(file,{commit,migration:boundary,witnessRoot});
+  const second=retainVerifiedUpdateBackup(file,{configRoot,commit,migration:boundary,witnessRoot});
   assert.equal(second.kept.length,2);
   assert.ok(second.kept.includes(nextPre));
   assert.equal(second.bytes_freed,bytes);
@@ -95,27 +97,27 @@ test('an unverified, failed or incomplete update performs no backup write or del
 });
 
 test('manual backup rotates default witnessed paths only, newest two by default and configurable',t=>{
-  const {root,file,witnessRoot}=fixture(t);
-  const custom=makeManagedBackup(file,{witnessRoot,out:path.join(root,'saved-by-user.bak')});
+  const {root,file,witnessRoot,configRoot}=fixture(t);
+  const custom=makeManagedBackup(file,{configRoot,witnessRoot,out:path.join(root,'saved-by-user.bak')});
   assert.equal(custom.backup_retention.kept_count,0,'a custom --out archive is not a kept rotating backup');
   assert.equal(custom.backup_retention.kept_bytes,0);
   // Partial, unrelated and unverified lookalike files are never counted as kept.
   fs.writeFileSync(path.join(root,'.bridge.db.backup-sealing-123-456'),'partial',{mode:0o600});
   fs.writeFileSync(path.join(root,'bridge.db.notes.bak'),'unrelated',{mode:0o600});
   fs.writeFileSync(path.join(root,'bridge.db.backup-20200101T000000Z.bak'),'lookalike',{mode:0o600});
-  const a=makeManagedBackup(file,{witnessRoot}),b=makeManagedBackup(file,{witnessRoot});
+  const a=makeManagedBackup(file,{configRoot,witnessRoot}),b=makeManagedBackup(file,{configRoot,witnessRoot});
   assert.equal(a.backup_retention.kept_count,1);
   assert.equal(a.backup_retention.kept_bytes,a.size);
   assert.equal(b.backup_retention.kept_count,2);
   assert.equal(b.backup_retention.kept_bytes,a.size+b.size);
-  const c=makeManagedBackup(file,{witnessRoot});
+  const c=makeManagedBackup(file,{configRoot,witnessRoot});
   assert.equal(c.backup_retention.kept_count,2,'rotation keeps the newest two');
   assert.equal(c.backup_retention.kept_bytes,b.size+c.size);
   assert.equal(c.backup_retention.deleted.length,1);
   assert.equal(c.backup_retention.deleted[0].path,a.path);
   assert.equal(c.backup_retention.bytes_freed,a.size);
   assert.ok(fs.existsSync(b.path));assert.ok(fs.existsSync(custom.path));
-  const d=makeManagedBackup(file,{witnessRoot,keep:1});
+  const d=makeManagedBackup(file,{configRoot,witnessRoot,keep:1});
   assert.equal(d.backup_retention.kept_count,1);
   assert.equal(d.backup_retention.kept_bytes,d.size);
   assert.deepEqual(d.backup_retention.deleted.map(x=>x.path).sort(),[b.path,c.path].sort());
@@ -135,8 +137,8 @@ test('a verified update with no writable replacement copy leaves prior managed c
 });
 
 test('the public manual command rotates a newly written standard backup',t=>{
-  const {root,file,witnessRoot}=fixture(t);
-  const context={dbFile:file,bridgeHome:root,configRoot:null,json:true,witnessRoot};
+  const {root,file,witnessRoot,configRoot}=fixture(t);
+  const context={dbFile:file,bridgeHome:root,configRoot,json:true,witnessRoot};
   const a=dbBackupCommand('backup',[],context).result;
   const b=dbBackupCommand('backup',[],context).result;
   const c=dbBackupCommand('backup',[],context).result;
@@ -152,17 +154,33 @@ test('the public manual command rotates a newly written standard backup',t=>{
 });
 
 test('a migrating update without its own witnessed pre-copy cannot retire the last verified pair',t=>{
-  const {file,pre,witnessRoot}=fixture(t);
+  const {file,pre,witnessRoot,configRoot}=fixture(t);
   const firstPlan=migration('a'), own=pre(oldTime,firstPlan);
-  const first=retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:firstPlan});
+  const first=retainVerifiedUpdateBackup(file,{configRoot,commit,witnessRoot,migration:firstPlan});
   const unrelatedPlan=migration('c'), unrelated=pre(oldTime+1000,unrelatedPlan);
   const existingPost=backupDatabase(file,{witnessRoot,managedUpdate:true}).path;
-  assert.throws(()=>retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:migration('b')}),
+  assert.throws(()=>retainVerifiedUpdateBackup(file,{configRoot,commit,witnessRoot,migration:migration('b')}),
     {code:'update_pre_backup_unverified'});
   assert.ok([...first.kept,own,unrelated,existingPost].every(name=>fs.existsSync(name)));
-  const noMigration=retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:migration('d',false)});
+  const noMigration=retainVerifiedUpdateBackup(file,{configRoot,commit,witnessRoot,migration:migration('d',false)});
   assert.equal(noMigration.kept.length,1,'an explicit unchanged schema is not a missing migration');
   assert.ok(noMigration.deleted.some(row=>row.path===own));
+});
+
+test('retention keeps older manual and update backups when a new archive has no complete settings proof',t=>{
+  const {file,witnessRoot}=fixture(t);
+  const old=makeManagedBackup(file,{witnessRoot,keep:1});
+  const fresh=makeManagedBackup(file,{witnessRoot,keep:1});
+  assert.deepEqual(fresh.backup_retention.deleted,[]);
+  assert.match(fresh.backup_retention.warnings.join(' '),/Older backup copies were kept.*admission_snapshot_unverified/);
+  assert.match(fresh.warnings.join(' '),/will not restore it in place/);
+  assert.ok(fs.existsSync(old.path));
+
+  const oldUpdate=retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:migration('e',false)});
+  const newUpdate=retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:migration('f',false)});
+  assert.deepEqual(newUpdate.deleted,[]);
+  assert.match(newUpdate.warnings.join(' '),/Older backup copies were kept.*admission_snapshot_unverified/);
+  assert.ok(fs.existsSync(oldUpdate.kept[0]));
 });
 
 test('the committed transaction fallback moves aside without restoring or overwriting it',t=>{
