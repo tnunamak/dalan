@@ -88,7 +88,8 @@ export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome
     try{
       key=snapshotKey(readOwnerKey(dbFile));
       const {copies,refusals}=inventory(dbFile,witnessRoot,['backup'],key);
-      if(out)return {...copy,backup_retention:disclose({...none(),...keptSummary(copies,[])},refusals)};
+      // --out rotates nothing, so it reports the count without rotation warnings.
+      if(out)return {...copy,backup_retention:{...none(),...keptSummary(copies,[])}};
       const fresh=copies.find(row=>row.file===copy.path&&row.proof.witness_generation===copy.witness_generation);
       if(!fresh)throw new Error('the new copy was not verified for retention');
       const others=copies.filter(row=>row!==fresh);

@@ -50,8 +50,8 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     const retentionText = retention ? '\n'+retention+'\nbytes freed: '+copy.backup_retention.bytes_freed : '';
     const kept = copy.backup_retention.kept_count;
     const keptText = kept === null || kept === undefined
-      ? '\nrotating backups kept: unknown (they could not be verified; see the warning below)'
-      : `\nrotating backups kept: ${kept} (total ${copy.backup_retention.kept_bytes} bytes (${mb(copy.backup_retention.kept_bytes)}))`;
+      ? '\nverified rotating backups kept: unknown (they could not be verified; see the warning below)'
+      : `\nverified rotating backups kept: ${kept} (total ${copy.backup_retention.kept_bytes} bytes (${mb(copy.backup_retention.kept_bytes)}))`;
     return json ? { result: { ...copy, note, ...(warnings.length ? { warnings } : {}) }, plain: false }
       : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}${keptText}\n${note}${retentionText}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
   }
