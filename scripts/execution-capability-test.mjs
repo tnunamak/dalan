@@ -177,6 +177,19 @@ if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/syste
     const got=await submit(job);
     assert.equal(got.code,200,JSON.stringify(got));assert.equal(row(job.request_id).execution,'host');
     assert.equal((await submit(job)).body.execution,'host','replay keeps admitted host');
+    // The same new job sent again and again while the first send is still looked at: one job, and no reply describes the checks
+    // for an execution the job does not have. A send that meets the repository fetch of another one is told to come back.
+    const twin=task({scope_paths:['.']});
+    const replies=await Promise.all(Array.from({length:24},(_,i)=>sleep(i*12).then(()=>submit(twin))));
+    const taken=replies.filter(x=>x.code===200);
+    assert(replies.every(x=>x.code===200||/fetch already in progress/.test(x.body.reason)),JSON.stringify(replies.map(x=>x.body.reason??x.body.error)));
+    assert(taken.length>1,'some sends met the stored or half-admitted job');
+    assert.equal(taken.filter(x=>!x.body.duplicate).length,1);
+    for(const {body} of taken) {
+      assert.equal(body.execution,'host');
+      const seen=body.check_readiness?.host_check_observation;
+      if(seen)assert.equal(seen.execution,'host',JSON.stringify(body.check_readiness));
+    }
     const explicit=task({scope_paths:['.']});assert.equal((await submit(explicit,{execution:'none'})).body.execution,'none');
     fs.unlinkSync(path.join(home,'.config/dot-bridge/host-check-allowlist.json'));
     const fallback=task({scope_paths:['.']});assert.equal((await submit(fallback)).body.execution,'none');
