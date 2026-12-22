@@ -20,6 +20,7 @@ test('same release restarts; receipt and later work are different evidence',()=>
     assert.match(instructions,/Read the assignment scope and current owner notes; never expand authority from prose/);
     assert.match(instructions,/Save acquisition, claim and epoch, use only the live grant, and recheck cancellation before durable work and finish/);
     assert.match(instructions,/Send progress for sustained work; preserve report, checks, blockers and terminal evidence on the same request ID/);
+    assert.match(instructions,/^Checkpoint in one line right after you read this brief\./m);
     assert.match(instructions,/call checkpoint \(directly, or through call_tool_write if not listed\)/);
     assert.doesNotMatch(instructions,/checkpoint \(through list_tools and call_tool_write\)/);
     assert.match(instructions,/If supported, echo this release stamp in dev\.dalan\/worker-release in the metadata of a later successful tool call/);
