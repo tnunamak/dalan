@@ -13,9 +13,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseWorkers } from '../src/workers.mjs';
 import { admitHostExecution, admissionExecution, mayObserveImplicitHost, hostBackend, hostReadiness } from '../src/execution.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { childOutput, directoryChanges, until } from '../src/test-support/until.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 // `dalan doctor` words the darwin case for the operator ("unavailable on macOS; ..."); the admission and
 // hostReadiness() paths keep the "no host executor on darwin" wording. Each assertion uses its own pattern.
 const unavailableReason = process.platform === 'linux' ? /resource_limits_unavailable/ : /unavailable on macOS: host checks are not available; jobs can still be delegated with --execution none \(no host checks\)/;
@@ -99,7 +99,7 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
   let ready = false, stderr = ''; service.stdout.on('data', b => { if (String(b).includes('MCP listening')) ready = true; }); service.stderr.on('data', b => stderr += b);
   try {
     // Up to 30 s for a busy machine; it continues the moment the server listens or ends.
-    for (let i = 0; i < 1200 && !ready && service.exitCode === null; i++) await sleep(25);
+    await until(() => ready || service.exitCode !== null, childOutput(service), { timeoutMs: 30_000, label: 'the fixture server listens' });
     assert(ready, stderr);
     const admin = (route, body) => new Promise((resolve, reject) => { const req = http.request({ socketPath: path.join(home, '.local/share/dot-bridge/admin.sock'), path: route, method: 'POST', headers: { 'content-type': 'application/json' } }, res => { let b = ''; res.on('data', s => b += s); res.on('end', () => resolve({ code: res.statusCode, body: JSON.parse(b) })); }); req.on('error', reject); req.end(JSON.stringify(withConsumer(route,body))); });
     const db = () => new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db'));
@@ -236,8 +236,8 @@ if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/syste
     });
     const file=assignment=>{const to=path.join(home,`${assignment.request_id}.json`);fs.writeFileSync(to,JSON.stringify(assignment));return to;};
     const stored=async(id,label)=>{
-      for(let i=0;i<400;i++){if(row(id))return id;await sleep(25);}
-      throw new Error(`${label}: no job ${id}`);
+      await until(()=>row(id),directoryChanges(path.join(home,'.local/share/dot-bridge')),{timeoutMs:15_000,label:`${label}: job ${id}`});
+      return id;
     };
     const markFinished=id=>{
       const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'));
