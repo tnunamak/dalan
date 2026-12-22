@@ -54,7 +54,7 @@ test('ordinary stale sweep page has two active-index seeks, not a history scan o
 // A finished job keeps its claim row in state 'active', so "active claims of this worker" grows with history. A question
 // about the jobs held now must start from the open jobs (assignments.status), or every worker poll reads every past job.
 const literals=/`(?:[^`\\]|\\.)*`|"(?:[^"\\\n]|\\.)*"/g;
-const heldJobs=sql=>/\bJOIN\b/.test(sql)&&/\bclaims c\b/.test(sql)&&/\bassignments a\b/.test(sql)&&/^\s*SELECT\b/.test(sql)
+const heldJobs=sql=>/\bJOIN\b/.test(sql)&&/\bclaims c\b/.test(sql)&&/\bassignments a\b/.test(sql)&&/^\s*(?:SELECT|WITH)\b/.test(sql)
   &&sql.includes("a.status='claimed'")&&sql.includes("c.state='active'")&&!/\brequest_id=\?/.test(sql)&&!/\bLEFT JOIN claims c\b/.test(sql);
 
 test('every question about the jobs held now starts from the open jobs, not from the claim history',t=>{
@@ -69,6 +69,7 @@ test('every question about the jobs held now starts from the open jobs, not from
       const claims=plan.findIndex(line=>/^\w+ c\b/.test(line)), open=plan.findIndex(line=>/^SEARCH a\b.*\(status=\?/.test(line));
       if(open<0||claims<open) bad.push(`${file}: ${sql.replace(/\s+/g,' ').slice(0,160)}\n  ${plan.join('\n  ')}`);
     }
-  assert.ok(seen>=15,`found only ${seen} statements: the search in this test no longer matches the code`);
+  // Exact, so that a statement this search no longer sees fails here. Added or removed one on purpose: change the number.
+  assert.equal(seen,23,'statements about the jobs held now');
   assert.deepEqual(bad,[]);
 });
