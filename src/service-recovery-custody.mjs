@@ -253,6 +253,5 @@ export function verifyRecoveryArtifacts(candidate,dbFile,{maintenance=false,cloc
         if(after.ctimeNs!==stat.ctimeNs||after.mtimeNs!==stat.mtimeNs||named.ino!==stat.ino||named.dev!==stat.dev||h.digest('hex')!==row.sha256)throw unavailable();
       } finally { fs.closeSync(fd); }
     }
-    return uploads;
   } catch { throw unavailable(); } finally { db.close(); }
 }
