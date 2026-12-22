@@ -781,9 +781,9 @@ async function repositoryNotice(deadline) {
     if(performance.now()>=deadline) return null;
     const key=operator(), repository=repositoryOf(process.cwd()), turns=path.join(root,'repository-notices'), left=Math.ceil(deadline-performance.now());
     if(!repository||left<=0||turnTaken(turns,repository)) return null;
-    // Only a line that is shown uses up the day's turn: an empty or failed answer does not.
+    // An empty, failed or late answer leaves the day's turn free. A process that stops between the turn and its output has used it: one line too few, never two.
     const line=unreadLine(await unreadFor(repository,left,key));
-    return line&&takeDailyTurn(turns,repository)?terminalSafe(line):null;
+    return line&&performance.now()<deadline&&takeDailyTurn(turns,repository)?terminalSafe(line):null;
   } catch { return null; }
 }
 async function markInboxRead(items) {

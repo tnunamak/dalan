@@ -83,15 +83,17 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       ON CONFLICT(request_id) DO UPDATE SET thread_id=excluded.thread_id,created_ms=excluded.created_ms,closed=NULL`).run(requestId,threadId,now()); };
   const threadOf=requestId=>db.prepare('SELECT thread_id FROM thread_returns WHERE request_id=?').get(requestId)?.thread_id??null;
 
+  /** The store decides whether a question still waits for its owner. A worker that asked usually gives the job back, so the job is queued then. */
+  const waits=(requestId,questionId)=>store.waitingOnOwnerAnswers(requestId,questionId).length>0;
   /** Everything unread that has waited long enough for this thread (or for all). A question comes before a result. */
   function ready(at,threadId=null) {
     const mine=threadId===null?'':' AND t.thread_id=?', args=threadId===null?[]:[threadId], from=setting('on')??at, oldest=at-rules.maxAgeMs;
     const questions=!questionsOn()?[]:db.prepare(`SELECT t.thread_id,t.request_id,q.question_id,q.purpose,q.asked_at since
       FROM thread_returns t CROSS JOIN assignments a USING(request_id) CROSS JOIN job_questions q USING(request_id)
-      WHERE t.closed IS NULL${mine} AND a.status='claimed' AND q.answered_at IS NULL AND q.asked_at<=? AND q.asked_at>=?
-        AND NOT EXISTS(SELECT 1 FROM continuing_question_declines d WHERE d.request_id=q.request_id AND d.question_id=q.question_id)
+      WHERE t.closed IS NULL${mine} AND a.status IN ('queued','claimed') AND q.answered_at IS NULL AND q.asked_at<=? AND q.asked_at>=?
         AND NOT EXISTS(SELECT 1 FROM thread_message_items i WHERE i.request_id=q.request_id AND i.question_id=q.question_id)
-      ORDER BY q.asked_at`).all(...args,iso(at-rules.graceMs),iso(Math.max(from,oldest)));
+      ORDER BY q.asked_at`).all(...args,iso(at-rules.graceMs),iso(Math.max(from,oldest)))
+      .filter(row=>waits(row.request_id,row.question_id));
     const results=db.prepare(`SELECT t.thread_id,t.request_id,r.outcome,r.created_at since
       FROM thread_returns t CROSS JOIN assignments a USING(request_id) CROSS JOIN reports r USING(request_id)
       WHERE t.closed IS NULL${mine} AND a.status='finished' AND r.created_at<=? AND r.created_at>=? AND NOT ${SETTLED_RESULT}
@@ -215,9 +217,8 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     return reason;
   }
 
-  const unread=messageId=>db.prepare(`SELECT count(*) n FROM thread_message_items i JOIN assignments a USING(request_id) WHERE i.message_id=? AND CASE i.question_id
-      WHEN '' THEN NOT ${SETTLED_RESULT} ELSE a.status='claimed' AND EXISTS(SELECT 1 FROM job_questions q
-        WHERE q.request_id=i.request_id AND q.question_id=i.question_id AND q.answered_at IS NULL) END`).get(messageId).n>0;
+  const unread=messageId=>db.prepare(`SELECT i.request_id,i.question_id,NOT ${SETTLED_RESULT} open FROM thread_message_items i JOIN assignments a USING(request_id) WHERE i.message_id=?`)
+    .all(messageId).some(row=>row.question_id===''?row.open===1:waits(row.request_id,row.question_id));
   /** A message whose answer was lost, that an update or a crash interrupted, or whose turn T3 did not show yet. T3 keeps each message ID: when the thread shows it, it
    *  arrived. When not, the same ID and text go again, and T3 takes one ID only once, so a message that did arrive is not repeated. */
   async function lookAgain(message) {

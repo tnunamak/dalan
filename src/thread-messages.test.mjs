@@ -91,6 +91,15 @@ test('a question goes only when questions are on, does not wait ten minutes, and
   assert.ok(!w.texts(A).join().includes('WORKER')); 
 });
 
+test('a question is told also when the worker gave the job back, until it is answered or its time has ended',async t=>{
+  const w=world(t); w.part.on({questions:true}); w.at(1);
+  const park=()=>{ const id=w.submit(),claim=w.claim(id); w.store.askQuestion(id,claim,'q1','Which?',subject); w.store.releaseWorkerClaim(id,claim,1,'',{subject}); assert.equal(w.store.get(id).status,'queued'); return id; };
+  const id=park(); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1); assert.match(w.texts(A)[0],new RegExp(`Request ${id}: the worker has a question`));
+  w.at(RULES.readWithinMs); assert.equal(w.part.status().last_24h.started_but_not_read,1); w.store.answerQuestion(id,'q1','This one'); assert.equal(w.part.status().last_24h.started_but_not_read,0);
+  w.store.answerQuestion(park(),'q1','At once'); await w.look(HOUR); assert.equal(w.texts(A).length,1,'answered before the message');
+  w.t3.down=true; park(); await w.look(73*HOUR); w.t3.down=false; await w.look(HOUR); assert.equal(w.texts(A).length,1,'no answer can be given any more');
+});
+
 test('an answered question and a result that was read, decided or cancelled need no message',async t=>{
   const w=world(t); w.part.on({questions:true}); w.at(1);
   const asked=w.submit(), claim=w.claim(asked); w.store.askQuestion(asked,claim,'q1','Which?',subject); w.store.answerQuestion(asked,'q1','This one');

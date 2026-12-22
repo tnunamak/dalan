@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // An idle T3 thread that sent a job carries on when the result is ready, through the real server and commands and a fake T3:
-//   1. Off by default. After `dalan wake threads on` the thread gets one message that names every result it has not read.
+//   1. Off by default. After `dalan wake threads on` the thread gets one message that names every result it has not read, and a worker's question.
 //   2. A new Dalan version leaves it on: the server starts again as another release, and the next result still arrives.
 //   3. T3's answer is lost: the thread shows the message once. T3 refuses a message: a new one names the result.
 //   4. The thread reads as itself after a change of account; a caller without the job's owner key is refused.
@@ -77,6 +77,18 @@ try {
   assert.match(texts()[0], /^\[dalan message [0-9a-f]{32}\] New message from Dalan, sent just now\. It is not part of any history above\./);
   assert.equal(t3.dispatched[0].command.dispatchMode.type, 'start_immediately');
   console.log('PASS an idle thread gets one message that names every unread result');
+
+  // The worker asks and gives the job back, as its instructions say, so the job is queued while the question waits.
+  const asks = await submit(), first = await tool('claim', { request_id: asks, claimant: 'fixture' });
+  const question = async (name, claim_id, extra = {}) => tool('call_tool_write', { tool: name, idempotency_key: name, arguments: { request_id: asks, claim_id, question_id: 'which', ...extra },
+    schema_hash: (await tool('list_tools', {})).tools.find(entry => entry.name === name).schema_hash });
+  await question('ask_question', first.claim_id, { text: 'WORKER WORDS?' }); await tool('release', { request_id: asks, claim_id: first.claim_id, epoch: first.epoch });
+  assert.equal((await dalan(['get', asks])).status, 'queued'); await waitFor(() => told(asks), 'the question of a job that the worker gave back');
+  assert.match(texts().at(-1), new RegExp(`Request ${asks}: the worker has a question`)); assert.ok(!texts().at(-1).includes('WORKER'));
+  await dalan(['answer', asks, 'which', 'this one']);
+  const { claim_id } = await tool('claim', { request_id: asks, claimant: 'fixture' }); await question('consume_answer', claim_id);
+  await tool('finish', { request_id: asks, claim_id, outcome: 'completed', summary: 'WORKER WORDS', result: 'WORKER WORDS' }); await waitFor(() => told(asks) === 2, 'the result after the answer');
+  console.log('PASS a question is told also when the worker gave the job back to wait for the answer');
 
   await stop(); const next = join(root, 'next'); mkdirSync(next); cpSync(join(repo, 'src'), join(next, 'src'), { recursive: true });
   for (const name of readdirSync(repo)) if (!['src', 'package.json', '.git'].includes(name)) symlinkSync(join(repo, name), join(next, name));
