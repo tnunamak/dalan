@@ -3520,7 +3520,7 @@ export class Store {
   }
   pollHandoffRunCap(worker,subject) {
     // Shared worker capacity does not give this subject another subject's clock.
-    const held=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+    const held=this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       WHERE c.worker=? AND c.subject=? AND c.state='active' AND c.run_cap_deadline_at IS NOT NULL
         AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker,subject);
     let earliest=null,deadline=Infinity;
@@ -4207,7 +4207,7 @@ export class Store {
     if(!row||(c.claim_id&&row.claim_id!==c.claim_id)||!this.claimUnworked(row)) return false;
     if(this.priorBootUnstarted(row))return true;
     const windowEnd=Date.parse(row.claimed_at)+windowMs;
-    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.request_id<>?
+    return this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id) WHERE c.worker=? AND c.subject=? AND c.request_id<>?
       AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(row.worker,row.subject,row.request_id)
       .some(o=>Date.parse(o.last_successful_work_at)>windowEnd||this.claimWorkEvidence(o));
   }
@@ -4217,7 +4217,7 @@ export class Store {
   }
   // M-513: this worker holds a claim past its start window with no work evidence (claimUnworked).
   holdsUnworkedClaim(subject,worker,excludeId=null) {
-    return this.startWindowMs(worker)!==null&&this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+    return this.startWindowMs(worker)!==null&&this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`)
       .all(subject,worker,excludeId,excludeId).some(c=>this.claimUnworked(c)&&!this.deadlineExpired(c)&&!this.silenceExpired(c)&&!this.workerRunCapEnded(c));
   }
@@ -4225,7 +4225,7 @@ export class Store {
     if(this.holdsUnworkedClaim(subject,worker,excludeId))return 0;
     const max=this.maxUnstartedClaims(worker);
     if(max===0)return null; // disabled, not exhausted
-    const held=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+    const held=this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active'
       AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL`)
       .all(subject,worker,excludeId,excludeId);
@@ -5095,7 +5095,7 @@ export class Store {
   // Claimed assignments of this subject with owner notes the claimant has not yet read through get or claim.
   attention(subject,worker,generation,resumable=new Set()) {
     requirePollGeneration(generation);
-    return this.db.prepare(`SELECT c.*,count(n.sequence) note_count FROM claims c JOIN assignments a USING(request_id) JOIN owner_notes n ON n.request_id=c.request_id AND n.sequence>c.last_seen_note_seq
+    return this.db.prepare(`SELECT c.*,count(n.sequence) note_count FROM assignments a CROSS JOIN claims c USING(request_id) JOIN owner_notes n ON n.request_id=c.request_id AND n.sequence>c.last_seen_note_seq
       WHERE c.subject=? AND c.worker=? AND a.status='claimed' AND c.state='active' GROUP BY c.request_id ORDER BY min(n.sequence)`).all(subject,worker)
       // Poll hints cannot name a claim from another credential or an expired
       // claim that this very poll cannot offer for continuation.
@@ -6232,7 +6232,7 @@ export class Store {
   // This worker's expired claims, eligible only after verified host cessation.
   idleClaims(worker) {
     if(this.resumeIdleMs()<=0) return [];
-    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())}
+    return this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())}
       AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.claim_id=c.claim_id) ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c)&&this.fenceReleases(c));
   }
   workerClaimGapMs(worker) {
@@ -7349,7 +7349,7 @@ export class Store {
     const busy=this.db.prepare(`SELECT c.*,(SELECT e.at FROM lifecycle_events e
       WHERE e.request_id=c.request_id AND e.claim_id=c.claim_id AND e.type='claimed' AND e.reason='resume'
       ORDER BY e.rowid DESC LIMIT 1) AS resumed_at
-      FROM claims c JOIN assignments a USING(request_id)
+      FROM assignments a CROSS JOIN claims c USING(request_id)
       WHERE a.status='claimed' AND c.state='active' AND c.worker=?`).all(worker)
       .some(claim=>!this.leaseExpired(claim)&&(claim.first_workspace_tool_at!=null||
         now<Date.parse(claim.resumed_at??claim.claimed_at)+this.claimLeaseMs(claim)));
@@ -8117,7 +8117,7 @@ export class Store {
   // Claims the worker touched within the last 3 minutes. An older one is likely a dead run's and is listed to resume, so it does not count against the hint.
   recentClaimCount(worker) {
     const since=this.nowMs()-180000;
-    return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=?").all(worker)
+    return this.db.prepare("SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=?").all(worker)
       .filter(c=>Date.parse(c.last_claim_activity_at??c.claimed_at)>=since).length;
   }
   // `applyHint:false` is for the bridge's own picks (a finish handoff), which must see every eligible row: the hint only shapes what a worker is told.
@@ -8343,13 +8343,13 @@ export class Store {
     return Math.max(0,Math.min(w1Live()?poolRoom(this,worker,stops):tenantGateRoom(this),(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops))))-held);
   }
   quiesceCounts() {
-    const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();
+    const live=this.db.prepare("SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();
     const hostChecks=this.db.prepare("SELECT count(*) AS n FROM check_jobs WHERE status='running' OR stop_verified IS NOT 1").get().n;
     return {host_checks_unverified:hostChecks,live_leases:live.filter(claim=>!this.leaseExpired(claim)).length};
   }
   // Active claims for the operator, with the lease state that decides whether another claimant may take one over.
   claims() {
-    return this.db.prepare("SELECT c.*,a.priority FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at,c.rowid").all().map(c=>({
+    return this.db.prepare("SELECT c.*,a.priority FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND c.state='active' ORDER BY +c.claimed_at,c.rowid").all().map(c=>({
       request_id:c.request_id,claimant:c.claimant,subject:c.subject,claim_id:c.claim_id,epoch:c.epoch,claimed_at:c.claimed_at,last_activity_at:c.last_claim_activity_at??c.claimed_at,
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id),...this.stopUnprovedView(c)}));
   }
@@ -9289,7 +9289,7 @@ export class Store {
       // The worker-scoped path keeps its exact existing search and is never moved
       // ahead or behind by the ordinary maintenance cursor.
       stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
-        p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
+        p.request_id IS NOT NULL AS handoff_pending FROM assignments a CROSS JOIN claims c USING(request_id)
         LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
         WHERE a.status='claimed' AND c.state='active' AND (p.request_id IS NOT NULL OR c.run_cap_deadline_at IS NOT NULL) AND c.worker=?`)
         .all(worker).filter(c=>c.handoff_pending||this.workerRunCapEnded(c))
@@ -10260,7 +10260,7 @@ export class Store {
   allDeadlineLanesStarted(worker) {
     const capacity=this.deadlineCapacity(worker);
     if(capacity.state!=='known'||capacity.free_lanes!==0||!(capacity.lane_capacity>0))return false;
-    const active=this.db.prepare(`SELECT c.*,s.started_at,s.observable FROM claims c JOIN assignments a USING(request_id)
+    const active=this.db.prepare(`SELECT c.*,s.started_at,s.observable FROM assignments a CROSS JOIN claims c USING(request_id)
       LEFT JOIN start_deadlines s ON c.claim_id=s.claim_id
       WHERE c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker)
       .filter(claim=>!this.leaseExpired(claim)&&(capacity.scope!=='principal'||claim.lane_key===capacity.principal));
@@ -10693,7 +10693,7 @@ export class Store {
     const signalSubject=byPrincipal.length?null:this.signalPollSubject?.(worker);
     if(!byPrincipal.length&&!signalSubject) return unknown('no_active_subscription');
     const subject=byPrincipal[0]?.principal??signalSubject;
-    const subjectKeys=this.db.prepare("SELECT DISTINCT c.lane_key FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND c.lane_scope='subject' AND a.status='claimed'").all(worker).map(row=>row.lane_key);
+    const subjectKeys=this.db.prepare("SELECT DISTINCT c.lane_key FROM assignments a CROSS JOIN claims c USING(request_id) WHERE c.worker=? AND c.state='active' AND c.lane_scope='subject' AND a.status='claimed'").all(worker).map(row=>row.lane_key);
     const principals=[...new Set([...byPrincipal.map(sub=>sub.principal),subject,...subjectKeys])];
     if((scope==='principal'||subjectKeys.length>0)&&principals.length>1) {
       return {...unknown('ambiguous_principal_scope'),by_principal:Object.fromEntries(principals.map(principal=>{
@@ -10705,7 +10705,7 @@ export class Store {
     const laneCapacity=limits.laneCapacity??6;
     const lanes=sub?this.subscriptionFreeLanes(sub,laneCapacity,capacity,null,stops):this.freeLanes(subject,worker,laneCapacity,capacity,null,stops);
     const callerLanes=this.claimRoomWithinGap(subject,worker,Math.min(lanes,callerRoom)).available;
-    const laneEvidence=this.db.prepare("SELECT DISTINCT c.lane_scope,c.lane_key FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.state='active' AND a.status='claimed' ORDER BY c.lane_scope,c.lane_key").all(worker).map(row=>({lane_scope:row.lane_scope,lane_key:row.lane_key}));
+    const laneEvidence=this.db.prepare("SELECT DISTINCT c.lane_scope,c.lane_key FROM assignments a CROSS JOIN claims c USING(request_id) WHERE c.worker=? AND c.state='active' AND a.status='claimed' ORDER BY c.lane_scope,c.lane_key").all(worker).map(row=>({lane_scope:row.lane_scope,lane_key:row.lane_key}));
     return {...workerCap,state:'known',scope,source:sub?'subscription_policy':'signal_policy',free_lanes:lanes,free_lanes_for_callers:callerLanes,lane_capacity:Math.min(laneCapacity,capacity,max??Infinity),principal:scope==='principal'?subject:undefined,lane_evidence:laneEvidence};
   }
 }
