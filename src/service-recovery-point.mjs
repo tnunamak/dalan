@@ -284,9 +284,11 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       let proof,code;
       try { proof=certify(file); }
       catch(error) {
-        if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
+        // No record at all: the first backup of this home stopped before it was recorded, so nothing vouches for this copy yet.
+        const unrecorded=error.code==='restore_unverified'&&error.reason==='restore_witness_missing';
+        if(!unrecorded&&!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
           'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)&&!error.code?.startsWith('token_store_')) throw error;
-        code=error.code;
+        code=unrecorded?error.reason:error.code;
       }
       if(proof)return publish(file,proof);
       // Only a never-published, unqualified file in this check's private stage is removed.
