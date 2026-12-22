@@ -916,6 +916,14 @@ function withheldFromOtherConnection(response,withheld) {
   const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
   return {...kept,report:null,result_withheld:'This result was made under an earlier connection for this worker. A new pairing does not open it; the owner can read it with dalan get.'};
 }
+function mayReadWorkerJobDetails(row,worker,subject,connectionId) {
+  // Read compatibility follows the recorded recipient, not a live lease. A parked
+  // or completed worker still owns its view. NULL identifies the existing unpaired
+  // worker transport; a built-in pairing has to match the recorded ID exactly.
+  if(row.status==='queued'&&store.mayAct(worker,row.request_id)) return true;
+  return !!store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND subject=? AND worker=? AND connection_id IS ? LIMIT 1')
+    .get(row.request_id,subject,worker,connectionId);
+}
 function publicWorkerGet(response) {
   if(response.destination_approval) {
     const {actor,...approval}=response.destination_approval;
@@ -2661,6 +2669,17 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const requestId=id(a.request_id);
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const row=store.get(requestId);
+      if(!mayReadWorkerJobDetails(row,worker,subject,connectionId)) {
+        const fields=['request_id','status','target_worker','execution','review','created_at','valid_until','cancellation_requested','authority_revoked'];
+        const status=Object.fromEntries(fields.filter(field=>Object.hasOwn(row,field)).map(field=>[field,row[field]]));
+        // A re-paired worker keeps the safe legacy result-withheld explanation,
+        // without any details about the old connection's result or assignment.
+        const withheld=!!row.report&&connectionId!==null&&!store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND connection_id=?').get(requestId,connectionId);
+        const guidance=row.status==='claimed'
+          ? 'Not yours; slot free. No live claim of yours holds it. Leave it to its holder.'
+          : 'Not yours; slot free. This job is not held by you.';
+        return withheldFromOtherConnection({...status,report:null,holds_your_slot:false,uses_your_lane:false,guidance},withheld);
+      }
       if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       // The stable get takes no claim_id: the holder's own active grant is the one recovery is projected for.
