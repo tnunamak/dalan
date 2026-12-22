@@ -4,7 +4,7 @@
 //   unknown        the bridge cannot tell (transport uncertain, outcome unread); never paired with a retry hint
 // A code missing here serializes as "unknown" and fails scripts/refusal-acceptability-test.mjs, so a new code must be classified.
 const classes = {
-  yes_after_fix: ['admission_deferred','t3_metadata_timeout','missing_scope','missing_inputs','pinned_source_unavailable','invalid_field','invalid_schema','invalid_acceptance_checks','invalid_path','invalid_output_paths',
+  yes_after_fix: ['admission_deferred','implementation_untested','t3_metadata_timeout','missing_scope','missing_inputs','pinned_source_unavailable','invalid_field','invalid_schema','invalid_acceptance_checks','invalid_path','invalid_output_paths',
     'unknown_scope_path','ambiguous_path','unknown_path','undeclared_path','contradictory_scope','diff_outside_scope','sensitive_path','authority_claim',
     'scope_too_wide','brief_too_large','expected_output_too_large','instructions_too_large','missing_test_scope','invalid_valid_until',
     'head_sha_unsupported','validity_expired','expired','worker_pin_required','no_eligible_worker','continuing_worker_conflict','worker_paused',

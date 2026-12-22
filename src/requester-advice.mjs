@@ -8,6 +8,7 @@ export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, as
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
   admission_deferred:['admission','The bridge deferred the offer; this attempt did not queue work.','Check worker readiness after any supplied interval before deciding whether to offer the work.'],
+  implementation_untested:['admission','This job does not run bridge tests.','For a tested change, request execution host when the owner has allowed a runnable repository check, or arrange an independent owner check.'],
   t3_metadata_timeout:['admission','The destination could not be verified before the bridge queued any work.','Check that the original destination can be verified before offering the work.'],
   missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
   missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],

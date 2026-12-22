@@ -91,6 +91,7 @@ import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
+import { NOTE_ACKS_HINT, advertiseToolList, selectWorkerToolList } from './worker-tool-list.mjs';
 import { confinedDescriptorCapability, confinedWorkspaceTools } from './confined-descriptor.mjs';
 import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
@@ -119,8 +120,9 @@ import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccess
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
-import { admissionExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
-import { isFilteredHostRead } from './host-execution-policy.mjs';
+import { admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
+import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
+import { admitWholeRoute } from './w4-route.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun, settleOverdueVerifications, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
@@ -284,6 +286,7 @@ if(oauthMetadata) oauthMetadata.OAUTH_RESOURCE_METADATA=new URL(`/.well-known/oa
 const claimCapacity=loadCapacity();
 const catalogProfile=readEnv('DALAN_CATALOG_PROFILE')||'stable';
 const batchClaimProfile=catalogProfile==='batch-claim-v1';
+const workerToolList=selectWorkerToolList(readEnv('DALAN_WORKER_TOOL_LIST'));
 // Amendment 14 opt-in: the one setting that turns on executor readiness (poll-borne observations and the claim-time guard).
 const executorReadiness=readEnv('DALAN_EXECUTOR_READINESS')==='1';
 const t3ToolsSetting=readEnv('DALAN_ENABLE_T3_TOOLS')??'0';
@@ -995,12 +998,12 @@ const tools = [
   { name:'claim',description:'Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.',inputSchema:schema({request_id:string,claimant:string,acquisition_id:{type:'string',minLength:1,maxLength:128,pattern:'^[A-Za-z0-9_-]+$'},lease_ms:{type:'integer',minimum:1,maximum:store.limits.leaseMs}},['request_id','claimant']) },
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
-  { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut. Send up to 16 note_acks from exact get; malformed list shape rejects the entire call.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool,note_acks:noteAckList},['request_id','claim_id','note']) },
+  { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.'+NOTE_ACKS_HINT,inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool,note_acks:noteAckList},['request_id','claim_id','note']) },
   ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096},end_context:{type:'object',additionalProperties:false,required:['end_kind','detail'],properties:{end_kind:{type:'string',enum:['handed_back','tool_unavailable']},detail:{type:'string',enum:['run_ending','no_worker_started','refused','checkpoint_partial','unspecified','workspace_unavailable','required_tool_missing']}}}},['request_id','claim_id','epoch'])}]),
   // v3:392: the explicit checkpoint is offered directly wherever release is, so a worker whose run ends can leave one.
   ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[checkpointDefinition]),
   ...questionDefinitions,
-  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut. Send up to 16 note_acks from exact get; malformed list shape rejects the entire call.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},note_acks:noteAckList,artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024},usage:{type:'object',description:'Optional: what this job cost you, as you measured it: model, input_tokens, output_tokens, cost_usd, wall_ms. Lets the owner compare cost per accepted result.'}},['request_id','claim_id','outcome','result']) },
+  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.'+NOTE_ACKS_HINT,inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},note_acks:noteAckList,artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024},usage:{type:'object',description:'Optional: what this job cost you, as you measured it: model, input_tokens, output_tokens, cost_usd, wall_ms. Lets the owner compare cost per accepted result.'}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
   { name:'apply_patch',description:"Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",inputSchema:schema({request_id:string,claim_id:string,patch:{type:'string',maxLength:262144}},['request_id','claim_id','patch']) },
@@ -1136,12 +1139,13 @@ const scopeFor=name=>t3ReadTools.has(name)||readTools.has(name)?'dalan.read':'da
 const advertisedScope=name=>wireScope(scopeFor(name),legacyScopeNames(oauth));
 if(oauth) for(const item of tools) item.securitySchemes=[{type:'oauth2',scopes:[advertisedScope(item.name)]}];
 // Existing clients may still report these fields. Keep the frozen discovery schemas stable.
-const advertisedTools=['stable','legacy-v46'].includes(catalogProfile)?tools.map(tool=>{
+const profileTools=['stable','legacy-v46'].includes(catalogProfile)?tools.map(tool=>{
   if(tool.name!=='finish') return tool;
   const properties=Object.fromEntries(Object.entries(tool.inputSchema.properties)
     .filter(([field])=>!['runs','session','run_limit','usage'].includes(field)));
   return {...tool,inputSchema:{...tool.inputSchema,properties}};
 }):tools;
+const advertisedTools=advertiseToolList(profileTools,workerToolList);
 const availableWorkerTools=confinedWorkspaceTools(advertisedTools,disabled,workspaceHost);
 // During an update, refuse a changed catalog before either listener can expose it.
 const catalogGuardFile=path.join(configDir,'service-catalog.json');
@@ -3532,7 +3536,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(continuingSelection&&retry)store.owner(payload.request_id,owner);
       const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
       const admittedExecution=retry?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id)?.execution:undefined;
-      const {explicit:explicitExecution,effective:jobExecution}=admissionExecution({requested:body.execution,
+      let {explicit:explicitExecution,effective:jobExecution}=admissionExecution({requested:body.execution,
         admitted:admittedExecution,profileDefault:workers.defaultExecution});
       const quietOffer=quietRoute&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
       // Implementation work that names no worker goes only to workers the owner marked auto_implementation.
@@ -3763,6 +3767,45 @@ const adminServer=http.createServer(async(req,res)=>{
       // A preview never says "admissible" for a submit the real call would refuse; it checks the allowance and records nothing.
       if(dryRun&&payload&&!store.hasAssignment(payload.request_id)&&heldToRequesterAllowance()) assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
+      // Baseline admission has already validated the none route and sealed the
+      // requested repository scope. A positive host observation may improve
+      // only that ordinary job, never replace a required disclosure or approval.
+      const chooseImplicitHost=()=>{
+        if(!order||order.blocking||!['admissible','defer'].includes(order.verdict))return null;
+        if(!mayObserveImplicitHost({requested:body.execution,admitted:admittedExecution,
+          profileDefault:workers.defaultExecution,assignment:payload,isNew:isNew&&!store.hasAssignment(payload.request_id),
+          ordinary:!continuingSelection&&!scopeApproval&&!attachPrepared&&!Object.hasOwn(payload,'protocol')&&body.review!==true}))return null;
+        try {
+          const noneScope=store.destinationSnapshot(assignedWorker,'none',payload);
+          const hostScope=store.destinationSnapshot(assignedWorker,'host',payload);
+          if((noneScope?.revision??null)!==(hostScope?.revision??null)||
+            (hostScope?.revision??null)!==destinationRevision||(hostScope&&!hostScope.policy.allowed))return null;
+          admitWorkerAdapter(assignedWorker,'host',requiredCapabilities);
+          admitHostExecution(requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)&&name!==PINNED_CHECKOUT_PREPARED_DEPENDENCIES));
+          const definitions=new Map();
+          const checked=admitImplementation(payload,{execution:'host',worker:assignedWorker,preparedDefinitions:definitions});
+          const repo=payload.inputs[0].github_repo;
+          const ready=checked?.host_check_observation?.checks?.some(check=>
+            check.status==='prerequisites_observed'&&!check.check_id.startsWith('named/')&&
+            !hostCheckAuthorization(repo,check.check_id).refusal);
+          if(!ready||!definitions.size)return null;
+          admitWholeRoute(payload,{execution:'host',requirements:store.verificationRequirements(payload,'host',{warn:false})});
+          return {checked,definitions};
+        }catch{return null;}
+      };
+      const baselineReadiness=order?.check_readiness??null;
+      const baselineDefinitions=new Map(preparedCheckDefinitions);
+      const applyImplicitHost=proposal=>{
+        jobExecution=admissionExecution({requested:body.execution,admitted:admittedExecution,
+          profileDefault:workers.defaultExecution,implicitHostReady:!!proposal}).effective;
+        if(order)order.check_readiness=proposal?.checked??baselineReadiness;
+        preparedCheckDefinitions.clear();
+        for(const [id,spec] of proposal?.definitions??baselineDefinitions)preparedCheckDefinitions.set(id,spec);
+      };
+      if(dryRun) {
+        const proposal=chooseImplicitHost();
+        if(proposal)applyImplicitHost(proposal);
+      }
       let forecastW5=null;
       if(dryRun&&payload&&(!order||!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
           !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true))){
@@ -3796,7 +3839,7 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,409,{code:'admission_deferred',error:`deferred: ${order.reasons.map(r=>r.message).join('; ')}`,verdict:'defer',reasons:order.reasons,bytes:order.bytes,retry_after_seconds:order.retry_after_seconds,
           request_certainty:'declined',requester_advice:adviceFromVerdict(order)});
       }
-      const readiness=order?.check_readiness??null;
+      let readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
       // I/O can outlive a grant or an overlapping submit. During drain, admit only
@@ -3840,11 +3883,20 @@ const adminServer=http.createServer(async(req,res)=>{
       // Check and record happen in this synchronous step.
       const heldToAllowance=!committedAtSubmit&&heldToRequesterAllowance();
       const submit=heldToAllowance?store.submitWithRequesterAllowance.bind(store,loadRequesterAllowance()):store.submit.bind(store);
+      const hostProposal=chooseImplicitHost();
+      if(hostProposal){applyImplicitHost(hostProposal);readiness=order?.check_readiness??null;}
       mutationMayHaveCommitted=true;
       let result;
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
-            result=submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
+            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
+            try {result=submitOnce();} catch(error) {
+              // Local transactional insertion is the only fallback point. An
+              // existing/uncertain row is never replaced or submitted again.
+              if(!hostProposal||store.hasAssignment(payload.request_id))throw error;
+              applyImplicitHost(null);readiness=baselineReadiness;
+              result=submitOnce();
+            }
       } catch(error) {
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
         // store.submit is one transaction: when it threw and this request has no row, nothing was queued, so the refusal is definite.
@@ -3864,10 +3916,13 @@ const adminServer=http.createServer(async(req,res)=>{
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded_count:stored.scope_excluded.length});
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
+      // Two sends of one new job at the same moment: the later one may have looked at the checks before the first was stored
+      // with another execution. What it saw then is not about the stored job, so its reply leaves it out.
+      if(readiness?.host_check_observation&&readiness.host_check_observation.execution!==storedExecution)readiness=null;
       const stamped=store.db.prepare('SELECT delivery,consumer,required_capabilities FROM assignments WHERE request_id=?').get(payload.request_id);
       const storedCapabilities=JSON.parse(stamped?.required_capabilities??'[]');
       // target_branch: the branch the requester selected for publication, frozen at admission, or null when the job named none (M-509).
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
+      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {

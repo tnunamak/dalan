@@ -1,0 +1,7488 @@
+{
+ "stable t3=0": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "release",
+   "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "epoch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "checkpoint",
+   "description": "Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+     },
+     "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 4
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "key",
+     "summary"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "stable t3=1": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "release",
+   "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "epoch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "checkpoint",
+   "description": "Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+     },
+     "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 4
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "key",
+     "summary"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_list",
+   "description": "List T3 threads across projects or filter by project/cwd and status.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "active",
+       "settled",
+       "all"
+      ]
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_read",
+   "description": "Read a bounded T3 thread transcript.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "turns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+     },
+     "firstTurn": {
+      "type": "boolean"
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_create",
+   "description": "Create a T3 thread in any project or directory and start its first turn.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "prompt": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "projectPolicy": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "environmentMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "open": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "prompt"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_send",
+   "description": "Send to any T3 thread, including settled threads when wakeSettled is true.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "message": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "mode": {
+      "type": "string",
+      "enum": [
+       "refuse",
+       "queue",
+       "steer",
+       "restart"
+      ]
+     },
+     "wakeSettled": {
+      "type": "boolean"
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "threadId",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_wait",
+   "description": "Wait at most 90 seconds for a T3 turn; returns partial state on timeout.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "timeoutMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 90000
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_set",
+   "description": "Change a T3 thread provider, model, effort, permission, or mode.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "questions-v1 t3=0": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "release",
+   "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "epoch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "checkpoint",
+   "description": "Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+     },
+     "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 4
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "key",
+     "summary"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ask_question",
+   "description": "Ask an identified question under the current grant. Asking ends this run on the job: the question is parked, your claim can only release, and the job returns to the queue when the owner answers. The next claim gets the answer in parked_answer and must consume it before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     },
+     "purpose": {
+      "type": "string",
+      "enum": [
+       "clarification",
+       "human_decision",
+       "authentication",
+       "tool_permission"
+      ]
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id",
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "consume_answer",
+   "description": "Read and durably consume the identified question answer, once. A parked question is consumed by the next claim of the job (a later epoch), never by the run that asked. Refuses unanswered or stale questions.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     },
+     "runs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object"
+      },
+      "description": "Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone."
+     },
+     "session": {
+      "type": "object"
+     },
+     "run_limit": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "questions-v1 t3=1": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "release",
+   "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "epoch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "checkpoint",
+   "description": "Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+     },
+     "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 4
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "key",
+     "summary"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ask_question",
+   "description": "Ask an identified question under the current grant. Asking ends this run on the job: the question is parked, your claim can only release, and the job returns to the queue when the owner answers. The next claim gets the answer in parked_answer and must consume it before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     },
+     "purpose": {
+      "type": "string",
+      "enum": [
+       "clarification",
+       "human_decision",
+       "authentication",
+       "tool_permission"
+      ]
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id",
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "consume_answer",
+   "description": "Read and durably consume the identified question answer, once. A parked question is consumed by the next claim of the job (a later epoch), never by the run that asked. Refuses unanswered or stale questions.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     },
+     "runs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object"
+      },
+      "description": "Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone."
+     },
+     "session": {
+      "type": "object"
+     },
+     "run_limit": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_list",
+   "description": "List T3 threads across projects or filter by project/cwd and status.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "active",
+       "settled",
+       "all"
+      ]
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_read",
+   "description": "Read a bounded T3 thread transcript.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "turns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+     },
+     "firstTurn": {
+      "type": "boolean"
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_create",
+   "description": "Create a T3 thread in any project or directory and start its first turn.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "prompt": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "projectPolicy": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "environmentMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "open": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "prompt"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_send",
+   "description": "Send to any T3 thread, including settled threads when wakeSettled is true.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "message": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "mode": {
+      "type": "string",
+      "enum": [
+       "refuse",
+       "queue",
+       "steer",
+       "restart"
+      ]
+     },
+     "wakeSettled": {
+      "type": "boolean"
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "threadId",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_wait",
+   "description": "Wait at most 90 seconds for a T3 turn; returns partial state on timeout.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "timeoutMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 90000
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_set",
+   "description": "Change a T3 thread provider, model, effort, permission, or mode.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "batch-claim-v1 t3=0": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles. Declare free_slots reserved by your local executor, including zero if it cannot start work. If your owner enabled pending_wait for you, wait_ms (up to 45000) waits that long for work when none is listed; the reply then has waited_ms. An empty reply after a wait means end your turn.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "free_slots": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8
+     },
+     "wait_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 45000
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration. Use next (1 through 8) instead of request_id to claim as many queued assignments as your own executor has reserved slots for, with one acquisition_id. The reply contains claims and free_lanes.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     },
+     "next": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8
+     },
+     "heartbeat_ms": {
+      "type": "integer",
+      "minimum": 10000,
+      "maximum": 300000
+     },
+     "run_timeout_ms": {
+      "type": "integer",
+      "minimum": 10000,
+      "maximum": 3600000
+     }
+    },
+    "required": [
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available checks and delivery facts. For your active claim, pass claim_id to refresh activity and receive heartbeat guidance. For pinned read-only input, decode pinned_input_bundle.data_base64. If next_offset is present, pass it as input_offset and the same bundle sha256 as input_sha256; concatenate decoded bytes as one JSON bundle.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "input_offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 524288
+     },
+     "input_sha256": {
+      "type": "string",
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. A note over 4096 bytes is cut. A note that starts with BLOCKED: or QUESTION: only notifies the owner; it is not a question the requester can answer. To ask the requester, call ask_question, then release your claim.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "release",
+   "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "epoch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "checkpoint",
+   "description": "Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+     },
+     "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 4
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "key",
+     "summary"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ask_question",
+   "description": "Ask an identified question under the current grant. Asking ends this run on the job: the question is parked, your claim can only release, and the job returns to the queue when the owner answers. The next claim gets the answer in parked_answer and must consume it before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     },
+     "purpose": {
+      "type": "string",
+      "enum": [
+       "clarification",
+       "human_decision",
+       "authentication",
+       "tool_permission"
+      ]
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id",
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "consume_answer",
+   "description": "Read and durably consume the identified question answer, once. A parked question is consumed by the next claim of the job (a later epoch), never by the run that asked. Refuses unanswered or stale questions.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     },
+     "runs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object"
+      },
+      "description": "Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone."
+     },
+     "session": {
+      "type": "object"
+     },
+     "run_limit": {
+      "type": "string",
+      "maxLength": 1024
+     },
+     "capacity_feedback": {
+      "type": "string",
+      "enum": [
+       "capacity_rate_limited",
+       "capacity_unavailable"
+      ]
+     },
+     "retry_after_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 900000
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "batch-claim-v1 t3=1": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles. Declare free_slots reserved by your local executor, including zero if it cannot start work. If your owner enabled pending_wait for you, wait_ms (up to 45000) waits that long for work when none is listed; the reply then has waited_ms. An empty reply after a wait means end your turn.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "free_slots": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8
+     },
+     "wait_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 45000
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration. Use next (1 through 8) instead of request_id to claim as many queued assignments as your own executor has reserved slots for, with one acquisition_id. The reply contains claims and free_lanes.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     },
+     "next": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8
+     },
+     "heartbeat_ms": {
+      "type": "integer",
+      "minimum": 10000,
+      "maximum": 300000
+     },
+     "run_timeout_ms": {
+      "type": "integer",
+      "minimum": 10000,
+      "maximum": 3600000
+     }
+    },
+    "required": [
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available checks and delivery facts. For your active claim, pass claim_id to refresh activity and receive heartbeat guidance. For pinned read-only input, decode pinned_input_bundle.data_base64. If next_offset is present, pass it as input_offset and the same bundle sha256 as input_sha256; concatenate decoded bytes as one JSON bundle.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "input_offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 524288
+     },
+     "input_sha256": {
+      "type": "string",
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. A note over 4096 bytes is cut. A note that starts with BLOCKED: or QUESTION: only notifies the owner; it is not a question the requester can answer. To ask the requester, call ask_question, then release your claim.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "release",
+   "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "epoch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "checkpoint",
+   "description": "Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9_-]{1,80}$"
+     },
+     "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 4
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "key",
+     "summary"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ask_question",
+   "description": "Ask an identified question under the current grant. Asking ends this run on the job: the question is parked, your claim can only release, and the job returns to the queue when the owner answers. The next claim gets the answer in parked_answer and must consume it before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     },
+     "purpose": {
+      "type": "string",
+      "enum": [
+       "clarification",
+       "human_decision",
+       "authentication",
+       "tool_permission"
+      ]
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id",
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "consume_answer",
+   "description": "Read and durably consume the identified question answer, once. A parked question is consumed by the next claim of the job (a later epoch), never by the run that asked. Refuses unanswered or stale questions.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     },
+     "runs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object"
+      },
+      "description": "Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone."
+     },
+     "session": {
+      "type": "object"
+     },
+     "run_limit": {
+      "type": "string",
+      "maxLength": 1024
+     },
+     "capacity_feedback": {
+      "type": "string",
+      "enum": [
+       "capacity_rate_limited",
+       "capacity_unavailable"
+      ]
+     },
+     "retry_after_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 900000
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_list",
+   "description": "List T3 threads across projects or filter by project/cwd and status.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "active",
+       "settled",
+       "all"
+      ]
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_read",
+   "description": "Read a bounded T3 thread transcript.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "turns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+     },
+     "firstTurn": {
+      "type": "boolean"
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_create",
+   "description": "Create a T3 thread in any project or directory and start its first turn.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "prompt": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "projectPolicy": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "environmentMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "open": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "prompt"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_send",
+   "description": "Send to any T3 thread, including settled threads when wakeSettled is true.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "message": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "mode": {
+      "type": "string",
+      "enum": [
+       "refuse",
+       "queue",
+       "steer",
+       "restart"
+      ]
+     },
+     "wakeSettled": {
+      "type": "boolean"
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "threadId",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_wait",
+   "description": "Wait at most 90 seconds for a T3 turn; returns partial state on timeout.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "timeoutMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 90000
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_set",
+   "description": "Change a T3 thread provider, model, effort, permission, or mode.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "protocol-v0 t3=0": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ask_question",
+   "description": "Ask an identified question under the current grant. Asking ends this run on the job: the question is parked, your claim can only release, and the job returns to the queue when the owner answers. The next claim gets the answer in parked_answer and must consume it before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     },
+     "purpose": {
+      "type": "string",
+      "enum": [
+       "clarification",
+       "human_decision",
+       "authentication",
+       "tool_permission"
+      ]
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id",
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "consume_answer",
+   "description": "Read and durably consume the identified question answer, once. A parked question is consumed by the next claim of the job (a later epoch), never by the run that asked. Refuses unanswered or stale questions.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     },
+     "runs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object"
+      },
+      "description": "Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone."
+     },
+     "session": {
+      "type": "object"
+     },
+     "run_limit": {
+      "type": "string",
+      "maxLength": 1024
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "size": {
+      "type": "integer",
+      "minimum": 0
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "renew_claim",
+   "description": "Renew a current protocol grant using a durable command key and expected revision. An exact retry returns the original deadline; expired grants cannot renew.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "lease_ms"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "protocol-v0 t3=1": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "blocker": {
+      "type": "boolean"
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "ask_question",
+   "description": "Ask an identified question under the current grant. Asking ends this run on the job: the question is parked, your claim can only release, and the job returns to the queue when the owner answers. The next claim gets the answer in parked_answer and must consume it before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     },
+     "purpose": {
+      "type": "string",
+      "enum": [
+       "clarification",
+       "human_decision",
+       "authentication",
+       "tool_permission"
+      ]
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id",
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "consume_answer",
+   "description": "Read and durably consume the identified question answer, once. A parked question is consumed by the next claim of the job (a later epoch), never by the run that asked. Refuses unanswered or stale questions.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "question_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "question_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     },
+     "runs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object"
+      },
+      "description": "Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone."
+     },
+     "session": {
+      "type": "object"
+     },
+     "run_limit": {
+      "type": "string",
+      "maxLength": 1024
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "result"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 1024
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. For checks that allow selection, optional test_files names 1 to 16 existing permitted test files. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     },
+     "test_files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "size": {
+      "type": "integer",
+      "minimum": 0
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_list",
+   "description": "List T3 threads across projects or filter by project/cwd and status.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "active",
+       "settled",
+       "all"
+      ]
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_read",
+   "description": "Read a bounded T3 thread transcript.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "turns": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+     },
+     "firstTurn": {
+      "type": "boolean"
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_create",
+   "description": "Create a T3 thread in any project or directory and start its first turn.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "projectId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "cwd": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "prompt": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "workspaceMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "projectPolicy": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "environmentMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "open": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "prompt"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_send",
+   "description": "Send to any T3 thread, including settled threads when wakeSettled is true.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "message": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "mode": {
+      "type": "string",
+      "enum": [
+       "refuse",
+       "queue",
+       "steer",
+       "restart"
+      ]
+     },
+     "wakeSettled": {
+      "type": "boolean"
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "threadId",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_wait",
+   "description": "Wait at most 90 seconds for a T3 turn; returns partial state on timeout.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "timeoutMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 90000
+     },
+     "detail": {
+      "type": "string",
+      "enum": [
+       "answers",
+       "messages",
+       "full"
+      ]
+     },
+     "maxChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20000
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "t3_thread_set",
+   "description": "Change a T3 thread provider, model, effort, permission, or mode.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "threadId": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "provider": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "model": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "thinkingEffort": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "permission": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "interactionMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "speedMode": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16
+     }
+    },
+    "required": [
+     "threadId"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "notify_owner",
+   "description": "Send a short notification to the owner through the configured ntfy alert path.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string",
+      "maxLength": 1000
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "list_tools",
+   "description": "Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_read",
+   "description": "Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "call_tool_write",
+   "description": "Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "tool": {
+      "type": "string",
+      "maxLength": 512
+     },
+     "arguments": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "schema_hash": {
+      "type": "string",
+      "maxLength": 128
+     },
+     "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+     }
+    },
+    "required": [
+     "tool",
+     "arguments",
+     "schema_hash",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
+   "name": "renew_claim",
+   "description": "Renew a current protocol grant using a durable command key and expected revision. An exact retry returns the original deadline; expired grants cannot renew.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "lease_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+     },
+     "command_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+     },
+     "expected_revision": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "epoch": {
+      "type": "integer",
+      "minimum": 1
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "lease_ms"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   }
+  }
+ ],
+ "legacy-v46 t3=0": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. With resume wake enabled, only a retry with the same claimant and acquisition_id receives the same active claim.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 4096
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "summary",
+     "result"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   }
+  }
+ ],
+ "legacy-v46 t3=1": [
+  {
+   "name": "list_pending",
+   "description": "List up to 50 queued assignment IDs and titles.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "claim",
+   "description": "Claim one immutable assignment and see available_checks before choosing run_check.check_id. With resume wake enabled, only a retry with the same claimant and acquisition_id receives the same active claim.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claimant": {
+      "type": "string"
+     },
+     "acquisition_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claimant"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "get",
+   "description": "Read assignment, available_checks, cancellation, progress, report and delivery facts.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "ack_message",
+   "description": "Acknowledge a lightweight message after reading it; no claim or finish is needed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "message_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "progress",
+   "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 4096
+     },
+     "blocker": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "note"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "finish",
+   "description": "Store a terminal worker report; completion is not owner acceptance.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "outcome": {
+      "type": "string",
+      "enum": [
+       "completed",
+       "blocked",
+       "failed"
+      ]
+     },
+     "summary": {
+      "type": "string",
+      "maxLength": 4096
+     },
+     "result": {
+      "type": "string",
+      "maxLength": 262144
+     },
+     "artifact_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "outcome",
+     "summary",
+     "result"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "list_files",
+   "description": "List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "read_file",
+   "description": "Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "start_line": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "max_lines": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "path"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "apply_patch",
+   "description": "Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "patch": {
+      "type": "string",
+      "maxLength": 262144
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "patch"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "run_check",
+   "description": "Start a listed repository check. Returns immediately for long checks; poll workspace_result for status and result. Fast checks may return a completed receipt. Unknown check_id returns available IDs.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "check_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "check_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "workspace_result",
+   "description": "Read the current diff, available_checks, check receipts, and artifact references.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "name": "artifact_chunk",
+   "description": "Upload a sealed artifact for any claimed assignment, including read-only assignments.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "request_id": {
+      "type": "string"
+     },
+     "claim_id": {
+      "type": "string"
+     },
+     "artifact_id": {
+      "type": "string"
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "data_base64": {
+      "type": "string"
+     },
+     "final": {
+      "type": "boolean"
+     },
+     "sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+     }
+    },
+    "required": [
+     "request_id",
+     "claim_id",
+     "artifact_id",
+     "offset",
+     "data_base64"
+    ],
+    "additionalProperties": false
+   }
+  }
+ ]
+}

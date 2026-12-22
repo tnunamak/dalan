@@ -9,12 +9,12 @@ const fetch=fetchForPublicHost('dot-bridge.example.test');
 // The stable and questions-v1 pins include the direct checkpoint tool and the release text that points to it.
 // The questions-v1 and protocol-v0 pins include the parked-question wording of the ask and consume tools (678b3aea).
 const hashes={
-  'stable/t3-0':'c0fd42f47cb7145464dc308d16693646f464f265403863a2c605364e8a2d417b',
-  'stable/t3-1':'28e3285a4657e541572ae4c4f04fb578606f1289d5a79b1732529ce7d393e021',
-  'questions-v1/t3-0':'435841073a2721b02876be0257db8091a5d426970456f30694e958a27c9615f7',
-  'questions-v1/t3-1':'eef936855c1935bfd7eb6f6726d8908a0f9e669605be77e2d5190093e2b7183c',
-  'protocol-v0/t3-0':'dbe3f15b8e2644d7a42c4bab47e31065892b7db3abf598684840e3dd329d7ea9',
-  'protocol-v0/t3-1':'62fea32d934a08538b6513928282f52d6de10e643fae3a3f410428a044549e74',
+  'stable/t3-0':'f0f0e055d66087413f2dd0006ae6195cfc8754e70eaf5e115f1749a246e9a01e',
+  'stable/t3-1':'a89b204167af812aabd99456bcdf056fea3b83134388ed50fda4eaaae7f6e64c',
+  'questions-v1/t3-0':'91c148f7b898e9c1fa820e2ba50d3c15b7a3f41da135b2dde8f813da5b8886e0',
+  'questions-v1/t3-1':'52c023ab5b88d9cb5f371c23b1d1a32ad784d862c3416d886157b4666d69a6df',
+  'protocol-v0/t3-0':'b6c1b395208ea5bcd789758f4e0ddc848083ac94ed992470689b2054d595fc7c',
+  'protocol-v0/t3-1':'ef4c2c1d6a4e3d24980d3c0a969fd6f2152f793cf57ea9c62c8eebcbbb8b68d0',
   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
   'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
 };
@@ -37,7 +37,6 @@ for(const key of observedKey===undefined?Object.keys(hashes):[observedKey]) {
         runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},
         session:{type:'object'},
         run_limit:{type:'string',maxLength:1024},
-        usage:{type:'object',description:'Optional: what this job cost you, as you measured it: model, input_tokens, output_tokens, cost_usd, wall_ms. Lets the owner compare cost per accepted result.'},
       })) {
         assert.deepEqual(properties[field],schema,`${profile} finish evidence ${field}`);
         assert(!required.includes(field),`${profile} finish evidence ${field} must be optional`);

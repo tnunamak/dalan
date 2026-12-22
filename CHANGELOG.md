@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.100
+
+An update from 0.9.98 no longer changes the tools your workers see, so you do not have to refresh the connector in ChatGPT or another hosted client. A code change can now come back tested without you asking for it.
+
+### Before you update
+
+- **From 0.9.98.** This update changes the format of your data (database schema 90 to 92). Run `dalan service update --yes`. Dalan keeps a full copy from before the update. `dalan service go-back` puts it back; the work done since is then lost. The update needs about twice the size of your settings and data as free disk space. The tool list stays the same: no refresh is needed.
+- **From 0.9.99, 0.9.94 or 0.9.93.** Your data already has the new format. These releases had the newer tool list, and this one starts with the older list, so the updater stops and asks. Run `dalan service update --yes`. Then either refresh the connector in each hosted client, or [switch the newer list on](docs/service-setup.md#switch-on-the-newer-tool-list) right away; your clients then keep the list they have.
+- **From 0.9.91 to 0.9.97, without 0.9.93 and 0.9.94.** The updater of these versions refuses a change of the data format: it changes nothing and your bridge keeps running. Use the updater of this release instead: run `DALAN_NO_FOLLOW=1 npx @tnunamak/dalan@0.9.100 service update --yes`, with `--home` if your bridge is not in the default place.
+
+### Changes
+
+- **The tool list stays as it was.** Workers see the list of 0.9.98 until you set `DALAN_WORKER_TOOL_LIST=0.9.99`. The newer list lets a worker confirm the messages it read, say why a job failed, report its token use and say that its session ends.
+- **A code change comes back tested by default.** When you send a code change and do not say how to test it, Dalan now runs the check that you approved for that repository, with the same limits and isolation as before. It runs only checks on your approved list whose declared prerequisites are present. A repository without such a check works as before, and the reply to your job now says that the change will not be tested. To keep a job untested, send it with `--execution none`.
+- **Two sends of one job at the same moment.** Both replies now describe the job as it was stored.
+
 ## 0.9.99
 
 Dalan is one version again. Until now 0.9.93 and 0.9.94 had features that 0.9.95 to 0.9.98 lacked, and the later ones had fixes that the earlier ones lacked. This release has both.

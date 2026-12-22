@@ -94,8 +94,7 @@ try {
   assert.equal(retrieved.value?.report?.result,'Original worker finished.');
   const enabled=await start('questions-v1'),enabledCatalog=await snapshot(enabled);
   const batch=await start('batch-claim-v1'),batchCatalog=await snapshot(batch);
-  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024},
-    usage:{type:'object',description:'Optional: what this job cost you, as you measured it: model, input_tokens, output_tokens, cost_usd, wall_ms. Lets the owner compare cost per accepted result.'}};
+  const finishEvidence={runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}};
   function withoutFinishEvidence(catalog) {
     const tools=structuredClone(catalog.tools);
     const {properties,required}=tools.tools.find(tool=>tool.name==='finish').inputSchema;
@@ -136,9 +135,9 @@ try {
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
-    stable:'f0ee5b493e279ecc914ee4cd0e5ca9e1b4ad57f8bef2ef05142bb7ad81f7aa50',
-    questions:'22a4c163580dcb4fdcd3ff1c936a5a5e8400d9e9b18b9946fb6d63fa5f94cd71',
-    batch:'83257d93f33983181cbd429485ddd200f624a3819921821aad69cd80c1220146',
+    stable:'ae847c807e104317420373d0083159f46fe757ad1bf20b1be02dd3aa5769520b',
+    questions:'201fbb5affb708abfd6d2e97693b25b23ef515f0f5107d5fe7b97c45a1d7aa2c',
+    batch:'5f89c58c3acb10f1a78df9018c5fa6f9303644385ff98f95b8f6521d00283645',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));

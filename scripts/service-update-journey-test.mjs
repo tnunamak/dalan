@@ -109,7 +109,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       const file = path.join(candidate, 'src/server.mjs');
       const original = fs.readFileSync(file, 'utf8');
       // Change an exposed descriptor before the server builds its discovery catalog.
-      const at = original.indexOf('const advertisedTools=');
+      const at = original.indexOf('const profileTools=');
       assert(at > 0);
       fs.writeFileSync(file, original.slice(0, at) + "tools[0]={...tools[0],description:tools[0].description+' Changed release description.'};\n" + original.slice(at));
     }

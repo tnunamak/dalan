@@ -17,9 +17,18 @@ export const parseExecution = (value, what = 'execution') => {
 
 // An opener may ask explicitly; an omitted mode is a server decision, not a
 // transport promise. A replay without an explicit mode uses its admitted one.
-export function admissionExecution({requested, admitted, profileDefault}) {
+export function admissionExecution({requested, admitted, profileDefault, implicitHostReady = false}) {
   const explicit=requested===undefined?null:parseExecution(requested);
-  return {explicit,effective:explicit??admitted??parseExecution(profileDefault,'admission profile execution')};
+  const effective=explicit??admitted??parseExecution(profileDefault,'admission profile execution');
+  return {explicit,effective:explicit===null&&admitted==null&&effective==='none'&&implicitHostReady===true?'host':effective};
+}
+
+// Only a new, ordinary, single pinned implementation is eligible for the
+// optional host observation. An explicit choice or admitted retry is immutable.
+export function mayObserveImplicitHost({requested, admitted, profileDefault, assignment, isNew, ordinary}) {
+  return requested===undefined&&admitted==null&&profileDefault==='none'&&isNew===true&&ordinary===true&&
+    assignment?.execution_scope==='implementation'&&assignment.inputs?.length===1&&
+    typeof assignment.inputs[0]?.github_repo==='string';
 }
 
 // Vocabulary of design section 13. A check may require any of these.
