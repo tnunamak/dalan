@@ -134,7 +134,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const version=value=>typeof value==='string'&&/^\d+\.\d+\.\d+$/.test(value)?value:null;
     const available=version(plugin.marketplace_version);
     if(plugin.matches_bridge!==true&&plugin.matches_bridge!==false) {
-      lines.push(`Requester plugin ${label}: Can't tell if Dalan is up to date. If you use it here, check the app's plugin settings${available?` for Dalan version ${available}`:''}.`);
+      lines.push(`Requester plugin ${label}: can't tell whether it is up to date. If you use Dalan in ${label}, open its plugin settings, ${available?`update Dalan to ${available} if it is older`:'update Dalan if an update is offered'}, then start a new session.`);
       continue;
     }
     const match=plugin.matches_bridge?'matches bridge':'does not match bridge';

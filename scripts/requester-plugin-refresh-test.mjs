@@ -79,15 +79,15 @@ test('status says exactly how to check a requester plugin with an unreadable mat
   const claude_code={installed_version:null,marketplace_version:'0.9.91',matches_bridge:null};
   const codex={installed_version:'0.9.86',marketplace_version:'0.9.91'};
   assert.deepEqual(lines({claude_code,codex}),[
-    "Requester plugin Claude Code: Can't tell if Dalan is up to date. If you use it here, check the app's plugin settings for Dalan version 0.9.91.",
-    "Requester plugin Codex: Can't tell if Dalan is up to date. If you use it here, check the app's plugin settings for Dalan version 0.9.91.",
+    "Requester plugin Claude Code: can't tell whether it is up to date. If you use Dalan in Claude Code, open its plugin settings, update Dalan to 0.9.91 if it is older, then start a new session.",
+    "Requester plugin Codex: can't tell whether it is up to date. If you use Dalan in Codex, open its plugin settings, update Dalan to 0.9.91 if it is older, then start a new session.",
   ]);
   assert.deepEqual(lines({
     claude_code:{...claude_code,marketplace_version:null},
     codex:{...codex,marketplace_version:'unreadable'},
   }),[
-    "Requester plugin Claude Code: Can't tell if Dalan is up to date. If you use it here, check the app's plugin settings.",
-    "Requester plugin Codex: Can't tell if Dalan is up to date. If you use it here, check the app's plugin settings.",
+    "Requester plugin Claude Code: can't tell whether it is up to date. If you use Dalan in Claude Code, open its plugin settings, update Dalan if an update is offered, then start a new session.",
+    "Requester plugin Codex: can't tell whether it is up to date. If you use Dalan in Codex, open its plugin settings, update Dalan if an update is offered, then start a new session.",
   ]);
   assert.deepEqual(lines({
     claude_code:{installed_version:'0.9.91',marketplace_version:null,matches_bridge:true},
