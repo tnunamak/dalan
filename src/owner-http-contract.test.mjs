@@ -12,10 +12,12 @@ test('owner recent jobs project an open verification as checking before filterin
       CREATE TABLE claims(request_id,worker);
       CREATE TABLE policy_work_orders(request_id,state,routing,worker,created_at,child_request_id,payload);
       CREATE TABLE frozen_publication(request_id,fields);
-      CREATE TABLE delegated_result_obligations(request_id,kind,state);
+      CREATE TABLE reports(request_id,receipt_id);
+      CREATE TABLE delegated_result_obligations(report_id,request_id,kind,state);
       INSERT INTO assignments(request_id,status,target_worker,created_at,payload) VALUES('fixture-job','finished','dot','2026-01-01','{}');
       INSERT INTO frozen_publication VALUES('fixture-job','{"base_ref":"dev"}');
-      INSERT INTO delegated_result_obligations VALUES('fixture-job','verification','open');`);
+      INSERT INTO reports VALUES('fixture-job','fixture-report');
+      INSERT INTO delegated_result_obligations VALUES('fixture-report','fixture-job','verification','open');`);
     const item={id:'fixture-job',capability:'a'.repeat(64)};
     const store={db,nowMs:()=>Date.parse('2026-01-02'),
       owner:(id,proof)=>assert.deepEqual({id,capability:proof},item)};
