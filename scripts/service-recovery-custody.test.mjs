@@ -11,6 +11,7 @@ import { revokeRoles } from '../src/service-roles.mjs';
 import { uninstallService } from '../src/service.mjs';
 import { requireRecoveryReadback, verifyRecoveryArtifacts, requireUpgradeCustody, recoveryConfigGeneration, legacyRecoveryConfigGeneration } from '../src/service-recovery-custody.mjs';
 import { AsStore } from '../src/as-store.mjs';
+import { backupBeforeMigration } from '../src/pre-migration-backup.mjs';
 import { snapshotSqlite } from '../src/as-snapshot.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
@@ -605,6 +606,28 @@ for(const [kind,setup,code] of [
     assert.equal(plan({...h,copy:path.join(h.data,copy)}).witness.code,'restore_config_unverified','archive-only');
   });
 }
+
+for(const [first,then] of [['cleanup','ready'],['ready','cleanup']]) {
+  test(`an upgrade goes ahead when the token store turns from ${first} to ${then} while the database is copied`,t=>{
+    const h=make(t);new Store(h.db).db.close();tokenStore(h).close();
+    const mark=state=>{const d=new DatabaseSync(path.join(h.config,'as.sqlite'));d.prepare('UPDATE as_storage_meta SET state=?').run(state);d.close();};
+    mark(first);
+    const db=new DatabaseSync(h.db);t.after(()=>db.close());
+    const flipping={prepare:sql=>{if(sql.startsWith('VACUUM INTO'))mark(then);return db.prepare(sql);}};
+    const file=backupBeforeMigration(flipping,h.db,89,{key:snapshotKey(readOwnerKey(h.db)),configRoot:h.config,witnessRoot:h.witnessRoot,managedUpdate:true});
+    const {header}=readSealedHeader(file);
+    assert.equal(header.config_generation,null,'one unproved read makes the copy archive-only');
+    assert.equal(header.token_store_binding,undefined);
+  });
+}
+
+test('an upgrade stops when the owner settings change while the database is copied, without advice about disk space',t=>{
+  const h=make(t);new Store(h.db).db.close();tokenStore(h).close();
+  const db=new DatabaseSync(h.db);t.after(()=>db.close());
+  const changing={prepare:sql=>{if(sql.startsWith('VACUUM INTO'))privateFile(path.join(h.config,'added-during-copy'),'x');return db.prepare(sql);}};
+  assert.throws(()=>backupBeforeMigration(changing,h.db,89,{key:snapshotKey(readOwnerKey(h.db)),configRoot:h.config,witnessRoot:h.witnessRoot,managedUpdate:true}),
+    error=>error.code==='owner_configuration_changed'&&/settings changed while/.test(error.message)&&!/disk space/i.test(error.message));
+});
 
 test('an upgrade with a provable token store still records its mark; another refusal still stops the upgrade without advice about disk space',t=>{
   const h=make(t);new Store(h.db).db.close();tokenStore(h).close();

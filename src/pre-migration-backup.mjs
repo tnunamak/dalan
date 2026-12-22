@@ -74,15 +74,16 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
   for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}${tag}.bak`);
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
   const witnesses=()=>witnessRoot??defaultWitnessRoot(filename,{adopt:true});
+  let tokenStoreUnproved=false;
   const configProofOrNull=()=>{
     try { return recoveryConfigProof(configRoot,key,{scratchDirectory:dir}); }
-    catch(error) { if(error.code?.startsWith('token_store_'))return null; throw error; }
+    catch(error) { if(error.code?.startsWith('token_store_')) { tokenStoreUnproved=true; return null; } throw error; }
   };
   try {
     // The login-token database is not something this upgrade changes. When it cannot be proved (marker in cleanup, no marker table, an empty
     // file, a leftover sidecar without the file, a missing storage key, busy, unreadable), the copy records no configuration generation:
     // it is archive-only, which is what a copy with no configuration proof already means. Every other refusal still stops the upgrade.
-    const proof=configProofOrNull(), config_generation=proof?.generation??null;
+    let proof=configProofOrNull();
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
     fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
     db.prepare('VACUUM INTO ?').run(scratch);
@@ -90,7 +91,12 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const issuer = issuerGeneration(configRoot);
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
-    if((configProofOrNull()?.generation??null)!==config_generation)throw new Error('owner configuration changed during the snapshot');
+    // One unproved read, before or after the copy, makes the copy archive-only. Only two proved reads can show a change.
+    const after=tokenStoreUnproved?null:configProofOrNull();
+    if(tokenStoreUnproved)proof=null;
+    else if((after?.generation??null)!==(proof?.generation??null))
+      throw Object.assign(new Error('the owner settings changed while the database was copied; start again'),{code:'owner_configuration_changed'});
+    const config_generation=proof?.generation??null;
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(proof?.token_store?{token_store_binding:proof.token_store}:{}), schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     writeWitness(witnesses(), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
