@@ -97,13 +97,27 @@ test('an unverified, failed or incomplete update performs no backup write or del
 test('manual backup rotates default witnessed paths only, newest two by default and configurable',t=>{
   const {root,file,witnessRoot}=fixture(t);
   const custom=makeManagedBackup(file,{witnessRoot,out:path.join(root,'saved-by-user.bak')});
+  assert.equal(custom.backup_retention.kept_count,0,'a custom --out archive is not a kept rotating backup');
+  assert.equal(custom.backup_retention.kept_bytes,0);
+  // Partial, unrelated and unverified lookalike files are never counted as kept.
+  fs.writeFileSync(path.join(root,'.bridge.db.backup-sealing-123-456'),'partial',{mode:0o600});
+  fs.writeFileSync(path.join(root,'bridge.db.notes.bak'),'unrelated',{mode:0o600});
+  fs.writeFileSync(path.join(root,'bridge.db.backup-20200101T000000Z.bak'),'lookalike',{mode:0o600});
   const a=makeManagedBackup(file,{witnessRoot}),b=makeManagedBackup(file,{witnessRoot});
+  assert.equal(a.backup_retention.kept_count,1);
+  assert.equal(a.backup_retention.kept_bytes,a.size);
+  assert.equal(b.backup_retention.kept_count,2);
+  assert.equal(b.backup_retention.kept_bytes,a.size+b.size);
   const c=makeManagedBackup(file,{witnessRoot});
+  assert.equal(c.backup_retention.kept_count,2,'rotation keeps the newest two');
+  assert.equal(c.backup_retention.kept_bytes,b.size+c.size);
   assert.equal(c.backup_retention.deleted.length,1);
   assert.equal(c.backup_retention.deleted[0].path,a.path);
   assert.equal(c.backup_retention.bytes_freed,a.size);
   assert.ok(fs.existsSync(b.path));assert.ok(fs.existsSync(custom.path));
   const d=makeManagedBackup(file,{witnessRoot,keep:1});
+  assert.equal(d.backup_retention.kept_count,1);
+  assert.equal(d.backup_retention.kept_bytes,d.size);
   assert.deepEqual(d.backup_retention.deleted.map(x=>x.path).sort(),[b.path,c.path].sort());
   assert.ok(fs.existsSync(d.path));assert.ok(fs.existsSync(custom.path));
   assert.throws(()=>backupKeep('0'),/whole number/);
@@ -129,6 +143,12 @@ test('the public manual command rotates a newly written standard backup',t=>{
   assert.ok(!fs.existsSync(a.path),'the first written backup must no longer exist');
   assert.ok(fs.existsSync(b.path));assert.ok(fs.existsSync(c.path));
   assert.equal(c.backup_retention.bytes_freed,a.size);
+  assert.equal(c.backup_retention.kept_count,2);
+  assert.equal(c.backup_retention.kept_bytes,b.size+c.size);
+  const plain=dbBackupCommand('backup',[],{...context,json:false}).result;
+  const written=plain.match(/^backup written: (.+)$/m)[1];
+  const total=fs.statSync(c.path).size+fs.statSync(written).size;
+  assert.match(plain,new RegExp(`^verified rotating backups kept: 2 \\(total ${total} bytes `,'m'));
 });
 
 test('a migrating update without its own witnessed pre-copy cannot retire the last verified pair',t=>{
