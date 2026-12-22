@@ -251,13 +251,13 @@ test('requested revocation cannot create a missing authorization store',t=>{
   assert.equal(fs.existsSync(file),false);
 });
 
-test('managed update does not treat a successful dry migration as full encrypted custody',t=>{
+test('managed update accepts a rehearsal only for the schema that is on disk',t=>{
   const h=make(t);
   assert.equal(requireUpgradeCustody(h.db,undefined),null,'no Store is not proof of an installed home');
   const s=new Store(h.db);s.db.close();
   assert.equal(requireUpgradeCustody(h.db,{ok:true,schema_from:schema,schema_to:schema}),schema);
-  assert.throws(()=>requireUpgradeCustody(h.db,{ok:true,schema_from:schema,schema_to:schema+1}),{code:'upgrade_custody_unverified'});
-  for(const args of [null,{ok:true,schema_from:schema-1,schema_to:schema}])
+  assert.equal(requireUpgradeCustody(h.db,{ok:true,schema_from:schema,schema_to:schema+1}),schema,'the updater keeps its own full copy for a format change');
+  for(const args of [null,{ok:false,schema_from:schema,schema_to:schema+1},{ok:true,schema_from:schema-1,schema_to:schema},{ok:true,schema_from:schema,schema_to:schema-1}])
     assert.throws(()=>requireUpgradeCustody(h.db,args),{code:'upgrade_inputs_unverified'});
 });
 

@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
-import { updateService } from '../src/service-update.mjs';
+import { updateService, serviceStatus } from '../src/service-update.mjs';
 import './requester-plugin-refresh-test.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -428,16 +428,77 @@ test('a successful rehearsal is recorded, and a schema that differs from it roll
   assert.equal(fs.realpathSync(path.join(bad.home, 'current')), bad.oldRepo);
 });
 
-// r091-v3-w6-restore-recovery: a managed update that would change the schema stops before anything is journaled, stopped or switched.
-test('a rehearsal that would change the Store schema refuses the update before anything starts', async t => {
+// A change of the data format is one-way for the old release, so the owner says yes, and the full copy from before stays.
+const formatChange = { schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION + 1, ok: true };
+function formatChangeFixture(t) {
   const f = fixture(t);
   seedDatabase(f.home);
-  f.seams.rehearseMigration = async () => ({ schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION + 1, ok: true });
-  await assert.rejects(updateService({ home: f.home }, f.seams), { code: 'upgrade_custody_unverified' });
-  assert.equal(f.result().outcome, 'upgrade_custody_unverified');
+  f.seams.rehearseMigration = async () => formatChange;
+  let up = false;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') up = true; };
+  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION + Number(up), enable_workspace: false });
+  return f;
+}
+
+test('a change of the data format is not switched without --yes, and the owner is told why', async t => {
+  const f = formatChangeFixture(t);
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'data_format_change_requires_yes');
+  assert.equal(f.result().outcome, 'data_format_change_requires_yes');
+  assert.match(f.result().message, /1\.0\.0 cannot read the new format.*Nothing was switched.*--yes/s);
   assert.deepEqual(f.calls, [], 'no service action was taken');
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
   assert.equal(f.journal(), null);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false, 'the release is not marked failed');
+});
+
+test('a change of the data format keeps the full copy from before, and its printed steps bring that state back', async t => {
+  const f = formatChangeFixture(t), data = path.join(f.home, '.local/share/dot-bridge'), config = path.join(f.home, '.config/dot-bridge');
+  const note = path.join(data, 'note.txt'), inode = fs.statSync(config).ino;
+  fs.writeFileSync(note, 'before', { mode: 0o600 });
+  const receipt = fs.readFileSync(path.join(config, 'service-install.json'), 'utf8');
+  const done = await updateService({ home: f.home, yes: true }, f.seams);
+  assert.equal(done.outcome, 'updated');
+  assert.equal(f.journal(), null);
+  assert.ok(done.kept.startsWith(path.join(f.home, 'update-backup.kept-')));
+  assert.equal(f.result().message, done.message);
+  assert.deepEqual(serviceStatus({ home: f.home }).kept_updates, [{ path: done.kept, remedy: done.message }]);
+  fs.writeFileSync(note, 'after');
+  fs.writeFileSync(path.join(data, 'new.txt'), 'after');
+  // Run the printed commands as they are, without the two service commands.
+  const steps = done.message.match(/run: (.*)\. When you are sure/)[1].split(' && ');
+  assert.deepEqual([steps[0], steps.at(-1)], ['systemctl --user stop dalan-fixture.service', 'systemctl --user start dalan-fixture.service']);
+  const run = spawnSync('/bin/sh', ['-c', steps.slice(1, -1).join(' && ')], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(fs.readFileSync(note, 'utf8'), 'before');
+  assert.equal(fs.existsSync(path.join(data, 'new.txt')), false);
+  assert.equal(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8'), receipt);
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
+  assert.equal(fs.statSync(config).ino, inode, 'the folder identity that the service checks is unchanged');
+});
+
+test('a saved copy that differs from the stopped service stops a change of the data format before the switch', async t => {
+  const f = formatChangeFixture(t), file = path.join(f.home, '.local/share/dot-bridge/note.txt');
+  fs.writeFileSync(file, 'one', { mode: 0o600 });
+  const copy = fs.copyFileSync;
+  t.mock.method(fs, 'copyFileSync', (src, dst, ...rest) => { copy(src, dst, ...rest); if (src === file) fs.writeFileSync(dst, 'two'); });
+  f.seams.probeService = async () => ({ version: '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false });
+  await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), /saved copy does not match the stopped service/);
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'one');
+  assert.deepEqual(f.calls, ['stop', 'stop', 'daemon-reload', 'restart'], 'the old release was started again');
+});
+
+test('an update that does not fit on the disk stops before anything is installed, in plain words', async t => {
+  const f = fixture(t);
+  seedDatabase(f.home);
+  f.seams.freeBytes = () => 200e6;
+  f.seams.installRelease = async () => { throw new Error('must not install'); };
+  await assert.rejects(updateService({ home: f.home }, f.seams), /needs 0\.3 GB of free disk space and 0\.2 GB is free/);
+  assert.equal(f.result().outcome, 'not_enough_disk_space');
+  assert.match(f.result().message, /Nothing was changed\. Free some space, then run the update again\./);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.journal(), null);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
 });
 
 // --- drain counts and carried uncertainty ---
