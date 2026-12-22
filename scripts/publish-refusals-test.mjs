@@ -44,13 +44,13 @@ import { testLedger } from './lib/test-ledger.mjs';
   // refused at admission with a one-line fix; a job that is not to be published needs none.
   for (const publication of ['branch', 'draft']) {
     assert.throws(() => requirePublicationTarget(job({ publication })), error => error.code === 'publication_binding_unavailable' &&
-      error.fix === 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json' && /never targets the repository's default branch/.test(error.message), publication);
+      error.fix === 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input' && /never targets the repository's default branch/.test(error.message), publication);
     assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: '../x' }), error => error.code === 'publication_binding_unavailable', 'an invalid owner value binds nothing');
     // R-029: an owner binding that exists but is invalid is named as the owner's to fix, not reported as "this job names none".
     // lb91-043: an empty pr_base ('') is a binding the owner wrote, so it is invalid like any other present value, not absent.
     for (const invalid of ['not a branch', '']) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: invalid }), error => error.code === 'publication_binding_unavailable' &&
       /pr_base in steward\.json/.test(error.message) && !/names none/.test(error.message) && /owner: set pr_base in steward\.json/.test(error.fix) && /dalan submit --base BRANCH/.test(error.fix), 'an invalid owner binding names the owner config: ' + JSON.stringify(invalid));
-    for (const absent of [undefined, null]) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: absent }), error => error.fix === 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json', 'an absent binding keeps the requester fix');
+    for (const absent of [undefined, null]) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: absent }), error => error.fix === 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input', 'an absent binding keeps the requester fix');
     assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }, { ownerPrBase: 'not a branch' }), undefined, 'the requester base still wins');
     assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }), undefined);
     assert.equal(requirePublicationTarget(job({ publication }), { ownerPrBase: 'main' }), undefined);
