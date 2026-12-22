@@ -22,13 +22,13 @@ The bridge ends the jobs whose time ran out and then takes new work. Until you u
 ### Changes
 
 - **Restarts and long runs.** When the bridge can no longer relate its saved time to the computer's clock, it still stops new work for a moment. It then watches the clock, and after about one steady minute it ends the jobs whose time ran out and takes new work. This covers a restart, about seven days of running, a sleep of more than about seven days, and an update from a version before 0.9.81 with open jobs. No job deadline moves.
-- **When you still must act.** If the computer's clock went back, or jumped in a way that sleep does not explain, the bridge keeps waiting. Correct the clock first. If the clock is right and the stop stays, run `dalan settlement attest-clock`.
+- **When you still must act.** If the computer's clock went back, or Dalan can see that it jumped while the computer was awake, the bridge keeps waiting. Correct the clock first. If the clock is right and the stop stays, run `dalan settlement attest-clock`.
 - **Messages.** `dalan status`, `dalan doctor` and the alert now say when to wait and when to act. Doctor no longer tells you to correct a clock that is right.
 - **Jobs of other workers.** A connected worker that asks for a job of another worker now sees only its status. Before, it could read the task text if it knew the job id.
 
 ### Known limit
 
-If the computer's clock is wrong but steady for a minute after start-up, the bridge trusts it. If it was ahead, the bridge refuses new work after the correction until the real time catches up. Keep automatic time synchronisation on.
+If the computer's clock is wrong but steady for a minute after start-up, or after a jump that Dalan cannot tell from sleep, the bridge trusts it. If it was ahead, the bridge refuses new work after the correction until the real time catches up. Keep automatic time synchronisation on.
 
 ## 0.9.96
 
