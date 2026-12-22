@@ -44,6 +44,7 @@ import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './su
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
+import { programFile } from './follow-current.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
@@ -323,7 +324,7 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
   return new Promise(resolve => {
     if(signal?.aborted){resolve({code:null,termination:'aborted'});return;}
     let child;
-    try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env: { ...env, DALAN_ENTRY_ROUTE: 'mcp_stdio' }, stdio: ['pipe', 'pipe', 'pipe'] }); }
+    try { child = spawn(process.execPath, [programFile(CLI, { env }), ...args, '--json'], { env: { ...env, DALAN_ENTRY_ROUTE: 'mcp_stdio' }, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
     let stdout = '', stderr = '', done = false, timedOut = false, closeTimer;
     const onStdout = chunk => { stdout += chunk; };

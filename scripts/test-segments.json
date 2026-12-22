@@ -978,5 +978,6 @@
   "node --test scripts/w4-clock-self-recovery.test.mjs",
   "node scripts/worker-tool-list-test.mjs",
   "node scripts/publication-proof-test.mjs",
-  "node --test src/public-text.test.mjs"
+  "node --test src/public-text.test.mjs",
+  "node scripts/mcp-after-update-test.mjs"
 ]

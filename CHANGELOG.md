@@ -16,6 +16,7 @@ A code change that you ask for can come back as a draft pull request on GitHub, 
 - **What is never published.** A job that carries anything other than one public GitHub repository: an inline diff, an attached file, an uncommitted snapshot, or the result of an earlier job. A patch that adds a known secret, your home folder or the name of your computer. A repository that is not public.
 - **Permission is read again before each write.** If you take it away while Dalan publishes, the next write does not happen.
 - **Refusals come early and say why.** A job that asks for a draft that is not possible is refused when you send it, before a worker starts, with what to change.
+- **Open agent sessions keep working after updates.** When an agent session stayed open over two updates, its Dalan tools could still send a job but no longer wait for it or read it ("The bridge reply is unavailable"). Sessions started with this release keep working. Restart older sessions once after the update.
 - **Agents know how to ask.** The instructions for Claude Code and other agents, and the tool descriptions, say how to ask for a draft. If you installed the Claude Code plugin before, update it to get the new instructions.
 
 ## 0.9.101
