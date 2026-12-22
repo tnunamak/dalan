@@ -1316,6 +1316,7 @@ function pendingUpdateStatus(home, receipt) {
 function keptJournal(kept) {
   try { return JSON.parse(fs.readFileSync(path.join(kept, 'update-transaction.json'), 'utf8')); } catch { return null; }
 }
+const GO_BACK_FIELDS = ['home', 'oldRepo', 'candidate', 'candidate_version', 'unitFile', 'oldUnit', 'oldCatalogs', 'oldVersion', 'oldReceipt', 'requester_plugins'];
 const formatChanged = tx => tx?.backup_migration?.schema_to > tx?.backup_migration?.schema_from;
 // Put back the full copy from before a change of the data format, and the release that reads it. One atomic write of the update journal starts it;
 // from then on it is the restore of a failed update, so a stop part way is finished by the next start or holds it, and never serves mixed files.
@@ -1331,11 +1332,12 @@ export async function goBackService({ home, yes = false }, seams = {}) {
       if (activeFallbackHoldsData(home)) throw restoreRecoveryRequired();
       const kept = keptUpdates(home).filter(dir => formatChanged(keptJournal(dir))).at(-1);
       if (!kept) return { outcome: 'nothing_to_go_back_to', message: 'No saved copy from before a change of the data format is kept for this home. Nothing was changed.' };
-      const { forward_refusal: _refusal, ...found } = keptJournal(kept);
-      tx = { ...found, phase: 'switched', owner_go_back: true, fence_release: found.oldVersion, snapshot: path.join(kept, 'update-backup', 'snapshot') };
+      const found = keptJournal(kept);
+      // Only what the restore needs: the kept journal can hold fields that steer another recovery.
+      tx = { ...Object.fromEntries(GO_BACK_FIELDS.filter(key => Object.hasOwn(found, key)).map(key => [key, found[key]])), phase: 'switched', owner_go_back: true, fence_release: found.oldVersion, snapshot: path.join(kept, 'update-backup', 'snapshot') };
       const saved = fs.statSync(path.join(tx.snapshot, '.snapshot-complete.json')).mtime.toISOString();
       if (!fs.existsSync(tx.oldRepo)) fail(`release ${tx.oldVersion} is no longer in ${tx.oldRepo}, so nothing can read the saved copy in place`);
-      if (!yes) return { outcome: 'go_back_requires_yes', current_version: tx.candidate_version ?? found.fence_release, version: tx.oldVersion, kept, message: `This puts back release ${tx.oldVersion} with your settings and data from ${saved}. Every job, result and setting since then is lost. Nothing was changed. To go back, run dalan service go-back --yes with the same --home.` };
+      if (!yes) return { outcome: 'go_back_requires_yes', current_version: found.candidate_version ?? found.fence_release, version: tx.oldVersion, kept, message: `This puts back release ${tx.oldVersion} with your settings and data from ${saved}. Every job, result and setting since then is lost, and access that you took away since then comes back: take it away again. Nothing was changed. To go back, run dalan service go-back --yes with the same --home.` };
       requireFreeSpace(home, treeBytes(tx.snapshot) + 256e6, seams.freeBytes, 'It writes the saved settings and data next to the current ones before it replaces them.');
       validateSnapshot(tx);
       refuseWitnessAtReplacedRoot(home);

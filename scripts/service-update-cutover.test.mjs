@@ -487,7 +487,7 @@ test('a change of the data format keeps the full copy from before, and go-back r
   assert.deepEqual(serviceStatus({ home: f.home }).kept_updates, [{ path: f.done.kept, remedy: f.done.message }]);
   const asked = await goBackService({ home: f.home }, f.seams);
   assert.equal(asked.outcome, 'go_back_requires_yes');
-  assert.match(asked.message, /Every job, result and setting since then is lost\. Nothing was changed\./);
+  assert.match(asked.message, /Every job, result and setting since then is lost, and access that you took away since then comes back.*Nothing was changed\./);
   await assert.rejects(goBackService({ home: f.home, yes: true }, { ...f.seams, freeBytes: () => 1e6 }), /Nothing was changed\. Free some space/);
   assert.deepEqual(f.calls, [], 'the service was not touched');
   assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'after');
