@@ -1026,6 +1026,8 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     return;
   }
   const { tx } = journal, oldReceipt = tx.oldReceipt;
+  // The owner asked for the older release; an update must not decide otherwise, or finish it by the way.
+  if (tx.owner_go_back) fail(`going back to release ${tx.oldVersion} is not finished. Run dalan service go-back --yes --home ${home} first`);
   if (tx.cleanup_confirmed) return restoreFromJournal(home, tx);
   if(tx.rollback_retention) {
     const notice=finishRollbackConfigRetention(home,tx);
