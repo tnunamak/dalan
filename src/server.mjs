@@ -120,8 +120,9 @@ import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccess
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
-import { admissionExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
-import { isFilteredHostRead } from './host-execution-policy.mjs';
+import { admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
+import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
+import { admitWholeRoute } from './w4-route.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun, settleOverdueVerifications, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
@@ -3535,7 +3536,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(continuingSelection&&retry)store.owner(payload.request_id,owner);
       const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
       const admittedExecution=retry?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id)?.execution:undefined;
-      const {explicit:explicitExecution,effective:jobExecution}=admissionExecution({requested:body.execution,
+      let {explicit:explicitExecution,effective:jobExecution}=admissionExecution({requested:body.execution,
         admitted:admittedExecution,profileDefault:workers.defaultExecution});
       const quietOffer=quietRoute&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
       // Implementation work that names no worker goes only to workers the owner marked auto_implementation.
@@ -3766,6 +3767,45 @@ const adminServer=http.createServer(async(req,res)=>{
       // A preview never says "admissible" for a submit the real call would refuse; it checks the allowance and records nothing.
       if(dryRun&&payload&&!store.hasAssignment(payload.request_id)&&heldToRequesterAllowance()) assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
+      // Baseline admission has already validated the none route and sealed the
+      // requested repository scope. A positive host observation may improve
+      // only that ordinary job, never replace a required disclosure or approval.
+      const chooseImplicitHost=()=>{
+        if(!order||order.blocking||!['admissible','defer'].includes(order.verdict))return null;
+        if(!mayObserveImplicitHost({requested:body.execution,admitted:admittedExecution,
+          profileDefault:workers.defaultExecution,assignment:payload,isNew:isNew&&!store.hasAssignment(payload.request_id),
+          ordinary:!continuingSelection&&!scopeApproval&&!attachPrepared&&!Object.hasOwn(payload,'protocol')&&body.review!==true}))return null;
+        try {
+          const noneScope=store.destinationSnapshot(assignedWorker,'none',payload);
+          const hostScope=store.destinationSnapshot(assignedWorker,'host',payload);
+          if((noneScope?.revision??null)!==(hostScope?.revision??null)||
+            (hostScope?.revision??null)!==destinationRevision||(hostScope&&!hostScope.policy.allowed))return null;
+          admitWorkerAdapter(assignedWorker,'host',requiredCapabilities);
+          admitHostExecution(requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)&&name!==PINNED_CHECKOUT_PREPARED_DEPENDENCIES));
+          const definitions=new Map();
+          const checked=admitImplementation(payload,{execution:'host',worker:assignedWorker,preparedDefinitions:definitions});
+          const repo=payload.inputs[0].github_repo;
+          const ready=checked?.host_check_observation?.checks?.some(check=>
+            check.status==='prerequisites_observed'&&!check.check_id.startsWith('named/')&&
+            !hostCheckAuthorization(repo,check.check_id).refusal);
+          if(!ready||!definitions.size)return null;
+          admitWholeRoute(payload,{execution:'host',requirements:store.verificationRequirements(payload,'host',{warn:false})});
+          return {checked,definitions};
+        }catch{return null;}
+      };
+      const baselineReadiness=order?.check_readiness??null;
+      const baselineDefinitions=new Map(preparedCheckDefinitions);
+      const applyImplicitHost=proposal=>{
+        jobExecution=admissionExecution({requested:body.execution,admitted:admittedExecution,
+          profileDefault:workers.defaultExecution,implicitHostReady:!!proposal}).effective;
+        if(order)order.check_readiness=proposal?.checked??baselineReadiness;
+        preparedCheckDefinitions.clear();
+        for(const [id,spec] of proposal?.definitions??baselineDefinitions)preparedCheckDefinitions.set(id,spec);
+      };
+      if(dryRun) {
+        const proposal=chooseImplicitHost();
+        if(proposal)applyImplicitHost(proposal);
+      }
       let forecastW5=null;
       if(dryRun&&payload&&(!order||!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
           !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true))){
@@ -3799,7 +3839,7 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,409,{code:'admission_deferred',error:`deferred: ${order.reasons.map(r=>r.message).join('; ')}`,verdict:'defer',reasons:order.reasons,bytes:order.bytes,retry_after_seconds:order.retry_after_seconds,
           request_certainty:'declined',requester_advice:adviceFromVerdict(order)});
       }
-      const readiness=order?.check_readiness??null;
+      let readiness=order?.check_readiness??null;
       const preflight=order?.preflight??null;
       const defaultValidity=order?.defaultValidity??null;
       // I/O can outlive a grant or an overlapping submit. During drain, admit only
@@ -3843,11 +3883,20 @@ const adminServer=http.createServer(async(req,res)=>{
       // Check and record happen in this synchronous step.
       const heldToAllowance=!committedAtSubmit&&heldToRequesterAllowance();
       const submit=heldToAllowance?store.submitWithRequesterAllowance.bind(store,loadRequesterAllowance()):store.submit.bind(store);
+      const hostProposal=chooseImplicitHost();
+      if(hostProposal){applyImplicitHost(hostProposal);readiness=order?.check_readiness??null;}
       mutationMayHaveCommitted=true;
       let result;
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
-            result=submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
+            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
+            try {result=submitOnce();} catch(error) {
+              // Local transactional insertion is the only fallback point. An
+              // existing/uncertain row is never replaced or submitted again.
+              if(!hostProposal||store.hasAssignment(payload.request_id))throw error;
+              applyImplicitHost(null);readiness=baselineReadiness;
+              result=submitOnce();
+            }
       } catch(error) {
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
         // store.submit is one transaction: when it threw and this request has no row, nothing was queued, so the refusal is definite.
@@ -3870,7 +3919,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const stamped=store.db.prepare('SELECT delivery,consumer,required_capabilities FROM assignments WHERE request_id=?').get(payload.request_id);
       const storedCapabilities=JSON.parse(stamped?.required_capabilities??'[]');
       // target_branch: the branch the requester selected for publication, frozen at admission, or null when the job named none (M-509).
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
+      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
