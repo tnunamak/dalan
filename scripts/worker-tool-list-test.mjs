@@ -8,10 +8,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
+import {workerGuidance} from '../src/store.mjs';
 import {portFromListeningBanner} from '../src/test-support/port.mjs';
 
 const root=path.resolve(new URL('..',import.meta.url).pathname);
-const settings=['stable','questions-v1','batch-claim-v1'].flatMap(profile=>['0','1'].map(t3=>({name:`${profile} t3=${t3}`,profile,t3})));
+const settings=['stable','questions-v1','batch-claim-v1','protocol-v0','legacy-v46'].flatMap(profile=>['0','1'].map(t3=>({name:`${profile} t3=${t3}`,profile,t3})));
 
 // Start one bridge, read its tool list as the client receives it, stop it.
 async function served(repo,{profile,t3},extra={},ask=null) {
@@ -54,9 +55,13 @@ else {
   await Promise.all(settings.map(async s=>{
     assert.equal(await served(root,s),JSON.stringify(old[s.name]),`${s.name}: the default tool list changed; every hosted worker would have to be refreshed by hand`);
     assert.equal(await served(root,s,{DALAN_WORKER_TOOL_LIST:'0.9.99'}),JSON.stringify(newer[s.name]),`${s.name}: the 0.9.99 tool list changed`);
-    assert.notEqual(JSON.stringify(old[s.name]),JSON.stringify(newer[s.name]));
+    if(s.profile!=='legacy-v46')assert.notEqual(JSON.stringify(old[s.name]),JSON.stringify(newer[s.name]));
   }));
   console.log(`PASS ${settings.length} settings serve the 0.9.98 tool list byte for byte, and the 0.9.99 list only when the owner asks for it`);
+
+  // The instructions sent with every job are the same under both lists, so they may name a newer field only on a condition.
+  for(const sentence of workerGuidance.split(/(?<=[.;])\s/).filter(text=>/note_acks|end_context|failure_type/.test(text)))
+    assert.match(sentence,/only when those tools list/,'a worker with the 0.9.98 list is told to send a field that its list does not have');
 
   // A client that knows the newer fields may send them under the old list: the refusal below is about the unknown job, not the field.
   const live=settings.find(s=>s.name==='batch-claim-v1 t3=1');
