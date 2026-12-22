@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
+import {EXPIRED_ARTIFACT_CONDITION} from './artifact-expiry.mjs';
 
 // Exercise exact source at the writer boundaries without importing the service,
 // starting a check, contacting a callback, or retiring/unlinking an artifact.
@@ -51,9 +52,9 @@ for(const skew of [-120_000,120_000]) {
       const projection=between(workspace,'const expiredArtifact=db.prepare(', '    const indexed=');
       const get=between(workspace,'this.store.transaction(()=>{\n          const ', '\n          // A historical').replace('this.store.transaction(()=>{','');
       const onset=between(workspace,'  async sweepExpired(log) {','    const failed=').replace('  async sweepExpired(log) {','');
-      const select=new Function('Date','id',onset+projection+get+'\nreturn {row,artifactIds};');
+      const select=new Function('Date','id','EXPIRED_ARTIFACT_CONDITION',onset+projection+get+'\nreturn {row,artifactIds};');
       for(const id of ['free','input','return','active','future']){
-        const {row,artifactIds}=select.call({store:{...c.store,db}},c.Date,id);
+        const {row,artifactIds}=select.call({store:{...c.store,db}},c.Date,id,EXPIRED_ARTIFACT_CONDITION);
         assert.equal(Boolean(row),id==='free',id);
         assert.ok(artifactIds.includes('free')&&!artifactIds.includes('future'),'index candidates must use the same Store time');
       }

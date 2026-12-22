@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateLegacyT3Readback,legacyT3Readback} from '../src/w2-effects.mjs';
+import {EXPIRED_ARTIFACT_CONDITION} from '../src/artifact-expiry.mjs';
 import {createT3Destination} from '../src/destinations/t3.mjs';
 import {prepareOwnerReportArtifact,ownerReportArtifactBytes} from '../src/owner-report-artifact.mjs';
 
@@ -153,7 +154,7 @@ test('artifact sweep uses Store time and retains newly held or uncertain retirem
   assert(start>=0&&end>start);
   const sweep=Function('fs','artifacts','yieldLoop','observeArtifactCleanup','retireArtifactGeneration','pendingArtifactDeletion',
     'retireAgedArtifactStage','path','ARTIFACT_STAGING_HORIZON_MS','UPLOAD_STAGE_OWNER',
-    'ORPHAN_RETIREMENT_RESERVE','isArtifactStagingName','Date',
+    'ORPHAN_RETIREMENT_RESERVE','isArtifactStagingName','Date','EXPIRED_ARTIFACT_CONDITION',
     source.slice(start,end).replace('  async sweepExpired(log)','async function sweepExpired(log)')+
     '\nreturn summary;} return sweepExpired;');
   const db=new DatabaseSync(':memory:');
@@ -201,7 +202,7 @@ test('artifact sweep uses Store time and retains newly held or uncertain retirem
     };
     const observe=(_dir,id,file)=>identity(id,file)?{size:1n,generation:id,modifiedNs:0n}:null;
     const fn=sweep(fakeFs,'/fixture',yieldLoop,observe,retireGeneration,()=>({get:()=>null}),()=>false,
-      {join:(...parts)=>parts.join('/')},24*60*60*1000,{bytes:1<<20},{count:10,bytes:1<<20},()=>false,WrongLocalDate);
+      {join:(...parts)=>parts.join('/')},24*60*60*1000,{bytes:1<<20},{count:10,bytes:1<<20},()=>false,WrongLocalDate,EXPIRED_ARTIFACT_CONDITION);
     const store={db,nowMs:()=>storeTime,stamp:()=>new Date(storeTime).toISOString(),transaction:fn=>{
       db.exec('BEGIN IMMEDIATE');
       try {const result=fn();db.exec('COMMIT');return result;}
