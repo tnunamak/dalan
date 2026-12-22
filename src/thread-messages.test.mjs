@@ -348,5 +348,7 @@ test('what a message would do in a thread now',()=>{
   assert.equal(view([run('completed',1),run('interrupted',2)]),'held'); assert.equal(view([run('interrupted',1),run('completed',2)]),'open'); assert.equal(view([run('a status from the future')]),'held');
   const waits=held=>({...run('queued',2),queueHeld:held}); assert.equal(view([run('interrupted'),waits(true)]),'held','stopped while messages waited'); assert.equal(view([run('running'),waits(false)]),'open');
   const removed={...run('cancelled',2),startedAt:null}; assert.equal(view([run('completed'),removed]),'open','the person removed a waiting message'); assert.equal(view([run('interrupted'),removed]),'held'); assert.equal(view([run('completed'),{...removed,startedAt:'2026-01-01T00:00:00Z'}]),'held');
+  const asks=(secretStatus,status='running')=>threadView({thread:{id:A,providerInstanceId:'acc'},runs:[run(status)],messages:[],turnItems:[{type:'secret_request',runId:'r1',secretStatus}]}).state;
+  assert.deepEqual([asks('pending'),asks('saved'),asks('pending','completed')],['held','open','open'],'a message would close the card for the secret');
   for(const field of ['deletedAt','archivedAt','settledAt']) assert.equal(view([run('completed')],{[field]:'2026-01-01T00:00:00Z'}),'gone');
 });

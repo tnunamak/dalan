@@ -9,8 +9,8 @@ const ENDED_RUNS=new Set(['completed','failed']);
 // T3 may find out after a turn ended that the turn did not take a message any more. It then starts a turn for that message.
 const JOIN_IS_FINAL_MS=10*60_000;
 
-/** What a message would do in this thread now. `gone`: nobody works there. `held`: someone stopped it, or T3 reports a status Dalan
- *  does not know. `open`: a message starts a turn or joins the one that runs; which of the two only T3's record shows afterwards (turnOf). */
+/** What a message would do in this thread now. `gone`: nobody works there. `held`: someone stopped it, it waits for a
+ *  secret from the person, or T3 reports a status Dalan does not know. `open`: a message starts a turn or joins the one that runs; which of the two only T3's record shows afterwards (turnOf). */
 export function threadView(projection) {
   const thread=projection?.thread;
   if(!thread) return {state:'gone',reason:'not_found'};
@@ -21,6 +21,9 @@ export function threadView(projection) {
   if(thread.settledAt) return view('gone','settled');
   // Stop leaves the messages that waited behind the turn in a held queue. A new message would release them all.
   if((projection.runs??[]).some(run=>run.status==='queued'&&run.queueHeld===true)) return view('held','queue_held');
+  // A message into a turn that asks the person for a secret closes that card, as if the person had typed instead of answering.
+  const running=new Set((projection.runs??[]).filter(run=>run.status==='running').map(run=>run.id));
+  if((projection.turnItems??[]).some(item=>item.type==='secret_request'&&item.secretStatus==='pending'&&running.has(item.runId))) return view('held','secret_request');
   // A waiting message that the person removed leaves a cancelled run that never ran. It says nothing about the thread.
   const ran=(projection.runs??[]).filter(run=>!(run.status==='cancelled'&&run.startedAt===null));
   const latest=ran.sort((a,b)=>(b.ordinal??0)-(a.ordinal??0))[0];
