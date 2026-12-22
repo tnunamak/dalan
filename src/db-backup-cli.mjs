@@ -48,8 +48,12 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     const retention = copy.backup_retention.deleted.map(item=>'deleted: '+item.path+' ('+item.bytes+' bytes)').join('\n');
     const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${chosenWitness} (generation ${copy.witness_generation}); a restore needs it.`;
     const retentionText = retention ? '\n'+retention+'\nbytes freed: '+copy.backup_retention.bytes_freed : '';
+    const kept = copy.backup_retention.kept_count;
+    const keptText = kept === null || kept === undefined
+      ? '\nbackups kept: unknown (the kept backups could not be verified; see the warning below)'
+      : `\nbackups kept: ${kept} (total ${copy.backup_retention.kept_bytes} bytes (${mb(copy.backup_retention.kept_bytes)}))`;
     return json ? { result: { ...copy, note, ...(warnings.length ? { warnings } : {}) }, plain: false }
-      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}${retentionText}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
+      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}${keptText}\n${note}${retentionText}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
   }
   const opts = parse('restore', args, { flags: ['--json', '--list', '--yes'], values: ['--dir', '--archive'] });
   if (opts.flags.has('--list')) {
