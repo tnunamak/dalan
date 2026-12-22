@@ -3913,6 +3913,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded_count:stored.scope_excluded.length});
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
+      // Two sends of one new job at the same moment: the later one may have looked at the checks before the first was stored
+      // with another execution. What it saw then is not about the stored job, so its reply leaves it out.
+      if(readiness?.host_check_observation&&readiness.host_check_observation.execution!==storedExecution)readiness=null;
       const stamped=store.db.prepare('SELECT delivery,consumer,required_capabilities FROM assignments WHERE request_id=?').get(payload.request_id);
       const storedCapabilities=JSON.parse(stamped?.required_capabilities??'[]');
       // target_branch: the branch the requester selected for publication, frozen at admission, or null when the job named none (M-509).
