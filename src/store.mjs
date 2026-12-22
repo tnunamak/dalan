@@ -8895,7 +8895,7 @@ export class Store {
       }
       // Leave the note watermark alone until the authenticated holder reads the job.
       if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
-        guidance:'New owner notes arrived. Call get with this exact claim_id before acknowledging or retrying finish: only that response records the current note carrier and supplies revision_seq and kind. Then consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
+        guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
     }
     const unread=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;

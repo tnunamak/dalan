@@ -43,12 +43,19 @@ try {
     child.stderr=new EventEmitter();
     process.env.NODE_ENV='test';
     process.env.HOST_CHECK_BUSY_WAIT_MS='0';
+    // The runner looks for npm beside Node. Where this file runs as a check itself, Node is mounted without it, so bring a pair.
+    const priorExec=process.execPath, node=path.join(home,'toolchain/bin/node');
+    fs.mkdirSync(path.join(home,'toolchain/lib/node_modules/npm'),{recursive:true});
+    fs.mkdirSync(path.dirname(node),{recursive:true});
+    fs.copyFileSync(priorExec,node);fs.chmodSync(node,0o755);
+    process.execPath=node;
     const spawn=t.mock.method(childProcess,'spawn',file=>{
       assert.equal(file,'/usr/bin/systemd-run');
       return child;
     });
     syncBuiltinESMExports();
     t.after(()=>{
+      process.execPath=priorExec;
       spawn.mock.restore();
       syncBuiltinESMExports();
       if(priorMode===undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV=priorMode;
