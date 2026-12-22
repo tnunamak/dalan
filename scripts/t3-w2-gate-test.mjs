@@ -26,13 +26,17 @@ const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
 const THREAD='thread-0001', ENV='env-1';
 const generation={threadId:THREAD,environmentId:ENV,runId:'r1',ordinal:1};
 
-function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true,realAck=false,legacyAck=false,authRetryMax}={}) {
-  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
-  for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
-  const w={now:T0};
+function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true,realAck=false,legacyAck=false,authRetryMax,updated=null}={}) {
+  // `updated:{db,from}` starts the bridge again on an already updated database: pairing, policy and `wake on` come from that
+  // database; the job rows, the durable ACK file and the record of T3 sends come from the bridge that ran before.
+  const db=updated?.db??new DatabaseSync(':memory:'); if(!updated) t.after(()=>db.close());
+  if(!updated) {
+    for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
+    db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
+  }
+  const w={now:updated?.from.w.now??T0};
   const tx=fn=>{ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
-  const rows=new Map();
+  const rows=updated?.from.rows??new Map();
   const effects=createW2Effects({db,clock:()=>w.now,wallClock:()=>w.now,rootOf:id=>id,readyOf:id=>rows.get(id)?.ready});
   const store={db,nowMs:()=>w.now,inTransaction:tx,settlement:{readClock:()=>({status:'verified',L:w.now,U:w.now})},w2Effects:effects};
   // R-156 (v3:64): a T3 start needs the paired installation and the master route's qualification, as a resume wake does. This
@@ -43,24 +47,25 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
     observeSessionFingerprint:inst=>sessionFingerprint(inst,'fixture-supervisor-edition'),
     observeRouteFingerprint:inst=>({release:'fixture-release',protocol:'fixture-v1',permission:`installation:${inst.installationId}`}),
     routeDecide:({paired_route})=>paired_route!=='chatgpt-dots'?{qualified:false,reasons:['no fixture receipts'],receipt_refs:[]}:{qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]}});
-  if(paired) {
+  if(paired&&!updated) {
     tx(()=>repairInstallation(db,{owner:'owner',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:'isolated-account',osUid:996,now:T0}));
     for(const route of [MASTER_ROUTE,CLARIFY_ROUTE])for(const part of W24_PARTS)assert.equal(wake.w24Record({route,part,evidenceRef:`fixture-${route}-${part}`}).ok,true);
   }
-  if(policy) wake.policy(policy);
-  if(wakeOn) tx(()=>{
+  if(policy&&!updated) wake.policy(policy);
+  if(wakeOn&&!updated) tx(()=>{
     effects.bind({owner:'owner',kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
     effects.bind({owner:'owner',kind:'continue',route:CLARIFY_ROUTE,enabled:clarify,maxUnitCost:1});
   });
   w.now+=1000;
-  const sends=[], quieted=[];
+  const sends=updated?.from.sends??[], quieted=[];
   const t3={fail:null,failSettle:0,cut:null,paused:false,current:true};
   const acks=new Map();
-  const ackDir=realAck?mkdtempSync(join(tmpdir(),'readback-t3-ack-')):null;
-  const ackFile=ackDir&&join(ackDir,'ack.db');
+  const ackDir=realAck&&!updated?mkdtempSync(join(tmpdir(),'readback-t3-ack-')):null;
+  const ackFile=updated?.from.ackFile??(ackDir&&join(ackDir,'ack.db'));
   let diskAck=ackFile?new AckLedger(ackFile):null;
-  if(ackDir) t.after(()=>{diskAck.close();rmSync(ackDir,{recursive:true,force:true});});
+  if(ackFile) t.after(()=>{ if(diskAck) diskAck.close(); if(ackDir) rmSync(ackDir,{recursive:true,force:true}); });
   const reopenAck=()=>{ diskAck.close();diskAck=new AckLedger(ackFile); };
+  const stopAck=()=>{ diskAck.close();diskAck=null; };
   const ackLedger=realAck?{
     key:(...a)=>diskAck.key(...a),has:k=>diskAck.has(k),exactEffect:k=>diskAck.exactEffect(k),hasExactLegacyAck:k=>diskAck.hasExactLegacyAck(k),record:(key,at,effect)=>diskAck.record(key,at,legacyAck?null:effect),
   }:{key:(...a)=>JSON.stringify(a),has:k=>acks.has(k),exactEffect:k=>acks.get(k),record:(k,_at,effectKey)=>acks.set(k,effectKey)};
@@ -78,7 +83,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
         if(check)transport.assertT3BeforeFrame(check);
       }
       sends.push(args); return {}; }});
-  let n=0;
+  let n=rows.size;
   // A finished job on the T3 route, submitted now (after wake on), and its result notification.
   const job=(kind='t3',{submittedAt=w.now,worker='dot'}={})=>{
     const requestId=`req_t3gate_${String(++n).padStart(4,'0')}`;
@@ -91,7 +96,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   };
   const send=(item,attempts=0)=>destination.send(item,{started:{attempt_id:'a1',attempts}});
   const effect=item=>db.prepare('SELECT * FROM w2_effects WHERE event_id=?').get(item.id);
-  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows,reopenAck};
+  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows,reopenAck,stopAck,ackFile};
 }
 
 test('an allowed T3 result proceeds once, under one charged effect on the thread binding', async t => {
@@ -506,12 +511,19 @@ test('a pending T3 return and unresolved owner attention survive a database upda
     assert.deepEqual([again.ok,again.disposition],[false,disposition],key);
   }
   assert.equal(alertSends,1,'no attention alert was sent again after the update');
-  // The pending T3 return reconciles from its durable ACK after restart, with no second send.
-  f.reopenAck();
-  f.tx(()=>reconcileAfterRestart(f.db,f.effects));
-  assert.equal(f.effect(item).state,'uncertain');
-  assert.equal((await f.destination.reconcilePositiveAck(item,f.rows.get(item.request_id))).state,'confirmed');
-  assert.equal((await f.send(item)).state,'delivered');
-  assert.equal(f.sends.length,1,'the T3 return was not sent again');
-  assert.equal(f.effect(item).effect_key,t3Key,'under its original exact key');
+  // The bridge starts again on the updated copy. The pending T3 return reconciles there from its durable ACK, with no second
+  // send. The database from before the update is not touched, so the outcome can only come from the copy.
+  f.stopAck();
+  const g=fixture(t,{realAck:true,updated:{db:copy,from:f}});
+  g.tx(()=>reconcileAfterRestart(g.db,g.effects));
+  assert.equal(g.effect(item).state,'uncertain');
+  assert.equal((await g.destination.reconcilePositiveAck(item,g.rows.get(item.request_id))).state,'confirmed');
+  assert.equal((await g.send(item)).state,'delivered');
+  assert.equal(g.sends.length,1,'the T3 return was not sent again');
+  assert.equal(g.effect(item).effect_key,t3Key,'under its original exact key');
+  assert.equal(f.effect(item).state,'sending','the database from before the update was not used');
+  // The copy is a working bridge, not one that refuses every start: a new result still goes out, once.
+  const next=g.job();
+  assert.equal((await g.send(next)).state,'delivered');
+  assert.equal(g.sends.length,2);
 });
