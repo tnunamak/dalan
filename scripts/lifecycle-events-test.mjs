@@ -437,7 +437,15 @@ try {
     };
     const samples=[1000,4000].map(metricsSample);
     try {
-      const [small,large]=cpuSamples(samples.map(fixture=>()=>lifecycleMetrics(fixture)));
+      // Seven interleaved rounds (cpuSamples warms, alternates order, keeps the
+      // minimum per size), not the default three: noise only adds CPU time, so
+      // the minimum is the sample closest to the real cost, and seven rounds
+      // make it unlikely every large sample is inflated (a shared machine
+      // once gave ratio 6.27 at three rounds). Measured undisturbed, the
+      // ratio is about 4.6-4.8, so the limit stays 6 -- well under the ~16
+      // quadratic growth would give. The extra rounds add under 2 s to a
+      // ~25 s test.
+      const [small,large]=cpuSamples(samples.map(fixture=>()=>lifecycleMetrics(fixture)),7);
       assert.ok(small>0&&large<6*small,`metrics grow faster than linearly: ${large.toFixed(1)} CPU ms for 4000 jobs vs ${small.toFixed(1)} CPU ms for 1000`);
     } finally {
       for(const fixture of samples) fixture.db.close();
