@@ -52,6 +52,19 @@ test('untied worker gets only status; ties preserve queued, work, cancel, and re
   statusOnly(view);
 });
 
+
+test('ordinary status reads reflect a legitimately changed holder',async()=>{
+  const j=await job('holder-changed');
+  await j.claim(1);
+  await adapter.control({op:'advance',to:adapter.now+61000});
+  await adapter.tick();
+  await j.rpc('W2','claim',{claimant:'successor fixture worker',acquisition_id:'holder-changed-successor',lease_ms:60000});
+  const previous=await j.rpc('W1','get');
+  assert.equal(previous.status,'claimed');
+  statusOnly(previous);
+  assert.equal((await j.rpc('W2','get')).assignment.brief,j.brief);
+});
+
 test('a parked worker still reads its question; a worker that never held it does not',async()=>{
   const j=await job('stranger-parked');
   const held=await j.claim(1);
