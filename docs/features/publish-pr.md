@@ -44,6 +44,8 @@ A job can become a branch or a draft only when all of this is true. The bridge r
 - It goes to the repository, branch and commit that the job named (`destination_not_input`).
 - The patch, the title and the text hold no known secret, and the patch does not add your home folder or the name of your computer (`private_content`).
 
+When a job that asks for a draft cannot have one, a coding agent's job is accepted as a patch, and the answer says why (`publication.reason`). `dalan submit` refuses it (`publication_route_unqualified`), so that you choose.
+
 Dalan publishes with `dalan materialize` and `dalan_publish`. The steward and the editor adapter publish nothing in this version: they do not ask for this proof yet.
 
 If you withdraw the permission between the branch and the draft, the branch stays on GitHub and no draft is opened. A withdrawal that arrives after the last check, in the moment before GitHub acts, can be too late for that one write.

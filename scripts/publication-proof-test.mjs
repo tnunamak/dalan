@@ -178,17 +178,31 @@ try {
   }
   // Content that is not from the one GitHub input: an inline diff, and the result of an earlier job.
   const diff = 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+unpublished\n';
-  const refusedAtOnce = (what, answer) => {
-    assert.ok(answer.isError && !answer.request_id, `${what}: ${JSON.stringify(answer)}`); assert.equal(answer.cause_code, 'publication_route_unqualified', what);
-    assert.match(answer.requester_advice[0].fix, /materialize\.json.*one GitHub repository alone/, what);
+  // The agent's job is accepted as a patch, and the answer says why. The bridge holds patch_only, so it can never be published later.
+  const cancel = id => assert.equal(dalan('cancel', id).code, 0);
+  const patchInstead = (what, answer, why) => {
+    assert.ok(!answer.isError && answer.request_id, `${what}: ${JSON.stringify(answer)}`);
+    assert.deepEqual([answer.publication?.asked, answer.publication?.given], ['draft', 'patch_only'], what); assert.match(answer.publication.reason, why, what);
+    assert.equal(JSON.parse(dalan('get', answer.request_id, '--peek').out).assignment.publication, 'patch_only', what);
+    return answer.request_id;
   };
-  reset(); refusedAtOnce('an inline diff', await offer({ inputs: [{ github_repo: REPO, base_sha: base, base_ref: 'main', input_patch: diff }] }));
+  reset(); cancel(patchInstead('an inline diff', await offer({ inputs: [{ github_repo: REPO, base_sha: base, base_ref: 'main', input_patch: diff }] }), /without an inline diff/));
   const follow = extra => agentTool('dalan_work_follow', { return_to: 'none', subagent_id: job.subagent_id, prior_request_id: job.request_id, assignment: task(extra) });
-  refusedAtOnce('a follow-up of an earlier job', await follow());
+  cancel(patchInstead('a follow-up of an earlier job', await follow(), /continues an earlier job/));
   // The same follow-up without a draft is accepted, and stays the patch that was asked for.
   const patch = await follow({ publication: undefined }); assert.equal(await build(patch.request_id), 'passed'); await stays('no draft asked for', patch.request_id, /publication_intent_not_declared/);
-  // Not permitted when handed over: refused at once, before a worker starts.
-  reset(); permission({ ...PERMISSION, grant: ['repo:example-owner/other'] }); refusedAtOnce('no permission', await offer());
+  // Not permitted when handed over: a normal job that comes back tested, with the reason. The same offer again is the same job, and a
+  // permission given afterwards does not turn it into a draft. The other hand-over tool does the same; the command line refuses.
+  reset(); permission({ ...PERMISSION, grant: ['repo:example-owner/other'] });
+  const plain = task(), made = await agentTool('dalan_work_offer', { return_to: 'none', worker: 'dot', assignment: plain });
+  const unpermitted = patchInstead('no permission', made, /does not cover example-owner\/example-repo/); assert.equal(made.execution, 'host');
+  const repeated = await agentTool('dalan_work_offer', { return_to: 'none', worker: 'dot', assignment: plain });
+  assert.equal(patchInstead('the same offer again', repeated, /not possible for it here/), unpermitted); assert.equal(repeated.duplicate, true);
+  const second = task(), submitted = () => agentTool('dalan_submit', { return_to: 'none', worker: 'dot', consumer: 'owner-digest', assignment: second });
+  patchInstead('dalan_submit', await submitted(), /does not cover example-owner\/example-repo/); cancel(patchInstead('dalan_submit again', await submitted(), /not possible for it here/));
+  // Another job under the same ID stays a conflict.
+  assert.ok((await agentTool('dalan_work_offer', { return_to: 'none', worker: 'dot', assignment: { ...plain, brief: 'Something else.' } })).isError);
+  assert.equal(await build(unpermitted), 'passed'); permission(PERMISSION); await stays('asked for when it was not permitted', unpermitted, /publication_not_requested/);
 
   // The issuer alone, on the Store's own row of the published job: one record changed at a time turns the yes into a no.
   await stopChild(service); service = null;

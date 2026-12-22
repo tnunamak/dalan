@@ -108,7 +108,7 @@ try {
       assert.equal(recentRow(plain.request_id).target_branch, null);
     }
 
-    // MCP dalan_submit goes through the same admission, with distinct typed target and route refusals.
+    // MCP dalan_submit goes through the same admission, with a typed target refusal; a draft that is not possible becomes a patch.
     for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
     Object.assign(process.env, env);
     const { callTool } = await import('../src/mcp-stdio.mjs');
@@ -121,11 +121,10 @@ try {
     assert.ok(JSON.stringify(mcpRefused.structuredContent).includes(FIX));
     assert.equal(stored(mcpMissing), false, 'MCP: no job was created');
     const mcpNamed = `req_${randomUUID()}`;
-    const mcpRouteRefused = await callTool('dalan_submit', { ...mcpJob(mcpNamed), base_ref:'main' });
-    assert.equal(mcpRouteRefused.isError,true,JSON.stringify(mcpRouteRefused.structuredContent));
-    assert.match(JSON.stringify(mcpRouteRefused.structuredContent),/publication_route_unqualified/);
-    assert.match(JSON.stringify(mcpRouteRefused.structuredContent),/patch_only/);
-    assert.equal(stored(mcpNamed),false);
+    const mcpPatch = await callTool('dalan_submit', { ...mcpJob(mcpNamed), base_ref:'main' });
+    assert.ok(!mcpPatch.isError,JSON.stringify(mcpPatch.structuredContent));
+    assert.deepEqual([mcpPatch.structuredContent.publication.asked,mcpPatch.structuredContent.publication.given],['draft','patch_only']);
+    assert.equal(stored(mcpNamed),true,'MCP: a draft that is not possible is accepted as a patch');
 
     // ACP's default build is patch-only regardless of the session branch.
     const { prepareAssignmentWithContext } = await import('../src/acp-bridge.mjs');

@@ -162,7 +162,7 @@ Amendment 13 is reserved for same-job hand-over on its separate candidate. This 
    | The route is qualified, and fenced for a draft | Route record | `route_unqualified`, `draft_route_unfenced` |
 
 4. **Where it is asked.** Four places close publication today. Each keeps its own purpose:
-   - **Hand-over** protects the requester from a promise that cannot be kept. It asks only the facts that exist then (permission, route, one repository as the only content, no earlier job). Its yes gives no authority later.
+   - **Hand-over** protects the requester from a promise that cannot be kept. It asks only the facts that exist then (permission, route, one repository as the only content, no earlier job). Its yes gives no authority later. After a no, the bridge has created no job. The agent tools (`dalan_submit`, `dalan_work_offer`, `dalan_work_follow`, `dalan_work_correct`) then send the same job once more as `patch_only` and give the reason in the reply; the bridge itself never changes what was asked for.
    - **The publish command, before it starts and in each recheck,** protects the checkout and the publisher login. Without a proof it does not open that login and prepares no push.
    - **The Store's `reserve`** protects the forge from a second branch or pull request: one claim per stage. It asks the issuer in the same transaction.
    - **The Store's `check`, immediately before each send,** protects against anything withdrawn since. It asks the issuer again in the same transaction. This is the proof that the write rests on.

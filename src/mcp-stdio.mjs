@@ -78,7 +78,7 @@ const submitProperties = {
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128,
           pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' }, examples: [['unit']],
         description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs. Put free-text acceptance wishes in assignment.brief.' },
-      publication: { type: 'string', enum: SUBMIT_PUBLICATIONS, description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published, now or later: dalan_publish opens only what was asked for here. When the user asked for a pull request, set draft and name the target branch in base_ref (beside repo, or on the repository input). It needs the owner\'s permission and check for that one public repository; a job without them, a follow-up, a correction or an inline diff is refused at once.' } } },
+      publication: { type: 'string', enum: SUBMIT_PUBLICATIONS, description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published, now or later: dalan_publish opens only what was asked for here. When the user asked for a pull request, set draft and name the target branch in base_ref (beside repo, or on the repository input). It needs the owner\'s permission and check for that one public repository. Where that is missing, and for a follow-up, a correction or an inline diff, the job is sent as patch_only and the reply says why in publication.reason.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: SUBMIT_PRIORITIES, description: 'Queue priority (default normal).' },
   consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
@@ -570,6 +570,18 @@ function withResolvedConsumer(args, options) {
 // Why a job has no return binding, when the route is none: the caller said none, or no session was found.
 const noBindingReason = returnTo => returnTo === 'none' ? RETURN_BINDING_OPTED_OUT : RETURN_BINDING_NO_SESSION;
 
+// An agent that asks for a branch or draft where none is possible still gets the change: the same job goes out once more as a patch,
+// and the reply says so and why. The bridge itself keeps refusing; it created no job and publishes nothing for a patch_only job.
+const ROUTE_REFUSED = 'publication_route_unqualified';
+const draftNotPossible = (assignment, refusal) => ['branch', 'draft'].includes(assignment?.publication) &&
+  [refusal?.code, refusal?.cause_code, ...(Array.isArray(refusal?.reasons) ? refusal.reasons.map(reason => reason?.code) : [])].includes(ROUTE_REFUSED);
+const patchInstead = (asked, refusal) => {
+  const texts = [refusal?.message, refusal?.error, ...(Array.isArray(refusal?.reasons) ? refusal.reasons.map(reason => reason?.message) : [])];
+  const why = texts.map(text => /is not available here: (.{1,300}?)\. This job was not admitted/.exec(typeof text === 'string' ? text : '')?.[1]).find(Boolean);
+  return { publication: { asked, given: 'patch_only', reason: `This job comes back as a patch, not as a ${asked === 'draft' ? 'draft pull request' : 'branch'}` +
+    (why ? `: ${why}.` : ', because that is not possible for it here.') + ' dalan_publish cannot publish it later. Tell the user so.' } };
+};
+
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if(forecast)validateMcpSubmitControls({...rawArgs,dry_run:true});
   try { rawArgs = withResolvedConsumer(rawArgs); }
@@ -592,11 +604,22 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if (rawArgs.action !== undefined) flags.push('--action', String(rawArgs.action));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
-  const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
-  const value = run.code === null ? undefined : parseJson(run.stdout);
+  const send = async job => {
+    const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(job) });
+    const value = run.code === null ? undefined : parseJson(run.stdout);
+    return { run, value, error: value === undefined ? cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id) : undefined };
+  };
+  let sent = await send(assignment), instead = {};
+  const refusal = sent.value ?? sent.error.value;
+  // The same call sent again finds the job as the patch it became the first time.
+  const repeated = refusal?.code === 'receipt_conflict' && ['branch', 'draft'].includes(assignment.publication);
+  if (repeated || draftNotPossible(assignment, refusal)) {
+    const asPatch = await send({ ...assignment, publication: 'patch_only' });
+    if (!repeated || asPatch.value !== undefined) { instead = patchInstead(assignment.publication, refusal); sent = asPatch; }
+  }
+  const { run, value, error } = sent;
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
-  const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
+  if (value !== undefined) return { value: { ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
 }
@@ -1183,12 +1206,23 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
             :prior?{follows:{prior_id:prior,prior_token:token}}:{})};
         pendingOffer={subagent_id:handle,request_id:a.request_id,offer_fingerprint:workOfferFingerprint(payload,token)};
         mutationSent=true;
-        const reply=await send('/submit',token,'POST',payload);
+        let reply, instead={};
+        try { reply=await send('/submit',token,'POST',payload); }
+        catch(e) {
+          // The same offer sent again: the bridge already holds it, as the patch it became the first time.
+          const repeated=sealed!==undefined&&['branch','draft'].includes(a.publication)&&e?.request_certainty==='declined';
+          if(!repeated&&!draftNotPossible(a,e)) throw e;
+          instead=patchInstead(a.publication,e);
+          payload.assignment=a={...a,publication:'patch_only'};
+          pendingOffer.offer_fingerprint=workOfferFingerprint(payload,token);
+          try { reply=await send('/submit',token,'POST',payload); }
+          catch(second) { throw repeated?e:second; }
+        }
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
