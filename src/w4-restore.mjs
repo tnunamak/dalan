@@ -59,7 +59,7 @@ export function carryLiveHighWater(staged, live) {
 // has settled every envelope that was due at open. The drain already serves the oldest (due_ms, seq) first, so these are the reserved
 // turns; no new work is admitted ahead of them. The expected bound is the clock-uncertainty cutoff lag S (`uncertaintyMs`, as in the
 // drain meter), plus the configured clock requalification allowance and one round per `budget` envelopes.
-// This is a measurement, not a deadline for operator attestation after an unknown boot or clock.
+// This is a measurement, not a deadline: a clock stop that needs the operator can last longer.
 // The opening cutoff and elapsed observation have different clocks: never subtract a UTC cutoff from a monotonic tick.
 export function createRecoveryCatchup({ db, tenant, openedMs, openedTickMs = openedMs, budget, intervalMs, uncertaintyMs = 2_000, requalifyMs = W4_CLOCK_REQUALIFY_MS }) {
   const remaining = () => hasTable(db, 'settlement_envelopes')

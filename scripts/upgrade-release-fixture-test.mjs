@@ -202,7 +202,7 @@ test('repository migration boots the v0.3.0 release fixture and preserves its li
     const secret=fs.readFileSync(path.join(home,'.config/dot-bridge/env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     const call=(name,args)=>rpcAt(currentServer.port,secret,name,args);
     // From 0.9.91 a reopened Store with queued work and no clock anchor (every release before the W4 clock, v0.3.0 included) holds new
-    // grants as anchor_missing until the operator attests the host clock (b52d6d0f). Take that step as an owner upgrading such a home would,
+    // grants as anchor_missing until the clock was steady for a minute. Attest the host clock instead of waiting for that,
     // then wait for the bridge's drain to verify the clock, so the claim below meets the legacy-admission gate this test is about.
     const clockState=()=>{const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
       try{return db.prepare('SELECT state,reason FROM settlement_clock WHERE id=1').get();}finally{db.close();}};

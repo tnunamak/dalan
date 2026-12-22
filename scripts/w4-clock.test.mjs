@@ -252,7 +252,7 @@ test('M-500: a suspend (wall and suspend-inclusive time advance together, monoto
   store.db.close();
 });
 
-test('M-500: without a suspend-inclusive witness a stable wall step does not become trusted', () => {
+test('M-500: without a suspend-inclusive witness a stable wall step ends by itself after the steady window', () => {
   const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: null };
   const { store } = open({ horizonMs: 60 * MIN }, { c });
   store.settlement.drain();
@@ -264,11 +264,11 @@ test('M-500: without a suspend-inclusive witness a stable wall step does not bec
   assert.equal(clockRow(store).reason, 'wall_ahead_elapsed');
   steady(store, c, W4_CLOCK_REQUALIFY_MS - 20 * SEC);
   assert.equal(clockRow(store).state, 'unverified');
-  advance(c, 20 * SEC);
-  assert.deepEqual(store.settlement.drain().ended, []);
-  assert.equal(clockRow(store).state, 'unverified');
   assert.equal(env(store, 'fb').state, 'open');
   assert.equal(refusal(() => claim(store, 'fb'))?.code, 'clock_unverified');
+  advance(c, 20 * SEC);
+  assert.deepEqual(store.settlement.drain().ended, ['fb'], 'the overdue job ends in the round that recovers');
+  assert.equal(clockRow(store).state, 'verified');
   store.db.close();
 });
 
@@ -338,10 +338,7 @@ test('W4-31 W4-28: a reboot is a new relation; the old incident has no verified 
   assert.match(fault.message, /cannot measure how long/);
   assert.equal(again.settlement.status().incidents.find(i => i.kind === 'fault').monitor, 'settlement_monitor_unverified');
   steady(again, c, W4_CLOCK_REQUALIFY_MS);
-  assert.equal(clockRow(again).state, 'unverified', 'a steady RTC does not establish continuity across boots');
-  assert.equal(again.settlement.attestClock('test').status, 'draining');
-  again.settlement.drain();
-  assert.equal(clockRow(again).state, 'verified');
+  assert.equal(clockRow(again).state, 'verified', 'the steady window ends the stop without the command');
   again.db.close();
 });
 

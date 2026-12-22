@@ -28,7 +28,7 @@ function fixture(t) {
   }
   return {open,time};
 }
-test('a valid native Darwin boot identity carries W4 across restart, not across reboot or an unexplained gap',t=>{
+test('a valid native Darwin boot identity carries W4 across restart; a reboot or an unexplained gap stops it for the steady window',t=>{
   const {open,time}=fixture(t);
   let calls=0;
   const firstRead=(binary,args,options)=>{
@@ -50,7 +50,7 @@ test('a valid native Darwin boot identity carries W4 across restart, not across 
   time.wall+=3600000;
   assert.equal(f.advance().status,'unverified');
   time.mono+=120000;time.wall+=120000;
-  assert.equal(f.advance().status,'unverified','without a suspend witness this cannot requalify automatically');
+  assert.equal(f.advance().status,'draining','without a suspend witness a steady window ends the stop');
   f.close();
   time.mono=10;
   f=open('darwin',()=>second+'\n');

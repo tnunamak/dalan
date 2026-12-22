@@ -652,6 +652,7 @@
   "node --test scripts/w4-batch-slot.test.mjs",
   "node --test scripts/w1-route-reservation.test.mjs",
   "node --test scripts/w4-clock.test.mjs",
+  "node --test scripts/w4-clock-self-recovery.test.mjs",
   "node --test scripts/w4-obligation-kinds.test.mjs",
   "node --test scripts/w4-http-routes.test.mjs",
   "node --test scripts/w4-route.test.mjs",
@@ -934,5 +935,6 @@
   "node --test src/requester-check-refusal.test.mjs",
   "node --test src/worker-handback.test.mjs",
   "node --test src/w1-head-of-line.test.mjs",
-  "node --test scripts/submission-policy-root-keys.test.mjs"
+  "node --test scripts/submission-policy-root-keys.test.mjs",
+  "node --test scripts/w5-worker-stranger-status-test.mjs"
 ]
