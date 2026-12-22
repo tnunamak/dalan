@@ -94,7 +94,7 @@ export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome
       const others=copies.filter(row=>row!==fresh);
       const pruned=prune(others.slice(limit-1),key);
       return {...copy,backup_retention:disclose({...pruned,...keptSummary(copies,pruned.deleted)},refusals)};
-    }catch(error){return {...copy,backup_retention:{...none(),warnings:['Retention skipped: '+error.message]}};}finally{key?.fill(0);}
+    }catch(error){return {...copy,backup_retention:{...none(),warnings:[(out?'Kept backups could not be counted: ':'Retention skipped: ')+error.message]}};}finally{key?.fill(0);}
   }finally{release();}
 }
 

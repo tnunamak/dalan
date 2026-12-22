@@ -127,7 +127,9 @@ test('the public manual command rotates a newly written standard backup',t=>{
   assert.equal(c.backup_retention.kept_count,2);
   assert.equal(c.backup_retention.kept_bytes,b.size+c.size);
   const plain=dbBackupCommand('backup',[],{...context,json:false}).result;
-  assert.match(plain,/backups kept: 2 \(total \d+ bytes \(\d+(\.\d+)? (KiB|MiB)\)\)/);
+  const written=plain.match(/^backup written: (.+)$/m)[1];
+  const total=fs.statSync(c.path).size+fs.statSync(written).size;
+  assert.match(plain,new RegExp(`^rotating backups kept: 2 \\(total ${total} bytes `,'m'));
 });
 
 test('a migrating update without its own witnessed pre-copy cannot retire the last verified pair',t=>{
