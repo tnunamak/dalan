@@ -67,7 +67,7 @@ The brief is your requester's own text. A worker reads it and could repeat it in
 
 ## From an agent with no terminal
 
-The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the local clone) and `dry_run`. It runs the same code as `dalan materialize`. `dry_run` defaults to `true`: the first call previews and changes nothing. With `dry_run` set to `false` it publishes only when a standing grant in `materialize.json` covers the repository, and it returns the draft pull request URL. It never passes `--approve`. When the policy is `per_pr` it returns the error `owner_approval_required`, whose fix is the exact command for the owner to run: `dalan materialize REQUEST_ID --dir DIR --approve`. Any other refusal comes back as `not_published` with the reason, what it means and the fix.
+The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the local clone) and `dry_run`. It runs the same code as `dalan materialize`. `dry_run` defaults to `true`: the first call previews and changes nothing. With `dry_run` set to `false` it publishes only when a standing grant in `materialize.json` covers the repository, and it returns the draft pull request URL. It never passes `--approve`. With a `per_pr` policy nothing is published in this version. A refusal comes back as `not_published` with the reason, what it means and the fix.
 
 ## If it refuses
 

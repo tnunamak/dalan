@@ -196,7 +196,7 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     annotations: { title: 'List saved host tools', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_publish', title: 'Publish a finished job as a draft pull request',
-    description: 'Open a finished job\'s patch as a draft pull request from a local clone, like `dalan materialize`. Only a job that was handed over with assignment.publication draft (or branch) and a base_ref can be published. dry_run defaults to true: it lists the repository, files and the publish decision and changes nothing. With dry_run false it publishes only when the owner\'s standing grant covers the repository; if the owner must approve each pull request it returns owner_approval_required and the exact `dalan materialize ID --dir DIR --approve` command for the owner to run. This tool never approves. Returns the pull request URL.',
+    description: 'Open a finished job\'s patch as a draft pull request from a local clone, like `dalan materialize`. Only a job that was handed over with assignment.publication draft (or branch) and a base_ref can be published. dry_run defaults to true: it lists the repository, files and the publish decision and changes nothing. With dry_run false it publishes only when the owner\'s standing grant covers the repository; when the owner approves each pull request by hand, nothing is published. This tool never approves. Returns the pull request URL.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'dir'], properties: {
       request_id: existingRequestId,
       dir: { type: 'string', description: 'Absolute path of a local clone of the job\'s repository, with a GitHub push remote.' },
