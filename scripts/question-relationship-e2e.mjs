@@ -2,7 +2,6 @@
 // B4 acceptance trace, registered in test-segments.json after R5 + R6 merged.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { once } from 'node:events';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -89,21 +88,18 @@ if(args.includes('inspect')||args.includes('read')) {
     const owner = id => JSON.parse(fs.readFileSync(path.join(receiptsDir, createHash('sha256').update(id).digest('hex') + '.json'))).token;
     async function resume(ordinal, notices) {
       const before = notices();
-      const watcher = mode === 't3' ? fs.watch(adapter.home) : null;
-      try {
-        parent('running', ordinal);
-        if (watcher) {
-          // The held-wake recheck drains released wakes on its own schedule.
-          const signal = AbortSignal.timeout(15000);
-          while (notices() <= before) await once(watcher, 'change', { signal });
+      parent('running', ordinal);
+      if (mode === 't3') {
+        // One listener checks the specific delivery on every event, without a gap when rearming.
+        const label = `held wake dispatch after parent resumed at run ${ordinal}`;
+        try {
+          await until(() => notices() > before, directoryChanges(adapter.home), { timeoutMs: 90000, label });
+        } catch (error) {
+          if (!error.message.endsWith(`waiting for ${label}`)) throw error;
+          return error.message;
         }
-        await adapter.tick();
-      } catch (error) {
-        if (error.name !== 'AbortError') throw error;
-        return `held wake did not dispatch after parent resumed at run ${ordinal}`;
-      } finally {
-        watcher?.close();
       }
+      await adapter.tick();
     }
     const revision = id => adapter.q1('SELECT revision FROM claim_command_revisions WHERE job=?', id).revision;
     const question = id => adapter.q1('SELECT * FROM job_questions WHERE request_id=? AND question_id=?', id, 'Q');

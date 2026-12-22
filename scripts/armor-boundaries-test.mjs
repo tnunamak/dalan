@@ -443,7 +443,8 @@ ${cpuTiming}
     assertLegacyCoverage(input(1),redaction);
   `;
   for(const ending of ['none','newline']) {
-    const result=spawnSync(process.execPath,['--input-type=module','-e',worker,ending],{encoding:'utf8',timeout:15000,killSignal:'SIGKILL'});
+    // compareCpu judges the scan by CPU time; this limit only ends a child that hangs, also on a slow machine.
+    const result=spawnSync(process.execPath,['--input-type=module','-e',worker,ending],{encoding:'utf8',timeout:90000,killSignal:'SIGKILL'});
     assert.equal(result.status,0,`${ending}: ${result.error??result.stderr}`);
     console.log(`Glued controls, ${ending}: ${result.stdout.trim()}`);
   }
