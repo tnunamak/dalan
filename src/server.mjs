@@ -3774,7 +3774,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!order||order.blocking||!['admissible','defer'].includes(order.verdict))return null;
         if(!mayObserveImplicitHost({requested:body.execution,admitted:admittedExecution,
           profileDefault:workers.defaultExecution,assignment:payload,isNew:isNew&&!store.hasAssignment(payload.request_id),
-          ordinary:!continuingSelection&&!scopeApproval&&!attachPrepared&&!Object.hasOwn(payload,'protocol')&&body.review!==true}))return null;
+          ordinary:!scopeApproval&&!attachPrepared&&!Object.hasOwn(payload,'protocol')&&body.review!==true}))return null;
         try {
           const noneScope=store.destinationSnapshot(assignedWorker,'none',payload);
           const hostScope=store.destinationSnapshot(assignedWorker,'host',payload);

@@ -108,6 +108,21 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
   } finally { if (service.exitCode === null) service.kill('SIGTERM'); await serviceExit; fs.rmSync(home, { recursive: true, force: true }); }
 }
 
+// Hand one job over with dalan_work_offer in a real `dalan mcp` process, and return its answer.
+async function handOver(home, args) {
+  const child = spawn(process.execPath, ['bin/dalan.mjs', 'mcp'], { cwd: repo, env: { ...process.env, HOME: home, DALAN_HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '', err = ''; child.stderr.on('data', b => err += b);
+  const answer = new Promise((resolve, reject) => {
+    child.stdout.on('data', b => { out += b; for (const line of out.split('\n').slice(0, -1)) { const m = JSON.parse(line); if (m.id === 2) resolve(m.result.structuredContent); } });
+    child.once('exit', () => reject(new Error(`dalan mcp ended: ${err}`)));
+  });
+  const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+  send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } });
+  send({ method: 'notifications/initialized' });
+  send({ id: 2, method: 'tools/call', params: { name: 'dalan_work_offer', arguments: { return_to: 'none', ...args } } });
+  try { return await answer; } finally { child.kill('SIGTERM'); }
+}
+
 // Legacy profile (no workers.json): host is the default, exactly as before this slice.
 await withServer({ port: 0 }, async ({ submit, task, row, admin, home }) => {
   const legacy = task();
@@ -172,7 +187,7 @@ await withServer({ port: 0, workersFile: { workers: dotWorker, default_execution
 
 // The real ordinary submit route sees owner policy and pinned prerequisites; no check is launched by this test.
 if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/systemd-run','/usr/bin/python3','/sys/fs/cgroup/cgroup.controllers'].every(p=>fs.existsSync(p))) {
-  await withServer({port:0,workersFile:{workers:dotWorker},hostFixture:true},async({submit,task,row,home})=>{
+  await withServer({port:0,workersFile:{workers:{dot:{...dotWorker.dot,auto_implementation:true}}},hostFixture:true},async({submit,task,row,home})=>{
     const job=task({scope_paths:['.']});
     const got=await submit(job);
     assert.equal(got.code,200,JSON.stringify(got));assert.equal(row(job.request_id).execution,'host');
@@ -194,9 +209,19 @@ if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/syste
       const seen=body.check_readiness?.host_check_observation;
       if(seen)assert.equal(seen.execution,'host',JSON.stringify(body.check_readiness));
     }
+    // The same through the tool that a coding agent uses to hand work over, as its own process speaks it.
+    // Once with the worker named, and once as a plain request, where Dalan picks the worker.
+    for(const args of [{worker:'dot',assignment:task({scope_paths:['.']})},{assignment:task({scope_paths:['.']})}]) {
+      const offered=await handOver(home,args);
+      assert.equal(offered.execution,'host',JSON.stringify(offered));assert.equal(row(offered.request_id).execution,'host');
+      const again=await handOver(home,args);
+      assert.equal(again.request_id,offered.request_id);assert.equal(again.execution,'host','the same hand-over sent again gives the same job');
+    }
     const explicit=task({scope_paths:['.']});assert.equal((await submit(explicit,{execution:'none'})).body.execution,'none');
     fs.unlinkSync(path.join(home,'.config/dot-bridge/host-check-allowlist.json'));
     const fallback=task({scope_paths:['.']});assert.equal((await submit(fallback)).body.execution,'none');
+    const unapproved=await handOver(home,{worker:'dot',assignment:task({scope_paths:['.']})});
+    assert.equal(unapproved.execution,'none',JSON.stringify(unapproved));assert.equal(row(unapproved.request_id).execution,'none');
     assert.equal(row(fallback.request_id).execution,'none');
     assert.equal((await submit(job)).body.execution,'host','owner policy change does not rewrite the existing admission');
   });

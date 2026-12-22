@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.101
+
+A code change that your coding agent hands over now comes back tested. In 0.9.100 only jobs sent with `dalan submit` got the approved check by default; jobs from the Claude Code plugin and other agents came back untested.
+
+### Before you update
+
+- **From 0.9.100.** The format of your data and the tool list stay the same. Run `dalan service update --yes`.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.101` in the commands.
+
+### Changes
+
+- **Hand-overs are tested by default.** The rules are the same as for `dalan submit`: Dalan runs only a check that you approved for that repository, with the same limits and isolation. To keep a job untested, send it with execution `none`.
+- **Backup checks.** If you change a setting while a backup check runs, Dalan tries the check again after 10 minutes instead of 6 hours.
+- **Help texts.** The help for `--execution` says exactly when a check runs by default. A worker that gets new notes while it finishes a job is told only about fields its own tools have.
+
 ## 0.9.100
 
 An update from 0.9.98 no longer changes the tools your workers see, so you do not have to refresh the connector in ChatGPT or another hosted client. A code change can now come back tested without you asking for it.
