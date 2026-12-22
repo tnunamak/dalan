@@ -323,9 +323,11 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       names.push(name);
     }
     // A check stopped between a new copy and the clean-up can leave the newest recorded copy and others: only that one matters.
-    const newest=names.length>1?recordedName():null;
+    // Without a head no record says which copy is newest. None of them was ever published, so only the last one stays: repeated stops
+    // during the first backup then never hold more than one unfinished copy beside the one being made.
+    const newest=names.length>1?recordedName()??(headMissing()?names.at(-1):null):null;
     if(names.includes(newest))for(const name of names.splice(0,names.length,newest))if(name!==newest)discard(path.join(staged,name));
-    if(reportOnly&&names.length>1&&!headMissing())throw operatorError('Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
+    if(reportOnly&&names.length>1)throw operatorError('Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
     let stagedProof=null;
     for(const name of names){
       const file=path.join(staged,name);

@@ -160,7 +160,7 @@ test('a first backup killed before its record is complete does not block later c
     copy:`const link=fs.linkSync;fs.linkSync=(from,to)=>{link(from,to);if(path.basename(path.dirname(to))==='candidate')stop();};`,
     record:`const link=fs.linkSync;fs.linkSync=(from,to)=>{link(from,to);if(path.basename(to).startsWith('checkpoint-'))stop();};`,
   };
-  stops.twice=stops.record; // the backup that would complete the records is cut off in the same way
+  stops.again=stops.record; // every backup that would complete the records is cut off in the same way
   for(const [at,patch] of Object.entries(stops))for(const reportOnly of [true,false]) {
     const label=`${at}, reportOnly ${reportOnly}`, h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
     const script=`
@@ -171,19 +171,19 @@ test('a first backup killed before its record is complete does not block later c
       ${patch}
       verifyServiceRecoveryPoint(JSON.parse(process.argv[1]),{now:()=>Number(process.argv[2])});
     `;
-    const cuts=at==='twice'?2:1, started=Date.now();
+    const cuts=at==='again'?4:1, started=Date.now();
     for(let n=0;n<cuts;n++) {
       const child=spawnSync(process.execPath,['--input-type=module','-e',script,JSON.stringify({...h,reportOnly}),String(started+n*7*60*60*1000)],{encoding:'utf8',timeout:30000});
       assert.equal(child.signal,'SIGKILL',`${label}: ${child.stderr}`);
     }
     const left=fs.readdirSync(stage).filter(name=>name.endsWith('.bak'));
-    assert.equal(left.length,cuts,`${label}: the sealed copy landed`);
+    assert.equal(left.length,Math.min(cuts,2),`${label}: the sealed copy landed, and only the unfinished copy before it is still there`);
     assert.throws(()=>latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)),{code:'restore_unverified'},label);
     let now=started+cuts*7*60*60*1000;
     const check=options=>verifyServiceRecoveryPoint({...h,reportOnly},{now:()=>now,...options});
-    if(at==='record'||at==='twice') {
+    if(at==='record'||at==='again') {
       assert.throws(()=>check({backup:()=>{throw new Error('no space');}}),/no space/);
-      assert.deepEqual(fs.readdirSync(stage),left,`${label}: the recorded copy stays until a newer one is recorded`);
+      assert.deepEqual(fs.readdirSync(stage),left.slice(-1),`${label}: the newest copy stays until a newer one is recorded`);
       now+=7*60*60*1000;
     } else if(reportOnly) {
       assert.throws(()=>check(),/was removed \(restore_witness_missing\); the next check makes a new one/,label);
