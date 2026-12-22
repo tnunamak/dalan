@@ -45,15 +45,15 @@ dalan wake threads status
 ```
 
 - **It is off until you turn it on, and an update leaves it as it was.** Each started turn uses the plan of the account that the thread runs on.
-- **When.** A result that nobody read for 2 minutes. One message names everything that is ready for the thread; the next one about results comes at least 10 minutes later. A question does not wait for that.
-- **Limits.** 20 started turns per thread and 100 in all in 24 hours. The last 5 and 20 of them are for questions. A message into a running turn does not count.
+- **When.** A result that nobody read for 2 minutes. One message names everything that is ready for the thread, up to 20 jobs; the next one about results comes at least 10 minutes later. A question does not wait for that.
+- **Limits.** 20 started turns per thread and 100 in all in 24 hours. The last 5 and 20 of them are for questions. A message into a running turn does not count, unless that turn ended in the same moment and the message started a new one.
 - **Never start these.** `dalan wake threads never add account:ID` excludes every thread on one T3 account (its provider instance ID in T3), and `never add thread:ID` excludes one thread. Their results wait in the inbox. `never remove` ends it.
 - **Stopped threads.** Dalan checks immediately before it sends, and a stopped, archived or settled thread gets nothing. A stop in that last moment can still give one turn.
 - **Nothing is lost.** Each result stays in the inbox, also when a message could not be sent. Results older than 3 days get no message.
 - **Which jobs.** Jobs sent with `dalan submit` or Dalan's agent tools from a program that T3 runs. Not jobs for `owner-digest` or `steward`, and not jobs sent with `--deliver none`.
 - **After you move a thread to another account** the agent there can read the results of the earlier one.
 
-`dalan wake threads status` shows the turns started in 24 hours, the threads that wait and why, and every started thread that read nothing within 10 minutes.
+`dalan wake threads status` shows the turns started in 24 hours, the threads that wait and why, and every started thread that has not read all of its message after 10 minutes.
 
 <a id="main-thread-guard"></a>
 

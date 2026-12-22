@@ -9,6 +9,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
 import {isThreadId} from './requester-thread.mjs';
+import {hasHeldFollowup} from './held-followups.mjs';
 
 const MINUTE=60_000, DAY=24*60*MINUTE;
 export const THREAD_MESSAGE_RULES=Object.freeze({
@@ -68,7 +69,10 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
   const never=(kind,id)=>id!==null&&setting(`never:${kind}:${id}`)!==null;
   const later=new Map(); // thread -> {at,wait}: a thread that could not get a message is looked at less and less often
 
-  const record=(requestId,threadId)=>{ if(isThreadId(threadId)) db.prepare('INSERT OR IGNORE INTO thread_returns(request_id,thread_id,created_ms) VALUES(?,?,?)').run(requestId,threadId,now()); };
+  /** Called before the job is stored, so no crash leaves a job without its thread. A job that is already stored keeps what its first
+   *  sender said, also when that was nothing. A row whose job was then refused closes by itself. */
+  const record=(requestId,threadId)=>{ if(isThreadId(threadId)&&!store.hasAssignment(requestId)&&!hasHeldFollowup(db,requestId))
+    db.prepare('INSERT INTO thread_returns(request_id,thread_id,created_ms) VALUES(?,?,?) ON CONFLICT(request_id) DO UPDATE SET thread_id=excluded.thread_id,created_ms=excluded.created_ms').run(requestId,threadId,now()); };
   const threadOf=requestId=>db.prepare('SELECT thread_id FROM thread_returns WHERE request_id=?').get(requestId)?.thread_id??null;
 
   /** Everything unread that has waited long enough for this thread (or for all). A question comes before a result. */
@@ -106,8 +110,9 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
   const overLimit=(at,threadId,asks)=>starts(at,threadId)>=rules.startsPerThread-(asks?0:rules.keptForQuestions)||
     starts(at)>=rules.startsTotal-(asks?0:rules.keptForQuestionsTotal);
   /** The owner's rules and the thread's own state, for a first send and for a repeated one. `view` is T3's answer; null before it is asked. */
-  function closedTo(at,threadId,view) {
+  function closedTo(at,threadId,view,asks) {
     if(!isOn()) return 'off';
+    if(asks&&!questionsOn()) return 'questions_off';
     if(stopping()||store.paused()) return 'paused';
     if(never('thread',threadId)) return 'never_thread';
     const gate=continuationPolicyGate(db,{owner:W2_OWNER,now:at});
@@ -119,11 +124,10 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
   }
   /** Why this thread gets no message about `items` now, or null. */
   function refusal(at,threadId,items,view=null) {
-    const closed=closedTo(at,threadId,view);
+    const asks=items.some(item=>item.question), closed=closedTo(at,threadId,view,asks);
     if(closed!==null) return closed;
     if(!items.length) return 'nothing_ready';
     if(db.prepare("SELECT 1 FROM thread_messages WHERE thread_id=? AND state='sending'").get(threadId)) return 'one_at_a_time';
-    const asks=items.some(item=>item.question);
     const last=db.prepare('SELECT max(created_ms) at FROM thread_messages WHERE thread_id=?').get(threadId).at;
     if(last!==null&&!asks&&at-last<rules.spacingMs) return 'too_soon';
     return view?.state==='idle'&&overLimit(at,threadId,asks)?'limit':null;
@@ -134,13 +138,18 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     db.prepare('DELETE FROM thread_message_items WHERE message_id=?').run(messageId);
     db.prepare("DELETE FROM thread_messages WHERE message_id=? AND state='sending'").run(messageId);
   });
+  const asksIn=messageId=>!!db.prepare("SELECT 1 FROM thread_message_items WHERE message_id=? AND question_id<>''").get(messageId);
   const ids=messageId=>({commandId:`dalan:${messageId}`,messageId:`dalan-message:${messageId}`});
 
-  async function dispatch(send,message) {
+  const countStart=messageId=>{ db.prepare('UPDATE thread_messages SET started=1 WHERE message_id=?').run(messageId); };
+  async function dispatch(send,message,view) {
+    // The owner may have said no since the look, while T3 answered. Asked again directly before the message leaves.
+    const allowed=()=>store.inTransaction(()=>closedTo(now(),message.thread_id,view,asksIn(message.message_id)))===null;
     try {
-      await send({...ids(message.message_id),text:message.text});
+      const started=await send({...ids(message.message_id),text:message.text,allowed});
+      if(started===true) countStart(message.message_id); // the running turn that the look saw had ended
       settle(message.message_id,'delivered');
-      log({kind:'thread_message',message_id:message.message_id,state:'delivered',started:message.started});
+      log({kind:'thread_message',message_id:message.message_id,state:'delivered',started});
       return 'delivered';
     } catch(error) {
       if(error?.notSent===true) return 'not_sent';
@@ -162,11 +171,11 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
           reason=refusal(at,threadId,items,view);
           if(reason!==null) return;
           const message_id=createHash('sha256').update(newId()).digest('hex').slice(0,32);
-          stored={message_id,text:messageText(message_id,items),started:view.state==='idle'?1:0};
+          stored={message_id,thread_id:threadId,text:messageText(message_id,items),started:view.state==='idle'?1:0};
           db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,threadId,stored.text,stored.started,at,at+rules.lookAgainMs);
           for(const item of items) db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
         });
-        if(stored&&await dispatch(send,stored)==='not_sent') { forget(stored.message_id); stored=null; reason='t3_unavailable'; }
+        if(stored&&await dispatch(send,stored,view)==='not_sent') { forget(stored.message_id); stored=null; reason='t3_unavailable'; }
       });
     } catch { if(!stored) reason='t3_unavailable'; } // with a stored message only the end of the visit failed; its outcome is recorded
     if(stored) later.delete(threadId);
@@ -188,16 +197,17 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     if(age>rules.windowMs) return settle(message.message_id,'unknown');
     db.prepare('UPDATE thread_messages SET next_ms=? WHERE message_id=?').run(at+Math.min(rules.lookAgainMaxMs,Math.max(rules.lookAgainMs,age)),message.message_id);
     try {
-      await visit(message.thread_id,async({view,has,send})=>{
+      await visit(message.thread_id,async({view,has,started,send})=>{
         const again=store.inTransaction(()=>{
-          if(has(ids(message.message_id).messageId)) { settle(message.message_id,'delivered'); return false; }
+          if(has(ids(message.message_id).messageId)) { if(started(ids(message.message_id).messageId)) countStart(message.message_id); settle(message.message_id,'delivered'); return false; }
           if(message.sends>=rules.maxSends||!unread(message.message_id)) { settle(message.message_id,'unknown'); return false; }
           const starting=view.state==='idle'&&message.started===0;
-          if(closedTo(now(),message.thread_id,view)!==null||starting&&overLimit(now(),message.thread_id,true)) return false;
+          const asks=asksIn(message.message_id);
+          if(closedTo(now(),message.thread_id,view,asks)!==null||starting&&overLimit(now(),message.thread_id,asks)) return false;
           db.prepare('UPDATE thread_messages SET sends=sends+1,started=max(started,?) WHERE message_id=?').run(starting?1:0,message.message_id);
           return true;
         });
-        if(again) await dispatch(send,message);
+        if(again) await dispatch(send,message,view);
       });
     } catch(error) { log({kind:'thread_message_look_again',message_id:message.message_id,reason:String(error?.message??error).slice(0,200)}); }
   }
@@ -234,10 +244,8 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
   }
   function status() {
     const at=now(), since=at-rules.windowMs;
-    const notRead=db.prepare(`SELECT m.message_id,m.thread_id,m.created_ms FROM thread_messages m WHERE m.started=1 AND m.state='delivered' AND m.created_ms>? AND m.created_ms<=?
-      AND NOT EXISTS(SELECT 1 FROM thread_message_items i JOIN assignments a USING(request_id) WHERE i.message_id=m.message_id AND CASE i.question_id WHEN '' THEN ${SETTLED_RESULT}
-        ELSE EXISTS(SELECT 1 FROM job_questions q WHERE q.request_id=i.request_id AND q.question_id=i.question_id AND q.answered_at IS NOT NULL) END)
-      ORDER BY m.created_ms DESC`).all(since,at-rules.readWithinMs);
+    const notRead=db.prepare("SELECT message_id,thread_id,created_ms FROM thread_messages WHERE started=1 AND state='delivered' AND created_ms>? AND created_ms<=? ORDER BY created_ms DESC")
+      .all(since,at-rules.readWithinMs).filter(row=>unread(row.message_id));
     const counts=db.prepare("SELECT count(*) messages,coalesce(sum(started),0) started,coalesce(sum(state='unknown'),0) unknown FROM thread_messages WHERE created_ms>?").get(since);
     return {on:isOn(),questions:questionsOn(),limits:{per_thread_24h:rules.startsPerThread,total_24h:rules.startsTotal},
       last_24h:{...counts,started_but_not_read:notRead.length},not_read:notRead.slice(0,20).map(row=>({thread:row.thread_id,sent_at:iso(row.created_ms)})),

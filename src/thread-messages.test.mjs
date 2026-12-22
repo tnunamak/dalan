@@ -31,10 +31,13 @@ function world(t,{quiet=[]}={}) {
     if(t3.down) throw new Error('down');
     const row=threads.get(id), seen=[...row?.messages??[]];
     return work({view:row?{state:row.state,reason:null,account:row.account}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
-      send:async message=>{
-        await t3.beforeSend?.(message); t3.sends++;
-        if(!row.messages.some(x=>x.messageId===message.messageId)) row.messages.push(message);
+      started:m=>seen.some(x=>x.messageId===m&&x.started),
+      send:async({allowed,...message})=>{
+        await t3.beforeSend?.(message); if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
+        t3.sends++; const started=row.state!=='running';
+        if(!row.messages.some(x=>x.messageId===message.messageId)) row.messages.push({...message,started});
         if(t3.loseAnswer) throw new Error('T3 closed before dispatch response');
+        return started;
       }});
   };
   const make=(extra={})=>createThreadMessages({store,visit,...extra});
@@ -43,8 +46,8 @@ function world(t,{quiet=[]}={}) {
     get part() { return part; }, restart:(extra={})=>{ part=make(extra); return part; },
     submit(threadId=A) {
       const request_id=`fixture_job_${String(++jobs).padStart(4,'0')}`;
-      store.submit({schema_version:1,request_id,title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'},{mode:'none'},'','fixture-owner-token');
       if(threadId) part.record(request_id,threadId);
+      store.submit({schema_version:1,request_id,title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'},{mode:'none'},'','fixture-owner-token');
       return request_id;
     },
     claim:id=>store.claim(id,'fixture-run',subject,40,null,'dot',`acq-${id}`,60000).claim_id,
@@ -167,6 +170,39 @@ test('a waiting message is not sent again after the owner says no or the result 
     const w=world(t); w.part.on(); w.at(1); const id=done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null;
     change(w,id); for(let i=0;i<30;i++) await w.look(HOUR); assert.equal(w.texts(A).length,0);
   }
+});
+
+test('the owner says no while T3 answers: nothing leaves, and the result is ready again',async t=>{
+  for(const [no,yes] of [[w=>w.part.off(),w=>w.part.on()],[w=>w.store.setPause('fixture'),w=>w.store.setPause(null)],[w=>w.part.setNever({kind:'account',id:'account-one'}),w=>w.part.setNever({kind:'account',id:'account-one',add:false})]]) {
+    const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{no(w);}; await w.look(RULES.graceMs); w.t3.beforeSend=null;
+    assert.equal(w.t3.sends,0); assert.equal(w.store.db.prepare('SELECT count(*) n FROM thread_messages').get().n,0); yes(w);
+    done(w); await w.look(2*HOUR); assert.equal(w.texts(A).length,1);
+  }
+});
+
+test('questions turned off: a waiting message that names one is not sent again',async t=>{
+  const w=world(t); w.part.on({questions:true}); w.at(1); const id=w.submit(); w.store.askQuestion(id,w.claim(id),'q1','Which?',subject);
+  w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null; w.part.on(); await w.look(HOUR); assert.equal(w.t3.sends,0);
+  w.part.on({questions:true}); await w.look(HOUR); assert.equal(w.texts(A).length,1);
+});
+
+test('a running turn that ended while the message was on its way: the turn it starts is counted, also when the answer is lost',async t=>{
+  for(const lose of [false,true]) {
+    const w=world(t); w.part.on(); w.at(1); done(w); w.threads.get(A).state='running'; w.t3.loseAnswer=lose; w.t3.beforeSend=()=>{w.threads.get(A).state='idle';};
+    await w.look(RULES.graceMs); w.t3.beforeSend=null; w.t3.loseAnswer=false; await w.look(RULES.lookAgainMs); assert.deepEqual([w.texts(A).length,w.part.status().last_24h.started],[1,1]);
+  }
+});
+
+test('results sent again do not use the starts kept for questions',async t=>{
+  const w=world(t); w.restart({rules:{...RULES,startsPerThread:2,keptForQuestions:1}}); w.part.on({questions:true}); w.at(1); const row=w.threads.get(A);
+  row.state='running'; done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null; row.state='idle';
+  w.store.db.prepare("INSERT INTO thread_messages VALUES('earlier',?,'x',1,'delivered',1,?,?)").run(A,w.store.nowMs(),w.store.nowMs());
+  await w.look(HOUR); assert.equal(w.texts(A).length,0); await w.look(23*HOUR-1); assert.equal(w.texts(A).length,0);
+});
+
+test('the first sender decides which thread waits, also when it named none',t=>{
+  const w=world(t), id=w.submit(); w.part.record(id,B); assert.equal(w.part.threadOf(id),A); const none=w.submit(null); w.part.record(none,B); assert.equal(w.part.threadOf(none),null);
+  w.part.record('refused_job_0001',A); w.part.record('refused_job_0001',B); assert.equal(w.part.threadOf('refused_job_0001'),B,'nothing was stored the first time');
 });
 
 test('quiet hours hold messages; the morning brings one',async t=>{

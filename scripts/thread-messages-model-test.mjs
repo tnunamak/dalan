@@ -10,7 +10,7 @@ import test from 'node:test';
 
 const spec=resolve(dirname(fileURLToPath(import.meta.url)),'../spec/tla/ThreadMessages.tla'), dir=mkdtempSync(join(tmpdir(),'thread-messages-model-'));
 test.after(()=>rmSync(dir,{recursive:true,force:true}));
-const invariants=['TypeOK','ShownOnce','NamedOnce','OneMessageAtATime','StartsWithinLimit'], properties=['NoSendToStopped','NothingForgotten'];
+const invariants=['TypeOK','ShownOnce','NamedOnce','OneMessageAtATime','StartsWithinLimit','StartsAreCounted'], properties=['NoSendToStopped','OffMeansOff','NothingForgotten'];
 const bin=process.env.EVERYSTATE_BIN, [command,first]=bin?[bin,[]]:['npx',['-y','everystate@0.4.2']];
 function check(name,fault,size,rules) {
   const cfg=join(dir,`${name}.cfg`), value={Items:'{i1, i2}',MaxMessages:2,MaxSends:2,Limit:1,MaxCrashes:1,MaxLosses:1,MaxStops:1,...size};
@@ -31,6 +31,7 @@ for(const [fault,size,rule] of [
   ['store-after-send',{Limit:2},'NamedOnce'],
   ['resend-to-stopped',{},'NoSendToStopped'],
   ['t3-forgets-ids',{},'ShownOnce'],
+  ['no-last-check',{},'OffMeansOff'],
 ]) test(`the fault "${fault}" is caught by ${rule}`,async()=>{
   const {code,result}=await check(fault,fault,size,[rule]);
   assert.ok(code===12||code===13,`exit ${code}: ${JSON.stringify(result).slice(0,1000)}`); assert.equal(result.name,rule);

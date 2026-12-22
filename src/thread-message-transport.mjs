@@ -22,9 +22,12 @@ export function threadView(projection) {
   return runnableRunStatuses.includes(latest.status)?view('running'):view('held','unknown_status');
 }
 
-const holds=(projection,messageId)=>(projection?.messages??[]).some(m=>m.id===messageId)||(projection?.runs??[]).some(r=>r.userMessageId===messageId);
+// A message started a turn when a run names it as its first message; one that joined a running turn is only among the messages.
+const startedBy=(projection,messageId)=>(projection?.runs??[]).some(r=>r.userMessageId===messageId);
+const holds=(projection,messageId)=>(projection?.messages??[]).some(m=>m.id===messageId)||startedBy(projection,messageId);
 
-/** Runs `work({view,has,send})` with one short session. `send` throws an error with `notSent` when
+/** Runs `work({view,has,started,send})` with one short session. `send` asks `allowed()` directly before the message leaves and answers
+ *  whether it started a turn (null: not known). `send` throws an error with `notSent` when
  *  nothing left this computer; after any other error of `send` the outcome is unknown. */
 export async function visitThread(threadId,work) {
   const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
@@ -38,7 +41,8 @@ export async function visitThread(threadId,work) {
     return await work({
       view:threadView(projection),
       has:messageId=>holds(projection,messageId),
-      async send({commandId,messageId,text}) {
+      started:messageId=>startedBy(projection,messageId),
+      async send({commandId,messageId,text,allowed}) {
         let ticket;
         try { ({ticket}=await authenticatedRequest(target.origin,session.token,'/api/auth/websocket-ticket','POST')); }
         catch(error) { throw Object.assign(error,{notSent:true}); }
@@ -47,7 +51,9 @@ export async function visitThread(threadId,work) {
         url.protocol=url.protocol==='https:'?'wss:':'ws:';
         url.searchParams.set('wsTicket',ticket); url.searchParams.set('orchestrationProtocol','2');
         await rpcRequest(url,'orchestration.dispatchCommand',{type:'message.dispatch',commandId,messageId,threadId,text,attachments:[],
-          createdBy:'user',creationSource:'web',dispatchMode:dispatchMode(projection)});
+          createdBy:'user',creationSource:'web',dispatchMode:dispatchMode(projection)},
+          {beforeSend(){ if(!allowed()) throw Object.assign(new Error('the owner closed this thread'),{notSent:true}); return true; }});
+        try { return startedBy(await read(),messageId); } catch { return null; }
       },
     });
   } finally { await revokeSession(command,target.baseDir,session.sessionId); }

@@ -22,13 +22,13 @@ VARIABLES
   wire,      \* the frames that T3 has not handled yet, a set because the ID makes two frames of one message equal
   shown,     \* how often the thread shows a message
   starts,    \* turns that a message started
-  escaped,   \* turns started although the visit saw a running turn: it ended before the message arrived
+  escaped,   \* messages that started a turn although the visit saw a running one: it ended before they arrived
   crashes, losses, stops
 vars == <<item,told,names,msg,counted,sends,pc,view,saw,cur,on,thread,wire,shown,starts,escaped,crashes,losses,stops>>
 
 Init == /\ item = [i \in Items |-> "working"] /\ told = [i \in Items |-> 0] /\ msg = [m \in Messages |-> "none"] /\ names = [m \in Messages |-> {}]
         /\ counted = {} /\ sends = [m \in Messages |-> 0] /\ pc = "idle" /\ view = "idle" /\ saw = FALSE /\ cur = 0 /\ on = TRUE /\ thread = "idle"
-        /\ wire = {} /\ shown = [m \in Messages |-> 0] /\ starts = 0 /\ escaped = 0 /\ crashes = 0 /\ losses = 0 /\ stops = 0
+        /\ wire = {} /\ shown = [m \in Messages |-> 0] /\ starts = 0 /\ escaped = {} /\ crashes = 0 /\ losses = 0 /\ stops = 0
 
 Unread(m) == {i \in Items : told[i] = m /\ item[i] = "ready"}
 Ready == {i \in Items : item[i] = "ready" /\ told[i] = 0}
@@ -54,7 +54,7 @@ TurnEnds  == thread = "running" /\ thread' = "idle"
 Look == /\ pc = "idle" /\ on
         /\ \/ Pending # {} /\ cur' \in Pending
            \/ Pending = {} /\ Ready # {} /\ cur' = 0
-        /\ pc' = "looked" /\ view' = thread /\ saw' = (cur' # 0 /\ shown[cur'] > 0)
+        /\ pc' = "looked" /\ view' = thread /\ saw' \in (IF cur' # 0 /\ shown[cur'] > 0 THEN {TRUE,FALSE} ELSE {FALSE})  \* T3's short view may leave an old message out
         /\ UNCHANGED <<item,told,names,msg,counted,sends,on,thread,wire,shown,starts,escaped,crashes,losses,stops>>
 
 WithinLimit == Fault = "no-limit" \/ Cardinality(counted) < Limit
@@ -68,9 +68,10 @@ Store == /\ pc = "looked" /\ cur = 0
                     ELSE msg' = [msg EXCEPT ![m] = "sending"] /\ told' = [i \in Items |-> IF i \in Ready THEN m ELSE told[i]]
             ELSE pc' = "idle" /\ UNCHANGED <<cur,sends,counted,msg,told,names>>
          /\ UNCHANGED <<item,view,saw,on,thread,wire,shown,starts,escaped,crashes,losses,stops>>
+CountStart == counted' = IF cur \in escaped THEN counted \cup {cur} ELSE counted  \* T3 shows that the message started a turn
 (* The transaction in lookAgain(): it arrived, it is not wanted any more, or it goes again under the same ID. *)
 Again == /\ pc = "looked" /\ cur # 0
-         /\ \/ saw /\ msg' = [msg EXCEPT ![cur] = "delivered"] /\ pc' = "idle" /\ UNCHANGED <<sends,counted,told,names,cur>>
+         /\ \/ saw /\ CountStart /\ msg' = [msg EXCEPT ![cur] = "delivered"] /\ pc' = "idle" /\ UNCHANGED <<sends,told,names,cur>>
             \/ ~saw /\ (sends[cur] >= MaxSends \/ Unread(cur) = {})
                /\ msg' = [msg EXCEPT ![cur] = "unknown"] /\ pc' = "idle" /\ UNCHANGED <<sends,counted,told,names,cur>>
             \/ ~saw /\ sends[cur] < MaxSends /\ Unread(cur) # {}
@@ -84,18 +85,19 @@ Again == /\ pc = "looked" /\ cur # 0
                   ELSE pc' = "idle" /\ UNCHANGED <<sends,counted,msg,told,names,cur>>
          /\ UNCHANGED <<item,view,saw,on,thread,wire,shown,starts,escaped,crashes,losses,stops>>
 
-(* The request to T3. NotSent is an error before the frame leaves (T3PreDispatchError). *)
-Send    == /\ pc = "sending" /\ wire' = wire \cup {cur} /\ pc' = "sent"
+(* The request to T3. The owner's rules are asked again as the frame leaves (`allowed`). NotSent: it did not leave. *)
+Send    == /\ pc = "sending" /\ (on \/ Fault = "no-last-check") /\ wire' = wire \cup {cur} /\ pc' = "sent"
            /\ UNCHANGED <<item,told,names,msg,counted,sends,view,saw,cur,on,thread,shown,starts,escaped,crashes,losses,stops>>
-NotSent == /\ pc = "sending" /\ losses < MaxLosses /\ losses' = losses + 1 /\ pc' = "idle"
+NotSent == /\ pc = "sending" /\ pc' = "idle"
+           /\ IF on THEN losses < MaxLosses /\ losses' = losses + 1 ELSE UNCHANGED losses
            /\ IF sends[cur] = 1 /\ msg[cur] = "sending" /\ Fault # "forget-nothing"
               THEN msg' = [msg EXCEPT ![cur] = "none"] /\ told' = [i \in Items |-> IF told[i] = cur THEN 0 ELSE told[i]]
                    /\ counted' = counted \ {cur} /\ sends' = [sends EXCEPT ![cur] = 0] /\ names' = [names EXCEPT ![cur] = {}]
               ELSE UNCHANGED <<msg,told,names,counted,sends>>
            /\ UNCHANGED <<item,view,saw,cur,on,thread,wire,shown,starts,escaped,crashes,stops>>
 Record(m) == IF Fault = "store-after-send" THEN told' = [i \in Items |-> IF i \in Ready THEN m ELSE told[i]] ELSE UNCHANGED told
-Answer  == /\ pc = "sent" /\ shown[cur] > 0 /\ msg' = [msg EXCEPT ![cur] = "delivered"] /\ Record(cur) /\ pc' = "idle"
-           /\ UNCHANGED <<item,names,counted,sends,view,saw,cur,on,thread,wire,shown,starts,escaped,crashes,losses,stops>>
+Answer  == /\ pc = "sent" /\ shown[cur] > 0 /\ CountStart /\ msg' = [msg EXCEPT ![cur] = "delivered"] /\ Record(cur) /\ pc' = "idle"
+           /\ UNCHANGED <<item,names,sends,view,saw,cur,on,thread,wire,shown,starts,escaped,crashes,losses,stops>>
 AnswerLost == /\ pc = "sent" /\ pc' = "idle"
            /\ UNCHANGED <<item,told,names,msg,counted,sends,view,saw,cur,on,thread,wire,shown,starts,escaped,crashes,losses,stops>>
 (* T3 handles a frame: a message ID it knows changes nothing. *)
@@ -104,7 +106,7 @@ Arrive(m) == /\ m \in wire /\ wire' = wire \ {m}
                 THEN /\ shown' = [shown EXCEPT ![m] = @ + 1]
                      /\ IF thread = "running" THEN UNCHANGED <<thread,starts,escaped>>
                         ELSE /\ thread' = "running" /\ starts' = starts + 1
-                             /\ escaped' = escaped + (IF m \in counted THEN 0 ELSE 1)
+                             /\ escaped' = IF m \in counted THEN escaped ELSE escaped \cup {m}
                 ELSE UNCHANGED <<shown,thread,starts,escaped>>
              /\ UNCHANGED <<item,told,names,msg,counted,sends,pc,view,saw,cur,on,crashes,losses,stops>>
 FrameLost(m) == /\ m \in wire /\ losses < MaxLosses /\ losses' = losses + 1 /\ wire' = wire \ {m}
@@ -126,8 +128,10 @@ TypeOK == /\ item \in [Items -> {"working","ready","read"}] /\ told \in [Items -
 ShownOnce == \A m \in Messages : shown[m] <= 1
 NamedOnce == \A i \in Items : Cardinality({m \in Messages : shown[m] > 0 /\ i \in names[m]}) <= 1
 OneMessageAtATime == Cardinality(Pending) <= 1
-(* Turns stay within the limit, but for a running turn that ended while the message was on its way. *)
-StartsWithinLimit == starts <= Limit + escaped
+(* Turns stay within the limit, but for a running turn that ended while the message was on its way; that turn is counted afterwards. *)
+StartsWithinLimit == starts <= Limit + Cardinality(escaped)
+StartsAreCounted == (\A m \in Messages : msg[m] \in {"none","delivered"}) => starts <= Cardinality(counted)
+OffMeansOff == [][~on => wire' \subseteq wire]_wire
 (* Nothing is sent when the look saw a stopped thread. A stop after the look is seen by the next one. *)
 NoSendToStopped == [][pc = "looked" /\ pc' = "sending" => view # "stopped"]_pc
 (* A ready result is told or read, or the owner, the person or the limit is in the way. *)
