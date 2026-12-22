@@ -577,16 +577,24 @@ function finishForwardRetention(home,tx,refusal,state='') {
   refusal.kept=kept;
   return refusal;
 }
+const syncDir = dir => { const fd = fs.openSync(dir, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } };
+// Make a rename in `dir` last through a power cut, with every folder up to the home that may have been made for it.
+function syncUpTo(home, dir) {
+  for (let at = canonicalPath(dir); at.startsWith(home + path.sep); at = path.dirname(at)) syncDir(at);
+  syncDir(home);
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
   refuseRollbackPastNewRows(home, tx);
-  // A go-back that was cut off starts over from the saved copy: its half-written folder and the replaced newer one both go.
+  // A go-back that was cut off starts over from the saved copy: its half-written folder and the replaced newer one both go. They are its own:
+  // goBackService does not start while an earlier restore's leftovers are here.
   if(tx.owner_go_back)for(const item of SNAPSHOT_ROOTS)for(const left of restoreTreeResidue(path.join(home,item)))fs.rmSync(left,{recursive:true,force:true});
   for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item));
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
-  select(home, tx.oldRepo);
+  // A go-back selects the older release last: until then the newer one, which knows this journal, finishes a go-back that was cut off.
+  if (!tx.owner_go_back) select(home, tx.oldRepo);
   try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
   catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
@@ -595,12 +603,14 @@ function restoreFiles(home, tx) {
   // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
   // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
   const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
-  if (keep && !leftover) fs.renameSync(witness, parked);
+  if (keep && !leftover) { fs.renameSync(witness, parked); syncDir(path.dirname(parked)); syncUpTo(home, path.dirname(witness)); }
   try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
   finally {
-    if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
+    if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); syncUpTo(home, path.dirname(witness)); syncDir(path.dirname(parked)); }
   }
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
+  if (tx.owner_go_back) select(home, tx.oldRepo);
+  syncDir(home); // the journal goes next; the selected release must be on disk before it
 }
 function discardJournal(home, tx) {
   if (tx.owner_go_back) { // the kept copy stays; only the attempt marker of an automatic retry can be here
@@ -671,7 +681,8 @@ export function recoverService({ home, automatic = false }) {
     // Writing the attempt marker would recreate the active path after a
     // custody move and obscure the exact retained-name restart proof.
     const archiveOnly=candidate?.tx.phase==='forward_retaining'||candidate?.tx.phase==='committed'&&Object.hasOwn(candidate.tx,'backup_migration');
-    if(automatic&&hasJournal&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
+    // A go-back may try again at every start: it always begins from the same saved copy, and a start that cannot finish it serves nothing.
+    if(automatic&&hasJournal&&!candidate?.tx.owner_go_back&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
     removeStaleSavedReads(home);
     if(!hasJournal) {
       if(activeFallbackHoldsData(home))throw restoreRecoveryRequired();
@@ -1339,6 +1350,8 @@ export async function goBackService({ home, yes = false }, seams = {}) {
       if (!fs.existsSync(tx.oldRepo)) fail(`release ${tx.oldVersion} is no longer in ${tx.oldRepo}, so nothing can read the saved copy in place`);
       if (!yes) return { outcome: 'go_back_requires_yes', current_version: found.candidate_version ?? found.fence_release, version: tx.oldVersion, kept, message: `This puts back release ${tx.oldVersion} with your settings and data from ${saved}. Every job, result and setting since then is lost, and access that you took away since then comes back: take it away again. Nothing was changed. To go back, run dalan service go-back --yes with the same --home.` };
       requireFreeSpace(home, treeBytes(tx.snapshot) + 256e6, seams.freeBytes, 'It writes the saved settings and data next to the current ones before it replaces them.');
+      const left = SNAPSHOT_ROOTS.flatMap(item => restoreTreeResidue(path.join(home, item)));
+      if (left.length) fail(`an earlier restore was cut off and left ${left.join(' and ')}. Nothing was changed. Look at it, move it out of ${home}, then try again`);
       validateSnapshot(tx);
       refuseWitnessAtReplacedRoot(home);
     } else if (!yes) return { outcome: 'go_back_requires_yes', version: tx.oldVersion, message: `Going back to release ${tx.oldVersion} was started and did not finish. To finish it, run dalan service go-back --yes with the same --home.` };
