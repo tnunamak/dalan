@@ -130,7 +130,8 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     const asks=items.some(item=>item.question), closed=closedTo(at,threadId,view,asks);
     if(closed!==null) return closed;
     if(!items.length) return 'nothing_ready';
-    if(db.prepare("SELECT 1 FROM thread_messages WHERE thread_id=? AND state='sending'").get(threadId)) return 'one_at_a_time';
+    // A question does not wait for a message about results that is still open: that one may have to wait for a place in the limit.
+    if(db.prepare(`SELECT 1 FROM thread_messages m WHERE m.thread_id=? AND m.state='sending'${asks?" AND EXISTS(SELECT 1 FROM thread_message_items i WHERE i.message_id=m.message_id AND i.question_id<>'')":''}`).get(threadId)) return 'one_at_a_time';
     const last=db.prepare('SELECT max(created_ms) at FROM thread_messages WHERE thread_id=?').get(threadId).at;
     if(last!==null&&!asks&&at-last<rules.spacingMs) return 'too_soon';
     return view?.state==='idle'&&overLimit(at,threadId,asks)?'limit':null;
@@ -148,11 +149,13 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     db.prepare("DELETE FROM thread_messages WHERE message_id=? AND state='sending'").run(messageId);
   });
   const asksIn=messageId=>!!db.prepare("SELECT 1 FROM thread_message_items WHERE message_id=? AND question_id<>''").get(messageId);
+  /** Stored before the owner turned this off and on again: it may have arrived, but it is not sent any more. */
+  const stale=message=>message.created_ms<(setting('on')??0);
   const ids=messageId=>({commandId:`dalan:${messageId}`,messageId:`dalan-message:${messageId}`});
 
   async function dispatch(send,message,view) {
     // The owner may have said no since the look, while T3 answered. Asked again directly before the message leaves.
-    const allowed=()=>store.inTransaction(()=>closedTo(now(),message.thread_id,view,asksIn(message.message_id)))===null;
+    const allowed=()=>store.inTransaction(()=>!stale(message)&&closedTo(now(),message.thread_id,view,asksIn(message.message_id))===null);
     try {
       const turn=await send({...ids(message.message_id),text:message.text,allowed});
       store.inTransaction(()=>learn(message.message_id,turn));
@@ -178,11 +181,13 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
           reason=refusal(at,threadId,items,view);
           if(reason!==null) return;
           const message_id=createHash('sha256').update(newId()).digest('hex').slice(0,32);
-          stored={message_id,thread_id:threadId,text:messageText(message_id,items)};
+          stored={message_id,thread_id:threadId,created_ms:at,text:messageText(message_id,items)};
           db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,threadId,stored.text,at,at,at+rules.lookAgainMs);
           for(const item of items) db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
         });
-        if(stored&&await dispatch(send,stored,view)==='not_sent') { forget(stored.message_id); stored=null; reason='t3_unavailable'; }
+        if(stored&&await dispatch(send,stored,view)==='not_sent') {
+          forget(stored.message_id); stored=null; reason=store.inTransaction(()=>closedTo(now(),threadId,view,first.asks))??'t3_unavailable';
+        }
       });
     } catch { if(!stored) reason='t3_unavailable'; } // with a stored message only the end of the visit failed; its outcome is recorded
     if(stored) later.delete(threadId);
@@ -209,13 +214,14 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
           const id=ids(message.message_id).messageId;
           if(has(id)) { if(turn(id)!==null||message.state==='sending') learn(message.message_id,turn(id)); return false; }
           if(message.state==='accepted') return false; // T3 took it, so it never goes again
-          if(message.sends>=rules.maxSends||!unread(message.message_id)) { settle(message.message_id,'unknown'); return false; }
+          if(stale(message)||message.sends>=rules.maxSends||!unread(message.message_id)) { settle(message.message_id,'unknown'); return false; }
           const asks=asksIn(message.message_id);
           if(closedTo(now(),message.thread_id,view,asks)!==null||view.state==='idle'&&overLimit(now(),message.thread_id,asks,message.message_id)) return false;
           db.prepare('UPDATE thread_messages SET sends=sends+1,start_ms=? WHERE message_id=?').run(now(),message.message_id);
           return true;
         });
-        if(again) await dispatch(send,message,view);
+        // Only a send that may have arrived is one of the few that a message gets.
+        if(again&&await dispatch(send,message,view)==='not_sent') db.prepare('UPDATE thread_messages SET sends=sends-1 WHERE message_id=?').run(message.message_id);
       });
     } catch(error) { log({kind:'thread_message_look_again',message_id:message.message_id,reason:String(error?.message??error).slice(0,200)}); }
   }

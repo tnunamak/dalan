@@ -222,6 +222,33 @@ test('a message counts as a start until T3 shows that it joined a turn, and T3 n
   }
 });
 
+test('turned off and on again: a message from before is not sent, also when the switch moves while T3 answers',async t=>{
+  const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null;
+  w.part.off(); w.at(1); w.part.on(); await w.look(HOUR); await w.look(HOUR); assert.equal(w.t3.sends,0); assert.equal(w.part.status().last_24h.unknown,1);
+  w.t3.beforeSend=()=>{w.part.off();w.at(1);w.part.on();}; done(w); await w.look(RULES.graceMs); w.t3.beforeSend=null; await w.look(HOUR); assert.equal(w.t3.sends,0);
+  done(w); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1,'the next result is told');
+});
+
+test('a repeated send that never left is not one of the few sends',async t=>{
+  const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs);
+  w.t3.beforeSend=()=>{throw Object.assign(new Error('no ticket'),{notSent:true});}; for(let i=0;i<RULES.maxSends+2;i++) await w.look(HOUR);
+  w.t3.beforeSend=null; assert.equal(w.t3.sends,0); await w.look(HOUR); assert.equal(w.texts(A).length,1);
+});
+
+test('a question does not wait for a results message that waits for a place in the limit',async t=>{
+  const w=world(t); w.restart({rules:{...RULES,startsPerThread:2,keptForQuestions:1}}); w.part.on({questions:true}); w.at(1);
+  done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null;
+  w.store.db.prepare("INSERT INTO thread_messages VALUES('earlier',?,'x',?,'delivered',1,?,?)").run(A,w.store.nowMs(),w.store.nowMs(),w.store.nowMs());
+  w.store.db.prepare("UPDATE thread_messages SET start_ms=NULL WHERE message_id<>'earlier'").run(); await w.look(HOUR); assert.equal(w.t3.sends,0);
+  const id=w.submit(); w.store.askQuestion(id,w.claim(id),'q1','Which?',subject); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1); assert.match(w.texts(A)[0],/has a question/);
+});
+
+test('excluded while T3 answers: the reason is named and the other threads are told at once',async t=>{
+  const w=world(t); w.part.on(); w.at(1); done(w); done(w,B); w.t3.beforeSend=()=>{w.part.setNever({kind:'thread',id:A});w.t3.beforeSend=null;};
+  await w.look(RULES.graceMs); assert.deepEqual([w.texts(A).length,w.texts(B).length],[0,1]); assert.deepEqual(w.part.status().waiting,[]);
+  w.part.setNever({kind:'thread',id:A,add:false}); await w.look(1); assert.equal(w.texts(A).length,1);
+});
+
 test('a start is timed by its last send, and a message with an unknown end counts as a start',async t=>{
   const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs); w.t3.beforeSend=null; await w.look(5*HOUR);
   assert.equal(w.texts(A).length,1); await w.look(20*HOUR); assert.equal(w.part.status().last_24h.started,1,'not from when it was stored'); await w.look(5*HOUR); assert.equal(w.part.status().last_24h.started,0);
