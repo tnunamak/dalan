@@ -58,15 +58,17 @@ const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.reque
 
 // Loaded at the first visit: a bridge without T3 never loads its T3 code.
 const visitThread=async(...args)=>(await import('./t3-thread-messages.mjs')).visitThread(...args);
+const listThreads=async()=>(await import('./t3-thread-messages.mjs')).listThreads();
 
-export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSAGE_RULES,log=()=>{},stopping=()=>false,newId=randomUUID}) {
+export function createThreadMessages({store,visit=visitThread,list=listThreads,rules=THREAD_MESSAGE_RULES,log=()=>{},stopping=()=>false,newId=randomUUID}) {
   const db=store.db, now=()=>store.nowMs(), iso=ms=>new Date(ms).toISOString();
   store.inTransaction(()=>migrateThreadMessages(db));
   const setting=key=>db.prepare('SELECT value FROM thread_message_settings WHERE key=?').get(key)?.value??null;
   const put=(key,value)=>value===null?db.prepare('DELETE FROM thread_message_settings WHERE key=?').run(key)
     :db.prepare('INSERT INTO thread_message_settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,value);
   const isOn=()=>setting('on')!==null, questionsOn=()=>isOn()&&setting('questions')!==null;
-  const never=(kind,id)=>id!==null&&setting(`never:${kind}:${id}`)!==null;
+  // Some T3 thread IDs begin with `thread:` themselves. The owner may give such an ID as it is, or with the prefix of the command.
+  const never=(kind,id)=>id!==null&&(setting(`never:${kind}:${id}`)!==null||kind==='thread'&&id.startsWith('thread:')&&setting(`never:${id}`)!==null);
   const later=new Map(); // thread -> {at,wait}: a thread that could not get a message is looked at less and less often
 
   /** Called before each job is stored, with null when its sender named no thread, so no crash leaves a job without its thread and no job
@@ -134,7 +136,7 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     if(db.prepare(`SELECT 1 FROM thread_messages m WHERE m.thread_id=? AND m.state='sending'${asks?" AND EXISTS(SELECT 1 FROM thread_message_items i WHERE i.message_id=m.message_id AND i.question_id<>'')":''}`).get(threadId)) return 'one_at_a_time';
     const last=db.prepare('SELECT max(created_ms) at FROM thread_messages WHERE thread_id=?').get(threadId).at;
     if(last!==null&&!asks&&at-last<rules.spacingMs) return 'too_soon';
-    return view?.state==='idle'&&overLimit(at,threadId,asks)?'limit':null;
+    return view!==null&&overLimit(at,threadId,asks)?'limit':null;
   }
 
   const settle=(messageId,state)=>{ db.prepare("UPDATE thread_messages SET state=? WHERE message_id=? AND state IN ('sending','accepted')").run(state,messageId); };
@@ -216,7 +218,7 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
           if(message.state==='accepted') return false; // T3 took it, so it never goes again
           if(stale(message)||message.sends>=rules.maxSends||!unread(message.message_id)) { settle(message.message_id,'unknown'); return false; }
           const asks=asksIn(message.message_id);
-          if(closedTo(now(),message.thread_id,view,asks)!==null||view.state==='idle'&&overLimit(now(),message.thread_id,asks,message.message_id)) return false;
+          if(closedTo(now(),message.thread_id,view,asks)!==null||overLimit(now(),message.thread_id,asks,message.message_id)) return false;
           db.prepare('UPDATE thread_messages SET sends=sends+1,start_ms=? WHERE message_id=?').run(now(),message.message_id);
           return true;
         });
@@ -256,6 +258,10 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
     if(!(kind==='thread'?isThreadId(id):kind==='account'&&typeof id==='string'&&ACCOUNT.test(id))) return {ok:false,reason:'invalid_never',fix:'dalan wake threads never add thread:ID, or account:ID'};
     return store.inTransaction(()=>{ put(`never:${kind}:${id}`,add?1:null); return {ok:true,...status()}; });
   }
+  /** Whether T3 shows the thread, or a thread on the account, that `never` names: true, false, or null when T3 does not answer. */
+  async function inT3({kind,id}) {
+    try { return (await list()).some(row=>kind==='account'?row.account===id:row.id===id||row.id===`thread:${id}`); } catch { return null; }
+  }
   function status() {
     const at=now(), since=at-rules.windowMs;
     const notRead=db.prepare("SELECT message_id,thread_id,start_ms FROM thread_messages WHERE state='delivered' AND start_ms>? AND start_ms<=? ORDER BY start_ms DESC")
@@ -266,7 +272,7 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
       waiting:[...later].map(([thread,row])=>({thread,reason:row.reason})).slice(0,20),
       never:db.prepare("SELECT key FROM thread_message_settings WHERE key LIKE 'never:%' ORDER BY key").all().map(row=>row.key.slice(6))};
   }
-  return {record,threadOf,tick,on,off,setNever,status,isOn,
+  return {record,threadOf,tick,on,off,setNever,inT3,status,isOn,
     /** True when this part tells the thread about this job, so the older route must not. */
     owns:(requestId,kind='t3')=>(kind==='blocker'?questionsOn():isOn())&&threadOf(requestId)!==null};
 }

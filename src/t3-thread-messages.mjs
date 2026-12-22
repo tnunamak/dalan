@@ -1,5 +1,6 @@
 // One short, authorized visit to a T3 thread: read its state, then perhaps send one message. The read and the send are as close
-// together as T3 allows. T3 has no "send only if not stopped", so a stop in the moment between them can still give one turn.
+// together as T3 allows. T3 has no "send only if not stopped", so a stop, or a move to another
+// account, in the moment between them can still give one turn.
 // The read is T3's bounded view: the full view of a long thread is tens of megabytes.
 import {authenticatedRequest,cliCommand,dispatchMode,issueSession,revokeSession,rpcRequest,runtime,t3Home,T3PreDispatchError} from './t3-transport.mjs';
 import {heldRunStatuses,runnableRunStatuses} from './t3.mjs';
@@ -7,7 +8,7 @@ import {heldRunStatuses,runnableRunStatuses} from './t3.mjs';
 const ENDED_RUNS=new Set(['completed','failed']);
 
 /** What a message would do in this thread now. `gone`: nobody works there. `held`: someone stopped it, or T3 reports a status Dalan
- *  does not know. `idle`: a message starts a turn, now or after the ones that wait. `running`: a message joins the turn that runs. */
+ *  does not know. `open`: a message starts a turn or joins the one that runs; which of the two only T3's record shows afterwards (turnOf). */
 export function threadView(projection) {
   const thread=projection?.thread;
   if(!thread) return {state:'gone',reason:'not_found'};
@@ -17,10 +18,10 @@ export function threadView(projection) {
   if(thread.archivedAt) return view('gone','archived');
   if(thread.settledAt) return view('gone','settled');
   const latest=[...(projection.runs??[])].sort((a,b)=>(b.ordinal??0)-(a.ordinal??0))[0];
-  if(!latest||ENDED_RUNS.has(latest.status)) return view('idle');
+  if(!latest||ENDED_RUNS.has(latest.status)) return view('open');
   if(heldRunStatuses.includes(latest.status)) return view('held','stopped');
   if(!runnableRunStatuses.includes(latest.status)) return view('held','unknown_status');
-  return view(dispatchMode(projection).type==='steer_active'?'running':'idle');
+  return view('open');
 }
 
 /** What T3's record says a message did: 'started' when a run names it as its first message, 'joined' when it names a run that another
@@ -32,6 +33,15 @@ export function turnOf(projection,messageId) {
   return runs.some(r=>r.id===runId)?'joined':null;
 }
 const holds=(projection,messageId)=>(projection?.messages??[]).some(m=>m.id===messageId)||turnOf(projection,messageId)==='started';
+
+/** Every thread that T3 shows, with its account. */
+export async function listThreads() {
+  const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
+  try {
+    const shell=await authenticatedRequest(target.origin,session.token,'/api/orchestration/shell');
+    return [...(shell?.threads??[]),...(shell?.archivedThreads??[])].filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null}));
+  } finally { await revokeSession(command,target.baseDir,session.sessionId); }
+}
 
 /** Runs `work({view,has,turn,send})` with one short session. `send` asks `allowed()` directly before the message leaves and answers what
  *  T3's record says it did (turnOf). `send` throws an error with `notSent` when

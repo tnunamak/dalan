@@ -97,7 +97,9 @@ try {
   console.log('PASS the thread reads as itself after a change of account; without the owner key nobody does');
 
   const prior = await submit(), held = await submit(session(1), '--after', prior, '--consumer-waits'), quiet = await submit(session(1), '--deliver', 'none', '--consumer-waits');
-  await dalan(['wake', 'threads', 'never', 'add', 'account:fixture-account']); await finish(quiet); await finish(prior);
+  const wrong = await dalan(['wake', 'threads', 'never', 'add', 'account:Fixture-Account']); assert.equal(wrong.ok, true); assert.match(wrong.warning, /T3 shows no thread on the account Fixture-Account/);
+  await dalan(['wake', 'threads', 'never', 'remove', 'account:Fixture-Account']);
+  const right = await dalan(['wake', 'threads', 'never', 'add', 'account:fixture-account']); assert.deepEqual([right.in_t3, right.warning], [true, undefined]); await finish(quiet); await finish(prior);
   await waitFor(async () => { try { await tool('claim', { request_id: held, claimant: 'fixture' }).then(({ claim_id }) => tool('finish', { request_id: held, claim_id, outcome: 'completed', summary: 'x', result: 'x' })); return true; } catch { return false; } }, 'the follow-up to run');
   await waitFor(() => waits('never_account'), 'the look at the excluded account'); assert.equal(told(prior) + told(held), 0, 'an excluded account'); assert.deepEqual((await dalan(['wake', 'threads', 'status'])).never, ['account:fixture-account']);
   await dalan(['wake', 'threads', 'never', 'remove', 'account:fixture-account']); await waitFor(() => told(prior) && told(held), 'the results after the account is allowed'); assert.equal(told(quiet), 0, 'a sender that said none');

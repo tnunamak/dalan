@@ -4583,7 +4583,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());
-      if(action==='threads') return json(res,200,body.never?threadMessages.setNever(body.never):body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
+      if(action==='threads'&&body.never) { const kept=threadMessages.setNever(body.never); return json(res,200,kept.ok&&body.never.add!==false?{...kept,in_t3:await threadMessages.inT3(body.never)}:kept); }
+      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
       return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }

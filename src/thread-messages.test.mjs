@@ -24,23 +24,23 @@ function world(t,{quiet=[]}={}) {
   cpSync(blankRoot,root,{recursive:true});
   const store=new Store(join(root,'state.db'),{now:()=>now});
   t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
-  const threads=new Map(), t3={down:false,loseAnswer:false,shows:true,beforeSend:null,sends:0};
+  const threads=new Map(), t3={down:false,loseAnswer:false,shows:true,beforeSend:null,sends:0,queues:false};
   const thread=(id,state='idle',account='account-one')=>threads.set(id,{state,account,messages:[]}).get(id);
   thread(A); thread(B);
   const visit=async(id,work)=>{
     if(t3.down) throw new Error('down');
     const row=threads.get(id), seen=(row?.messages??[]).filter(x=>!x.hidden), turn=(list,m)=>{ const x=list.find(y=>y.messageId===m); return t3.shows&&x?x.started?'started':'joined':null; };
-    return work({view:row?{state:row.state,reason:null,account:row.account}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
+    return work({view:row?{state:['held','gone'].includes(row.state)?row.state:'open',reason:null,account:row.account}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
       turn:m=>turn(seen,m),
       send:async({allowed,...message})=>{
         await t3.beforeSend?.(message); if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
-        t3.sends++; const started=row.state!=='running';
+        t3.sends++; const started=row.state!=='running'||t3.queues;
         if(!row.messages.some(x=>x.messageId===message.messageId)) row.messages.push({...message,started});
         if(t3.loseAnswer) throw new Error('T3 closed before dispatch response');
         return turn(row.messages,message.messageId);
       }});
   };
-  const make=(extra={})=>createThreadMessages({store,visit,...extra});
+  const make=(extra={})=>createThreadMessages({store,visit,list:async()=>{ if(t3.down) throw new Error('down'); return [...threads].map(([id,row])=>({id,account:row.account})); },...extra});
   let part=make();
   const w={store,threads,thread,t3,make,at:ms=>{now+=ms;},texts:id=>threads.get(id).messages.map(m=>m.text),
     get part() { return part; }, restart:(extra={})=>{ part=make(extra); return part; },
@@ -112,6 +112,14 @@ test('a stopped, settled or unknown thread gets nothing until it is open again; 
   row.state='running'; await w.look(RULES.recheckClosedMs); assert.equal(w.texts(A).length,1); assert.equal(w.part.status().last_24h.started,0);
 });
 
+test('the limit holds for a running thread too when T3 gives each message a turn of its own; messages that join a turn cost nothing',async t=>{
+  for(const queues of [true,false]) {
+    const w=world(t); w.part.on(); w.at(1); w.threads.get(A).state='running'; w.t3.queues=queues;
+    for(let i=0;i<40;i++) { done(w); await w.look(RULES.spacingMs); }
+    assert.equal(w.texts(A).length,queues?RULES.startsPerThread-RULES.keptForQuestions:40);
+  }
+});
+
 test('stopped between the look and the send: the decision uses the state read in the same visit',async t=>{
   const w=world(t); w.part.on(); w.at(1); done(w); w.threads.get(A).state='held'; await w.look(RULES.graceMs); assert.equal(w.t3.sends,0);
   assert.deepEqual(w.part.status().waiting,[{thread:A,reason:'held'}]);
@@ -122,6 +130,17 @@ test('an excluded thread or account gets no message at all, running or idle, and
   for(const [state,account] of [['idle','reserved'],['running','reserved'],['idle',null]]) { Object.assign(w.threads.get(A),{state,account}); done(w); done(w,B); await w.look(2*HOUR); assert.equal(w.t3.sends,0,`${state} ${account}`); }
   w.part.setNever({kind:'account',id:'reserved',add:false}); w.threads.get(A).account='reserved'; await w.look(2*HOUR); assert.equal(w.texts(A).length,1); assert.equal(w.texts(B).length,0);
   assert.equal(w.part.setNever({kind:'account',id:'two words'}).ok,false);
+});
+
+test('a thread whose ID begins with thread: is excluded in both spellings, and the owner hears when an entry names nobody',async t=>{
+  const child='thread:delegated-task:command%3Afixture';
+  for(const id of [child,child.slice('thread:'.length)]) {
+    const w=world(t); w.thread(child); w.part.on(); assert.equal(w.part.setNever({kind:'thread',id}).ok,true); assert.equal(await w.part.inT3({kind:'thread',id}),true); w.at(1);
+    w.finish(w.submit(child)); await w.look(2*HOUR); assert.equal(w.t3.sends,0,id);
+    w.part.setNever({kind:'thread',id,add:false}); await w.look(2*HOUR); assert.equal(w.texts(child).length,1);
+  }
+  const w=world(t); assert.deepEqual([await w.part.inT3({kind:'account',id:'account-one'}),await w.part.inT3({kind:'account',id:'Account-One'}),await w.part.inT3({kind:'thread',id:'no-such-thread'})],[true,false,false]);
+  w.t3.down=true; assert.equal(await w.part.inT3({kind:'account',id:'account-one'}),null);
 });
 
 test('a chain without end stops at the limit, and the last starts are kept for questions',async t=>{
@@ -293,7 +312,7 @@ test('which thread waits for a job',()=>{
 
 test('what a message would do in a thread now',()=>{
   const view=(runs,thread={})=>threadView({thread:{id:A,providerInstanceId:'acc',...thread},runs,messages:[]}).state, run=(status,ordinal=1)=>({id:`r${ordinal}`,status,ordinal});
-  assert.equal(threadView(null).state,'gone'); assert.equal(view([]),'idle'); assert.equal(view([run('completed')]),'idle'); assert.equal(view([run('failed')]),'idle'); assert.equal(view([run('running')]),'running'); assert.equal(view([run('queued')]),'idle','a message behind a queued turn starts its own'); assert.equal(view([run('running'),run('queued',2)]),'running');
-  assert.equal(view([run('completed',1),run('interrupted',2)]),'held'); assert.equal(view([run('interrupted',1),run('completed',2)]),'idle'); assert.equal(view([run('a status from the future')]),'held');
+  assert.equal(threadView(null).state,'gone'); assert.equal(view([]),'open'); assert.equal(view([run('completed')]),'open'); assert.equal(view([run('failed')]),'open'); assert.equal(view([run('running')]),'open'); assert.equal(view([run('queued')]),'open'); assert.equal(view([run('running'),run('queued',2)]),'open');
+  assert.equal(view([run('completed',1),run('interrupted',2)]),'held'); assert.equal(view([run('interrupted',1),run('completed',2)]),'open'); assert.equal(view([run('a status from the future')]),'held');
   for(const field of ['deletedAt','archivedAt','settledAt']) assert.equal(view([run('completed')],{[field]:'2026-01-01T00:00:00Z'}),'gone');
 });

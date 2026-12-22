@@ -1,4 +1,4 @@
-// A T3 server as far as Dalan uses one: the version route, a thread's full and bounded view, the WebSocket ticket and one
+// A T3 server as far as Dalan uses one: the version route, a thread's full and bounded view, the list of threads, the WebSocket ticket and one
 // orchestration.dispatchCommand per socket, with a matching `t3` command that issues and revokes a session. A dispatched message
 // joins its thread once per message ID, as in T3. A test changes a thread through `threads` and can lose an answer with `loseAnswer`.
 import { createHash } from 'node:crypto';
@@ -24,6 +24,7 @@ export async function startFakeT3(root, threadIds) {
     if (req.headers.authorization !== `Bearer ${token}`) return json(401, {});
     const read = /^\/api\/orchestration\/threads\/([^/]+)(\/bounded)?$/.exec(url.pathname);
     if (read && threads.has(read[1])) { if (read[2]) fake.log.bounded++; return json(200, projection(read[1])); }
+    if (url.pathname === '/api/orchestration/shell') return json(200, { projects: [], threads: [...threads.keys()].map(id => projection(id).projection.thread) });
     if (url.pathname === '/api/auth/websocket-ticket' && req.method === 'POST') { fake.log.tickets++; return json(200, { ticket }); }
     json(404, {});
   });

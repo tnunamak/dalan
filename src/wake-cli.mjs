@@ -65,6 +65,9 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     if(sub==='status') return ask('threads','GET');
     const result=await ask('threads','POST',sub==='never'?{never:{kind:never[1],id:never[2],add:change==='add'}}:{on:sub==='on',questions:parsed.has('--questions')});
     if(result?.ok!==true) throw Object.assign(new Error(`wake threads ${sub} was refused (${result?.reason??'bridge_refused'})`),{code:result?.reason??'bridge_refused',local_code:result?.reason??'bridge_refused',fix:result?.fix?[result.fix]:[]});
+    // An entry that names nobody excludes nobody, so the owner hears it at once. It is kept: an account can get its first thread later.
+    if(result.in_t3===false) return {...result,warning:`T3 shows no ${never[1]==='account'?`thread on the account ${never[2]}`:`thread ${never[2]}`} now. The entry is kept, but if it has a typing mistake it excludes nothing. IDs are compared exactly, with capital letters.`};
+    if(result.in_t3===null) return {...result,warning:`T3 did not answer, so Dalan could not check that ${never[1]} ${never[2]} exists. The entry is kept.`};
     return result;
   }
   if(action==='on'||action==='off') {
