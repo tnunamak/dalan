@@ -17,7 +17,7 @@ const T0 = Date.UTC(2026, 11, 1);
 // wall: host clock; mono: same-boot elapsed time, stops in sleep; susp: elapsed time that also counts sleep.
 const host = () => ({ wall: T0, mono: 1_000_000, susp: 1_000_000, boot: 'boot-0' });
 const pass = (c, ms) => { c.wall += ms; c.mono += ms; if (Number.isFinite(c.susp)) c.susp += ms; };
-const sleep = (c, ms) => { c.wall += ms; c.susp += ms; };
+const hostSuspends = (c, ms) => { c.wall += ms; c.susp += ms; };
 let boots = 0;
 const reboot = (c, offMs) => { c.wall += offMs; c.mono = c.susp = 5_000; c.boot = `boot-${++boots}`; };
 const newFile = () => join(home, `s${++n}.db`);
@@ -105,7 +105,7 @@ test('seven days with a drain every few seconds around the limit end by themselv
 test('ten days of explained sleep end by themselves', () => {
   const c = host(), s = open(c);
   round(s); submit(s, 'slept');
-  sleep(c, 10 * DAY);
+  hostSuspends(c, 10 * DAY);
   round(s);
   assert.equal(row(s).reason, 'suspend_explained');
   let waited = 0; const ended = [];
