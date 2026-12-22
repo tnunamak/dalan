@@ -36,6 +36,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
+import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
 import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
@@ -79,7 +80,7 @@ import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers,
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, admissionConsumer, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
-import { returnThread } from '../src/requester-thread.mjs';
+import { currentThread, returnThread } from '../src/requester-thread.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { pinRepositoryInputs, repositoryAlias } from '../src/requester-defaults.mjs';
@@ -701,6 +702,11 @@ async function inbox() {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
+  if(parsedArgs.has('--repository')) {
+    const repository=option('--repository');
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--repository','--json'].includes(a))||!isRepository(repository)) throw new Error('usage: dalan inbox --repository OWNER/NAME [--json]');
+    return unreadFor(repository);
+  }
   const valued=['--producer','--since','--before','--consumer','--installation'];
   refuseParsedUnknown('inbox');
   for(const flag of valued) for(const value of parsedArgs.values(flag))
@@ -761,8 +767,24 @@ async function inbox() {
 async function inboxNotice() {
   const readOriginMs=performance.now();
   const consumer=sessionNoticeConsumer();
-  return scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,originMs:readOriginMs,deadlineMs:noticeReadDeadline(readOriginMs),
+  const own=await scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,originMs:readOriginMs,deadlineMs:noticeReadDeadline(readOriginMs),
     readPage:(items,timeout,signal)=>request('/owner-states','POST',{items,notice_consumer:consumer},{},timeout,true,signal)});
+  const others=consumer?await repositoryNotice(noticeReadDeadline(readOriginMs)):null;
+  return others?{...own,notice:[own.notice,others].filter(Boolean).join(' ')}:own;
+}
+const unreadFor=(repository,timeout=30000,key=operator())=>request('/owner-inbox/unread?repository='+encodeURIComponent(repository),'GET',null,{'x-operator-key':key},timeout,true);
+// What other sessions left unread in this repository. Never in the way of a session's own results: any failure is silence. A T3 helper
+// thread reports to its parent thread only, so it does not use up the day's line.
+async function repositoryNotice(deadline) {
+  try {
+    if(currentThread()?.startsWith('thread:delegated-task:')) return null;
+    if(performance.now()>=deadline) return null;
+    const key=operator(), repository=repositoryOf(process.cwd(),{timeout:deadline-performance.now()}), turns=path.join(root,'repository-notices'), left=Math.ceil(deadline-performance.now());
+    if(!repository||left<=0||turnTaken(turns,repository)) return null;
+    // An empty, failed or late answer leaves the day's turn free. A process that stops between the turn and its output has used it: one line too few, never two.
+    const line=unreadLine(await unreadFor(repository,left,key));
+    return line&&performance.now()<deadline&&takeDailyTurn(turns,repository)?terminalSafe(line):null;
+  } catch { return null; }
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];
@@ -1034,10 +1056,14 @@ async function main() {
       if(!body||typeof body!=='object'||Array.isArray(body)) throw jobFix(`${source} is not a job: it must be a JSON object`, `a valid example: ${JOB_EXAMPLE_URL}`);
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       const preview=submitOptions.has('--dry-run');
+      // How long the sender judges the job to be: used once, to choose a worker. A repeated option is two answers to one question.
+      if(submitOptions.values('--minutes').length>1) throw jobFix('--minutes was given more than once','keep one --minutes N, then run the same command again');
+      const minutes=submitOptions.has('--minutes')?Number(submitOptions.value('--minutes')??NaN):undefined;
       validateSubmitControls({assignment:submitOptions.has('--publication')?{...body,publication:option('--publication')??null}:body,caller_waiting:callerWaiting,
         ...(submitOptions.has('--background')?{background:true}:{}),
         ...(submitOptions.has('--execution')?{execution:option('--execution')??null}:{}),
         ...(submitOptions.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}),
+        ...(minutes===undefined?{}:{minutes}),
         queue_anyway:submitOptions.has('--queue-anyway'),refuse_defer:submitOptions.has('--refuse-defer'),
         consumer_waits:submitOptions.has('--wait')||submitOptions.has('--consumer-waits')},
         {preview,route:submitOptions.has('--eligible')||submitOptions.has('--policy')?'policy':submitOptions.has('--after')?'held':'ordinary'});
@@ -1245,7 +1271,7 @@ async function main() {
       if(parsedArgs.has('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
       const resultThread=dryRun?null:returnThread({consumer,delivery,optedOut:option('--deliver')==='none'}); // the T3 thread to tell when the result is ready
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(minutes===undefined?{}:{minutes}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
       try {
         try { result=await send(); }
         catch(error) {
@@ -1491,7 +1517,7 @@ async function main() {
     }
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
-      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?terminalSafe(formatUnread(result)):formatInbox(result); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
       const forChecks=parsedArgs.has('--for-checks'), checkMs=option('--timeout-ms');
       if(forChecks&&parsedArgs.has('--drained') || checkMs!==null&&(!forChecks||!/^\d+$/.test(checkMs)||Number(checkMs)<1||Number(checkMs)>FORGE_FOLLOW_MAX_MS))

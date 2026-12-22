@@ -95,6 +95,12 @@ try {
     write({ worker_max_unstarted_claims: bad });
     assert.throws(() => loadRedeliveryLimits(file), /invalid worker_max_unstarted_claims/, JSON.stringify(bad));
   }
+  write({ worker_longest_stated_minutes: { muse: 5 } });
+  assert.deepEqual(loadRedeliveryLimits(file).workerLongestStatedMinutes, { muse: 5 });
+  for (const bad of [null, [], 5, { muse: 0 }, { muse: 1441 }, { muse: 1.5 }, { muse: '5' }, { 'Bad Name': 5 }]) {
+    write({ worker_longest_stated_minutes: bad });
+    assert.throws(() => loadRedeliveryLimits(file), /invalid worker_longest_stated_minutes/, JSON.stringify(bad));
+  }
   write({ worker_claim_hint: { muse: 3 } });
   assert.deepEqual(loadRedeliveryLimits(file).workerClaimHint, { muse: 3 });
   for (const bad of [null, [], 3, 'muse', { muse: 0 }, { muse: 11 }, { muse: 1.5 }, { muse: '3' }, { 'bad worker': 3 }]) {

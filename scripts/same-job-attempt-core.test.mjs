@@ -110,7 +110,7 @@ test('CLI validates and wires only explicit nested attempts',()=>{
 
 test('MCP exposes and passes only valid nested attempts while retaining omission',async()=>{
   const sc=await import('../src/submit-controls.mjs');
-  const props=new Function('requestId','workExecutionScopes','assignmentAttemptsSchema','SUBMIT_SCOPES','SUBMIT_EXECUTIONS','SUBMIT_PRIORITIES','SUBMIT_PUBLICATIONS',slice(mcp,'const submitProperties =','// The three tools')+'return submitProperties;')({},['read-only','implementation'],controls.assignmentAttemptsSchema,sc.SUBMIT_SCOPES,sc.SUBMIT_EXECUTIONS,sc.SUBMIT_PRIORITIES,sc.SUBMIT_PUBLICATIONS);
+  const props=new Function('requestId','workExecutionScopes','assignmentAttemptsSchema','SUBMIT_SCOPES','SUBMIT_EXECUTIONS','SUBMIT_PRIORITIES','SUBMIT_PUBLICATIONS','MAX_STATED_MINUTES',slice(mcp,'const submitProperties =','// The three tools')+'return submitProperties;')({},['read-only','implementation'],controls.assignmentAttemptsSchema,sc.SUBMIT_SCOPES,sc.SUBMIT_EXECUTIONS,sc.SUBMIT_PRIORITIES,sc.SUBMIT_PUBLICATIONS,1440);
   assert.equal(props.assignment.properties.attempts?.additionalProperties,false);
   const tool={name:'dalan_submit',inputSchema:{properties:props}};
   const validate=new Function('fail','shown','validateAssignmentAttempts','validateMcpSubmitControls','validateRequesterCancelReason',slice(mcp,'function validate(tool,','// Run `dalan <args>')+'return validate;')(fail,x=>x,controls.validateAssignmentAttempts,sc.validateMcpSubmitControls,()=>{});
@@ -161,7 +161,7 @@ test('HTTP admission uses the same validator for new submit and preview, and pre
   assert.equal(admit({hasAssignment:()=>true},{assignment:malformed},controls.validateAssignmentAttemptControls,()=>{},false),true);
   assert.equal(admit(store,{assignment:{request_id:'ordinary-request'}},controls.validateAssignmentAttemptControls,()=>{},false),false);
   const project=new Function('e','INVALID_ATTEMPT_CONTROLS','dryRequested','json','res','rejected',
-    slice(http,'    if(e.code===INVALID_ATTEMPT_CONTROLS)',"    if(e.code==='unknown_request')"));
+    slice(http,'    if(e.code===INVALID_ATTEMPT_CONTROLS)',"    if(e.code===STATED_MINUTES_TOO_LONG)"));
   let refusal;
   try { controls.validateAssignmentAttemptControls(malformed); } catch(error) { refusal=error; }
   const reply=(_,status,value)=>({status,value});

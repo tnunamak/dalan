@@ -1,4 +1,6 @@
 import { questionReminderInterval } from './w2-question-park.mjs';
+import { unreadInRepository } from './unread-in-repository.mjs';
+import { STATED_MINUTES_TOO_LONG, statedMinutesRefusal, tooLongFor } from './stated-minutes.mjs';
 import {validateAssignmentAttemptControls,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {recordNonstoredAdmission,readAdmissionRecord} from './admission-accuracy.mjs';
 import {assertManagedRestoreTreeClear,assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
@@ -121,7 +123,7 @@ import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, 
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
-import { admitImplementation } from './check-readiness.mjs';
+import { admitImplementation, unfinishedLook } from './check-readiness.mjs';
 import { publicationBar, readMaterializeGrant } from './publication-permission.mjs';
 import { admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
@@ -2221,7 +2223,18 @@ function admitPolicyWorker(worker,assignment,execution,approvedRevision,diagnose
   }
 }
 const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWorker,cursor);
-async function submitPolicy(body,req,dryRun) {
+// stated-minutes.mjs: the workers this job could go to instead are named, so the sender can choose at once. A job already stored is never judged again.
+const knownRequest=id=>typeof id==='string'&&(store.hasAssignment(id)||hasHeldFollowup(store.db,id)||!!store.pullQueue.row(id));
+const namedWorker=name=>{try{return name===undefined?submitTarget(workers)??'dot':submitFreshExplicitTarget(workers,name);}catch{return null;}}; // no or an unknown name gets its own refusal later
+function refuseStatedMinutes(worker,minutes,payload) {
+  const longest=redeliveryLimits.workerLongestStatedMinutes;
+  if(worker===null||!tooLongFor(longest,worker,minutes)) return;
+  const others=payload===null?[]:[...workers.workers.keys()].filter(name=>{
+    if(name===worker||tooLongFor(longest,name,minutes)) return false;
+    try { if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
+  throw statedMinutesRefusal(longest,worker,minutes,others);
+}
+async function submitPolicy(body,req,dryRun,statedMinutes) {
   if(req.method!=='POST')throw new Error('policy submit requires POST');
   const id=body.assignment?.request_id;
   const old=typeof id==='string'&&/^[-\w]{8,128}$/.test(id)&&!id.startsWith(PULL_PAGE_PREFIX)?store.pullQueue.row(id):null;
@@ -2269,8 +2282,10 @@ async function submitPolicy(body,req,dryRun) {
   let payload=identity,preflight=null;
   // Validate scope under each candidate's current repository policy. No candidate
   // is allowed to learn the title or brief before its exact approval is bound.
-  const disclosures={};
-  for(const worker of routing.allowed_workers) {
+  const disclosures={},tooShort=routing.allowed_workers.filter(worker=>tooLongFor(redeliveryLimits.workerLongestStatedMinutes,worker,statedMinutes));
+  const fit=routing.allowed_workers.filter(worker=>!tooShort.includes(worker));
+  if(!fit.length)refuseStatedMinutes(tooShort[0],statedMinutes,payload);
+  for(const worker of fit) {
     assertTarget(currentRepoPolicy(),worker);assertRepoAllowed(worker,payload);
     payload=await validateSubmissionAsync(identity,{worker,review:body.review===true,warnings:[],excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null});
     assertRepoAllowed(worker,payload);
@@ -2280,10 +2295,10 @@ async function submitPolicy(body,req,dryRun) {
   preflight=await preflightPR(payload);
   options.environmentId=(await destination.validate(delivery)).environmentId??'';
   if(!dryRun){assertNewWorkOpen();recoveryPoint.assertOpen();}
-  for(const worker of routing.allowed_workers)if(!dryRun)admitPolicyWorker(worker,payload,execution,approvals[worker]);
+  for(const worker of fit)if(!dryRun)admitPolicyWorker(worker,payload,execution,approvals[worker]);
   // Capture each candidate's relationship at the same transaction boundary as admission.
   // Acquisition uses this binding, so ending it later does not revoke accepted work.
-  const excludedWorkers=[]; let lastEndedRefusal=null;
+  const excludedWorkers=[...tooShort]; let lastEndedRefusal=null;
   const result=store.inTransaction(()=>{
     const existing=store.pullQueue.row(identity.request_id);
     if(existing) {
@@ -2291,7 +2306,7 @@ async function submitPolicy(body,req,dryRun) {
       if(Object.hasOwn(saved,'relationships')) options.relationships=saved.relationships;
     } else {
       const relationships=[];
-      for(const worker of routing.allowed_workers) {
+      for(const worker of fit) {
         try { relationships.push([worker,store.relationshipForSubmission(worker)?.relationship_id??null]); }
         catch(error) {
           if(!error.message.startsWith('relationship_ended'))throw error;
@@ -3410,6 +3425,13 @@ const adminServer=http.createServer(async(req,res)=>{
     // a program of this user reaches this socket; the A2A requester writes its own body for another party and names no thread.
     const requesterThread=url.pathname==='/submit'&&isThreadId(body?.requester_thread)?body.requester_thread:null;
     if(body?.requester_thread!==undefined) delete body.requester_thread;
+    // How long the sender judges the job to be. It chooses a worker for a new job and is taken out here: never stored, no part of the job's identity.
+    const submitting=url.pathname==='/submit'||url.pathname==='/submit-preview';
+    if(submitting) validateSubmitControls({minutes:body?.minutes},{checkWaiting:false});
+    const statedMinutes=submitting?body?.minutes:undefined;
+    if(body?.minutes!==undefined&&submitting) delete body.minutes;
+    // An offer without a worker is judged for each candidate below, and a routing policy in submitPolicy; every other job has its worker now.
+    if(statedMinutes!==undefined&&body.routing===undefined&&(body.worker!==undefined||body.continuing_worker_selection!==true)&&!knownRequest(body.assignment?.request_id)) refuseStatedMinutes(namedWorker(body.worker),statedMinutes,body.assignment);
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     else if(body.w2_return!==undefined&&(url.pathname==='/submit'||url.pathname==='/submit-preview'))assertW2OrdinarySubmission(body); // M-137: legacy path gets same ordinary gate
     log({kind:'admin_call',route:url.pathname,method:req.method});
@@ -3449,7 +3471,7 @@ const adminServer=http.createServer(async(req,res)=>{
         throw Object.assign(new Error('return_mode_unsupported: policy work returns to the inbox (inbox_only)'),{code:'return_mode_unsupported'});
       if(body.tools!==undefined||body.tool_names!==undefined) throw new Error('attach_requires_one_worker: a job with attached tools must name its worker (--worker NAME), not a routing policy');
       if(body.subagent_id!==undefined||req.headers['x-subagent-owner-capability']!==undefined) throw new Error('subagent_unavailable');
-      return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview'));
+      return json(res,200,await submitPolicy(body,req,url.pathname==='/submit-preview',statedMinutes));
     }
     if(url.pathname==='/submit'||url.pathname==='/submit-preview') {
       if(typeof body.assignment?.request_id==='string'&&store.pullQueue.row(body.assignment.request_id))throw new Error('request_id reserved for policy work; retry with routing');
@@ -3564,6 +3586,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
+          refuseStatedMinutes(name,statedMinutes,null);
           assertRepoAllowed(name,payload);
           // A worker whose relationship ended is not a candidate: picking it would only end in a relationship_ended refusal.
           store.relationshipForSubmission(name);
@@ -3673,7 +3696,7 @@ const adminServer=http.createServer(async(req,res)=>{
         }catch{ pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:'unknown',
               message:`Queued for ${effectiveTarget}, but pickup evidence could not be read, so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`}; }
       }
-      if(!retry) assertTarget(workers,target??'dot');
+      if(!retry) { assertTarget(workers,target??'dot'); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
       }
@@ -3783,7 +3806,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // Baseline admission has already validated the none route and sealed the
       // requested repository scope. A positive host observation may improve
       // only that ordinary job, never replace a required disclosure or approval.
+      let untestedBecause=null;
       const chooseImplicitHost=()=>{
+        untestedBecause=null;
         if(!order||order.blocking||!['admissible','defer'].includes(order.verdict))return null;
         if(!mayObserveImplicitHost({requested:body.execution,admitted:admittedExecution,
           profileDefault:workers.defaultExecution,assignment:payload,isNew:isNew&&!store.hasAssignment(payload.request_id),
@@ -3801,10 +3826,10 @@ const adminServer=http.createServer(async(req,res)=>{
           const ready=checked?.host_check_observation?.checks?.some(check=>
             check.status==='prerequisites_observed'&&!check.check_id.startsWith('named/')&&
             !hostCheckAuthorization(repo,check.check_id).refusal);
-          if(!ready||!definitions.size)return null;
+          if(!ready||!definitions.size){untestedBecause=unfinishedLook({observation:checked?.host_check_observation});return null;}
           admitWholeRoute(payload,{execution:'host',requirements:store.verificationRequirements(payload,'host',{warn:false})});
           return {checked,definitions};
-        }catch{return null;}
+        }catch(error){untestedBecause=unfinishedLook({error});return null;}
       };
       const baselineReadiness=order?.check_readiness??null;
       const baselineDefinitions=new Map(preparedCheckDefinitions);
@@ -3829,6 +3854,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
+      const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);};
+      if(dryRun)warnUntested();
       if(dryRun) {
         // This request is still identified and authorized as an exact retry by
         // checkRetry above. A hypothetical preference is never stored or usable
@@ -3898,6 +3925,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const submit=heldToAllowance?store.submitWithRequesterAllowance.bind(store,loadRequesterAllowance()):store.submit.bind(store);
       const hostProposal=chooseImplicitHost();
       if(hostProposal){applyImplicitHost(hostProposal);readiness=order?.check_readiness??null;}
+      else warnUntested();
       mutationMayHaveCommitted=true;
       let result;
       try {
@@ -4154,6 +4182,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const afterAt=url.searchParams.get('after_at'), afterId=url.searchParams.get('after_id');
       const after=afterAt!==null||afterId!==null?{at:afterAt,id:afterId}:undefined;
       return json(res,200,recentOwnerRequestIds(store.db,consumer===null?options:{...options,consumer,after}));
+    }
+    if(url.pathname==='/owner-inbox/unread'&&req.method==='GET') {
+      adminOperator(req); res.setHeader('Cache-Control','no-store');
+      return json(res,200,unreadInRepository(store.db,{repository:url.searchParams.get('repository'),nowMs:store.nowMs()}));
     }
     if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
       adminOperator(req);
@@ -4784,6 +4816,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const fields={code:e.code,verdict:e.verdict,reasons:e.reasons};
       if(dryRequested) return json(res,200,{dry_run:true,stored:false,request_id:controlRequestId,...fields,warnings:[]});
       return json(res,400,{error:e.message,...fields,request_certainty:'declined'});
+    }
+    if(e.code===STATED_MINUTES_TOO_LONG) {
+      const fields={code:e.code,verdict:e.verdict,reasons:e.reasons};
+      return dryRequested?json(res,200,{dry_run:true,stored:false,request_id:controlRequestId,...fields,warnings:[]}):json(res,400,{error:e.message,...fields,request_certainty:'declined'});
     }
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='invalid_progress_cursor')return json(res,400,{code:e.code,error:e.message});

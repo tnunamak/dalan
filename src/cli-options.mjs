@@ -1,13 +1,13 @@
 // For these command families, consume each option's value exactly once.
 // A recognized switch begins an option. Use --option=VALUE to pass a switch as literal data.
 const SUBMIT_FLAGS=['--attempt-opt-out','--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--consumer-waits','--native-tasks','--allow-main','--exclude-sensitive','--pass-result','--worker-push'];
-const SUBMIT_VALUES=['--attempt-pin','--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
+const SUBMIT_VALUES=['--minutes','--attempt-pin','--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 export const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const commands={
   submit:[SUBMIT_FLAGS,SUBMIT_VALUES],
   wake:[['--clarify','--questions','--presence-required','--no-presence-required'],
     ['--harness','--isolation','--zone','--quiet','--max-per-chain','--max-per-binding-24h','--max-per-owner-24h','--evidence','--session','--transcript','--cwd']],
-  inbox:[['--notice','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation']],
+  inbox:[['--notice','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation','--repository']],
   approve:[['--decline'],['--revision']],
   wait:[['--drained','--for-checks'],['--consumer','--timeout','--timeout-ms','--producer-thread','--max-claimed','--max-queued']],
   tell:[[],['--worker','--work']],

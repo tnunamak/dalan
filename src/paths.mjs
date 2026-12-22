@@ -18,7 +18,12 @@ function populated(file) {
   const stat=info(file);
   if(!stat)return false;
   if(['.keep','.gitkeep','.DS_Store'].includes(path.basename(file))||/^as-owner\.sqlite(?:-(?:wal|shm))?$/.test(path.basename(file)))return false;
-  if(stat.isDirectory())return fs.readdirSync(file).some(name=>populated(path.join(file,name)));
+  if(stat.isDirectory()) {
+    // One entry at a time: the artifact folder holds tens of thousands, and nearly always the first one answers.
+    const folder=fs.opendirSync(file);
+    try {for(let entry;(entry=folder.readSync());)if(populated(path.join(file,entry.name)))return true;return false;}
+    finally {folder.closeSync();}
+  }
   // Empty placeholder files and directory scaffolding do not initialize a root.
   // Do not follow symlinks: an explicitly linked root is an operator choice.
   return !stat.isFile()||stat.size>0;

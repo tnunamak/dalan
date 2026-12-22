@@ -84,10 +84,12 @@ export function probePrerequisites(spec, { mirror, sha, binDirs = sandboxBinDirs
 
 const maxCheckObservations = 64;
 
-function pinnedFileKind(mirror, sha, file) {
+// All reads for one job together may take this long: the service waits for them. Each read gets what the earlier ones left.
+const pinnedReadMs = 5000;
+function pinnedFileKind(mirror, sha, file, timeout = pinnedReadMs) {
   if (!mirror) return 'unknown';
   const read = spawnSync('git', ['--literal-pathspecs', '-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', file],
-    { encoding: 'utf8', timeout: 1000, maxBuffer: 1024 * 1024, env: gitEnv() });
+    { encoding: 'utf8', timeout, maxBuffer: 1024 * 1024, env: gitEnv() });
   if (read.error || read.status !== 0) return 'unknown';
   if (!read.stdout) return 'absent';
   const entry = /^(10[0-7]{4}) blob [a-f0-9]{40,64}\t([^\0]+)\0$/u.exec(read.stdout);
@@ -114,7 +116,7 @@ function observedBinary(name, dirs) {
 export function observeHostChecks(assignment, {
   input = assignment.inputs?.[0], execution = 'host', mirror, specs = {}, unobserved = null,
   binDirs = sandboxBinDirs, nodeVersion = process.versions.node,
-  refuse = hostCheckRefusal, authorizeNamed = hostCheckAuthorization, readPinned = pinnedFileKind, preparedDefinitions,
+  refuse = hostCheckRefusal, authorizeNamed = hostCheckAuthorization, readPinned = pinnedFileKind, preparedDefinitions, now = () => performance.now(),
 } = {}) {
   const requested = (Array.isArray(assignment.checks) ? assignment.checks.slice(0, 8) : []).map((_, i) => `named/${i + 1}`);
   const ids = [...new Set([...requested, 'default', ...Object.keys(specs)])];
@@ -123,10 +125,13 @@ export function observeHostChecks(assignment, {
     (!narrowScope(assignment) || ownerWidensBuildReads(assignment)) &&
     !assignment.paged_read_scope && !assignment.filtered_host_read && !assignment.scope_excluded?.length;
   const pinned = new Map();
+  let left = pinnedReadMs;
   const fileKind = file => {
     if (!pinned.has(file)) {
-      if (pinned.size >= 16) return 'unknown';
-      pinned.set(file, readPinned(mirror, sha, file));
+      if (pinned.size >= 16 || left < 1) return 'unknown';
+      const started = now();
+      pinned.set(file, readPinned(mirror, sha, file, Math.ceil(left)));
+      left -= now() - started;
     }
     return pinned.get(file);
   };
@@ -171,6 +176,14 @@ export function observeHostChecks(assignment, {
   });
   return { repository: repo, base_sha: sha, scope: wide ? 'repository_wide' : 'not_observed',
     execution, test_result: 'not_run', checks, omitted_checks: ids.length - checks.length };
+}
+
+/** The look at a registered check that did not come to an answer (a slow git, an unreadable folder): not a yes, and not a no either.
+ * Returns why, or null when every look was answered. A thrown error counts only when it is about time or a fetch that is still going on. */
+export function unfinishedLook({ observation, error } = {}) {
+  if (error) return error.code === 'ETIMEDOUT' || /already in progress|timed out/.test(error.message ?? '') ? 'the repository could not be read in time' : null;
+  return observation?.checks?.some(check => !check.check_id.startsWith('named/') &&
+    ['prerequisite_not_observed', 'observation_unavailable'].includes(check.reason)) ? 'what the check needs could not be read' : null;
 }
 
 function withBlockedObservation(message, assignment, options) {

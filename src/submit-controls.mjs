@@ -2,6 +2,7 @@
 // permission; the bridge still decides routing, scope and authority.
 import { EXECUTIONS } from './execution.mjs';
 import { PUBLICATION_INTENTS } from './delegated-frozen-requirements.mjs';
+import { STATED_MINUTES_SHAPE, validStatedMinutes } from './stated-minutes.mjs';
 
 export const INVALID_SUBMIT_CONTROLS='invalid_submit_controls';
 export const SUBMIT_SCOPES=Object.freeze(['read-only','implementation']);
@@ -24,6 +25,7 @@ export function validateSubmitControls(body,{preview=false,route='ordinary',lega
   for(const field of positiveFields) optional(body,field,v=>Number.isSafeInteger(v)&&v>0,'must be a positive integer');
   optional(body,'background',v=>v===true||(legacyPolicyReplay&&route==='policy'&&v===false),'must be true or omitted');
   optional(body,'consumer',v=>typeof v==='string','must be a string');
+  optional(body,'minutes',validStatedMinutes,STATED_MINUTES_SHAPE);
   optional(body,'execution',v=>oneOf(v,EXECUTIONS),'must be none, worker or host');
   const assignment=body?.assignment;
   for(const [field,allowed] of [['execution_scope',SUBMIT_SCOPES],['publication',PUBLICATION_INTENTS]]) {
@@ -47,12 +49,12 @@ export function validateSubmitWaiting(body,{exactReplay=false}={}) {
 export function validateMcpSubmitControls(args,{preview=args.dry_run===true}={}) {
   optional(args,'priority_class',v=>oneOf(v,SUBMIT_PRIORITIES),'must be normal or background');
   validateSubmitControls({assignment:args.assignment,execution:args.execution,consumer:args.consumer,
-    dry_run:args.dry_run,queue_anyway:args.queue_anyway,refuse_defer:args.refuse_defer,
+    dry_run:args.dry_run,queue_anyway:args.queue_anyway,refuse_defer:args.refuse_defer,minutes:args.minutes,
     ...(args.priority_class==='background'?{background:true}:{})},{preview});
 }
 
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--consumer-waits','--native-tasks','--allow-main','--exclude-sensitive','--pass-result','--worker-push'];
-const SUBMIT_VALUES=['--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
+const SUBMIT_VALUES=['--minutes','--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 export const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 export function submitCliOptions(args) {
   const parsed=new Map(),unknown=[];
