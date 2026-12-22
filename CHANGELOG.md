@@ -7,7 +7,7 @@ Dalan is one version again. Until now 0.9.93 and 0.9.94 had features that 0.9.95
 ### Before you update
 
 - **From 0.9.98.** This update changes the format of your data (database schema 90 to 92). Run `dalan service update --yes`. Dalan keeps a full copy from before the update. `dalan service go-back` puts it back; the work done since is then lost. The update needs about twice the size of your settings and data as free disk space.
-- **From 0.9.91 to 0.9.97, without 0.9.93 and 0.9.94.** The updater of these versions refuses a change of the data format: it changes nothing and your bridge keeps running. Use the updater of this release instead: run `npx @tnunamak/dalan@0.9.99 service update --yes`, with `--home` if your bridge is not in the default place. It keeps the same full copy, and `dalan service go-back` works afterwards.
+- **From 0.9.91 to 0.9.97, without 0.9.93 and 0.9.94.** The updater of these versions refuses a change of the data format: it changes nothing and your bridge keeps running. Use the updater of this release instead: run `DALAN_NO_FOLLOW=1 npx @tnunamak/dalan@0.9.99 service update --yes`, with `--home` if your bridge is not in the default place. Without `DALAN_NO_FOLLOW=1` the command hands over to your installed version, which refuses again. It keeps the same full copy, and `dalan service go-back` works afterwards.
 
 ### Changes
 
