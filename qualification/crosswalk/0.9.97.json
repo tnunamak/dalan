@@ -207,15 +207,15 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "PENDING",
-    "review_id": "PENDING",
-    "head_sha": "0000000000000000000000000000000000000000",
+    "reviewer": "independent Muse release gate of the full 0.9.96 to 0.9.97 change, and a separate Muse final-head review of the clock fix, each 0 P1",
+    "review_id": "rvgm97m-release-gate (full release at 866ebc0511ae3760c06b99c1da6927747b859239) and rvgm97m-final-head (at a86780fda5099cd989e8300cd8fadb0ad7d9eb9e); the later commit changes one sentence of the release notes",
+    "head_sha": "d8a26b1dffca294b0377c8335095913eb4f57fd7",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.97",
     "release_id": "v0.9.97",
-    "commit": "0000000000000000000000000000000000000000"
+    "commit": "d8a26b1dffca294b0377c8335095913eb4f57fd7"
   },
   "rollback_proof": {
     "status": "not_observed",
