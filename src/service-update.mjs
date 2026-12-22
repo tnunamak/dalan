@@ -1,4 +1,4 @@
-import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
+import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,restoreTreeResidue,syncRollbackTree,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -224,6 +224,8 @@ function requireExactSavedCopy(home, tx) {
   validateSnapshot(tx);
   const marker = JSON.parse(fs.readFileSync(path.join(tx.snapshot, '.snapshot-complete.json'), 'utf8'));
   if (canonical(snapshotInventory(home, marker.roots, { special: false })) !== canonical(marker.entries)) fail('the saved copy does not match the stopped service; nothing was switched');
+  // On disk, not only in memory, before the new release may change the data: a power cut must not leave a half-written way back.
+  syncRollbackTree(path.dirname(tx.snapshot));
 }
 function treeBytes(dir) {
   const st = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -236,12 +238,16 @@ function treeBytes(dir) {
 const gigabytes = bytes => (bytes / 1e9).toFixed(1) + ' GB';
 // An update saves the settings and data folders once, and writes them once more beside the current ones if it goes back. A change of the
 // database adds that release's own safety copy and its work file. The last part covers the package and small files.
-export function requireUpdateDiskSpace(home, freeBytes = dir => { const s = fs.statfsSync(dir); return s.bavail * s.bsize; }) {
+const freeBytesOn = dir => { const s = fs.statfsSync(dir); return s.bavail * s.bsize; };
+function requireUpdateDiskSpace(home, freeBytes) {
   const saved = SNAPSHOT_ROOTS.reduce((sum, item) => sum + treeBytes(path.join(home, item)), 0);
   const database = treeBytes(defaultPath(home, '.local/share/dot-bridge/bridge.db'));
-  const needed = 2 * saved + 2 * database + 256e6, free = freeBytes(home);
+  requireFreeSpace(home, 2 * saved + 2 * database + 256e6, freeBytes, `It saves your settings and data (${gigabytes(saved)}) before it switches, and needs the same space again if it has to go back.`);
+}
+function requireFreeSpace(home, needed, freeBytes = freeBytesOn, why = '') {
+  const free = freeBytes(home);
   if (free >= needed) return;
-  const detail = `This update needs ${gigabytes(needed)} of free disk space and ${gigabytes(free)} is free on the disk that holds ${home}. It saves your settings and data (${gigabytes(saved)}) before it switches, and needs the same space again if it has to go back. Nothing was changed. Free some space, then run the update again.`;
+  const detail = `This needs about ${gigabytes(needed)} of free disk space and ${gigabytes(free)} is free on the disk that holds ${home}. ${why} Nothing was changed. Free some space, then try again.`;
   throw Object.assign(new Error(detail), { updateOutcome: 'not_enough_disk_space', detail });
 }
 function validateSnapshot(tx) {
@@ -326,11 +332,12 @@ function select(home, repo) {
   const current = path.join(home, 'current'), tmp = path.join(home, `.current-${randomUUID()}`);
   fs.symlinkSync(path.relative(home, repo), tmp); fs.renameSync(tmp, current);
 }
-function prune(home, active, previous, receiptRepo) {
+export function prune(home, active, previous, receiptRepo) {
   const root = path.join(home, 'versions'); if (!fs.existsSync(root)) return;
   const dirs = fs.readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory() && !d.isSymbolicLink()).map(d => d.name).sort((a,b) => b.localeCompare(a, undefined, { numeric: true }));
   const protectedPaths = [];
-  for (const target of [path.join(home, 'current'), receiptRepo]) {
+  // The way back needs the older release for as long as its saved copy exists.
+  for (const target of [path.join(home, 'current'), receiptRepo, ...keptUpdates(home).map(kept => keptJournal(kept)?.oldRepo)]) {
     try { if (target && fs.existsSync(target)) protectedPaths.push(fs.realpathSync(target)); } catch { /* an unavailable target cannot identify a version directory */ }
   }
   const keep = new Set([active, previous].filter(name => dirs.includes(name)));
@@ -381,7 +388,9 @@ function readJournal(home) {
   if (!sameHome(tx.home, home) || !oldReceipt || !sameHome(oldReceipt.home, home) || oldReceipt.schema_version !== 1 || !oldReceipt.unit ||
       !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed', 'forward_retaining'].includes(tx.phase)) fail('invalid interrupted update transaction');
   if (tx.unitFile !== (oldReceipt.unit && oldReceipt.platform !== 'darwin' ? unitPath(oldReceipt, home) : null) || !tx.oldCatalogs || typeof tx.oldCatalogs !== 'object') fail('update transaction control data is invalid');
-  if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
+  const snapshotAt = path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot));
+  if (tx.owner_go_back === true ? tx.phase !== 'switched' || !keptUpdates(home).some(kept => path.join(kept, 'update-backup', 'snapshot') === snapshotAt)
+    : snapshotAt !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
   if(tx.phase==='forward_retaining'&&(!KEPT_FORWARD.has(tx.forward_refusal)||typeof tx.candidate!=='string'||
       typeof tx.fence_release!=='string'||!tx.fence_release))throw restoreRecoveryRequired();
   return { file, tx };
@@ -443,6 +452,7 @@ function assertRollbackDataCovered(home,tx) {
 }
 function refuseRollbackPastNewRows(home, tx) {
   assertRollbackDataCovered(home,tx);
+  if(tx.owner_go_back)return; // the owner said yes to losing the newer work (goBackService)
   const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
   const live = path.join(home, relative), saved = path.join(tx.snapshot, relative);
   const cannotVerify = () => Object.assign(new Error('rollback_unverified: the live database could not be read. Its history is unknown, so the update was not rolled back.'), { code: 'rollback_unverified' });
@@ -571,6 +581,8 @@ function finishForwardRetention(home,tx,refusal,state='') {
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
   refuseRollbackPastNewRows(home, tx);
+  // A go-back that was cut off starts over from the saved copy: its half-written folder and the replaced newer one both go.
+  if(tx.owner_go_back)for(const item of SNAPSHOT_ROOTS)for(const left of restoreTreeResidue(path.join(home,item)))fs.rmSync(left,{recursive:true,force:true});
   for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item));
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
@@ -591,6 +603,11 @@ function restoreFiles(home, tx) {
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
 }
 function discardJournal(home, tx) {
+  if (tx.owner_go_back) { // the kept copy stays; only the attempt marker of an automatic retry can be here
+    fs.rmSync(path.join(home, 'update-backup'), { recursive: true, force: true });
+    fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
+    return;
+  }
   fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
   fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
 }
@@ -1036,6 +1053,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     const beforeDrain = (liveAgain.restart_drain === true ? drainCapMs() : 0) + CONTROL_STEP_MS + switchReserve(healthWindow, healthTimeoutMs);
     if (deadline - now() < beforeDrain) throw outOfTime(deadline - now(), beforeDrain, 'Nothing was changed.');
+    requireUpdateDiskSpace(home, seams.freeBytes); // hours of work or the staged package may have used the space since the first look
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
@@ -1043,7 +1061,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const backupMigration=rehearsal?.ok===true&&validBackupMigration(plan)&&
       (!Number.isSafeInteger(liveAgain.schema_version)||liveAgain.schema_version===plan.schema_from)?plan:null;
 
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, candidate_version: r.version, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried;
@@ -1244,7 +1262,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'updated', 'failed', 'rolled_back', 'rollback_failed', uncoveredDataCode, 'restore_recovery_required', UPDATE_CLEANUP_UNCONFIRMED, 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
   'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
-  'migration_health_window_exceeded', 'data_format_change_requires_yes', 'not_enough_disk_space',
+  'migration_health_window_exceeded', 'data_format_change_requires_yes', 'not_enough_disk_space', 'went_back', 'go_back_failed',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
@@ -1295,14 +1313,48 @@ function pendingUpdateStatus(home, receipt) {
     : `An update stopped part way and no updater is running${pending.phase === 'switched' ? ', so the bridge refuses every call' : '; after its drain the bridge may refuse new work'}. Restart the service (${restart}); its start runs \`dalan service recover\` first, which finishes or undoes the update.`;
   return { ...pending, updater_running: running, ...(held ? { recovery_held: true } : {}), remedy };
 }
-// Copying into the existing folders keeps their identity, which the service checks at start.
-function goBackSteps(home, kept, tx) {
-  const saved = path.join(kept, 'update-backup', 'snapshot'), darwin = tx.oldReceipt?.platform === 'darwin';
-  const unit = `${String(tx.oldReceipt?.unit ?? 'dalan').replace(/\.service$/, '')}.service`;
-  return [darwin ? 'stop the Dalan service' : `systemctl --user stop ${unit}`,
-    ...SNAPSHOT_ROOTS.map(item => `rsync -a --delete ${path.join(saved, item)}/ ${path.join(home, item)}/`),
-    `ln -sfn ${tx.oldRepo} ${path.join(home, 'current')}`,
-    darwin ? 'start the Dalan service' : `systemctl --user start ${unit}`];
+function keptJournal(kept) {
+  try { return JSON.parse(fs.readFileSync(path.join(kept, 'update-transaction.json'), 'utf8')); } catch { return null; }
+}
+const formatChanged = tx => tx?.backup_migration?.schema_to > tx?.backup_migration?.schema_from;
+// Put back the full copy from before a change of the data format, and the release that reads it. One atomic write of the update journal starts it;
+// from then on it is the restore of a failed update, so a stop part way is finished by the next start or holds it, and never serves mixed files.
+export async function goBackService({ home, yes = false }, seams = {}) {
+  home = resolveHome(home);
+  const probe = seams.probeService ?? defaultProbe, control = seams.controlService ?? defaultControl;
+  const startedAtMs = (seams.now ?? Date.now)(), releaseLock = acquireUpdateLock(home);
+  let result;
+  try {
+    let tx = readJournal(home)?.tx;
+    if (tx && !tx.owner_go_back) fail(`an update is not finished. Run dalan service status --home ${home} and follow its remedy first`);
+    if (!tx) {
+      if (activeFallbackHoldsData(home)) throw restoreRecoveryRequired();
+      const kept = keptUpdates(home).filter(dir => formatChanged(keptJournal(dir))).at(-1);
+      if (!kept) return { outcome: 'nothing_to_go_back_to', message: 'No saved copy from before a change of the data format is kept for this home. Nothing was changed.' };
+      const { forward_refusal: _refusal, ...found } = keptJournal(kept);
+      tx = { ...found, phase: 'switched', owner_go_back: true, fence_release: found.oldVersion, snapshot: path.join(kept, 'update-backup', 'snapshot') };
+      const saved = fs.statSync(path.join(tx.snapshot, '.snapshot-complete.json')).mtime.toISOString();
+      if (!fs.existsSync(tx.oldRepo)) fail(`release ${tx.oldVersion} is no longer in ${tx.oldRepo}, so nothing can read the saved copy in place`);
+      if (!yes) return { outcome: 'go_back_requires_yes', current_version: tx.candidate_version ?? found.fence_release, version: tx.oldVersion, kept, message: `This puts back release ${tx.oldVersion} with your settings and data from ${saved}. Every job, result and setting since then is lost. Nothing was changed. To go back, run dalan service go-back --yes with the same --home.` };
+      requireFreeSpace(home, treeBytes(tx.snapshot) + 256e6, seams.freeBytes, 'It writes the saved settings and data next to the current ones before it replaces them.');
+      validateSnapshot(tx);
+      refuseWitnessAtReplacedRoot(home);
+    } else if (!yes) return { outcome: 'go_back_requires_yes', version: tx.oldVersion, message: `Going back to release ${tx.oldVersion} was started and did not finish. To finish it, run dalan service go-back --yes with the same --home.` };
+    await control(tx.oldReceipt, 'stop');
+    atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+    restoreFromJournal(home, tx);
+    await control(tx.oldReceipt, 'daemon-reload'); await control(tx.oldReceipt, 'restart');
+    const live = await probeReady(probe, home, { ...tx.oldReceipt, repo: tx.oldRepo }, seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS);
+    if (live.version !== tx.oldVersion) fail(`the running service answers as ${live.version}, not ${tx.oldVersion}`);
+    const kept = path.dirname(path.dirname(tx.snapshot));
+    result = { outcome: 'went_back', version: tx.oldVersion, kept, message: `Release ${tx.oldVersion} runs again with your settings and data from before the update. The saved copy is still in ${kept}; delete that folder when you no longer need it.` };
+    return result;
+  } catch (error) {
+    result = { outcome: 'go_back_failed', message: `${String(error.message).replace(/\.$/, '')}. Run dalan service go-back --yes again, or dalan service status --home ${home} to see what is left to do.` };
+    throw error;
+  } finally {
+    try { if (result) recordResult(path.join(home, 'update-result.json'), result, startedAtMs); } finally { releaseLock(); }
+  }
 }
 function keptRemedy(home, kept) {
   const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));
@@ -1314,10 +1366,10 @@ function keptRemedy(home, kept) {
         active&&marker.dev===active.dev&&marker.ino===active.ino)
       return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.';
     const found=JSON.parse(fs.readFileSync(savedJournal,'utf8'));
-    const change=found.backup_migration;
-    if(change?.schema_to>change?.schema_from&&fs.existsSync(found.oldRepo)) {
-      const size=gigabytes(treeBytes(path.join(kept,'update-backup')));
-      return `The update to ${found.fence_release} changed the format of your data, and release ${found.oldVersion} cannot read it. A full copy from before the update is kept in ${kept} (${size}). To go back to ${found.oldVersion} and lose the work done since the update, run: ${goBackSteps(home,kept,found).join(' && ')}. ${found.phase==='committed'?'':'To go forward instead, run dalan service update once a corrected release is out. '}When you are sure that you will not go back, delete that folder.`;
+    if(formatChanged(found)) {
+      const what=`A full copy of your settings and data from before the update to ${found.candidate_version??found.fence_release} is kept in ${kept} (${gigabytes(treeBytes(path.join(kept,'update-backup')))}).`;
+      if(fs.realpathSync(path.join(home,'current'))===fs.realpathSync(found.oldRepo))return `${what} Release ${found.oldVersion} runs now. Delete that folder when you no longer need it.`;
+      return `${what} The update changed the format of your data, and release ${found.oldVersion} cannot read the new format. To go back to ${found.oldVersion} and lose the work done since the update, run dalan service go-back --home ${home}. ${found.phase==='committed'?'':'To go forward instead, run dalan service update once a corrected release is out. '}Delete that folder when you are sure that you will not go back.`;
     }
     if(found.phase==='committed')return `The update committed, but backup retention was not confirmed. The transaction fallback was kept without restoring anything. Keep it until you have a verified replacement; to inspect the old database without replacing anything, run \`dalan restore ${saved} --archive OUT\`.`;
   } catch { return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.'; }

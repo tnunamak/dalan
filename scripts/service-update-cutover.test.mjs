@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
-import { updateService, serviceStatus } from '../src/service-update.mjs';
+import { updateService, serviceStatus, goBackService, recoverService, prune as pruneReleases } from '../src/service-update.mjs';
 import './requester-plugin-refresh-test.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -456,29 +456,81 @@ test('a change of the data format is not switched without --yes, and the owner i
   assert.match(f.result().message, /tool catalogs changed\. Release 1\.0\.1 changes the format of your data/);
 });
 
-test('a change of the data format keeps the full copy from before, and its printed steps bring that state back', async t => {
+// After the update the owner's data moves on; going back must restore exactly the state from before.
+async function updatedWithNewerData(t) {
   const f = formatChangeFixture(t), data = path.join(f.home, '.local/share/dot-bridge'), config = path.join(f.home, '.config/dot-bridge');
-  const note = path.join(data, 'note.txt'), inode = fs.statSync(config).ino;
-  fs.writeFileSync(note, 'before', { mode: 0o600 });
-  const receipt = fs.readFileSync(path.join(config, 'service-install.json'), 'utf8');
+  const receipt = path.join(config, 'service-install.json'), before = fs.readFileSync(receipt, 'utf8');
+  fs.writeFileSync(path.join(data, 'note.txt'), 'before', { mode: 0o600 });
   const done = await updateService({ home: f.home, yes: true }, f.seams);
   assert.equal(done.outcome, 'updated');
-  assert.equal(f.journal(), null);
-  assert.ok(done.kept.startsWith(path.join(f.home, 'update-backup.kept-')));
-  assert.equal(f.result().message, done.message);
-  assert.deepEqual(serviceStatus({ home: f.home }).kept_updates, [{ path: done.kept, remedy: done.message }]);
-  fs.writeFileSync(note, 'after');
+  fs.writeFileSync(path.join(data, 'note.txt'), 'after');
   fs.writeFileSync(path.join(data, 'new.txt'), 'after');
-  // Run the printed commands as they are, without the two service commands.
-  const steps = done.message.match(/run: (.*)\. When you are sure/)[1].split(' && ');
-  assert.deepEqual([steps[0], steps.at(-1)], ['systemctl --user stop dalan-fixture.service', 'systemctl --user start dalan-fixture.service']);
-  const run = spawnSync('/bin/sh', ['-c', steps.slice(1, -1).join(' && ')], { encoding: 'utf8' });
-  assert.equal(run.status, 0, run.stderr);
-  assert.equal(fs.readFileSync(note, 'utf8'), 'before');
-  assert.equal(fs.existsSync(path.join(data, 'new.txt')), false);
-  assert.equal(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8'), receipt);
-  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
-  assert.equal(fs.statSync(config).ino, inode, 'the folder identity that the service checks is unchanged');
+  f.calls.length = 0;
+  f.seams.probeService = async (_home, r) => ({ version: JSON.parse(fs.readFileSync(path.join(r.repo, 'package.json'), 'utf8')).version, catalogs: f.catalogs });
+  const isBack = label => {
+    assert.equal(fs.readFileSync(path.join(data, 'note.txt'), 'utf8'), 'before', label);
+    assert.equal(fs.existsSync(path.join(data, 'new.txt')), false, label);
+    assert.deepEqual(JSON.parse(fs.readFileSync(receipt, 'utf8')), JSON.parse(before), label);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, label);
+    assert.equal(f.journal(), null, label);
+    assert.ok(fs.existsSync(path.join(done.kept, 'update-backup/snapshot/.snapshot-complete.json')), `${label}: the saved copy stays`);
+    assert.deepEqual(fs.readdirSync(f.home).filter(name => /^\.(config|local)\./.test(name) || name === 'update-backup'), [], `${label}: nothing is left over`);
+  };
+  return { ...f, data, done, isBack };
+}
+
+test('a change of the data format keeps the full copy from before, and go-back restores it after a yes', async t => {
+  const f = await updatedWithNewerData(t);
+  assert.ok(f.done.kept.startsWith(path.join(f.home, 'update-backup.kept-')));
+  assert.equal(f.result().message, f.done.message);
+  assert.match(f.done.message, /1\.0\.0 cannot read the new format.*run dalan service go-back/s);
+  assert.deepEqual(serviceStatus({ home: f.home }).kept_updates, [{ path: f.done.kept, remedy: f.done.message }]);
+  const asked = await goBackService({ home: f.home }, f.seams);
+  assert.equal(asked.outcome, 'go_back_requires_yes');
+  assert.match(asked.message, /Every job, result and setting since then is lost\. Nothing was changed\./);
+  await assert.rejects(goBackService({ home: f.home, yes: true }, { ...f.seams, freeBytes: () => 1e6 }), /Nothing was changed\. Free some space/);
+  assert.deepEqual(f.calls, [], 'the service was not touched');
+  assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'after');
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  assert.deepEqual(f.calls, ['stop', 'daemon-reload', 'restart']);
+  f.isBack('after go-back');
+  assert.equal(serviceStatus({ home: f.home }).last_result.outcome, 'went_back');
+  assert.match(serviceStatus({ home: f.home }).kept_updates[0].remedy, /Release 1\.0\.0 runs now\. Delete that folder/);
+});
+
+test('a go-back killed at any point is finished by the next service start or by the same command', async t => {
+  const points = {
+    copying: `const copy=fs.copyFileSync;fs.copyFileSync=(from,to,...rest)=>{copy(from,to,...rest);if(to.includes('.local.restore-'))stop();};`,
+    'settings back, data not': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.config.restore-'))stop();};`,
+    'data moved aside': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.local.previous-'))stop();};`,
+    'data back': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.local.restore-'))stop();};`,
+  };
+  for (const [at, patch] of Object.entries(points)) for (const finish of ['service start', 'command']) {
+    const f = await updatedWithNewerData(t), label = `${at}, ${finish}`;
+    const script = `import fs from 'node:fs';
+      import { goBackService } from ${JSON.stringify(new URL('../src/service-update.mjs', import.meta.url).href)};
+      const stop = () => process.kill(process.pid, 'SIGKILL');
+      ${patch}
+      await goBackService({ home: process.argv[1], yes: true }, { controlService: async () => {} });`;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.home], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(child.signal, 'SIGKILL', `${label}: ${child.stderr}`);
+    assert.equal(f.journal().owner_go_back, true, label);
+    if (finish === 'command') assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back', label);
+    else assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered', label);
+    f.isBack(label);
+  }
+});
+
+test('the older release stays installed for as long as its saved copy exists', async t => {
+  const f = await updatedWithNewerData(t), versions = path.join(f.home, 'versions'), old = path.join(versions, '1.0.0');
+  const journal = path.join(f.done.kept, 'update-transaction.json'), tx = JSON.parse(fs.readFileSync(journal, 'utf8'));
+  for (const v of ['1.0.0', '1.0.2', '1.0.3', '1.0.4']) fs.mkdirSync(path.join(versions, v), { recursive: true });
+  fs.writeFileSync(journal, JSON.stringify({ ...tx, oldRepo: old }), { mode: 0o600 });
+  pruneReleases(f.home, '1.0.4', '1.0.3', null);
+  assert.ok(fs.existsSync(old));
+  fs.rmSync(f.done.kept, { recursive: true });
+  pruneReleases(f.home, '1.0.4', '1.0.3', null);
+  assert.equal(fs.existsSync(old), false);
 });
 
 test('a saved copy that differs from the stopped service stops a change of the data format before the switch', async t => {
@@ -498,9 +550,9 @@ test('an update that does not fit on the disk stops before anything is installed
   seedDatabase(f.home);
   f.seams.freeBytes = () => 200e6;
   f.seams.installRelease = async () => { throw new Error('must not install'); };
-  await assert.rejects(updateService({ home: f.home }, f.seams), /needs 0\.3 GB of free disk space and 0\.2 GB is free/);
+  await assert.rejects(updateService({ home: f.home }, f.seams), /needs about 0\.3 GB of free disk space and 0\.2 GB is free/);
   assert.equal(f.result().outcome, 'not_enough_disk_space');
-  assert.match(f.result().message, /Nothing was changed\. Free some space, then run the update again\./);
+  assert.match(f.result().message, /Nothing was changed\. Free some space, then try again\./);
   assert.deepEqual(f.calls, []);
   assert.equal(f.journal(), null);
   assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
