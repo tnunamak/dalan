@@ -973,5 +973,8 @@
   "node --test src/dry-run-truth.test.mjs",
   "node --test src/cli-explicit-refusals.test.mjs",
   "node --test scripts/failure-type-predecessor-test.mjs",
-  "node --test scripts/submission-policy-root-keys.test.mjs"
+  "node --test scripts/submission-policy-root-keys.test.mjs",
+  "node --test scripts/maintenance-publish-workflow.test.mjs",
+  "node --test scripts/w4-clock-self-recovery.test.mjs",
+  "node --test scripts/w5-worker-stranger-status-test.mjs"
 ]

@@ -29,7 +29,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # the release gate checks the tag is on main
+          fetch-depth: 0 # the release gate checks main or maintenance ancestry
+      - name: Fetch the maintenance release branch
+        if: github.ref_type == 'tag'
+        run: |
+          if git ls-remote --exit-code --heads origin refs/heads/maint/0.9.x >/dev/null; then
+            git fetch --no-tags origin '+refs/heads/maint/0.9.x:refs/remotes/origin/maint/0.9.x'
+          else
+            status=$?
+            [ "$status" -eq 2 ] || exit "$status"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -49,13 +58,19 @@ jobs:
       # commit, from main or from the tag push. A main run skipped for a newer merge
       # ends cancelled and is ignored; the tag push always starts its own run. Wait
       # while a run is still going; a failed run stops the release.
-      - name: Tagged commit passed Tests on main
+      - name: Tagged commit is eligible and passed Tests
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "Tag $GITHUB_REF_NAME is not on main." >&2; exit 1; }
-          node scripts/check-release-keeps-main.mjs origin/main "$GITHUB_SHA"
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            node scripts/check-release-keeps-main.mjs origin/main "$GITHUB_SHA"
+          elif git merge-base --is-ancestor "$GITHUB_SHA" origin/maint/0.9.x; then
+            echo "Tag $GITHUB_REF_NAME is on the schema-90 maintenance line."
+          else
+            echo "Tag $GITHUB_REF_NAME is not on main or maint/0.9.x." >&2
+            exit 1
+          fi
           for i in $(seq 1 90); do
             conclusion=$(gh run list -R "$GITHUB_REPOSITORY" --workflow test.yml --commit "$GITHUB_SHA" --event push --json status,conclusion \
               --jq 'map(select(.status=="completed" and .conclusion!="cancelled")) | (map(select(.conclusion=="success")) | length > 0) as $ok | if $ok then "success" elif length > 0 then .[0].conclusion else "" end')
@@ -65,7 +80,7 @@ jobs:
           done
           echo "No completed Tests run on $GITHUB_SHA after 45 minutes; no release." >&2
           exit 1
-      - run: node --test scripts/release-keeps-main-test.mjs
+      - run: node --test scripts/release-keeps-main-test.mjs scripts/maintenance-publish-workflow.test.mjs
       - run: npm ci
       # `npm run test:fast` is the whole 388-segment suite (over an hour), which
       # CONTRIBUTING.md runs locally before every merge. A tag marks a merged
@@ -79,6 +94,12 @@ jobs:
       - run: node scripts/check-release-crosswalk.mjs
       # v3 route records: release notes may not call a client route supported or qualified without its live receipts.
       - run: node scripts/check-release-route-claims.mjs
+      # Publishing always moves npm latest, which installed updaters read: never move it backwards.
+      - name: Release is newer than npm latest
+        if: github.ref_type == 'tag'
+        run: |
+          latest="$(npm view @tnunamak/dalan dist-tags.latest)"
+          node scripts/check-release-newer-than-latest.mjs "$(node -p "require('./package.json').version")" "$latest"
       - name: Publish
         if: github.ref_type == 'tag'
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public --tag latest

@@ -5,7 +5,7 @@ on:
   merge_group:
     types: [checks_requested]
   push:
-    branches: [main, v3-all]
+    branches: [main, v3-all, maint/0.9.x]
     tags: ['v*']
   workflow_dispatch:
 

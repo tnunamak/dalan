@@ -1,0 +1,226 @@
+{
+  "version": "0.9.95",
+  "items": [
+    {
+      "id": "P1",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "P2",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "P3",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "P4",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "P5",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "P6",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "P7",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "P8",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T1",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T2",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T3",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T4",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T5",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T6",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T7",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T8",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T9",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T10",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T11",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T12",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T13",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T14",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T15",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T16",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "T17",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-A",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-B",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-C",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-D",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-E",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-F",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-G",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-H",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    },
+    {
+      "id": "Rv3-I",
+      "status": "not_observed",
+      "evidence": "",
+      "issuer": null
+    }
+  ],
+  "reviewer_verdict": {
+    "reviewer": "independent Muse gates of every 0.9.95 change, each 0 P1 at its head",
+    "review_id": "rvgm95-maint-0992-line, -2, -3, -4 (code) and rvgm95-maint-publish-workflow-2 (release workflow), plus final-head review of this evidence commit",
+    "head_sha": "416a6b4955a35f6866ecc4c238658793b0646cf1",
+    "p1_count": 0
+  },
+  "serving_identity": {
+    "version": "0.9.95",
+    "release_id": "v0.9.95",
+    "commit": "416a6b4955a35f6866ecc4c238658793b0646cf1"
+  },
+  "rollback_proof": {
+    "status": "not_observed",
+    "evidence": "",
+    "issuer": null
+  },
+  "unresolved_routes": []
+}

@@ -11,11 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { PRE_UPGRADE_SUFFIX, discardScratch, stampOf } from './pre-migration-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
-import { checkRestore, checkAdmissionSnapshot, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
+import { checkAdmissionSnapshot, checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
-import { RECOVERY_CONFIG_MANIFEST_VERSION, legacyRecoveryConfigGeneration, recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
+import { RECOVERY_CONFIG_MANIFEST_VERSION, legacyRecoveryConfigGeneration, recoveryConfigProof, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
 
 const MANUAL_SUFFIX = /\.(?:update-)?backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -104,10 +104,12 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     throw fail('owner_key_required', `owner_key_required: ${detail} A backup is encrypted to the owner's storage key, so Dalan will not make one without it, and will not fall back to a plain copy. Restore bridge.db.secrets/storage.key from your key backup (see docs/operations.md#backups), then try again. Nothing was written.`);
   }
   const scratch = path.join(scratchDirectory??dir, `.${base}.backup-sealing-${process.pid}-${now}`);
-  let info, state, issuer, config_generation, scratchMade = false;
+  let info, state, issuer, config_generation, token_store_binding, scratchMade = false;
   try {
+    // A named refusal from the configuration or token-store proof keeps its own code.
+    const proof=recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir});
+    config_generation=proof?.generation??null; token_store_binding=proof?.token_store;
     try {
-      config_generation=recoveryConfigGeneration(configRoot,key);
       // SQLite accepts an empty target file, so the scratch copy never exists with wider permissions than 0600.
       fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
       scratchMade = true;
@@ -119,8 +121,8 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
-    if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
-    try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    if((recoveryConfigProof(configRoot,key,{scratchDirectory:scratchDirectory??dir})?.generation??null)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
+    try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, ...(token_store_binding?{token_store_binding}:{}), schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // The snapshot writer owns its temporary name; the destination could
       // predate this attempt or have landed with unconfirmed publication.
@@ -265,11 +267,17 @@ function stageCopy(file, dbFile, scratchDirectory = null) {
 
 const liveState = dbFile => { try { return historyState(dbFile); } catch { return null; } };
 
-function checkStagedConfig(stage, dbFile, configRoot, timeout) {
+// `rawTokenStore` keeps the historical reading of the login-token database for backups of manifest version 2 and 3: those were bound to
+// file bytes and times, so reading the live file through SQLite (which may create -wal and -shm files beside it) would make them fail
+// the very next comparison. Only version 4 is bound by the token store's own mark and is read through a snapshot.
+function checkStagedConfig(stage, dbFile, configRoot, timeout, { rawTokenStore = false } = {}) {
   try {
     const keyFile = `${path.join(fs.realpathSync(path.dirname(dbFile)),path.basename(dbFile))}.secrets/storage.key`;
     if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
-    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8', timeout });
+    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', ...(rawTokenStore?['--raw-token-store']:[]), stage.stageDir, configRoot], {
+      encoding: 'utf8', timeout, env: { ...process.env, TMPDIR: stage.stageDir },
+    });
+    if(check.error?.code==='ETIMEDOUT')throw fail('restore_check_timeout','The staged configuration check reached its time limit. Nothing was changed.');
     const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout)?.trim() ?? '';
     if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
     return output;
@@ -280,8 +288,9 @@ function checkStagedConfig(stage, dbFile, configRoot, timeout) {
 // A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
-export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, verifyAdmissionSnapshot = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), scratchDirectory = null, managedHome } = {}) {
-  if(verifyAdmissionSnapshot&&(apply||archive||!configRoot))throw fail('restore_config_unverified','Admission proof is a read-only preview for the exact owner configuration.');
+export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, verifyAdmissionSnapshot = false, verifyStagedTimeoutMs = 30_000, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), scratchDirectory = null, managedHome } = {}) {
+  if(verifyAdmissionSnapshot&&(apply||archive||!configRoot))
+    throw fail('admission_snapshot_unverified','Recovery-point verification is read-only and requires current owner configuration.');
   if(!archive)assertManagedRestoreCoverage(dbFile,{managedHome});
   if(apply&&!archive)assertBridgeDatabaseOpen(dbFile,{managedHome});
   const file = path.resolve(source);
@@ -325,33 +334,50 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
         return;
       }
       if(!configRoot)return;
-      if(header?.config_manifest_version!==RECOVERY_CONFIG_MANIFEST_VERSION||!header.config_generation
-        ||header.issuer_generation!==issuerGeneration(configRoot)
-        ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)))!==header.config_generation)
-        throw fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
-      return verifyRecoveryArtifacts(stage.staged,dbFile,{admissionAt:verifyAdmissionSnapshot?now:null});
+      const version=header?.config_manifest_version, unproved=()=>fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
+      if((version!==3&&version!==4)||!header.config_generation||header.issuer_generation!==issuerGeneration(configRoot))throw unproved();
+      // Version 4 binds the login-token database by its own mark, read through SQLite; version 3 keeps its file-bytes rule.
+      const proof=recoveryConfigProof(configRoot,snapshotKey(readOwnerKey(dbFile)),{version,scratchDirectory:stage.stageDir});
+      if(proof?.generation!==header.config_generation) {
+        const then=header.token_store_binding;
+        if(version===4&&proof&&typeof then==='string'&&proof.token_store!==then)
+          throw fail(proof.token_store==='absent'?'token_store_missing':'token_store_changed','The login-token database is not the one this backup was made with. The current Store was not changed. This copy is archive-only.');
+        throw unproved();
+      }
+      verifyRecoveryArtifacts(stage.staged,dbFile,{maintenance:true});
     };
-    const verdict = live => { try { assertConfig(); const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
     if(verifyAdmissionSnapshot) {
-      let seen;
       try {
-        if(header?.kind!=='backup') throw fail('restore_unreadable','Admission requires a sealed backup.');
-        assertConfig();
-        const witness=checkAdmissionSnapshot({witnessRoot:root,homeId,candidate,issuer,live:liveState(dbFile),now,createdAt:header.created_at});
-        checkStagedConfig(stage,dbFile,configRoot);
-        const abandoned=assertConfig();
-        seen={ok:true,generation:witness.witness_generation,at:witness.at,
-          ...(abandoned?.count?{abandoned_uploads:abandoned}:{})};
+        if(header?.kind!=='backup'||!Number.isSafeInteger(verifyStagedTimeoutMs)||verifyStagedTimeoutMs>180_000)
+          throw fail('admission_snapshot_unverified','Require a sealed backup and a bounded verification window.');
+        // A used-up budget is a timeout, not an unverifiable backup.
+        if(verifyStagedTimeoutMs<=0)throw fail('restore_check_timeout','No time budget remains for the staged configuration check. Nothing was changed.');
+        const certify=()=>{
+          assertConfig();
+          return checkAdmissionSnapshot({witnessRoot:root,homeId,candidate,issuer,live:liveState(dbFile),
+            now,createdAt:header.created_at});
+        };
+        certify();
+        checkStagedConfig(stage,dbFile,configRoot,verifyStagedTimeoutMs,{rawTokenStore:header.config_manifest_version!==4});
+        const record=certify();
+        plan.witness={ok:true,generation:record.witness_generation,at:record.at};
+        plan.recovery_point_only=true;
       } catch(error) {
         if(!error.code)throw error;
-        seen={ok:false,code:error.code,message:error.message};
+        plan.witness={ok:false,code:error.code,message:error.message};
       }
-      return {...plan,witness:seen};
+      return plan;
     }
+    const verdict = live => { try { assertConfig(); const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
     if (!apply) {
       let seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
       if(verifyStaged&&seen.ok&&configRoot) {
-        try { checkStagedConfig(stage,dbFile,configRoot,30_000); seen=verdict(liveState(dbFile)); }
+        try {
+          if(!Number.isSafeInteger(verifyStagedTimeoutMs)||verifyStagedTimeoutMs<=0||verifyStagedTimeoutMs>180_000)
+            throw fail('restore_check_timeout','No time budget remains for the staged configuration check. Nothing was changed.');
+          checkStagedConfig(stage,dbFile,configRoot,verifyStagedTimeoutMs,{rawTokenStore:header?.config_manifest_version!==4});
+          seen=verdict(liveState(dbFile));
+        }
         catch(error) { seen={ok:false,code:error.code??'restore_check_failed',message:error.message}; }
       }
       plan.witness = { ok: seen.ok, ...(seen.ok ? { generation: seen.generation, at: seen.at } : { code: seen.code, message: seen.message }) };
@@ -371,7 +397,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
       try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
       catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
       if (configRoot) {
-        const output = checkStagedConfig(stage, dbFile, configRoot);
+        const output = checkStagedConfig(stage, dbFile, configRoot, undefined, { rawTokenStore: header?.config_manifest_version !== 4 });
         // Embed the check report with this restore's qualification, not the standalone check's
         // archive-only label: the witness verdict above is what qualifies the restored home.
         let reportOutput = output;

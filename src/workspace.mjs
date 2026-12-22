@@ -43,6 +43,7 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { WorkspaceReclaimer, registerWorkspaceDirectory } from './workspace-reclaim.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
 import { completeDeletedCandidates as completeCandidateRecords, observeArtifactCleanup, pendingArtifactDeletion, retireAgedArtifactStage, retireArtifactGeneration } from './job-delete.mjs';
+import { EXPIRED_ARTIFACT_CONDITION } from './artifact-expiry.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
@@ -1630,11 +1631,7 @@ export class Workspace {
         coalesce(o.principal,c.subject) staging_principal
       FROM artifacts x LEFT JOIN workspace_upload_stage_owners o ON o.artifact_id=x.id
       LEFT JOIN claims c ON c.request_id=x.request_id AND c.claim_id=x.claim_id
-      WHERE x.id=? AND x.retention_until IS NOT NULL AND x.retention_until<=?
-      AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims held USING(request_id)
-        WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')
-      AND NOT EXISTS(SELECT 1 FROM w2_return_terminal t WHERE t.artifact_id=x.id AND t.expires_ms>?)
-      AND NOT EXISTS(SELECT 1 FROM job_input_bindings h WHERE h.input_id=x.id AND h.hold_until_ms>?)`);
+      WHERE x.id=? AND ${EXPIRED_ARTIFACT_CONDITION}`); // the backup check excuses a missing file by this same condition (artifact-expiry.mjs)
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(this.store.stamp()).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
     const tombstoned=pendingArtifactDeletion(db);

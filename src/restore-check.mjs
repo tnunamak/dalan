@@ -8,6 +8,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SubscriptionCodec } from './subscription-storage.mjs';
 import { openAsValue } from './as-store.mjs';
+import { snapshotSqlite } from './as-snapshot.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME } from './lost-keys.mjs';
 
@@ -16,14 +17,20 @@ const scratchDirs = new Set();
 const removeScratch = () => { for (const dir of scratchDirs) fs.rmSync(dir, { recursive: true, force: true }); scratchDirs.clear(); };
 const fail = message => { removeScratch(); process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
 // `--live-config` says CONFIG_ROOT is the owner's own config folder of a service that has been stopped, not a detached copy. A service stopped with a
-// signal leaves `-wal` and `-shm` beside its own stores; those are that store's normal state, so they are validated against the store and checked from a private copy, never opened in place. A `-journal`
+// signal leaves `-wal` and `-shm` beside its own stores; those are that store's normal state, so the login-token database is read only through SQLite into a private copy (as-snapshot.mjs) and never written, and the other stores are validated against their own file and checked from a private copy. A `-journal`
 // is an unfinished write and still is.
 // The flag is only a flag before the positionals, and only once: a path or request id literally named `--live-config` later is data, not eaten.
 const args = process.argv.slice(2);
-let liveConfig = false;
-if (args[0] === '--live-config') { liveConfig = true; args.shift(); if (args[0] === '--live-config') fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]'); }
+let liveConfig = false, rawTokenStore = false;
+// `--raw-token-store` (with `--live-config`) keeps the historical read of the login-token database for backups of manifest version 2 and 3, which are bound to its file bytes.
+const USAGE = 'usage: restore-check.mjs [--live-config [--raw-token-store]] DATA_ROOT CONFIG_ROOT [REQUEST_ID]';
+if (args[0] === '--live-config') {
+  liveConfig = true; args.shift();
+  if (args[0] === '--raw-token-store') { rawTokenStore = true; args.shift(); }
+  if (args[0] === '--live-config' || args[0] === '--raw-token-store') fail(USAGE);
+}
 const [dataRoot, configRoot, requestId, extra] = args;
-if (!dataRoot || !configRoot || extra !== undefined || (requestId?.startsWith('-') && requestId !== '--live-config')) fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
+if (!dataRoot || !configRoot || extra !== undefined || (requestId?.startsWith('-') && requestId !== '--live-config')) fail(USAGE);
 // The sidecar relaxation keys on the config root; if both roots are one folder it would relax the staged candidate too.
 if (liveConfig) {
   const canon = r => { try { return fs.realpathSync(r); } catch { return path.resolve(r); } };
@@ -126,6 +133,16 @@ function openConfigStore(file, basename) {
   if (!fs.existsSync(file)) {
     if (walStat || shmStat) fail(`archive-sqlite-sidecar: orphan ${basename}${walStat ? '-wal' : '-shm'} with no ${basename} store; refusing`);
     return null;
+  }
+  // The login-token database of a live settings folder is rewritten by the running service, so a raw read can mix two states. SQLite's
+  // own reader gives a private consistent copy, and only that copy is opened here. Archives and copied folders keep the raw path below.
+  if (liveConfig && !rawTokenStore && basename === 'as.sqlite') {
+    try {
+      const snapshot = snapshotSqlite(file, { scratchDirectory: os.tmpdir() });
+      scratchDirs.add(path.dirname(snapshot.path));
+      const cleanup = () => { snapshot.cleanup(); scratchDirs.delete(path.dirname(snapshot.path)); };
+      try { return { db: new DatabaseSync(snapshot.path, { readOnly: true }), cleanup }; } catch (error) { cleanup(); throw error; }
+    } catch (error) { fail(`${error.code ?? 'token_store_unreadable'}: ${error.message}`); }
   }
   const walSize = walStat?.size ?? 0;
   // A -shm beside an empty or missing -wal is what a cleanly closed WAL store leaves behind (the index is rebuilt on open and holds no committed data), so it is accepted; only a non-empty -wal carries data to validate.

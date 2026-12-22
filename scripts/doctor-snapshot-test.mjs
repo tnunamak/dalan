@@ -409,7 +409,15 @@ test('M-070/M-096/M-252/M-327: clock, expired grants, a wrong-mode restore marke
   assert.deepEqual([clock.layer,clock.status,clock.reason,clock.actor,clock.detail],['home_platform_service','blocked','clock_unverified','owner','wall_below_high_water']);
   assert.match(clock.remedy,/host clock/);
   assert.match(clock.remedy,/pairing/);
+  assert.match(clock.remedy,/correct the host clock.*dalan settlement attest-clock/);
   assert.equal(broken.first_blocking,'home_platform_service');
+  // A stop that ends by itself never tells the owner to correct a clock that is right.
+  for(const reason of ['boot_changed','wall_ahead_elapsed','elapsed_uncertainty_exceeded','anchor_missing','suspend_explained']) {
+    const [row]=find(run({clock:{status:'unverified',reason}}),'clock');
+    assert.match(row.remedy,/ends by itself after about a minute.*Wait/,reason);
+    assert.doesNotMatch(row.remedy,/correct the host clock/,reason);
+  }
+  assert.doesNotMatch(find(run({clock:{status:'unverified',reason:'clock_sample_unreadable'}}),'clock')[0].remedy,/attest-clock/,'the command cannot help here');
   assert.deepEqual(find(run({clock:{status:'draining',reason:'overdue_draining'}}),'clock').map(r=>[r.status,r.reason]),[['blocked','clock_draining']]);
   for(const bad of [undefined,null,{status:'fine'},{status:'unverified',reason:'<b>not-for-doctor'}]) {
     const [row]=find(run({clock:bad}),'clock');
