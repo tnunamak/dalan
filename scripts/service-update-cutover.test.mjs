@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateService, serviceStatus, goBackService, recoverService, prune as pruneReleases } from '../src/service-update.mjs';
+import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import './requester-plugin-refresh-test.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -504,6 +505,7 @@ test('a go-back killed at any point is finished by the next service start or by 
     'settings back, data not': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.config.restore-'))stop();};`,
     'data moved aside': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.local.previous-'))stop();};`,
     'data back': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.local.restore-'))stop();};`,
+    'finished record written': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.endsWith('update-transaction.json')&&JSON.parse(fs.readFileSync(to)).phase==='committed')stop();};`,
     'older release selected': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.current-'))stop();};`,
   };
   for (const [at, patch] of Object.entries(points)) for (const finish of ['service start', 'command']) {
@@ -518,6 +520,12 @@ test('a go-back killed at any point is finished by the next service start or by 
     assert.equal(f.journal().owner_go_back, true, label);
     // Only the newer release is sure to know this journal, so it stays selected until everything else is back.
     assert.equal(fs.realpathSync(path.join(f.home, 'current')) === f.oldRepo, at === 'older release selected', label);
+    assert.equal(updateWindowOpen(f.home, { onAbandoned: () => {} }), true, `${label}: nothing is served before it is finished`);
+    // An older release knows only the plain record of a finished update in the usual place, and removes it.
+    if (at === 'older release selected') {
+      const { phase, snapshot, backup_migration: migration } = f.journal();
+      assert.deepEqual([phase, snapshot, migration], ['committed', path.join(f.home, 'update-backup', 'snapshot'), undefined], label);
+    }
     if (finish === 'command') assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back', label);
     else assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered', label);
     f.isBack(label);

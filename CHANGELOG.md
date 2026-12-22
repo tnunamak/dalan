@@ -14,7 +14,7 @@ This maintenance build stays on database schema 90. It prepares the update to th
 ### Changes
 
 - **Updates that change the data format.** The daily run never makes such an update by itself. It tells you, and you run `dalan service update --yes`. Dalan stops the service, saves a full copy of your settings and data, compares it with the originals, and only then switches. It keeps that copy afterwards. The result and `dalan service status` show where it is and how large it is.
-- **Going back.** `dalan service go-back` puts back the older release with your settings and data from before such an update. The jobs and results that came after it are lost, so it asks for `--yes`. If the computer stops part way, the next start of the service finishes it. Until it is finished, the bridge serves nothing.
+- **Going back.** `dalan service go-back` puts back the older release with your settings and data from before such an update. The jobs and results that came after it are lost, so it asks for `--yes`. If the computer stops part way, the next start of the service finishes it, and the bridge serves nothing until then.
 - **Free disk space.** An update that does not fit on the disk stops before it changes anything and says how much space it needs. This is an estimate: about twice the size of your settings and data, because going back needs the same space again.
 - **Interrupted backup check.** If Dalan stops before a backup finishes, the next check removes its own incomplete file. Before, every later check refused until you deleted that file by hand.
 - **Newest backup.** A new backup that fails its check is no longer deleted while it is the newest one on record.

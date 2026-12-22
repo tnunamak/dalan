@@ -389,7 +389,7 @@ function readJournal(home) {
       !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed', 'forward_retaining'].includes(tx.phase)) fail('invalid interrupted update transaction');
   if (tx.unitFile !== (oldReceipt.unit && oldReceipt.platform !== 'darwin' ? unitPath(oldReceipt, home) : null) || !tx.oldCatalogs || typeof tx.oldCatalogs !== 'object') fail('update transaction control data is invalid');
   const snapshotAt = path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot));
-  if (tx.owner_go_back === true ? tx.phase !== 'switched' || !keptUpdates(home).some(kept => path.join(kept, 'update-backup', 'snapshot') === snapshotAt)
+  if (tx.owner_go_back === true && tx.phase !== 'committed' ? tx.phase !== 'switched' || !keptUpdates(home).some(kept => path.join(kept, 'update-backup', 'snapshot') === snapshotAt)
     : snapshotAt !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
   if(tx.phase==='forward_retaining'&&(!KEPT_FORWARD.has(tx.forward_refusal)||typeof tx.candidate!=='string'||
       typeof tx.fence_release!=='string'||!tx.fence_release))throw restoreRecoveryRequired();
@@ -580,7 +580,7 @@ function finishForwardRetention(home,tx,refusal,state='') {
 const syncDir = dir => { const fd = fs.openSync(dir, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } };
 // Make a rename in `dir` last through a power cut, with every folder up to the home that may have been made for it.
 function syncUpTo(home, dir) {
-  for (let at = canonicalPath(dir); at.startsWith(home + path.sep); at = path.dirname(at)) syncDir(at);
+  for (let at = canonicalPath(dir); at.startsWith(home + path.sep); at = path.dirname(at)) if (fs.existsSync(at)) syncDir(at);
   syncDir(home);
 }
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
@@ -593,7 +593,7 @@ function restoreFiles(home, tx) {
   for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item));
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
-  // A go-back selects the older release last: until then the newer one, which knows this journal, finishes a go-back that was cut off.
+  // A go-back selects the older release last (finishGoBack): until then the newer one, which knows this journal, finishes a go-back that was cut off.
   if (!tx.owner_go_back) select(home, tx.oldRepo);
   try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
   catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
@@ -603,14 +603,24 @@ function restoreFiles(home, tx) {
   // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
   // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
   const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
-  if (keep && !leftover) { fs.renameSync(witness, parked); syncDir(path.dirname(parked)); syncUpTo(home, path.dirname(witness)); }
+  if (keep) { // synced also when an earlier run parked it: that run may have stopped before its own sync
+    if (!leftover) fs.renameSync(witness, parked);
+    syncDir(path.dirname(parked)); syncUpTo(home, path.dirname(witness));
+  }
   try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
   finally {
     if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); syncUpTo(home, path.dirname(witness)); syncDir(path.dirname(parked)); }
   }
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
-  if (tx.owner_go_back) select(home, tx.oldRepo);
   syncDir(home); // the journal goes next; the selected release must be on disk before it
+}
+// Everything is back; what is left is to select the older release and drop the journal. An older release may not know the journal of a go-back, but
+// every one knows a committed update and only removes its record. So the journal becomes that first: before the selection the newer release
+// finishes it here, after it the older release finishes it in its own way.
+function finishGoBack(home, tx) {
+  if (tx.phase !== 'committed') atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, phase: 'committed', snapshot: path.join(home, 'update-backup', 'snapshot') }));
+  select(home, tx.oldRepo);
+  syncDir(home);
 }
 function discardJournal(home, tx) {
   if (tx.owner_go_back) { // the kept copy stays; only the attempt marker of an automatic retry can be here
@@ -647,6 +657,7 @@ function restoreFromJournal(home, tx) {
     return {forward:finishForwardRetention(home,tx,refusal)};
   }
   if (tx.phase === 'committed') {
+    if(tx.owner_go_back)finishGoBack(home,tx);
     if(Object.hasOwn(tx,'backup_migration')) {
       const kept=archiveCommittedUpdateFallback(home);
       return kept?'Retention was not confirmed; transaction fallback kept at '+kept:null;
@@ -661,6 +672,7 @@ function restoreFromJournal(home, tx) {
     const refusal = rollbackRefusal(home, tx);
     if (refusal) return { forward: keepForward(home, tx, refusal, 'The service starts on the release selected now.') };
     restoreFiles(home, tx);
+    if (tx.owner_go_back) finishGoBack(home, tx);
   }
   discardJournal(home, tx);
 }
@@ -1361,7 +1373,7 @@ export async function goBackService({ home, yes = false }, seams = {}) {
     await control(tx.oldReceipt, 'daemon-reload'); await control(tx.oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...tx.oldReceipt, repo: tx.oldRepo }, seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS);
     if (live.version !== tx.oldVersion) fail(`the running service answers as ${live.version}, not ${tx.oldVersion}`);
-    const kept = path.dirname(path.dirname(tx.snapshot));
+    const kept = keptUpdates(home).filter(dir => formatChanged(keptJournal(dir))).at(-1);
     result = { outcome: 'went_back', version: tx.oldVersion, kept, message: `Release ${tx.oldVersion} runs again with your settings and data from before the update. The saved copy is still in ${kept}; delete that folder when you no longer need it.` };
     return result;
   } catch (error) {
