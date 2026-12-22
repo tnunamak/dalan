@@ -24,7 +24,7 @@ function world(t,{quiet=[]}={}) {
   cpSync(blankRoot,root,{recursive:true});
   const store=new Store(join(root,'state.db'),{now:()=>now});
   t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
-  const threads=new Map(), t3={down:false,loseAnswer:false,shows:true,beforeSend:null,sends:0,queues:false};
+  const threads=new Map(), t3={down:false,loseAnswer:false,shows:true,beforeSend:null,sends:0,queues:false,refuse:false}, refused=new Set();
   const thread=(id,state='idle',account='account-one')=>threads.set(id,{state,account,messages:[]}).get(id);
   thread(A); thread(B);
   const visit=async(id,work)=>{
@@ -34,7 +34,8 @@ function world(t,{quiet=[]}={}) {
       turn:m=>turn(seen,m),
       send:async({allowed,...message})=>{
         await t3.beforeSend?.(message); if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
-        t3.sends++; const started=row.state!=='running'||t3.queues;
+        t3.sends++; if(t3.refuse||refused.has(message.commandId)) { const refusedBefore=refused.has(message.commandId); refused.add(message.commandId); throw Object.assign(new Error('T3 rejected message dispatch'),{refusedBefore}); }
+        const started=row.state!=='running'||t3.queues;
         if(!row.messages.some(x=>x.messageId===message.messageId)) row.messages.push({...message,started});
         if(t3.loseAnswer) throw new Error('T3 closed before dispatch response');
         return turn(row.messages,message.messageId);
@@ -218,7 +219,8 @@ test('a start whose moment stays unknown counts a little longer than a day, and 
   done(w); await w.look(RULES.windowMs+RULES.startSlackMs-60_000); assert.equal(w.t3.sends,1,'T3 may have started it later than Dalan stored it'); await w.look(2*RULES.recheckMaxMs); assert.equal(w.t3.sends,2);
   const x=world(t); x.restart({rules:{...RULES,startsPerThread:1,keptForQuestions:0}}); x.part.on(); x.at(1); done(x); x.t3.beforeSend=()=>{throw new Error('lost');}; await x.look(RULES.graceMs); x.t3.beforeSend=null;
   x.store.db.prepare("INSERT INTO thread_messages VALUES('earlier',?,'x',?,'delivered',1,?,?)").run(A,x.store.nowMs(),x.store.nowMs(),x.store.nowMs());
-  await x.look(HOUR); assert.equal(x.t3.sends,0); assert.deepEqual(x.part.status().waiting,[{thread:A,reason:'limit'}]); await x.look(RULES.windowMs); assert.deepEqual(x.part.status().waiting,[]);
+  await x.look(HOUR); assert.equal(x.t3.sends,0); assert.deepEqual(x.part.status().waiting,[{thread:A,reason:'limit'}]);
+  x.part.off(); assert.deepEqual(x.part.status().waiting,[],'nothing waits while the switch is off'); x.part.on(); await x.look(RULES.windowMs); assert.deepEqual(x.part.status().waiting,[]);
 });
 
 test('results sent again do not use the starts kept for questions',async t=>{
@@ -237,6 +239,27 @@ test('a job does not get the thread of an earlier send of its ID that was refuse
   const w=world(t); w.part.on(); w.at(1); w.part.record('fixture_job_0001',B); assert.equal(w.finish(w.submit(null)),'fixture_job_0001');
   await w.look(HOUR); assert.equal(w.t3.sends,0); assert.equal(w.part.threadOf('fixture_job_0001'),null);
   w.part.record('fixture_job_0002',A); await w.look(RULES.maxAgeMs+1); w.finish(w.submit()); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1,'refused, and sent again days later');
+});
+
+test('T3 starts a turn for a message that joined one too late: it was counted all the time',async t=>{
+  const w=world(t), count=()=>w.part.status().last_24h.started; w.part.on(); w.at(1); done(w); const row=w.threads.get(A); row.state='running'; w.t3.shows=false;
+  await w.look(RULES.graceMs); await w.look(HOUR); assert.equal(count(),1); row.state='idle'; row.messages[0].started=true; w.t3.shows=true; await w.look(HOUR); assert.deepEqual([count(),w.t3.sends],[1,1]);
+  const at=Date.parse('2026-01-05T12:00:00Z'), record=completedAt=>({runs:[{id:'r1',ordinal:1,userMessageId:'other',completedAt}],messages:[{id:'m',runId:'r1'}]});
+  assert.deepEqual([null,at-9*MIN,at-10*MIN].map(end=>turnOf(record(end===null?null:new Date(end).toISOString()),'m',at)),[null,null,'joined']);
+});
+
+test('a message that T3 refused for good is replaced by a new one, and does not count',async t=>{
+  const w=world(t); w.part.on({questions:true}); w.at(1); const id=w.submit(), claim=w.claim(id); w.store.askQuestion(id,claim,'q1','Which?',subject); w.t3.refuse=true;
+  await w.look(RULES.graceMs); assert.equal(w.t3.sends,1); w.t3.refuse=false; await w.look(RULES.lookAgainMs); assert.equal(w.t3.sends,2,'asked once more, and T3 repeats its refusal');
+  assert.deepEqual([w.part.status().waiting,w.part.status().last_24h.started],[[{thread:A,reason:'refused'}],0]);
+  const result=done(w); await w.look(RULES.spacingMs-1); assert.equal(w.t3.sends,2); await w.look(1); assert.equal(w.texts(A).length,1); assert.match(w.texts(A)[0],/has a question/); assert.match(w.texts(A)[0],new RegExp(result)); assert.deepEqual(w.part.status().waiting,[]);
+  const x=world(t); x.part.on(); x.at(1); const only=done(x); x.t3.refuse=true; await x.look(RULES.graceMs); await x.look(1); x.t3.refuse=false; await x.look(RULES.lookAgainMs); await x.look(RULES.spacingMs);
+  assert.equal(x.texts(A).length,1,'a result too'); assert.match(x.texts(A)[0],new RegExp(only));
+});
+
+test('the ten minutes between two messages run from the last send',async t=>{
+  const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{ throw new Error('lost'); }; await w.look(RULES.graceMs); w.t3.beforeSend=null;
+  await w.look(20*MIN); assert.equal(w.texts(A).length,1); done(w); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1,'the first one arrived two minutes ago'); await w.look(RULES.spacingMs-RULES.graceMs); assert.equal(w.texts(A).length,2);
 });
 
 test('a message counts as a start until T3 shows that it joined a turn, and T3 never gets it twice when it said yes',async t=>{
@@ -324,5 +347,6 @@ test('what a message would do in a thread now',()=>{
   assert.equal(threadView(null).state,'gone'); assert.equal(view([]),'open'); assert.equal(view([run('completed')]),'open'); assert.equal(view([run('failed')]),'open'); assert.equal(view([run('running')]),'open'); assert.equal(view([run('queued')]),'open'); assert.equal(view([run('running'),run('queued',2)]),'open');
   assert.equal(view([run('completed',1),run('interrupted',2)]),'held'); assert.equal(view([run('interrupted',1),run('completed',2)]),'open'); assert.equal(view([run('a status from the future')]),'held');
   const waits=held=>({...run('queued',2),queueHeld:held}); assert.equal(view([run('interrupted'),waits(true)]),'held','stopped while messages waited'); assert.equal(view([run('running'),waits(false)]),'open');
+  const removed={...run('cancelled',2),startedAt:null}; assert.equal(view([run('completed'),removed]),'open','the person removed a waiting message'); assert.equal(view([run('interrupted'),removed]),'held'); assert.equal(view([run('completed'),{...removed,startedAt:'2026-01-01T00:00:00Z'}]),'held');
   for(const field of ['deletedAt','archivedAt','settledAt']) assert.equal(view([run('completed')],{[field]:'2026-01-01T00:00:00Z'}),'gone');
 });

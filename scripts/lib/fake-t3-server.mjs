@@ -1,6 +1,7 @@
 // A T3 server as far as Dalan uses one: the version route, a thread's full and bounded view, the list of threads, the WebSocket ticket and one
 // orchestration.dispatchCommand per socket, with a matching `t3` command that issues and revokes a session. A dispatched message
-// joins its thread once per message ID, as in T3. A test changes a thread through `threads` and can lose an answer with `loseAnswer`.
+// joins its thread once per message ID, as in T3, and starts a run when none is running. A test changes a thread through `threads`, can lose an
+// answer with `loseAnswer`, and can have messages refused with `refuse`: T3 keeps a refusal and repeats it for the same command.
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -12,11 +13,11 @@ const token = 'fixture-session-token', ticket = 'fixture-ws-ticket';
 
 export async function startFakeT3(root, threadIds) {
   const threads = new Map(threadIds.map(id => [id, { fields: {}, status: 'completed', messages: [{ id: 'm0', role: 'user', runId: `run:${id}:1`, text: 'start' }] }]));
-  const fake = { threads, dispatched: [], log: { bounded: 0, tickets: 0 }, loseAnswer: false };
+  const fake = { threads, dispatched: [], log: { bounded: 0, tickets: 0 }, loseAnswer: false, refuse: false }, refused = new Set();
   const sockets = new Set();
   const projection = id => { const t = threads.get(id); return { projection: {
     thread: { id, projectId: 'p1', title: 'T', providerInstanceId: 'fixture-account', archivedAt: null, deletedAt: null, settledAt: null, ...t.fields },
-    runs: [{ id: `run:${id}:1`, ordinal: 1, status: t.status }], messages: t.messages } }; };
+    runs: [{ id: `run:${id}:1`, ordinal: 1, status: t.status }, ...(t.runs ?? []).map(run => ({ ...run, status: t.status }))], messages: t.messages } }; };
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -48,12 +49,22 @@ export async function startFakeT3(root, threadIds) {
       const rpc = JSON.parse(payload.toString('utf8'));
       fake.dispatched.push({ tag: rpc.tag, command: rpc.payload });
       // The message joins the thread, so the bridge can find it on a later read.
-      const { threadId, messageId, text } = rpc.payload, messages = threads.get(threadId).messages;
-      if (!messages.some(m => m.id === messageId)) messages.push({ id: messageId, role: 'user', runId: `run:${threadId}:1`, text });
+      const { threadId, messageId, commandId, text } = rpc.payload, row = threads.get(threadId), before = refused.has(commandId);
+      if (fake.refuse || before) {
+        refused.add(commandId); const message = before ? `Command ${commandId} was previously rejected: refused` : 'Failed to dispatch orchestration V2 command';
+        return answer({ _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'OrchestrationV2DispatchCommandError', commandId, message } }] });
+      }
+      if (!row.messages.some(m => m.id === messageId)) {
+        if (row.status !== 'running') (row.runs ??= []).push({ id: `run:${messageId}`, ordinal: row.runs.length + 2, userMessageId: messageId });
+        row.messages.push({ id: messageId, role: 'user', runId: row.runs?.at(-1)?.id ?? `run:${threadId}:1`, text });
+      }
       if (fake.loseAnswer) return socket.destroy();
-      const body = Buffer.from(JSON.stringify({ _tag: 'Exit', requestId: rpc.id, exit: { _tag: 'Success', value: { sequence: fake.dispatched.length } } }));
-      const header = body.length < 126 ? Buffer.from([0x82, body.length]) : Buffer.from([0x82, 126, body.length >> 8, body.length & 0xff]);
-      socket.write(Buffer.concat([header, body]));
+      answer({ _tag: 'Success', value: { sequence: fake.dispatched.length } });
+      function answer(exit) {
+        const body = Buffer.from(JSON.stringify({ _tag: 'Exit', requestId: rpc.id, exit }));
+        const header = body.length < 126 ? Buffer.from([0x82, body.length]) : Buffer.from([0x82, 126, body.length >> 8, body.length & 0xff]);
+        socket.write(Buffer.concat([header, body]));
+      }
     });
   });
   server.listen(0, '127.0.0.1');

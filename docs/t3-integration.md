@@ -46,14 +46,14 @@ dalan wake threads status
 
 - **It is off until you turn it on, and an update leaves it as it was.** Each started turn uses the plan of the account that the thread runs on. Messages name only what became ready after you turned it on. When you turn it off and on again, what became ready before the second time stays in the inbox only.
 - **When.** A result that nobody read for 2 minutes. One message names everything that is ready for the thread, up to 20 jobs; the next one about results comes at least 10 minutes later. A question does not wait for that, and its message also names the results that are ready then.
-- **Limits.** 20 started turns per thread and 100 in all in 24 hours. The last 5 and 20 of them are for questions. A message that joined a running turn does not count. Until T3 shows that it joined one, it counts. When the limit is reached, a running thread gets no message either, because T3 can start a new turn for it.
+- **Limits.** Dalan sends at most 20 messages that can start a turn per thread, and 100 in all, in 24 hours. The last 5 and 20 of them are for questions. Each starts at most one turn. Dalan counts it when it sends it, so when T3 lets the message wait behind a running turn, its turn starts later than it was counted. A message that joined a running turn stops counting 10 minutes after that turn ended: until then T3 can still start a turn for it. That is also why a running thread gets no message when the limit is reached.
 - **Never start these.** `dalan wake threads never add account:ID` excludes every thread on one T3 account (its provider instance ID in T3), and `never add thread:ID` excludes one thread. Their results wait in the inbox. `never remove` ends it. The names are compared exactly. The command tells you when T3 lists no such thread or account (archived threads are not in its list), because an entry with a typing mistake excludes nothing.
-- **Stopped threads.** Dalan checks immediately before it sends, and a stopped, archived or settled thread gets nothing. After a stop with messages still waiting in the thread, it stays closed until you send them or remove them. A stop, or a move to an excluded account, in that last moment can still give one turn.
+- **Stopped threads.** Dalan checks immediately before it sends, and a stopped, archived or settled thread gets nothing. A stopped thread opens again when you write to it. A stop, or a move to an excluded account, in that last moment can still give one turn.
 - **Nothing is lost.** Each result stays in the inbox, also when a message could not be sent. When Dalan cannot find out whether a message arrived, it does not name those jobs again; `status` counts such messages as `unknown`. Results older than 3 days get no message.
 - **Which jobs.** Jobs sent with `dalan submit` or Dalan's agent tools from a program that T3 runs. Not jobs for `owner-digest` or `steward`, and not jobs sent with `--deliver none`.
 - **After you move a thread to another account** the agent there can read the results of the earlier one.
 
-`dalan wake threads status` shows the turns started in 24 hours, the threads that wait and why, and every started thread that has not read all of its message after 10 minutes.
+`dalan wake threads status` shows the turns started in 24 hours, the threads that wait and why (`refused`: T3 did not take a message, for example while it compacts the thread, and Dalan tries again in 10 minutes), and every started thread that has not read all of its message after 10 minutes.
 
 <a id="main-thread-guard"></a>
 

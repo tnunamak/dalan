@@ -2,7 +2,7 @@
 // An idle T3 thread that sent a job carries on when the result is ready, through the real server and commands and a fake T3:
 //   1. Off by default. After `dalan wake threads on` the thread gets one message that names every result it has not read.
 //   2. A new Dalan version leaves it on: the server starts again as another release, and the next result still arrives.
-//   3. T3's answer is lost: the thread shows the message once.
+//   3. T3's answer is lost: the thread shows the message once. T3 refuses a message: a new one names the result.
 //   4. The thread reads as itself after a change of account; a caller without the job's owner key is refused.
 //   5. An account the owner excluded gets nothing; a held follow-up is told; `--deliver none` is a no.
 import assert from 'node:assert/strict';
@@ -90,6 +90,11 @@ try {
   await waitFor(async () => { const db = new DatabaseSync(join(data, 'bridge.db'), { readOnly: true }); try { return db.prepare("SELECT count(*) n FROM thread_messages WHERE state<>'delivered'").get().n === 0; } finally { db.close(); } }, 'the lost answer settled');
   assert.equal(told(lost), 1); console.log('PASS a lost answer shows the message once');
 
+  t3.refuse = true; const from = t3.dispatched.length, no = await finish(await submit()), commands = () => t3.dispatched.slice(from).map(sent => sent.command.commandId);
+  await waitFor(() => new Set(commands()).size >= 2, 'a new message after T3 kept its refusal'); assert.equal(told(no), 0); assert.equal(commands()[0], commands()[1], 'the same message is asked about once more');
+  t3.refuse = false; await waitFor(() => told(no), 'the result that T3 refused at first'); assert.equal(told(no), 1); assert.equal((await dalan(['wake', 'threads', 'status'])).last_24h.unknown, 0);
+  console.log('PASS a refused message is replaced by a new one');
+
   await dalan(['get', lost], { as: { ...session(2), T3CODE_THREAD_ID: 'another-thread-0001' } }); assert.deepEqual(consumers(lost), []);
   await dalan(['get', lost], { as: session(2) }); assert.deepEqual(consumers(lost), [`session:claude:${session(1).CLAUDE_CODE_SESSION_ID}`]);
   const refused = await new Promise((done, fail) => http.get({ socketPath: adminSocketPath(data), path: `/get?id=${after}&reader=${encodeURIComponent(`t3:${thread}`)}` }, res => { let body = ''; res.on('data', b => body += b); res.on('end', () => done({ status: res.statusCode, body })); }).on('error', fail));
@@ -98,7 +103,7 @@ try {
 
   const prior = await submit(), held = await submit(session(1), '--after', prior, '--consumer-waits'), quiet = await submit(session(1), '--deliver', 'none', '--consumer-waits');
   const wrong = await dalan(['wake', 'threads', 'never', 'add', 'account:Fixture-Account']); assert.equal(wrong.ok, true); assert.match(wrong.warning, /T3 lists no thread on the account Fixture-Account/);
-  await dalan(['wake', 'threads', 'never', 'remove', 'account:Fixture-Account']);
+  assert.equal((await dalan(['wake', 'threads', 'never', 'remove', 'account:Fixture-Account'])).warning, undefined, 'a removed entry needs no warning');
   const right = await dalan(['wake', 'threads', 'never', 'add', 'account:fixture-account']); assert.deepEqual([right.in_t3, right.warning], [true, undefined]); await finish(quiet); await finish(prior);
   await waitFor(async () => { try { await tool('claim', { request_id: held, claimant: 'fixture' }).then(({ claim_id }) => tool('finish', { request_id: held, claim_id, outcome: 'completed', summary: 'x', result: 'x' })); return true; } catch { return false; } }, 'the follow-up to run');
   await waitFor(() => waits('never_account'), 'the look at the excluded account'); assert.equal(told(prior) + told(held), 0, 'an excluded account'); assert.deepEqual((await dalan(['wake', 'threads', 'status'])).never, ['account:fixture-account']);

@@ -37,6 +37,7 @@ for(const [fault,size,rule] of [
   ['t3-forgets-ids',{},'ShownOnce'],
   ['no-last-check',{},'OffMeansOff'],
   ['count-when-shown',{},'StartsAreCounted'],
+  ['joined-at-once',{},'StartsAreCounted'],
   ['resend-accepted',{},'NoSecondSend'],
   ['no-last-check',{Items:'{i1}',MaxStops:2},'NothingFromBefore'],
 ]) test(`the fault "${fault}" is caught by ${rule}`,async()=>{

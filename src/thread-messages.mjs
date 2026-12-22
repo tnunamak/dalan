@@ -15,7 +15,7 @@ const MINUTE=60_000, DAY=24*60*MINUTE;
 export const THREAD_MESSAGE_RULES=Object.freeze({
   graceMs:2*MINUTE,          // the agent may still be there and read it itself
   spacingMs:10*MINUTE,       // between two messages to one thread; a question does not wait for this
-  startsPerThread:20, startsTotal:100, windowMs:DAY, // turns started; a message that joined a running turn is free
+  startsPerThread:20, startsTotal:100, windowMs:DAY, // messages that can start a turn, counted when they are sent; one that joined a turn is free when that turn has ended
   startSlackMs:10*MINUTE, // a start whose moment stays unknown may be this much later than the message was stored
   keptForQuestions:5, keptForQuestionsTotal:20,      // the last starts of the limit are for questions only
   maxAgeMs:3*DAY,            // older than this: the inbox only
@@ -136,19 +136,20 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     if(!items.length) return 'nothing_ready';
     // A question does not wait for a message about results that is still open: that one may have to wait for a place in the limit.
     if(db.prepare(`SELECT 1 FROM thread_messages m WHERE m.thread_id=? AND m.state='sending'${asks?" AND EXISTS(SELECT 1 FROM thread_message_items i WHERE i.message_id=m.message_id AND i.question_id<>'')":''}`).get(threadId)) return 'one_at_a_time';
-    const last=db.prepare('SELECT max(created_ms) at FROM thread_messages WHERE thread_id=?').get(threadId).at;
+    const last=db.prepare('SELECT max(max(created_ms,coalesce(start_ms,0))) at FROM thread_messages WHERE thread_id=?').get(threadId).at; // the last send, also a repeated one
     if(last!==null&&!asks&&at-last<rules.spacingMs) return 'too_soon';
     return view!==null&&overLimit(at,threadId,asks)?'limit':null;
   }
 
   const settle=(messageId,state)=>{ db.prepare("UPDATE thread_messages SET state=? WHERE message_id=? AND state IN ('sending','accepted')").run(state,messageId); };
-  /** T3 has the message. `turn` is what its record says: 'started', 'joined', or null while it does not show that. Without that answer the
+  /** T3 has the message. `turn` is what its record says: 'started', 'joined', or null while that is not settled. Without that answer the
    *  message is not sent again, still counts as a start, and is looked for later. A start is timed by now, so it never leaves the limit early. */
   function learn(messageId,turn) {
     db.prepare('UPDATE thread_messages SET start_ms=? WHERE message_id=?').run(turn==='joined'?null:now(),messageId);
     settle(messageId,turn===null?'accepted':'delivered');
   }
   const forget=messageId=>store.inTransaction(()=>{ // nothing was sent: the jobs are ready again
+    db.prepare("UPDATE thread_returns SET closed=NULL WHERE closed='told' AND request_id IN (SELECT request_id FROM thread_message_items WHERE message_id=?)").run(messageId);
     db.prepare('DELETE FROM thread_message_items WHERE message_id=?').run(messageId);
     db.prepare("DELETE FROM thread_messages WHERE message_id=? AND state='sending'").run(messageId);
   });
@@ -167,6 +168,11 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       return 'delivered';
     } catch(error) {
       if(error?.notSent===true) return 'not_sent';
+      if(error?.refusedBefore===true) { // T3 will never take this message: its jobs are ready again, for a new one later
+        later.set(message.thread_id,{at:now()+rules.spacingMs,wait:rules.recheckMs,reason:'refused',asks:asksIn(message.message_id)});
+        forget(message.message_id);
+        return 'refused';
+      }
       log({kind:'thread_message',message_id:message.message_id,state:'answer_lost'}); // settled by lookAgain
       return 'answer_lost';
     }
@@ -189,13 +195,13 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
           db.prepare("INSERT INTO thread_messages VALUES(?,?,?,?,'sending',1,?,?)").run(message_id,threadId,stored.text,at,at,at+rules.lookAgainMs);
           for(const item of items) db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
         });
+        if(stored) later.delete(threadId); // a refusal by T3 sets it again
         if(stored&&await dispatch(send,stored,view)==='not_sent') {
           forget(stored.message_id); stored=null; reason=store.inTransaction(()=>closedTo(now(),threadId,view,first.asks))??'t3_unavailable';
         }
       });
     } catch { if(!stored) reason='t3_unavailable'; } // with a stored message only the end of the visit failed; its outcome is recorded
-    if(stored) later.delete(threadId);
-    else if(['gone','held','never_account','account_unknown','t3_unavailable','limit'].includes(reason)) {
+    if(!stored&&['gone','held','never_account','account_unknown','t3_unavailable','limit'].includes(reason)) {
       const most=['held','t3_unavailable','limit'].includes(reason)?rules.recheckMaxMs:rules.recheckClosedMs;
       const next=Math.min(most,(wait?.wait??rules.recheckMs/2)*2);
       later.set(threadId,{at:now()+next,wait:next,reason,asks:first.asks});
@@ -276,7 +282,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     const counts=db.prepare("SELECT count(*) messages,coalesce(sum(state='unknown'),0) unknown FROM thread_messages WHERE created_ms>?").get(since);
     return {on:isOn(),questions:questionsOn(),limits:{per_thread_24h:rules.startsPerThread,total_24h:rules.startsTotal},
       last_24h:{...counts,started:starts(at),started_but_not_read:notRead.length},not_read:notRead.slice(0,20).map(row=>({thread:row.thread_id,started_at:iso(row.start_ms)})),
-      waiting:[...held.values(),...[...later].map(([thread,row])=>({thread,reason:row.reason}))].slice(0,20),
+      waiting:!isOn()?[]:[...held.values(),...[...later].map(([thread,row])=>({thread,reason:row.reason}))].slice(0,20),
       never:db.prepare("SELECT key FROM thread_message_settings WHERE key LIKE 'never:%' ORDER BY key").all().map(row=>row.key.slice(6))};
   }
   return {record,threadOf,tick,on,off,setNever,inT3,status,isOn,
