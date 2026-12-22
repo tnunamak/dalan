@@ -2,7 +2,7 @@
 
 ## 0.9.101
 
-A code change that your coding agent hands over now comes back tested. In 0.9.100 only jobs sent with `dalan submit` got the approved check by default; jobs from the Claude Code plugin and other agents came back untested.
+A code change that your coding agent hands over now comes back tested, when you have approved a check for that repository and this computer can run it. In 0.9.100 only jobs sent with `dalan submit` got that check by default; jobs from the Claude Code plugin and other agents came back untested. The answer to the hand-over says whether a check will run (`execution`), and the result says whether it ran and passed.
 
 ### Before you update
 
