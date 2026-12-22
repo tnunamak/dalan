@@ -20,6 +20,7 @@ This maintenance build stays on database schema 90.
 ### What a verified backup means
 
 - **It proves that the backup is complete and that restoring it works.** It does not prove that you can recover after your live database is lost. Dalan restores in place only while the live database is readable and holds nothing newer than the backup, so that settled work is never brought back. The hourly clean-up of old files also counts as newer.
+If Dalan stops before a backup finishes, the next check can clear its own incomplete file without asking you to delete it. Completed backups are kept.
 - **If you cannot restore in place,** open the backup as a read-only archive with `dalan restore FILE --archive OUT`.
 - **0.9.95 and earlier open a backup made by 0.9.96 as a read-only archive only.**
 

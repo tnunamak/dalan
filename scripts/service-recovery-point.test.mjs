@@ -125,6 +125,41 @@ test('report-only removes a partial staged copy left by a stopped check', t=>{
   assert.ok(verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>Date.now()+7*60*60*1000}).file,'the next check after the cooldown verifies a fresh copy');
 });
 
+test('automatic backup clears an abandoned sealer stage without counting it as a kept copy',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const partial=path.join(stage,'bridge.db.backup-20261220T000000Z.bak.snapshot-1-1234567890abcdef.tmp');
+  fs.writeFileSync(partial,'unfinished synthetic seal',{mode:0o600});
+  let copies=0;
+  assert.ok(verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:(file,options)=>{
+    copies++;return backupDatabase(file,options);
+  }}).file);
+  assert.equal(fs.existsSync(partial),false);
+  assert.equal(copies,1);
+});
+
+test('an abandoned stage name is removed without deleting its own finished backup',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const out=path.join(stage,'bridge.db.backup-20261220T000000Z.bak');
+  backupDatabase(h.dbFile,{out,configRoot:h.configRoot,witnessRoot:h.witnessRoot});
+  const bytes=fs.readFileSync(out);
+  const alias=`${out}.snapshot-1-1234567890abcdef.tmp`;
+  fs.linkSync(out,alias);
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:()=>assert.fail('do not make a second copy')});
+  assert.equal(fs.existsSync(alias),false);
+  assert.deepEqual(fs.readFileSync(proof.file),bytes);
+});
+
+test('an unrelated private stage entry remains named and untouched',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const stray=path.join(stage,'owner-notes.tmp');
+  fs.writeFileSync(stray,'owner note',{mode:0o600});
+  assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:()=>assert.fail('do not create a new copy')}),/entry Dalan did not write/);
+  assert.equal(fs.readFileSync(stray,'utf8'),'owner note');
+});
+
 function setup(t) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-recovery-point-'));
   const data=path.join(home,'.local/share/dot-bridge'),configRoot=path.join(home,'.config/dot-bridge');
