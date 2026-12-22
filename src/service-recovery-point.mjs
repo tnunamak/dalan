@@ -292,7 +292,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     for(const name of fs.readdirSync(staged).sort()){
       const file=path.join(staged,name), stat=fs.lstatSync(file);
       if(isManagedSealerLeftover(staged,name,dbFile,stat)){
-        // Unlink only the unpublished name; a matching sealed .bak stays put.
+        // Under the check lock, clean only the abandoned stage name; a sealed .bak stays put.
+        // Manual backup destinations are refused within this private workspace.
         fs.unlinkSync(file);
         syncDirectory(staged);
         continue;

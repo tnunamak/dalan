@@ -34,6 +34,25 @@ function fixture(t) {
   };
   return {root,file,witnessRoot,pre};
 }
+
+test('manual backup refuses the automatic recovery workspace before writing', t => {
+  const {root,file,witnessRoot}=fixture(t);
+  const internal=path.join(root,'.service-recovery-work','candidate');
+  fs.mkdirSync(internal,{recursive:true,mode:0o700});
+  const neighbor=path.join(root,'.service-recovery-work-archives');
+  fs.mkdirSync(neighbor,{mode:0o700});
+  const alias=path.join(root,'backup-folder');
+  fs.symlinkSync(internal,alias,'dir');
+  const before=fs.readdirSync(root).sort();
+  for (const out of [path.join(internal,'archive.bak'),path.relative(process.cwd(),path.join(internal,'archive.bak')),path.join(alias,'archive.bak')]) {
+    assert.throws(()=>makeManagedBackup(file,{out,witnessRoot}),{code:'backup_destination_reserved'});
+    assert.throws(()=>dbBackupCommand('backup',['--out',out],{dbFile:file,bridgeHome:root,json:true}),{code:'backup_destination_reserved'});
+  }
+  assert.deepEqual(fs.readdirSync(root).sort(),before);
+  assert.deepEqual(fs.readdirSync(internal),[]);
+  assert.equal(makeManagedBackup(file,{out:path.join(neighbor,'archive.bak'),witnessRoot}).path,path.join(fs.realpathSync(neighbor),'archive.bak'));
+});
+
 test('a verified second update keeps its witnessed post-copy and new pre-copy, leaving unknown lookalikes alone',t=>{
   const f=fixture(t),{root,file,witnessRoot,pre}=f;
   const original=migration('a'),firstPre=pre(oldTime,original);
@@ -127,7 +146,9 @@ test('a migrating update without its own witnessed pre-copy cannot retire the la
 });
 
 test('the committed transaction fallback moves aside without restoring or overwriting it',t=>{
-  const {root}=fixture(t);
+  // The updater's archive helper expects the already resolved service home.
+  // Hosted TMPDIR can itself be an alias.
+  const root=fs.realpathSync(fixture(t).root);
   const active=path.join(root,'update-backup'), snapshot=path.join(active,'snapshot');
   fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
   fs.writeFileSync(path.join(snapshot,'inert-fallback'),'saved data');
