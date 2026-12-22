@@ -276,6 +276,10 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     const recordedName=()=>{
       try { return latestBackupWitness(witnessRoot,homeIdOf(dbFile))?.copy??null; } catch { return null; }
     };
+    // Records without a head name no newest copy, but a new backup completes them.
+    const headMissing=()=>{
+      try { latestBackupWitness(witnessRoot,homeIdOf(dbFile)); return false; } catch(error) { return error.headMissing===true; }
+    };
     const mayBeNewest=file=>{
       const name=path.basename(file),newest=recordedName();
       return newest===null?backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),name)!=='absent':newest===name;
@@ -285,8 +289,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       try { proof=certify(file); }
       catch(error) {
         // The first backup of this home stopped before its record was complete, so nothing vouches for this copy yet. With no record
-        // it goes; with a first record but no head it stays until the next backup is recorded.
-        const unrecorded=error.code==='restore_unverified'&&(error.reason==='restore_witness_missing'||error.firstRecordWithoutHead===true);
+        // it goes; with records but no head it stays until the next backup is recorded.
+        const unrecorded=error.code==='restore_unverified'&&(error.reason==='restore_witness_missing'||error.headMissing===true);
         if(!unrecorded&&!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
           'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)&&!error.code?.startsWith('token_store_')) throw error;
         code=unrecorded?error.reason:error.code;
@@ -321,7 +325,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     // A check stopped between a new copy and the clean-up can leave the newest recorded copy and others: only that one matters.
     const newest=names.length>1?recordedName():null;
     if(names.includes(newest))for(const name of names.splice(0,names.length,newest))if(name!==newest)discard(path.join(staged,name));
-    if(reportOnly&&names.length>1)throw operatorError('Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
+    if(reportOnly&&names.length>1&&!headMissing())throw operatorError('Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
     let stagedProof=null;
     for(const name of names){
       const file=path.join(staged,name);
