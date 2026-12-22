@@ -178,7 +178,7 @@ function replaceTreeUnderNamespace(src,dst,copy,beforeAside,allowResidue,retainR
   }
 }
 const SNAPSHOT_ROOTS = ['.config', '.local'];
-function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,excluded=null,leafRoots=false}={}) {
+function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,excluded=null,leafRoots=false,special=true}={}) {
   const entries = [], buffer = Buffer.alloc(128 * 1024);
   const visit = (rel,file) => {
     if(rel===excluded)return;
@@ -189,6 +189,7 @@ function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,exclude
       for (const name of fs.readdirSync(file).sort()) visit(path.join(rel, name), path.join(file, name));
       return;
     }
+    if (!stat.isFile() && !special) return; // copyTree leaves sockets out too
     if (!stat.isFile()) fail('transaction snapshot contains a non-regular entry');
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
@@ -228,6 +229,31 @@ function snapshot(home, txn) {
 }
 /** The integrity marker of a finished snapshot: every entry under the copied roots, read now. Tests build interrupted updates with it. */
 export const snapshotMarker = (root, roots) => ({ complete: true, version: 1, roots, entries: snapshotInventory(root, roots) });
+// Before a change of the data format: read the stopped service's folders again and require the saved copy to hold exactly those files.
+function requireExactSavedCopy(home, tx) {
+  validateSnapshot(tx);
+  const marker = JSON.parse(fs.readFileSync(path.join(tx.snapshot, '.snapshot-complete.json'), 'utf8'));
+  if (canonical(snapshotInventory(home, marker.roots, undefined, { special: false })) !== canonical(marker.entries)) fail('the saved copy does not match the stopped service; nothing was switched');
+}
+function treeBytes(dir) {
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) return 0; // the running service removes files while they are counted
+  if (!st.isDirectory()) return st.isFile() ? st.size : 0;
+  let names;
+  try { names = fs.readdirSync(dir); } catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
+  return names.reduce((sum, name) => sum + treeBytes(path.join(dir, name)), 0);
+}
+const gigabytes = bytes => (bytes / 1e9).toFixed(1) + ' GB';
+// An update saves the settings and data folders once, and writes them once more beside the current ones if it goes back. A change of the
+// database adds that release's own safety copy and its work file. The last part covers the package and small files.
+export function requireUpdateDiskSpace(home, freeBytes = dir => { const s = fs.statfsSync(dir); return s.bavail * s.bsize; }) {
+  const saved = SNAPSHOT_ROOTS.reduce((sum, item) => sum + treeBytes(path.join(home, item)), 0);
+  const database = treeBytes(defaultPath(home, '.local/share/dot-bridge/bridge.db'));
+  const needed = 2 * saved + 2 * database + 256e6, free = freeBytes(home);
+  if (free >= needed) return;
+  const detail = `This update needs ${gigabytes(needed)} of free disk space and ${gigabytes(free)} is free on the disk that holds ${home}. It saves your settings and data (${gigabytes(saved)}) before it switches, and needs the same space again if it has to go back. Nothing was changed. Free some space, then run the update again.`;
+  throw Object.assign(new Error(detail), { updateOutcome: 'not_enough_disk_space', detail });
+}
 function validateSnapshot(tx) {
   const root = tx.snapshot;
   let marker;
@@ -1061,7 +1087,7 @@ function outOfTime(leftMs, neededMs, after) {
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'migration_health_window_exceeded', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused']);
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'migration_health_window_exceeded', 'invalid_settlement_capacity', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused', 'not_enough_disk_space']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -1119,6 +1145,7 @@ function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal
     throw incompatible('store','The running, candidate or migrated Store format does not agree with the migration rehearsal.');
   return legacyOmission ? storedIssuer : newReading;
 }
+const formatChangeNote = (next, old) => `Release ${next} changes the format of your data. Release ${old} cannot read the new format, so going back later means putting back a full copy saved before the update and losing the work done since.`;
 function failedUpdate(error, phase) {
   if(error.code==='restore_recovery_required'||error.code===UPDATE_CLEANUP_UNCONFIRMED)
     return {outcome:error.code,code:error.code,phase,message:error.message,
@@ -1217,6 +1244,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     phase = 'preflight_limits';
     checkManagedLimitsBeforeSwitch(home);
+    phase = 'check_disk_space';
+    requireUpdateDiskSpace(home, seams.freeBytes);
     attempted = r;
     phase = 'install';
     const installed = await install(home, r);
@@ -1246,7 +1275,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (!completeCatalogs(legacy ? tested : base, tested, workers)) fail('candidate self-check failed or worker catalogs are incomplete');
     const changedCatalog = !legacy && !catalogsEqual(base, tested, workers);
     if (changedCatalog && !yes) {
-      result = { outcome: 'connector_refresh_required', current_version: oldVersion, candidate_version: r.version, connector_refresh_required: true, message: 'Worker tool catalogs changed. Run dalan service update --yes with the same --home to switch, then refresh hosted connectors.' };
+      result = { outcome: 'connector_refresh_required', current_version: oldVersion, candidate_version: r.version, connector_refresh_required: true, message: `Worker tool catalogs changed.${tested.schema_version > base.schema_version ? ' ' + formatChangeNote(r.version, oldVersion) : ''} Run dalan service update --yes with the same --home to switch, then refresh hosted connectors.` };
       pruneVersions(home, oldVersion, r.version, receipt.repo);
       return result;
     }
@@ -1260,6 +1289,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
     let rehearsal;
     try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, remainingMs: () => deadline - now() }) ?? undefined; }
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    const formatChange = rehearsal?.ok === true && rehearsal.schema_to > rehearsal.schema_from;
+    if (formatChange && !yes) {
+      result = { outcome: 'data_format_change_requires_yes', current_version: oldVersion, candidate_version: r.version, message: `${formatChangeNote(r.version, oldVersion)} The change worked on a private copy of your data. Nothing was switched. To update, run dalan service update --yes with the same --home.` };
+      pruneVersions(home, oldVersion, r.version, receipt.repo);
+      return result;
+    }
     // Every config migration is planned before anything stops: a file it refuses ends the update with nothing changed.
     phase = 'config_migrations';
     let configPlan;
@@ -1319,6 +1354,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       const snapshotStarted = now();
       if(verifyUpgradeCustody()!==recoverySchema)fail('Store schema changed during update; nothing was switched');
       snapshot(home, txDir);
+      if (formatChange) requireExactSavedCopy(home, tx);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
@@ -1382,7 +1418,14 @@ export async function updateService({ home, check = false, yes = false, retry = 
           result.backup_retention=backupRetention;
           cleanupWarnings.push(...(backupRetention.warnings??[]));
         }
-        discardJournal(home, committedTx);
+        if (formatChange) {
+          // The old release cannot read the new format: this copy is the only way back, so the owner decides when it goes.
+          const kept = archiveCommittedUpdateFallback(home);
+          result.kept = kept;
+          result.message = keptRemedy(home, kept);
+        } else {
+          discardJournal(home, committedTx);
+        }
       } catch(error) {
         result.backup_retention_code=error.code??'update_backup_retention_unavailable';
         cleanupWarnings.push('Post-update backup cleanup was not confirmed: '+error.message+'.');
@@ -1390,7 +1433,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
           const pendingCleanup=readJournal(home)?.tx;
           if(pendingCleanup&&!pendingCleanup.cleanup_confirmed) {
             const kept=archiveCommittedUpdateFallback(home);
-            if(kept){result.kept=kept;cleanupWarnings.push('The transaction fallback is kept in '+kept+'.');}
+            if(kept){result.kept=kept;if(formatChange)result.message=keptRemedy(home,kept);cleanupWarnings.push('The transaction fallback is kept in '+kept+'.');}
           }
         } catch(archiveError) {
           result.cleanup_code=archiveError.code===UPDATE_CLEANUP_UNCONFIRMED?UPDATE_CLEANUP_UNCONFIRMED:'restore_recovery_required';
@@ -1496,8 +1539,8 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', uncoveredDataCode, 'restore_recovery_required', UPDATE_CLEANUP_UNCONFIRMED, 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
-  'migration_health_window_exceeded',
+  'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'migration_health_window_exceeded', 'data_format_change_requires_yes', 'not_enough_disk_space',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
@@ -1548,6 +1591,15 @@ function pendingUpdateStatus(home, receipt) {
     : `An update stopped part way and no updater is running${pending.phase === 'switched' ? ', so the bridge refuses every call' : '; after its drain the bridge may refuse new work'}. Restart the service (${restart}); its start runs \`dalan service recover\` first, which finishes or undoes the update.`;
   return { ...pending, updater_running: running, ...(held ? { recovery_held: true } : {}), remedy };
 }
+// Copying into the existing folders keeps their identity, which the service checks at start.
+function goBackSteps(home, kept, tx) {
+  const saved = path.join(kept, 'update-backup', 'snapshot'), darwin = tx.oldReceipt?.platform === 'darwin';
+  const unit = `${String(tx.oldReceipt?.unit ?? 'dalan').replace(/\.service$/, '')}.service`;
+  return [darwin ? 'stop the Dalan service' : `systemctl --user stop ${unit}`,
+    ...SNAPSHOT_ROOTS.map(item => `rsync -a --delete ${path.join(saved, item)}/ ${path.join(home, item)}/`),
+    `ln -sfn ${tx.oldRepo} ${path.join(home, 'current')}`,
+    darwin ? 'start the Dalan service' : `systemctl --user start ${unit}`];
+}
 function keptRemedy(home, kept) {
   for(const retained of ['changed-config.replaced','changed-config']) {
     const dir=path.join(kept,retained);
@@ -1562,6 +1614,11 @@ function keptRemedy(home, kept) {
         active&&marker.dev===active.dev&&marker.ino===active.ino)
       return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.';
     const found=JSON.parse(fs.readFileSync(savedJournal,'utf8'));
+    const change=found.backup_migration;
+    if(change?.schema_to>change?.schema_from&&fs.existsSync(found.oldRepo)) {
+      const size=gigabytes(treeBytes(path.join(kept,'update-backup')));
+      return `The update to ${found.fence_release} changed the format of your data, and release ${found.oldVersion} cannot read it. A full copy from before the update is kept in ${kept} (${size}). To go back to ${found.oldVersion} and lose the work done since the update, run: ${goBackSteps(home,kept,found).join(' && ')}. ${found.phase==='committed'?'':'To go forward instead, run dalan service update once a corrected release is out. '}When you are sure that you will not go back, delete that folder.`;
+    }
     if(found.phase==='committed')return `The update committed, but backup retention was not confirmed. The transaction fallback was kept without restoring anything. Keep it until you have a verified replacement; to inspect the old database without replacing anything, run \`dalan restore ${saved} --archive OUT\`.`;
   } catch { return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.'; }
   return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it, or could not be read to check; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\` (OUT: a new file path outside the bridge data folder).`;

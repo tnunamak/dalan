@@ -395,6 +395,58 @@ test('a killed managed check loses temporary scratch without losing a qualifying
   }
 });
 
+test('a real managed backup child interrupted before its seal or after publication recovers without duplicate copies',t=>{
+  for(const afterLink of [false,true]) {
+    const h=setup(t);
+    const stage=path.join(h.data,'.service-recovery-work','candidate');
+    const script=`
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import {verifyServiceRecoveryPoint} from ${JSON.stringify(new URL('../src/service-recovery-point.mjs',import.meta.url).href)};
+      const h=JSON.parse(process.argv[1]), afterLink=process.argv[2]==='true';
+      const stage=path.join(h.data,'.service-recovery-work','candidate');
+      if(!afterLink) {
+        const open=fs.openSync;
+        fs.openSync=function(file,flags,...rest) {
+          const fd=open.call(fs,file,flags,...rest);
+          if(typeof file==='string'&&path.dirname(file)===stage&&flags==='wx+'&&file.endsWith('.tmp')) {
+            fs.writeSync(1,'sealer-stage-created\\n');
+            process.kill(process.pid,'SIGKILL');
+          }
+          return fd;
+        };
+      } else {
+        const link=fs.linkSync;
+        fs.linkSync=function(from,to) {
+          const result=link.call(fs,from,to);
+          if(path.dirname(from)===stage&&path.dirname(to)===h.data&&to.endsWith('.bak')) {
+            fs.writeSync(1,'finished-backup-linked\\n');
+            process.kill(process.pid,'SIGKILL');
+          }
+          return result;
+        };
+      }
+      verifyServiceRecoveryPoint(h);
+    `;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',script,JSON.stringify(h),String(afterLink)],
+      {encoding:'utf8',timeout:30000});
+    assert.equal(child.signal,'SIGKILL',child.error?.message??child.stderr);
+    assert.equal(child.stdout.trim(),afterLink?'finished-backup-linked':'sealer-stage-created');
+    assert.equal(fs.readdirSync(stage).length,1);
+    const before=listCopies(h.dbFile,supported);
+    assert.equal(before.length,afterLink?1:0);
+    let newCopies=0;
+    const proof=verifyServiceRecoveryPoint(h,{backup:(file,options)=>{
+      newCopies++;
+      return backupDatabase(file,options);
+    }});
+    assert.deepEqual(fs.readdirSync(stage),[]);
+    assert.equal(newCopies,afterLink?0:1);
+    assert.equal(listCopies(h.dbFile,supported).length,1);
+    assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.ok,true);
+  }
+});
+
 test('a pre-created recovery work folder with mode 0755 is repaired and then verifies', t=>{
   const h=setup(t);
   const managed=path.join(h.data,'.service-recovery-work');

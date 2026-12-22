@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.10.0
+
+Dalan is one version again. Until now 0.9.93 and 0.9.94 had features that 0.9.95 to 0.9.98 lacked, and the later ones had fixes that the earlier ones lacked. This release has both.
+
+### Before you update
+
+- **From 0.9.98.** This update changes the format of your data (database schema 90 to 92). Run `dalan service update --yes`. Dalan keeps a full copy from before the update and prints the commands that go back. Work done after the update is lost if you go back. The update needs about twice the size of your settings and data as free disk space.
+- **From 0.9.91 to 0.9.97, without 0.9.93 and 0.9.94.** Install 0.9.98 first. The updater of these versions refuses a change of the data format.
+
+### Changes
+
+- **Everything in 0.9.93 to 0.9.98.** See the notes of those releases below.
+- **Work that is cut off loses less.** Workers are told to save a short progress note as soon as they have read a job.
+- **One worker can no longer hoard waiting jobs.** Set `worker_max_unstarted_claims` in `limits.json` to limit how many jobs a worker may take before it starts them. It is off until you set it.
+- **Messages after a second pick-up.** A worker that picks a job up again, for example after you answer its question, receives the messages you send from then on.
+- **Backups.** A stop during your very first backup no longer blocks later backup checks, and repeated stops no longer pile up full copies on your disk.
+- **Limit for text jobs.** An agent that reaches the shared limit is told which limit it is and how long to wait.
+
+## 0.9.98
+
+You can update to a release that changes the format of your data. Until now `dalan service update` refused every such release, so an install on 0.9.91 to 0.9.97 could not move past this series.
+
+This maintenance build stays on database schema 90. It prepares the update to the next release, which changes the format.
+
+### Before you update
+
+- **From 0.9.97, 0.9.96, 0.9.95 or 0.9.92.** Take the update as usual; the managed updater installs 0.9.98 and keeps your data.
+- **From 0.9.93 or 0.9.94.** Stay on your version. Do not install 0.9.98 with npm i -g; the managed updater of those versions refuses it and keeps serving.
+
+### Changes
+
+- **Updates that change the data format.** The daily run never makes such an update by itself. It tells you, and you run `dalan service update --yes`. Dalan stops the service, saves a full copy of your settings and data, compares it with the originals, and only then switches. It keeps that copy afterwards. The result and `dalan service status` show where it is, how large it is, and the commands that go back.
+- **Going back loses later work.** The older release cannot read the new format. The printed commands put back the state from before the update, without the jobs and results that came after it.
+- **Free disk space.** An update that does not fit on the disk stops before it changes anything and says how much space it needs. It needs about twice the size of your settings and data, because going back needs the same space again.
+- **Interrupted backup check.** If Dalan stops before a backup finishes, the next check removes its own incomplete file. Before, every later check refused until you deleted that file by hand.
+- **Newest backup.** A new backup that fails its check is no longer deleted while it is the newest one on record.
+- **Backup destination.** `dalan backup --out` refuses a destination inside the private working folder of the automatic check.
+
 ## 0.9.97
 
 Dalan takes new jobs again by itself after a restart or a long run. In 0.9.91 to 0.9.96 it could refuse every new job after the computer restarted, or after about seven days without a restart, until somebody ran a command. You saw `clock_unverified`, no new pairing, and jobs that stayed in the queue.
@@ -51,7 +89,6 @@ This maintenance build stays on database schema 90.
 ### What a verified backup means
 
 - **It proves that the backup is complete and that restoring it works.** It does not prove that you can recover after your live database is lost. Dalan restores in place only while the live database is readable and holds nothing newer than the backup, so that settled work is never brought back. The hourly clean-up of old files also counts as newer.
-If Dalan stops before a backup finishes, the next check can clear its own incomplete file without asking you to delete it. Completed backups are kept.
 - **If you cannot restore in place,** open the backup as a read-only archive with `dalan restore FILE --archive OUT`.
 - **0.9.95 and earlier open a backup made by 0.9.96 as a read-only archive only.**
 

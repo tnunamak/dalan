@@ -12,10 +12,10 @@ import { asOwnerLockNames } from './as-files.mjs';
 import { EXPIRED_ARTIFACT_CONDITION, expiredArtifactParams } from './artifact-expiry.mjs';
 
 const refuse=(code,message)=>Object.assign(new Error(message),{code});
-const notReady=()=>refuse('upgrade_custody_unverified','This managed schema change needs a verified owner-encrypted snapshot of the exact Store, configuration, authorization state and retained artifacts. The current database-only backup is not that snapshot. No service switch was started.');
-
 const inputsUnknown=()=>refuse('upgrade_inputs_unverified','The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.');
 
+// Returns the schema on disk when the rehearsal ran from exactly that schema. A change of schema is allowed: the updater itself saves
+// and re-checks a full copy of the stopped service before it switches, and keeps that copy afterwards (service-update.mjs).
 export function requireUpgradeCustody(dbFile,rehearsal) {
   const file=fs.lstatSync(dbFile,{throwIfNoEntry:false});
   if(!file) {
@@ -28,9 +28,8 @@ export function requireUpgradeCustody(dbFile,rehearsal) {
     db=new DatabaseSync(dbFile,{readOnly:true});
     const schema=db.prepare('PRAGMA user_version').get().user_version;
     if(schema<1||rehearsal.schema_from!==schema||!Number.isInteger(rehearsal.schema_to)||rehearsal.schema_to<schema)throw inputsUnknown();
-    if(rehearsal.schema_to!==schema)throw notReady();
     return schema;
-  } catch(error) { if(['upgrade_custody_unverified','upgrade_inputs_unverified'].includes(error.code))throw error; throw inputsUnknown(); }
+  } catch { throw inputsUnknown(); }
   finally { db?.close(); }
 }
 

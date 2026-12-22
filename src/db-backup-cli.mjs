@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { listCopies, restoreDatabase } from './db-backup.mjs';
-import { backupKeep, makeManagedBackup } from './db-backup-retention.mjs';
+import { backupKeep, makeManagedBackup, manualBackupDestination } from './db-backup-retention.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { unitName } from './service.mjs';
 import { witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
@@ -38,8 +38,9 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     const opts = parse('backup', args, { flags: ['--json'], values: ['--out','--keep'] });
     if (opts.positional.length||opts.values['--keep']!==undefined&&opts.values['--out']!==undefined) throw new Error(usage.backup);
     const keep=backupKeep(opts.values['--keep']);
+    const out = manualBackupDestination(dbFile, opts.values['--out']);
     const chosenWitness = witnessRoot ?? witnessRootFor(bridgeHome, { adopt: true });
-    const copy = makeManagedBackup(dbFile, { out: opts.values['--out'], witnessRoot: chosenWitness, configRoot, keep, managedHome:bridgeHome });
+    const copy = makeManagedBackup(dbFile, { out, witnessRoot: chosenWitness, configRoot, keep, managedHome:bridgeHome });
     // A restore replaces the bridge home's data and config; a witness kept inside the home can be overwritten with them.
     const warnings = witnessInsideHome(chosenWitness, bridgeHome)
       ? [`Warning: the witness folder ${chosenWitness} is inside the bridge home ${bridgeHome}, where a restore can overwrite it. Point DALAN_WITNESS_DIR at a folder outside the home.`] : [];
