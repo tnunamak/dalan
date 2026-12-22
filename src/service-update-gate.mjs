@@ -33,7 +33,8 @@ export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRec
   try { journal = JSON.parse(text); } catch { return true; }
   if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
   const held = automaticRecoveryHeld(home, text);
-  const open = held || journal.phase !== 'prepared' && journal.phase !== 'committed';
+  // A committed go-back still has to select the older release: serve nothing until its recovery has run.
+  const open = held || journal.phase !== 'prepared' && journal.phase !== 'committed' || journal.phase === 'committed' && journal.owner_go_back === true;
   if (!held && (journal.phase === 'prepared' || journal.phase === 'switched' || journal.cleanup_confirmed === true) && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
   return open;
 }
