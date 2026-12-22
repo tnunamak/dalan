@@ -5,7 +5,7 @@ const SUBMIT_VALUES=['--attempt-pin','--publication','--base','--consumer','--ac
 export const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const commands={
   submit:[SUBMIT_FLAGS,SUBMIT_VALUES],
-  wake:[['--clarify','--presence-required','--no-presence-required'],
+  wake:[['--clarify','--questions','--presence-required','--no-presence-required'],
     ['--harness','--isolation','--zone','--quiet','--max-per-chain','--max-per-binding-24h','--max-per-owner-24h','--evidence','--session','--transcript','--cwd']],
   inbox:[['--notice','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation']],
   approve:[['--decline'],['--revision']],

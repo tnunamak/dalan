@@ -149,7 +149,9 @@ export function rpcRequest(url, tag, payload, {beforeSend}={}) {
         const messages = JSON.parse(typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data));
         for (const message of (Array.isArray(messages) ? messages : [messages])) {
           if (message._tag === 'Exit' && String(message.requestId) === requestId) {
-            if (message.exit?._tag !== 'Success') return finish(new Error('T3 rejected message dispatch'));
+            if (message.exit?._tag !== 'Success') return finish(Object.assign(new Error('T3 rejected message dispatch'),
+              // T3 keeps a refusal under the command's ID and gives it again. Only this answer proves that no send of the command arrived or ever will.
+              {refusedBefore:/was previously rejected/.test(JSON.stringify(message.exit))}));
             return finish(null, message.exit.value);
           }
           if (message._tag === 'Defect' || message._tag === 'ClientProtocolError') return finish(new Error('T3 WebSocket protocol error'));

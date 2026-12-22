@@ -42,7 +42,8 @@ import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-ca
 import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, requesterLocalContextSelection, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
-import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { returnThread } from './requester-thread.mjs';
+import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
 
@@ -1148,7 +1149,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         if(args.after!==undefined)throw fail('after requires subagent_id');
         const work=args.request_id, owner=savedOwnerCredential?.(work);
         if(!owner)throw unavailable('owner_access_unavailable','The original owner receipt for this job is not available in this bridge home.');
-        const reader=consumerCandidates({explicit:args.consumer,env:process.env}).join(',');
+        const reader=readerNames({explicit:args.consumer,env:process.env}).join(',');
         let result;
         try { result=await send('/get?id='+esc(work)+'&peek=1&receive=recover&reader='+esc(reader),owner); }
         catch(e) {
@@ -1206,8 +1207,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
             :prior?{follows:{prior_id:prior,prior_token:token}}:{})};
         pendingOffer={subagent_id:handle,request_id:a.request_id,offer_fingerprint:workOfferFingerprint(payload,token)};
         mutationSent=true;
+        // Outside the offer's fingerprint: the thread says where the result is awaited, not what the work is.
+        const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>thread?{...payload,requester_thread:thread}:payload;
         let reply, instead={};
-        try { reply=await send('/submit',token,'POST',payload); }
+        try { reply=await send('/submit',token,'POST',wire()); }
         catch(e) {
           // The same offer sent again: the bridge already holds it, as the patch it became the first time.
           const repeated=sealed!==undefined&&['branch','draft'].includes(a.publication)&&e?.request_certainty==='declined';
@@ -1215,7 +1218,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           instead=patchInstead(a.publication,e);
           payload.assignment=a={...a,publication:'patch_only'};
           pendingOffer.offer_fingerprint=workOfferFingerprint(payload,token);
-          try { reply=await send('/submit',token,'POST',payload); }
+          try { reply=await send('/submit',token,'POST',wire()); }
           catch(second) { throw repeated?e:second; }
         }
         if(reply?.subagent_id!==handle||reply.request_id!==a.request_id||
@@ -1234,7 +1237,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const fingerprint=args.offer_fingerprint;
         const unverified=()=>asResult({isError:true,value:{request_id:work,subagent_id:handle,
           code:'work_offer_unverified',error:'The bridge could not verify this offer. No result was returned.'}});
-        const route='/get'+suffix+'&peek=1&receive=recover&reader='+esc(consumerCandidates({explicit:args.consumer,env:process.env}).concat('subagent:'+handle).join(','))+'&subagent_id='+esc(handle)+
+        const route='/get'+suffix+'&peek=1&receive=recover&reader='+esc(readerNames({explicit:args.consumer,env:process.env}).concat('subagent:'+handle).join(','))+'&subagent_id='+esc(handle)+
           (fingerprint===undefined?'':'&offer_fingerprint='+esc(fingerprint));
         let result;
         try { result=await sendOwner(work,route,token,'GET',undefined,holder); }

@@ -24,12 +24,18 @@ export function migrateConsumption(db) {
 
 export const consumptionOf = (db, id) => db.prepare('SELECT consumer,at,result_digest,path FROM consumption_receipts WHERE request_id=? ORDER BY at').all(id);
 
+const sentFrom = (db, id, thread) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_returns'").get() &&
+  !!db.prepare('SELECT 1 FROM thread_returns WHERE request_id=? AND thread_id=?').get(id, thread);
+
 // Records the receipt when `readers` (the names the caller speaks as) include the job's stored consumer and the job has a
 // result. Returns the receipt row that was newly recorded, or null.
 export function recordReceipt(db, { id, readers, path, at, digest }) {
   if (!RECEIPT_PATHS.includes(path)) throw new Error(`unknown consumption path ${path}`);
   const row = db.prepare('SELECT consumer,status FROM assignments WHERE request_id=?').get(id);
-  if (!row || row.status !== 'finished' || !isConsumerName(row.consumer) || !readers.includes(row.consumer)) return null;
+  if (!row || row.status !== 'finished' || !isConsumerName(row.consumer)) return null;
+  // The T3 thread that sent the job reads for it too: after a change of account the same thread is another agent session. The caller
+  // has already proved the job's owner key, so this widens who counts as the reader, never who may read.
+  if (!readers.includes(row.consumer) && !readers.some(name => name.startsWith('t3:') && sentFrom(db, id, name.slice(3)))) return null;
   const result_digest = digest();
   if (!result_digest) return null;
   const done = db.prepare('INSERT OR IGNORE INTO consumption_receipts(request_id,consumer,at,result_digest,path) VALUES(?,?,?,?,?)').run(id, row.consumer, at, result_digest, path);

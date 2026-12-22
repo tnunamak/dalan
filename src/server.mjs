@@ -63,6 +63,8 @@ import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
+import { createThreadMessages, THREAD_MESSAGE_RULES } from './thread-messages.mjs';
+import { isThreadId } from './requester-thread.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters, materializeProtocolWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -1493,7 +1495,10 @@ setInterval(()=>{
 // through the paired installation (src/w2-wake-service.mjs), which runs `dalan resume-run` after the Store accepts it; the
 // owner's switch, policy and installation are read from the Store on every check, and caps and permits are the W2 ledger's.
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
-const w2Wake=createW2Wake({store,
+// A finished job or a worker's question reaches the T3 thread that sent the job (src/thread-messages.mjs). A test may shorten the times.
+const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3DeliveryDryRun(),
+  rules:{...THREAD_MESSAGE_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_RULES')||'{}')}});
+const w2Wake=createW2Wake({store,threadTold:threadMessages.owns,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   checkHarnessAccount:args=>guardStockHarnessLaunch({dataDir,...args}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
@@ -3401,6 +3406,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // This is just response attribution; authority comes from the existing submit/owner fences.
       controlRequestId=typeof requestId==='string'&&/^[-\w]{8,128}$/.test(requestId)?requestId:null;
     }
+    // The T3 thread that waits for this job's result. It is not part of the job or of the offer's identity, so it leaves the body here. Only
+    // a program of this user reaches this socket; the A2A requester writes its own body for another party and names no thread.
+    const requesterThread=url.pathname==='/submit'&&isThreadId(body?.requester_thread)?body.requester_thread:null;
+    if(body?.requester_thread!==undefined) delete body.requester_thread;
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     else if(body.w2_return!==undefined&&(url.pathname==='/submit'||url.pathname==='/submit-preview'))assertW2OrdinarySubmission(body); // M-137: legacy path gets same ordinary gate
     log({kind:'admin_call',route:url.pathname,method:req.method});
@@ -3424,6 +3433,7 @@ const adminServer=http.createServer(async(req,res)=>{
         assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),selectReachabilityDisposition('held'));
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
+      threadMessages.record(id,requesterThread);
       const reply=submitAfter(store,body,{admitNew:()=>recoveryPoint.assertOpen()});
       if(reply) return json(res,200,reply);
     } else if(url.pathname==='/submit'&&body.follows===undefined&&typeof body.assignment?.request_id==='string'&&hasHeldFollowup(store.db,body.assignment.request_id)) {
@@ -3892,6 +3902,7 @@ const adminServer=http.createServer(async(req,res)=>{
       let result;
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
+            threadMessages.record(payload.request_id,requesterThread);
             const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
             try {result=submitOnce();} catch(error) {
               // Local transactional insertion is the only fallback point. An
@@ -4561,6 +4572,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const action=url.pathname.slice('/w2/wake/'.length);
       if(action==='status'&&req.method==='GET') return json(res,200,w2Wake.status());
+      if(action==='threads'&&req.method==='GET') return json(res,200,threadMessages.status());
       if(action==='w24'&&req.method==='GET') return json(res,200,w2Wake.w24Status());
       if(req.method!=='POST') return json(res,405,{error:'method not allowed'});
       if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref,route:body.route}));
@@ -4571,6 +4583,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());
+      if(action==='threads'&&body.never) { const kept=threadMessages.setNever(body.never); return json(res,200,kept.ok&&body.never.add!==false?{...kept,in_t3:await threadMessages.inT3(body.never)}:kept); }
+      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
       return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
@@ -5122,6 +5136,7 @@ const releaseHeldWakes=async()=>{
   finally { releasingHeld=false; }
 };
 setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
+setInterval(()=>{ if(!sealing()) void trackRestartEffect(()=>threadMessages.tick()); },Number(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_LOOK_MS'))||15000).unref();
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
 reconcile();
 setInterval(reconcile,60000).unref();

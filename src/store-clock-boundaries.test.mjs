@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
-import {EXPIRED_ARTIFACT_CONDITION} from './artifact-expiry.mjs';
+import {EXPIRED_ARTIFACT_CONDITION,expiredArtifactParams} from './artifact-expiry.mjs';
 
 // Exercise exact source at the writer boundaries without importing the service,
 // starting a check, contacting a callback, or retiring/unlinking an artifact.
@@ -38,23 +38,24 @@ for(const skew of [-120_000,120_000]) {
   test('retirement cutoff honors live holds and eligible rows across wall skew '+skew,()=>{
     const c=clock(skew),db=new DatabaseSync(':memory:');
     try {
-      db.exec(`CREATE TABLE artifacts(id TEXT,path TEXT,request_id TEXT,kind TEXT,sealed INTEGER,size INTEGER,claim_id TEXT,retention_until TEXT);
+      db.exec(`CREATE TABLE artifacts(id TEXT,path TEXT,request_id TEXT,kind TEXT,sealed INTEGER,size INTEGER,claim_id TEXT,retention_until TEXT,created_at TEXT);
+        CREATE TABLE decisions(request_id TEXT,at TEXT);
         CREATE TABLE workspace_upload_stage_owners(artifact_id TEXT,principal TEXT);
         CREATE TABLE claims(request_id TEXT,claim_id TEXT,subject TEXT,state TEXT);
         CREATE TABLE assignments(request_id TEXT,status TEXT,target_worker TEXT);
         CREATE TABLE w2_return_terminal(artifact_id TEXT,expires_ms INTEGER);
         CREATE TABLE job_input_bindings(input_id TEXT,hold_until_ms INTEGER);`);
       for(const id of ['free','input','return','active','future'])
-        db.prepare("INSERT INTO artifacts VALUES(?,'inert',?,'upload',1,0,'fixture',?)").run(id,id,iso(fixed+(id==='future'?60_000:-60_000)));
+        db.prepare("INSERT INTO artifacts VALUES(?,'inert',?,'upload',1,0,'fixture',?,NULL)").run(id,id,iso(fixed+(id==='future'?60_000:-60_000)));
       db.prepare("INSERT INTO w2_return_terminal VALUES('return',?)").run(fixed+60_000);
       db.prepare("INSERT INTO job_input_bindings VALUES('input',?)").run(fixed+60_000);
       db.exec("INSERT INTO assignments(request_id,status,target_worker) VALUES('active','claimed','dot');INSERT INTO claims VALUES('active','fixture','none','active')");
       const projection=between(workspace,'const expiredArtifact=db.prepare(', '    const indexed=');
       const get=between(workspace,'this.store.transaction(()=>{\n          const ', '\n          // A historical').replace('this.store.transaction(()=>{','');
       const onset=between(workspace,'  async sweepExpired(log) {','    const failed=').replace('  async sweepExpired(log) {','');
-      const select=new Function('Date','id','EXPIRED_ARTIFACT_CONDITION',onset+projection+get+'\nreturn {row,artifactIds};');
+      const select=new Function('Date','id','EXPIRED_ARTIFACT_CONDITION','expiredArtifactParams',onset+projection+get+'\nreturn {row,artifactIds};');
       for(const id of ['free','input','return','active','future']){
-        const {row,artifactIds}=select.call({store:{...c.store,db}},c.Date,id,EXPIRED_ARTIFACT_CONDITION);
+        const {row,artifactIds}=select.call({store:{...c.store,db}},c.Date,id,EXPIRED_ARTIFACT_CONDITION,expiredArtifactParams);
         assert.equal(Boolean(row),id==='free',id);
         assert.ok(artifactIds.includes('free')&&!artifactIds.includes('future'),'index candidates must use the same Store time');
       }

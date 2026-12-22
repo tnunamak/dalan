@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+// An idle T3 thread that sent a job carries on when the result is ready, through the real server and commands and a fake T3:
+//   1. Off by default. After `dalan wake threads on` the thread gets one message that names every result it has not read.
+//   2. A new Dalan version leaves it on: the server starts again as another release, and the next result still arrives.
+//   3. T3's answer is lost: the thread shows the message once. T3 refuses a message: a new one names the result.
+//   4. The thread reads as itself after a change of account; a caller without the job's owner key is refused.
+//   5. An account the owner excluded gets nothing; a held follow-up is told; `--deliver none` is a no.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setInterval as ticks } from 'node:timers/promises';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { recordSession } from '../src/wake.mjs';
+import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { startFakeT3 } from './lib/fake-t3-server.mjs';
+
+const repo = resolve(new URL('..', import.meta.url).pathname), root = mkdtempSync(join(tmpdir(), 'thread-messages-'));
+const waitFor = async (check, label, limit = 30000) => { const end = Date.now() + limit; for await (const _ of ticks(50)) { const value = await check(); if (value) return value; if (Date.now() > end) break; } throw new Error(`timed out waiting for ${label}\n${bridge?.lines().filter(line => line.includes('thread_message')).slice(-5).join('\n')}\n${JSON.stringify(await dalan(['wake', 'threads', 'status'], { ok: false }))}`); };
+const thread = '00000000-0000-4000-8000-0000000000b1', t3 = await startFakeT3(root, [thread]);
+const home = join(root, 'home'), config = join(home, '.config', 'dot-bridge'), data = join(home, '.local', 'share', 'dot-bridge');
+mkdirSync(config, { recursive: true });
+writeFileSync(join(config, 'workers.json'), JSON.stringify({ default_execution: 'host', workers: { dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }] } } }), { mode: 0o600 });
+const base = { ...process.env };
+for (const name of Object.keys(base)) if (/^(T3CODE_|DALAN_(T3|LEGACY|CONSUMER)|DOT_BRIDGE_(T3|LEGACY)|CLAUDE_CODE_SESSION_ID|CODEX_THREAD_ID)/.test(name)) delete base[name];
+const env = { ...base, HOME: home, T3CODE_HOME: t3.home, DALAN_T3_COMMAND: t3.command, DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_PORT: '0',
+  NODE_ENV: 'test', DALAN_TEST_THREAD_MESSAGE_LOOK_MS: '100', DALAN_TEST_THREAD_MESSAGE_RULES: JSON.stringify({ graceMs: 300, spacingMs: 300, lookAgainMs: 300, recheckMs: 200, recheckMaxMs: 200, recheckClosedMs: 200 }) };
+const session = account => ({ T3CODE_THREAD_ID: thread, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_CODE_SESSION_ID: `00000000-0000-4000-8000-00000000000${account}` });
+
+// What the session-start hook leaves for a session that another program (here T3) runs.
+for (const [n, account] of [1, 2].entries()) {
+  const sessionId = session(account).CLAUDE_CODE_SESSION_ID, configDir = join(home, '.claude'), project = join(configDir, 'projects', 'fixture'), transcriptPath = join(project, `${sessionId}.jsonl`);
+  mkdirSync(project, { recursive: true }); writeFileSync(transcriptPath, JSON.stringify({ type: 'user', entrypoint: 'sdk-ts', sessionId }) + '\n');
+  recordSession(data, { pid: 2_000_000_400 + n, sessionId, transcriptPath, configDir });
+}
+let bridge = null;
+async function start(from = repo) {
+  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: from, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '', errors = '', port = null;
+  child.stdout.on('data', b => { output += b; port ??= portFromListeningBanner(output); }); child.stderr.on('data', b => { errors += b; });
+  await waitFor(() => port || child.exitCode !== null, 'the server'); assert.equal(child.exitCode, null, errors);
+  bridge = { child, port, lines: () => (output + errors).split('\n'), secret: readFileSync(join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1] };
+}
+async function stop() { if (bridge?.child.exitCode === null) { const ended = once(bridge.child, 'exit'); bridge.child.kill('SIGTERM'); await ended; } }
+const dalan = (args, { as = {}, input = '', ok = true } = {}) => new Promise((done, fail) => {
+  const child = spawn(process.execPath, ['bin/dalan.mjs', ...args, '--json'], { cwd: repo, env: { ...env, ...as }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '', stderr = ''; child.stdout.on('data', b => stdout += b); child.stderr.on('data', b => stderr += b);
+  child.on('close', code => { if (ok && code !== 0) return fail(new Error(`dalan ${args.join(' ')} exited ${code}: ${stderr}${stdout}`)); done(ok ? JSON.parse(stdout) : { code, stdout, stderr }); }); child.stdin.end(input);
+});
+const tool = async (name, args) => {
+  const response = await fetch(`http://127.0.0.1:${bridge.port}/${bridge.secret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args } }) });
+  const { result } = await response.json(); assert(!result.isError, result.content?.[0]?.text); return JSON.parse(result.content[0].text);
+};
+const submit = async (as = session(1), ...flags) => {
+  const request_id = `req_${randomUUID()}`;
+  await dalan(['submit', '--stdin', ...flags], { as, input: JSON.stringify({ schema_version: 1, request_id, brief: 'Thread message test', inputs: [], expected_output: 'result', execution_scope: 'read-only' }) });
+  return request_id;
+};
+const finish = async id => { const { claim_id } = await tool('claim', { request_id: id, claimant: 'fixture' }); await tool('finish', { request_id: id, claim_id, outcome: 'completed', summary: 'WORKER WORDS', result: 'WORKER WORDS' }); return id; };
+const texts = () => t3.threads.get(thread).messages.slice(1).map(m => m.text), told = id => texts().filter(text => text.includes(id)).length;
+const waits = async reason => (await dalan(['wake', 'threads', 'status'])).waiting.some(row => row.reason === reason);
+const consumers = id => { const db = new DatabaseSync(join(data, 'bridge.db'), { readOnly: true }); try { return db.prepare('SELECT consumer FROM consumption_receipts WHERE request_id=?').all(id).map(row => row.consumer); } finally { db.close(); } };
+
+try {
+  await start();
+  const early = await finish(await submit());
+  assert.match((await dalan(['wake', 'threads', 'on'], { ok: false })).stdout + '', /policy_missing|^$/);
+  await dalan(['wake', 'policy', '--zone', 'UTC']); const status = await dalan(['wake', 'threads', 'on', '--questions']);
+  assert.deepEqual([status.on, status.questions, status.last_24h.messages], [true, true, 0]);
+  t3.threads.get(thread).fields = { archivedAt: '2026-01-01T00:00:00Z' }; const two = [await finish(await submit()), await finish(await submit())]; await waitFor(() => waits('gone'), 'the look at the archived thread'); assert.equal(texts().length, 0, 'an archived thread gets nothing');
+  t3.threads.get(thread).fields = {}; await waitFor(() => two.every(told), 'both results'); assert.equal(texts().length, 1, 'one message for both'); assert.equal(told(early), 0, 'it was off when this one ended'); assert.ok(!texts()[0].includes('WORKER'));
+  assert.match(texts()[0], /^\[dalan message [0-9a-f]{32}\] New message from Dalan, sent just now\. It is not part of any history above\./);
+  assert.equal(t3.dispatched[0].command.dispatchMode.type, 'start_immediately');
+  console.log('PASS an idle thread gets one message that names every unread result');
+
+  await stop(); const next = join(root, 'next'); mkdirSync(next); cpSync(join(repo, 'src'), join(next, 'src'), { recursive: true });
+  for (const name of readdirSync(repo)) if (!['src', 'package.json', '.git'].includes(name)) symlinkSync(join(repo, name), join(next, name));
+  const pkg = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')); writeFileSync(join(next, 'package.json'), JSON.stringify({ ...pkg, version: '999.0.0' }));
+  const release = () => { const db = new DatabaseSync(join(data, 'bridge.db'), { readOnly: true }); try { return db.prepare('SELECT count(*) n FROM worker_instruction_releases').get().n; } finally { db.close(); } }, before = release();
+  await start(next); assert.equal(release(), before + 1, 'another release runs');
+  assert.equal((await dalan(['wake', 'threads', 'status'])).on, true); const after = await finish(await submit()); await waitFor(() => told(after), 'a result after the update');
+  assert.deepEqual(two.map(told), [1, 1]); console.log('PASS a new Dalan version leaves it on and repeats nothing');
+
+  t3.loseAnswer = true; const lost = await finish(await submit()); await waitFor(() => told(lost), 'the message whose answer is lost'); t3.loseAnswer = false;
+  await waitFor(async () => { const db = new DatabaseSync(join(data, 'bridge.db'), { readOnly: true }); try { return db.prepare("SELECT count(*) n FROM thread_messages WHERE state<>'delivered'").get().n === 0; } finally { db.close(); } }, 'the lost answer settled');
+  assert.equal(told(lost), 1); console.log('PASS a lost answer shows the message once');
+
+  t3.refuse = true; const from = t3.dispatched.length, no = await finish(await submit()), commands = () => t3.dispatched.slice(from).map(sent => sent.command.commandId);
+  await waitFor(() => new Set(commands()).size >= 2, 'a new message after T3 kept its refusal'); assert.equal(told(no), 0); assert.equal(commands()[0], commands()[1], 'the same message is asked about once more');
+  t3.refuse = false; await waitFor(() => told(no), 'the result that T3 refused at first'); assert.equal(told(no), 1); assert.equal((await dalan(['wake', 'threads', 'status'])).last_24h.unknown, 0);
+  console.log('PASS a refused message is replaced by a new one');
+
+  await dalan(['get', lost], { as: { ...session(2), T3CODE_THREAD_ID: 'another-thread-0001' } }); assert.deepEqual(consumers(lost), []);
+  await dalan(['get', lost], { as: session(2) }); assert.deepEqual(consumers(lost), [`session:claude:${session(1).CLAUDE_CODE_SESSION_ID}`]);
+  const refused = await new Promise((done, fail) => http.get({ socketPath: adminSocketPath(data), path: `/get?id=${after}&reader=${encodeURIComponent(`t3:${thread}`)}` }, res => { let body = ''; res.on('data', b => body += b); res.on('end', () => done({ status: res.statusCode, body })); }).on('error', fail));
+  assert.notEqual(refused.status, 200); assert.ok(!refused.body.includes('WORKER')); assert.deepEqual(consumers(after), []);
+  console.log('PASS the thread reads as itself after a change of account; without the owner key nobody does');
+
+  const prior = await submit(), held = await submit(session(1), '--after', prior, '--consumer-waits'), quiet = await submit(session(1), '--deliver', 'none', '--consumer-waits');
+  const wrong = await dalan(['wake', 'threads', 'never', 'add', 'account:Fixture-Account']); assert.equal(wrong.ok, true); assert.match(wrong.warning, /T3 lists no thread on the account Fixture-Account/);
+  assert.equal((await dalan(['wake', 'threads', 'never', 'remove', 'account:Fixture-Account'])).warning, undefined, 'a removed entry needs no warning');
+  const right = await dalan(['wake', 'threads', 'never', 'add', 'account:fixture-account']); assert.deepEqual([right.in_t3, right.warning], [true, undefined]); await finish(quiet); await finish(prior);
+  await waitFor(async () => { try { await tool('claim', { request_id: held, claimant: 'fixture' }).then(({ claim_id }) => tool('finish', { request_id: held, claim_id, outcome: 'completed', summary: 'x', result: 'x' })); return true; } catch { return false; } }, 'the follow-up to run');
+  await waitFor(() => waits('never_account'), 'the look at the excluded account'); assert.equal(told(prior) + told(held), 0, 'an excluded account'); assert.deepEqual((await dalan(['wake', 'threads', 'status'])).never, ['account:fixture-account']);
+  await dalan(['wake', 'threads', 'never', 'remove', 'account:fixture-account']); await waitFor(() => told(prior) && told(held), 'the results after the account is allowed'); assert.equal(told(quiet), 0, 'a sender that said none');
+  console.log('PASS an excluded account waits, a held follow-up is told, and none means none');
+  assert.equal((await dalan(['wake', 'threads', 'off'])).on, false); assert.ok(existsSync(data));
+} finally { await stop(); t3.close(); rmSync(root, { recursive: true, force: true }); }

@@ -8,6 +8,7 @@
 //   steward                  the owner-side steward process
 //   owner-digest             the owner, by explicit choice only
 //   unnamed-legacy           jobs admitted before consumers existed, or by a client on an older contract version
+import { currentThread } from './requester-thread.mjs';
 export const UNNAMED_LEGACY = 'unnamed-legacy';
 // A reader name is asserted by the caller that holds the owner capability; the bridge does not authenticate it. A receipt is
 // therefore the owner's own evidence that its named reader took the result in, not proof against the owner.
@@ -52,6 +53,12 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   if (env.CODEX_THREAD_ID) found.push(`session:codex:${env.CODEX_THREAD_ID}`);
   return [...new Set(found.filter(isConsumerName))];
 }
+
+/** The names a read speaks as: the above and the T3 thread this program runs in, which can hold several agent sessions over time. */
+export const readerNames = options => {
+  const thread = currentThread(options?.env ?? process.env);
+  return [...new Set([...consumerCandidates(options), ...(thread ? consumerCandidates({ thread, env: {} }) : [])])];
+};
 
 // A model copying the tool description can send its placeholder as if it were a name. Such a name is well-formed to the
 // pattern above but names nobody, so a job naming it would be woken and read by no one (W2a-11: the reader can take the result in).

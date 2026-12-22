@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.104
+
+An agent in T3 Code can carry on by itself when its result is ready. Before, it stopped after it had handed a job over, and the result waited until you wrote to it.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.104` in the commands.
+
+### Changes
+
+- **Agents in T3 threads carry on.** Turn it on with `dalan wake threads on`, and add `--questions` for the questions of a worker. When a result was not read for 2 minutes, its thread gets one message that names what is ready for it, up to 20 jobs, and an idle thread starts a turn. It is off until you turn it on, and a later update leaves it on. In 24 hours it sends at most 20 messages that can start a turn per thread, and 100 in all. You can exclude a thread or a whole T3 account, and the command tells you when T3 lists no such name. [More about it](docs/t3-integration.md#carry-on-in-t3).
+- **A thread that you move to another account can still read its results.** For Dalan it was another agent then, so its results stayed unread in the inbox.
+- **Finished patches stay longer.** A patch that nobody decided about stays 90 days, and a patch with a decision stays 30 days after it. Both were deleted after 14 days.
+
 ## 0.9.103
 
 On a bridge with a long history, workers waited for their next job and an agent session started with "The inbox could not be read in time". The two slowest causes are gone. `dalan status` can still take about a second on such a bridge.

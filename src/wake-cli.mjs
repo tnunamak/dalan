@@ -31,6 +31,7 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
   ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason}${typeof detail==='string'?`:${detail}`:''})`),
   {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
+const THREADS_USAGE='usage: dalan wake threads on [--questions] | off | status | never add|remove thread:ID|account:ID';
 const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF [--clarify] | dalan wake w24 status';
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
 const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
@@ -56,6 +57,20 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
   const value=flag=>parsed.has(flag)?parsed.value(flag):undefined;
   const onlyJson=parsed.unknown.length===0&&parsed.controls.every(flag=>flag==='--json');
   const ask=(path,method='POST',body={})=>request(`/w2/wake/${path}`,method,method==='GET'?null:body);
+  if(action==='threads') {
+    // Agents in T3 Code threads (src/thread-messages.mjs): the switch, and whom Dalan never starts.
+    const [,sub='status',change,target]=parsed.positionals, extra=parsed.unknown.length>0||parsed.controls.some(flag=>flag!=='--json'&&!(flag==='--questions'&&sub==='on'));
+    const never=/^(thread|account):(.+)$/.exec(target??'');
+    if(extra||!(['on','off','status'].includes(sub)&&change===undefined||sub==='never'&&['add','remove'].includes(change)&&never)||parsed.positionals.length>4) throw new Error(THREADS_USAGE);
+    if(sub==='status') return ask('threads','GET');
+    const result=await ask('threads','POST',sub==='never'?{never:{kind:never[1],id:never[2],add:change==='add'}}:{on:sub==='on',questions:parsed.has('--questions')});
+    if(result?.ok!==true) throw Object.assign(new Error(`wake threads ${sub} was refused (${result?.reason??'bridge_refused'})`),{code:result?.reason??'bridge_refused',local_code:result?.reason??'bridge_refused',fix:result?.fix?[result.fix]:[]});
+    // An entry that names nobody excludes nobody, so the owner hears it at once. It is kept: an account can get its first thread later.
+    if(change!=='add') return result;
+    if(result.in_t3===false) return {...result,warning:`T3 lists no ${never[1]==='account'?`thread on the account ${never[2]}`:`thread ${never[2]}`} now (it leaves archived threads out). The entry is kept, but if it has a typing mistake it excludes nothing. IDs are compared exactly, with capital letters.`};
+    if(result.in_t3===null) return {...result,warning:`T3 did not answer, so Dalan could not check that ${never[1]} ${never[2]} exists. The entry is kept.`};
+    return result;
+  }
   if(action==='on'||action==='off') {
     const harness=value('--harness')??'claude';
     if(harness!=='claude') throw new Error('only --harness claude can be woken');
@@ -109,7 +124,7 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
       configDir:env.CLAUDE_CONFIG_DIR||undefined});
     return {recorded:true,session_id:record.session_id};
   }
-  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present|w24 record PART --evidence REF|w24 status');
+  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present|threads on|off|status|never|w24 record PART --evidence REF|w24 status');
 }
 
 const text=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>part?.text??'').join('\n'):'';

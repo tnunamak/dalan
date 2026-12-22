@@ -45,6 +45,7 @@ export function testRunnerEnv(root, base = process.env) {
 /** Apply testRunnerEnv to `env` in place, for a runner whose children inherit its environment. */
 export function applyTestRunnerEnv(root, env = process.env) {
   const { PATH, NODE_OPTIONS, DALAN_CONSUMER } = testRunnerEnv(root, env);
+  delete env.T3CODE_THREAD_ID; // a suite that an agent in T3 starts must not take that thread for a requester or a reader
   env.PATH = PATH;
   env.NODE_OPTIONS = NODE_OPTIONS;
   env.DALAN_CONSUMER = DALAN_CONSUMER;
