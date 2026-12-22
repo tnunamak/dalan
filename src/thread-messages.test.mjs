@@ -97,7 +97,7 @@ test('a question is told also when the worker gave the job back, until it is ans
   const id=park(); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1); assert.match(w.texts(A)[0],new RegExp(`Request ${id}: the worker has a question`));
   w.at(RULES.readWithinMs); assert.equal(w.part.status().last_24h.started_but_not_read,1); w.store.answerQuestion(id,'q1','This one'); assert.equal(w.part.status().last_24h.started_but_not_read,0);
   w.store.answerQuestion(park(),'q1','At once'); await w.look(HOUR); assert.equal(w.texts(A).length,1,'answered before the message');
-  w.t3.down=true; park(); await w.look(73*HOUR); w.t3.down=false; await w.look(HOUR); assert.equal(w.texts(A).length,1,'no answer can be given any more');
+  const row=w.threads.get(A); row.state='held'; park(); await w.look(73*HOUR); row.state='idle'; await w.look(HOUR); assert.equal(w.texts(A).length,1,'no answer can be given any more');
 });
 
 test('an answered question and a result that was read, decided or cancelled need no message',async t=>{
