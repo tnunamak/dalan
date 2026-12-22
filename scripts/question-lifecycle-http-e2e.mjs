@@ -211,9 +211,11 @@ try {
     assert.equal(Object.hasOwn(noted,'text'),false,'the write acknowledgement need not repeat the note text');
     const pending=(await adapter.mcp('W1','list_pending',{})).value;
     assert.ok(pending.attention.some(x=>x.request_id===stdioId));
-    // After a rotation a request ID alone does not name the holder, so the worker's get is status-only; the owner reads the note.
+    // A note sent after a reclaim reaches the worker that holds the job now, and no other worker.
     const read=await adapter.mcp('W1','get',{request_id:stdioId});
-    assert.ok(read.value&&read.value.owner_notes===undefined&&read.value.report===null,read.error??'a rotated-epoch get by request ID alone is status-only');
+    assert.ok(read.value?.owner_notes?.some(x=>x.text===noteText),read.error??'the current holder reads the note on its second claim');
+    const other=await adapter.mcp('W2','get',{request_id:stdioId});
+    assert.ok(!JSON.stringify(other).includes(noteText),'another worker does not read the note');
     assert.ok((await ok('dalan_result',{request_id:stdioId})).owner_notes?.some(x=>x.text===noteText),'the owner sees the note');
 
     const correctedId='req_stdio_question_corrected';

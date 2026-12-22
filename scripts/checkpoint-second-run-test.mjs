@@ -74,9 +74,9 @@ try {
   assert.ok(second?.claim_id&&second.claim_id!==first.claim_id,JSON.stringify(second));
   assert.ok(second.epoch>first.epoch);
 
-  // After a rotation a request ID alone does not name the holder, so get is status-only; the claim reply carries the recovery.
-  assert.equal((await adapter.mcp('W1','get',{request_id:id})).value?.recovery,undefined);
-  for(const view of [second.recovery]) {
+  // This catalog has no claim_id on get, so the holder's own live claim answers: get and the claim reply carry the same recovery.
+  const reread=(await adapter.mcp('W1','get',{request_id:id})).value;
+  for(const view of [second.recovery,reread?.recovery]) {
     assert.equal(view?.kind,'open_work');
     assert.equal(view.checkpoint.summary,'Read the inputs; next compare them.');
     assert.equal(view.checkpoint.epoch,first.epoch);

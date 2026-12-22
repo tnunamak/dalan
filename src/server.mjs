@@ -2681,7 +2681,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(row.cancellation_requested||store.parkedClaim(requestId,grant.claim_id)||store.workerRunCapEnded(grant))return {};
         return {admission_record:readAdmissionRecord(store.db,requestId,{worker:true})};
       };
-      const projected=projectWorkerStatus(store,status,{claimId:a.claim_id,subject,worker,connectionId},grant=>{
+      // Only the batch catalog has a claim_id field on get. Elsewhere a second-epoch worker cannot name its grant, so its request ID
+      // stands for the live claim it holds itself; without that, notes sent after a reclaim never reach it. The grant check below still
+      // binds subject, worker and connection. Such a read cannot be told from a delayed one, so it records no claim activity.
+      const claimId=a.claim_id??(batchClaimProfile||strictJob?undefined:status.claim?.claim_id);
+      const projected=projectWorkerStatus(store,status,{claimId,subject,worker,connectionId},grant=>{
         const touched=!strictJob&&a.claim_id?store.touchClaim(requestId,grant.claim_id,subject,worker,connectionId):false;
         const row=store.get(requestId);
         const recovery=store.workerRecovery(requestId,grant.claim_id,subject,worker,connectionId);
