@@ -57,7 +57,7 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
 /** The names a read speaks as: the above and the T3 thread this program runs in, which can hold several agent sessions over time. */
 export const readerNames = options => {
   const thread = currentThread(options?.env ?? process.env);
-  return [...new Set([...consumerCandidates(options), ...(thread ? [`t3:${thread}`] : [])])];
+  return [...new Set([...consumerCandidates(options), ...(thread ? consumerCandidates({ thread, env: {} }) : [])])];
 };
 
 // A model copying the tool description can send its placeholder as if it were a name. Such a name is well-formed to the

@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from './store.mjs';
 import {createThreadMessages,messageText,THREAD_MESSAGE_RULES as RULES} from './thread-messages.mjs';
-import {threadView,turnOf} from './thread-message-transport.mjs';
+import {threadView,turnOf} from './t3-thread-messages.mjs';
 import {returnThread} from './requester-thread.mjs';
 import {sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
@@ -231,7 +231,9 @@ test('turned off and on again: a message from before is not sent, also when the 
 
 test('a repeated send that never left is not one of the few sends',async t=>{
   const w=world(t); w.part.on(); w.at(1); done(w); w.t3.beforeSend=()=>{throw new Error('lost');}; await w.look(RULES.graceMs);
+  const first=w.store.db.prepare('SELECT start_ms FROM thread_messages').get().start_ms;
   w.t3.beforeSend=()=>{throw Object.assign(new Error('no ticket'),{notSent:true});}; for(let i=0;i<RULES.maxSends+2;i++) await w.look(HOUR);
+  assert.equal(w.store.db.prepare('SELECT start_ms FROM thread_messages').get().start_ms,first,'it counts from the send that may have arrived');
   w.t3.beforeSend=null; assert.equal(w.t3.sends,0); await w.look(HOUR); assert.equal(w.texts(A).length,1);
 });
 

@@ -57,7 +57,7 @@ const SETTLED_RESULT=`(EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.reque
   OR EXISTS(SELECT 1 FROM job_deletions x WHERE x.request_id=a.request_id))`;
 
 // Loaded at the first visit: a bridge without T3 never loads its T3 code.
-const visitThread=async(...args)=>(await import('./thread-message-transport.mjs')).visitThread(...args);
+const visitThread=async(...args)=>(await import('./t3-thread-messages.mjs')).visitThread(...args);
 
 export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSAGE_RULES,log=()=>{},stopping=()=>false,newId=randomUUID}) {
   const db=store.db, now=()=>store.nowMs(), iso=ms=>new Date(ms).toISOString();
@@ -221,7 +221,7 @@ export function createThreadMessages({store,visit=visitThread,rules=THREAD_MESSA
           return true;
         });
         // Only a send that may have arrived is one of the few that a message gets.
-        if(again&&await dispatch(send,message,view)==='not_sent') db.prepare('UPDATE thread_messages SET sends=sends-1 WHERE message_id=?').run(message.message_id);
+        if(again&&await dispatch(send,message,view)==='not_sent') db.prepare('UPDATE thread_messages SET sends=sends-1,start_ms=? WHERE message_id=?').run(message.start_ms,message.message_id);
       });
     } catch(error) { log({kind:'thread_message_look_again',message_id:message.message_id,reason:String(error?.message??error).slice(0,200)}); }
   }
