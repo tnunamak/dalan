@@ -661,6 +661,38 @@ export function availableChecks(repo, dir, invalidOwnerChecks) {
   return [...checkCatalog(repo, dir, invalidOwnerChecks).keys()].sort();
 }
 
+// The files of a full commit ID never change, and every read of a job asks for them, so the last few are kept in memory. Nothing is kept for
+// a read that failed, a name that can move, or files of more than 1 MiB together.
+const pinnedMetadata = new Map(), PINNED_METADATA_MAX = 64;
+function pinnedMetadataFiles(mirror, sha) {
+  const key = `${mirror}\0${sha}`, kept = pinnedMetadata.get(key);
+  if (kept) { pinnedMetadata.delete(key); pinnedMetadata.set(key, kept); return kept; }
+  const entries = spawnSync('git', ['-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', ...checkMetadataFiles], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
+  if (entries.error || entries.status !== 0) throw new Error('cannot inspect pinned check metadata');
+  const pinnedFiles = new Set(), files = new Map();
+  for (const entry of entries.stdout.split('\0')) {
+    if (!entry) continue;
+    const separator = entry.indexOf('\t');
+    if (separator < 0) throw new Error('cannot inspect pinned check metadata');
+    const [mode] = entry.slice(0, separator).split(' ');
+    const file = entry.slice(separator + 1);
+    if (!checkMetadataFiles.has(file)) continue;
+    if (mode !== '100644' && mode !== '100755') throw new Error('check metadata must be a regular file');
+    pinnedFiles.add(file);
+  }
+  for (const file of checkMetadataFiles) {
+    if (!pinnedFiles.has(file)) continue;
+    const found = spawnSync('git', ['-C', mirror, 'show', `${sha}:${file}`], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
+    if (found.status === 0) files.set(file, found.stdout);
+    else throw new Error(`cannot read check metadata: ${file}`);
+  }
+  if (/^[0-9a-f]{40}$/.test(sha) && [...files.values()].reduce((sum, text) => sum + text.length, 0) <= CHECK_METADATA_MAX_BYTES) {
+    pinnedMetadata.set(key, files);
+    if (pinnedMetadata.size > PINNED_METADATA_MAX) pinnedMetadata.delete(pinnedMetadata.keys().next().value);
+  }
+  return files;
+}
+
 // Check metadata at a pinned commit, read with `git show` into a temp dir (no worktree). Calls fn(dir).
 export function withCheckMetadata(mirror, sha, fn) {
   const caches = path.join(workspaceRoot(), 'caches');
@@ -669,25 +701,7 @@ export function withCheckMetadata(mirror, sha, fn) {
   let deferredCleanup = false;
   const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
-    const entries = spawnSync('git', ['-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', ...checkMetadataFiles], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
-    if (entries.error || entries.status !== 0) throw new Error('cannot inspect pinned check metadata');
-    const pinnedFiles = new Set();
-    for (const entry of entries.stdout.split('\0')) {
-      if (!entry) continue;
-      const separator = entry.indexOf('\t');
-      if (separator < 0) throw new Error('cannot inspect pinned check metadata');
-      const [mode] = entry.slice(0, separator).split(' ');
-      const file = entry.slice(separator + 1);
-      if (!checkMetadataFiles.has(file)) continue;
-      if (mode !== '100644' && mode !== '100755') throw new Error('check metadata must be a regular file');
-      pinnedFiles.add(file);
-    }
-    for (const file of checkMetadataFiles) {
-      if (!pinnedFiles.has(file)) continue;
-      const found = spawnSync('git', ['-C', mirror, 'show', `${sha}:${file}`], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
-      if (found.status === 0) fs.writeFileSync(path.join(dir, file), found.stdout);
-      else throw new Error(`cannot read check metadata: ${file}`);
-    }
+    for (const [file, text] of pinnedMetadataFiles(mirror, sha)) fs.writeFileSync(path.join(dir, file), text);
     const result = fn(dir);
     if (result && typeof result.then === 'function') {
       const settled = Promise.resolve(result).finally(cleanup);

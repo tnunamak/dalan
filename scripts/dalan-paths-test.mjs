@@ -362,13 +362,14 @@ test('an unexplained passed-over choice stays unknown and reads no contents or w
   fs.writeFileSync(alternateComponent,'rechecked fixture setting');
   const forbidden=['readFileSync','writeFileSync','openSync','renameSync','copyFileSync','rmSync','readlinkSync'];
   const originals=Object.fromEntries(forbidden.map(name=>[name,fs[name]]));
-  const lstat=fs.lstatSync,readdir=fs.readdirSync;
+  const lstat=fs.lstatSync,opendir=fs.opendirSync;
   let observed=0;
   try {
    // Synthesize a changing metadata observation without any concurrent filesystem writes.
-   fs.readdirSync=(file,...args)=>{
-    const names=readdir(file,...args);
-    return file===current?[...names].sort():names;
+   fs.opendirSync=(file,...args)=>{
+    if(file!==current)return opendir(file,...args);
+    const entries=fs.readdirSync(file).sort().map(name=>({name}));
+    return {readSync:()=>entries.shift()??null,closeSync(){}};
    };
    fs.lstatSync=(file,...args)=>{
     if(file===alternateComponent&&observed++===0)throw Object.assign(new Error('fixture not yet present'),{code:'ENOENT'});
@@ -379,7 +380,7 @@ test('an unexplained passed-over choice stays unknown and reads no contents or w
      reason:'unknown',next_step:'Keep using the selected root. Run dalan paths --json again under the service HOME before changing files.'}]);
    assert(observed>1,'the current component was separately observed while explaining the chosen root');
   } finally {
-   fs.lstatSync=lstat;fs.readdirSync=readdir;
+   fs.lstatSync=lstat;fs.opendirSync=opendir;
    for(const name of forbidden)fs[name]=originals[name];
   }
  } finally {fs.rmSync(home,{recursive:true,force:true});}

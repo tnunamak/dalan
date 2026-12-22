@@ -14,6 +14,7 @@ An agent in a T3 thread was not told when a worker had a question and gave the j
 - **Questions reach the T3 thread that sent the job,** when you turned that on with `dalan wake threads on --questions`.
 - **You can say how long a job is.** `dalan submit --minutes N` (in an agent tool: `minutes`). In `limits.json`, `worker_longest_stated_minutes` sets the longest stated time for each worker. A longer job is not queued for that worker, and the reply names the workers that can take it. [More about it](docs/usage.md#submit-options).
 - **Results that nobody read are named again.** At most once a day, an agent session that starts in a repository gets one line with their number. `dalan inbox --repository OWNER/NAME` lists them.
+- **Faster answers on a bridge with many jobs.** Each read of a code job started `git` several times and listed a whole folder, and all other requests waited. Dalan now does that once for each commit.
 - **A code job on a busy computer keeps its check.** Dalan gave `git` one second to find the check of a repository; after that the job went out untested, and nothing said so. It now waits up to 5 seconds, and when it still cannot look, the answer to your submit says that the result will not be tested, and why.
 
 ## 0.9.105

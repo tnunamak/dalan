@@ -42,4 +42,14 @@ try {
   await test('pinned Git symlink metadata is refused before it becomes a regular scratch file', () => {
     assert.throws(() => checkSpecsAt('fixture/repo', repo, linked), /check metadata must be a regular file/);
   });
+  await test('a commit that was read once needs git no more; a failed read and a name that can move are not kept', () => {
+    fs.unlinkSync(path.join(repo, '.dot-bridge.json')); fs.writeFileSync(path.join(repo, '.dot-bridge.json'), metadata.replace('fixture_check', 'later_check'));
+    git(['add', '.']); git(['commit', '-qm', 'later metadata']); const later = git(['rev-parse', 'HEAD']);
+    const away = path.join(home, 'away'), ids = name => Object.keys(checkSpecsAt('fixture/repo', repo, name));
+    fs.renameSync(path.join(repo, '.git'), away);
+    assert.ok(ids(regular).includes('fixture_check')); assert.throws(() => ids(later), /cannot inspect pinned check metadata/);
+    fs.renameSync(away, path.join(repo, '.git'));
+    assert.ok(ids(later).includes('later_check')); assert.ok(ids('HEAD').includes('later_check'));
+    git(['reset', '-q', '--hard', regular]); assert.ok(ids('HEAD').includes('fixture_check'));
+  });
 } finally { fs.rmSync(home, { recursive: true, force: true }); }
