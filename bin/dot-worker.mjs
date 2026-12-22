@@ -1759,8 +1759,9 @@ async function main() {
         const effect=job?.report?.delegated_result?.requirements?.publication;
         proof=null;
         if(effect!=='branch'&&effect!=='draft') return;
-        const answer=await request('/publication/proof','POST',{id,effect:parsed.has('--branch-only')?'branch':effect},headers).catch(()=>null);
-        proof=answer?.proof??(answer?.code?{refusal:answer.code}:null);
+        const asked=parsed.has('--branch-only')?'branch':effect;
+        const answer=await request('/publication/proof','POST',{id,effect:asked},headers).catch(()=>null);
+        proof=answer?.proof?.effect===asked?answer.proof:answer?.code?{refusal:answer.code}:null;
       };
       await askProof(got);
       result=await materialize({id, got, grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),

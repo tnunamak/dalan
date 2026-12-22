@@ -120,7 +120,7 @@ import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccess
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
-import { publicationBar, readMaterializeGrant } from './patch-apply.mjs';
+import { publicationBar, readMaterializeGrant } from './publication-permission.mjs';
 import { admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
 import { admitWholeRoute } from './w4-route.mjs';

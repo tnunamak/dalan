@@ -196,11 +196,13 @@ try {
   try {
     const got = store.get(job.request_id), ask = (change = g => g, bar = () => null, effect = 'draft', extra = null) => {
       const row = structuredClone(got); change(row); return issuePublicationProof({ db: store.db, got: row, effect, bar, write: extra }); };
-    assert.equal(store.publicationProof(job.request_id, 'draft').proof?.repo, REPO); assert.ok(ask().proof); assert.ok(ask(undefined, undefined, 'branch').proof, 'a draft gets its branch first');
+    assert.equal(store.publicationProof(job.request_id, 'draft').proof?.repo, REPO); assert.ok(ask().proof); 
+    const first = ask(undefined, undefined, 'branch').proof; assert.equal(first.effect, 'branch', 'a draft gets its branch first, and that proof says so'); assert.equal(first.bound_to_write, false);
     for (const [code, change] of [
       ['result_not_current', g => { g.status = 'claimed'; }], ['result_not_current', g => { g.revised_by = 'other'; }], ['result_not_current', g => { g.cancellation_requested = true; }],
       ['result_not_current', g => { g.authority_revoked = true; }], ['result_not_current', g => { g.report.outcome = 'failed'; }], ['result_not_current', g => { g.report.late = true; }],
-      ['result_not_current', g => { g.report.result_authority = false; }], ['publication_not_requested', g => { g.report.delegated_result.requirements.publication = 'patch_only'; }],
+      ['result_not_current', g => { g.report.result_authority = false; }], ['result_not_current', g => { g.report.result_authority = null; }], ['result_not_current', g => { g.report.late = 1; }], ['result_not_current', g => { g.cancellation_requested = 1; }],
+      ['check_receipt_absent', g => { g.assignment.inputs[0].base_sha = null; g.report.delegated_result.candidate.base_sha = null; }], ['publication_not_requested', g => { g.report.delegated_result.requirements.publication = 'patch_only'; }],
       ['publication_not_requested', g => { g.publication_source = null; }], ['publication_not_requested', g => { g.publication_source.operation = 'branch'; }],
       ['publication_binding_unavailable', g => { g.publication_source.base_ref = null; }],
       ['content_origin_not_public', g => { g.assignment.inputs.push(g.assignment.inputs[0]); }], ['content_origin_not_public', g => { g.assignment.inputs[0].input_patch = diff; }],
@@ -217,7 +219,7 @@ try {
     }
     // What is sent must be the checked tree on the checked base, to the job's own repository and branch.
     const write = change => { const w = { repo: REPO, fields: ['', '', ...REPO.split('/'), '', '', 'refs/heads/main', base], binding: { outgoing: { tree: got.report.delegated_result.candidate.git_tree, parent: base } } }; change?.(w); return ask(undefined, undefined, 'draft', w); };
-    assert.ok(write().proof);
+    assert.equal(write().proof.bound_to_write, true);
     for (const [code, change] of [['destination_not_input', w => { w.repo = 'example-owner/other'; }], ['destination_not_input', w => { w.fields[3] = 'other'; }], ['destination_not_input', w => { w.fields[6] = 'refs/heads/release'; }],
       ['destination_not_input', w => { w.fields[7] = '0'.repeat(40); }], ['check_receipt_absent', w => { w.binding.outgoing.tree = '0'.repeat(40); }], ['check_receipt_absent', w => { w.binding.outgoing.parent = '0'.repeat(40); }], ['check_receipt_absent', w => { w.binding = null; }]])
       assert.equal(write(change).code, code, change.toString());

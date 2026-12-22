@@ -124,7 +124,8 @@ export function requirePublicationRoute(assignment,bar=()=>({message:'this bridg
   if(effect!=='branch'&&effect!=='draft') return;
   const barred=continues?{message:'the job continues an earlier job, and only a job that starts from GitHub alone can be published'}
     :!bringsOneGithubInput(assignment)?{message:'the job must bring exactly one GitHub repository, without an inline diff or other content'}
-      :bar(assignment.inputs[0].github_repo,effect);
+      :pinnedBaseRef(assignment)===undefined?{message:'the job must name its target branch (base_ref)'}
+        :bar(assignment.inputs[0].github_repo,effect);
   if(!barred) return;
   throw Object.assign(refuse('publication_route_unqualified',
     `Publication ${effect} is not available here: ${barred.message}. This job was not admitted. No branch or draft will be created.`),

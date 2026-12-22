@@ -21,19 +21,20 @@ const no = code => ({ code });
 /**
  * `got` is the Store's own current row for the job (Store.get), `bar` the shared rule of permission and route (publicationBar) with the
  * owner's files read now, `write` what a reserve or check wants to send. Returns {proof} or {code}.
+ * Without `write` the proof is only an answer to "may this start?" (bound_to_write false); reserve and check always pass their write.
  */
 export function issuePublicationProof({ db, got, effect, bar, write = null }) {
   const id = got?.request_id, assignment = got?.assignment, source = got?.publication_source, input = assignment?.inputs?.[0];
   const result = got?.report?.delegated_result, declared = result?.requirements?.publication;
-  if (got?.status !== 'finished' || got.revised_by || got.cancellation_requested === true || got.authority_revoked === true ||
-      got.report?.outcome !== 'completed' || got.report.late === true || got.report.result_authority === false) return no('result_not_current');
+  if (got?.status !== 'finished' || got.revised_by || got.cancellation_requested || got.authority_revoked ||
+      got.report?.outcome !== 'completed' || got.report.late || ![undefined, true].includes(got.report.result_authority)) return no('result_not_current');
   // A job that asked for a branch never gets a pull request. One that asked for a draft gets its branch first.
   if (!source || source.operation !== declared || !EFFECTS.includes(declared) || !EFFECTS.includes(effect) ||
       effect === 'draft' && declared !== 'draft') return no('publication_not_requested');
   if (!source.base_ref) return no('publication_binding_unavailable');
   if (foreignContent(db, id, assignment)) return no('content_origin_not_public');
   const sealed = readPublicationSealedPatch(db, id);
-  if (!sealed || checkReceiptProblem(got, { id, sha256: sealed.patch_sha256, baseSha: input.base_sha })) return no('check_receipt_absent');
+  if (!sealed || !/^[a-f0-9]{40}$/.test(input.base_sha) || checkReceiptProblem(got, { id, sha256: sealed.patch_sha256, baseSha: input.base_sha })) return no('check_receipt_absent');
   const repo = input.github_repo.toLowerCase();
   if (write) {
     const [, , owner, name, , , ref, base] = write.fields ?? [], outgoing = write.binding?.outgoing;
@@ -48,6 +49,6 @@ export function issuePublicationProof({ db, got, effect, bar, write = null }) {
   if (work) return no(work);
   return { proof: Object.freeze({ work: id, repo, source: input.base_sha, report: got.report.receipt_id,
     relationship: got.publication_authority.relationship_id, execution: got.execution, delivery: source.delivery_adapter,
-    operation: declared, source_sha256: source.source_sha256,
+    operation: declared, source_sha256: source.source_sha256, effect, bound_to_write: write !== null,
     execution_qualified: true, delivery_qualified: true, publication_qualified: true }) };
 }

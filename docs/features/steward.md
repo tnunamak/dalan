@@ -6,6 +6,8 @@ If you run Dalan jobs every day, you do the same chores after each one: open a p
 
 One pass (`dalan steward tick`) does three duties in order.
 
+In this version the publish duty opens no branch and no pull request: the steward does not ask for the proof that [publishing needs](publish-pr.md#which-jobs-can-be-published). It says why in its output. The other duties work.
+
 1. **Publish.** The steward reads every job receipt in the bridge home that was written at or after `publish_since` minus 48 hours, asks the bridge which of them are finished, and fetches each finished job about once. For each finished implementation job you own that has a sealed patch, in a repository you marked `publish`, finished after `publish_since`, it runs the same step as `dalan materialize ID --standing-only` and opens a draft pull request. It needs the standing grant in `materialize.json`. A per-pull-request grant never publishes from the steward. It publishes each job once. The branch is named `dalan/v1/<hash>` for the commit it holds, and a rerun that makes a different commit gets a new name; it never replaces a branch. The standing grant allows the branch push only. A draft pull request is opened only when the grant carries `"draft": true`; without it the steward records the branch as published with no pull request and decides it by the branch (below).
 2. **Repair** (only for repositories with a `repair` entry). For pull requests whose branch is a Dalan branch (`dalan/<id>` or `dalan/v1/<hash>`) and whose job this computer owns or published:
    - If the branch head is a commit the steward did not push, a person worked on it. The steward records `human_owned` and stops for that pull request.
