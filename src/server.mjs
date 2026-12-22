@@ -4583,7 +4583,11 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());
-      if(action==='threads'&&body.rule) { const kept=threadMessages.setRule(body.rule); return json(res,200,kept.ok&&body.rule.add!==false?{...kept,in_t3:await threadMessages.inT3(body.rule)}:kept); }
+      if(action==='threads'&&(body.rule||body.never)) { // `never` alone is what the 0.9.104 command sends
+        const rule=body.rule??{...body.never,list:'never'}, kept=threadMessages.setRule(rule);
+        return json(res,200,kept.ok&&rule.add!==false?{...kept,in_t3:await threadMessages.inT3(rule)}:kept);
+      }
+      if(action==='threads'&&typeof body.on!=='boolean') return json(res,400,{error:'on must be true or false'}); // never read an unknown request as "off"
       if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
       return json(res,404,{error:'unknown wake action'});
     }

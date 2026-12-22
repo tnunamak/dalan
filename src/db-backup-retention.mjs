@@ -76,7 +76,13 @@ function prune(copies,key) {
   }catch(error){warnings.push('Could not remove a managed copy: '+copy.file+' ('+(error.code??'error')+')');}
   return warnings.length?{...result,warnings}:result;
 }
-const proofFolder=/^\.rotation-proof-[A-Za-z0-9]{6}$/;
+/** A folder that a killed proof left: made by `mkdtemp` below, private, and with nothing in it but restore stages. */
+function leftProof(dir,name) {
+  if(!/^\.rotation-proof-[A-Za-z0-9]{6}$/.test(name))return false;
+  const file=path.join(dir,name),stat=fs.lstatSync(file,{throwIfNoEntry:false});
+  return stat?.isDirectory()===true&&(stat.mode&0o777)===0o700&&(typeof process.getuid!=='function'||stat.uid===process.getuid())&&
+    fs.readdirSync(file).every(inside=>inside.startsWith('.restore-stage-'));
+}
 // Old copies go only when the new one passes the read-only proof of the service's own backup check (service-recovery-point.mjs).
 function pruneAfterProof(dbFile,copy,copies,key,{witnessRoot,configRoot}) {
   if(!copies.length)return none();
@@ -84,7 +90,7 @@ function pruneAfterProof(dbFile,copy,copies,key,{witnessRoot,configRoot}) {
   try {
     const dir=path.dirname(dbFile);
     // The caller holds the backup lock, so a folder with this name is from a process that was killed. It may hold a plain copy of the database.
-    for(const name of fs.readdirSync(dir))if(proofFolder.test(name))fs.rmSync(path.join(dir,name),{recursive:true,force:true});
+    for(const name of fs.readdirSync(dir))if(leftProof(dir,name))fs.rmSync(path.join(dir,name),{recursive:true,force:true});
     scratch=fs.mkdtempSync(path.join(dir,'.rotation-proof-'));
     fs.chmodSync(scratch,0o700);
     const plan=restoreDatabase(dbFile,copy.path,{

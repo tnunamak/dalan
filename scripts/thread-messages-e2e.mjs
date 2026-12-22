@@ -112,6 +112,11 @@ try {
   await dalan(['wake', 'threads', 'only', 'add', 'thread:another-thread-0001']); const alone = await finish(await submit()), named = await finish(await submit({ ...session(1), T3CODE_THREAD_ID: 'another-thread-0001' }));
   await waitFor(() => t3.threads.get('another-thread-0001').messages.some(m => m.text.includes(named)), 'the later result of the named thread'); assert.equal(told(alone), 0, 'only the named thread');
   assert.equal((await dalan(['wake', 'threads', 'never', 'add', 'model:fixture-model'])).in_t3, true); assert.deepEqual((await dalan(['wake', 'threads', 'only', 'remove', 'thread:another-thread-0001'])).only, []);
+  // An owner command of 0.9.104 (`never`) still works, and a request that this version does not know turns nothing off.
+  const post = body => new Promise((done, fail) => { const text = JSON.stringify(body); http.request({ socketPath: adminSocketPath(data), path: '/w2/wake/threads', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), 'x-operator-key': readFileSync(join(config, 'operator.key'), 'utf8').trim() } },
+    res => { let out = ''; res.on('data', b => out += b); res.on('end', () => done({ status: res.statusCode, body: JSON.parse(out) })); }).on('error', fail).end(text); });
+  assert.ok((await post({ never: { kind: 'account', id: 'earlier-form', add: true } })).body.never.includes('account:earlier-form')); await post({ never: { kind: 'account', id: 'earlier-form', add: false } });
+  assert.equal((await post({ unknown: true })).status, 400); assert.equal((await dalan(['wake', 'threads', 'status'])).on, true, 'still on');
   await waitFor(() => waits('never_model'), 'the look at the excluded model'); assert.equal(told(alone), 0); await dalan(['wake', 'threads', 'never', 'remove', 'model:fixture-model']); await waitFor(() => told(alone), 'the result after the model is allowed');
   console.log('PASS an excluded account waits, a held follow-up is told, and none means none');
   assert.equal((await dalan(['wake', 'threads', 'off'])).on, false); assert.ok(existsSync(data));
