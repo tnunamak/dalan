@@ -137,7 +137,8 @@ test('a thread whose ID begins with thread: is excluded in both spellings, and t
   for(const id of [child,child.slice('thread:'.length)]) {
     const w=world(t); w.thread(child); w.part.on(); assert.equal(w.part.setNever({kind:'thread',id}).ok,true); assert.equal(await w.part.inT3({kind:'thread',id}),true); w.at(1);
     w.finish(w.submit(child)); await w.look(2*HOUR); assert.equal(w.t3.sends,0,id);
-    w.part.setNever({kind:'thread',id,add:false}); await w.look(2*HOUR); assert.equal(w.texts(child).length,1);
+    for(const other of [child,child.slice('thread:'.length)]) { w.part.setNever({kind:'thread',id}); assert.deepEqual(w.part.setNever({kind:'thread',id:other,add:false}).never,[]); }
+    await w.look(2*HOUR); assert.equal(w.texts(child).length,1);
   }
   const w=world(t); assert.deepEqual([await w.part.inT3({kind:'account',id:'account-one'}),await w.part.inT3({kind:'account',id:'Account-One'}),await w.part.inT3({kind:'thread',id:'no-such-thread'})],[true,false,false]);
   w.t3.down=true; assert.equal(await w.part.inT3({kind:'account',id:'account-one'}),null);
@@ -210,6 +211,14 @@ test('a running turn that ended while the message was on its way: the turn it st
     const w=world(t); w.part.on(); w.at(1); done(w); w.threads.get(A).state='running'; w.t3.loseAnswer=lose; w.t3.beforeSend=()=>{w.threads.get(A).state='idle';};
     await w.look(RULES.graceMs); w.t3.beforeSend=null; w.t3.loseAnswer=false; await w.look(RULES.lookAgainMs); assert.deepEqual([w.texts(A).length,w.part.status().last_24h.started],[1,1]);
   }
+});
+
+test('a start whose moment stays unknown counts a little longer than a day, and a message that waits for the limit is shown',async t=>{
+  const w=world(t); w.restart({rules:{...RULES,startsPerThread:1,keptForQuestions:0}}); w.part.on(); w.at(1); done(w); w.t3.shows=false; await w.look(RULES.graceMs); assert.equal(w.t3.sends,1);
+  done(w); await w.look(RULES.windowMs+RULES.startSlackMs-60_000); assert.equal(w.t3.sends,1,'T3 may have started it later than Dalan stored it'); await w.look(2*RULES.recheckMaxMs); assert.equal(w.t3.sends,2);
+  const x=world(t); x.restart({rules:{...RULES,startsPerThread:1,keptForQuestions:0}}); x.part.on(); x.at(1); done(x); x.t3.beforeSend=()=>{throw new Error('lost');}; await x.look(RULES.graceMs); x.t3.beforeSend=null;
+  x.store.db.prepare("INSERT INTO thread_messages VALUES('earlier',?,'x',?,'delivered',1,?,?)").run(A,x.store.nowMs(),x.store.nowMs(),x.store.nowMs());
+  await x.look(HOUR); assert.equal(x.t3.sends,0); assert.deepEqual(x.part.status().waiting,[{thread:A,reason:'limit'}]); await x.look(RULES.windowMs); assert.deepEqual(x.part.status().waiting,[]);
 });
 
 test('results sent again do not use the starts kept for questions',async t=>{
@@ -314,5 +323,6 @@ test('what a message would do in a thread now',()=>{
   const view=(runs,thread={})=>threadView({thread:{id:A,providerInstanceId:'acc',...thread},runs,messages:[]}).state, run=(status,ordinal=1)=>({id:`r${ordinal}`,status,ordinal});
   assert.equal(threadView(null).state,'gone'); assert.equal(view([]),'open'); assert.equal(view([run('completed')]),'open'); assert.equal(view([run('failed')]),'open'); assert.equal(view([run('running')]),'open'); assert.equal(view([run('queued')]),'open'); assert.equal(view([run('running'),run('queued',2)]),'open');
   assert.equal(view([run('completed',1),run('interrupted',2)]),'held'); assert.equal(view([run('interrupted',1),run('completed',2)]),'open'); assert.equal(view([run('a status from the future')]),'held');
+  const waits=held=>({...run('queued',2),queueHeld:held}); assert.equal(view([run('interrupted'),waits(true)]),'held','stopped while messages waited'); assert.equal(view([run('running'),waits(false)]),'open');
   for(const field of ['deletedAt','archivedAt','settledAt']) assert.equal(view([run('completed')],{[field]:'2026-01-01T00:00:00Z'}),'gone');
 });

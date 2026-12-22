@@ -15,7 +15,8 @@ const MINUTE=60_000, DAY=24*60*MINUTE;
 export const THREAD_MESSAGE_RULES=Object.freeze({
   graceMs:2*MINUTE,          // the agent may still be there and read it itself
   spacingMs:10*MINUTE,       // between two messages to one thread; a question does not wait for this
-  startsPerThread:20, startsTotal:100, windowMs:DAY, // turns started; a message into a running turn is free
+  startsPerThread:20, startsTotal:100, windowMs:DAY, // turns started; a message that joined a running turn is free
+  startSlackMs:10*MINUTE, // a start whose moment stays unknown may be this much later than the message was stored
   keptForQuestions:5, keptForQuestionsTotal:20,      // the last starts of the limit are for questions only
   maxAgeMs:3*DAY,            // older than this: the inbox only
   readWithinMs:10*MINUTE,    // a started thread should have read something by then
@@ -69,6 +70,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const isOn=()=>setting('on')!==null, questionsOn=()=>isOn()&&setting('questions')!==null;
   // Some T3 thread IDs begin with `thread:` themselves. The owner may give such an ID as it is, or with the prefix of the command.
   const never=(kind,id)=>id!==null&&(setting(`never:${kind}:${id}`)!==null||kind==='thread'&&id.startsWith('thread:')&&setting(`never:${id}`)!==null);
+  const held=new Map(); // message -> {thread,reason}: a message that may have to go again, and why it does not go now
   const later=new Map(); // thread -> {at,wait}: a thread that could not get a message is looked at less and less often
 
   /** Called before each job is stored, with null when its sender named no thread, so no crash leaves a job without its thread and no job
@@ -111,7 +113,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
 
   // Every message counts as a start from the moment it is stored. Only T3's own record, that it joined a turn, takes it off again (learn).
   const starts=(at,threadId=null,except='')=>db.prepare(`SELECT count(*) n FROM thread_messages WHERE start_ms>? AND message_id<>?${threadId===null?'':' AND thread_id=?'}`)
-    .get(at-rules.windowMs,except,...(threadId===null?[]:[threadId])).n;
+    .get(at-rules.windowMs-rules.startSlackMs,except,...(threadId===null?[]:[threadId])).n;
   const overLimit=(at,threadId,asks,except)=>starts(at,threadId,except)>=rules.startsPerThread-(asks?0:rules.keptForQuestions)||
     starts(at,null,except)>=rules.startsTotal-(asks?0:rules.keptForQuestionsTotal);
   /** The owner's rules and the thread's own state, for a first send and for a repeated one. `view` is T3's answer; null before it is asked. */
@@ -207,7 +209,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   /** A message whose answer was lost, that an update or a crash interrupted, or whose turn T3 did not show yet. T3 keeps each message ID: when the thread shows it, it
    *  arrived. When not, the same ID and text go again, and T3 takes one ID only once, so a message that did arrive is not repeated. */
   async function lookAgain(message) {
-    const at=now(), age=at-message.created_ms;
+    const at=now(), age=at-message.created_ms; held.delete(message.message_id);
     if(age>rules.windowMs) return settle(message.message_id,message.state==='accepted'?'delivered':'unknown');
     db.prepare('UPDATE thread_messages SET next_ms=? WHERE message_id=?').run(at+Math.min(rules.lookAgainMaxMs,Math.max(rules.lookAgainMs,age)),message.message_id);
     try {
@@ -218,7 +220,8 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
           if(message.state==='accepted') return false; // T3 took it, so it never goes again
           if(stale(message)||message.sends>=rules.maxSends||!unread(message.message_id)) { settle(message.message_id,'unknown'); return false; }
           const asks=asksIn(message.message_id);
-          if(closedTo(now(),message.thread_id,view,asks)!==null||overLimit(now(),message.thread_id,asks,message.message_id)) return false;
+          const reason=closedTo(now(),message.thread_id,view,asks)??(overLimit(now(),message.thread_id,asks,message.message_id)?'limit':null);
+          if(reason!==null) { held.set(message.message_id,{thread:message.thread_id,reason}); return false; }
           db.prepare('UPDATE thread_messages SET sends=sends+1,start_ms=? WHERE message_id=?').run(now(),message.message_id);
           return true;
         });
@@ -256,9 +259,13 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const off=()=>store.inTransaction(()=>{ put('on',null); return {ok:true,...status()}; });
   function setNever({kind,id,add=true}) {
     if(!(kind==='thread'?isThreadId(id):kind==='account'&&typeof id==='string'&&ACCOUNT.test(id))) return {ok:false,reason:'invalid_never',fix:'dalan wake threads never add thread:ID, or account:ID'};
-    return store.inTransaction(()=>{ put(`never:${kind}:${id}`,add?1:null); return {ok:true,...status()}; });
+    return store.inTransaction(()=>{
+      put(`never:${kind}:${id}`,add?1:null);
+      if(!add&&kind==='thread') for(const same of [`thread:${id}`,...(id.startsWith('thread:')?[id.slice('thread:'.length)]:[])]) put(`never:thread:${same}`,null); // the other spelling
+      return {ok:true,...status()};
+    });
   }
-  /** Whether T3 shows the thread, or a thread on the account, that `never` names: true, false, or null when T3 does not answer. */
+  /** Whether T3 lists the thread, or a thread on the account, that `never` names: true, false, or null when T3 does not answer. */
   async function inT3({kind,id}) {
     try { return (await list()).some(row=>kind==='account'?row.account===id:row.id===id||row.id===`thread:${id}`); } catch { return null; }
   }
@@ -269,7 +276,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     const counts=db.prepare("SELECT count(*) messages,coalesce(sum(state='unknown'),0) unknown FROM thread_messages WHERE created_ms>?").get(since);
     return {on:isOn(),questions:questionsOn(),limits:{per_thread_24h:rules.startsPerThread,total_24h:rules.startsTotal},
       last_24h:{...counts,started:starts(at),started_but_not_read:notRead.length},not_read:notRead.slice(0,20).map(row=>({thread:row.thread_id,started_at:iso(row.start_ms)})),
-      waiting:[...later].map(([thread,row])=>({thread,reason:row.reason})).slice(0,20),
+      waiting:[...held.values(),...[...later].map(([thread,row])=>({thread,reason:row.reason}))].slice(0,20),
       never:db.prepare("SELECT key FROM thread_message_settings WHERE key LIKE 'never:%' ORDER BY key").all().map(row=>row.key.slice(6))};
   }
   return {record,threadOf,tick,on,off,setNever,inT3,status,isOn,

@@ -17,6 +17,8 @@ export function threadView(projection) {
   if(thread.deletedAt) return view('gone','deleted');
   if(thread.archivedAt) return view('gone','archived');
   if(thread.settledAt) return view('gone','settled');
+  // Stop leaves the messages that waited behind the turn in a held queue. A new message would release them all.
+  if((projection.runs??[]).some(run=>run.status==='queued'&&run.queueHeld===true)) return view('held','queue_held');
   const latest=[...(projection.runs??[])].sort((a,b)=>(b.ordinal??0)-(a.ordinal??0))[0];
   if(!latest||ENDED_RUNS.has(latest.status)) return view('open');
   if(heldRunStatuses.includes(latest.status)) return view('held','stopped');
@@ -34,12 +36,12 @@ export function turnOf(projection,messageId) {
 }
 const holds=(projection,messageId)=>(projection?.messages??[]).some(m=>m.id===messageId)||turnOf(projection,messageId)==='started';
 
-/** Every thread that T3 shows, with its account. */
+/** Every thread in T3's list, with its account. T3 leaves archived threads out of it. */
 export async function listThreads() {
   const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
   try {
     const shell=await authenticatedRequest(target.origin,session.token,'/api/orchestration/shell');
-    return [...(shell?.threads??[]),...(shell?.archivedThreads??[])].filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null}));
+    return (shell?.threads??[]).filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null}));
   } finally { await revokeSession(command,target.baseDir,session.sessionId); }
 }
 

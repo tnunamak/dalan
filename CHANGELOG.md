@@ -11,7 +11,7 @@ An agent in T3 Code can carry on by itself when its result is ready. Before, it 
 
 ### Changes
 
-- **Agents in T3 threads carry on.** Turn it on with `dalan wake threads on`, and add `--questions` for the questions of a worker. When a result was not read for 2 minutes, its thread gets one message that names what is ready for it, up to 20 jobs, and an idle thread starts a turn. It is off until you turn it on, and a later update leaves it on. The limit is 20 started turns per thread and 100 in all in 24 hours. You can exclude a thread or a whole T3 account, and the command tells you when T3 knows no such name. [More about it](docs/t3-integration.md#carry-on-in-t3).
+- **Agents in T3 threads carry on.** Turn it on with `dalan wake threads on`, and add `--questions` for the questions of a worker. When a result was not read for 2 minutes, its thread gets one message that names what is ready for it, up to 20 jobs, and an idle thread starts a turn. It is off until you turn it on, and a later update leaves it on. The limit is 20 started turns per thread and 100 in all in 24 hours. You can exclude a thread or a whole T3 account, and the command tells you when T3 lists no such name. [More about it](docs/t3-integration.md#carry-on-in-t3).
 - **A thread that you move to another account can still read its results.** For Dalan it was another agent then, so its results stayed unread in the inbox.
 - **Finished patches stay longer.** A patch that nobody decided about stays 90 days, and a patch with a decision stays 30 days after it. Both were deleted after 14 days.
 
