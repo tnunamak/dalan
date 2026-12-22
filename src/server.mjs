@@ -1879,7 +1879,7 @@ async function handOffOnPollLegacy(principal,connectionId,freeSlots,signal) {
     const exchange=store.w1Exchanges.openFor(worker,subject,connectionId);
     if(store.w1Exchanges.beforeReady(exchange)) return null;
     if(exchange&&!store.w1Exchanges.mayGrant(exchange)) store.w1Exchanges.dispose(exchange.finish_key,'expired');
-    const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+    const pending=store.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.state='active'
         AND a.status='claimed' AND a.cancelled_at IS NULL
@@ -1919,7 +1919,7 @@ function handOffOnPoll(principal,connectionId,signal) {
   // list_pending identifies a transport, not the exact acquisition run of a finish.
   // It may replay an already-active grant on this transport, but cannot use a released seat.
   // A delayed failure exchange is collected only by retrying that exact finish (see finishReply), never by poll.
-  const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+  const pending=store.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.transport_session_id IS ? AND c.state='active'
         AND a.status='claimed' AND a.cancelled_at IS NULL
@@ -4460,7 +4460,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const currentWorkers=loadEffectiveOwnerWorkers(workersFile);
       const grants=[
-        ...store.db.prepare("SELECT c.*,a.relationship_id FROM claims c JOIN assignments a USING(request_id) WHERE c.state='active' AND a.status='claimed'").all().filter(row=>!store.leaseExpired(row)).map(row=>({request_id:row.request_id,worker:row.worker,relationship_id:row.relationship_id,expires_at:store.leaseExpiresAt(row),enforcer:'claim_lease'})),
+        ...store.db.prepare("SELECT c.*,a.relationship_id FROM assignments a CROSS JOIN claims c USING(request_id) WHERE c.state='active' AND a.status='claimed'").all().filter(row=>!store.leaseExpired(row)).map(row=>({request_id:row.request_id,worker:row.worker,relationship_id:row.relationship_id,expires_at:store.leaseExpiresAt(row),enforcer:'claim_lease'})),
         ...projectToolGrants(store.db, store.nowMs(), raw => safeDiagnostic(raw, 300)),
         ...store.db.prepare('SELECT d.request_id,d.revision,d.approved_at,a.relationship_id FROM destination_approvals d JOIN assignments a USING(request_id)').all().map(row=>({...row,enforcer:'destination_approval',expires_at:null})),
         ...store.activeSubscriptions().map(({id,principal,worker,expires_at})=>({id,principal,worker,expires_at,enforcer:'subscription'})),

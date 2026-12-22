@@ -124,7 +124,7 @@ export function createMetricsThread({ file, clock, createWorker = spawnThread, d
 export function snapshotExpiredClaims(db, nowMs, monotonic, bootId) {
   const until = new Date(nowMs).toISOString();
   const claims = db.prepare(`WITH candidate_ids AS (
-      SELECT c.request_id FROM claims c JOIN assignments a USING(request_id)
+      SELECT c.request_id FROM assignments a CROSS JOIN claims c USING(request_id)
         WHERE a.status='claimed' AND c.state='active' AND +c.claimed_at<=:until
       UNION SELECT request_id FROM lifecycle_events WHERE at>:until
         AND type IN ('queued','claimed','completed','cancelled','abandoned')

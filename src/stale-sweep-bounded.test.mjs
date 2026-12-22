@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {test} from 'node:test';
 import {Store} from './store.mjs';
 
@@ -48,4 +49,27 @@ test('ordinary stale sweep page has two active-index seeks, not a history scan o
     assert.match(plan,/SEARCH claims USING INDEX claims_active_sweep_order/);
     assert.doesNotMatch(plan,/SCAN |TEMP B-TREE/);
   }
+});
+
+// A finished job keeps its claim row in state 'active', so "active claims of this worker" grows with history. A question
+// about the jobs held now must start from the open jobs (assignments.status), or every worker poll reads every past job.
+const literals=/`(?:[^`\\]|\\.)*`|"(?:[^"\\\n]|\\.)*"/g;
+const heldJobs=sql=>/\bJOIN\b/.test(sql)&&/\bclaims c\b/.test(sql)&&/\bassignments a\b/.test(sql)&&/^\s*(?:SELECT|WITH)\b/.test(sql)
+  &&sql.includes("a.status='claimed'")&&sql.includes("c.state='active'")&&!/\brequest_id=\?/.test(sql)&&!/\bLEFT JOIN claims c\b/.test(sql);
+
+test('every question about the jobs held now starts from the open jobs, not from the claim history',t=>{
+  const s=new Store(':memory:'); t.after(()=>s.db.close());
+  const src=new URL('./',import.meta.url), bad=[]; let seen=0;
+  for(const file of fs.readdirSync(src).filter(name=>name.endsWith('.mjs')&&!name.endsWith('.test.mjs')))
+    for(const [literal] of fs.readFileSync(new URL(file,src),'utf8').matchAll(literals)) {
+      const sql=literal.slice(1,-1).replace(/\$\{[^}]*\}/g,'0');
+      if(!heldJobs(sql)) continue;
+      seen++;
+      const plan=s.db.prepare('EXPLAIN QUERY PLAN '+sql).all().map(row=>row.detail).filter(line=>/^(SCAN|SEARCH) /.test(line));
+      const claims=plan.findIndex(line=>/^\w+ c\b/.test(line)), open=plan.findIndex(line=>/^SEARCH a\b.*\(status=\?/.test(line));
+      if(open<0||claims<open) bad.push(`${file}: ${sql.replace(/\s+/g,' ').slice(0,160)}\n  ${plan.join('\n  ')}`);
+    }
+  // Exact, so that a statement this search no longer sees fails here. Added or removed one on purpose: change the number.
+  assert.equal(seen,23,'statements about the jobs held now');
+  assert.deepEqual(bad,[]);
 });
