@@ -149,6 +149,34 @@ test('batch unstarted cap is transactional and a duplicate cannot consume anothe
   assert.ok(take(store)(pending,'after-start','queued').claim_id);
 });
 
+// Measured on a live bridge 12-21: with 18 jobs waiting a hosted worker took 8 jobs in 31 s, never started 6 and dropped them all.
+test('a burst of batch claims stops at the worker\'s own unstarted ceiling, and only a real start opens the next place',async t=>{
+  const ids=Array.from({length:18},(_,i)=>`burst_${String(i).padStart(2,'0')}_fixture`);
+  const base={leaseMs:3_600_000,laneCapacity:8,workerMaxClaims:{[worker]:8},workerStartWindowMs:{[worker]:120_000}};
+  const burst=async(limits,waiting=ids.slice(0,9))=>{
+    const {store,advance}=fixture(t,waiting,{limits,capacity:8}),held=[];
+    for(let n=0;n<9;n++) {
+      const reply=await store.claimBatch({...options,next:1,available:8,acquisitionId:`burst-${n}`},take(store,{leaseMs:3_600_000}));
+      held.push(...reply.claims); advance(4_000);
+    }
+    return {store,held};
+  };
+  assert.equal((await burst(base)).held.length,8,'without the ceiling the burst fills every lane');
+  assert.equal((await burst({...base,maxUnstartedClaims:1,workerMaxUnstartedClaims:{[worker]:0}})).held.length,8,'the worker\'s own 0 turns the general ceiling off');
+  assert.equal((await burst({...base,workerMaxUnstartedClaims:{muse:2}})).held.length,8,'another worker\'s ceiling does not apply');
+  const {store,held}=await burst({...base,workerMaxUnstartedClaims:{[worker]:2}},ids);
+  assert.equal(held.length,2);
+  assert.equal(ids.filter(id=>store.get(id).status==='queued').length,16,'the other jobs stay in the queue for a worker that will start them');
+  const next=ids.find(id=>store.get(id).status==='queued'),claim=take(store,{leaseMs:3_600_000});
+  const refused=e=>e.code==='unstarted_claim_limit'&&/start one with a call in its workspace/.test(e.message)&&!/post progress on it/.test(e.message);
+  assert.throws(()=>claim(next,'burst-early','queued'),refused);
+  store.progress(held[0].request_id,held[0].claim_id,'Taken, will start soon.',subject,false,worker);
+  assert.throws(()=>claim(next,'burst-note','queued'),refused,'a note is not a start, and the refusal says so');
+  assert.equal(store.recordSuccessfulClaimWork(held[0].request_id,held[0].claim_id,subject,worker),true);
+  assert.ok(claim(next,'burst-started','queued').claim_id);
+  assert.throws(()=>claim(ids.at(-1),'burst-again','queued'),refused,'one start opens one place');
+});
+
 test('an empty batch replays its original zero-grant receipt with capacity now available',async t=>{
   const {store,open}=fixture(t,['batch_zero_fixture']);
   const empty=await store.claimBatch({...options,available:0},impossible);

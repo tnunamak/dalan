@@ -462,6 +462,11 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(typeof fairRequeue!=='boolean') throw new Error('invalid fair_requeue');
   const maxUnstartedClaims=value.max_unstarted_claims??0;
   if(!Number.isSafeInteger(maxUnstartedClaims)||maxUnstartedClaims<0||maxUnstartedClaims>8)throw new Error('invalid max_unstarted_claims');
+  // The same ceiling for one worker. It replaces max_unstarted_claims for that worker; 0 leaves the ceiling off.
+  const workerMaxUnstartedClaims=value.worker_max_unstarted_claims??{};
+  if(value.worker_max_unstarted_claims===null||typeof workerMaxUnstartedClaims!=='object'||Array.isArray(workerMaxUnstartedClaims)||
+    Object.entries(workerMaxUnstartedClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<0||n>8))
+    throw new Error('invalid worker_max_unstarted_claims');
   const recentClaimWorkMs=value.recent_claim_work_ms??900000;
   if(!Number.isSafeInteger(recentClaimWorkMs)||recentClaimWorkMs<60000||recentClaimWorkMs>604800000)throw new Error('invalid recent_claim_work_ms');
   const workerHeartbeatMs=value.worker_heartbeat_ms??{};
@@ -564,7 +569,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   }
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {maxFencedClaimDropsPerJob,...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {maxFencedClaimDropsPerJob,...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -4196,12 +4201,19 @@ export class Store {
       AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(row.worker,row.subject,row.request_id)
       .some(o=>Date.parse(o.last_successful_work_at)>windowEnd||this.claimWorkEvidence(o));
   }
-  ordinaryUnstartedClaimRoom(subject,worker,excludeId=null) {
-    // M-513: no new claim while this worker holds a claim past its start window with no work evidence (claimUnworked).
-    if(this.startWindowMs(worker)!==null&&this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+  maxUnstartedClaims(worker) {
+    const own=this.limits.workerMaxUnstartedClaims??{};
+    return Object.hasOwn(own,worker)?own[worker]:this.limits.maxUnstartedClaims??0;
+  }
+  // M-513: this worker holds a claim past its start window with no work evidence (claimUnworked).
+  holdsUnworkedClaim(subject,worker,excludeId=null) {
+    return this.startWindowMs(worker)!==null&&this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`)
-      .all(subject,worker,excludeId,excludeId).some(c=>this.claimUnworked(c)&&!this.deadlineExpired(c)&&!this.silenceExpired(c)&&!this.workerRunCapEnded(c)))return 0;
-    const max=this.limits.maxUnstartedClaims??0;
+      .all(subject,worker,excludeId,excludeId).some(c=>this.claimUnworked(c)&&!this.deadlineExpired(c)&&!this.silenceExpired(c)&&!this.workerRunCapEnded(c));
+  }
+  ordinaryUnstartedClaimRoom(subject,worker,excludeId=null) {
+    if(this.holdsUnworkedClaim(subject,worker,excludeId))return 0;
+    const max=this.maxUnstartedClaims(worker);
     if(max===0)return null; // disabled, not exhausted
     const held=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active'
@@ -4210,11 +4222,17 @@ export class Store {
     const used=held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length;
     return Math.max(0,max-used);
   }
+  // The two rules accept different proof of a start, so the refusal names the one that applies.
+  unstartedClaimAdvice(subject,worker,excludeId=null) {
+    return this.holdsUnworkedClaim(subject,worker,excludeId)
+      ?'you hold a job with no work on it yet; post progress on it, finish it or release it before claiming another'
+      :'you hold as many unstarted jobs as you may; start one with a call in its workspace, finish it or release it before claiming another (a progress note does not start a job)';
+  }
   assertUnstartedClaimRoom(subject,worker,id) {
-    if((this.limits.maxUnstartedClaims??0)===0&&this.startWindowMs(worker)===null)return;
+    if(this.maxUnstartedClaims(worker)===0&&this.startWindowMs(worker)===null)return;
     if(!this.db.isTransaction)throw new Error('unstarted claim check requires a caller-owned transaction');
     if(this.ordinaryUnstartedClaimRoom(subject,worker,id)===0)
-      throw Object.assign(new Error('unstarted_claim_limit: you hold a job with no work on it yet; post progress on it, finish it or release it before claiming another'),{code:'unstarted_claim_limit'});
+      throw Object.assign(new Error(`unstarted_claim_limit: ${this.unstartedClaimAdvice(subject,worker,id)}`),{code:'unstarted_claim_limit'});
   }
   refreshClaimActivity(id,claimId) {
     const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);

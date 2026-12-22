@@ -1734,7 +1734,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     gap_wait_ms>0&&ready.length>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
-    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit','A job you hold has no progress yet. Post progress on it, finish it or release it before claiming more.']:
+    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit',store.unstartedClaimAdvice(principal.subject,principal.worker).replace(/^y/,'Y')+'.']:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
