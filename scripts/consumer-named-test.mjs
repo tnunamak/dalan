@@ -889,7 +889,7 @@ test('submit admission owner CLI projects only the named typed refusal on its 40
 test('submit admission typed held and routed controls precede semantic checks',async()=>{
   const controls=await import('../src/submit-controls.mjs');
   const http=fs.readFileSync(path.join(repo,'src/server.mjs'),'utf8');
-  const start=http.indexOf('async function submitPolicy(body,req,dryRun) {')+'async function submitPolicy(body,req,dryRun) {'.length;
+  const start=http.indexOf('async function submitPolicy(body,req,dryRun,statedMinutes) {')+'async function submitPolicy(body,req,dryRun,statedMinutes) {'.length;
   const policy=new Function('body','req','dryRun','store','PULL_PAGE_PREFIX','validateSubmitControls',
     http.slice(start,http.indexOf('  const consumer=',start)));
   const opts={assignment:job(),consumer:false,max_queued:0};

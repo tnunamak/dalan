@@ -53,6 +53,8 @@ When that ceiling is on, free lanes and claimable lanes can differ: the worker m
 
 Operators can set a per-worker ceiling in `limits.json` with `worker_max_claims`, for example `{"worker_max_claims":{"hosted_worker":3}}`. This is a hard live-grant limit across principals for that worker, not an additional slot budget. An offer may be lower because the worker declares fewer slots, other limits apply, or work is not ready. Unconfigured workers keep their existing capacity.
 
+For a worker whose runs are short, set the longest job it is given in `limits.json` with `worker_longest_stated_minutes`, for example `{"worker_longest_stated_minutes":{"hosted_worker":5}}` (1 to 1440). It applies when a job is sent, and only to jobs whose sender states a time with `--minutes`; see [Submit options](usage.md#submit-options). A worker without an entry has no longest time.
+
 To estimate a ceiling, group completed claim-to-completion intervals into clock hours and add their overlap within each hour. Compare hours with enough eligible queued demand to exercise capacity (for example, 30 minutes). Exclude abandoned and cancelled claims; use rounded-up p90 only for a sufficient sample, and retain the existing configured capacity for sparse samples. This estimates concurrency observed completing, not a safe maximum or proof of idle time. Verify throughput and tail pickup after a change before expanding it.
 
 Older profiles and single-request calls are unchanged. Only enable the opt-in catalog after coordinating the deployment pin and refreshing the connector's tool schema. Until both advertise `next`, continue using `request_id`.

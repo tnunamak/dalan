@@ -87,6 +87,8 @@ export const COMMANDS = [
       '  --wait                    wait for the result before returning', '  --timeout S               with --wait: seconds to wait, 1 to 3600 (default: 300)', '  --dry-run                 check the assignment and store nothing',
       '  --queue-anyway            queue even when the bridge would defer or warn', '  --refuse-defer            fail instead of deferring',
       '  --allow-scope-prune       when submit rejects the brief for naming files outside scope_paths, let it fix scope_paths and retry once',
+      '  --minutes N               how many minutes of work this job is, as you judge it. A worker that the owner gives only',
+      '                            shorter jobs is left out; if you named that worker, nothing is queued and the reply names others',
       '  --execution none|worker|host   execution capability for the job (default: the profile\'s default_execution, none for a new profile; if none, a new pinned single-repo code change can use host when an owner-approved check is ready)',
       '  --publication patch_only|branch|draft', '                            what Dalan may do with the checked patch. Left out, nothing is published.', '                            branch and draft need a target branch (--base);', '                            without one the job is refused at submit',
       '  --base BRANCH             the branch the published patch targets, recorded with the job at submit;', '                            the receipt and dalan jobs show it (never the repository\'s default branch)',

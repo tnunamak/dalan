@@ -1,6 +1,7 @@
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
+import { STATED_MINUTES_TOO_LONG, otherWorkers } from './stated-minutes.mjs';
 import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
 export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, ask the owner to set check_read_scope "repository" for this repository in checks.json; its checks then read the whole repository. Or set scope_paths to ["."] and name the allowed edits in the brief. Do not switch to --execution worker or none to get past this: neither runs the owner\'s checks.';
@@ -45,6 +46,7 @@ const facts = new Map(Object.entries({
   worker_pin_required:['admission','This work needs an approved worker selection.','Select an already approved worker for this exact offer.'],
   no_eligible_worker:['admission','No configured worker is currently eligible for this request.','Check which approved workers match the work and wait for eligibility or correct the exact offer.'],
   continuing_worker_conflict:['admission','This continuing job already has a worker.','Keep the original subagent and work identities; use the worker already bound to this continuing job.'],
+  stated_minutes_too_long:['admission','The stated time is longer than the longest job this worker is given.','Leave the worker out or name another one, or cut the job into shorter parts and state the time of each part.'],
   worker_paused:['activation','The worker is paused.','Wait for the worker to resume or deliberately choose an eligible route.'],
   worker_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
   usage_cap:['activation','The worker hit its usage cap.','Wait for the usage allowance to reset before starting more work.'],
@@ -310,7 +312,9 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     }
     const retry=['requester_rate_limit','requester_live_text_job'].includes(advice[0].code)&&
       Number.isSafeInteger(error.retry_after_seconds)&&error.retry_after_seconds>0&&error.retry_after_seconds<=86400?error.retry_after_seconds:undefined;
+    const others=advice[0].code===STATED_MINUTES_TOO_LONG?otherWorkers(error):[];
     return {code:'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      ...(others.length?{other_workers:others}:{}),
       ...(retry===undefined?{}:{retry_after_seconds:retry}),
       ...(advice[0].excluded_path?{
         ...(advice[0].field?{field:advice[0].field}:{}),excluded_path:advice[0].excluded_path}:{}),

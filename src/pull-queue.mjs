@@ -189,6 +189,8 @@ export class PullQueue {
     if(!row||!JSON.parse(row.routing).allowed_workers.includes(worker)) return false;
     try {
       const options=JSON.parse(row.options),bound=options.relationships?.[worker]??null;
+      // A worker that was left out when the job was sent has no entry here, and is not offered the job.
+      if(options.relationships&&!Object.hasOwn(options.relationships,worker)) return false;
       if(bound&&!this.db.prepare('SELECT 1 FROM relationships WHERE relationship_id=? AND counterpart_ref=? AND ended_at IS NULL').get(bound,worker)){
         diagnose?.('relationship_unavailable');
         return false;

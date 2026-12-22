@@ -1,4 +1,5 @@
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
+import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
 import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import {assignmentAttemptsSchema,validateAssignmentAttempts,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
@@ -82,6 +83,7 @@ const submitProperties = {
       publication: { type: 'string', enum: SUBMIT_PUBLICATIONS, description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published, now or later: dalan_publish opens only what was asked for here. When the user asked for a pull request, set draft and name the target branch in base_ref (beside repo, or on the repository input). It needs the owner\'s permission and check for that one public repository. Where that is missing, and for a follow-up, a correction or an inline diff, the job is sent as patch_only and the reply says why in publication.reason.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: SUBMIT_PRIORITIES, description: 'Queue priority (default normal).' },
+  minutes: { type: 'integer', minimum: 1, maximum: MAX_STATED_MINUTES, description: 'How many minutes of work you judge this job to be. A worker that is given only shorter jobs is left out. Leave it out if you do not know.' },
   consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
@@ -601,6 +603,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
   if (args.priority_class === 'background') flags.push('--background');
+  if (args.minutes !== undefined) flags.push('--minutes', String(args.minutes));
   if (rawArgs.consumer !== undefined) flags.push('--consumer', String(rawArgs.consumer));
   if (rawArgs.action !== undefined) flags.push('--action', String(rawArgs.action));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
@@ -1208,7 +1211,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         pendingOffer={subagent_id:handle,request_id:a.request_id,offer_fingerprint:workOfferFingerprint(payload,token)};
         mutationSent=true;
         // Outside the offer's fingerprint: the thread says where the result is awaited, not what the work is.
-        const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>thread?{...payload,requester_thread:thread}:payload;
+        const thread=returnThread({consumer:payload.consumer,delivery,optedOut:rawArgs.return_to==='none'}), wire=()=>({...payload,...(thread?{requester_thread:thread}:{}),...(args.minutes===undefined?{}:{minutes:args.minutes})});
         let reply, instead={};
         try { reply=await send('/submit',token,'POST',wire()); }
         catch(e) {

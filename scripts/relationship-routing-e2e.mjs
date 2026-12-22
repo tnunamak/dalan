@@ -39,7 +39,7 @@ try {
   assert.equal(Object.hasOwn(mixedOptions.relationships,'alpha'),false);
   assert.equal(typeof mixedOptions.relationships.beta,'string');
   const deniedClaim=await a.mcp('W1','claim',{request_id:mixed.assignment.request_id,claimant:'W1',acquisition_id:'ended-candidate'});
-  assert.match(deniedClaim.error,/invalid policy relationship binding/);
+  assert.match(deniedClaim.error,/assignment not found/,'a worker that was left out when the job was sent does not see it');
   assert.equal(a.q('SELECT count(*) n FROM assignments WHERE request_id=?',mixed.assignment.request_id)[0].n,0);
   // A queued order bound to a relationship that has since ended can never be claimed (r091-v3-w6-revoked-worker): the ended
   // requester's old work is not run. The order with no relationship binding and the live candidate are still granted in FIFO order.
