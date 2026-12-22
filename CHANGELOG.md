@@ -11,7 +11,7 @@ On a bridge with a long history, workers waited for their next job and an agent 
 
 ### Changes
 
-- **Workers get their next job quickly.** Each time a worker asked for work, Dalan went through all jobs that this worker had ever taken. Now it reads only the open ones. On a copy of a bridge with 76,000 finished jobs, this step took about 1 ms instead of 300 ms.
+- **Workers get their next job quickly.** Each time a worker asked for work, Dalan looked for the jobs it holds in the records of its finished jobs. Now it starts from the open jobs. On a copy of a bridge with 76,000 finished jobs, answering a worker took about 1 ms instead of 300 ms.
 - **The inbox at the start of a session is faster.** Dalan prepares one line of it in about a quarter of the time (1.3 ms instead of 5.9 ms, measured on a copy of a bridge with 83,000 jobs).
 - **`dalan status` says what to do about a plugin it cannot check.** Instead of "installed unknown (match unverified); marketplace unknown", it says that it cannot tell whether the Claude Code or Codex plugin is up to date, and how to update it.
 

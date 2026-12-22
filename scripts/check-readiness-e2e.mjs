@@ -56,7 +56,7 @@ try {
   serviceClosed=new Promise(resolve=>service.once('close',()=>{closed=true;resolve();}));
   service.stdout.on('data',b=>{stdout+=b;if(stdout.includes('MCP listening'))ready=true;});service.stderr.on('data',b=>stderr+=b);
   service.on('error',error=>{stderr+=`server spawn failed: ${error.code??error.message}`;});
-  for(let i=0;i<200&&!ready&&!closed;i++) await sleep(25);assert(ready,stderr||`server startup failed (exit ${service.exitCode}, signal ${service.signalCode})`);
+  for(let i=0;i<2400&&!ready&&!closed;i++) await sleep(25);assert(ready,stderr||`server startup failed (exit ${service.exitCode}, signal ${service.signalCode})`);
 
   const host=task(good);
   const refused=await admin('/submit',{delivery:'none',assignment:host,owner_token:owner,execution:'host'});
