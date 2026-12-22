@@ -194,7 +194,7 @@ try {
   for(const stream of [server.stdout,server.stderr]) stream.on('data',b=>{startup+=b;});
   await until(()=>startup.includes('MCP listening'), 'test bridge listening',()=>startup);
   // This fixture seeds queued jobs before the bridge's first start, so the bridge cannot prove the clock continued across that
-  // gap and admits no new work until the operator attests it (row fxl-v3-w4-clock-source).
+  // gap and admits no new work until the clock was steady for a minute. The operator's command skips that wait.
   execFileSync(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'settlement','attest-clock'],{env:serverEnv,cwd:process.cwd(),stdio:'pipe'});
   const route=`/get?id=${target}&peek=1`;
   const denied=await rawGet(socket,route+'&admission=1',ownerToken(secret,'admission_wrong_owner_fixture'));

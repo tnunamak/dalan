@@ -2,6 +2,7 @@
 // A fact that was not observed leaves its layer 'unknown'; only an observed fault makes a layer 'blocked'.
 import { MIN_FREE_BYTES_DEFAULT } from './disk-floor.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
+import { clockStopRemedy } from './w4-clock.mjs';
 
 export const DOCTOR_DISK_FLOOR_BYTES = MIN_FREE_BYTES_DEFAULT;
 // v3 order: the first blocked layer in this order is the first blocking layer.
@@ -61,7 +62,11 @@ export function buildDoctorLayers(facts) {
   const clockState = snapshot?.clock, clockReason = typeof clockState?.reason === 'string' && SAFE_REASON.test(clockState.reason) ? clockState.reason : null;
   if (clockState?.status === 'verified') home.push(finding('clock', 'ok', 'clock_verified'));
   else if (clockState?.status === 'unverified') home.push({ ...finding('clock', 'blocked', 'clock_unverified',
-    `the bridge cannot bound the current time, so it opens no pairing and grants no new right; correct the host clock (check its time sync), then run ${cli} doctor again. ${cli} status --json shows settlement.clock`), ...(clockReason ? { detail: clockReason } : {}) });
+    `the bridge cannot bound the current time, so it opens no pairing and grants no new right; ${{
+      wait: `this normally ends by itself after about a minute of steady time. Wait, then run ${cli} doctor again. If it stays, check the host clock, then run ${cli} settlement attest-clock`,
+      attest: `correct the host clock (check its time sync), then run ${cli} doctor again. If the host clock is right and this stays, run ${cli} settlement attest-clock`,
+      repair: `check that this host's clock can be read, then run ${cli} doctor again`,
+    }[clockStopRemedy(clockReason)]}. ${cli} status --json shows settlement.clock`), ...(clockReason ? { detail: clockReason } : {}) });
   else if (clockState?.status === 'draining') home.push({ ...finding('clock', 'blocked', 'clock_draining',
     `the host clock is back, but the bridge first drains work that went overdue; new pairing stays refused until then. Wait, then run ${cli} doctor again`), ...(clockReason ? { detail: clockReason } : {}) });
   else home.push(finding('clock', 'unknown', 'clock_not_observed', `${cli} doctor reads the clock from the running service; start the service on the current release (${cli} service update --home ${homeArg}), then run ${cli} doctor again`));
