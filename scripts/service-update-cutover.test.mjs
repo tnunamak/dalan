@@ -9,6 +9,7 @@ import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateService, serviceStatus, goBackService, recoverService, prune as pruneReleases } from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
+import { witnessRootFor } from '../src/restore-witness.mjs';
 import './requester-plugin-refresh-test.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -530,6 +531,43 @@ test('a go-back killed at any point is finished by the next service start or by 
     else assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered', label);
     f.isBack(label);
   }
+});
+
+function killedGoBack(f, patch) {
+  const script = `import fs from 'node:fs';
+    import { goBackService } from ${JSON.stringify(new URL('../src/service-update.mjs', import.meta.url).href)};
+    const stop = () => process.kill(process.pid, 'SIGKILL');
+    ${patch}
+    await goBackService({ home: process.argv[1], yes: true }, { controlService: async () => {} });`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.home], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+}
+const DATA_MOVED_ASIDE = `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.local.previous-'))stop();};`;
+
+test('an update does not start, or change anything, while a go-back is unfinished', async t => {
+  const f = await updatedWithNewerData(t);
+  killedGoBack(f, DATA_MOVED_ASIDE);
+  const journal = f.journal(), entries = () => fs.readdirSync(f.home).filter(name => /^\.(config|local)/.test(name) || name === 'current').sort(), names = entries();
+  await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), /going back to release 1\.0\.0 is not finished\. Run dalan service go-back --yes/);
+  assert.deepEqual(f.calls, [], 'the service was not touched');
+  assert.deepEqual(f.journal(), journal);
+  assert.deepEqual(entries(), names);
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  f.isBack('after the refused update');
+});
+
+test('checkpoints inside the data folder survive a go-back that was killed while that folder was away', async t => {
+  const f = await updatedWithNewerData(t), saved = process.env.DALAN_WITNESS_DIR;
+  t.after(() => { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; });
+  process.env.DALAN_WITNESS_DIR = path.join(f.home, '.local', 'share', 'checkpoints', 'deep');
+  const folder = witnessRootFor(f.home);
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, 'newest'), 'written after the update');
+  killedGoBack(f, DATA_MOVED_ASIDE);
+  assert.equal(fs.existsSync(path.join(f.home, '.local')), false);
+  assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered');
+  assert.equal(fs.readFileSync(path.join(folder, 'newest'), 'utf8'), 'written after the update');
+  assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'before');
 });
 
 test('a go-back that cannot finish at one service start is finished by a later one', async t => {
