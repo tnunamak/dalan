@@ -143,6 +143,23 @@ function refuseWhileKeptCopyUnverified(root,parent) {
   throw operatorError(`The backup ${path.join(parent,kept)} from an earlier check is kept but has not verified, so the report-only check will not make another copy. Remove that file or run \`dalan backup\` to make a new one.`);
 }
 
+// The same child holds owner.sqlite across backupDatabase and its synchronous
+// seal publication. A process ID is only part of the writer's filename.
+function isManagedSealerLeftover(staged, name, dbFile, stat) {
+  const prefix=`${path.basename(dbFile)}.backup-`;
+  if(!name.startsWith(prefix))return false;
+  const matched=/^(\d{8}T\d{6}Z\.bak)\.snapshot-[1-9]\d*-[a-f0-9]{16}\.tmp$/.exec(name.slice(prefix.length));
+  if(!matched||typeof process.getuid!=='function')return false;
+  const uid=process.getuid();
+  const directory=fs.lstatSync(staged);
+  const isOwnPrivate=info=>info?.isFile()&&!info.isSymbolicLink()&&info.uid===uid&&(info.mode&0o777)===0o600;
+  if(!directory.isDirectory()||directory.isSymbolicLink()||directory.uid!==uid||(directory.mode&0o777)!==0o700||!isOwnPrivate(stat))return false;
+  if(stat.nlink===1)return true;
+  if(stat.nlink!==2)return false;
+  const destination=fs.lstatSync(path.join(staged,prefix+matched[1]),{throwIfNoEntry:false});
+  return isOwnPrivate(destination)&&destination.nlink===2&&destination.dev===stat.dev&&destination.ino===stat.ino;
+}
+
 export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,preview=restoreDatabase,now=Date.now}={}) {
   const {dbFile,configRoot,witnessRoot,supported,reportOnly=false}=options;
   const parent=path.dirname(dbFile), root=path.join(parent,'.service-recovery-work');
@@ -271,15 +288,18 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} did not verify and was removed (${code??'restore_unverified'}); the next check makes a new one.`);
       return null;
     };
-    const names=fs.readdirSync(staged).sort();
-    // The managed writer stages at most one candidate, but a killed or raced
-    // check can leave more. Entries the service itself wrote are checked and
-    // cleared below; anything else is named, never deleted, so the operator
-    // can remove it instead of facing a generic hold forever.
-    for(const name of names){
+    const names=[];
+    for(const name of fs.readdirSync(staged).sort()){
       const file=path.join(staged,name), stat=fs.lstatSync(file);
+      if(isManagedSealerLeftover(staged,name,dbFile,stat)){
+        // Unlink only the unpublished name; a matching sealed .bak stays put.
+        fs.unlinkSync(file);
+        syncDirectory(staged);
+        continue;
+      }
       if(!name.startsWith(`${path.basename(dbFile)}.backup-`)||!name.endsWith('.bak')||!stat.isFile()||stat.isSymbolicLink())
         throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
+      names.push(name);
     }
     if(reportOnly&&names.length>1)throw operatorError('Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
     let stagedProof=null;
