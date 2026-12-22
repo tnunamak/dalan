@@ -42,10 +42,12 @@ try {
 
   assert.equal(await notice({cwd:bare}),null);
   assert.equal(await notice({as:{T3CODE_THREAD_ID:'thread:delegated-task:fixture'}}),null,'a helper thread does not use up the line');
+  spawnSync('git',['-C',bare,'remote','add','origin','https://github.com/fixture/nothing']);
+  assert.equal(await notice({cwd:bare}),null);assert.equal(fs.existsSync(path.dirname(a.dbFile)+'/repository-notices'),false,'nothing shown: the turn is still there');
   // The hook of the Claude Code plugin, as Claude Code runs it.
   const hook=await run(process.execPath,[path.join(repo,'integrations/harnesses/claude/session-start-inbox.mjs')],{input:JSON.stringify({session_id:randomUUID(),cwd:work,source:'startup'})});
   const said=JSON.parse(hook.out);
-  assert.match(said.systemMessage,/^Dalan: 2 finished results for fixture\/work, sent by other sessions in the last week, were never read\. List them: dalan inbox --repository fixture\/work\./);
+  assert.match(said.systemMessage,/^Dalan: 2 finished results for fixture\/work, sent in the last week, were never read\. List them: dalan inbox --repository fixture\/work\./);
   assert.match(said.hookSpecificOutput.additionalContext,/do not start work on them unasked/);
   assert.equal(await notice(),null,'once a day for a repository');
   const listed=await run(path.join(bin,'dalan'),['inbox','--repository','fixture/work','--json']);
@@ -55,8 +57,8 @@ try {
   assert.equal(db.prepare('SELECT count(*) n FROM assignments WHERE owner_read_at IS NOT NULL').get().n,readBefore,'nothing is marked read');
 
   // The next day; two sessions at the same moment: one line.
-  const turns=path.join(a.home,'turns');assert.equal(takeDailyTurn(turns,'a/b',Date.now()),true);assert.equal(takeDailyTurn(turns,'A/B',Date.now()),false);assert.equal(takeDailyTurn(turns,'a/b',Date.now()+DAY+1000),true);
-  const marks=path.dirname(a.dbFile)+'/repository-notices';for(const name of fs.readdirSync(marks))fs.utimesSync(path.join(marks,name),new Date(Date.now()-2*DAY),new Date(Date.now()-2*DAY));
+  const turns=path.join(a.home,'turns');assert.equal(takeDailyTurn(turns,'a/b',Date.now()),true);assert.equal(takeDailyTurn(turns,'A/B',Date.now()),false);assert.equal(takeDailyTurn(turns,'a/b',Date.now()+DAY),true);assert.equal(fs.readdirSync(turns).length,1,'yesterday\'s mark is gone');
+  const marks=path.dirname(a.dbFile)+'/repository-notices';for(const name of fs.readdirSync(marks))fs.unlinkSync(path.join(marks,name));
   assert.equal((await Promise.all([notice(),notice(),notice()])).filter(Boolean).length,1);
   for(const name of fs.readdirSync(marks))fs.unlinkSync(path.join(marks,name));
   db.close();await a.killServer();

@@ -36,7 +36,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { formatUnread, isRepository, repositoryOf, takeDailyTurn, unreadLine } from '../src/unread-in-repository.mjs';
+import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
 import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
@@ -778,9 +778,12 @@ const unreadFor=(repository,timeout=30000,key=operator())=>request('/owner-inbox
 async function repositoryNotice(deadline) {
   try {
     if(currentThread()?.startsWith('thread:delegated-task:')) return null;
-    const key=operator(), repository=repositoryOf(process.cwd()), left=Math.ceil(deadline-performance.now());
-    if(!repository||left<=0||!takeDailyTurn(path.join(root,'repository-notices'),repository)) return null;
-    return terminalSafe(unreadLine(await unreadFor(repository,left,key))??'')||null;
+    if(performance.now()>=deadline) return null;
+    const key=operator(), repository=repositoryOf(process.cwd()), turns=path.join(root,'repository-notices'), left=Math.ceil(deadline-performance.now());
+    if(!repository||left<=0||turnTaken(turns,repository)) return null;
+    // Only a line that is shown uses up the day's turn: an empty or failed answer does not.
+    const line=unreadLine(await unreadFor(repository,left,key));
+    return line&&takeDailyTurn(turns,repository)?terminalSafe(line):null;
   } catch { return null; }
 }
 async function markInboxRead(items) {

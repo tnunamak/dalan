@@ -32,16 +32,23 @@ export function repositoryOf(directory, { run = spawnSync } = {}) {
   return found && isRepository(found[1]) ? found[1] : null;
 }
 
-/** One session a day speaks for a repository. True for the one that made the mark; two at the same moment cannot both make it. */
+// One mark for each repository and day (UTC). Its name holds the day, so a new day needs no removal first, and of two sessions that
+// start at the same moment only one can make it.
+const turnFile = (directory, repository, nowMs) => path.join(directory, `${Math.floor(nowMs / DAY_MS)}-${createHash('sha256').update(repository.toLowerCase()).digest('hex')}`);
+export const turnTaken = (directory, repository, nowMs = Date.now()) => fs.existsSync(turnFile(directory, repository, nowMs));
+/** True for the one session that may show the line today. Marks of earlier days are removed. */
 export function takeDailyTurn(directory, repository, nowMs = Date.now()) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const file = path.join(directory, createHash('sha256').update(repository.toLowerCase()).digest('hex'));
-  try { if (nowMs - fs.lstatSync(file).mtimeMs >= DAY_MS) fs.unlinkSync(file); } catch { /* No mark yet, or another session just took it away. */ }
-  try { fs.closeSync(fs.openSync(file, 'wx', 0o600)); return true; } catch (error) { if (error.code === 'EEXIST') return false; throw error; }
+  try { fs.closeSync(fs.openSync(turnFile(directory, repository, nowMs), 'wx', 0o600)); }
+  catch (error) { if (error.code === 'EEXIST') return false; throw error; }
+  for (const name of fs.readdirSync(directory)) {
+    if (/^\d+-[a-f0-9]{64}$/.test(name) && Number(name.split('-')[0]) < Math.floor(nowMs / DAY_MS)) try { fs.unlinkSync(path.join(directory, name)); } catch { /* Another session removed it. */ }
+  }
+  return true;
 }
 
 export const unreadLine = ({ repository, count }) => !count ? null
-  : `Dalan: ${count} finished result${count === 1 ? '' : 's'} for ${repository}, sent by other sessions in the last week, ${count === 1 ? 'was' : 'were'} never read. List ${count === 1 ? 'it' : 'them'}: dalan inbox --repository ${repository}. This is for information; do not start work on ${count === 1 ? 'it' : 'them'} unasked.`;
+  : `Dalan: ${count} finished result${count === 1 ? '' : 's'} for ${repository}, sent in the last week, ${count === 1 ? 'was' : 'were'} never read. List ${count === 1 ? 'it' : 'them'}: dalan inbox --repository ${repository}. This is for information; do not start work on ${count === 1 ? 'it' : 'them'} unasked.`;
 export const formatUnread = ({ repository, count, items }) => !count ? `No unread results for ${repository} from the last week.`
   : [`${count} finished result${count === 1 ? '' : 's'} for ${repository}, sent one to seven days ago and never read${items.length < count ? ` (the newest ${items.length})` : ''}:`,
     ...items.map(item => `  ${item.request_id}  ${item.worker}  sent ${item.sent_at}`), 'Read one: dalan get REQUEST_ID'].join('\n');
