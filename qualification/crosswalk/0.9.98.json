@@ -207,15 +207,15 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "PENDING",
-    "review_id": "PENDING",
-    "head_sha": "0000000000000000000000000000000000000000",
+    "reviewer": "independent final-head review of the full 0.9.97 to 0.9.98 change, 0 P1, after four earlier reviews whose P1 findings are fixed or shown wrong",
+    "review_id": "one-dalan-review-r098-format-5 (at e261d46873b7b0b7ca01c12c26ec77204a76d5ab)",
+    "head_sha": "e261d46873b7b0b7ca01c12c26ec77204a76d5ab",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.98",
     "release_id": "v0.9.98",
-    "commit": "0000000000000000000000000000000000000000"
+    "commit": "e261d46873b7b0b7ca01c12c26ec77204a76d5ab"
   },
   "rollback_proof": {
     "status": "not_observed",
