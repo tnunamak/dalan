@@ -125,15 +125,13 @@ function reserveReportCheck(root,now) {
     if(!st.isFile()||st.uid!==process.getuid()||(st.mode&0o777)!==0o600||st.nlink!==1||st.size>32)
       throw operatorError('The report-only backup check cooldown receipt is not a private regular file.');
     const previous=fs.readFileSync(file,'utf8').trim();
-    const settings=previous.startsWith('settings:');
-    const stamp=settings?previous.slice('settings:'.length):previous;
-    if(!/^\d+$/.test(stamp)||!Number.isSafeInteger(Number(stamp)))
+    if(!/^\d+$/.test(previous)||!Number.isSafeInteger(Number(previous)))
       throw operatorError('The report-only backup check cooldown receipt is unreadable.');
-    const remaining=(settings?REPORT_SETTINGS_RETRY_MS:REPORT_ONLY_RETRY_MS)-(at-Number(stamp));
-    if(remaining>0&&settings)
-      throw Object.assign(operatorError('The report-only backup check is in its ten-minute cooldown after owner settings changed.'),{reportRetryMs:Math.min(REPORT_SETTINGS_RETRY_MS,remaining)});
+    const remaining=REPORT_ONLY_RETRY_MS-(at-Number(previous));
+    // A settings change leaves only a short wait (see the receipt write below), so the service is told when to return.
     if(remaining>0)
-      throw operatorError('The report-only backup check is in its six-hour cooldown after the previous attempt.');
+      throw Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),
+        settingsRetryMs(remaining)?{reportRetryMs:remaining}:{});
   }
   writeAtomic(file,`${at}\n`);
   return file;
@@ -381,7 +379,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(cooldownFile) {
         // The pre-call receipt survives a killed child or failed timestamp refresh.
         if(verified){fs.unlinkSync(cooldownFile);syncDirectory(root);}
-        else writeAtomic(cooldownFile,`${settingsChanged?'settings:':''}${now()}\n`);
+        // After a settings change, date the receipt so only the short wait remains. It stays a plain time, which older releases read.
+        else writeAtomic(cooldownFile,`${now()-(settingsChanged?REPORT_ONLY_RETRY_MS-REPORT_SETTINGS_RETRY_MS:0)}\n`);
       }
     } finally {unlock();}
   }

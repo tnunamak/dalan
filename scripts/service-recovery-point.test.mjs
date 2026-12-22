@@ -56,13 +56,13 @@ test('owner settings change persists ten-minute retry; another failure retains s
   assert.throws(check,/settings changed/);
   assert.deepEqual(fs.readdirSync(stage),[]);
   at+=10*60_000-1;
-  assert.throws(check,/ten-minute cooldown/);
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs>0&&e.reportRetryMs<=10*60_000);
   assert.equal(calls,1);
   at+=1;
   assert.throws(check,/other failure/);
   assert.equal(calls,2);
   at+=10*60_000;
-  assert.throws(check,/six-hour cooldown/);
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===undefined);
   assert.equal(calls,2);
 });
 
@@ -89,10 +89,10 @@ for(const phase of ['after backup','before preview','after preview']) {
     for(let run=1;run<=2;run++){
       assert.throws(check,e=>e.reportRetryMs===10*60_000&&/was kept/i.test(e.message));
       assert.equal(runs,run);
-      assert.equal(fs.readFileSync(receipt,'utf8'),`settings:${at}\n`);
+      assert.equal(fs.readFileSync(receipt,'utf8'),`${at-(6*60-10)*60_000}\n`);
       assert.deepEqual(fs.readdirSync(stage),[latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)).copy]);
       at+=10*60_000-1;
-      assert.throws(check,/ten-minute cooldown/);
+      assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs>0&&e.reportRetryMs<=10*60_000);
       assert.equal(runs,run);
       at++;
     }
@@ -117,7 +117,7 @@ test('real backup unrelated preview failure retains six-hour cooldown',t=>{
   assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`${at}\n`);
   assert.equal(fs.readdirSync(stage).length,1);
   at+=10*60_000;
-  assert.throws(check,/six-hour cooldown/);
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs===undefined);
   assert.equal(runs,1);
 });
 
@@ -200,7 +200,7 @@ test('report-only cooldown persists across callers; the newest recorded copy is 
   const first=fs.readdirSync(stage);
   assert.equal(first.length,1,'the newest backup record names this copy, so it is not deleted');
   assert.equal(latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)).copy,first[0]);
-  assert.throws(check,/ten-minute cooldown/i);
+  assert.throws(check,e=>/cooldown/.test(e.message)&&e.reportRetryMs>0&&e.reportRetryMs<=10*60_000);
   assert.equal(runs,1);
   now+=10*60_000+1;
   assert.throws(check,/was kept/i);
@@ -596,7 +596,7 @@ test('report-only settings change at published recheck retries sooner but keeps 
       return restoreDatabase(db,file,options);
     },
   }),e=>e.reportRetryMs===10*60_000&&/published and kept/.test(e.message));
-  assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`settings:${at}\n`);
+  assert.equal(fs.readFileSync(path.join(root,'report-check-at'),'utf8'),`${at-(6*60-10)*60_000}\n`);
   const kept=listCopies(h.dbFile,supported);
   assert.equal(kept.length,1);
   at+=10*60_000;
