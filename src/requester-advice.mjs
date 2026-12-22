@@ -110,6 +110,8 @@ const facts = new Map(Object.entries({
   pairing_plan_changed:['admission','The pairing facts changed after the preview, so the approval was not applied.','Read the fresh preview (dalan connect approve CODE --worker NAME --preview), compare it, then approve it again.'],
   pairing_window_too_long:['admission','A pairing window may last at most 10 minutes.','Start a window of 10 minutes or less. To continue after it ends, run dalan connect start again.'],
   pairing_window_open:['admission','A pairing window is already open and cannot be extended.','Wait for it to end, or run dalan connect stop, then run dalan connect start again.'],
+  requester_rate_limit:['admission','Agents have started as many repository-free text jobs as this bridge allows for now. All agents without the owner key share that limit.','Wait for the stated retry_after_seconds, then send the same offer again, or ask the bridge owner to raise requester_allowance in limits.json.'],
+  requester_live_text_job:['admission','Another repository-free text job from an agent is still running, and this bridge allows only a limited number at a time. All agents without the owner key share that limit.','Wait for that job to finish, then send the same offer again, or ask the bridge owner to raise requester_allowance in limits.json.'],
   rate_limited:['runner','Too many calls in the last minute.','Wait for the stated retry_after seconds, then call again.'],
   systemd_unavailable:['runner','Host tools need Linux with a systemd user manager.','Run the bridge on Linux with `systemctl --user` working; on macOS and Windows host tools are not supported on this platform.'],
 }));
@@ -304,7 +306,10 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
       const item=adviceFor('owner_result_unconfirmed');
       return {code:item.code,cause_code:item.code,request_certainty:'unconfirmed',error:item.cause,requester_advice:[item]};
     }
+    const retry=['requester_rate_limit','requester_live_text_job'].includes(advice[0].code)&&
+      Number.isSafeInteger(error.retry_after_seconds)&&error.retry_after_seconds>0&&error.retry_after_seconds<=86400?error.retry_after_seconds:undefined;
     return {code:'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      ...(retry===undefined?{}:{retry_after_seconds:retry}),
       ...(advice[0].excluded_path?{
         ...(advice[0].field?{field:advice[0].field}:{}),excluded_path:advice[0].excluded_path}:{}),
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',

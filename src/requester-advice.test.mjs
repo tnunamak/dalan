@@ -400,3 +400,16 @@ test('a follow-up is sent as written; the bridge carries the predecessor report 
   await work('dalan_work_offer',{subagent_id:handle,assignment:{...assignment,request_id:'fixture_plain_offer'}});
   assert.equal(submitted.assignment.brief,'Read a fixture.');
 });
+
+test('a shared text-job limit names itself and says when to try again', async () => {
+  const { requesterErrorFields } = await import('./requester-advice.mjs');
+  for (const code of ['requester_rate_limit', 'requester_live_text_job']) {
+    const out = requesterErrorFields({ kind: 'http', http_status: 400, action: 'submit', request_certainty: 'declined', verdict: 'reject',
+      retry_after_seconds: 7, reasons: [{ code, field: 'requester', message: 'private wording', fix: 'private fix' }] }, { action: 'submit', mutationSent: true });
+    assert.equal(out.cause_code, code);
+    assert.equal(out.request_certainty, 'declined');
+    assert.equal(out.retry_after_seconds, 7);
+    assert.match(out.error, /All agents without the owner key share that limit/);
+    assert.doesNotMatch(JSON.stringify(out), /without a supported reason|private/);
+  }
+});

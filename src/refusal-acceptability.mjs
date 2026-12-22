@@ -10,7 +10,7 @@ const classes = {
     'head_sha_unsupported','validity_expired','expired','worker_pin_required','no_eligible_worker','continuing_worker_conflict','worker_paused',
     'worker_break','usage_break','usage_cap','queue_depth','queue_full','background_capacity_full','capacity_full','capability_unsupported','capability_unavailable',
     'host_checks_unrunnable','check_prerequisites_unmet','check_metadata_unreadable','unknown_request','relationship_not_found','relationship_ended',
-    'capability_not_enabled','sensitive_policy_unavailable','rate_limited','systemd_unavailable',
+    'capability_not_enabled','sensitive_policy_unavailable','rate_limited','requester_rate_limit','requester_live_text_job','systemd_unavailable',
     'context_too_large','context_not_plain_text','context_invalid_selection','context_unsupported_document','context_unsupported_file',
     'context_selection_changed','context_absolute_metadata','context_invalid_utf8','context_requires_literal_brief','context_selection_required','context_root_unavailable',
     'invalid_work_assignment','implementation_worker_required','implementation_source_required','implementation_writable_scope_required',
