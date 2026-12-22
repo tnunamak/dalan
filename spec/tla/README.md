@@ -12,6 +12,21 @@ The positive controls deliberately falsify named reachability predicates. The sa
 
 Additional [bounded boundary checks](EXECUTOR-READINESS-BOUNDARIES.md) cover acquisition replay, workspace restart and identity, the five modeled admission entry points, and conditional chooser progress.
 
+## Publication proof (Amendment 15)
+
+`PublicationProof.tla` models one finished job, two publishers that can crash or pause, the owner's withdrawals, and a forge whose answer can be lost. Run each configuration with Everystate 0.4.2:
+
+```sh
+npx -y everystate@0.4.2 -config PublicationProof.cfg PublicationProof.tla
+```
+
+| Configuration | Expected |
+| --- | --- |
+| `PublicationProof` | no error: 23,088 distinct states |
+| `PublicationProofSkipCheck`, `PublicationProofTrustReserve` | `ProofAtEveryWrite` violated: a send without the check, or with the proof of the reserve |
+| `PublicationProofBlindRetry`, `PublicationProofForgeNotUnique` | `OneOfEach` violated: a retry without a read-back, or a paused publisher, on a forge that accepts a second pull request |
+| `PublicationProofPublishedWitness`, `PublicationProofHalfwayWitness` | violated on purpose: the model reaches a draft, and a branch whose draft was withdrawn |
+
 ## Current status
 
 This directory records which authority rules hold in the code and which are known limits. Run the Node suites and the TLC configs below to check it. Nothing here depends on an earlier baseline.
