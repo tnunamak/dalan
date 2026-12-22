@@ -15,8 +15,8 @@ const a=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'stable'}});
 try {
   await a.init();await a.reset();await a.killServer();
   const issuer=`http://127.0.0.1:${a.jwksPort}/realms/fake`,config=path.join(a.home,'.config/dot-bridge');
-  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:Object.fromEntries([['brief','W1'],['steady','W2']].map(([name,subject])=>
-    [name,{connections:[{issuer,subject,client_id:'pull-test'}],repos:[]}]))}),{mode:0o600});
+  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:Object.fromEntries([['brief','W1',[]],['steady','W2',['fixture/steady-only']]].map(([name,subject,repos])=>
+    [name,{connections:[{issuer,subject,client_id:'pull-test'}],repos}]))}),{mode:0o600});
   const limits=path.join(config,'limits.json'),kept=fs.existsSync(limits)?JSON.parse(fs.readFileSync(limits,'utf8')):{};
   fs.writeFileSync(limits,JSON.stringify({...kept,worker_longest_stated_minutes:{brief:5}}),{mode:0o600});
   a.token=subject=>{const head=Buffer.from(JSON.stringify({alg:'RS256',kid:'conf',typ:'JWT'})).toString('base64url'),
@@ -50,6 +50,11 @@ try {
   assert.equal((await a.admin('POST','/submit',{...wide,minutes:3})).value.duplicate,true,'sent again with another time: the same job');
   const alone=job({routing:{...both,allowed_workers:['brief']},minutes:12});
   assert.match((await a.admin('POST','/submit',alone)).error,/takes jobs of up to 5 minutes/);assert.equal(stored(alone.assignment.request_id),0);
+
+  // A worker that is left out does not get a say: here it may not see the repository. (The repository does not exist, so the job stops later.)
+  const other=job({routing:both,minutes:12});other.assignment.inputs=[{github_repo:'fixture/steady-only',base_sha:'0'.repeat(40)}];
+  assert.match((await a.admin('POST','/submit',{...other,minutes:3})).error,/not allowed for worker "brief"/);
+  assert.doesNotMatch((await a.admin('POST','/submit',other)).error??'',/"brief"/);
 
   // 3. As before.
   for(const more of [{},{minutes:5}]) {
@@ -85,7 +90,18 @@ try {
   const look=kind=>observeHostChecks({inputs:[input],scope_paths:['.'],execution_scope:'implementation'},{input,mirror:process.cwd(),refuse:()=>null,readPinned:()=>kind,
     specs:{default:{id:'default',argv:['true'],prerequisites:{lockfile:'package-lock.json'}}}});
   assert.match(unfinishedLook({observation:look('unknown')}),/could not be read/);assert.equal(unfinishedLook({observation:look('regular')}),null);assert.equal(unfinishedLook({observation:look('absent')}),null);
+  // Slow reads do not add up: after five seconds no further one starts.
+  let clock=0,reads=0;observeHostChecks({inputs:[input],scope_paths:['.'],execution_scope:'implementation'},{input,mirror:process.cwd(),refuse:()=>null,now:()=>clock,readPinned:()=>{reads++;clock+=5000;return 'unknown';},
+    specs:Object.fromEntries(['a','b','c'].map(id=>[id,{id,argv:['true'],prerequisites:{lockfile:`${id}.lock`}}]))});assert.equal(reads,1);
   assert.match(unfinishedLook({error:Object.assign(new Error('x'),{code:'ETIMEDOUT'})}),/in time/);assert.equal(unfinishedLook({error:new Error('BLOCKED: no lockfile')}),null);
 
+  // One worker, and the job names none: also a job that is held for an earlier one.
+  await a.killServer();
+  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{brief:{connections:[{issuer,subject:'W1',client_id:'pull-test'}],repos:[]}}}),{mode:0o600});
+  await a.startServer();
+  for(const more of [{},{after:{prior_id:long.assignment.request_id,prior_token:'a'.repeat(64)}}]) {
+    const sent=job({minutes:12,...more}),answer=await a.admin('POST','/submit',sent);
+    assert.match(answer.error,/takes jobs of up to 5 minutes here, and this job is stated as 12 minutes\. Nothing was queued\. Cut the job/);assert.equal(stored(sent.assignment.request_id),0);
+  }
   console.log('PASS a job stated as longer than a worker is given never goes to that worker; everything else is as before');
 } finally {await a.close();}

@@ -7,7 +7,7 @@ const commands={
   submit:[SUBMIT_FLAGS,SUBMIT_VALUES],
   wake:[['--clarify','--questions','--presence-required','--no-presence-required'],
     ['--harness','--isolation','--zone','--quiet','--max-per-chain','--max-per-binding-24h','--max-per-owner-24h','--evidence','--session','--transcript','--cwd']],
-  inbox:[['--notice','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation']],
+  inbox:[['--notice','--all','--mark-read'],['--producer','--since','--before','--consumer','--installation','--repository']],
   approve:[['--decline'],['--revision']],
   wait:[['--drained','--for-checks'],['--consumer','--timeout','--timeout-ms','--producer-thread','--max-claimed','--max-queued']],
   tell:[[],['--worker','--work']],

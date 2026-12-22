@@ -36,6 +36,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
+import { formatUnread, isRepository, repositoryOf, takeDailyTurn, unreadLine } from '../src/unread-in-repository.mjs';
 import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
@@ -79,7 +80,7 @@ import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers,
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, admissionConsumer, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
-import { returnThread } from '../src/requester-thread.mjs';
+import { currentThread, returnThread } from '../src/requester-thread.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { pinRepositoryInputs, repositoryAlias } from '../src/requester-defaults.mjs';
@@ -701,6 +702,11 @@ async function inbox() {
     if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
+  if(parsedArgs.has('--repository')) {
+    const repository=option('--repository');
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--repository','--json'].includes(a))||!isRepository(repository)) throw new Error('usage: dalan inbox --repository OWNER/NAME [--json]');
+    return unreadFor(repository);
+  }
   const valued=['--producer','--since','--before','--consumer','--installation'];
   refuseParsedUnknown('inbox');
   for(const flag of valued) for(const value of parsedArgs.values(flag))
@@ -761,8 +767,21 @@ async function inbox() {
 async function inboxNotice() {
   const readOriginMs=performance.now();
   const consumer=sessionNoticeConsumer();
-  return scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,originMs:readOriginMs,deadlineMs:noticeReadDeadline(readOriginMs),
+  const own=await scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,originMs:readOriginMs,deadlineMs:noticeReadDeadline(readOriginMs),
     readPage:(items,timeout,signal)=>request('/owner-states','POST',{items,notice_consumer:consumer},{},timeout,true,signal)});
+  const others=consumer?await repositoryNotice(noticeReadDeadline(readOriginMs)):null;
+  return others?{...own,notice:[own.notice,others].filter(Boolean).join(' ')}:own;
+}
+const unreadFor=(repository,timeout=30000,key=operator())=>request('/owner-inbox/unread?repository='+encodeURIComponent(repository),'GET',null,{'x-operator-key':key},timeout,true);
+// What other sessions left unread in this repository. Never in the way of a session's own results: any failure is silence. A T3 helper
+// thread reports to its parent thread only, so it does not use up the day's line.
+async function repositoryNotice(deadline) {
+  try {
+    if(currentThread()?.startsWith('thread:delegated-task:')) return null;
+    const key=operator(), repository=repositoryOf(process.cwd()), left=Math.ceil(deadline-performance.now());
+    if(!repository||left<=0||!takeDailyTurn(path.join(root,'repository-notices'),repository)) return null;
+    return terminalSafe(unreadLine(await unreadFor(repository,left,key))??'')||null;
+  } catch { return null; }
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];
@@ -1495,7 +1514,7 @@ async function main() {
     }
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
-      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?terminalSafe(formatUnread(result)):formatInbox(result); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
       const forChecks=parsedArgs.has('--for-checks'), checkMs=option('--timeout-ms');
       if(forChecks&&parsedArgs.has('--drained') || checkMs!==null&&(!forChecks||!/^\d+$/.test(checkMs)||Number(checkMs)<1||Number(checkMs)>FORGE_FOLLOW_MAX_MS))

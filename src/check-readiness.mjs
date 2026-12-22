@@ -84,10 +84,12 @@ export function probePrerequisites(spec, { mirror, sha, binDirs = sandboxBinDirs
 
 const maxCheckObservations = 64;
 
+// One read may take this long, and no further read starts once this long has passed: the service waits for these reads.
+const pinnedReadMs = 5000;
 function pinnedFileKind(mirror, sha, file) {
   if (!mirror) return 'unknown';
   const read = spawnSync('git', ['--literal-pathspecs', '-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', file],
-    { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: gitEnv() });
+    { encoding: 'utf8', timeout: pinnedReadMs, maxBuffer: 1024 * 1024, env: gitEnv() });
   if (read.error || read.status !== 0) return 'unknown';
   if (!read.stdout) return 'absent';
   const entry = /^(10[0-7]{4}) blob [a-f0-9]{40,64}\t([^\0]+)\0$/u.exec(read.stdout);
@@ -114,7 +116,7 @@ function observedBinary(name, dirs) {
 export function observeHostChecks(assignment, {
   input = assignment.inputs?.[0], execution = 'host', mirror, specs = {}, unobserved = null,
   binDirs = sandboxBinDirs, nodeVersion = process.versions.node,
-  refuse = hostCheckRefusal, authorizeNamed = hostCheckAuthorization, readPinned = pinnedFileKind, preparedDefinitions,
+  refuse = hostCheckRefusal, authorizeNamed = hostCheckAuthorization, readPinned = pinnedFileKind, preparedDefinitions, now = () => performance.now(),
 } = {}) {
   const requested = (Array.isArray(assignment.checks) ? assignment.checks.slice(0, 8) : []).map((_, i) => `named/${i + 1}`);
   const ids = [...new Set([...requested, 'default', ...Object.keys(specs)])];
@@ -122,10 +124,10 @@ export function observeHostChecks(assignment, {
   const wide = Array.isArray(assignment.scope_paths) && assignment.scope_paths.length > 0 &&
     (!narrowScope(assignment) || ownerWidensBuildReads(assignment)) &&
     !assignment.paged_read_scope && !assignment.filtered_host_read && !assignment.scope_excluded?.length;
-  const pinned = new Map();
+  const pinned = new Map(), started = now();
   const fileKind = file => {
     if (!pinned.has(file)) {
-      if (pinned.size >= 16) return 'unknown';
+      if (pinned.size >= 16 || now() - started >= pinnedReadMs) return 'unknown';
       pinned.set(file, readPinned(mirror, sha, file));
     }
     return pinned.get(file);
