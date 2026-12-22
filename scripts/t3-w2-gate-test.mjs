@@ -20,6 +20,7 @@ import {W24_PARTS} from '../src/w2-route-qualification.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {wakeCommand,wakeStatus} from '../src/wake-cli.mjs';
+import {backfillAttentionReceipts,bindOwnerAttention,ownerAttention} from '../src/owner-attention.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
 const THREAD='thread-0001', ENV='env-1';
@@ -448,4 +449,69 @@ test('typed pre-dispatch exhaustion is terminal only with a settled ledger rejec
   const out=await unproved.send(other,2);
   assert.equal(out.state,'uncertain');
   assert.equal(unproved.effect(other).state,'sending');
+});
+
+// P2-7 (build-plan slice 5): a pending T3 return (sent, its ACK durable, the W2 settle lost) and unresolved owner
+// attention (one unconfirmed alert, one legacy logged receipt) survive a database update -- a copied database with
+// every migration and the legacy attention backfill re-run -- under their exact original keys, and neither is sent
+// again afterwards.
+test('a pending T3 return and unresolved owner attention survive a database update without being sent again', async t => {
+  const f=fixture(t,{realAck:true});
+  const item=f.job();
+  f.t3.failSettle=1; // T3 took the command and the ACK is durable, but the W2 settle write was lost
+  assert.equal((await f.send(item)).state,'pending');
+  assert.equal(f.sends.length,1); assert.equal(f.effect(item).state,'sending');
+  const t3Key=f.effect(item).effect_key;
+  // Unresolved owner attention: the alert send is unconfirmed, so its effect stays uncertain under its exact key.
+  bindOwnerAttention(f.db,f.effects,THREAD);
+  let alertSends=0;
+  const attention=(db,effects)=>ownerAttention({db,threadId:THREAD,effects,transact:f.tx,
+    send:async()=>{ alertSends++; throw new Error('fixture: acceptance unconfirmed'); },
+    sanitize:(title,text)=>({title,message:text}),log:()=>{},stamp:()=>new Date(f.w.now).toISOString(),
+    ledger:{send:async()=>true}});
+  const alert=await attention(f.db,f.effects).alertResult('Fixture','unresolved','fixture-condition-1');
+  assert.deepEqual([alert.ok,alert.disposition,alertSends],[false,'uncertain',1]);
+  const attentionRow=f.db.prepare("SELECT * FROM w2_effects WHERE action_kind='attention' AND event_id='fixture-condition-1'").get();
+  assert.equal(attentionRow.state,'uncertain');
+  // A legacy logged receipt in the old schema, not yet folded into the ledger.
+  f.db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT)');
+  f.db.prepare('INSERT INTO bridge_state VALUES(?,?)').run('attention:receipt:legacy-1',
+    JSON.stringify({condition:'fixture-legacy-condition',state:'logged',at:new Date(f.w.now).toISOString()}));
+  // The update: copy the database, reopen the copy, re-run every migration and the legacy backfill.
+  const dir=mkdtempSync(join(tmpdir(),'w2-p2-7-update-')); t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const copyFile=join(dir,'updated.sqlite');
+  f.db.exec(`VACUUM INTO '${copyFile}'`);
+  const copy=new DatabaseSync(copyFile); t.after(()=>copy.close());
+  for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(copy);
+  assert.equal(backfillAttentionReceipts(copy,f.w.now),1,'the legacy receipt is mapped once');
+  assert.equal(backfillAttentionReceipts(copy,f.w.now),0,'and never mapped twice');
+  const copiedT3=copy.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(t3Key);
+  assert.deepEqual([copiedT3.state,copiedT3.event_id,copiedT3.request_id],['sending',item.id,item.request_id],
+    'the pending T3 return keeps its exact key and state through the update');
+  const copiedAttention=copy.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(attentionRow.effect_key);
+  assert.deepEqual([copiedAttention.state,copiedAttention.event_id],['uncertain','fixture-condition-1']);
+  const legacy=copy.prepare("SELECT * FROM w2_effects WHERE action_kind='attention' AND event_id='fixture-legacy-condition'").get();
+  assert.deepEqual([legacy.state,legacy.reason],['uncertain','legacy_logged_unconfirmed'],
+    'a logged legacy alert is unresolved after cutover, never assumed sent');
+  // Neither unresolved attention item is sent again on the updated database.
+  const copyEffects=createW2Effects({db:copy,clock:()=>f.w.now,wallClock:()=>f.w.now,rootOf:id=>id,readyOf:()=>f.w.now});
+  const copyTx=fn=>{ copy.exec('BEGIN IMMEDIATE'); try { const out=fn(); copy.exec('COMMIT'); return out; } catch(e) { copy.exec('ROLLBACK'); throw e; } };
+  const updated=ownerAttention({db:copy,threadId:THREAD,effects:copyEffects,transact:copyTx,
+    send:async()=>{ alertSends++; throw new Error('must not send'); },
+    sanitize:(title,text)=>({title,message:text}),log:()=>{},stamp:()=>new Date(f.w.now).toISOString(),
+    ledger:{send:async()=>true}});
+  for(const [key,disposition] of [['fixture-condition-1','uncertain'],
+      ['fixture-legacy-condition','refused:occurrence_route_switch_refused']]) {
+    const again=await updated.alertResult('Fixture','unresolved',key);
+    assert.deepEqual([again.ok,again.disposition],[false,disposition],key);
+  }
+  assert.equal(alertSends,1,'no attention alert was sent again after the update');
+  // The pending T3 return reconciles from its durable ACK after restart, with no second send.
+  f.reopenAck();
+  f.tx(()=>reconcileAfterRestart(f.db,f.effects));
+  assert.equal(f.effect(item).state,'uncertain');
+  assert.equal((await f.destination.reconcilePositiveAck(item,f.rows.get(item.request_id))).state,'confirmed');
+  assert.equal((await f.send(item)).state,'delivered');
+  assert.equal(f.sends.length,1,'the T3 return was not sent again');
+  assert.equal(f.effect(item).effect_key,t3Key,'under its original exact key');
 });

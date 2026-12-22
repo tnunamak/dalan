@@ -11,6 +11,9 @@ import {migrateW2ReturnJournal} from '../src/w2-return-journal.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {Store} from '../src/store.mjs';
 import {formatGetSummary} from '../src/get-summary.mjs';
+import {hostAccept,migrateW2HostReceipt,recordReceipt} from '../src/w2-host-receipt.mjs';
+import {signed} from './w2-fake-runner.mjs';
+import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 
 const T0=Date.UTC(2034,0,1,12,0,0), MIN=60000;
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -491,4 +494,98 @@ test('a T3 command ACK is transport acceptance, not an observed host start',t=>{
   assert.equal(view.state,'sent_unconfirmed');
   assert.equal(view.reason,'transport_accepted:t3');
   assert.equal(view.observations,undefined);
+});
+
+// P2-5/P2-6 fixture: one paired installation (incarnation 1) with a credential, the real gates, and one effect taken
+// to host_accepted exactly as the runner path does (reserve, sending, hostAccept).
+function pairedLedger(t) {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db); migrateW2HostReceipt(db);
+  db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
+  const effects=createW2Effects({db,clock:()=>T0,wallClock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates:w2Gates});
+  const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:5});
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:T0}));
+  const pairWith=keys=>tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:keys.publicKeyPem,
+    isolation:ISOLATION.isolated,osUid:1,now:T0,fence:(d,args)=>w2EffectFence(d,{...args,now:T0})}));
+  const login=(pair,keys)=>tx(()=>{ const nonce=randomBytes(32).toString('base64url');
+    return authenticateInstallation(db,{installationId:pair.installationId,incarnation:pair.incarnation,kid:pair.kid,nonce,now:T0,
+      signature:sign(null,authMessage({nonce,installationId:pair.installationId,incarnation:pair.incarnation,kid:pair.kid}),
+        createPrivateKey(keys.privateKeyPem)).toString('base64url')}); });
+  const keys=generateReceiptKeyPair(), pair=pairWith(keys), credential=login(pair,keys).credential;
+  const ctx={installationId:pair.installationId,incarnation:pair.incarnation,credential,sessionId:'s1',stopGeneration:digest('stop')};
+  const reserve=(requestId,over={})=>tx(()=>effects.reserve({owner:'o',requestId,eventId:`ev-${requestId}`,kind:'continue',
+    route:'resume:claude:s1',caller:'receiver',bodyDigest:digest('b'),cost:1,...ctx,...over}));
+  const accept=requestId=>{
+    const r=reserve(requestId); assert.equal(r.state,'reserved',JSON.stringify(r));
+    assert.equal(effects.markSending(r.effectKey),true);
+    const row=effects.get(r.effectKey);
+    const out=tx(()=>hostAccept(db,effects,{...ctx,effectKey:r.effectKey,generation:row.generation,bodyDigest:row.body_digest,
+      currentStopGeneration:digest('stop'),now:T0,wallNow:T0}));
+    assert.equal(out.ok,true,JSON.stringify(out));
+    return {key:r.effectKey,row:effects.get(r.effectKey),acceptanceSeq:out.acceptance_seq};
+  };
+  const receipt=(keys,kid,facts)=>tx(()=>recordReceipt(db,effects,signed(keys,kid,facts),{now:T0,wallNow:T0}));
+  return {db,effects,tx,pairWith,login,keys,pair,credential,ctx,reserve,accept,receipt};
+}
+
+// P2-5 (build-plan slice 4): a receiver restored from an old checkpoint (old incarnation, key and credential) after a
+// successor was paired can neither reserve a new start nor acknowledge the accepted one; the successor can, and the
+// accepted occurrence is not duplicated.
+test('a restored receiver cannot reserve or acknowledge after a successor was paired', t => {
+  const {db,effects,tx,pairWith,login,keys,pair,ctx,reserve,accept,receipt}=pairedLedger(t);
+  const {key,row,acceptanceSeq}=accept('job-accepted');
+  const facts={v:1,installation_id:pair.installationId,incarnation:1,kid:pair.kid,effect_key:key,generation:row.generation,
+    body_digest:row.body_digest,session_id:'s1',acceptance_seq:acceptanceSeq,observed_at_ms:T0};
+  // The successor pairs: incarnation 2, a new key, the predecessor fenced in the same transaction.
+  const successorKeys=generateReceiptKeyPair(), successor=pairWith(successorKeys);
+  assert.equal(successor.incarnation,2);
+  // Restored receiver: its old credential no longer reserves.
+  const stale=reserve('job-stale');
+  assert.deepEqual([stale.state,stale.reason],['held','inbox_only:incarnation_superseded']);
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_effects WHERE request_id='job-stale' AND state IN ('reserved','sending')").get().n,0,'no permit from the stale restore');
+  // Nor can it acknowledge: a turn_started receipt signed with the old key is refused and promotes nothing.
+  const ack=receipt(keys,pair.kid,{...facts,stage:'turn_started',receipt_id:'rcpt-restored-1',execution:{kind:'host_run',run_id:'fixture-run'}});
+  assert.equal(ack.ok,false); assert.equal(ack.reason,'incarnation_superseded');
+  assert.equal(effects.get(key).state,'host_accepted','the accepted occurrence is unchanged, not duplicated or promoted');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,1);
+  // The successor, with its own credential, reserves normally.
+  const fresh=reserve('job-successor',{installationId:successor.installationId,incarnation:2,
+    credential:login(successor,successorKeys).credential});
+  assert.equal(fresh.state,'reserved');
+});
+
+// P2-6 (build-plan slice 4): signed readback promotes only the exact accepted effect at a genuine stage. A foreign
+// key, a wrong generation/body/session, a replayed receipt id carrying a stronger stage, a query answer for another
+// query, and receiver storage all leave the effect where it was; the exact turn_started receipt promotes it once.
+test('signed readback cannot promote a foreign or weaker stage', t => {
+  const {db,effects,tx,keys,pair,accept,receipt}=pairedLedger(t);
+  const {key,row,acceptanceSeq}=accept('job-readback');
+  const facts={v:1,installation_id:pair.installationId,incarnation:1,kid:pair.kid,effect_key:key,generation:row.generation,
+    body_digest:row.body_digest,session_id:'s1',acceptance_seq:acceptanceSeq,observed_at_ms:T0};
+  const turn={...facts,stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}};
+  // Foreign key: the signature does not verify under the paired key.
+  assert.equal(receipt(generateReceiptKeyPair(),pair.kid,{...turn,receipt_id:'rcpt-foreign-1'}).reason,'receipt_signature_invalid');
+  // Foreign facts under the true key: old generation, other body, other session, no acceptance.
+  assert.equal(receipt(keys,pair.kid,{...turn,receipt_id:'rcpt-foreign-2',generation:row.generation+1}).reason,'receipt_effect_mismatch');
+  assert.equal(receipt(keys,pair.kid,{...turn,receipt_id:'rcpt-foreign-3',body_digest:digest('other')}).reason,'receipt_effect_mismatch');
+  assert.equal(receipt(keys,pair.kid,{...turn,receipt_id:'rcpt-foreign-4',session_id:'other'}).reason,'receipt_session_mismatch');
+  assert.equal(receipt(keys,pair.kid,{...turn,receipt_id:'rcpt-foreign-5',acceptance_seq:acceptanceSeq+1}).reason,'receipt_acceptance_mismatch');
+  // A query answer is not a receipt, and not an answer to a different query (direction/nonce separation).
+  const answer=signed(keys,pair.kid,{...turn,query_id:'qid-0000000001'});
+  assert.equal(tx(()=>recordReceipt(db,effects,answer,{now:T0,wallNow:T0})).reason,'receipt_malformed');
+  assert.equal(tx(()=>recordReceipt(db,effects,answer,{now:T0,wallNow:T0,source:'query',queryId:'qid-0000000002'})).reason,'query_id_mismatch');
+  // Weaker stage: receiver storage is recorded but is not a host accept or a run.
+  assert.equal(receipt(keys,pair.kid,{...facts,stage:'receiver_stored',receipt_id:'rcpt-stored-1'}).ok,true);
+  assert.equal(effects.get(key).state,'host_accepted','storage does not promote');
+  // The stored receipt id cannot be replayed carrying the stronger stage.
+  assert.equal(receipt(keys,pair.kid,{...turn,receipt_id:'rcpt-stored-1'}).reason,'receipt_replay_mismatch');
+  assert.equal(effects.get(key).state,'host_accepted');
+  // turn_started without host-run execution evidence is input storage dressed up: refused.
+  assert.equal(receipt(keys,pair.kid,{...facts,stage:'turn_started',receipt_id:'rcpt-foreign-6'}).reason,'receipt_execution_unproven');
+  // The exact signed turn_started promotes once; its replay is the same receipt, not a second promotion.
+  assert.equal(receipt(keys,pair.kid,{...turn,receipt_id:'rcpt-exact-1'}).state,'turn_started');
+  assert.equal(receipt(keys,pair.kid,{...turn,receipt_id:'rcpt-exact-1'}).replayed,true);
+  assert.equal(effects.get(key).state,'turn_started');
 });
