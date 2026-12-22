@@ -12,6 +12,18 @@
       "issuer": "Lead (via the Dalan audit thread)",
       "date": "2026-12-14",
       "evidence_ref": "v3:476 amendment (Amendment 8): takeover disabled: one owner service, one gh login; the one login is the dedicated publisher token in publisher-gh, attested in publisher.json"
+    },
+    {
+      "receipt_id": "live-0.9.102-first-draft",
+      "kind": "live",
+      "issuer": "Release owner of the Dalan service",
+      "date": "2026-12-22",
+      "evidence_ref": "https://github.com/tnunamak/dalan/pull/1044: a draft pull request that Dalan 0.9.102 opened from one job, with the owner's check passed on the exact patch. The job is named by its result receipt",
+      "work_id": "report_e9094c46-1dfd-49b6-a7b7-5534ad7c763c",
+      "publication": {
+        "branch_ref": "refs/heads/dalan/v1/59a049fb10054d60ae7f04ecf5f2523c68e1b27a",
+        "head_sha": "5f2a45dff5dc8b224dc8620aa77902df12c8347c"
+      }
     }
   ]
 }

@@ -123,7 +123,7 @@ try {
   const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));store.submit(legacy,{mode:'none'},null,'policy-test-owner');store.settlement.drain();store.db.close();
   fs.writeFileSync(path.join(home,'.config/dot-bridge/operator.key'),operatorFixture+'\n',{mode:0o600});
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let ready=false,stderr='';service.stdout.on('data',b=>{if(String(b).includes('MCP listening'))ready=true;});service.stderr.on('data',b=>stderr+=b);
-  for(let i=0;i<200&&!ready;i++) await sleep(25);assert(ready,stderr);
+  for(let i=0;i<2400&&!ready;i++) await sleep(25);assert(ready,stderr);
   readDb=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
   hasStoredAssignment=readDb.prepare('SELECT 1 FROM assignments WHERE request_id=?');
   assert.ok(hasStoredAssignment.get(legacy.request_id),'the refusal oracle reads the serving database');

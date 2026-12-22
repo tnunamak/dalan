@@ -15,9 +15,10 @@ test('a protocol terminal waiter wakes only after the checked job settles its ch
     const waiters=createProtocolOwnerWaiters(store);
     waiters.register(id,'owner',{key:'wait',revision:1,waiter:'w',predicate:'terminal',afterSeq:0,expiresAt:1800000009000});
     const report='report_00000000-0000-4000-8000-000000000001';
-    // Only the check obligation matters to this seam; its report rows are not built here.
-    store.db.exec('PRAGMA foreign_keys=OFF');
+    // The rows a finish writes, in its order: the report, its result, and the open check.
     store.transaction(()=>{
+      store.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
+        VALUES(?,'claim','completed','','',?,?)`).run(id,report,store.stamp());
       store.db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(report,id,'{}');
       store.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
         VALUES(?,?,'verification','open',?,NULL,?,?)`).run(report,id,report+':verification',store.stamp(),store.stamp());

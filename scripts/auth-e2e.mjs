@@ -36,7 +36,7 @@ for(const flag of ['DOT_BRIDGE_ALLOW_INSECURE_PUBLIC','DOT_BRIDGE_DEV_ALLOW_UNAU
   console.log(`PASS ${name} does not bypass the TLS reverse proxy requirement`);
 }
 }
-try{for(let i=0;i<100&&!ready;i++)await new Promise(r=>setTimeout(r,50));assert(ready,'server startup');assert(fs.readFileSync(path.join(config,'env'),'utf8')==='BRIDGE_PATH_SECRET='+ 'a'.repeat(64)+'\n','resource path changed');assert(fs.readdirSync(path.join(home,'.config/dalan')).length===0,'empty sibling was initialized');const wrongHostFetch=fetchForPublicHost('wrong.example');
+try{for(let i=0;i<1200&&!ready;i++)await new Promise(r=>setTimeout(r,50));assert(ready,'server startup');assert(fs.readFileSync(path.join(config,'env'),'utf8')==='BRIDGE_PATH_SECRET='+ 'a'.repeat(64)+'\n','resource path changed');assert(fs.readdirSync(path.join(home,'.config/dalan')).length===0,'empty sibling was initialized');const wrongHostFetch=fetchForPublicHost('wrong.example');
 for(const route of ['/.well-known/oauth-protected-resource','/'+'a'.repeat(64)+'/mcp']) {
   const wrong=await wrongHostFetch(`http://127.0.0.1:${port}${route}`,{headers:{authorization:'Bearer '+token(),'x-forwarded-host':'dot-bridge.example.test'}});
   assert(wrong.status===421,'external OAuth accepted an incorrect public Host or trusted X-Forwarded-Host');

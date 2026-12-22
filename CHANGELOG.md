@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.103
+
+On a bridge with a long history, workers waited for their next job and an agent session started with "The inbox could not be read in time". The two slowest causes are gone. `dalan status` can still take about a second on such a bridge.
+
+### Before you update
+
+- **From 0.9.102, 0.9.101 or 0.9.100.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.103` in the commands.
+
+### Changes
+
+- **Workers get their next job quickly.** Each time a worker asked for work, Dalan looked for the jobs it holds in the records of its finished jobs. Now it starts from the open jobs. On a copy of a bridge with 76,000 finished jobs, answering a worker took about 1 ms instead of 300 ms.
+- **The inbox at the start of a session is faster.** Dalan prepares one line of it in about a quarter of the time (1.3 ms instead of 5.9 ms, measured on a copy of a bridge with 83,000 jobs).
+- **`dalan status` says what to do about a plugin it cannot check.** Instead of "installed unknown (match unverified); marketplace unknown", it says that it cannot tell whether the Claude Code or Codex plugin is up to date, and how to update it.
+
 ## 0.9.102
 
 A code change that you ask for can come back as a draft pull request on GitHub, when you permit this for the repository and your check passed. Since 0.9.91 every job stayed a patch, also when you had permitted drafts.
