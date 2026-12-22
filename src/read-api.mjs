@@ -144,7 +144,7 @@ export function readPage(file, command, options) {
     // A store from before owner checks has no obligation table, so nothing there is pending.
     if (command === 'jobs') {
       const hasChecks = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_result_obligations'").get();
-      const status = hasChecks ? "CASE WHEN a.status='finished' AND EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.request_id=a.request_id AND o.kind='verification' AND o.state='open') THEN 'checking' ELSE a.status END" : 'a.status';
+      const status = hasChecks ? "CASE WHEN a.status='finished' AND EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.report_id=(SELECT receipt_id FROM reports WHERE request_id=a.request_id) AND o.kind='verification' AND o.state='open') THEN 'checking' ELSE a.status END" : 'a.status';
       select = select.replace('__JOB_STATUS__', status);
       for (let i=0;i<where.length;i++) where[i]=where[i].replace('__JOB_STATUS__', status);
     }

@@ -270,10 +270,11 @@ function matchesOriginalTerminal(row) {
  * v3 Amendment 3 item 4: no route receives a verification promise that is still open. A finished job whose owner check has
  * not settled has no terminal result yet; the check's own deadline bounds the wait. The one definition of "open" (Store's
  * verificationSettling delegates here). A database without the obligation table has no checks.
+ * It goes through the job's one report: obligations are indexed by report, not by job, and an inbox asks this for every row.
  */
 export function verificationOpen(db,id) {
   try {
-    return !!db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND (kind='verification' AND state='open' OR kind='landing' AND state='unresolved') LIMIT 1").get(id);
+    return !!db.prepare("SELECT 1 FROM reports r CROSS JOIN delegated_result_obligations o ON o.report_id=r.receipt_id WHERE r.request_id=? AND (o.kind='verification' AND o.state='open' OR o.kind='landing' AND o.state='unresolved') LIMIT 1").get(id);
   } catch(error) {
     if(/no such table/.test(String(error?.message)))return false;
     throw error;

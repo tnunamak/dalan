@@ -54,6 +54,10 @@ try {
   assert(progress.some(p => /SEARCH p USING INDEX progress_request \(request_id=\?\)/.test(p)), 'get() must find progress by request_id');
   assert.deepEqual(progress.filter(p => /^SCAN (p|m)\b/.test(p)), [], 'get() must not scan progress or its worker-message join');
   assert.deepEqual(fullScans(get.flatMap(x => x.plan)), [], 'get() scans no whole table');
+  // An inbox asks this for every one of up to 500 jobs in one call, so a scan here blocks the bridge for seconds.
+  const settling = plansOf(s, () => s.verificationSettling('a'));
+  find(settling, 'delegated_result_obligations');
+  assert.deepEqual(settling.filter(x => x.plan.some(p => /^SCAN /.test(p))), [], 'an open owner check is found through the job\u2019s report, without a scan');
   const status = plansOf(s, () => s.status({ limits, capacity: 6 }));
   // A newest-rows window walks the rowid index backwards and stops at its LIMIT; it is not a whole-table scan.
   const windowed = x => /^SELECT [^;]* FROM \w+ ORDER BY (?:id|rowid) DESC LIMIT \?$/.test(x.sql.trim());
