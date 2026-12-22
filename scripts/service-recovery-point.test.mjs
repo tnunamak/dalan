@@ -11,6 +11,7 @@ import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecove
 
 import {formatStatusSummary} from '../src/status-summary.mjs';
 import {AsStore} from '../src/as-store.mjs';
+import {homeIdOf,latestBackupWitness} from '../src/restore-witness.mjs';
 import {DatabaseSync} from 'node:sqlite';
 
 test('isolated check allows twenty minutes without changing the child kill fence', async ()=>{
@@ -97,7 +98,7 @@ test('a refusal about the login-token database reaches the owner\'s status by it
   assert.equal(fs.existsSync(path.join(h.data,'.service-recovery-work','scratch')),false,'no private copy is left');
 });
 
-test('report-only cooldown persists across callers and an unverified staged copy is removed, one copy per attempt',t=>{
+test('report-only cooldown persists across callers; the newest recorded copy is kept when it does not verify, one copy per attempt',t=>{
   const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
   let now=Date.now(),runs=0;
   const check=()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now,backup:(file,options)=>{
@@ -106,13 +107,40 @@ test('report-only cooldown persists across callers and an unverified staged copy
     fs.writeFileSync(path.join(h.configRoot,'limits.json'),JSON.stringify({run:runs}),{mode:0o600});
     return made;
   }});
-  assert.throws(check,/removed/i);
-  assert.deepEqual(fs.readdirSync(stage),[],'the unverified staged copy is not left to wedge later checks');
+  assert.throws(check,/was kept/i);
+  const first=fs.readdirSync(stage);
+  assert.equal(first.length,1,'the newest backup record names this copy, so it is not deleted');
+  assert.equal(latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)).copy,first[0]);
   assert.throws(check,/six-hour cooldown/i);
   assert.equal(runs,1);
   now+=6*60*60*1000+1;
-  assert.throws(check,/removed/i);
-  assert.equal(runs,2,'one copy per attempt, after the cooldown');
+  assert.throws(check,/was kept/i);
+  assert.equal(runs,2,'the kept copy does not stop the next check from making a new one');
+  assert.deepEqual(fs.readdirSync(stage),[latestBackupWitness(h.witnessRoot,homeIdOf(h.dbFile)).copy],'only the newest recorded copy stays');
+  now+=6*60*60*1000+1;
+  assert.ok(verifyServiceRecoveryPoint({...h,reportOnly:true},{now:()=>now}).file,'a later check verifies');
+  assert.deepEqual(fs.readdirSync(stage),[],'nothing is left behind once a newer copy verifies');
+});
+
+test('staged copies are all kept while the backup record cannot be read',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const names=['bridge.db.backup-20261220T000000Z.bak','bridge.db.backup-20261220T000100Z.bak'];
+  for(const name of names)backupDatabase(h.dbFile,{out:path.join(stage,name),configRoot:h.configRoot,witnessRoot:h.witnessRoot});
+  const records=path.join(h.witnessRoot,homeIdOf(h.dbFile));
+  for(const name of fs.readdirSync(records))if(fs.statSync(path.join(records,name)).isFile())fs.writeFileSync(path.join(records,name),'unreadable');
+  assert.throws(()=>verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:()=>assert.fail('no new copy')}));
+  assert.deepEqual(fs.readdirSync(stage).sort(),names);
+});
+
+test('of several staged copies only the newest recorded one is kept',t=>{
+  const h=setup(t), stage=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  for(const at of ['20261220T000000Z','20261220T000100Z'])
+    backupDatabase(h.dbFile,{out:path.join(stage,`bridge.db.backup-${at}.bak`),configRoot:h.configRoot,witnessRoot:h.witnessRoot});
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},{backup:()=>assert.fail('the newest staged copy verifies')});
+  assert.equal(path.basename(proof.file),'bridge.db.backup-20261220T000100Z.bak');
+  assert.deepEqual(fs.readdirSync(stage),[]);
 });
 
 test('report-only removes a partial staged copy left by a stopped check', t=>{
