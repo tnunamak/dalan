@@ -7,7 +7,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
-import { updateService } from '../src/service-update.mjs';
+import { updateService, serviceStatus, goBackService, recoverService, prune as pruneReleases } from '../src/service-update.mjs';
+import { updateWindowOpen } from '../src/service-update-gate.mjs';
+import { witnessRootFor } from '../src/restore-witness.mjs';
 import './requester-plugin-refresh-test.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -428,16 +430,222 @@ test('a successful rehearsal is recorded, and a schema that differs from it roll
   assert.equal(fs.realpathSync(path.join(bad.home, 'current')), bad.oldRepo);
 });
 
-// r091-v3-w6-restore-recovery: a managed update that would change the schema stops before anything is journaled, stopped or switched.
-test('a rehearsal that would change the Store schema refuses the update before anything starts', async t => {
+// A change of the data format is one-way for the old release, so the owner says yes, and the full copy from before stays.
+const formatChange = { schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION + 1, ok: true };
+function formatChangeFixture(t) {
   const f = fixture(t);
   seedDatabase(f.home);
-  f.seams.rehearseMigration = async () => ({ schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION + 1, ok: true });
-  await assert.rejects(updateService({ home: f.home }, f.seams), { code: 'upgrade_custody_unverified' });
-  assert.equal(f.result().outcome, 'upgrade_custody_unverified');
+  f.seams.rehearseMigration = async () => formatChange;
+  let up = false;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') up = true; };
+  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION + Number(up), enable_workspace: false });
+  return f;
+}
+
+test('a change of the data format is not switched without --yes, and the owner is told why', async t => {
+  const f = formatChangeFixture(t);
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'data_format_change_requires_yes');
+  assert.equal(f.result().outcome, 'data_format_change_requires_yes');
+  assert.match(f.result().message, /1\.0\.0 cannot read the new format.*Nothing was switched.*--yes/s);
   assert.deepEqual(f.calls, [], 'no service action was taken');
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
   assert.equal(f.journal(), null);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false, 'the release is not marked failed');
+  // A release that also changes the tool lists asks for --yes for that reason first; the owner still learns about the format.
+  f.seams.probeService = async () => ({ version: '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false });
+  f.seams.probeCandidate = async () => ({ version: '1.0.1', catalogs: { w: [{ name: 'new' }] }, schema_version: SUPPORTED_SCHEMA_VERSION + 1 });
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'connector_refresh_required');
+  assert.match(f.result().message, /tool catalogs changed\. Release 1\.0\.1 changes the format of your data/);
+});
+
+// After the update the owner's data moves on; going back must restore exactly the state from before.
+async function updatedWithNewerData(t) {
+  const f = formatChangeFixture(t), data = path.join(f.home, '.local/share/dot-bridge'), config = path.join(f.home, '.config/dot-bridge');
+  const receipt = path.join(config, 'service-install.json'), before = fs.readFileSync(receipt, 'utf8');
+  fs.writeFileSync(path.join(data, 'note.txt'), 'before', { mode: 0o600 });
+  const done = await updateService({ home: f.home, yes: true }, f.seams);
+  assert.equal(done.outcome, 'updated');
+  fs.writeFileSync(path.join(data, 'note.txt'), 'after');
+  fs.writeFileSync(path.join(data, 'new.txt'), 'after');
+  f.calls.length = 0;
+  f.seams.probeService = async (_home, r) => ({ version: JSON.parse(fs.readFileSync(path.join(r.repo, 'package.json'), 'utf8')).version, catalogs: f.catalogs });
+  const isBack = label => {
+    assert.equal(fs.readFileSync(path.join(data, 'note.txt'), 'utf8'), 'before', label);
+    assert.equal(fs.existsSync(path.join(data, 'new.txt')), false, label);
+    assert.deepEqual(JSON.parse(fs.readFileSync(receipt, 'utf8')), JSON.parse(before), label);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, label);
+    assert.equal(f.journal(), null, label);
+    assert.ok(fs.existsSync(path.join(done.kept, 'update-backup/snapshot/.snapshot-complete.json')), `${label}: the saved copy stays`);
+    assert.deepEqual(fs.readdirSync(f.home).filter(name => /^\.(config|local)\./.test(name) || name === 'update-backup'), [], `${label}: nothing is left over`);
+  };
+  return { ...f, data, done, isBack };
+}
+
+test('a change of the data format keeps the full copy from before, and go-back restores it after a yes', async t => {
+  const f = await updatedWithNewerData(t);
+  assert.ok(f.done.kept.startsWith(path.join(f.home, 'update-backup.kept-')));
+  assert.equal(f.result().message, f.done.message);
+  assert.match(f.done.message, /1\.0\.0 cannot read the new format.*run dalan service go-back/s);
+  assert.deepEqual(serviceStatus({ home: f.home }).kept_updates, [{ path: f.done.kept, remedy: f.done.message }]);
+  const asked = await goBackService({ home: f.home }, f.seams);
+  assert.equal(asked.outcome, 'go_back_requires_yes');
+  assert.match(asked.message, /Every job, result and setting since then is lost, and access that you took away since then comes back.*Nothing was changed\./);
+  await assert.rejects(goBackService({ home: f.home, yes: true }, { ...f.seams, freeBytes: () => 1e6 }), /Nothing was changed\. Free some space/);
+  assert.deepEqual(f.calls, [], 'the service was not touched');
+  assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'after');
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  assert.deepEqual(f.calls, ['stop', 'daemon-reload', 'restart']);
+  f.isBack('after go-back');
+  assert.equal(serviceStatus({ home: f.home }).last_result.outcome, 'went_back');
+  assert.match(serviceStatus({ home: f.home }).kept_updates[0].remedy, /Release 1\.0\.0 runs now\. Delete that folder/);
+});
+
+test('a go-back killed at any point is finished by the next service start or by the same command', async t => {
+  const points = {
+    copying: `const copy=fs.copyFileSync;fs.copyFileSync=(from,to,...rest)=>{copy(from,to,...rest);if(to.includes('.local.restore-'))stop();};`,
+    'settings back, data not': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.config.restore-'))stop();};`,
+    'settings moved aside': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.config.previous-'))stop();};`,
+    'data moved aside': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.local.previous-'))stop();};`,
+    'data back': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.local.restore-'))stop();};`,
+    'finished record written': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.endsWith('update-transaction.json')&&JSON.parse(fs.readFileSync(to)).phase==='committed')stop();};`,
+    'older release selected': `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(from.includes('.current-'))stop();};`,
+  };
+  for (const [at, patch] of Object.entries(points)) for (const finish of ['service start', 'command']) {
+    const f = await updatedWithNewerData(t), label = `${at}, ${finish}`;
+    const script = `import fs from 'node:fs';
+      import { goBackService } from ${JSON.stringify(new URL('../src/service-update.mjs', import.meta.url).href)};
+      const stop = () => process.kill(process.pid, 'SIGKILL');
+      ${patch}
+      await goBackService({ home: process.argv[1], yes: true }, { controlService: async () => {} });`;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.home], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(child.signal, 'SIGKILL', `${label}: ${child.stderr}`);
+    assert.equal(f.journal().owner_go_back, true, label);
+    // Only the newer release is sure to know this journal, so it stays selected until everything else is back.
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')) === f.oldRepo, at === 'older release selected', label);
+    assert.equal(updateWindowOpen(f.home, { onAbandoned: () => {} }), true, `${label}: nothing is served before it is finished`);
+    // An older release knows only the plain record of a finished update in the usual place, and removes it.
+    if (at === 'older release selected') {
+      const { phase, snapshot, backup_migration: migration } = f.journal();
+      assert.deepEqual([phase, snapshot, migration], ['committed', path.join(f.home, 'update-backup', 'snapshot'), undefined], label);
+    }
+    if (finish === 'command') assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back', label);
+    else assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered', label);
+    f.isBack(label);
+  }
+});
+
+function killedGoBack(f, patch) {
+  const script = `import fs from 'node:fs';
+    import { goBackService } from ${JSON.stringify(new URL('../src/service-update.mjs', import.meta.url).href)};
+    const stop = () => process.kill(process.pid, 'SIGKILL');
+    ${patch}
+    await goBackService({ home: process.argv[1], yes: true }, { controlService: async () => {} });`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.home], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+}
+const DATA_MOVED_ASIDE = `const rename=fs.renameSync;fs.renameSync=(from,to)=>{rename(from,to);if(to.includes('.local.previous-'))stop();};`;
+
+test('an update does not start, or change anything, while a go-back is unfinished', async t => {
+  const f = await updatedWithNewerData(t);
+  killedGoBack(f, DATA_MOVED_ASIDE);
+  const journal = f.journal(), entries = () => fs.readdirSync(f.home).filter(name => /^\.(config|local)/.test(name) || name === 'current').sort(), names = entries();
+  await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), /going back to release 1\.0\.0 is not finished\. Run dalan service go-back --yes/);
+  assert.deepEqual(f.calls, [], 'the service was not touched');
+  assert.deepEqual(f.journal(), journal);
+  assert.deepEqual(entries(), names);
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  f.isBack('after the refused update');
+});
+
+test('checkpoints inside the data folder survive a go-back that was killed while that folder was away', async t => {
+  const f = await updatedWithNewerData(t), saved = process.env.DALAN_WITNESS_DIR;
+  t.after(() => { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; });
+  process.env.DALAN_WITNESS_DIR = path.join(f.home, '.local', 'share', 'checkpoints', 'deep');
+  const folder = witnessRootFor(f.home);
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, 'newest'), 'written after the update');
+  killedGoBack(f, DATA_MOVED_ASIDE);
+  assert.equal(fs.existsSync(path.join(f.home, '.local')), false);
+  assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered');
+  assert.equal(fs.readFileSync(path.join(folder, 'newest'), 'utf8'), 'written after the update');
+  assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'before');
+});
+
+test('a go-back that cannot finish at one service start is finished by a later one', async t => {
+  const f = await updatedWithNewerData(t), copy = fs.copyFileSync;
+  const full = t.mock.method(fs, 'copyFileSync', (from, to, ...rest) => {
+    if (to.includes('.local.restore-')) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    return copy(from, to, ...rest);
+  });
+  await assert.rejects(goBackService({ home: f.home, yes: true }, f.seams), /no space left.*Run dalan service go-back --yes again|no space left/s);
+  for (const start of ['first', 'second']) assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'held', start);
+  assert.equal(f.journal().owner_go_back, true);
+  full.mock.restore();
+  assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'recovered');
+  f.isBack('third start');
+});
+
+test('go-back works after an update that also converted a settings file, which the owner then edited', async t => {
+  const f = await updatedWithNewerData(t), limits = path.join(f.home, '.config/dot-bridge/limits.json');
+  // As if the update had come from 0.9.90: releases between it and this one convert limits.json.
+  const journal = path.join(f.done.kept, 'update-transaction.json'), tx = JSON.parse(fs.readFileSync(journal, 'utf8'));
+  const manifest = path.join(f.oldRepo, 'package.json');
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, 'utf8')), version: '0.9.90' }));
+  fs.writeFileSync(journal, JSON.stringify({ ...tx, oldVersion: '0.9.90' }), { mode: 0o600 });
+  fs.writeFileSync(limits, JSON.stringify({ worker_max_claims: { w: 3 } }), { mode: 0o600 });
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  assert.equal(fs.existsSync(limits), false, 'the settings are those from before the update');
+  f.isBack('after a converted settings file');
+});
+
+test('go-back does not start, or delete anything, while an earlier restore has left a folder', async t => {
+  const f = await updatedWithNewerData(t), left = path.join(f.home, '.local.restore-4242');
+  fs.mkdirSync(left); fs.writeFileSync(path.join(left, 'only-copy'), 'x');
+  await assert.rejects(goBackService({ home: f.home, yes: true }, f.seams), error => error.message.includes(left) && /Nothing was changed/.test(error.message));
+  assert.deepEqual(f.calls, [], 'the service was not touched');
+  assert.equal(f.journal(), null);
+  assert.equal(fs.readFileSync(path.join(left, 'only-copy'), 'utf8'), 'x');
+  assert.equal(fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8'), 'after');
+  fs.rmSync(left, { recursive: true });
+  assert.equal((await goBackService({ home: f.home, yes: true }, f.seams)).outcome, 'went_back');
+  f.isBack('after the folder was moved away');
+});
+
+test('the older release stays installed for as long as its saved copy exists', async t => {
+  const f = await updatedWithNewerData(t), versions = path.join(f.home, 'versions'), old = path.join(versions, '1.0.0');
+  const journal = path.join(f.done.kept, 'update-transaction.json'), tx = JSON.parse(fs.readFileSync(journal, 'utf8'));
+  for (const v of ['1.0.0', '1.0.2', '1.0.3', '1.0.4']) fs.mkdirSync(path.join(versions, v), { recursive: true });
+  fs.writeFileSync(journal, JSON.stringify({ ...tx, oldRepo: old }), { mode: 0o600 });
+  pruneReleases(f.home, '1.0.4', '1.0.3', null);
+  assert.ok(fs.existsSync(old));
+  fs.rmSync(f.done.kept, { recursive: true });
+  pruneReleases(f.home, '1.0.4', '1.0.3', null);
+  assert.equal(fs.existsSync(old), false);
+});
+
+test('a saved copy that differs from the stopped service stops a change of the data format before the switch', async t => {
+  const f = formatChangeFixture(t), file = path.join(f.home, '.local/share/dot-bridge/note.txt');
+  fs.writeFileSync(file, 'one', { mode: 0o600 });
+  const copy = fs.copyFileSync;
+  t.mock.method(fs, 'copyFileSync', (src, dst, ...rest) => { copy(src, dst, ...rest); if (src === file) fs.writeFileSync(dst, 'two'); });
+  f.seams.probeService = async () => ({ version: '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false });
+  await assert.rejects(updateService({ home: f.home, yes: true }, f.seams), /saved copy does not match the stopped service/);
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'one');
+  assert.deepEqual(f.calls, ['stop', 'stop', 'daemon-reload', 'restart'], 'the old release was started again');
+});
+
+test('an update that does not fit on the disk stops before anything is installed, in plain words', async t => {
+  const f = fixture(t);
+  seedDatabase(f.home);
+  f.seams.freeBytes = () => 200e6;
+  f.seams.installRelease = async () => { throw new Error('must not install'); };
+  await assert.rejects(updateService({ home: f.home }, f.seams), /needs about 0\.3 GB of free disk space and 0\.2 GB is free/);
+  assert.equal(f.result().outcome, 'not_enough_disk_space');
+  assert.match(f.result().message, /Nothing was changed\. Free some space, then try again\./);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.journal(), null);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false);
 });
 
 // --- drain counts and carried uncertainty ---

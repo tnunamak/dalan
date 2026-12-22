@@ -250,7 +250,15 @@ function witnessKey(dir, create) {
   const file = path.join(dir, 'witness.key');
   if (!fs.existsSync(file)) {
     if (!create) return null;
-    fs.writeFileSync(file, randomBytes(32), { flag: 'wx', mode: 0o600 });
+    // Published whole: a stop while it is written must not leave a short key, which no later backup could use or replace.
+    const temp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    try {
+      fs.writeFileSync(temp, randomBytes(32), { flag: 'wx', mode: 0o600 });
+      const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.linkSync(temp, file);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error; // another backup published its key first: use that one
+    } finally { fs.rmSync(temp, { force: true }); }
   }
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || fs.statSync(file).size !== 32) return null;
@@ -359,7 +367,10 @@ export function latestWitness(witnessRoot, homeId) {
     for (const name of names) {
       const present = readRecord(dir, name, key);
       if (!present) throw unverifiedRestore('restore_witness_invalid', `the witness checkpoint ${name} in ${dir} is damaged or not signed by the witness key, and there is no signed head record; which checkpoint is latest cannot be shown. Nothing was changed. ${repairHint}`);
-      if (present.record.head_required) throw unverifiedRestore('restore_witness_invalid', `the signed head record is missing from ${dir}, though checkpoints written since the head was introduced exist there; which checkpoint is latest cannot be shown, so an older copy cannot be shown to be the latest state. Nothing was changed. ${repairHint}`);
+      if (present.record.head_required) throw Object.assign(unverifiedRestore('restore_witness_invalid', `the signed head record is missing from ${dir}, though checkpoints written since the head was introduced exist there; which checkpoint is latest cannot be shown, so an older copy cannot be shown to be the latest state. Nothing was changed. ${repairHint}`),
+        // Either a stop before the first head was written, or later records deleted with the head. Never enough to restore from;
+        // the next backup continues from the newest record and writes a head.
+        { headMissing: true });
     }
   }
   if (head && head.witness_generation > generation) throw unverifiedRestore('restore_witness_tail_missing', `the signed head in ${dir} names checkpoint generation ${head.witness_generation} as the latest, but the newest checkpoint present is generation ${generation}: the newest checkpoint has been removed or hidden, so an older copy cannot be shown to be the latest state. Nothing was changed. Open the copy read-only with \`dalan restore FILE --archive OUT\`, or take a fresh \`dalan backup\` while the database is healthy.`);

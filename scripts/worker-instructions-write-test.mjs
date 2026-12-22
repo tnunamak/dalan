@@ -19,7 +19,7 @@ function checkGuidance(file) {
   const guidance=fs.readFileSync(file, 'utf8');
   assert.equal(guidance, WORKER_INSTRUCTIONS);
   assert.match(guidance, /list_tools.*call_tool_write.*ask_question.*consume_answer/);
-  assert.match(guidance, /call `checkpoint` \(directly, or through `call_tool_write` if it is not in your tool list\)/);
+  assert.match(guidance, /[Cc]all `checkpoint` \(directly, or through `call_tool_write` if it is not in your tool list\)/);
   if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 }
 

@@ -1,5 +1,109 @@
 # Changelog
 
+## 0.9.99
+
+Dalan is one version again. Until now 0.9.93 and 0.9.94 had features that 0.9.95 to 0.9.98 lacked, and the later ones had fixes that the earlier ones lacked. This release has both.
+
+### Before you update
+
+- **From 0.9.98.** This update changes the format of your data (database schema 90 to 92). Run `dalan service update --yes`. Dalan keeps a full copy from before the update. `dalan service go-back` puts it back; the work done since is then lost. The update needs about twice the size of your settings and data as free disk space.
+- **From 0.9.93 or 0.9.94.** Take the update as usual; the managed updater installs 0.9.99 and keeps your data. Your data already has the new format.
+- **From 0.9.91 to 0.9.97, without 0.9.93 and 0.9.94.** The updater of these versions refuses a change of the data format: it changes nothing and your bridge keeps running. Use the updater of this release instead: run `DALAN_NO_FOLLOW=1 npx @tnunamak/dalan@0.9.99 service update --yes`, with `--home` if your bridge is not in the default place. Without `DALAN_NO_FOLLOW=1` the command hands over to your installed version, which refuses again. It keeps the same full copy, and `dalan service go-back` works afterwards.
+
+### Changes
+
+- **Everything in 0.9.93 to 0.9.98.** See the notes of those releases below.
+- **Work that is cut off loses less.** Workers are told to save a short progress note as soon as they have read a job.
+- **One worker can no longer hoard waiting jobs.** Set `worker_max_unstarted_claims` in `limits.json` to limit how many jobs a worker may take before it starts them. It is off until you set it.
+- **Messages after a second pick-up.** A worker that picks a job up again, for example after you answer its question, receives the messages you send from then on.
+- **Backups.** A stop during your very first backup no longer blocks later backup checks, and repeated stops no longer pile up full copies on your disk.
+- **Limit for text jobs.** An agent that reaches the shared limit is told which limit it is and how long to wait.
+
+## 0.9.98
+
+You can update to a release that changes the format of your data. Until now `dalan service update` refused every such release, so an install on 0.9.91 to 0.9.97 could not move past this series.
+
+This maintenance build stays on database schema 90. It prepares the update to the next release, which changes the format.
+
+### Before you update
+
+- **From 0.9.97, 0.9.96, 0.9.95 or 0.9.92.** Take the update as usual; the managed updater installs 0.9.98 and keeps your data.
+- **From 0.9.93 or 0.9.94.** Stay on your version. Do not install 0.9.98 with npm i -g; the managed updater of those versions refuses it and keeps serving.
+
+### Changes
+
+- **Updates that change the data format.** The daily run never makes such an update by itself. It tells you, and you run `dalan service update --yes`. Dalan stops the service, saves a full copy of your settings and data, compares it with the originals, and only then switches. It keeps that copy afterwards. The result and `dalan service status` show where it is and how large it is.
+- **Going back.** `dalan service go-back` puts back the older release with your settings and data from before such an update. The jobs and results that came after it are lost, so it asks for `--yes`. If the computer stops part way, either nothing has changed yet, or the next start of the service finishes it. The bridge serves nothing in between.
+- **Free disk space.** An update that does not fit on the disk stops before it changes anything and says how much space it needs. This is an estimate: about twice the size of your settings and data, because going back needs the same space again.
+- **Interrupted backup check.** If Dalan stops before a backup finishes, the next check removes its own incomplete file. Before, every later check refused until you deleted that file by hand.
+- **Newest backup.** A new backup that fails its check is no longer deleted while it is the newest one on record.
+- **Backup destination.** `dalan backup --out` refuses a destination inside the private working folder of the automatic check.
+
+## 0.9.97
+
+Dalan takes new jobs again by itself after a restart or a long run. In 0.9.91 to 0.9.96 it could refuse every new job after the computer restarted, or after about seven days without a restart, until somebody ran a command. You saw `clock_unverified`, no new pairing, and jobs that stayed in the queue.
+
+This maintenance build stays on database schema 90.
+
+### Before you update
+
+- **From 0.9.96, 0.9.95 or 0.9.92.** Take the update as usual; the managed updater installs 0.9.97 and keeps your data. A bridge that is stopped now takes new jobs again within about two minutes after the update.
+- **From 0.9.93 or 0.9.94.** Stay on your version. Do not install 0.9.97 with npm i -g; the managed updater of those versions refuses it and keeps serving. If your bridge is stopped, use the command below.
+
+### If you cannot update yet
+
+Check that the computer shows the correct date and time, then run:
+
+    dalan settlement attest-clock
+
+The bridge ends the jobs whose time ran out and then takes new work. Until you update, run it again after each restart and about every seven days.
+
+### Changes
+
+- **Restarts and long runs.** When the bridge can no longer relate its saved time to the computer's clock, it still stops new work for a moment. It then watches the clock, and after about one steady minute it ends the jobs whose time ran out and takes new work. This covers a restart, about seven days of running, a sleep of more than about seven days, and an update from a version before 0.9.81 with open jobs. No job deadline moves.
+- **When you still must act.** If the computer's clock went back, or Dalan can see that it jumped while the computer was awake, the bridge keeps waiting. Correct the clock first. If the clock is right and the stop stays, run `dalan settlement attest-clock`.
+- **Messages.** `dalan status`, `dalan doctor` and the alert now say when to wait and when to act. Doctor no longer tells you to correct a clock that is right.
+- **Jobs of other workers.** A connected worker that asks for a job of another worker now sees only its status. Before, it could read the task text if it knew the job id.
+
+### Known limit
+
+If the computer's clock is wrong but steady for a minute after start-up, or after a jump that Dalan cannot tell from sleep, the bridge trusts it. If it was ahead, the bridge refuses new work after the correction until the real time catches up. Keep automatic time synchronisation on.
+
+## 0.9.96
+
+The automatic backup check can now pass on a busy bridge. In 0.9.95 it could fail every time on a home that was in use, even though the backup itself was good, so you never saw a verified backup.
+
+This maintenance build stays on database schema 90.
+
+### Before you update
+
+- **From 0.9.95 or 0.9.92.** Take the update as usual; the managed updater installs 0.9.96 and keeps your data.
+- **From 0.9.93 or 0.9.94.** Stay on your version. Do not install 0.9.96 with npm i -g; the managed updater of those versions refuses it and keeps serving.
+
+### Changes
+
+- **Backup check.** The check no longer fails because new work arrives, because somebody signs in, because an upload was never finished, or because the hourly clean-up removes files whose keep-until time has passed. It still refuses a backup that does not match this install, its settings or its results.
+- **Reasons.** When the check cannot verify a backup, `dalan status` names the cause.
+- **Older backups.** Backups made by earlier versions can be restored under the same rules as before.
+- **Safety copy before a database upgrade.** When an update must upgrade the database, Dalan first saves a copy of it. If the login-token database cannot be checked at that moment, for example because another program has it locked, the upgrade goes ahead, but you can use that copy only to read data back, not to restore in place. Updates from 0.9.92 or 0.9.95 do not upgrade the database, so this does not apply to them.
+
+### What a verified backup means
+
+- **It proves that the backup is complete and that restoring it works.** It does not prove that you can recover after your live database is lost. Dalan restores in place only while the live database is readable and holds nothing newer than the backup, so that settled work is never brought back. The hourly clean-up of old files also counts as newer.
+- **If you cannot restore in place,** open the backup as a read-only archive with `dalan restore FILE --archive OUT`.
+- **0.9.95 and earlier open a backup made by 0.9.96 as a read-only archive only.**
+
+## 0.9.95
+
+The bridge no longer holds new work while it checks the backup on a large database. It keeps taking work and reports whether the backup check is still running, verified, or unable to verify.
+
+This maintenance build stays on database schema 90. The background backup check has a 20-minute timeout and waits six hours after a failure. The managed update and restore safety checks are unchanged.
+
+### Before you update
+
+- **From 0.9.92.** Take the update as usual; the managed updater installs 0.9.95 and keeps your data.
+- **From 0.9.93 or 0.9.94.** Do not install 0.9.95 with npm i -g; stay on your version. Its managed updater refuses 0.9.95 and keeps serving.
+
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
 ## 0.9.94

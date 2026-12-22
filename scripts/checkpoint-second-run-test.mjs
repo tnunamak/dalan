@@ -16,6 +16,7 @@ import { LEGACY_PROFILE } from '../src/workers.mjs';
 // Both served instruction texts must name the tool a worker calls.
 assert.match(installedWorkerInstructions,/\bcheckpoint\b/);
 assert.match(installedWorkerInstructions,/recovery\.checkpoint/);
+assert.match(WORKER_INSTRUCTIONS,/^- Checkpoint in one line right after you read this brief\./m);
 assert.match(WORKER_INSTRUCTIONS,/`checkpoint`/);
 assert.match(WORKER_INSTRUCTIONS,/recovery\.checkpoint/);
 
@@ -73,9 +74,9 @@ try {
   assert.ok(second?.claim_id&&second.claim_id!==first.claim_id,JSON.stringify(second));
   assert.ok(second.epoch>first.epoch);
 
-  // After a rotation a request ID alone does not name the holder, so get is status-only; the claim reply carries the recovery.
-  assert.equal((await adapter.mcp('W1','get',{request_id:id})).value?.recovery,undefined);
-  for(const view of [second.recovery]) {
+  // This catalog has no claim_id on get, so the holder's own live claim answers: get and the claim reply carry the same recovery.
+  const reread=(await adapter.mcp('W1','get',{request_id:id})).value;
+  for(const view of [second.recovery,reread?.recovery]) {
     assert.equal(view?.kind,'open_work');
     assert.equal(view.checkpoint.summary,'Read the inputs; next compare them.');
     assert.equal(view.checkpoint.epoch,first.epoch);
@@ -109,7 +110,7 @@ try {
   assert.ok((await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:releasedId,brief:'Continue after a release',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:adapter.ownerToken('checkpoint_released_run')})).value);
   const runA=(await adapter.mcp('W1','claim',{request_id:releasedId,claimant:'run-a'})).value;
   assert.ok(runA?.claim_id,JSON.stringify(runA));
-  assert.match(runA.guidance,/Save a checkpoint after each substantive step and before your run ends; the next claim of this job receives the latest one as recovery\.checkpoint\./);
+  assert.match(runA.guidance,/Checkpoint in one line right after you read this brief\. Save a checkpoint after each substantive step and before your run ends; the next claim of this job receives the latest one as recovery\.checkpoint\./);
   const direct1=await adapter.mcp('W1','checkpoint',{request_id:releasedId,claim_id:runA.claim_id,key:'half-way',summary:'Drafted sections 1-2; next write section 3.'});
   assert.equal(direct1.value?.recorded,true,JSON.stringify(direct1));
   assert.equal(direct1.value.checkpoint.epoch,runA.epoch);

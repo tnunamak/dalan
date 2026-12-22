@@ -78,12 +78,43 @@ function prune(copies,key) {
 }
 const lock=dbFile=>acquirePrivateLock(path.join(path.dirname(dbFile),'.backup-retention.sqlite'),'another backup is already being prepared');
 
+const within = (root, target) => {
+  const relative = path.relative(root, target);
+  return relative === '' || (relative !== '..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative));
+};
+
+function canonicalDirectory(dir) {
+  try { return fs.realpathSync(dir); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const parent = path.dirname(dir);
+    if (parent === dir) throw error;
+    return path.join(canonicalDirectory(parent), path.basename(dir));
+  }
+}
+
+// The recovery checker owns its private namespace under a different lock.
+// Resolve the destination parent before taking the backup lock or writing.
+export function manualBackupDestination(dbFile, out) {
+  if (!out) return out;
+  const named = path.resolve(out);
+  const data = path.dirname(path.resolve(dbFile));
+  const root = path.join(data, '.service-recovery-work');
+  const canonicalRoot = path.join(canonicalDirectory(data), '.service-recovery-work');
+  const destination = path.join(canonicalDirectory(path.dirname(named)), path.basename(named));
+  if (within(root, named) || within(canonicalRoot, destination) || within(canonicalDirectory(root), destination)) {
+    throw Object.assign(new Error('backup_destination_reserved: choose another --out folder; .service-recovery-work is private to the automatic backup check.'), {code:'backup_destination_reserved'});
+  }
+  return destination;
+}
+
 // A custom --out is an explicit archive, not a rotating file. The standard
 // command and the successful updater share a lock for writes and retention.
 export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome,keep=DEFAULT_BACKUP_KEEP}) {
+  const destination=manualBackupDestination(dbFile,out);
   const limit=backupKeep(keep),release=lock(dbFile);
   try{
-    const copy=backupDatabase(dbFile,{out,witnessRoot,configRoot,managedHome});
+    const copy=backupDatabase(dbFile,{out:destination,witnessRoot,configRoot,managedHome});
     let key;
     try{
       key=snapshotKey(readOwnerKey(dbFile));

@@ -5,7 +5,8 @@ import path from 'node:path';
 // opencode's own prompt suggests an `execute` tool that the opencode worker recipe denies (it runs code that can
 // reach the network); a model that follows the suggestion writes the call as text and stops. This text prevents that.
 // `dalan try` and the service setup both write it next to resource-url, so one recipe path works for both.
-export const CHECKPOINT_GUIDANCE = 'Save a checkpoint after each substantive step and before your run ends; the next claim of this job receives the latest one as recovery.checkpoint.';
+export const EARLY_CHECKPOINT_GUIDANCE = 'Checkpoint in one line right after you read this brief.';
+export const CHECKPOINT_GUIDANCE = `${EARLY_CHECKPOINT_GUIDANCE} Save a checkpoint after each substantive step and before your run ends; the next claim of this job receives the latest one as recovery.checkpoint.`;
 export const WORKER_QUESTION_GUIDANCE_DIRECT = 'When a choice blocks the job, ask the owner with ask_question. Asking ends your run on that job: release the claim at once and pick other work. When the answer arrives the job comes back to the queue; whoever claims it gets the answer in the claim reply and calls consume_answer before continuing. Do not finish blocked with needs_decision while you can still ask.';
 export const WORKER_QUESTION_GUIDANCE = 'When a choice blocks the job, use list_tools and call_tool_write to ask the owner with ask_question. Asking ends your run on that job: release the claim at once and pick other work. When the answer arrives the job comes back to the queue; whoever claims it gets the answer in the claim reply and calls consume_answer before continuing. Do not finish blocked with needs_decision while you can still ask.';
 
@@ -16,7 +17,7 @@ You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \
 - Call tools only as structured tool calls. Never write a tool call as text.
 - ${WORKER_QUESTION_GUIDANCE}
 - If your run budget is ending and you have no result, for a non-revisioned job use \`release\` when available, with the exact held request, claim and epoch. A note beginning \`QUESTION:\` or \`BLOCKED:\` follows normal progress forwarding. Do not use release for a provider safety refusal.
-- On a job that may continue, call \`checkpoint\` (directly, or through \`call_tool_write\` if it is not in your tool list) after each substantive step with a key, a short summary and any artifact_ids. On \`claim\` or \`get\`, read \`recovery.checkpoint\` first and continue from it; it never carries your earlier conversation.
+- ${EARLY_CHECKPOINT_GUIDANCE} Call \`checkpoint\` (directly, or through \`call_tool_write\` if it is not in your tool list) with a key, a short summary and any artifact_ids, and checkpoint again after each substantive step. On \`claim\` or \`get\`, read \`recovery.checkpoint\` first and continue from it; it never carries your earlier conversation.
 - There is no \`execute\` tool for this worker. Call every tool directly.
 - If no Dalan tool is in your tool list yet, call \`opencode_list_mcp_resources\` once; the Dalan tools are then available.
 `;

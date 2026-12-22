@@ -20,7 +20,7 @@ Refused for any caller but the live holding connection:
 - Every workspace tool, on native and legacy jobs: `list_files`, `read_file`, `apply_patch`, `run_check`, `workspace_result`. The read tools are fenced too, because they create the worktree and its workspace row on first use.
 - The implicit claim activity touch and the per-tool activity counters.
 
-Still allowed to any authenticated worker connection: `get`, `list_pending`, `ack_message`, and `claim` of other work. `get` returns the assignment as before, but it moves the claim's note-seen cursor (`last_seen_note_seq`) only for the live holding connection, in one transaction. A `get` from a revoked, replaced or other connection reads and changes nothing.
+Still allowed to any authenticated worker connection: `get`, `list_pending`, `ack_message`, and `claim` of other work. An eligible reader of an unclaimed, ready job and its current holder receive assignment details; a replaced holder and other workers without a qualifying grant receive status only. `get` moves the claim's note-seen cursor (`last_seen_note_seq`) only for the live holding connection, in one transaction.
 
 Limits, stated exactly:
 

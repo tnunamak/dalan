@@ -9,6 +9,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { createToolRegistry } from '../src/tool-registry.mjs';
+import { AsStore } from '../src/as-store.mjs';
 import { openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -53,13 +54,8 @@ function seed(db, { extraGrant = false } = {}) {
 // A plain authorization store with a client, a grant-bearing row and a connection; restore must never touch it.
 function writeAsStore(config) {
   const file = path.join(config, 'as.sqlite');
-  const as = new DatabaseSync(file);
-  as.exec(`CREATE TABLE oidc(model TEXT, id TEXT, payload TEXT, created_at INTEGER);
-    CREATE TABLE static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
-    CREATE TABLE connections(connection_id TEXT PRIMARY KEY, client_id TEXT, resource TEXT);
-    INSERT INTO oidc VALUES ('Client','client-1','{"client_id":"client-1"}',1),('Grant','grant-1','{"accountId":"owner"}',2);
-    INSERT INTO static_clients VALUES ('client-1');
-    INSERT INTO connections VALUES ('conn-1','client-1','x');`);
+  const as = new AsStore(file);
+  as.upsert('AccessToken', 'tok-1', { aud: 'x', accountId: 'owner' }, 600);
   as.close();
   return file;
 }
@@ -164,7 +160,8 @@ test('restore --yes makes no grants: grant tables equal the copy and the authori
   assert.equal(done.status, 0, done.stderr + done.stdout);
   assert.deepEqual(rows(db), copyRows, 'tool_grants, relationships and tool tables are row-identical to the copy');
   assert.equal(sha(as), asBefore, 'as.sqlite is byte-identical');
-  assert.deepEqual(sidecars(as), []);
+  // The token store is read through SQLite, which may leave its own -wal and -shm; it never leaves an unfinished write.
+  assert.equal(sidecars(as).includes('-journal'), false);
   // A tool and a grant added after the copy are facts the copy lacks (M-003): going back would discard them, so the restore is
   // refused as archive-only and changes nothing.
   const store = openStore(db);

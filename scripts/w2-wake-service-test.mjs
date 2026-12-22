@@ -1148,3 +1148,48 @@ test('a route that expires after reserve cannot reach authenticated host accepta
   const state=db.prepare("SELECT state FROM w2_effects WHERE request_id='req-route-expired'").get();
   assert.equal(state.state,'rejected_before_accept');
 });
+
+// P2-2 (build-plan slice 4): the queued wake carries only a reference, digest and size. Through the real resume
+// destination, the wake service and the runner, a reference whose bytes changed after queueing, or whose authority was
+// superseded before the start, is refused at the claim's start read: no host turn, no acceptance, the poisoned effect
+// parked held, and an unrelated job still proceeds. The prompt the runner is handed is the reference only: it never
+// carries the result summary.
+test('start-time fetch through the wake service refuses a corrupted or superseded reference: no turn, poison parked, unrelated job proceeds', async t => {
+  const rows=new Map(); let armed=null, capturedPrompt=null;
+  const {wake,runner,db,store,dir,w,finished}=bridge(t,()=>({beforeStart:()=>{ if(armed){ const id=armed; armed=null; rows.get(id).revised_by='successor'; } }}));
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const {createDestinations,parseDelivery}=await import('../src/destinations/index.mjs');
+  const acks=new Set();
+  const dest=createDestinations({store:{...store,get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,
+    transaction:fn=>store.inTransaction(fn),holdDelivery(){},quietDelivery(){},heldDeliveries:()=>[],retireHeld(){}},
+    ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
+    wakeGate:{check:()=>({ok:true})},runResume:args=>{ capturedPrompt=args.prompt; return wake.deliver(args); },runnerClaims:true,
+    // The stored reference bytes as read at start: exact for every job except the corrupted one.
+    readWakeBytes:item=>Buffer.from(item.request_id==='req_corrupt'
+      ? capturedPrompt.replace('result ready','result readX') : capturedPrompt),
+    resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000,sessionClass:'terminal',nativeFollower:false})});
+  const route=`resume:claude:${SESSION}`;
+  const job=async requestId=>{
+    const d=await dest.for(parseDelivery(route));
+    rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(w.clock.now+1).toISOString(),
+      environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'POISON-OWNER-RETURN'},parent_generation:await d.capture(parseDelivery(route))});
+    finished(requestId,`n_${requestId}`);
+    return {d,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
+  };
+  for(const [requestId,reason] of [['req_corrupt','inbox_only:reference_changed'],['req_superseded','inbox_only:superseded']]) {
+    const {d,item}=await job(requestId);
+    if(requestId==='req_superseded') armed=requestId; // authority changes after queueing, before the runner's claim
+    const out=await d.send(item,{started:{attempt_id:'x'}});
+    assert.deepEqual([out.state,out.reason],['suppressed',reason],requestId);
+    assert.ok(!capturedPrompt.includes('POISON-OWNER-RETURN'),'the runner signal carries no owner return data');
+    const row=db.prepare('SELECT state,reason FROM w2_effects WHERE request_id=?').get(requestId);
+    assert.deepEqual([row.state,row.reason],['held',reason],'the poisoned effect is parked, not retried or started');
+  }
+  assert.equal(runner.calls.ownerTurns,0,'zero body reached a host turn');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0,'no acceptance was recorded');
+  const good=await job('req_unrelated');
+  assert.equal((await good.d.send(good.item,{started:{attempt_id:'x'}})).state,'delivered','an unrelated job proceeds past the parked poison');
+  assert.equal(runner.calls.ownerTurns,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_effects WHERE state='held'").get().n,2,'both poisoned effects stay parked');
+});

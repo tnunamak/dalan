@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
-import { homeIdOf, latestBackupWitness, backupCheckpointPresence } from './restore-witness.mjs';
+import { historyState, homeIdOf, latestBackupWitness, latestWitness, backupCheckpointPresence } from './restore-witness.mjs';
 import { readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { stampOf } from './pre-migration-backup.mjs';
@@ -12,12 +12,11 @@ import { legacyRecoveryConfigGeneration, recoveryConfigGeneration } from './serv
 
 import { writeAtomic } from './as-files.mjs';
 
-export const RECOVERY_POINT_REQUIRED = 'recovery_point_unverified';
-// Release policy, not an owner setting. Restore and updater safety fences are independent.
 export const MANAGED_RECOVERY_POINT_ENFORCED = false;
 const REPORT_ONLY_RETRY_MS = 6*60*60*1000;
-const remedy = 'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.';
 const reportRemedy = 'The backup check has not verified a recovery point. Run `dalan backup` for this service home if a fresh backup is needed.';
+export const RECOVERY_POINT_REQUIRED = 'recovery_point_unverified';
+const remedy = 'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.';
 function recoveryDiskEstimate(dbFile) {
   try {
     const main=fs.statSync(dbFile,{bigint:true});
@@ -61,18 +60,27 @@ export function createAcceptedRecoveryReplay() {
 
 // Rebind the worker's proof to the same retained bytes, exact owner config,
 // current Store history and newest authenticated witness before admission opens.
-export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version) {
-  const file_id=fileIdentity(file);
-  // Mutable live facts do not form the retained snapshot identity.
-  const key=snapshotKey(readOwnerKey(dbFile));
-  let config;
-  try {
-    config=(version===2?legacyRecoveryConfigGeneration:recoveryConfigGeneration)(configRoot,key);
-  } finally { key.fill(0); }
+// The login-token snapshot goes into the caller's scratch folder (the check's own private one), never the system temp folder; without one, beside the database.
+function reportRecoveryPointState({dbFile,configRoot,witnessRoot},file,version,{scratchDirectory=path.dirname(dbFile)}={}) {
+  const file_id=fileIdentity(file),key=snapshotKey(readOwnerKey(dbFile));
+  const config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version,scratchDirectory});
   if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
   const witness=latestBackupWitness(witnessRoot,homeIdOf(dbFile));
   if(!witness)throw new Error(RECOVERY_POINT_REQUIRED);
   return {file_id,config,witness:witness.witness_generation};
+}
+
+export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version,{scratchDirectory=path.dirname(dbFile)}={}) {
+  const file_id=fileIdentity(file);
+  const live=historyState(dbFile);
+  const key=snapshotKey(readOwnerKey(dbFile));
+  let config;
+  try {
+    config=version===2?legacyRecoveryConfigGeneration(configRoot,key):recoveryConfigGeneration(configRoot,key,{version,scratchDirectory});
+  } finally { key.fill(0); }
+  if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
+  const witness=latestWitness(witnessRoot,homeIdOf(dbFile));
+  return {file_id,history:live.history_digest,facts:live.fact_digest,config,witness:witness.witness_generation};
 }
 
 // A hold the operator can clear by hand must say which path to fix and how;
@@ -124,6 +132,34 @@ function reserveReportCheck(root,now) {
   return file;
 }
 
+// A report-only check never adds a second several-GB copy while an earlier
+// published copy is still kept unverified: each six-hour retry would otherwise
+// leave one more copy beside the database until the disk fills.
+function refuseWhileKeptCopyUnverified(root,parent) {
+  let kept=null;
+  try { kept=JSON.parse(fs.readFileSync(path.join(root,'last-publish-note.json'),'utf8'))?.file; } catch { return; }
+  if(typeof kept!=='string'||kept!==path.basename(kept))return;
+  if(!fs.lstatSync(path.join(parent,kept),{throwIfNoEntry:false})?.isFile())return;
+  throw operatorError(`The backup ${path.join(parent,kept)} from an earlier check is kept but has not verified, so the report-only check will not make another copy. Remove that file or run \`dalan backup\` to make a new one.`);
+}
+
+// The same child holds owner.sqlite across backupDatabase and its synchronous
+// seal publication. A process ID is only part of the writer's filename.
+function isManagedSealerLeftover(staged, name, dbFile, stat) {
+  const prefix=`${path.basename(dbFile)}.backup-`;
+  if(!name.startsWith(prefix))return false;
+  const matched=/^(\d{8}T\d{6}Z\.bak)\.snapshot-[1-9]\d*-[a-f0-9]{16}\.tmp$/.exec(name.slice(prefix.length));
+  if(!matched||typeof process.getuid!=='function')return false;
+  const uid=process.getuid();
+  const directory=fs.lstatSync(staged);
+  const isOwnPrivate=info=>info?.isFile()&&!info.isSymbolicLink()&&info.uid===uid&&(info.mode&0o777)===0o600;
+  if(!directory.isDirectory()||directory.isSymbolicLink()||directory.uid!==uid||(directory.mode&0o777)!==0o700||!isOwnPrivate(stat))return false;
+  if(stat.nlink===1)return true;
+  if(stat.nlink!==2)return false;
+  const destination=fs.lstatSync(path.join(staged,prefix+matched[1]),{throwIfNoEntry:false});
+  return isOwnPrivate(destination)&&destination.nlink===2&&destination.dev===stat.dev&&destination.ino===stat.ino;
+}
+
 export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,preview=restoreDatabase,now=Date.now}={}) {
   const {dbFile,configRoot,witnessRoot,supported,reportOnly=false}=options;
   const parent=path.dirname(dbFile), root=path.join(parent,'.service-recovery-work');
@@ -141,17 +177,49 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     fs.rmSync(scratch,{recursive:true});
     privateDirectory(scratch);
     scratchOwned=true;
+    const deadline=performance.now()+19*60_000;
     const certify=file=>{
       const version=readSealedHeader(file)?.header.config_manifest_version;
-      if(version!==2&&version!==3)return null;
-      const before=recoveryPointState(options,file,version);
-      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyAdmissionSnapshot:true,scratchDirectory:scratch});
-      if(!plan.witness.ok||plan.witness.generation!==before.witness)return null;
-      const after=recoveryPointState(options,file,version);
-      if(!equal(before,after))throw new Error(RECOVERY_POINT_REQUIRED);
-      return {file,version,state:after,abandoned_uploads:plan.witness.abandoned_uploads};
+      if(version!==2&&version!==3&&version!==4)return null;
+      const stateOf=reportOnly?reportRecoveryPointState:recoveryPointState;
+      const before=stateOf(options,file,version,{scratchDirectory:scratch});
+      const verifyStagedTimeoutMs=Math.max(0,Math.min(180_000,Math.floor(deadline-performance.now())));
+      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyStaged:!reportOnly,
+        verifyAdmissionSnapshot:reportOnly,verifyStagedTimeoutMs,scratchDirectory:scratch});
+      if(!plan.witness.ok) {
+        const code=plan.witness.code;
+        if(['restore_artifact_unverified','restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(code)||code?.startsWith('token_store_'))
+          throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code});
+        return null;
+      }
+      if(plan.witness.generation!==before.witness)return null;
+      const after=stateOf(options,file,version,{scratchDirectory:scratch});
+      if(!equal(before,after)) {
+        const code=before.file_id!==after.file_id?'recovery_backup_changed':
+          before.config!==after.config?'restore_config_unverified':
+          before.witness!==after.witness?'recovery_witness_changed':'recovery_serving_state_changed';
+        throw Object.assign(new Error(RECOVERY_POINT_REQUIRED),{code});
+      }
+      return {file,version,state:after};
     };
-    const contentHash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    const contentHash=file=>{
+      const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+      try {
+        const before=fs.fstatSync(fd,{bigint:true});
+        if(!before.isFile()||before.uid!==BigInt(process.getuid()))throw new Error(RECOVERY_POINT_REQUIRED);
+        const hash=createHash('sha256'),buffer=Buffer.alloc(256*1024);
+        let count=0n;
+        for(let n;(n=fs.readSync(fd,buffer,0,buffer.length,null))>0;) {
+          count+=BigInt(n);
+          if(count>before.size)throw new Error(RECOVERY_POINT_REQUIRED);
+          hash.update(buffer.subarray(0,n));
+        }
+        const after=fs.fstatSync(fd,{bigint:true}),at=fs.lstatSync(file,{bigint:true});
+        const stamp=s=>[s.dev,s.ino,s.size,s.ctimeNs,s.mtimeNs,s.uid,s.mode].join(':');
+        if(count!==before.size||stamp(after)!==stamp(before)||stamp(at)!==stamp(before))throw new Error(RECOVERY_POINT_REQUIRED);
+        return hash.digest('hex');
+      } finally {fs.closeSync(fd);}
+    };
     const publish=(candidate,proof)=>{
       const base=path.basename(candidate,'.bak');
       let file=null;
@@ -198,95 +266,100 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
           fs.writeFileSync(path.join(root,'last-publish-note.json'),
             JSON.stringify({file:path.basename(file),reason,at:new Date().toISOString()})+'\n',{mode:0o600});
         } catch { /* the note explains the hold; failing to write it must not delete the copy */ }
-        const effect=reportOnly?'the backup check remains unverified':'new work stays on hold';
-        throw operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so ${effect} until the next recovery check re-verifies it. ${reason}.`);
+        throw operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so ${reportOnly?'the backup check remains unverified':'new work stays on hold'} until the next recovery check re-verifies it. ${reason}.`);
       }
       return finalProof;
     };
-    const discardUnreferenced=file=>{
-      const observed=backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),path.basename(file));
-      if(observed!=='absent')throw operatorError(`The exact staged backup ${file} was kept; its checkpoint is present or cannot be ruled out. Reconcile the witness before discarding or replacing it.`);
-      fs.unlinkSync(file);
-      syncDirectory(staged);
+    const discard=file=>{fs.unlinkSync(file);syncDirectory(staged);};
+    // The newest signed backup record may name a staged copy. Until a newer backup is recorded, that copy is the
+    // newest recovery point, verified or not, so it is never deleted. A record that cannot be read may name any copy.
+    const recordedName=()=>{
+      try { return latestBackupWitness(witnessRoot,homeIdOf(dbFile))?.copy??null; } catch { return null; }
     };
-    const checkCandidate=file=>{
-      let proof;
+    // Records without a head name no newest copy, but a new backup completes them.
+    const headMissing=()=>{
+      try { latestBackupWitness(witnessRoot,homeIdOf(dbFile)); return false; } catch(error) { return error.headMissing===true; }
+    };
+    const mayBeNewest=file=>{
+      const name=path.basename(file),newest=recordedName();
+      return newest===null?backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),name)!=='absent':newest===name;
+    };
+    const checkCandidate=(file,{fresh=false}={})=>{
+      let proof,code;
       try { proof=certify(file); }
       catch(error) {
-        if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new'].includes(error.code)) throw error;
+        // The first backup of this home stopped before its record was complete, so nothing vouches for this copy yet. With no record
+        // it goes; with records but no head it stays until the next backup is recorded.
+        const unrecorded=error.code==='restore_unverified'&&(error.reason==='restore_witness_missing'||error.headMissing===true);
+        if(!unrecorded&&!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new','restore_artifact_unverified',
+          'restore_config_unverified','restore_check_timeout','restore_check_failed'].includes(error.code)&&!error.code?.startsWith('token_store_')) throw error;
+        code=unrecorded?error.reason:error.code;
       }
       if(proof)return publish(file,proof);
-      if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} was kept; it did not verify.`);
-      // A failed verification is not evidence that the witness did not link.
-      discardUnreferenced(file);
+      // Only a never-published, unqualified file in this check's private stage is removed.
+      // A stop during sealing leaves exactly such a partial file; keeping it would
+      // wedge every later report-only check until an operator deleted it.
+      if(mayBeNewest(file)) {
+        // An earlier kept copy does not stop this check from making a new one, which then replaces it.
+        if(reportOnly&&fresh)throw operatorError(`The staged backup ${file} did not verify (${code??'restore_unverified'}). It was kept because the newest backup record names it; the next check makes a new one.`);
+        return null;
+      }
+      discard(file);
+      // Report-only makes at most one several-GB copy per attempt: the next copy waits for the next check.
+      if(reportOnly)throw operatorError(`The staged backup ${path.basename(file)} did not verify and was removed (${code??'restore_unverified'}); the next check makes a new one.`);
       return null;
     };
     const names=[];
-    let hasSealerTemp=false;
-    const candidatePrefix=`${path.basename(dbFile)}.backup-`;
-    // A sealer can be killed before removing its temporary sibling. Do not
-    // read, remove or publish it: it may still be open in another process.
     for(const name of fs.readdirSync(staged).sort()){
-      const file=path.join(staged,name);
-      const stat=fs.lstatSync(file,{throwIfNoEntry:false});
-      if(name.startsWith(candidatePrefix)&&/^\d{8}T\d{6}Z\.bak\.snapshot-[1-9]\d*-[0-9a-f]{16}\.tmp$/.test(name.slice(candidatePrefix.length))
-        &&(!stat||(stat.isFile()&&!stat.isSymbolicLink()))){hasSealerTemp=true;continue;}
-      if(!stat?.isFile()||stat.isSymbolicLink()||!name.startsWith(candidatePrefix)||!name.endsWith('.bak'))
+      const file=path.join(staged,name), stat=fs.lstatSync(file);
+      if(isManagedSealerLeftover(staged,name,dbFile,stat)){
+        // Under the check lock, clean only the abandoned stage name; a sealed .bak stays put.
+        // Manual backup destinations are refused within this private workspace.
+        fs.unlinkSync(file);
+        syncDirectory(staged);
+        continue;
+      }
+      if(!name.startsWith(`${path.basename(dbFile)}.backup-`)||!name.endsWith('.bak')||!stat.isFile()||stat.isSymbolicLink())
         throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
       names.push(name);
     }
-    if(reportOnly){
-      let stagedIssue=null;
-      if(names.length===1&&!hasSealerTemp) {
-        try {
-          const proof=checkCandidate(path.join(staged,names[0]));
-          if(proof)return accept(proof);
-        } catch(error) {stagedIssue=error;}
+    // A check stopped between a new copy and the clean-up can leave the newest recorded copy and others: only that one matters.
+    // Without a head no record says which copy is newest. None of them was ever published, so only the last one stays: repeated stops
+    // during the first backup then never hold more than one unfinished copy beside the one being made.
+    const newest=names.length>1?recordedName()??(headMissing()?names.at(-1):null):null;
+    if(names.includes(newest))for(const name of names.splice(0,names.length,newest))if(name!==newest)discard(path.join(staged,name));
+    if(reportOnly&&names.length>1)throw operatorError('Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
+    let stagedProof=null;
+    for(const name of names){
+      const file=path.join(staged,name);
+      if(stagedProof){
+        // A qualifying candidate already published; remaining staged copies
+        // the service wrote are stale duplicates of the private stage.
+        if(!mayBeNewest(file))discard(file);
+        continue;
       }
-      // Inspect at most the witness-named retained backup. This monitor
-      // neither sweeps the historical Store nor deletes an unproved candidate.
-      try {
-        const latest=latestBackupWitness(witnessRoot,homeIdOf(dbFile));
-        const name=latest?.copy;
-        if(typeof name==='string'&&name===path.basename(name)&&name.startsWith(candidatePrefix)&&name.endsWith('.bak')){
-          const retained=path.join(parent,name);
-          if(fs.lstatSync(retained,{throwIfNoEntry:false})?.isFile()){
-            const proof=certify(retained);
-            if(proof)return accept(proof);
-          }
-        }
-      } catch { /* do not delete retained history when its proof is unavailable */ }
-      if(names.length||hasSealerTemp)
-        throw operatorError(stagedIssue?.operatorDetail??'Existing recovery staging files were kept; the report-only check will not allocate another staged backup.');
-    } else {
-      let stagedProof=null;
-      for(const name of names){
-        const file=path.join(staged,name);
-        if(stagedProof){
-          // A qualified candidate does not confer permission to discard a
-          // different candidate whose checkpoint remains unknown.
-          discardUnreferenced(file); continue;
-        }
-        stagedProof=checkCandidate(file);
-      }
-      if(stagedProof)return accept(stagedProof);
-      for(const copy of listCopies(dbFile,supported)) {
-        if(!copy.openable||!copy.encrypted)continue;
-        try { const proof=certify(copy.path); if(proof)return accept(proof); } catch { /* leave all retained copies untouched */ }
-      }
+      stagedProof=checkCandidate(file);
     }
-    const name=`${path.basename(dbFile)}.backup-${stampOf(Date.now())}.bak`;
+    if(stagedProof)return accept(stagedProof);
+    for(const copy of listCopies(dbFile,supported)) {
+      if(!copy.openable||!copy.encrypted)continue;
+      try { const proof=certify(copy.path); if(proof)return accept(proof); } catch { /* leave all retained copies untouched */ }
+    }
+    if(reportOnly)refuseWhileKeptCopyUnverified(root,parent);
+    const name=`${path.basename(dbFile)}.backup-${stampOf(now())}.bak`;
     const out=path.join(staged,name);
     const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
-    const proof=checkCandidate(out);
+    // The new copy is sealed and recorded, so an older staged copy is no longer the newest recovery point.
+    if(recordedName()===name)for(const old of names)if(old!==name&&fs.existsSync(path.join(staged,old)))discard(path.join(staged,old));
+    const proof=checkCandidate(out,{fresh:true});
     if(!proof)throw new Error(RECOVERY_POINT_REQUIRED);
     return accept(proof);
   } finally {
     try {
       if(scratchOwned&&fs.lstatSync(scratch,{throwIfNoEntry:false})?.isDirectory())fs.rmSync(scratch,{recursive:true,force:true});
       if(cooldownFile) {
-        // The start receipt remains even if cleanup or the refresh fails.
+        // The pre-call receipt survives a killed child or failed timestamp refresh.
         if(verified){fs.unlinkSync(cooldownFile);syncDirectory(root);}
         else writeAtomic(cooldownFile,`${now()}\n`);
       }
@@ -294,34 +367,47 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
   }
 }
 
-// The child can inspect existing copies, build a new point, rehearse it and
-// recheck the published copy. Keep a floor for small Stores and a hard bound
-// for a wedged child; count WAL bytes in the input sizing.
-function recoveryCheckTimeout(dbFile) {
-  const bytes=recoveryDiskEstimate(dbFile);
-  if(bytes===null)return 120_000;
-  const gib=bytes/(2*1024**3);
-  return Math.min(1_800_000,120_000+Math.ceil(gib*180_000));
+// The check child writes backup files under the service home. It must never
+// outlive the service: a stopped bridge leaves no writer behind.
+const activeChecks=new Set();
+export function stopRecoveryChecks() {
+  for(const child of activeChecks) { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
+  activeChecks.clear();
 }
+// Registered only when a check starts, so importing this module stays inert.
+let exitHooked=false;
 
 export function runIsolatedRecoveryCheck(options,launch=execFile) {
-  const timeout=recoveryCheckTimeout(options.dbFile);
-  return new Promise((resolve,reject)=>launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
-    {timeout,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
+  return new Promise((resolve,reject)=>{let settled=false,child=null;child=launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
+    {timeout:20*60_000,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
+      settled=true; activeChecks.delete(child);
       if(error){
         const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
         return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
       }
       try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
-    }));
+    });
+    if(!settled&&child&&typeof child.kill==='function'){
+      activeChecks.add(child);
+      if(!exitHooked){exitHooked=true;process.once('exit',stopRecoveryChecks);}
+    }
+  });
 }
 
 export function confirmServiceRecoveryPoint(options,proof) {
   return equal(proof.state,recoveryPointState(options,proof.file,proof.version));
 }
 
+// Report-only captures an authenticated, isolated preview at check time;
+// claiming live admission would require the full Store reread above. Never do
+// that expensive read or take a Store write transaction on the server loop.
+function confirmReportedRecoveryPoint({dbFile},proof) {
+  return typeof proof?.file==='string'&&path.dirname(proof.file)===path.dirname(dbFile)&&
+    !!proof.state?.witness&&equal(fileIdentity(proof.file),proof.state.file_id);
+}
+
 export function createRecoveryPointGate(options,{required,enforced=true,canCheck,check=runIsolatedRecoveryCheck,
-  confirm=proof=>confirmServiceRecoveryPoint(options,proof),
+  confirm=proof=>enforced?confirmServiceRecoveryPoint(options,proof):confirmReportedRecoveryPoint(options,proof),
   schedule=(fn,ms)=>setTimeout(fn,ms).unref(),onState=()=>{},
 }={}) {
   let state=required?{state:'checking'}:{state:'not_required'}, flight=null, failures=0, operatorDetail=null;
@@ -352,7 +438,8 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
     flight=Promise.resolve().then(()=>check(enforced?options:{...options,reportOnly:true})).then(proof=>{
       if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
       set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file),
-        ...(proof.abandoned_uploads?{abandoned_uploads:proof.abandoned_uploads}:{})});
+        // Report-only does not recheck after this; the time says how old the proof is.
+        verified_at:new Date().toISOString()});
     }).catch(error=>{
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
       const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):REPORT_ONLY_RETRY_MS;
@@ -370,7 +457,9 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   try { process.stdout.write(JSON.stringify(verifyServiceRecoveryPoint(JSON.parse(process.argv[2])))); }
   catch(error) {
+    // A refusal about the login-token database reaches the owner's status by its name, not as a generic hold.
     if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
+    else if(error?.code?.startsWith('token_store_'))process.stderr.write(`${error.code}: ${error.message}`);
     process.exitCode=1;
   }
 }

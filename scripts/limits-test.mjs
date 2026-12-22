@@ -89,6 +89,12 @@ try {
     write({ worker_start_window_ms: bad });
     assert.throws(() => loadRedeliveryLimits(file), /invalid worker_start_window_ms/);
   }
+  write({ worker_max_unstarted_claims: { muse: 2, dot: 0 } });
+  assert.deepEqual(loadRedeliveryLimits(file).workerMaxUnstartedClaims, { muse: 2, dot: 0 });
+  for (const bad of [null, [], 2, { muse: 9 }, { muse: -1 }, { muse: 1.5 }, { muse: '2' }, { 'Bad Name': 1 }]) {
+    write({ worker_max_unstarted_claims: bad });
+    assert.throws(() => loadRedeliveryLimits(file), /invalid worker_max_unstarted_claims/, JSON.stringify(bad));
+  }
   write({ worker_claim_hint: { muse: 3 } });
   assert.deepEqual(loadRedeliveryLimits(file).workerClaimHint, { muse: 3 });
   for (const bad of [null, [], 3, 'muse', { muse: 0 }, { muse: 11 }, { muse: 1.5 }, { muse: '3' }, { 'bad worker': 3 }]) {

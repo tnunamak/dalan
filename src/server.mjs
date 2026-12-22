@@ -37,7 +37,7 @@ import { PENDING_WAIT_MAX_MS } from './workers.mjs';
 import { pendingWaitGate } from './pending-wait-gate.mjs';
 import { handoffSkipMarks } from './handoff-skip.mjs';
 import { updateWindowOpen, refuseDuringUpdate, pendingUpdate, pendingBackupMigration } from './service-update-gate.mjs';
-import { createAcceptedRecoveryReplay, confirmServiceRecoveryPoint, createRecoveryPointGate, MANAGED_RECOVERY_POINT_ENFORCED, RECOVERY_POINT_REQUIRED } from './service-recovery-point.mjs';
+import { createAcceptedRecoveryReplay, createRecoveryPointGate, MANAGED_RECOVERY_POINT_ENFORCED, RECOVERY_POINT_REQUIRED, stopRecoveryChecks } from './service-recovery-point.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
 import {createSuccessorGate} from './successor-gate.mjs';
@@ -378,7 +378,6 @@ const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   required:managedRecoveryPoint,
   enforced:MANAGED_RECOVERY_POINT_ENFORCED,
   canCheck:()=>!updateWindowOpen()&&!quiescing()&&!fs.existsSync(path.join(configDir,'service-catalog.json')),
-  confirm:proof=>store.inTransaction(()=>confirmServiceRecoveryPoint(recoveryPointHome,proof)),
   onState:state=>log({kind:'managed_recovery_point',...state}),
 });
 
@@ -539,7 +538,7 @@ const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionSti
   const current=store.subscriptionConnection(sub);
   return current?.builtin===true&&current.connection_id===connectionId;
 }});
-logShutdownSignals(log);
+logShutdownSignals(log,{beforeExit:stopRecoveryChecks});
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
 const scopedInputIdentity = row => createHash('sha256')
@@ -1735,7 +1734,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     gap_wait_ms>0&&ready.length>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
-    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit','A job you hold has no progress yet. Post progress on it, finish it or release it before claiming more.']:
+    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit',store.unstartedClaimAdvice(principal.subject,principal.worker).replace(/^y/,'Y')+'.']:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
@@ -2682,7 +2681,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(row.cancellation_requested||store.parkedClaim(requestId,grant.claim_id)||store.workerRunCapEnded(grant))return {};
         return {admission_record:readAdmissionRecord(store.db,requestId,{worker:true})};
       };
-      const projected=projectWorkerStatus(store,status,{claimId:a.claim_id,subject,worker,connectionId},grant=>{
+      // Only the batch catalog has a claim_id field on get. Elsewhere a second-epoch worker cannot name its grant, so its request ID
+      // stands for the live claim it holds itself; without that, notes sent after a reclaim never reach it. The grant check below still
+      // binds subject, worker and connection. Such a read cannot be told from a delayed one, so it records no claim activity.
+      const claimId=a.claim_id??(batchClaimProfile||strictJob?undefined:status.claim?.claim_id);
+      const projected=projectWorkerStatus(store,status,{claimId,subject,worker,connectionId},grant=>{
         const touched=!strictJob&&a.claim_id?store.touchClaim(requestId,grant.claim_id,subject,worker,connectionId):false;
         const row=store.get(requestId);
         const recovery=store.workerRecovery(requestId,grant.claim_id,subject,worker,connectionId);

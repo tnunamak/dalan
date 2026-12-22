@@ -416,9 +416,7 @@ test('W4 restored authority preserves the original deadline and boot witness bef
     const row=()=>again.db.prepare("SELECT due_ms,state FROM settlement_envelopes WHERE request_id='restored-clock'").get();
     assert.deepEqual({...row()},{due_ms:due,state:'open'});
     clock.mono+=2*MIN;clock.wall+=2*MIN;
-    assert.deepEqual(again.settlement.drain().ended,[], 'boot-local stability is not time continuity');
-    assert.equal(again.settlement.attestClock('test').status,'draining');
-    assert.deepEqual(again.settlement.drain().ended,['restored-clock']);
+    assert.deepEqual(again.settlement.drain().ended,['restored-clock'], 'the steady window ends the stop and the overdue job ends first');
     assert.deepEqual({...row()},{due_ms:due,state:'settled'});
   } finally { again.db.close(); }
 });

@@ -233,7 +233,7 @@ test('slow wall-clock drift trips the W4 clock: new grants are refused and a hol
 // on a new boot whose wall clock jumped past a hold's cutoff is ambiguity, not progress: the bridge's maintenance round
 // (server maintain: settlement drain, then expireAllocatorHolds) must not release the hold early or grant new work until
 // the W4 clock requalifies.
-test('after a restart on a new boot past a hold cutoff, maintenance keeps the hold until clock attestation and drain',t=>{
+test('after a restart on a new boot past a hold cutoff, maintenance keeps the hold until the clock requalifies',t=>{
   const root=mkdtempSync(path.join(os.homedir(),'.tmp','dalan-w1-holds-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const file=path.join(root,'store.db'), settlement={intervalMs:0,maxDrainAgeMs:1_000_000,maxOldestDueAgeMs:1_000_000};
@@ -254,14 +254,12 @@ test('after a restart on a new boot past a hold cutoff, maintenance keeps the ho
   assert.equal(store.allocatorHold(h.id).expired_at,null);
   assert.equal(store.status().clock.state,'clock_unverified');
   assert.equal(refusal(()=>store.assertTrustedClock()).error,'clock_unverified');
-  // Steady samples on a different boot cannot bridge the unobserved gap.
-  for(let i=0;i<8;i++){c.wall+=20_000;c.mono+=20_000;maintain(store);}
-  assert.equal(store.status().clock.state,'clock_unverified');
+  const round=()=>{c.wall+=20_000;c.mono+=20_000;maintain(store);};
+  round();round();
+  assert.equal(store.status().clock.state,'clock_unverified','the steady window has not passed');
   assert.equal(store.allocatorHold(h.id).expired_at,null);
   assert.equal(refusal(()=>store.assertTrustedClock()).error,'clock_unverified');
-  // Fixture operator has verified the synthetic host clock; attestation still requires the normal drain.
-  assert.equal(store.settlement.attestClock('fixture-operator').status,'draining');
-  maintain(store);
+  round();
   assert.equal(store.status().clock.state,'trusted');
   assert.ok(store.allocatorHold(h.id).expired_at,'the hold ends once trusted time proves its cutoff passed');
 });

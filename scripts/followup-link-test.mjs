@@ -9,7 +9,6 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
-import { MANAGED_RECOVERY_POINT_ENFORCED } from '../src/service-recovery-point.mjs';
 
 test('real CLI follows only an owned finished request, keeps the new brief and carries the prior result',async()=>{
   const repo=path.resolve(new URL('..',import.meta.url).pathname);
@@ -97,7 +96,7 @@ test('a database already at schema 74 gains the follow-link table on open',async
   }
 });
 
-test('held followups become claimable in original order during a managed recovery hold',async()=>{
+test('held followups become claimable in original order while the report-only recovery check is unverified',async()=>{
   const repo=path.resolve(new URL('..',import.meta.url).pathname);
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-held-recovery-'));
   const env={...fixtureEnv(home),DALAN_CONSUMER:'owner-digest',HOME:home,DALAN_HOME:home,DALAN_PORT:'0',
@@ -171,15 +170,8 @@ test('held followups become claimable in original order during a managed recover
       const claim=await rpc('claim',{request_id:id,claimant:'fixture'});
       await rpc('finish',{request_id:id,claim_id:claim.claim_id,outcome:'completed',result:'owned fixture result'});
     };
-    // Enforcing mode holds new work until a recovery point verifies; report-only admits it.
-    const expectFresh=id=>{
-      const fresh=submit(id);
-      if(MANAGED_RECOVERY_POINT_ENFORCED){
-        assert.notEqual(fresh.status,0);
-        assert.match(fresh.stdout+fresh.stderr,/New work is on hold/);
-      } else assert.equal(output(fresh).status,'queued');
-    };
-    expectFresh('req_recovery_fresh');
+    // 0.9.95 is report-only: an unverified recovery point never refuses new work.
+    assert.equal(output(submit('req_recovery_fresh')).status,'queued');
     assert.equal(get(first).status,'held');
     assert.equal(get(second).status,'held');
     await finish(prior);
@@ -187,7 +179,7 @@ test('held followups become claimable in original order during a managed recover
     assert.equal(get(second).status,'held');
     await finish(first);
     assert.equal((await expectQueued(second)).follows.request_id,first);
-    expectFresh('req_recovery_still_fresh');
+    assert.equal(output(submit('req_recovery_still_fresh')).status,'queued');
   } finally {
     await stop();
     fs.rmSync(home,{recursive:true,force:true});
