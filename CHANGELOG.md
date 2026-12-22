@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.96
+
+The automatic backup check can now pass on a busy bridge. In 0.9.95 it could fail every time on a home that was in use, even though the backup itself was good, so you never saw a verified backup.
+
+This maintenance build stays on database schema 90.
+
+### Before you update
+
+- **From 0.9.95 or 0.9.92.** Take the update as usual; the managed updater installs 0.9.96 and keeps your data.
+- **From 0.9.93 or 0.9.94.** Stay on your version. Do not install 0.9.96 with npm i -g; the managed updater of those versions refuses it and keeps serving.
+
+### Changes
+
+- **Backup check.** The check no longer fails because new work arrives, because somebody signs in, because an upload was never finished, or because the hourly clean-up removes files whose keep-until time has passed. It still refuses a backup that does not match this install, its settings or its results.
+- **Reasons.** When the check cannot verify a backup, `dalan status` names the cause.
+- **Older backups.** Backups made by earlier versions can be restored under the same rules as before.
+
+### What a verified backup means
+
+- **It proves that the backup is complete and that restoring it works.** It does not prove that you can recover after your live database is lost. Dalan restores in place only while the live database is readable and holds nothing newer than the backup, so that settled work is never brought back. The hourly clean-up of old files also counts as newer.
+- **If you cannot restore in place,** open the backup as a read-only archive with `dalan restore FILE --archive OUT`.
+- **0.9.95 and earlier open a backup made by 0.9.96 as a read-only archive only.**
+
 ## 0.9.95
 
 The bridge no longer holds new work while it checks the backup on a large database. It keeps taking work and reports whether the backup check is still running, verified, or unable to verify.
