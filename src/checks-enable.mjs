@@ -11,6 +11,7 @@ import { mirrorPath, normalizeOwnerCheck, ownerChecks, ownerChecksFile } from '.
 import { hostCheckAllowlistFile, readHostCheckAllowlist } from './host-check-allowlist.mjs';
 import { hostBudgetBackendRefusal } from './host-execution-policy.mjs';
 import { hostPrerequisiteRefusal } from './execution.mjs';
+import { sandboxRefusal } from './host-sandbox-probe.mjs';
 import { validRepo } from './assignment-input.mjs';
 import { unitName, SAFE_PATH } from './service.mjs';
 import { gitEnv } from './git-env.mjs';
@@ -229,10 +230,10 @@ export function trustedToolPath(pathEnv = process.env.PATH ?? '') {
 // systemd drop-in (DALAN_HOST_CHECKS and DALAN_TOOL_PATH, so uv, cargo and the like are found). The bridge's own `env` file is
 // not used: it holds only the path secret and a strict reader refuses extra lines. `restart` runs the restart command.
 export function hostChecksStep({ platform = process.platform, home = os.homedir(), env = process.env, unitDir = systemdUserDir(env), restart = false,
-    prerequisites = () => hostPrerequisiteRefusal() ?? hostBudgetBackendRefusal(), run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8' }) } = {}) {
+    prerequisites = () => sandboxRefusal() ?? hostPrerequisiteRefusal() ?? hostBudgetBackendRefusal(), run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8' }) } = {}) {
   if (platform !== 'linux') return { state: 'unsupported', message: NEEDS_LINUX, wrote: null, restart: null };
   const refusal = prerequisites();
-  if (refusal) return { state: 'prerequisites_missing', message: `host checks stay off: ${refusal}. Run dalan doctor for details.`, wrote: null, restart: null };
+  if (refusal) return { state: 'prerequisites_missing', message: `host checks do not work here yet: ${refusal}\nThen run dalan checks enable again (same options).`, wrote: null, restart: null };
   const unit = unitName(home), unitFile = path.join(unitDir, `${unit}.service`), dropIn = path.join(unitDir, `${unit}.service.d`, DROP_IN);
   if (!fs.existsSync(unitFile)) {
     // The stored drop-in is the setting that starts the bridge; DALAN_HOST_CHECKS in this CLI's own
