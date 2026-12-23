@@ -79,7 +79,7 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderNames, forgetLenderName, ownWorkers } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, ownWorkers } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -1270,7 +1270,7 @@ async function main() {
       }
       if(localWorkers) {
         const policy=loadOwnerWorkers(localWorkers);
-        policy.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
+        policy.lenders=lenderRecord(defaultPath(home,'.config/dot-bridge'));
         // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
         const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
         // With no worker named, the bridge picks one the owner allowed: here it is enough that one of them is.
@@ -2193,7 +2193,7 @@ async function main() {
         const lines=[];
         const workersFile=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
         const profile=fs.existsSync(workersFile)?loadOwnerWorkers(workersFile):null;
-        if(profile) profile.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
+        if(profile) profile.lenders=lenderRecord(defaultPath(home,'.config/dot-bridge'));
         // Without --worker the check takes the owner's own worker: a lender's name (app-approval.mjs) is not one to choose.
         const names=!profile?[]:option('--worker')?[...profile.workers.keys()]:ownWorkers(profile);
         const outcome=await runAuthCheck({home,workers:names,worker:option('--worker')??undefined,request,operator,say:line=>lines.push(line)});

@@ -342,7 +342,7 @@ export const choosableWorkers=(profile,scope)=>{
 export const hasCapability=(profile,worker,capability)=>profile.workers.get(worker)?.capabilities.has(capability)===true;
 export function assertTarget(profile,worker) {
   if(worker==='pool') throw new Error('worker "pool" is not supported');
-  if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${[...profile.workers.keys()].join(', ')}. Leave out the worker, or name one of these.`);
+  if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${ownWorkers(profile).join(', ')}. Leave out the worker, or name one of these.`);
   return worker;
 }
 // What a new entry declares until the owner says otherwise: treat the worker as able to act outside Dalan with its own
@@ -714,13 +714,13 @@ export function addWorker(file,name,settings={},beforeWrite=()=>{}) {
 // same name starts from none. Removal never waits for the worker's claimed jobs: the service fences them when told (v3 W6.1).
 export function removeWorker(file,name,authDir) {
   if(!validWorkerName(name)) fail('invalid worker name');
-  const lenders=authDir?lenderNames(authDir):new Set();
+  const lenders=authDir?lenderNames(authDir):null;
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
     if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
     // A lender's name is not a worker of the owner's (app-approval.mjs), so it does not count as another one.
-    const own=[...profile.workers.keys()].filter(other=>!lenders.has(other));
+    const own=[...profile.workers.keys()].filter(other=>!lenders?.has(other));
     if(profile.workers.size===1||own.length===1&&own[0]===name) fail('cannot remove the only worker; add another first');
     const before={mode:'exact',repos:profile.repoPolicy(name).repos};
     delete raw.workers[name];
@@ -907,15 +907,30 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
   } finally {if(fd!==undefined)fs.closeSync(fd);}
 }
 // Profile mode needs a named target. A one-worker profile defaults to that worker; otherwise the caller must choose.
-// The names that clicks in an app made for lenders (app-approval.mjs), from the sign-in database in `authDir`. Empty in a home
-// that never had a line to an app.
+// The names that clicks in an app made for lenders (app-approval.mjs), as the sign-in database in `authDir` records them now.
+// Empty in a home that never had a line to an app. null: the record is there and cannot be read.
 export function lenderNames(authDir) {
+  const file=path.join(authDir,'as.sqlite');
   let db;
   try {
-    db=new DatabaseSync(path.join(authDir,'as.sqlite'),{readOnly:true});
+    try { fs.statSync(file); } catch(error) { if(error.code==='ENOENT') return new Set(); throw error; }
+    db=new DatabaseSync(file,{readOnly:true});
+    db.exec('PRAGMA busy_timeout=5000');
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_workers'").get()) return new Set();
     return new Set(db.prepare('SELECT worker FROM app_workers').all().map(row=>row.worker));
-  } catch { return new Set(); }
+  } catch { return null; }
   finally { try { db?.close(); } catch {} }
+}
+// What a profile's `lenders` asks, each time it matters. It keeps no copy, so a name that the owner takes back is theirs at
+// once. One line in the log when the record cannot be read, until it can be again.
+export function lenderRecord(authDir,log) {
+  let unread=false;
+  return ()=>{
+    const names=lenderNames(authDir);
+    if(names===null&&!unread) log?.({kind:'lender_record_unreadable'});
+    unread=names===null;
+    return names;
+  };
 }
 // The owner makes a worker of their own under a name that a click once used: it is no lender's from then on, and no approval of
 // it is accepted any more (app-approval.mjs). This only takes away; nothing here can let anyone in. Call it before the entry is
@@ -930,13 +945,19 @@ export function forgetLenderName(authDir,name) {
       db.prepare('DELETE FROM app_workers WHERE worker=?').run(name);
   } finally { db.close(); }
 }
-// The workers a job that names none can go to: not one made for a lender (`lenders` of the profile).
-export const ownWorkers=profile=>[...profile.workers.keys()].filter(name=>!profile.lenders?.has(name));
+// The workers a job that names none can go to: not one made for a lender (`lenders` of the profile). While the record of
+// lenders cannot be read Dalan does not guess: it has no worker to choose, and every worker counts as a lender's.
+export const ownWorkers=profile=>{
+  const lenders=profile.lenders?.();
+  return lenders===null?[]:[...profile.workers.keys()].filter(name=>!lenders?.has(name));
+};
+export const isLender=(profile,name)=>{ const lenders=profile.lenders?.(); return lenders===null||!!lenders?.has(name); };
 export function submitTarget(profile,requested,command='submit') {
   if(requested!==undefined) return assertTarget(profile,requested);
   if(profile.legacy===true) return undefined;
   const names=ownWorkers(profile);
   if(names.length===1) return names[0];
+  if(profile.lenders?.()===null) throw new Error(`${command} needs a target worker: use --worker NAME. Dalan cannot read which workers were made for other people's computers, so it chooses none`);
   throw new Error(`${command} needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
 }
 

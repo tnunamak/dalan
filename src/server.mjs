@@ -80,7 +80,7 @@ import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorker
 import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
-import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderNames } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -336,8 +336,10 @@ if(t3ToolsEnabled&&!legacyProfile) {
 }
 function currentRepoPolicy() {
   if(!legacyProfile&&!fs.existsSync(workersFile)) throw new Error('worker profile disappeared; repository policy is unavailable');
-  return loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true,
+  const profile=loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true,
     builtinConnectionIds:worker=>as.store.liveConnectionIds(worker)});
+  profile.lenders=workers.lenders; // so that a refusal lists no lender either
+  return profile;
 }
 // Only the private owner socket returns the config declarations, without
 // auditing repository grants, resolving connection identities or changing settings.
@@ -790,8 +792,9 @@ if(builtinMode) {
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
-// Workers made for lenders. A job that names no worker never goes to one, also in a run without the line.
-if(as) workers.lenders=lenderNames(configDir);
+// Workers made for lenders. A job that names no worker never goes to one, also in a run without the line or without the
+// built-in sign-in.
+workers.lenders=lenderRecord(configDir,log);
 // The old sign-in ends before a trial's Dalan listens (a saved route may already point here); a failure ends the start.
 if(trialWorker) endTrialSignIn('Trial sign-in of an earlier run ended.');
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
@@ -2301,7 +2304,7 @@ function linkedSubmitTarget(requested,{follows,revises,supersedes},payload) {
 function refuseStatedMinutes(worker,minutes,payload) {
   const longest=redeliveryLimits.workerLongestStatedMinutes;
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
-  const others=payload===null?[]:[...workers.workers.keys()].filter(name=>{
+  const others=payload===null?[]:ownWorkers(workers).filter(name=>{
     if(name===worker||tooLongFor(longest,name,minutes)) return false;
     try { assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
   throw statedMinutesRefusal(longest,worker,minutes,others);
@@ -3729,7 +3732,7 @@ const adminServer=http.createServer(async(req,res)=>{
         catch { return {notAllowed:namedRepo()}; }
       };
       const unnamedChange=()=>{
-        const configured=[...workers.workers.keys()], passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
+        const configured=ownWorkers(workers), passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
         const ruled=configured.filter(passes(name=>{ assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); }));
         const allowed=ruled.filter(passes(name=>store.relationshipForSubmission(name)));
         return {repo:namedRepo(),configured,allowed,ended:allowed.length?[]:ruled,alsoEnded:ruled.length?[]:configured.filter(relationshipEnded)};
@@ -3836,8 +3839,10 @@ const adminServer=http.createServer(async(req,res)=>{
         const ranked=preferredWorkers(store,names,who).map(w=>candidate(w,true)).filter(Boolean);
         if(ranked.length) return resolveContinuingWorker({candidates:ranked,refusals});
         // Nothing is connected yet: queue for a worker that is allowed, as a named submit would.
-        const allowed=preferredWorkers(store,names,who).find(w=>!tooLongFor(redeliveryLimits.workerLongestStatedMinutes,w,statedMinutes)&&
+        const fits=preferredWorkers(store,names,who).filter(w=>!tooLongFor(redeliveryLimits.workerLongestStatedMinutes,w,statedMinutes)&&
           allowedNow(store,w,payload,{execution:jobExecution,requiredCapabilities}));
+        // One whose relationship ended is picked only when no other fits; the send then says why it is refused.
+        const allowed=fits.find(w=>!relationshipEnded(w))??fits[0];
         if(allowed) return allowed;
         const why=[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ');
         throw new Error(`no worker is allowed for this job${why?` (${why})`:''}; allow one with dalan worker allow NAME OWNER/REPO, or name a worker with --worker NAME`);

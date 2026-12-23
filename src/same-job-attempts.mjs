@@ -9,7 +9,7 @@
 import {createHash} from 'node:crypto';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction} from './same-job-attempt-core.mjs';
-import {canSee,choosableWorkers,ownWorkers} from './workers.mjs';
+import {canSee,choosableWorkers,isLender,ownWorkers} from './workers.mjs';
 import {repoConfirmed} from './scope-confirmation.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
 import {readOnlyWorkerMode} from './worker-mode.mjs';
@@ -575,7 +575,7 @@ const queueFull=(store,ledger,a,to)=>ledger.maxQueued!==undefined&&
 function nextRoutes(store,ledger,a,payload,from) {
   const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
   // A job sent to a computer approved from an app stays with it, as no job passes to one (choosableWorkers).
-  if(refusedOf(store.db,a.request_id)||store.workers.lenders?.has(from)) return [];
+  if(refusedOf(store.db,a.request_id)||isLender(store.workers,from)) return [];
   return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker)&&
       !queueFull(store,ledger,a,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));

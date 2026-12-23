@@ -10,7 +10,7 @@ import {Store,loadRedeliveryLimits,HANDOFF_ACQUISITION_PREFIX,HANDOFF_START_MS} 
 import {lifecycleTypes} from './lifecycle.mjs';
 import {recordGrant,noticeUnclaimed,workerRecord,preferredWorkers,workerReturnQueries,MISSING_TOOL_RELEASE} from './same-job-attempts.mjs';
 import {createPinCopier} from './pin-copy.mjs';
-import {parseWorkers,writeGenericProfile,assertTarget} from './workers.mjs';
+import {parseWorkers,writeGenericProfile,assertTarget,ownWorkers} from './workers.mjs';
 import {tooLongFor} from './stated-minutes.mjs';
 import {createT3Destination,messageFor} from './destinations/t3.mjs';
 import {promptFor} from './destinations/resume.mjs';
@@ -1775,21 +1775,21 @@ test('a job never passes to a computer approved from an app',t=>{
   const f=bridge(t,{names:['lark','heron','kite']});
   // kite is in this job's routes: its name became a lender's after the job was sent.
   f.submit('job_round',{to:'lark'});
-  f.store.workers.lenders=new Set(['kite']);
+  f.store.workers.lenders=()=>new Set(['kite']);
   f.claim('lark','job_round'); f.quiet();
   assert.equal(f.job('job_round').target_worker,'heron');
   f.claim('heron','job_round'); f.quiet();
   assert.equal(f.job('job_round').target_worker,'heron');
   assert.match(f.told('job_round').at(-1),/heron went quiet on this job.* It waits for heron\./);
   // A job sent from now on has no route to one, also where nobody else is left.
-  f.store.workers.lenders=new Set(['heron','kite']);
+  f.store.workers.lenders=()=>new Set(['heron','kite']);
   f.submit('job_alone',{to:'lark'});
   assert.equal(f.ledger('job_alone'),undefined);
 });
 
 test('a job sent to a computer approved from an app stays with it, also after the approval ends',t=>{
   const f=bridge(t,{names:['lark','heron','kite']});
-  f.store.workers.lenders=new Set(['heron','kite']);
+  f.store.workers.lenders=()=>new Set(['heron','kite']);
   f.submit('job_named',{to:'kite',named:true,minutes:20});
   // No path of Dalan sends a lender a job that names none; such a job stays too.
   f.submit('job_round',{to:'heron'});
@@ -2266,4 +2266,13 @@ test('the hand-over rules hold with the Store closed and opened again after ever
       assert.deepEqual(await broken(w,before),[],`${order}, after ${event}`);
     }
   }
+});
+
+test('while the record of lenders cannot be read, no job passes on and none is given a worker',t=>{
+  const f=bridge(t,{names:['lark','heron']});
+  f.submit('job_round',{to:'lark'});
+  f.store.workers.lenders=()=>null;
+  f.claim('lark','job_round'); f.quiet();
+  assert.equal(f.job('job_round').target_worker,'lark');
+  assert.deepEqual(ownWorkers(f.store.workers),[]);
 });
