@@ -543,7 +543,7 @@ try {
     {
       const box = seamsFor('gzst', 'linux'), home = options(box).home, open = path.join(box.userHome, 'gz');
       fs.mkdirSync(open); fs.chmodSync(open, 0o777);
-      await assert.rejects(installService(options(box), { ...box.seams, env: { ...box.env, GOZAR_HOME: open } }), /writable by group or others/);
+      await assert.rejects(installService(options(box), { ...box.seams, env: { ...box.env, GOZAR_HOME: open } }), /may be able to write to [^\n]*\/gz, [^]*chmod go-w /);
       untouched(box, home, 'an unsafe Gozar state path');
     }
     // --write-units-only writes the units and allocates nothing.
