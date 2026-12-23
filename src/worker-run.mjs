@@ -31,7 +31,7 @@ export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet] -- 
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
 const PATCH_CHARS = 262_144; // the most apply_patch takes at once
 const OUTPUT_BYTES = 32 * 1024;
-const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, restMs: 60_000, hintMs: 30_000 };
+const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, hintMs: 30_000 };
 const run = promisify(execFile);
 
 export function parseRunArgs(argv) {
@@ -169,7 +169,7 @@ export async function runWorker(options, deps = {}) {
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
   const quick = Number(readFixtureEnv('DALAN_TEST_WORKER_RUN_MS', env)) || 0;
-  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, restMs: quick, fastMs: quick * 30, hintMs: quick * 100 } : {}), ...deps.timing };
+  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, fastMs: quick * 30, hintMs: quick * 100 } : {}), ...deps.timing };
   // The command's own output goes to the terminal as it comes; a line of the runner's starts on a new line.
   let midLine = false;
   const pass = (stream, chunk) => { if (!quiet) { stream.write(chunk); midLine = chunk.at(-1) !== 10; } };
@@ -359,7 +359,7 @@ export async function runWorker(options, deps = {}) {
     }
   };
 
-  let failures = 0, lastWords = '', rest = false;
+  let failures = 0, lastWords = '', brokeAtOnce = false;
   const lastLine = texts => terminalSafeLine(texts.find(Boolean)?.split('\n').filter(line => line.trim()).at(-1) ?? '').slice(0, 300);
   const declined = new Set(), granted = [];
   // Sends the report. The exact call is saved first, so a run that is cut off here sends the same one again.
@@ -435,11 +435,13 @@ export async function runWorker(options, deps = {}) {
         if (why === 'stopped') { await stopping(); return; }
         if (why === 'time') cause = blocked('other', `stopped at the time limit of ${max}`, output);
         else if ((exit.error || exit.code !== 0) && elapsed < timing.fastMs) {
-          // Not this job's fault, most likely (a used-up quota, a missing sign-in): it goes back, and the runner waits.
+          // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
+          // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
           const said = lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
           await handBack(job, 'The command ended at once with an error.', { end_kind: 'handed_back', detail: 'no_worker_started' });
-          report(`The command ended at once with an error, so the job is back in the queue: ${said}`);
-          failures++; lastWords = said; rest = true;
+          report('The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again. The command said:');
+          say(`  ${said}`);
+          brokeAtOnce = true;
           return;
         }
         else if (exit.error) cause = blocked('other', `the command could not be started (${exit.error})`);
@@ -541,11 +543,11 @@ export async function runWorker(options, deps = {}) {
       save({ claim_id: job.claim_id, request_id: job.request_id, epoch: job.epoch });
       await work(job);
       forget();
+      if (brokeAtOnce) return 1;
       if (failures >= 3) {
-        say(`Stopped: three times in a row a job failed within ${Math.round(timing.fastMs / 1000)} s, so no more are taken. The last words were:\n  ${lastWords}\nCheck the command (a used-up quota looks like this), then start the runner again.`);
+        say(`Stopped: three jobs in a row failed within ${Math.round(timing.fastMs / 1000)} s, so no more are taken. The last words were:\n  ${lastWords}\nCheck the command (a used-up quota can look like this), then start the runner again.`);
         return 1;
       }
-      if (rest) { rest = false; await pause(timing.restMs); }
     }
     return 0;
   } catch (error) {
