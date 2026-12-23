@@ -202,7 +202,7 @@ test('T7: the hand-back cap moves a job once, and the next worker cap ends it wi
   f.release('dot',f.claim('dot','job_back'),'third try');
   assert.equal(f.job('job_back').target_worker,'muse');
   assert.deepEqual(attempts(f.job('job_back')),[[1,'dot','ended','handed_back'],[2,'muse','queued',null]]);
-  assert.match(f.told('job_back')[0],/dot handed this job back 3 times without finishing it\. Dalan moved it to muse.*If muse does not finish it either, Dalan stops\./);
+  assert.match(f.told('job_back')[0],/dot handed this job back 3 times in 0 min without finishing it\. Dalan moved it to muse.*If muse does not finish it either, Dalan stops\./);
   assert.equal(f.store.handbackReserved('job_back','other','other'),false,'a moved job is not held for the worker that left it');
   for(let i=1;i<=2;i++) f.release('muse',f.claim('muse','job_back'),'still not');
   assert.equal(f.job('job_back').status,'queued');
@@ -215,6 +215,40 @@ test('T7: the hand-back cap moves a job once, and the next worker cap ends it wi
   assert.equal(f.told('job_back').length,1,'one message at the cap; the end is the result itself');
 });
 
+// Seen in use: one worker claimed a job ten times, gave it back nine times within minutes and finished it on the tenth.
+for(const names of [['dot'],['dot','muse']]) test(`nine hand-backs and then a finish, with ${names.length} allowed worker${names.length>1?'s':''}: told once at the cap, and the late success is delivered`,t=>{
+  const f=bridge(t,{names,limits:{handbackCap:5}});
+  f.submit('job_round',{execution_scope:'implementation'});
+  const back=(n,from=1)=>{ for(let i=from;i<=n;i++) {
+    const worker=f.job('job_round').target_worker, claim=f.claim(worker,'job_round');
+    f.tick(i<=2?360_000:60_000);
+    f.release(worker,claim,`not now ${i}`);
+    assert.equal(f.job('job_round').status,'queued',`hand-back ${i} must not end the job`);
+  } };
+  back(4);
+  assert.equal(f.told('job_round').length,0);
+  back(5,5);
+  assert.equal(f.job('job_round').target_worker,names.at(-1),'an allowed second worker takes the job at the cap');
+  assert.equal(f.told('job_round').length,1);
+  assert.match(f.told('job_round')[0],/dot handed this job back 5 times in 15 min without finishing it/);
+  back(9,6);
+  const worker=names.at(-1), last=f.claim(worker,'job_round');
+  f.finish(worker,last,'completed','Done on the tenth claim.');
+  const done=f.job('job_round');
+  assert.deepEqual([done.status,done.report.outcome,done.report.summary],['finished','completed','Done on the tenth claim.']);
+  assert.equal(f.told('job_round').length,1,'one message in all');
+});
+
+test('the tenth hand-back ends the job, not the tenth claim',t=>{
+  const f=bridge(t,{names:['dot'],limits:{handbackCap:5}});
+  f.submit('job_ten');
+  for(let i=1;i<=9;i++) f.release('dot',f.claim('dot','job_ten'),'again');
+  const tenth=f.claim('dot','job_ten');
+  assert.equal(f.job('job_ten').status,'claimed');
+  f.release('dot',tenth,'again');
+  assert.deepEqual([f.job('job_ten').status,f.job('job_ten').report.outcome],['finished','failed']);
+});
+
 test('with no other worker the sender is told once at the cap and the job ends at twice the cap',t=>{
   const f=bridge(t,{names:['dot']});
   f.submit('job_alone');
@@ -225,7 +259,7 @@ test('with no other worker the sender is told once at the cap and the job ends a
   assert.match(formatInbox(listed()),/^running  job_alone  dot  3 attempts so far  A fixture job\.  -> dalan get job_alone\n1 item: /,'an open job is listed however old it is');
   for(let i=4;i<=5;i++) f.release('dot',f.claim('dot','job_alone'),'again');
   assert.equal(f.job('job_alone').status,'queued');
-  assert.deepEqual(f.told('job_alone'),['[bridge] BLOCKED: dot handed this job back 3 times without finishing it, and no other worker can take it. Dalan stops after 6. You can run it yourself instead: dalan cancel job_alone, then do the task.']);
+  assert.deepEqual(f.told('job_alone'),['[bridge] BLOCKED: dot handed this job back 3 times in 0 min without finishing it, and no other worker can take it. Dalan stops after 6. You can run it yourself instead: dalan cancel job_alone, then do the task.']);
   f.release('dot',f.claim('dot','job_alone'),'again');
   assert.deepEqual([f.job('job_alone').status,f.job('job_alone').report.outcome],['finished','failed']);
 });
