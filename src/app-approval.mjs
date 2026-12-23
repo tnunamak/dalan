@@ -13,9 +13,29 @@ export const PASS_SCOPES = 'dalan.read dalan.work';
 const GRANT_SECONDS = 100 * 365 * 86400; // an approval lasts until it is ended
 const REDIRECT = 'urn:dalan:app-approval'; // the connection record needs one; an approval has no browser
 
+// Only the line writes an approval. The records that can write never leave this file: the sign-in server gets `view`, which only
+// reads, and the server gets `serve`, which runs this file's handlers on the line that was taken at the start. `store` is the
+// AsStore; `line` is what takeAppLine returned.
+export function appApprovals(store, line) {
+  const records = appRecords(store);
+  let served = false;
+  return Object.freeze({
+    view: Object.freeze({
+      audience: records.audience, byClient: records.byClient, stands: records.stands, client: records.client,
+      madeWorkers: records.madeWorkers, get open() { return records.open; },
+    }),
+    // `signIn` is the sign-in server's part: { provider, account, resource, issuerPath, assertClock }. `workers` is what
+    // lenderWorkers needs.
+    serve({ signIn, workers, log, stop }) {
+      if (served) throw new Error('the app line is served already');
+      served = true;
+      serveAppLine(line, { records, log, stop, handle: createApprovals({ signIn: { ...signIn, records }, log, workers: lenderWorkers({ ...workers, records }) }) });
+    },
+  });
+}
+
 // The records, in the sign-in database. They add tables of their own and change none, so an older release opens the same data.
-// `store` is the AsStore.
-export function appRecords(store) {
+function appRecords(store) {
   const db = store.db;
   db.exec(`CREATE TABLE IF NOT EXISTS app_installation(id INTEGER PRIMARY KEY CHECK(id=1), audience TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS app_workers(worker TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -66,15 +86,17 @@ export function appRecords(store) {
         grant_types: ['client_credentials'], response_types: [], redirect_uris: [], scope: PASS_SCOPES,
       };
     },
+    // Ended approvals count: what was sent to the name, and what it kept, was meant for that circle.
+    usedByOtherCircle: (worker, circle) => !!db.prepare('SELECT 1 FROM app_clicks WHERE worker=? AND circle<>? LIMIT 1').get(worker, circle),
     madeWorker: worker => !!db.prepare('SELECT 1 FROM app_workers WHERE worker=?').get(worker),
     madeWorkers: () => db.prepare('SELECT worker FROM app_workers').all().map(row => row.worker),
     rememberWorker(worker) { db.prepare('INSERT OR IGNORE INTO app_workers(worker) VALUES(?)').run(worker); },
   };
 }
 
-// What one message does. `signIn` is the sign-in server's app part: { records, provider, account, resource, issuerPath, assertClock }.
+// What one message does. `signIn` is { records, provider, account, resource, issuerPath, assertClock }.
 // `workers` makes and guards worker names: { taken(name), ensure(name) }. Call it for one message at a time.
-export function createApprovals({ signIn, workers, log }) {
+function createApprovals({ signIn, workers, log }) {
   const { records, provider, account, resource, issuerPath, assertClock } = signIn;
   const refusal = error => ({ ok: false, error, message: APP_LINE_ERRORS[error] });
   const approved = row => ({
@@ -93,9 +115,10 @@ export function createApprovals({ signIn, workers, log }) {
     }
     try { assertClock('approves no lender'); }
     catch (error) { if (error.code === 'clock_unverified') return refusal('clock_unverified'); throw error; }
+    if (records.usedByOtherCircle(worker, circle)) return refusal('name_of_other_circle');
     const standing = records.standing();
     const replaced = standing.filter(row => row.worker === worker);
-    if (replaced.some(row => row.circle !== circle) || workers.taken(worker, replaced)) return refusal('name_in_use');
+    if (workers.taken(worker, replaced)) return refusal('name_in_use');
     if (standing.length - replaced.length >= MAX_APPROVALS) return refusal('too_many_approvals');
     workers.ensure(worker);
     // A new click for the same lender ends the old one, with its key, before the new one exists.
@@ -132,7 +155,7 @@ export function createApprovals({ signIn, workers, log }) {
 
 // The worker a click names. It is made while Dalan runs: written to the worker file through the same path that `dalan worker add`
 // uses, then put into the profile that the server, the store and the sign-in server already hold.
-export function lenderWorkers({ file, profile, db, records, addWorker, readEntry, loadEntry, activeConnection, startRelationship, registerTools }) {
+function lenderWorkers({ file, profile, db, records, addWorker, readEntry, loadEntry, activeConnection, startRelationship, registerTools }) {
   // Exactly what ensure() writes: least rights, no repository. `dalan worker add` writes no workspaceAllowed, so a worker the
   // owner added under a name that was once a lender's does not pass for this feature's own.
   const least = entry => Object.keys(entry).sort().join() === 'repos,unmediated_effects,workspaceAllowed'
@@ -172,6 +195,8 @@ export function takeAppLine(env = process.env) {
   try { socket = fs.fstatSync(APP_LINE_FD).isSocket(); } catch { /* not open */ }
   if (!socket) throw new Error(`${APP_LINE_ENV}: descriptor ${APP_LINE_FD} is not a socket`);
   const line = new net.Socket({ fd: APP_LINE_FD, readable: true, writable: true });
+  // A socket with a network address can have another computer at its other end.
+  if (Object.keys(line.address() ?? {}).length) throw new Error(`${APP_LINE_ENV}: descriptor ${APP_LINE_FD} is a network socket`);
   line.on('error', () => {}); // a write after the app has gone; the close that follows is what counts
   line.unref(); // the listeners keep Dalan running; a start that fails must not be held open by the line
   return line;
@@ -202,8 +227,22 @@ export function serveAppLine(line, { handle, records, log, stop = stopSelf }) {
       return { id: parsed.message.id, ok: false, error: 'failed', message: APP_LINE_ERRORS.failed, ...(parsed.message.type !== 'approve' ? { lenders_refused: true } : {}) };
     }
   };
-  const next = parsed => { tail = tail.then(async () => writeAppLine(line, await answer(parsed))); };
-  const read = lineReader(bytes => next(parseAppMessage(bytes)), () => next({ error: 'too_long', id: null, closes: true }));
+  // No line ends the process. Whatever one breaks, it is answered bad_message and every lender is refused, because Dalan
+  // cannot know what the app meant; the lines after it are still done.
+  const broken = { error: 'bad_message', id: null, closes: true };
+  const next = parsed => {
+    tail = tail.then(async () => {
+      try { writeAppLine(line, await answer(parsed)); }
+      catch (error) {
+        records.refuseAll();
+        try { log({ kind: 'app_line_failed', error_class: error?.name ?? 'Error' }); } catch { /* the answer still goes out */ }
+        writeAppLine(line, { id: broken.id, ok: false, error: broken.error, message: APP_LINE_ERRORS[broken.error], lenders_refused: true });
+      }
+    });
+  };
+  // Read as it arrives, not when its turn comes: a long queue then holds small answers and not the lines.
+  const judge = bytes => { try { return parseAppMessage(bytes); } catch { return broken; } };
+  const read = lineReader(bytes => next(judge(bytes)), () => next({ error: 'too_long', id: null, closes: true }));
   const gone = () => {
     if (closed) return;
     closed = true;

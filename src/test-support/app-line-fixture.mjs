@@ -2,6 +2,7 @@
 // end of the socket pair, and each lender is a key that signs its own statements.
 import { until, childOutput } from './until.mjs';
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import fs from 'node:fs';
@@ -145,8 +146,7 @@ export async function rpc(world, workPath, token, method, params = {}, headers =
 }
 
 // A read-only text job for a named worker, as the owner sends it.
-export function submitJob(world, worker, brief = 'Say a colour.') {
-  const id = `app-job-${randomBytes(5).toString('hex')}`;
+export function submitJob(world, worker, brief = 'Say a colour.', id = `app-job-${randomBytes(5).toString('hex')}`) {
   const file = path.join(world.home, `${id}.json`);
   fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: id, brief, inputs: [], execution_scope: 'read-only', expected_output: 'A plain-text answer.' }));
   world.must('submit', '--file', file, ...(worker ? ['--worker', worker] : []), '--consumer', 'owner-digest');
@@ -190,3 +190,31 @@ export async function workResult(world, token, method, params) {
   const body = JSON.parse(text.startsWith('{') ? text : /^data: (.*)$/m.exec(text)[1]);
   return JSON.stringify(body.result);
 }
+
+// A POST whose headers and first body byte are sent now, and the rest when `finish` is called. Resolves once Dalan has said
+// "100 Continue": it then has the headers, and it checks the pass before it handles anything else that arrives.
+export async function heldRequest(world, path_, { token, body, type = 'application/json' }) {
+  const socket = net.connect(world.port, '127.0.0.1');
+  const bytes = Buffer.from(body);
+  let reply = '';
+  const closed = new Promise(resolve => socket.once('close', resolve));
+  const continued = new Promise((resolve, reject) => {
+    socket.on('data', data => { reply += data; if (reply.includes('\r\n\r\n')) resolve(); });
+    socket.once('error', reject);
+    socket.once('close', resolve);
+  });
+  socket.write([`POST ${path_} HTTP/1.1`, `Host: 127.0.0.1:${world.port}`, `Content-Type: ${type}`, 'Accept: application/json, text/event-stream',
+    ...(token ? [`Authorization: Bearer ${token}`] : []), `Content-Length: ${bytes.length}`, 'Expect: 100-continue', 'Connection: close', '', ''].join('\r\n'));
+  await continued;
+  assert.match(reply, /^HTTP\/1\.1 100 /, reply);
+  socket.write(bytes.subarray(0, 1));
+  return {
+    async finish() {
+      socket.write(bytes.subarray(1));
+      await closed;
+      const last = reply.slice(reply.lastIndexOf('HTTP/1.1 '));
+      return { status: Number(last.slice(9, 12)), text: last.slice(last.indexOf('\r\n\r\n') + 4) };
+    },
+  };
+}
+export const toolBody = (name, args = {}) => JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });

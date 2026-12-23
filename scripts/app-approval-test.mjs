@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // A click in the app (docs/app-approval.md): what the line stores and refuses, against a real Dalan process.
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import net from 'node:net';
 import fs from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
-import { appWorld, lender, newClick } from '../src/test-support/app-line-fixture.mjs';
+import { APP_LINE_ERRORS } from '../src/app-line-messages.mjs';
+import { appWorld, job, lender, newClick, submitJob } from '../src/test-support/app-line-fixture.mjs';
 
 const examples = JSON.parse(fs.readFileSync(new URL('../docs/examples/app-approval-messages.json', import.meta.url), 'utf8'));
 // The expected answer, where "<any>" stands for a value that differs on each installation.
@@ -42,6 +45,20 @@ test('the line must be a socket: a pipe is refused', async t => {
   const app = await world.start({ lineKind: fd, expectExit: true });
   assert.equal((await app.exited).code, 1);
   assert.match(app.output, /descriptor 3 is not a socket/);
+});
+
+test('the line must not be a network socket: a TCP connection is refused before anything is said on it', async t => {
+  const world = await appWorld(t);
+  let heard;
+  const spoke = new Promise(resolve => { heard = resolve; });
+  const server = net.createServer(peer => peer.on('error', () => {}).once('data', data => heard(`Dalan spoke on it: ${data}`)));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const socket = net.connect(server.address().port, '127.0.0.1');
+  await once(socket, 'connect');
+  t.after(() => { socket.destroy(); server.close(); });
+  const app = await world.start({ lineKind: socket, expectExit: true });
+  assert.equal(await Promise.race([app.exited.then(exit => exit.code), spoke]), 1);
+  assert.match(app.output, /descriptor 3 is a network socket/);
 });
 
 test('a click makes the worker while Dalan runs, with the least rights written down', async t => {
@@ -97,10 +114,29 @@ test('a new click with another key replaces the old approval; the used-up click 
   assert.notEqual(second.client_id, first.client_id);
   assert.equal(second.audience, first.audience);
   assert.equal((await app.approve(one)).error, 'ended_click');
-  assert.equal((await app.approve(lender('lender-a1', 'circle-2'))).error, 'name_in_use', 'the name stands for circle-1');
   await app.ask('end', { click: two.click });
   assert.equal((await app.approve(two)).error, 'ended_click');
-  assert.equal((await app.approve(lender('lender-a1', 'circle-2'))).ok, true, 'once nothing stands, the name is free for its own feature');
+});
+
+// Jobs and notes are addressed to the name, so a lender of another circle would read what was meant for the first one.
+test('a worker name used for one circle is never given to another; the same circle may use it again', async t => {
+  const world = await appWorld(t);
+  let app = await world.start();
+  await app.standing();
+  const one = lender(), other = () => lender('lender-a1', 'circle-2');
+  const refusal = answer => assert.deepEqual([answer.ok, answer.error, answer.message], [false, 'name_of_other_circle', APP_LINE_ERRORS.name_of_other_circle]);
+  assert.equal((await app.approve(one)).ok, true);
+  refusal(await app.approve(other())); // while it stands
+  await app.ask('end', { click: one.click });
+  const waiting = submitJob(world, 'lender-a1');
+  refusal(await app.approve(other())); // after it was ended
+  await app.stop();
+  app = await world.start();
+  await app.standing();
+  refusal(await app.approve(other())); // and after a restart
+  assert.equal(job(world, waiting).status, 'queued');
+  assert.equal((await app.approve(lender('lender-a1', 'circle-1'))).ok, true);
+  refusal(await app.approve(other()));
 });
 
 test('the name of a worker that Dalan did not make through a click is refused', async t => {
@@ -140,4 +176,17 @@ test('the approval is kept in the sign-in database, and the data version does no
   assert.equal(version(), before);
   const again = await world.start({ line: false });
   await again.stop();
+});
+
+test('a line with a type that is not a word is refused, and Dalan goes on', async t => {
+  const world = await appWorld(t);
+  const app = await world.start();
+  // Both once ended the process: neither can be turned into a property name.
+  const types = ['{"toString":1,"valueOf":1}', `${'['.repeat(30_000)}${']'.repeat(30_000)}`, '["approve"]', '7', 'null'];
+  for (const [n, type] of types.entries()) {
+    const answered = app.next(message => message.id === `p${n}`);
+    app.line.write(`{"id":"p${n}","type":${type}}\n`);
+    assert.deepEqual(await answered, { id: `p${n}`, ok: false, error: 'bad_message', message: APP_LINE_ERRORS.bad_message, lenders_refused: true });
+  }
+  assert.equal((await app.standing()).ok, true);
 });

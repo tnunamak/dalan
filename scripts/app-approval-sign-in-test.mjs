@@ -108,6 +108,15 @@ describe('a lender signs in with its key', () => {
     }
   });
 
+  test('a statement whose end is not a number is refused like any bad one, not an error of Dalan', async () => {
+    for (const exp of [{ toString: 1, valueOf: 1 }, '9999999999', '1', [1], true, null]) {
+      const answer = await ask(a, { claims: { exp } });
+      assert.equal(answer.status, 401, `${JSON.stringify(exp)}: ${JSON.stringify(answer.body)}`);
+      assert.deepEqual([answer.body.error, answer.body.dalan_error], ['invalid_client', undefined], JSON.stringify(exp));
+    }
+    await pass(world, a.approval, a.one);
+  });
+
   test('a pass request for other rights or another address is refused', async () => {
     for (const scope of ['dalan.submit', 'dalan.read dalan.work dalan.submit', 'openid', 'offline_access', 'dalan.read'])
       refusedPass(await ask(a, { fields: { scope } }));

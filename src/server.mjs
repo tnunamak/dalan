@@ -157,7 +157,7 @@ import { createLoopbackProbe } from './loopback-probe.mjs';
 import { endWithParent, logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
-import { takeAppLine, appLineHello, writeAppLine, serveAppLine, createApprovals, lenderWorkers } from './app-approval.mjs';
+import { takeAppLine, appLineHello, writeAppLine } from './app-approval.mjs';
 import { checkPrivateBridgeDirectory, checkPrivateBridgeDb, readStartupCredential } from './private-startup-files.mjs';
 import { inspectManagedServiceStartup, repairInterruptedManagedOwnerPublish, bindManagedServiceOwner, managedServiceDataPath, readServiceOperatorKey, pinManagedServiceOwnerOnStart } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
@@ -779,7 +779,7 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttpAllowed,loopback,workerNames:()=>[...workers.workers.keys()],
-    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,appLine:!!appLine,
+    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,appLine,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
@@ -1851,6 +1851,14 @@ const nap=(ms,signal)=>new Promise(resolve=>{
   const timer=setTimeout(done,ms);
   signal?.addEventListener('abort',done,{once:true});
 });
+// A request can wait: for its body, which arrives as slowly as its sender likes, for work, or for a program that it
+// started. The app or `dalan connect revoke` can end a built-in sign-in meanwhile.
+const signInStands=principal=>!principal.builtin||as.stillStands(principal);
+// The bearer check again, once a request's body is in: nothing has been read or done for it yet. False: it is answered.
+async function bearerStill(req,res,trace,challengeHeader) {
+  try { await as.verifyBearer(req.headers.authorization,trace); return true; }
+  catch { res.writeHead(401,{'WWW-Authenticate':challengeHeader}).end(); return false; }
+}
 // One handoff per finished claim at a time: a retried finish that arrives while the first is still waiting or
 // claiming queues behind it, then finds the first one's grant instead of taking a second job.
 const handoffsInFlight=new Map();
@@ -2019,7 +2027,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal)).free_lanes,
       store.ordinaryUnstartedClaimRoom(subject,worker)??Infinity);
     for(;;) {
-      if(signal?.aborted||store.paused()||verifiedExchange&&!store.w1Exchanges.mayGrant(store.w1Exchanges.get(exchange.finish_key))||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
+      if(signal?.aborted||store.paused()||!signInStands(principal)||verifiedExchange&&!store.w1Exchanges.mayGrant(store.w1Exchanges.get(exchange.finish_key))||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
       const free_lanes=freshRoom();
       if(free_lanes<=0) return jobs.length?{jobs}:{};
       if(store.hasQueuedFor([worker])||store.idleClaims(worker).length>0) {
@@ -2034,7 +2042,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
             const prior=replay(stuck);
             return {jobs,...(prior?{replays:[prior]}:{})};
           }
-          if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))||!store.routeReservationAllows(widthTicket,jobs.length,worker,subject,connectionId)) return jobs.length?{jobs}:{};
+          if(signal?.aborted||!signInStands(principal)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))||!store.routeReservationAllows(widthTicket,jobs.length,worker,subject,connectionId)) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot,jobs.length);
           if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
@@ -2630,7 +2638,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(a.readiness!==undefined&&executorReadiness) store.recordExecutorReadiness(worker,connectionId,a.readiness);
       const waited_ms=await waitForPending(principal,a,signal);
       // A revoke or a replacement can land while this call waits: nothing queued since may reach the ended sign-in.
-      if(principal.builtin&&!as.store.connectionIsLive(principal.connection_id)) { principal.ended=true; throw new Error('connection inactive'); }
+      if(!signInStands(principal)) { principal.ended=true; throw new Error('connection inactive'); }
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const departed=!!signal?.aborted;
@@ -3214,6 +3222,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       if(req.method==='GET'&&req.url==='/a2a/agent-card')return json(res,200,a2aRequester.card(version));
       if(req.method==='POST'&&req.url==='/a2a'){
         const raw=await readBody(req);
+        if(!await bearerStill(req,res,{},'Bearer'))return;
         let message;
         try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
         if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
@@ -3236,6 +3245,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
     const bytes=await readBodyBytes(req,outcome.state);
+    if(principal.builtin&&!await bearerStill(req,res,outcome.state,challenge(oauth)))return;
     // MCP 2025-11-25 Session Management: a client ends its session with DELETE. Only a session this bridge issued to this
     // principal can end; claims granted on it keep their state. Without the header DELETE stays unsupported, as before.
     if(req.method==='DELETE'&&ISSUE_TRANSPORT_SESSIONS&&req.headers['mcp-session-id']) {
@@ -3309,6 +3319,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Before every claim: only the named jobs' rows (primary-key reads). The lane/queue scan runs only after a -32603.
     const claimBefore=tracksClaim?snapshotClaimQueue({store,principal,args:claimArgs}):null;
     const claimTraceFrame=(message,error)=>claimInternalErrorFrame(message.id,recordClaimInternalError({log,principal,args:claimArgs,before:claimBefore,after:snapshotClaimQueue({store,principal,args:claimArgs,room:()=>batchRoom(principal)}),error,transport:'http'}));
+    // Whatever a call waited for, nothing that it found goes out to a sign-in that has ended. Checked where the call's reply
+    // is made, so that it holds for a streamed reply too.
+    const unlessEnded=frame=>{
+      if(signInStands(principal)) return frame;
+      principal.ended=true;
+      return rpcError(frame.id,-32602,'connection inactive');
+    };
     const exchange=await sdkHttpExchange({rpc,headers:req.headers,session:transportSession,stream,signal:clientGone.signal,
       onFrame:frame=>{terminal=frame;},
       internalErrorFrame:tracksClaim?claimTraceFrame:undefined,
@@ -3325,8 +3342,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
           const result=await grantTransportSession.run(transportSession,()=>grantCredential.run(principal.builtin?null:pollGeneration(principal),()=>dispatch(message,principal,requestSignal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}))));
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
-          return frame;
-        } catch(error) { if(tracksClaim&&error.code===-32603){try{return claimTraceFrame(message,error);}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
+          return unlessEnded(frame);
+        } catch(error) { if(tracksClaim&&error.code===-32603){try{return unlessEnded(claimTraceFrame(message,error));}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return unlessEnded({...frame,error:redactOutput(frame.error)}); }
       }});
     if(as&&principal.builtin===true)res.once('finish',()=>{
       if(res.statusCode>=200&&res.statusCode<300&&!sealing()&&!clientGone.signal.aborted)
@@ -5301,12 +5318,12 @@ setInterval(()=>{
   } catch(error) { log({kind:'claim_offer_alert_error',error_class:'attention_unconfirmed'}); }
 },60000).unref();
 }
-const serveApprovals=()=>serveAppLine(appLine,{records:as.app.records,log,handle:createApprovals({signIn:as.app,log,
-  workers:lenderWorkers({file:workersFile,profile:workers,db:store.db,records:as.app.records,addWorker,
+const serveApprovals=()=>as.app.serve({log,
+  workers:{file:workersFile,profile:workers,db:store.db,addWorker,
     readEntry:(file,name)=>JSON.parse(fs.readFileSync(file,'utf8')).workers[name],
     loadEntry:(file,name)=>loadWorkers(file,{builtin:true,auditGrants:true}).workers.get(name),
     activeConnection:name=>as.store.activeConnection(name),
-    startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name])})})});
+    startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name])}});
 const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
 startWhenWindowCloses();
 void recoveryPoint.attempt();

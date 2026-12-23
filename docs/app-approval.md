@@ -6,7 +6,7 @@ This page is for the people who build such an app. A Dalan that is started witho
 
 ## Start Dalan with the line
 
-The line is a **socket pair** that the app makes and Dalan inherits. Dalan takes approvals on this line only. No command, agent tool or web address can approve.
+The line is a **socket pair** that the app makes and Dalan inherits. Dalan takes approvals on this line only: no command, agent tool or web address of a running Dalan can approve. Dalan cannot tell which program started it. So a program that runs as you can start Dalan itself, with a socket that it made, and approve over that (see [What this does not stop](#what-this-does-not-stop)).
 
 1. Set up the home once: `dalan init --worker NAME --public-url http://127.0.0.1:PORT`. `NAME` is the app's own worker on this computer. Keep the same `PORT` afterwards.
 2. Start `node PACKAGE/src/server.mjs` with these settings, and with the line as **descriptor 3**:
@@ -19,7 +19,7 @@ The line is a **socket pair** that the app makes and Dalan inherits. Dalan takes
 | `DALAN_LOOPBACK` | `1` for a Dalan on this computer only |
 | `DALAN_PORT` | `PORT` |
 
-In Node, `spawn(node, [server], { env, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })` gives descriptor 3 as one end of a socket pair on Linux and macOS. Dalan refuses a descriptor that is not a socket: another program of the same user can write into a pipe through `/proc`. The app's end must close when the app starts another program (close-on-exec), so that no other process holds it.
+In Node, `spawn(node, [server], { env, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })` gives descriptor 3 as one end of a socket pair on Linux and macOS. Dalan refuses a descriptor that is not a socket, because another program of the same user can write into a pipe through `/proc`. It also refuses a socket with a network address (TCP), which could have another computer at its other end. The app's end must close when the app starts another program (close-on-exec), so that no other process holds it.
 
 ## Messages
 
@@ -82,7 +82,8 @@ Dalan makes the worker if it does not exist, without a restart. The worker has t
 
 - The same click ID again, with the same fields, gives the same answer.
 - A new click ID for the same worker and circle ends the old approval, with its key, and makes a new one.
-- A name that this feature did not make itself is refused (`name_in_use`). So a click never takes over a worker that the person already has. A name that stands for another circle is refused too.
+- A name that this feature did not make itself is refused (`name_in_use`). So a click never takes over a worker that the person already has.
+- A worker name belongs to the first circle that used it. A click for another circle is refused (`name_of_other_circle`), also after every approval of that name has ended, because jobs and notes sent to the name were meant for the first circle. The same circle may use its name again. So give each circle worker names of its own.
 
 ### 3. The end
 
@@ -92,7 +93,7 @@ Dalan makes the worker if it does not exist, without a restart. The worker has t
 {"id":"a3","ok":true,"ended":["<click ID>"]}
 ```
 
-`end` ends one approval. `end_circle` ends every approval of one circle. `ended` lists the approvals that this message ended. It is empty if nothing was standing. **Say "ended" to the person only after this answer.** From the answer on, every request of that lender is refused, also during a job. The job then has no worker, and the app decides what happens to it (for example `dalan cancel`).
+`end` ends one approval. `end_circle` ends every approval of one circle. `ended` lists the approvals that this message ended. It is empty if nothing was standing. **Say "ended" to the person only after this answer.** From the answer on, every request of that lender is refused, also during a job. That includes a request that Dalan was still working on: its result is not sent. What such a call had already done is not taken back, for example a message that a tool from the owner was sending. The job then has no worker, and the app decides what happens to it (for example `dalan cancel`).
 
 A click ID that was ended stays ended, also when `end` arrives before the click. To approve again, make a new click ID.
 
@@ -117,6 +118,7 @@ Dalan first refuses every lender, then stops by itself. Jobs that are running ke
 | `other_key` | This click ID was already used with another key | A new click makes a new ID |
 | `click_reused` | This click ID was used with another worker or circle | A new click makes a new ID |
 | `name_in_use` | The worker name is taken | Use another name |
+| `name_of_other_circle` | The worker name was used for another circle | Use a name of its own for each circle |
 | `too_many_approvals` | 500 approvals stand | End one |
 | `clock_unverified` | Dalan cannot bound the current time, so it approves nothing | Repeat later |
 | `bad_key`, `bad_worker_name`, `bad_message`, `too_long` | The message is wrong | Fix the app |
@@ -199,4 +201,4 @@ Dalan cannot see these.
 
 ## What this does not stop
 
-A program that runs as you on your own computer. It can already read your files and Dalan's, click in the window or change the database. The promise is: an agent that uses the app's tools cannot accept anyone.
+A program that runs as you on your own computer. It can already read your files and Dalan's, click in the window or change the database. It can also stop Dalan and start it again with a line of its own, and approve over that line. The promise is about tools: an agent that acts only through the app's tools or Dalan's cannot accept anyone. An agent that can run any command as you is such a program.

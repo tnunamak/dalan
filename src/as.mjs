@@ -12,7 +12,7 @@ import { approvalFacts, approvalRecord, approvalWho, describeClient } from './cl
 import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import { pairingPlanDigest } from './service-plan-binding.mjs';
 import { refusalText } from './requester-advice.mjs';
-import { appRecords, PASS_SECONDS, STATEMENT_MAX_SECONDS } from './app-approval.mjs';
+import { appApprovals, PASS_SECONDS, STATEMENT_MAX_SECONDS } from './app-approval.mjs';
 
 // The built-in authorization server. The protocol (registration, PKCE, codes, tokens, rotation, revocation) is the maintained
 // oidc-provider library. This file holds only configuration, the owner-approval policy around it, and the lookup that turns a
@@ -56,7 +56,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }), appLine = false }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }), appLine = null }, owner) {
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
@@ -84,7 +84,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   const store = new AsStore(files.db, { now, limits: config.limits, managedOwner, assertClock });
   // Only a Dalan that was started with a line to an app has lenders (app-approval.mjs, docs/app-approval.md). Without it
   // nothing below changes: no other grant type, client method or record.
-  const app = appLine ? appRecords(store) : null;
+  const approvals = appLine ? appApprovals(store, appLine) : null;
+  const app = approvals?.view ?? null; // reads only
   if (app) store.appClient = app.client;
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
@@ -301,6 +302,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       ctx.body = { error: 'temporarily_unavailable', error_description: 'Dalan has no list of the standing approvals yet. Try again in a few seconds.', dalan_error: 'list_not_sent' };
       return;
     }
+    if (typeof claims.exp !== 'number') return; // the lender wrote it: it may be anything, and only a number is a time
     const ends = Math.floor(claims.exp - Date.now() / 1000);
     if (ctx.status !== 401 || !Number.isFinite(ends) || (ends > 0 && ends <= STATEMENT_MAX_SECONDS)) return;
     ctx.body = { error: 'invalid_client', dalan_error: 'clock_off', statement_ends_in_seconds: ends,
@@ -722,6 +724,14 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     } finally { trace.auth_duration_ms = Math.max(0, Math.round(performance.now() - start)); }
   }
 
-  const signIn = app && { records: app, provider, account: ACCOUNT, resource, issuerPath: PREFIX, assertClock };
-  return { app: signIn, provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, hostOk, handle, ops, verifyBearer, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
+  // False once the app or `dalan connect revoke` has ended the sign-in that verifyBearer accepted: for a request that has
+  // waited since. It does not ask whether the token has run out meanwhile; verifyBearer does.
+  const stillStands = principal => store.connectionIsLive(principal.connection_id) &&
+    (!principal.lender || !!(app?.open && app.stands(app.byClient(principal.client_id))));
+
+  const served = approvals && Object.freeze({
+    view: app,
+    serve: deps => approvals.serve({ ...deps, signIn: { provider, account: ACCOUNT, resource, issuerPath: PREFIX, assertClock } }),
+  });
+  return { app: served, provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, hostOk, handle, ops, verifyBearer, stillStands, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
 }

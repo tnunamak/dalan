@@ -32,6 +32,7 @@ export const APP_LINE_ERRORS = Object.freeze({
   other_key: 'This click ID was already used with another key.',
   click_reused: 'This click ID was already used with another worker or circle.',
   name_in_use: 'A worker with this name exists already, and this click may not take it over.',
+  name_of_other_circle: 'This worker name was used for another circle. Each circle needs a worker name of its own.',
   too_many_approvals: `${MAX_APPROVALS} approvals stand already. End one first.`,
   clock_unverified: 'Dalan cannot bound the current time, so it approves nothing now.',
   failed: 'Dalan could not do this. Its log says why. Send the same message again.',
@@ -64,7 +65,8 @@ export function parseAppMessage(line) {
   catch { return refuse('bad_message'); }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return refuse('bad_message');
   const id = matches(ID, value.id) ? value.id : null;
-  if (!Object.hasOwn(FIELDS, value.type)) return refuse('bad_message', id);
+  // A string first: any other value may throw when it is read as a property name.
+  if (typeof value.type !== 'string' || !Object.hasOwn(FIELDS, value.type)) return refuse('bad_message', id);
   const fields = FIELDS[value.type], closes = value.type !== 'approve';
   if (id === null || Object.keys(value).length !== fields.length || !fields.every(field => Object.hasOwn(value, field))) return refuse('bad_message', id, closes);
   for (const field of fields.slice(2)) {

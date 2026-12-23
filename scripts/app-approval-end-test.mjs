@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
+import { APP_LINE_ERRORS } from '../src/app-line-messages.mjs';
 import { serveAppLine } from '../src/app-approval.mjs';
 import { claimQueued } from '../src/demo-worker.mjs';
 import { appWorld, job, lender, pass, passRequest, rpc, session, submitJob } from '../src/test-support/app-line-fixture.mjs';
@@ -281,5 +282,24 @@ describe('the line closes', () => {
     await stop;
     assert.deepEqual(order, ['lenders refused', 'done end', 'stop']);
     assert.deepEqual(sent.map(message => message.type ?? message.id), ['ready', 'z1']);
+  });
+
+  // The net under every line: whatever a line breaks, the process lives, the app is answered and later lines are done.
+  test('a line that breaks something inside Dalan is answered bad_message, and the next line is done', async () => {
+    const sent = [];
+    let answered;
+    const line = Object.assign(new EventEmitter(), { writable: true, destroyed: false, write: text => { sent.push(JSON.parse(text)); answered?.(); } });
+    const two = new Promise(resolve => { answered = () => { if (sent.length === 3) resolve(); }; });
+    let refused = 0;
+    serveAppLine(line, {
+      records: { shut: () => {}, refuseAll: () => { refused += 1; } },
+      log: entry => { if (entry.kind === 'app_line_refused') throw new Error('the log cannot be written'); },
+      handle: async message => ({ id: message.id, ok: true }),
+      stop: () => {},
+    });
+    line.emit('data', Buffer.from(`not a message\n${JSON.stringify({ id: 'z2', type: 'end', click: lender().click })}\n`));
+    await two;
+    assert.deepEqual(sent.slice(1), [{ id: null, ok: false, error: 'bad_message', message: APP_LINE_ERRORS.bad_message, lenders_refused: true }, { id: 'z2', ok: true }]);
+    assert.ok(refused >= 1);
   });
 });
