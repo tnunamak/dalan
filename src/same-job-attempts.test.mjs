@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {Store,loadRedeliveryLimits} from './store.mjs';
+import {Store,loadRedeliveryLimits,HANDOFF_ACQUISITION_PREFIX,HANDOFF_START_MS} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
 import {recordGrant,workerRecord,preferredWorkers,workerReturnQueries} from './same-job-attempts.mjs';
 import {parseWorkers,writeGenericProfile} from './workers.mjs';
@@ -16,6 +17,9 @@ const subject='local-principal', silence=540_000, repo='acme/app';
 const start=Date.parse('2026-12-12T22:00:00Z');
 const tmp=fs.mkdtempSync(path.join(process.env.HOME,'.tmp','same-job-attempts-'));
 test.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+// Checkouts live under this root, which the workspace module reads when it loads.
+process.env.DALAN_WORKSPACE_ROOT=path.join(tmp,'work');
+const {Workspace}=await import('./workspace.mjs'), {prepareGithubRepo,copyPinnedSource}=await import('./projects.mjs');
 
 const refusal=(fn,code)=>assert.throws(fn,e=>{
   const body=(()=>{try{return JSON.parse(e.message);}catch{return {};}})();
@@ -706,3 +710,46 @@ test('a job stays where it is while a host check of the quiet run is not proved 
   assert.deepEqual([f.job('job_checking').target_worker,f.job('job_checking').attempts.list.length],['lark',1]);
 });
 
+
+const fixtureRepo=()=>{
+  const dir=fs.mkdtempSync(path.join(tmp,'repo-'));
+  const git=(...args)=>execFileSync('git',['-C',dir,'-c','user.name=fixture','-c','user.email=fixture@example.invalid','-c','core.hooksPath=/dev/null',...args],{encoding:'utf8'}).trim();
+  git('init','-q'); fs.writeFileSync(path.join(dir,'allowed.txt'),'ok\n'); git('add','.'); git('commit','-qm','base');
+  process.env.DALAN_GITHUB_REPO_URL_ACME_SAPP=dir;
+  return git('rev-parse','HEAD');
+};
+const newFile=(name,text)=>`diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${text}\n`;
+
+// An implementation job that lark edited and uploaded to before it went quiet.
+test('what an ended attempt changed never reaches the next worker, however and whenever it claims',t=>{
+  const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}];
+  const upload=Buffer.from(newFile('uploaded.txt','from lark')), digest=createHash('sha256').update(upload).digest('hex');
+  for(const variant of ['claim','handoff','missed']) {
+    const f=bridge(t,{worker:{lark:{workspaceAllowed:true},muse:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+    prepareGithubRepo(inputs[0],{worker:'lark'});
+    const space=new Workspace(f.store,false), id=`job_edits_${variant}`, dir=path.join(tmp,'work/worktrees',id);
+    f.submit(id,{inputs,execution_scope:'implementation'});
+    const a=f.claim('lark',id);
+    space.apply(id,a.claim_id,subject,newFile('left.txt','lark left this'),'lark');
+    space.chunk(id,a.claim_id,subject,'art_shared_name1',0,upload.toString('base64'),true,digest,'lark');
+    // A crash, or an older release in between, can leave the checkout behind the move.
+    if(variant==='missed') f.store.onAttemptEnded=null;
+    f.quiet();
+    assert.equal(f.job(id).target_worker,'muse');
+    assert.equal(fs.existsSync(dir),variant==='missed',`${variant}: the checkout goes with the move`);
+    const first=f.claim('muse',id);
+    f.release('muse',first,'out of time');
+    const second=variant==='handoff'
+      ?f.store.claim(id,'runner-muse',subject,8,null,'muse',`${HANDOFF_ACQUISITION_PREFIX}${id}`,3_600_000,null,conn.muse,null,null,HANDOFF_START_MS)
+      :f.claim('muse',id);
+    assert.throws(()=>space.read(id,second.claim_id,subject,'left.txt',1,5,'muse'),/not found|ENOENT/,variant);
+    assert.equal(space.read(id,second.claim_id,subject,'allowed.txt',1,5,'muse').text,'ok\n',variant);
+    assert.equal(space.result(id,second.claim_id,subject,'muse').diff_bytes,0,variant);
+    assert.deepEqual(f.store.sealedUploads(id),[],variant);
+    const note=f.job(id).runs[0].note, artifact=/dalan artifact (art_[\w-]+) --output/.exec(note)?.[1];
+    assert.match(note,/^Set aside: what lark changed before the job moved is not part of it\./,variant);
+    assert.match(String(space.artifact(artifact,id).bytes),/lark left this/,variant);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='patch'").get(id).n,0,'it is not the job result');
+    assert.equal(space.chunk(id,second.claim_id,subject,'art_shared_name1',0,upload.toString('base64'),true,digest,'muse').sealed,true,'the name is free');
+  }
+});

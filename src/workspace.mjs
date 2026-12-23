@@ -2,7 +2,7 @@ import {descriptorPath,openAnchoredDirectory,openAnchoredChild,openAnchoredEntry
 import {patchEvidenceMismatch} from './patch-evidence-binding.mjs';
 import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
-import {attemptFloor} from './same-job-attempts.mjs';
+import {attemptFloor,currentAttemptClaims} from './same-job-attempts.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import {gitEnv} from './git-env.mjs';
@@ -1118,7 +1118,7 @@ export function maskedFile(bytes) {
   return masked;
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });store.onAttemptEnded=id=>this.setAsideEndedCheckouts(id);if(recover) { this.setAsideEndedCheckouts();this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -1269,7 +1269,7 @@ export class Workspace {
     // A job handed to another worker starts from the pinned commit. A claim of the same attempt moves the row along with it
     // (rebindClaim), so another claim on the row, or a tree with no row, is what an ended attempt left.
     if(attemptFloor(this.store.db,requestId)&&(row?row.claim_id!==claimId:fs.existsSync(dir))) {
-      this.discardCheckout(requestId,row,dir,ctx.mirror);
+      this.dropEndedCheckout(requestId,row,dir,ctx.mirror);
       row=undefined;
     }
     if(!row) {
@@ -1313,10 +1313,53 @@ export class Workspace {
       if(saved) spawnSync('git',['-C',saved,'worktree','remove','--force',dir],{timeout:60000,env:gitEnv()});
       if(pathExistsOrThrow(dir)) { spawnSync('chmod',['-R','u+w',dir]); fs.rmSync(dir,{recursive:true,force:true}); }
     }
-    git(['-C',mirror,'worktree','prune']);
+    if(mirror) git(['-C',mirror,'worktree','prune']);
     const cache=path.join(caches,requestId);
     if(fs.existsSync(cache)) void evictDir(cache).catch(error=>console.error(`cache cleanup failed for ${cache}: ${error.message}`));
     this.forgetCheckout(requestId);
+  }
+  // Removes the checkout an ended attempt left, so no later claim and no older release of Dalan can hand it to the next
+  // worker. What that worker changed is kept for the owner first, outside the job's result.
+  dropEndedCheckout(requestId,row,dir,mirror) {
+    if(row&&row.path!==dir) throw new Error('workspace binding mismatch');
+    if(row&&pathExistsOrThrow(dir)) this.setAsideChanges(requestId,row,dir);
+    this.discardCheckout(requestId,row,dir,mirror);
+  }
+  // The changes become a file the owner can read; a tree whose changes cannot all be written that way is kept as it is.
+  setAsideChanges(requestId,row,dir) {
+    let diff=null;
+    try {
+      const request=this.store.assignmentMetadata(requestId);
+      diff=this.diff(dir,row.base_sha,this.diffFilter(request.assignment),this.diffScope(request,dir));
+    } catch {}
+    const whole=!!diff&&!diff.omissions.length;
+    if(whole&&!diff.patch) return;
+    const worker=this.store.db.prepare("SELECT worker FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' LIMIT 1").get(requestId,row.claim_id)?.worker??'the worker';
+    const id=`art_${randomUUID()}`, kept=path.join(root,'set-aside',`${requestId}-${row.claim_id}`);
+    const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch`:`Its files are in ${kept}`;
+    const rollback=[];
+    try {
+      this.store.inTransaction(()=>{
+        // Not the 'patch' kind: that is the job's result, which apply and decide read.
+        if(whole) this.writeArtifactInTransaction(requestId,row.claim_id,'set-aside-patch',Buffer.from(diff.patch),id,cleanup=>rollback.push(cleanup));
+        this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+          .run(requestId,`[bridge] Set aside: what ${worker} changed before the job moved is not part of it. ${where}`,this.store.stamp(),worker);
+      });
+    } catch(error) { for(const cleanup of rollback) cleanup(); throw error; }
+    if(!whole) { fs.mkdirSync(path.dirname(kept),{recursive:true,mode:0o700}); fs.renameSync(dir,kept); }
+  }
+  // Right after a job moves, and at start for a move that a crash cut short.
+  setAsideEndedCheckouts(requestId=null) {
+    const rows=this.store.db.prepare(`SELECT w.* FROM workspaces w JOIN same_job_attempt_ledgers l ON l.job=w.request_id
+      WHERE ? IS NULL OR w.request_id=?`).all(requestId,requestId);
+    for(const row of rows) {
+      const claims=currentAttemptClaims(this.store.db,row.request_id);
+      if(!claims||claims.has(row.claim_id)||this.activeChecks.has(row.request_id)) continue;
+      try {
+        const dir=path.join(worktrees,row.request_id);
+        this.dropEndedCheckout(row.request_id,row,dir,pathExistsOrThrow(dir)?savedWorkspaceMirror(dir,row.request_id):null);
+      } catch(error) { console.error(JSON.stringify({kind:'set_aside_error',request_id:row.request_id,reason:error.message})); }
+    }
   }
   // What the Store remembers about a job's checkout, once its tree is gone.
   forgetCheckout(requestId) {
@@ -3323,5 +3366,5 @@ export class Workspace {
     }
     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
   }
-  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=readSealedArtifact(artifacts,row,row.kind==='patch'?SEALED_PATCH_MAX_BYTES:8*1024*1024);return {row,bytes}; }
+  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=readSealedArtifact(artifacts,row,['patch','set-aside-patch'].includes(row.kind)?SEALED_PATCH_MAX_BYTES:8*1024*1024);return {row,bytes}; }
 }

@@ -5109,15 +5109,19 @@ export class Store {
           AND json_extract(body,'$.epoch')>=1
           AND json_extract(body,'$.epoch')<(SELECT epoch FROM claims WHERE request_id=? AND claim_id=?)
         ELSE 0 END`).run(id,id,claimId);
-    // A claim that starts the next attempt carries nothing over: the ended attempt's checkout is removed and recreated on
-    // first use (ensure), and its uploads stay with it as evidence.
-    const startsAttempt=sameJobAttempts.startsAttempt(this.db,id,claimId);
+    // Nothing of an ended attempt carries over, however late the claim: only a checkout held by a claim of this attempt and
+    // uploads made in it move. The ended attempt's checkout is set aside at the move, and its uploads stay with it as evidence.
+    const attemptClaims=sameJobAttempts.currentAttemptClaims(this.db,id), floor=sameJobAttempts.attemptFloor(this.db,id);
+    const held=this.db.prepare('SELECT claim_id FROM workspaces WHERE request_id=?').get(id);
     // The worktree is not an artifact: it is mutable working state the new epoch is meant to continue, so it moves with the claim.
-    if(!startsAttempt) this.db.prepare('UPDATE workspaces SET claim_id=? WHERE request_id=?').run(claimId,id);
+    if(held&&(!attemptClaims||attemptClaims.has(held.claim_id))) this.db.prepare('UPDATE workspaces SET claim_id=? WHERE request_id=?').run(claimId,id);
+    // An ended attempt's upload names are free for the next worker.
+    if(floor) this.db.prepare("UPDATE artifacts SET client_artifact_id=NULL WHERE request_id=? AND kind='upload' AND origin_epoch<=?").run(id,floor);
     // Release only mutable alias heads; immutable upload history and old bytes stay.
     this.db.prepare('DELETE FROM artifact_journal_heads WHERE job=? AND sealed=0 AND origin_claim<>?').run(id,claimId);
     this.db.prepare("UPDATE artifacts SET client_artifact_id=NULL WHERE request_id=? AND kind='upload' AND claim_id<>? AND NOT (sealed=1 AND sha256 IS NOT NULL)").run(id,claimId);
-    if(!startsAttempt) this.db.prepare("UPDATE artifacts SET claim_id=? WHERE request_id=? AND kind='upload' AND sealed=1 AND sha256 IS NOT NULL").run(claimId,id);
+    this.db.prepare("UPDATE artifacts SET claim_id=? WHERE request_id=? AND kind='upload' AND sealed=1 AND sha256 IS NOT NULL AND (?=0 OR origin_epoch>?)")
+      .run(claimId,id,floor,floor);
   }
   // Sealed uploads of an assignment. inherited is true when an earlier epoch created the upload and a later claim now holds it.
   sealedUploads(id,{clientIds=false}={}) {
