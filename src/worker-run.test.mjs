@@ -117,13 +117,26 @@ test('without repository tools the runner says so, does not start the command fo
   const profile = JSON.parse(fs.readFileSync(file, 'utf8'));
   delete profile.workers.w1.workspaceAllowed;
   fs.writeFileSync(file, JSON.stringify(profile), { mode: 0o600 });
-  const id = await w.send(t, 'edit'), run = runner(t, w);
+  const id = await w.send(t, 'edit');
+  // As many as stop the runner when a command fails: these never reach the command.
+  await w.send(t, 'edit'); await w.send(t, 'edit');
+  const run = runner(t, w);
   await run.says(/Repository tools are off for "w1": it can answer, but not change code\. Turn them on: .*dalan service workspace on\n/);
-  await run.says(/blocked: repository tools are off for "w1", so Dalan could not take a change back\. The command was not started\./);
-  assert.doesNotMatch(run.out(), /^I added a line\.$/m);
+  await run.says(/blocked: repository tools are off for "w1", so Dalan could not take a change back\. The command was not started\. Turn them on: DALAN_HOME=\S+ dalan service workspace on\n/);
   await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' });
   await run.says(/done: answer sent/);
-  assert.match((await w.job(id)).report.summary, /dalan service workspace on/);
+  assert.equal(run.out().match(/blocked: repository tools are off/g).length, 3);
+  assert.doesNotMatch(run.out(), /^I added a line\.$|Stopped: three jobs/m);
+  const { report } = await w.job(id);
+  assert.match(report.summary, /Turn them on: dalan service workspace on$/);
+  assert.doesNotMatch(JSON.stringify(report), new RegExp(`DALAN_HOME|${w.home}`));
+});
+
+test('on a legacy profile the runner does not ask for a setting of the worker', async t => {
+  const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot' });
+  await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' }, 'dot');
+  await run.says(/done: answer sent/);
+  assert.doesNotMatch(run.out(), /Repository tools are off/);
 });
 
 test('a job is taken, done in a new folder with the exact commit, and handed back; one runner for each name', async t => {

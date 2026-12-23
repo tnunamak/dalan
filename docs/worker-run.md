@@ -23,7 +23,7 @@ The first start for a worker asks you to type six characters, as every sign-in o
 
 Beside `dalan try --local`, the trial prints the whole line for a second terminal, with its `DALAN_HOME`. Answer `y` in the trial's terminal if it shows the code that the runner printed. With a service of your own, no `DALAN_HOME` is needed.
 
-A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`. To change code, the worker also needs repository tools: `dalan service workspace on`. A trial has them. Run it again after you add a worker. Without them the runner says so and does not start your command for a job that changes code.
+A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`. To change code, the worker also needs repository tools. With an installed service: `dalan service workspace on`. A trial has them. Run it again after you add a worker. Without them the runner says so and does not start your command for a job that changes code.
 
 ## What happens for each job
 

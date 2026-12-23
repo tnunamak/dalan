@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **`dalan service workspace on` can be run again after a failed restart.** Before, it could then answer that nothing changed, while your workers were still without the tools.
+- **Without an installed service, `dalan service workspace` says so** and what to do instead, not `ENOENT`.
+- **`dalan worker run` no longer says that repository tools are off on a legacy profile** when your bridge allows them.
+- **Jobs that are refused because the tools are off no longer stop the runner** after three of them.
+- **The line that tells you to turn the tools on includes your `DALAN_HOME`.** The report to the sender does not.
+
 ## 0.9.111
 
 One command makes the coding agent you already have a Dalan worker, the first job you send goes through, and the approval screen says in plain words who gets your code.
@@ -30,7 +38,7 @@ One command makes the coding agent you already have a Dalan worker, the first jo
 - **`dalan submit` does not ask you to pass a job to a worker it sees waiting;** it says the worker takes the job by itself.
 - **A warning from `dalan submit` shows its words** and no longer `[object Object]`.
 - **A worker can change a file whose name has a space.** Dalan refused such a patch with "patch header path mismatch".
-- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is. A secret in such a file, or in a file that Git itself calls binary, is looked for as in any other. Zip and gzip files are opened for that; one that Dalan cannot open goes out without a look inside. A changed file that a patch leaves out is named at the end of the result.
+- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is. A secret in such a file, or in a file that Git itself calls binary, is looked for as in any other. Zip and gzip files are opened for that. Some go out without a full look inside: more than 256 files, more than 64 MB unpacked, packed more than 100 to 1, encrypted or damaged, packed in an unusual way, or an archive inside an archive inside an archive. A changed file that a patch leaves out is named at the end of the result.
 - **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list. Through one of the eleven, your agent can still look things up with the others, write to a worker, or add a note to a job. It is told to leave the verdict on a result to you.
 
 ## 0.9.110

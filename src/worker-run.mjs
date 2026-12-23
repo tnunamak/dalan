@@ -139,7 +139,9 @@ export async function runWorker(options, deps = {}) {
   const toolsOff = () => {
     let service = {};
     try { service = JSON.parse(fs.readFileSync(path.join(configDir, 'service-install.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    return service.enable_workspace === false || loadOwnerWorkers(workersFile).workers.get(name)?.workspaceAllowed !== true;
+    const profile = loadOwnerWorkers(workersFile);
+    // As the bridge decides it: on a legacy profile no worker has a setting of its own.
+    return service.enable_workspace === false || !profile.legacy && profile.workers.get(name)?.workspaceAllowed !== true;
   };
   const turnOn = `Turn them on: ${dalan} service workspace on`;
   let workers, address, pathSecret;
@@ -394,11 +396,13 @@ export async function runWorker(options, deps = {}) {
     const folder = path.join(jobs, `${job.request_id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)}-${randomBytes(4).toString('hex')}`);
     save({ folder });
     // What Dalan has of the folder, until a report is stored: nothing. So whatever goes wrong, work stays.
-    let fate = {};
+    let fate = {}, refusedForTools = false;
     try {
       let start, cause, exit = null, output = '', errors = '', elapsed = 0, running;
       try {
-        if (changesCode(assignment) && toolsOff()) throw fault('needs_decision', `repository tools are off for "${name}", so Dalan could not take a change back. The command was not started. Turn them on: dalan service workspace on`);
+        refusedForTools = changesCode(assignment) && toolsOff();
+        // The sender reads this: no path of yours, so no DALAN_HOME. Your terminal gets the line with it.
+        if (refusedForTools) throw fault('needs_decision', `repository tools are off for "${name}", so Dalan could not take a change back. The command was not started. Turn them on: dalan service workspace on`);
         start = await prepareFolder(assignment, folder, commandEnv(yours, secrets()));
       }
       catch (error) { cause = blocked(error.blocked ?? 'needs_decision', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`); }
@@ -529,8 +533,13 @@ export async function runWorker(options, deps = {}) {
       for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
       const test = parseTestSummary(output).test_count;
       const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'not tested';
-      if (cause) report(`blocked: ${firstLine(cause.summary.replace(/^reason: \w+, /, ''))}`);
+      if (cause) {
+        const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
+        report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : why}`);
+      }
       else report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
+      // A job that was refused before the command started says nothing about the command.
+      if (refusedForTools) return;
       if (cause && Date.now() - started < timing.fastMs && elapsed < timing.fastMs) {
         failures++;
         lastWords = lastLine([errors, output, cause.result]);

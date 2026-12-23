@@ -185,3 +185,34 @@ test('self-update uses the package name from package.json', async () => {
     }
   } finally { registry.close(); }
 });
+
+test('a failed restart takes back the tools that this run gave, and the next run finishes', async () => {
+  const { home, config } = await ownAddressInstall('failed-restart');
+  const workersFile = path.join(config, 'workers.json');
+  const allowed = () => Object.fromEntries(Object.entries(JSON.parse(fs.readFileSync(workersFile, 'utf8')).workers).map(([name, worker]) => [name, worker.workspaceAllowed]));
+  const receipt = () => JSON.parse(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8'));
+  const actions = [];
+  const seams = { platform: 'linux', control: async (_receipt, action) => actions.push(action), waitForSocket: async () => true };
+  const noRestart = { ...seams, control: async (_receipt, action) => { if (action === 'restart') throw new Error('restart refused'); } };
+
+  // The unit and the receipt change in the same run: they stay, the worker's setting goes back.
+  await assert.rejects(setWorkspace({ home, enabled: true }, { ...seams, waitForSocket: async () => false }), /did not answer after the restart\..*run this command again, so that assistant can use them/);
+  assert.deepEqual(allowed(), { assistant: undefined });
+  assert.equal(receipt().enable_workspace, true);
+  assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, true);
+  assert.deepEqual(actions.slice(-2), ['daemon-reload', 'restart']);
+  assert.deepEqual(allowed(), { assistant: true });
+
+  // Only a worker's setting changes: the one that had the tools before keeps them.
+  addWorker(workersFile, 'second');
+  await assert.rejects(setWorkspace({ home, enabled: true }, noRestart), /restart refused/);
+  assert.deepEqual(allowed(), { assistant: true, second: undefined });
+  assert.deepEqual((await setWorkspace({ home, enabled: true }, seams)).workers_granted, ['second']);
+});
+
+test('without an installed service the command says what to do', async () => {
+  const home = path.join(root, 'no-service');
+  for (const action of ['on', 'off']) await assert.rejects(serviceMain(['workspace', action, '--home', home], { platform: 'linux' }),
+    /^Error: No Dalan service is installed in .*no-service, so nothing was changed: a trial \(dalan try\) already has repository tools.*DALAN_ENABLE_WORKSPACE=1.*workspaceAllowed/);
+  assert.equal(fs.existsSync(home), false);
+});
