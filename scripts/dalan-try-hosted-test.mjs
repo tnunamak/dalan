@@ -299,6 +299,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
   assert.match(run.out, /To run it again: .*try --public --home '([^']+)'\n/, 'the restart command selects a fresh home');
   const restartHome = /To run it again: .*--home '([^']+)'/.exec(run.out)?.[1];
   assert.ok(restartHome && restartHome !== run.home, 'a temporary address uses a fresh home on restart');
+  assert.match(run.out, /^A new link needs a new folder, so this command names one\.\nTo run it again: /m, 'a second folder is explained');
   // After a normal stop no credential is left in the trial home.
   assert.equal(fs.existsSync(path.join(run.home, 'resource-url')), false, 'the connector URL file is removed');
   assert.deepEqual(filesHolding(run.home, secretPath), [], 'the secret path is in no file after the stop');
@@ -473,9 +474,13 @@ test('the self-check refuses a malformed URL with a fixed message, and a failing
 
 test('the printed restart command: the same home only where the address is stable; a new home otherwise', () => {
   const base = { cli: 'dalan', home: '/h', freshHome: '/fresh-trial', shellQuote: x => x };
-  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: true }), 'dalan try --public --home /h');
-  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false }), 'dalan try --public --home /fresh-trial');
-  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, route: 'zq-invented-7' }), 'dalan try --public --route zq-invented-7 --home /fresh-trial', 'the route name is carried verbatim');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: true, chosen: true }), 'dalan try --public --home /h');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: true, chosen: false }), 'dalan try --public --home /h', 'the kept route is in that home');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: true }), 'dalan try --public --home /fresh-trial');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: true, route: 'zq-invented-7' }), 'dalan try --public --route zq-invented-7 --home /fresh-trial', 'the route name is carried verbatim');
+  // With no home of the user's own, a bare command makes a fresh one: naming a second folder only raises the question why.
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: false }), 'dalan try --public');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: false, route: 'zq-invented-7' }), 'dalan try --public --route zq-invented-7');
 });
 
 test('a route Gozar cannot start names the next step Gozar gave, and never falls back to another route', async () => {
