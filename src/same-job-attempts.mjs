@@ -321,8 +321,11 @@ export function tryMove(store,old,how,{said,partial,finish}={}) {
     moveAttemptInTransaction(db,{job:id,expectedRevision:held.revision,readFacts:()=>({now,consent:true,route,available:true,generation,
       observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
       retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:how,said,partial,unfenced}})});
-    const moved=readRow(db,id);
-    writeLedger(db,moved.revision,{...moved.ledger,revision:moved.revision+1,relationship:store.relationshipForSubmission(route.worker)?.relationship_id??null});
+    const moved=readRow(db,id), relationship=store.relationshipForSubmission(route.worker)?.relationship_id??null;
+    writeLedger(db,moved.revision,{...moved.ledger,revision:moved.revision+1,relationship});
+    // The next request on the job's continuing handle goes where the job went, not to the worker that left it.
+    db.prepare(`UPDATE continuing_subagents SET target_worker=?,relationship_id=? WHERE target_worker=?
+      AND subagent_id IN (SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?)`).run(route.worker,relationship,old.worker,id);
     openWorkerGate(store,id,route.worker);
     const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
       passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,old.worker);

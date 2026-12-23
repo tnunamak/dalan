@@ -43,11 +43,11 @@ function bridge(t,{names=['lark','muse'],worker={},limits={},file=':memory:',rep
   t.after(()=>{try{store.db.close();}catch{}});
   let runs=0;
   // named: the sender chose the worker. An unnamed job was placed on `to` by Dalan.
-  const submit=(id,{to=names[0],named=false,minutes,...extra}={})=>{
+  const submit=(id,{to=names[0],named=false,minutes,subagent,follows=null,...extra}={})=>{
     const a={schema_version:1,request_id:id,brief:'A fixture job.',inputs:[],expected_output:'Result',execution_scope:'read-only',...extra};
     // The optional arguments between defaultExecution and placement, at their declared defaults.
     return store.submit(a,{mode:'none'},null,'owner',false,null,'normal',null,a,null,to,'worker','worker',
-      null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named,minutes});
+      null,null,null,null,null,null,null,null,null,follows,undefined,subagent?{id:subagent}:undefined,false,undefined,null,null,null,null,null,null,null,null,{named,minutes});
   };
   const claim=(name,id,acq=`run-${++runs}`)=>store.claim(id,`runner-${name}`,subject,capacity,null,name,acq,3_600_000,null,conn[name]);
   const release=(name,c,note,endContext)=>store.releaseWorkerClaim(c.request_id,c.claim_id,c.epoch,note,{subject,worker:name,connectionId:conn[name],endContext});
@@ -652,6 +652,21 @@ test('a run that saved progress is not counted as giving the job back',t=>{
   g.submit('job_stays');
   for(let i=1;i<=3;i++) { g.release('lark',g.claim('lark','job_stays'),`step ${i} saved`,saved); g.tick(60_000); }
   assert.equal(g.job('job_stays').target_worker,'lark');
+});
+
+test('after a hand-over, the next request on the same continuing handle goes to the worker that has the job',t=>{
+  const f=bridge(t), handle=`sg_${'a'.repeat(22)}`;
+  for(const name of ['lark','muse'])
+    f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'[]',?,'outbound_only','unknown','none',?)").run(`rel_${name}`,name,new Date(start).toISOString());
+  f.submit('job_first',{subagent:handle});
+  assert.equal(f.store.subagentOwner(handle,'owner').target_worker,'lark');
+  f.claim('lark','job_first'); f.quiet();
+  const bound=f.store.subagentOwner(handle,'owner');
+  assert.deepEqual([bound.target_worker,bound.relationship_id],['muse','rel_muse']);
+  f.finish('muse',f.claim('muse','job_first'),'completed','Done by the second worker');
+  assert.throws(()=>f.submit('job_back',{to:'lark',subagent:handle,follows:{prior_id:'job_first',prior_token:'owner'}}),/subagent_unavailable/);
+  f.submit('job_next',{to:'muse',subagent:handle,follows:{prior_id:'job_first',prior_token:'owner'}});
+  assert.equal(f.job('job_next').target_worker,'muse');
 });
 
 test('expiry fences the exact epoch: a late report is refused, the lane stays charged, and nothing is proved stopped',t=>{
