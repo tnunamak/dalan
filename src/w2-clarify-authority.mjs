@@ -4,7 +4,8 @@
 // An owner or operator answer never passes through here.
 import {W2_OWNER} from './w2-effects.mjs';
 
-/** The two clarifications a rooted chain may use (v3 SOUND P3-3/P3-4, v3 line 476). One value for the question cap and the model budget. */
+/** The two clarifications a rooted chain may use (v3 SOUND P3-3/P3-4, v3 line 476), unless the owner sets question_limit in
+ *  limits.json. One value for the question cap and the model budget. */
 export const CLARIFICATION_LIMIT=2;
 export const MODEL_ANSWER_ORIGIN='model';
 export const MODEL_NOT_OPTED_IN='model_answer_not_opted_in';
@@ -35,7 +36,7 @@ export function setModelClarificationOptIn(db,enabled,{owner=W2_OWNER,now=Date.n
 /** Refuses, before anything is written, a model answer that is not opted in, has no exact authority, or has no budget left.
  *  `question` is the stored question row; `rootId` the rooted chain's root; `digest` the sha256 of the answer text. A replay of an
  *  answer that already holds an effect row passes without a second charge. */
-export function assertModelAnswer(db,{requestId,question,rootId,digest,authority,owner=W2_OWNER}) {
+export function assertModelAnswer(db,{requestId,question,rootId,digest,authority,owner=W2_OWNER,limit=CLARIFICATION_LIMIT}) {
   if(!modelClarificationOptedIn(db,owner)) throw refusal(MODEL_NOT_OPTED_IN,'the owner has not allowed a model to answer clarifications; the question stays parked for the owner');
   const exact=authority&&typeof authority==='object'&&authority.request_id===requestId&&authority.question_id===question?.question_id&&
     authority.epoch===question.epoch&&authority.answer_digest===digest;
@@ -43,7 +44,7 @@ export function assertModelAnswer(db,{requestId,question,rootId,digest,authority
   const held=db.prepare('SELECT answer_digest FROM w2_clarify_answers WHERE request_id=? AND question_id=?').get(requestId,question.question_id);
   if(held) return {charged:false};
   const used=db.prepare('SELECT count(*) n FROM w2_clarify_answers WHERE root_id=?').get(rootId).n;
-  if(used>=CLARIFICATION_LIMIT) throw refusal(MODEL_BUDGET_EXHAUSTED,`this job chain has already spent its ${CLARIFICATION_LIMIT} model-answered clarifications; the question stays parked for the owner`);
+  if(used>=limit) throw refusal(MODEL_BUDGET_EXHAUSTED,`this job chain has already spent its ${limit} model-answered clarifications; the question stays parked for the owner`);
   return {charged:true};
 }
 

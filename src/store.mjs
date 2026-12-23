@@ -465,6 +465,9 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const maxUnstartedClaims=value.max_unstarted_claims??0;
   if(!Number.isSafeInteger(maxUnstartedClaims)||maxUnstartedClaims<0||maxUnstartedClaims>8)throw new Error('invalid max_unstarted_claims');
   // The same ceiling for one worker. It replaces max_unstarted_claims for that worker; 0 leaves the ceiling off.
+  const questionLimit=value.question_limit??CLARIFICATION_LIMIT;
+  if(!Number.isSafeInteger(questionLimit)||questionLimit<1||questionLimit>1000)
+    throw new Error('invalid question_limit: use a whole number from 1 to 1000');
   const workerMaxUnstartedClaims=value.worker_max_unstarted_claims??{};
   if(value.worker_max_unstarted_claims===null||typeof workerMaxUnstartedClaims!=='object'||Array.isArray(workerMaxUnstartedClaims)||
     Object.entries(workerMaxUnstartedClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<0||n>8))
@@ -576,7 +579,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   }
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {maxFencedClaimDropsPerJob,...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {maxFencedClaimDropsPerJob,...(value.question_limit===undefined?{}:{questionLimit}),...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -4236,14 +4239,15 @@ export class Store {
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active'
       AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL`)
       .all(subject,worker,excludeId,excludeId);
-    const used=held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length;
+    // The same evidence as the start window: a worker that reports real progress, asks or saves a checkpoint has started.
+    const used=held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.claimWorkEvidence(c)&&!this.leaseExpired(c)).length;
     return Math.max(0,max-used);
   }
-  // The two rules accept different proof of a start, so the refusal names the one that applies.
+  // Both rules accept the same proof of a start, so one sentence is true for both.
   unstartedClaimAdvice(subject,worker,excludeId=null) {
     return this.holdsUnworkedClaim(subject,worker,excludeId)
       ?'you hold a job with no work on it yet; post progress on it, finish it or release it before claiming another'
-      :'you hold as many unstarted jobs as you may; start one (a call in its workspace or a question to the owner), finish it or release it before claiming another (a progress note does not start a job)';
+      :'you hold as many jobs with no work on them yet as you may; post progress on one, finish it or release it before claiming another';
   }
   assertUnstartedClaimRoom(subject,worker,id) {
     if(this.maxUnstartedClaims(worker)===0&&this.startWindowMs(worker)===null)return;
@@ -5863,7 +5867,7 @@ export class Store {
   assertModelAnswerAllowed(id,questionId) {
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
     if(!question) return;
-    assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority});
+    assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority,limit:this.clarificationLimit()});
   }
   recordModelAnswerEffect(id,question) {
     if(!this.modelAnswer||(question.purpose??'clarification')!=='clarification') return;
@@ -6053,10 +6057,13 @@ export class Store {
       WHERE q.purpose='clarification' ORDER BY q.request_id,q.question_id`).all(roots[0].id);
     return {root:roots[0].id,ids:pairs.map(pair=>pair.question_id),pairs};
   }
+  /** limits.json question_limit, or two: how many clarifications one chain of jobs may ask, and how many of them a model may answer. */
+  clarificationLimit() { return this.limits?.questionLimit??CLARIFICATION_LIMIT; }
   /** The one count the refusal and every advertised figure use: {limit,used,remaining} for this job's rooted chain. */
   questionLimit(id) {
     const {pairs}=this.clarificationChain(id);
-    return {limit:CLARIFICATION_LIMIT,used:pairs.length,remaining:Math.max(0,CLARIFICATION_LIMIT-pairs.length)};
+    const limit=this.clarificationLimit();
+    return {limit,used:pairs.length,remaining:Math.max(0,limit-pairs.length)};
   }
   /** True when a question asked by this worker on this job parks it (v3 W2.3). Pull-queue work, protocol jobs and in-claim relay workers keep the question in their claim. */
   questionParksJob(id,worker) { return !this.isProtocolJob(id)&&!this.pullQueue.row(id)&&!this.inClaimQuestionWorkers.has(worker); }
@@ -6075,9 +6082,10 @@ export class Store {
     // the chain, or with new text, is a fresh clarification and counts against the cap.
     const replay=pairs.some(pair=>pair.request_id===id&&pair.question_id===questionId)&&
       (text===null||this.db.prepare('SELECT text FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId)?.text===text);
-    if(!replay&&pairs.length>=CLARIFICATION_LIMIT)
-      throw Object.assign(questionError('question_limit_reached',`this job chain has already used its two clarifications (limit ${CLARIFICATION_LIMIT}, used ${pairs.length}, remaining 0)`),
-        {question_limit:{limit:CLARIFICATION_LIMIT,used:pairs.length,remaining:0}});
+    const limit=this.clarificationLimit();
+    if(!replay&&pairs.length>=limit)
+      throw Object.assign(questionError('question_limit_reached',`this job chain has already used its ${limit===2?'two':limit} clarification${limit===1?'':'s'} (limit ${limit}, used ${pairs.length}, remaining 0)`),
+        {question_limit:{limit,used:pairs.length,remaining:0}});
   }
   /** The advertised figure for an ordinary job; a protocol job has no clarification cap. */
   advertisedQuestionLimit(id) { return this.isProtocolJob(id)?null:this.questionLimit(id); }

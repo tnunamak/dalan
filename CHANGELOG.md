@@ -12,6 +12,8 @@ A worker's change no longer loses its last lines without a word, and Dalan stand
 ### Changes
 
 - **A change whose line count is wrong is refused, with the right numbers.** Workers write changes by hand and sometimes count the lines wrong. The rest of such a change was then cut off silently. Now the worker is told which header is wrong and what it must say.
+- **A worker that reports real progress may take its next job.** With `max_unstarted_claims` set, Dalan counted a job as not started until the worker opened its files, also when it already reported progress. A busy worker was refused while jobs waited. A worker that only takes jobs is still stopped.
+- **You decide how many questions a worker may ask.** A job and its follow-ups share two questions. `question_limit` in `limits.json` changes that.
 - **Fewer pauses on an installation with a long history.** Dalan counted all old results again every minute and answered nobody meanwhile, for more than a second with 49,000 jobs. A slow count is now kept longer: 500 times as long as it took, between 1 and 15 minutes.
 - **An update no longer asks for an administrator command that nothing uses.** The command serves one feature, a finished job that resumes your Claude Code session. Dalan now names it only while that is on, and when you turn it on.
 - **`dalan service workspace on` returns when Dalan answers again.** The next command could fail with "no bridge is running".
