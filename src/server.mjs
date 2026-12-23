@@ -3593,8 +3593,13 @@ const adminServer=http.createServer(async(req,res)=>{
       const candidateModes=new Map();
       let unavailableCandidate=false;
       // For a change that names no worker: the workers this job and repository could go to, so that no other name is offered.
-      const unnamedChange=()=>({repo:payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo,configured:[...workers.workers.keys()],
-        allowed:[...workers.workers.keys()].filter(name=>{ try { assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); assertRepoAllowed(name,payload); return true; } catch { return false; } })});
+      // Allowed is what the repository rule says. A relationship that ended is its own reason, never an argument to allow another.
+      const unnamedChange=()=>{
+        const configured=[...workers.workers.keys()], passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
+        const ruled=configured.filter(passes(name=>{ assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); }));
+        const allowed=ruled.filter(passes(name=>store.relationshipForSubmission(name)));
+        return {repo:payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo,configured,allowed,ended:allowed.length?[]:ruled};
+      };
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);

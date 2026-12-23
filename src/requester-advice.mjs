@@ -292,12 +292,15 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     const names=error.code==='no_eligible_worker'?/^unknown worker "[^"]*"; configured workers: ([A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*(?:, [A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*)*)(?=[.] |$)/.exec(error.detail??'')?.[1]:undefined;
     const unnamed=error.code==='no_eligible_worker'?/^this change names no worker, and the owner lets Dalan choose none for changes; configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??'')?.[1]:undefined;
     const closed=error.code==='no_eligible_worker'?/^this change names no worker, and no worker is allowed for ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}); configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??''):null;
-    const advised=closed?{...item,cause:`No worker is allowed for ${closed[1]} yet, so this change has none to go to.`,
+    const ended=error.code==='no_eligible_worker'?/^this change names no worker, and the relationship has ended for each worker that may take it: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??'')?.[1]:undefined;
+    const advised=ended?{...item,cause:`The relationship of each worker that may take this change has ended: ${ended}.`,
+      fix:`Ask your user to run \`dalan connect start --worker NAME\` for one of them and to approve the pairing, then send it with that \`worker\`.`}
+      :closed?{...item,cause:`No worker is allowed for ${closed[1]} yet, so this change has none to go to.`,
       fix:`Ask your user to run \`dalan worker allow WORKER ${closed[1]}\` (configured: ${closed[2]}), then send it with that \`worker\`.`}
       :unnamed?{...item,cause:'A change sent with dalan_work_offer has to name its worker: the owner lets Dalan choose none for changes.',
       fix:`Set \`worker\` (configured: ${unnamed}; ask your user which if there are several), or send one ordinary job with dalan_submit.`}
       :names?{...item,fix:`Leave out \`worker\`, or use one of these: ${names}. If your user named this worker, ask your user which one to use.`}:item;
-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:unnamed||closed?advised.cause:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
+    return {code:error.code,request_certainty:'declined',selected_worker:null,error:unnamed||closed||ended?advised.cause:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[advised]};
   }
 

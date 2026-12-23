@@ -1,5 +1,6 @@
 // What the folder a send comes from holds that the job would not include: questions asked of the requester's own checkout.
-// Everything here is read-only git, run so that the repository's own configuration starts no program (see `gitArgs`).
+// Everything here is read-only git, run so that the repository's own configuration starts no program (see `gitArgs`). Where
+// that configuration has a filter of its own, no command that reads a file of the folder is run at all (`hasOwnFilter`).
 // File contents are sent only by `workingTreeDiff`, which the sender asks for by name (base "working-tree"). Files git does
 // not track or ignores are never sent; only the names of new files are shown.
 // The folder is the one this process runs in. It may not be the checkout the agent works in, so every answer names it.
@@ -28,24 +29,19 @@ const gitArgs = ['--no-optional-locks', '--no-pager', '-c', 'core.quotePath=fals
 /** One look at one folder: every git call shares the deadline. `failed` says why the last failed call failed. */
 function reader(budgetMs) {
   const until = Date.now() + budgetMs, env = cleanEnv();
-  // `config`: settings added to every later call, as [key, value]. They go in the environment, where a key may hold a "=".
-  // `repositoryFilters`: the names of the filters that the repository itself defines.
-  const self = { failed: null, config: [], repositoryFilters: new Set() };
-  const settings = () => Object.fromEntries([['GIT_CONFIG_COUNT', String(self.config.length)],
-    ...self.config.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])]);
+  const self = { failed: null };
   // `absent`: what an exit status of 1 means, for a question whose answer may be "there is none"; any other failure is null.
-  self.git = (cwd, args, { buffer = false, input, absent = null } = {}) => new Promise(resolve => {
+  self.git = (cwd, args, { buffer = false, absent = null } = {}) => new Promise(resolve => {
     const left = until - Date.now();
     if (left <= 0) { self.failed = 'too_slow'; return resolve(null); }
-    const child = execFile('git', [...gitArgs, ...args], { cwd, timeout: left, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024,
-      encoding: buffer ? 'buffer' : 'utf8', env: { ...env, ...(self.config.length ? settings() : {}) } }, (error, stdout, stderr) => {
+    execFile('git', [...gitArgs, ...args], { cwd, timeout: left, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024,
+      encoding: buffer ? 'buffer' : 'utf8', env }, (error, stdout, stderr) => {
       if (!error) return resolve(stdout);
       if (error.code === 1 && absent !== null) return resolve(absent);
       self.failed = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'too_much' : error.killed ? 'too_slow'
         : /not a git repository/.test(String(stderr)) ? 'no_repository' : 'unreadable';
       resolve(null);
     });
-    if (input !== undefined) { child.stdin?.on('error', () => {}); child.stdin?.end(input); }
   });
   self.line = async (cwd, args) => (await self.git(cwd, args))?.trim() || null;
   // One value that may not be there: the value, '' when git says there is none, null when the question failed.
@@ -69,7 +65,10 @@ async function checkout(look, repo, cwd) {
   if (!names) return { folder: top, reason: 'unreadable' };
   const matching = [];
   for (const name of names) {
-    const urls = [await look.value(top, ['config', '--get', `remote.${name}.url`]), await look.value(top, ['remote', 'get-url', name])];
+    const configured = await look.value(top, ['config', '--get', `remote.${name}.url`]);
+    // A remote with no address, such as one that only has a setting in the user's config, is no remote of this repository.
+    if (configured === '') continue;
+    const urls = [configured, configured === null ? null : await look.value(top, ['remote', 'get-url', name])];
     if (urls.includes(null)) return { folder: top, reason: 'unreadable' };
     if (urls.some(url => GITHUB_REMOTE.exec(url)?.[1].toLowerCase() === repo.toLowerCase())) matching.push(name);
   }
@@ -78,28 +77,12 @@ async function checkout(look, repo, cwd) {
   return { folder: top, remotes: matching };
 }
 
-// `git status` and `git diff` run a file's clean filter, and a repository's own config can name any program as one.
-// Filters that the repository defines are turned off for this look, and the files they apply to are left out whole (see
-// `filteredFiles`): without the filter their text is not what git stores. The user's own filters (global or system) run.
-// False when the filters cannot be listed, and then nothing may be looked at.
-async function withoutRepositoryFilters(look, top) {
-  const out = await look.git(top, ['config', '--includes', '--show-scope', '--name-only', '-z', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'], { absent: '' });
-  if (out === null) return false;
-  const rows = list(out);
-  for (let i = 0; i + 1 < rows.length; i += 2) if (rows[i] === 'local' || rows[i] === 'worktree') look.repositoryFilters.add(rows[i + 1].slice('filter.'.length, rows[i + 1].lastIndexOf('.')));
-  look.config = [...look.repositoryFilters].flatMap(name => [[`filter.${name}.clean`, ''], [`filter.${name}.smudge`, ''], [`filter.${name}.process`, ''], [`filter.${name}.required`, 'false']]);
-  return true;
-}
-
-// Those of `files` whose filter attribute names a filter of the repository; null when the attributes cannot be read.
-async function filteredFiles(look, top, files) {
-  if (!look.repositoryFilters.size || !files.length) return [];
-  const out = await look.git(top, ['check-attr', '-z', '--stdin', 'filter'], { input: files.join('\0') + '\0' });
-  if (out === null) return null;
-  const rows = out.split('\0'), found = [];
-  if (rows.length !== files.length * 3 + 1) return null;
-  for (let i = 0; i + 2 < rows.length; i += 3) if (look.repositoryFilters.has(rows[i + 2])) found.push(rows[i]);
-  return found;
+// `git status` and `git diff` run a file's clean or process filter, and a repository's own config can name any program as
+// one, or one that stores a file encrypted. So a folder whose own config (local or worktree scope, and what those include)
+// defines one is not looked into. Also true when the configuration cannot be read.
+async function hasOwnFilter(look, top) {
+  const out = await look.git(top, ['config', '--includes', '--show-scope', '--name-only', '-z', '--get-regexp', '^filter\\..*\\.(clean|process)$'], { absent: '' });
+  return out === null || list(out).some(field => field === 'local' || field === 'worktree');
 }
 
 const remoteRefs = remotes => remotes.map(name => `--remotes=${name}`);
@@ -129,12 +112,13 @@ async function inspect(look, repo, cwd) {
   if (!found.remotes) return { inspected: false, folder: found.folder, reason: found.reason };
   const { folder: top, remotes } = found;
   const unknown = () => ({ inspected: false, folder: top, reason: look.failed === 'too_slow' ? 'too_slow' : 'unreadable' });
-  if (!await withoutRepositoryFilters(look, top)) return unknown();
+  const ownFilter = await hasOwnFilter(look, top);
   // "dirty": a submodule's committed change shows; git does not start inside the submodule, whose config is its own.
-  const status = await look.git(top, ['status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=dirty']);
-  const rows = status === null ? null : list(status).map(row => row.slice(3));
-  const filtered = rows === null ? null : await filteredFiles(look, top, rows);
-  const ahead = filtered === null ? null : await look.line(top, ['rev-list', '--count', 'HEAD', '--not', ...remoteRefs(remotes)]);
+  // With a filter of its own, only what is staged is compared, which git knows without reading a file.
+  const changes = await look.git(top, ownFilter
+    ? ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', '--ignore-submodules=dirty', '--']
+    : ['status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=dirty']);
+  const ahead = changes === null ? null : await look.line(top, ['rev-list', '--count', 'HEAD', '--not', ...remoteRefs(remotes)]);
   const untracked = ahead === null ? null : await look.git(top, ['ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z']);
   const index = untracked === null ? null : await look.git(top, ['ls-files', '--stage', '-z']);
   const head = index === null ? null : await look.line(top, ['rev-parse', 'HEAD']);
@@ -147,13 +131,14 @@ async function inspect(look, repo, cwd) {
     if (sha === null) return unknown();
     pushedBranch ||= sha !== '';
   }
-  return { inspected: true, folder: top, remotes, head, changed: rows.filter(file => !filtered.includes(file)), filtered, commits: Number(ahead),
-    untracked: list(untracked), submodules: list(index).filter(row => row.startsWith('160000 ')).map(row => row.slice(row.indexOf('\t') + 1)),
+  return { inspected: true, folder: top, remotes, head, ownFilter, changed: ownFilter ? list(changes) : list(changes).map(row => row.slice(3)),
+    commits: Number(ahead), untracked: list(untracked), submodules: list(index).filter(row => row.startsWith('160000 ')).map(row => row.slice(row.indexOf('\t') + 1)),
     branch: branch || null, pushedBranch, defaultBranch: main || null };
 }
 
 /** {inspected:false, folder, reason: 'other_folder' | 'unreadable' | 'too_slow'} or what the checkout holds: changed tracked
- *  files, commits on no branch of the repository, new files (names only), submodules, HEAD and the current branch.
+ *  files (only the staged ones when `ownFilter`), commits on no branch of the repository, new files (names only),
+ *  submodules, HEAD and the current branch.
  *  `sameTree(commit)` says whether that commit holds the files HEAD holds (false also when the commit is not here);
  *  `committed()` names the files the unpushed commits change. Both share the time limit of the look. */
 export async function inspectLocalWork(repo, { cwd = process.cwd(), budgetMs = LOOK_BUDGET_MS } = {}) {
@@ -172,9 +157,7 @@ export async function inspectLocalWork(repo, { cwd = process.cwd(), budgetMs = L
       const base = await pushedAncestor(look, work.folder, work.remotes);
       if (base === null) return null;
       const names = await look.git(work.folder, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base, 'HEAD', '--']);
-      const files = names === null ? null : list(names);
-      const filtered = files === null ? null : await filteredFiles(look, work.folder, files);
-      return filtered === null ? null : files.filter(file => !filtered.includes(file));
+      return names === null ? null : list(names);
     } };
 }
 
@@ -184,6 +167,7 @@ export async function workingTreeDiff(repo, { cwd = process.cwd(), budgetMs = DI
   const look = reader(budgetMs);
   const work = await inspect(look, repo, cwd);
   if (!work.inspected) return work;
+  if (work.ownFilter) return { ...work, inspected: false, reason: 'own_filter' };
   const top = work.folder, failed = () => ({ ...work, inspected: false, reason: look.failed === 'too_slow' ? 'too_slow' : 'unreadable' });
   const base = await pushedAncestor(look, top, work.remotes);
   if (!COMMIT.test(base ?? '')) return look.failed === 'too_slow' ? failed() : { ...work, inspected: false, reason: 'nothing_pushed' };
@@ -195,15 +179,12 @@ export async function workingTreeDiff(repo, { cwd = process.cwd(), budgetMs = DI
   const binary = list(numstat).filter(row => row.startsWith('-\t-\t')).map(row => row.slice(4));
   const raw = list(gitlinks), submodules = new Set(work.submodules);
   for (let i = 0; i + 1 < raw.length; i += 2) if (/^:(?:160000 \d{6}|\d{6} 160000) /.test(raw[i])) submodules.add(raw[i + 1]);
-  const filtered = await filteredFiles(look, top, list(names));
-  if (filtered === null) return failed();
-  const files = list(names).filter(file => !binary.includes(file) && !submodules.has(file) && !filtered.includes(file));
-  const sent = { ...work, base, files, binary: binary.filter(file => !filtered.includes(file)), submodules: [...submodules],
-    filtered: [...new Set([...filtered, ...work.filtered])] };
+  const files = list(names).filter(file => !binary.includes(file) && !submodules.has(file));
+  const sent = { ...work, base, files, binary, submodules: [...submodules] };
   let patch = '';
   if (files.length) {
     const bytes = await look.git(top, ['diff', ...shape, '--ignore-submodules=all', '--src-prefix=a/', '--dst-prefix=b/', base, '--', '.',
-      ...[...binary, ...filtered].map(file => `:(top,exclude,literal)${file}`)], { buffer: true });
+      ...binary.map(file => `:(top,exclude,literal)${file}`)], { buffer: true });
     // Past the read limit is far past the job limit too; a diff that was too slow or unreadable is not "too large".
     if (bytes === null) return look.failed === 'too_much' ? { ...sent, tooLarge: true } : failed();
     if (bytes.length > INPUT_PATCH_MAX_BYTES) return { ...sent, tooLarge: true, bytes: bytes.length };

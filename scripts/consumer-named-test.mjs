@@ -1,6 +1,7 @@
 // A job names its consumer when it is admitted; the consumer's read of the result is recorded as a consumption receipt,
 // separate from delivery; and a read-only result its consumer took in is accepted by rule. Real Store and real bridge; the
 // CLI part uses a stand-in bridge that keeps exactly what the CLI sends.
+import { requesterErrorFields } from '../src/requester-advice.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
@@ -47,6 +48,7 @@ async function standIn(home) {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/submit' || req.url === '/submit-preview') {
         const sent = JSON.parse(body); seen.push({ url: req.url, sent });
+        if (sent.assignment.brief === 'decline me') { res.statusCode = 409; return res.end(JSON.stringify({ error: 'fixture declines', code: 'fixture_declined' })); }
         return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
       }
       if (req.url.startsWith('/get') || req.url.startsWith('/wait') || req.url === '/owner-mark-read') {
@@ -194,6 +196,75 @@ test('a tool send that names an admitted job is not stopped by the folder; one w
   } finally { await b.close(); }
 });
 
+// A checkout with work of its own on a pushed branch, and each way to send from it.
+async function sender(name) {
+  const home = fresh(name), b = await standIn(home), { shop, env } = dirtyCheckout(`${name}-shop`);
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: shop, encoding: 'utf8' }).status, 0, args.join(' '));
+  git('checkout', '-qb', 'fix'); git('commit', '-qm', 'two', '--allow-empty'); git('update-ref', 'refs/remotes/origin/fix', 'HEAD');
+  await run(['worker', 'allow', 'local', 'you/shop'], fresh('real'), { DALAN_HOME: home });
+  const own = { DALAN_HOME: home, ...env }, ends = ['--worker', 'local', '--execution', 'none'];
+  const cli = async args => { const done = await run(['submit', ...args, ...ends], fresh('real'), own, shop); return { ok: done.code === 0, text: done.stderr }; };
+  const jobFile = input => { const file = path.join(fresh('follow-file'), 'job.json'); fs.writeFileSync(file, JSON.stringify({ ...job(), inputs: [input] })); return cli(['--file', file]); };
+  const mcp = (method, params) => new Promise(resolve => {
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { cwd: shop, env: scrub(fresh('real'), own), stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', chunk => {
+      out += chunk;
+      const reply = out.split('\n').slice(0, -1).map(line => JSON.parse(line)).find(frame => frame.id === 2);
+      if (reply) { child.stdin.end(); resolve(reply.result); }
+    });
+    for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } } },
+      { method: 'notifications/initialized' }, { id: 2, method, params }]) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`);
+  });
+  const tool = async args => { const reply = await mcp('tools/call', { name: 'dalan_submit', arguments: { brief: 'Read a.js', worker: 'local', execution: 'none', ...args } }); return { ok: !reply.isError, text: reply.content[0].text }; };
+  return { b, shop, cli, jobFile, mcp, tool };
+}
+
+// Each way a job can be sent: the refusal's own words are followed to the letter, and the next send has to be accepted.
+test('every choice a refusal offers is accepted, however the job is sent', async () => {
+  const { b, cli, jobFile, tool } = await sender('follow');
+  const entry = (send, first) => ({ first, send, put: (input, key, value) => ({ ...input, [key]: value }) });
+  const FORMS = {
+    'tool with repo': { first: { repo: 'you/shop' }, send: tool, put: (args, key, value) => ({ ...args, [key]: value }) },
+    'tool with assignment.inputs': { first: { github_repo: 'you/shop' }, send: input => tool({ assignment: { inputs: [input] } }), put: (input, key, value) => ({ ...input, [key]: value }) },
+    'job file': entry(jobFile, { github_repo: 'you/shop' }),
+    'job file, older form': entry(jobFile, { kind: 'repo', repo: 'you/shop' }),
+    'terminal flags': { first: ['--brief', 'Read a.js', '--repo', 'you/shop'], send: cli, put: (args, key, value) => [...args, `--${key}`, value] },
+  };
+  const CHOSEN = /(?:^|\\n|\n)  (?:--(base) (\S+)|(base) \\?"([^"\\]+)\\?"|\\?"(base_sha|ref)\\?": \\?"([^"\\]+)\\?")/g;
+  try {
+    for (const [name, { first, send, put }] of Object.entries(FORMS)) {
+      const refused = await send(first);
+      assert.equal(refused.ok, false, `${name}: ${refused.text}`);
+      const choices = [...refused.text.matchAll(CHOSEN)].map(([, ...m]) => m.filter(x => x !== undefined));
+      assert.deepEqual(choices.map(([, value]) => value), ['main', 'fix', 'working-tree'], `${name}: ${refused.text}`);
+      for (const [key, value] of choices) {
+        const before = b.seen.length, next = await send(put(first, key, value));
+        assert.ok(next.ok && b.seen.length === before + 1, `${name}, "${key}" "${value}": ${next.text}`);
+      }
+    }
+  } finally { await b.close(); }
+});
+
+test('the working tree is said to be carried only by a job that was taken', async () => {
+  const { b, cli } = await sender('carried'), send = brief => cli(['--brief', brief, '--repo', 'you/shop', '--base', 'working-tree']);
+  try {
+    assert.match((await send('Read a.js')).text, /carries your changes/);
+    const declined = await send('decline me');
+    assert.equal(declined.ok, false);
+    assert.doesNotMatch(declined.text, /carries your changes/);
+  } finally { await b.close(); }
+});
+
+test('the tool puts the advice to look for an earlier job on its own line, and says what a filter changes', async () => {
+  const { b, mcp, tool } = await sender('earlier');
+  try {
+    assert.match((await tool({ repo: 'you/shop' })).text, /(?:\n|\\n)If you sent this job before/);
+    const { tools } = await mcp('tools/list', {});
+    assert.match(tools.find(t => t.name === 'dalan_submit').inputSchema.properties.base.description, /filter/);
+  } finally { await b.close(); }
+});
+
 test('an offer that names no action and one that says the stored sentence are one offer, also at recovery', async () => {
   const bridge = await bridgeUp('offer-action');
   try {
@@ -239,6 +310,25 @@ test('a change that names no worker offers only workers that may take its reposi
     };
     assert.equal(await refused('you/shop'), 'this change names no worker, and the owner lets Dalan choose none for changes; configured workers: alpha');
     assert.equal(await refused('you/elsewhere'), 'this change names no worker, and no worker is allowed for you/elsewhere; configured workers: alpha, beta');
+  } finally { await bridge.stop(); }
+});
+
+test('a worker that may take the repository but whose relationship ended is named as ended, not as not allowed', async () => {
+  const bridge = await bridgeUp('ended-change', store => {
+    store.db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,ended_at) VALUES('rel_ended','["requester"]','alpha','outbound_only','unknown','none',?,?)`).run(store.stamp(), store.stamp());
+    const dir = path.join(fresh('ended-change'), '.config/dalan');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'workers.json'), JSON.stringify({ workers: Object.fromEntries([['alpha', ['you/shop']], ['beta', []]].map(([name, repos]) => [name, { repos, connections: [{ issuer: 'https://issuer.example', subject: name, client_id: name }] }])), default_execution: 'none' }), { mode: 0o600 });
+  });
+  try {
+    const id = `req_${randomUUID()}`, HANDLE = `sg_${'c'.repeat(30)}`;
+    const reply = await bridge.call('/submit', 'POST', submitBody({ ...job(id), execution_scope: 'implementation', inputs: [{ github_repo: 'you/shop', base_sha: 'c'.repeat(40) }] },
+      { subagent_id: HANDLE, consumer: `subagent:${HANDLE}`, continuing_worker_selection: true, command_key: id }), { 'x-owner-capability': 'owner-x' }), { body } = reply;
+    assert.equal(body.detail, 'this change names no worker, and the relationship has ended for each worker that may take it: alpha', JSON.stringify(body));
+    const said = JSON.stringify(requesterErrorFields(Object.assign(new Error(body.error), { kind: 'http', http_status: reply.status, ...body, request_certainty: 'declined' }), { mutationSent: true, action: 'submit' }));
+    assert.match(said, /relationship .* has ended: alpha/);
+    assert.match(said, /dalan connect start --worker NAME/);
+    assert.doesNotMatch(said, /worker allow|No worker is allowed/);
   } finally { await bridge.stop(); }
 });
 

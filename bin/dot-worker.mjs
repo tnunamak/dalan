@@ -1082,6 +1082,8 @@ async function main() {
       // --brief with --repo: the fields of the agent's submit tool, filled in by the same code. --change asks for a code change.
       const repoGiven=parsedArgs.has('--repo');
       let excludeSensitive=false, filledIn=[];
+      // What leaves this computer with the job is said once the bridge has taken it.
+      const shared=[], sharing=line=>line.includes('carries your changes');
       if((repoGiven||parsedArgs.has('--change'))&&!briefGiven) throw jobFix('--repo and --change go with --brief: a job file names its repository in inputs', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
       if(parsedArgs.has('--change')&&!repoGiven) throw jobFix('--change asks for a code change, so it needs a repository', `${cli} submit --brief "what to change" --repo OWNER/REPO --change`);
       if(repoGiven) {
@@ -1128,17 +1130,16 @@ async function main() {
       if(Array.isArray(body.inputs)) {
         let pinned;
         // A job file names its start in base_sha, not with --base. A repeat of a job the bridge has is not stopped by the folder.
-        try { pinned=await pinRepositoryInputs(body.inputs,{change:body.execution_scope==='implementation',preview:parsedArgs.has('--dry-run'),
-          say:value=>`"base_sha": "${value}"`,intro:'Set one of these in the job file, then run the same command again:',
+        try { pinned=await pinRepositoryInputs(body.inputs,{change:body.execution_scope==='implementation',preview:parsedArgs.has('--dry-run'),jobFile:true,
           accepted:async()=>typeof body.request_id==='string'&&(await request('/admission?id='+encodeURIComponent(body.request_id)).catch(()=>null))?.exists===true}); }
         catch(e) { if(!['base_unresolved','invalid_repo','invalid_base'].includes(e.code)) throw e;
           throw jobFix(`${e.message}; nothing was sent`, 'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
         body.inputs=pinned.inputs;
-        for(const line of pinned.filled) process.stderr.write(`dalan: pinned ${line}\n`);
+        for(const line of pinned.filled) if(!sharing(line)) process.stderr.write(`dalan: pinned ${line}\n`); else shared.push(`dalan: pinned ${line}\n`);
         // A working-tree input of a job file: its review gets the whole repository, secret files left out.
         if(pinned.excludeSensitive) { excludeSensitive=true; if(body.scope_paths===undefined) body.scope_paths=['.']; }
       }
-      for(const line of filledIn) process.stderr.write(`dalan: ${line}\n`);
+      for(const line of filledIn) if(!sharing(line)) process.stderr.write(`dalan: ${line}\n`); else shared.push(`dalan: ${line}\n`);
       const id=body.request_id, review=parsedArgs.has('--review'), background=parsedArgs.has('--background'), worker=option('--worker');
       if(parsedArgs.has('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
       if(parsedArgs.has('--eligible')&&parsedArgs.has('--policy'))throw new Error('use either --eligible or --policy');
@@ -1354,6 +1355,7 @@ async function main() {
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         throw error;
       }
+      for(const line of shared) process.stderr.write(line);
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w?.message??w}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }

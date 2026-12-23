@@ -141,11 +141,13 @@ const diffOf = extra => async () => ({ inspected: true, folder: '/work/r', base:
 
 test('a send with no revision that would leave work out is not sent: the reply names the folder, the work and the choices', async () => {
   const localWork = holding({ changed: ['src/a.js'], commits: 2, untracked: ['notes.txt'], branch: 'fix', pushedBranch: true });
-  for (const input of [
-    { repo: 'o/r', assignment: { inputs: [], execution_scope: 'read-only' } },
-    { assignment: { inputs: [{ github_repo: 'o/r' }], execution_scope: 'read-only' } },
-    { assignment: { inputs: [{ kind: 'repo', repo: 'o/r' }], execution_scope: 'read-only' } },
+  const top = value => `base "${value}"`, entry = key => value => `"${key}": "${value}" in assignment.inputs`;
+  for (const [input, choice] of [
+    [{ repo: 'o/r', assignment: { inputs: [], execution_scope: 'read-only' } }, top],
+    [{ assignment: { inputs: [{ github_repo: 'o/r' }], execution_scope: 'read-only' } }, entry('base_sha')],
+    [{ assignment: { inputs: [{ kind: 'repo', repo: 'o/r' }], execution_scope: 'read-only' } }, entry('ref')],
   ]) {
+    const width = choice('working-tree').length + 2, line = (value, words) => `  ${choice(value).padEnd(width)}${words}`;
     await assert.rejects(completeRequest(input, { resolve: async () => assert.fail('nothing is resolved'), localWork,
       workingTree: async () => assert.fail('no diff is read to say what the choices are') }), error => {
       assert.equal(error.code, 'build_input_unpublished');
@@ -153,9 +155,9 @@ test('a send with no revision that would leave work out is not sent: the reply n
       assert.equal(error.message, [
         'Not sent. Your folder /work/r has work that the job would not include: 2 commits, 1 file with uncommitted changes, 1 new file.',
         'Ask your user which one they want, then send again with it:',
-        '  base "main"          without that work',
-        '  base "fix"           what GitHub has on your branch fix',
-        '  base "working-tree"  with it: src/a.js, src/b.js',
+        line('main', 'without that work'),
+        line('fix', 'what GitHub has on your branch fix'),
+        line('working-tree', 'with it: src/a.js, src/b.js'),
         '  Not included: notes.txt (new; git does not track it, so it is never sent)',
         '  To include a new file, add and commit it, or name what the job needs in the text.',
       ].join('\n'));
@@ -214,7 +216,6 @@ test('a send in a preview, or with only changes that are not text, claims nothin
   const binary = await lines({ files: [], binary: ['logo.bin'], patch: '', bytes: 0 });
   assert.match(binary, /no change that can travel as text/);
   assert.doesNotMatch(binary, /nothing tracked differs/);
-  assert.match(await lines({ files: [], patch: '', bytes: 0, filtered: ['secrets/a.yaml'] }), /secrets\/a\.yaml \(a filter of the repository rewrites it/);
 });
 
 test('base "working-tree" sends the pushed base and the diff, for a read-only job only', async () => {
@@ -237,6 +238,64 @@ test('base "working-tree" sends the pushed base and the diff, for a read-only jo
   await assert.rejects(ask({ tooLarge: true, bytes: 300000 }), { code: 'input_patch_too_large', message: /293 KB; a job carries at most 256 KB\. Push a branch instead/ });
   await assert.rejects(ask({ inspected: false, reason: 'other_folder' }), { code: 'working_tree_unavailable' });
   await assert.rejects(completeRequest({ assignment: { inputs: [{ github_repo: 'o/r', base_sha: 'working-tree', input_patch: 'x' }] } }, { resolve }), { code: 'working_tree_unavailable' });
+});
+
+const NOT_LOOKED = 'Dalan did not look at changes that are not committed, because this repository changes files with its own Git filter.';
+test('with a filter of the repository: working-tree is not offered and is refused, and a send says what was not looked at', async () => {
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ ownFilter: true }) });
+  assert.ok(sent.filled.includes(`base: ${NOT_LOOKED}`), sent.filled.join('\n'));
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ ownFilter: true, commits: 1, branch: 'fix' }) }), error => {
+    assert.doesNotMatch(error.message, /working-tree/);
+    assert.match(error.message, /push your branch, then base "fix"/);
+    assert.ok(error.message.includes(NOT_LOOKED));
+    return true;
+  });
+  await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ inspected: false, reason: 'own_filter' }) }),
+    { code: 'working_tree_unavailable', message: 'Not sent. This repository changes files with its own Git filter, so Dalan cannot send your folder\'s work as it would be stored. Push a branch and send that.' });
+});
+
+test('with no default branch named by a remote, only HEAD is offered and nobody is told to push main', async () => {
+  await assert.rejects(completeRequest({ repo: 'o/r', assignment: { inputs: [], execution_scope: 'implementation' } },
+    { resolve, localWork: holding({ commits: 1, defaultBranch: null }) }), error => {
+    assert.match(error.message, /base "HEAD"/);
+    assert.doesNotMatch(error.message, /"main"|push your branch/);
+    assert.match(error.message, /push your work to a new branch, then base "BRANCH"/);
+    return true;
+  });
+});
+
+// Each way a job can name its repository, how the words of a refusal are put into it, and how it is sent.
+const CHOSEN = /^  (?:push your (?:branch|work to a new branch), then )?(?:base "([^"]+)"|--base (\S+)|"(base_sha|ref)": "([^"]+)"( in assignment\.inputs)?)(?=\s{2,}|$)/;
+const tool = input => completeRequest(input, { resolve, localWork: holding({ changed: ['src/a.js'], commits: 1, branch: 'fix' }), workingTree: diffOf() });
+const file = input => pinRepositoryInputs(input.assignment.inputs, { resolve, jobFile: true, localWork: holding({ changed: ['src/a.js'], commits: 1, branch: 'fix' }), workingTree: diffOf() });
+const flags = input => completeRequest(input, { resolve, say: value => `--base ${value}`, localWork: holding({ changed: ['src/a.js'], commits: 1, branch: 'fix' }), workingTree: diffOf() });
+const FORMS = {
+  'tool with repo': [{ repo: 'o/r' }, tool],
+  'tool with assignment.inputs': [{ assignment: { inputs: [{ github_repo: 'o/r' }] } }, tool],
+  'tool with the older entry': [{ assignment: { inputs: [{ kind: 'repo', repo: 'o/r' }] } }, tool],
+  'job file': [{ assignment: { inputs: [{ github_repo: 'o/r' }] } }, file],
+  'job file, older form': [{ assignment: { inputs: [{ kind: 'repo', repo: 'o/r' }] } }, file],
+  'terminal flags': [{ repo: 'o/r' }, flags],
+};
+test('every choice a refusal offers, followed word for word, is accepted', async () => {
+  for (const [form, [input, send]] of Object.entries(FORMS)) {
+    const refused = await send(structuredClone(input)).then(() => assert.fail(`${form}: not refused`), error => error.message);
+    const lines = refused.split('\n').map(line => CHOSEN.exec(line)).filter(Boolean);
+    assert.ok(lines.length >= 3, `${form}: ${refused}`);
+    for (const [line, base, flag, key, value, inInputs] of lines) {
+      const next = structuredClone(input), word = (base ?? flag ?? value).replace('BRANCH', 'fix');
+      if (base !== undefined || flag !== undefined) { assert.ok(next.repo, `${form}: "${line.trim()}" does not fit this form`); next.base = word; }
+      else {
+        assert.ok(next.assignment?.inputs?.[0], `${form}: "${line.trim()}" does not fit this form`);
+        assert.equal(Boolean(inInputs), send === tool, `${form}: ${line}`);
+        next.assignment.inputs[0][key] = word;
+      }
+      const sent = await send(next).catch(error => assert.fail(`${form}: after "${line.trim()}": ${error.message}`));
+      const inputs = sent.inputs ?? sent.args.assignment?.inputs;
+      // Sent means the repository is pinned to a full commit.
+      assert.match(sent.args?.base ?? inputs[0].base_sha, /^[a-f0-9]{40}$/, `${form}: after "${line.trim()}"`);
+    }
+  }
 });
 
 test('explicit revision skips inspection, including a typed head', async () => {
