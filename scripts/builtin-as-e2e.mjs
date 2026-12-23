@@ -936,7 +936,7 @@ try {
       assert.match(flow.page, /pairing code/i);
       assert.doesNotMatch(flow.page, /--confirm-redirect/, 'the interaction page must not present a copyable confirmation flag');
       const compactCode = flow.code.replaceAll('-', '');
-      const unconfirmed = tls.cli(['connect', 'approve', compactCode, '--worker', 'lark']);
+      const unconfirmed = tls.cli(['connect', 'approve', compactCode, '--worker', 'lark', '--verbose']);
       assert.notEqual(unconfirmed.code, 0, 'native approval proceeded without an explicit redirect confirmation');
       assert.match(unconfirmed.stderr + unconfirmed.stdout, /http:\/\/127\.0\.0\.1:43210\/callback/, 'missing-confirmation error must show the full callback');
       for (const detail of [flow.code, pending.client_id, 'lark', ...pending.scopes]) assert.ok((unconfirmed.stderr + unconfirmed.stdout).includes(detail), `approval review must show ${detail}`);
@@ -1182,7 +1182,8 @@ try {
     // The page shows the supplied name, sanitized and labelled as not verified. It never carries markup, controls or bidi marks.
     assert.ok(!flow.page.includes('<script>') && !/[\u001b\u0007‮]/.test(flow.page) && /not verified/i.test(flow.page), 'the page shows only a sanitized, labelled name');
     const text = main.cli(['connect', 'pending']).stdout;
-    assert.ok(text.includes(flow.code) && text.includes('untrusted'));
+    assert.ok(text.includes(flow.code) && text.includes('Not checked: the app calls itself'));
+    assert.ok(main.cli(['connect', 'pending', '--verbose']).stdout.includes('untrusted'));
     assert.ok(!/[\u001b\u0007‮]/.test(text), 'control or bidi characters reached the terminal output');
     const json = JSON.stringify(main.pending());
     assert.ok(!/\\u001b|\\u0007|\\u202e/i.test(json) && !json.includes('\n<script'));
@@ -1194,7 +1195,7 @@ try {
     const flow = await vendor.begin(); assert.ok(flow.code);
     const shown = `${main.pub}/<secret>/mcp`;
     assert.equal(main.pending().pending.find(p => p.code === flow.code)?.resource, shown);
-    const text = main.cli(['connect', 'pending']).stdout;
+    const text = main.cli(['connect', 'pending', '--verbose']).stdout;
     assert.ok(text.includes(`resource    ${JSON.stringify(shown)}`), 'the text form names the resource');
     assert.ok(!text.includes(main.secret) && !JSON.stringify(main.pending()).includes(main.secret), 'pending must not disclose the path secret');
     main.stop_window();

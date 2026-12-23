@@ -58,7 +58,7 @@ export const COMMANDS = [
       '                    http://127.0.0.1:PORT when DALAN_LOOPBACK=1 is set', '  --worker NAME     create the first worker profile with this name', '  --enable-workspace allow this worker to use repository tools when the bridge enables them', '  --legacy          keep the settings of an older single-worker host instead of creating a profile', '  --json            print the result as JSON', '',
       'Example (a bridge on this computer only):', '  export DALAN_HOME="$HOME/.local/share/dalan-manual-trial"', '  export DALAN_LOOPBACK=1', '  dalan init --worker local --public-url http://127.0.0.1:8799'] },
   { name: 'connect', group: 'start', summary: 'Pair a worker client with the bridge', usage: 'dalan connect <subcommand> [options]',
-    detail: ['Subcommands:', '  start --worker NAME [--minutes N]   open a pairing window (1 to 10 minutes, no extension)', '  pending [--json]                    show connection attempts waiting for approval',
+    detail: ['Subcommands:', '  start --worker NAME [--minutes N]   open a pairing window (1 to 10 minutes, no extension)', '  pending [--json] [--verbose]        show attempts waiting for approval; --verbose adds all IDs',
       '  approve CODE --worker NAME          approve only the attempt with this code', '      [--plan-digest DIGEST]          approve the plan you previewed; refused if it changed',
       '                                      needs a terminal: type the first 6 digest characters',
       '      [--confirm-redirect URI]        required for a native client: the redirect you expect', '      [--replace]                     replace an existing connection for the worker',

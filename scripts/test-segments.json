@@ -986,5 +986,6 @@
   "node --test src/public-text.test.mjs",
   "node scripts/mcp-after-update-test.mjs",
   "node scripts/host-sandbox-probe-test.mjs",
-  "node scripts/finish-check-folder-test.mjs"
+  "node scripts/finish-check-folder-test.mjs",
+  "node --test src/approval-screen.test.mjs"
 ]

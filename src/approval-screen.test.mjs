@@ -1,0 +1,168 @@
+// The approval screen: the first lines say who asks, what it can read, what it cannot do, how long that lasts and how to
+// undo it, and each sentence is true for the grants that are live at that moment.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { approvalAccess, approvalSummary, describeClient } from './client-approval.mjs';
+import { formatPending } from './connect-cli.mjs';
+import { fixtureEnv } from './test-support/fixture-env.mjs';
+import { reservedPort } from './test-support/port.mjs';
+
+const NO_TOOL = /Through Dalan it has no tool to send, approve or publish a job\./;
+const signInSeconds = { grant: 90 * 86400, refresh: 30 * 86400 };
+const NOTHING = { push: false, commandTools: [], fileTools: [], postTools: [], otherTools: [], t3Read: false, t3Send: false };
+const view = redirectUri => describeClient({ name: 'Some App', clientId: 'client-1', redirectUri, worker: 'assistant', issuer: '', resource: '', scopes: [] });
+const HOSTED = 'https://chatgpt.com/connector_platform_oauth_redirect';
+const summary = (change = {}) => approvalSummary({ view: view(HOSTED), worker: 'assistant', scopes: ['dalan.read', 'dalan.work'], repos: [],
+  access: NOTHING, signInSeconds, ...change }).join('\n');
+
+test('a checked hosted client with no grants: who, what it reads, what it cannot do, how long, how to undo', () => {
+  assert.equal(summary(), [
+    'ChatGPT (chatgpt.com, checked by its address) wants to be your worker "assistant".',
+    'Now it can read: every job sent to assistant, and the repositories you allow for it (none yet).',
+    'That content goes to its provider. Through Dalan it has no tool to send, approve or publish a job.',
+    'It must sign in again after 90 days, or after 30 days without use.',
+    'Undo: dalan connect revoke assistant',
+  ].join('\n'));
+});
+
+test('a client whose identity cannot be checked is the person at that browser, and its name is only what it says', () => {
+  for (const [uri, said] of [['http://127.0.0.1:43210/callback', '"Some App" (a program on their computer).'], ['https://vendor.example/cb', '"Some App" at vendor.example.']]) {
+    const text = summary({ view: view(uri) });
+    assert.ok(text.startsWith(`The person at that browser wants to be your worker "assistant". Not checked: the app calls itself ${said}`), text);
+    assert.doesNotMatch(text, /checked by its address/);
+  }
+});
+
+test('each live grant adds its line, and the no-tool sentence stays only while it is true', () => {
+  const cases = [
+    // [access, the added line, whether the no-tool sentence is still true]
+    [{ push: true }, /may also push its own branch and open a draft pull request/, false],
+    [{ commandTools: ['run_tests'] }, /can also run commands with tools you granted it: run_tests\./, false],
+    [{ postTools: ['tell_me'] }, /can also post messages into a T3 thread of yours with tools you granted it: tell_me\./, false],
+    [{ otherTools: ['new_kind'] }, /can also use other tools you granted it: new_kind\./, false],
+    [{ t3Send: true }, /your approval to send one exact message/, false],
+    [{ t3Read: true }, /can also read the T3 thread that a job of its reports to/, true],
+    [{ fileTools: ['snapshot'] }, /can also read files with tools you granted it: snapshot\./, true],
+  ];
+  const plain = summary().split('\n');
+  for (const [change, line, noTool] of cases) {
+    const lines = summary({ access: { ...NOTHING, ...change } }).split('\n');
+    assert.equal(lines.filter(item => !plain.includes(item) && line.test(item)).length, 1, `${JSON.stringify(change)}: ${lines.join(' / ')}`);
+    assert.equal(NO_TOOL.test(lines.join('\n')), noTool, JSON.stringify(change));
+    assert.equal(lines.length, plain.length + 1, JSON.stringify(change));
+  }
+});
+
+test('what could not be read is said, never assumed to be nothing', () => {
+  const text = summary({ access: null, repos: null });
+  assert.doesNotMatch(text, NO_TOOL);
+  assert.match(text, /repositories you allow for it \(could not be read\)/);
+  assert.match(text, /could not read what else this worker was granted/);
+});
+
+test('allowed repositories are named on the terminal and only counted on the browser page', () => {
+  const change = { repos: ['me/one', 'me/two'], access: { ...NOTHING, commandTools: ['run_tests'] } };
+  assert.match(summary(change), /\(now: me\/one, me\/two\)[\s\S]*tools you granted it: run_tests\./);
+  const page = summary({ ...change, names: false });
+  assert.match(page, /\(now: 2\)[\s\S]*tools you granted it: 1\./);
+  assert.doesNotMatch(page, /me\/one|run_tests/);
+});
+
+test('a sign-in that asks for no job or work access claims none', () => {
+  const text = summary({ scopes: ['t3.read'], access: { ...NOTHING, push: true, commandTools: ['run_tests'] } });
+  assert.match(text, /It did not ask to read your jobs\./);
+  assert.doesNotMatch(text, /push its own branch|run commands/);
+});
+
+test('access comes from the grants that are live now', () => {
+  const kinds = { run_tests: 'command', old: 'command', ask: 'worker_question', t3_thread_read: 't3_control', t3_thread_send: 't3_control', tell_me: 't3_post' };
+  const grant = (tool, extra = {}) => ({ tool, worker: 'assistant', scope: null, expires_at: null, ...extra });
+  const nowMs = Date.parse('2030-01-01T00:00:00Z');
+  const of = (grants, change = {}) => approvalAccess({ worker: 'assistant', grants, kindOf: name => kinds[name], push: false, t3: true,
+    t3ReadTools: new Set(['t3_thread_read']), t3ReadToolsOff: false, nowMs, ...change });
+  assert.deepEqual(of([grant('run_tests'), grant('run_tests'), grant('old', { expires_at: '2029-01-01T00:00:00Z' }), grant('ask'), grant('tell_me', { worker: 'other' })]),
+    { ...NOTHING, commandTools: ['run_tests'] });
+  assert.equal(of([grant('t3_thread_read')]).t3Read, true);
+  assert.equal(of([grant('t3_thread_read')], { t3: false }).t3Read, false);
+  assert.equal(of([grant('t3_thread_read')], { t3ReadToolsOff: true }).t3Read, false);
+  assert.equal(of([grant('t3_thread_read', { scope: { threads: [] } })]).t3Read, false);
+  assert.equal(of([grant('t3_thread_send', { expires_at: '2031-01-01T00:00:00Z' })]).t3Send, true);
+});
+
+test('the pending screen puts those lines first and the IDs behind --verbose', () => {
+  const pairing = { code: 'K7TQ-94AB', worker: 'assistant', client_id: 'client-1', client_name: 'Some App', redirect_uri: HOSTED, resource: 'https://bridge.example/<secret>/mcp',
+    scopes: ['dalan.read'], age_seconds: 1, expires_in_seconds: 90, native: false, summary: summary().split('\n'), plan_digest_short: '9f3a-11c0-7b2e', plan_facts: { repos: [] } };
+  const result = { window: { worker: 'assistant', expires_at: 'soon' }, pending: [pairing] };
+  const short = formatPending(result);
+  assert.equal(short, [...pairing.summary, 'Code K7TQ-94AB. Approve only if the browser page that asked shows this code.',
+    'Plan digest 9f3a-11c0-7b2e. Approval is refused if the facts behind it change.',
+    'APPROVE     dalan connect approve K7TQ-94AB --worker assistant', '', 'Pairing window open for worker assistant until soon (--verbose: all IDs)'].join('\n'));
+  assert.match(formatPending(result, { verbose: true }), /client_id {3}"client-1"/);
+});
+
+// One real bridge: the lines come from the settings as they are when the owner looks, on the terminal and the browser page.
+test('a running bridge shows the live grants, and `connect pending --json` carries none of the new text', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'approval-screen-'));
+  const config = path.join(home, '.config/dot-bridge');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { assistant: { repos: ['me/private'] } } }), { mode: 0o600 });
+  const port = await reservedPort(), origin = `http://127.0.0.1:${port}`;
+  // The fixture preload is what lets a test bridge serve plain http on loopback.
+  const env = fixtureEnv(home, { DALAN_HOME: home, DALAN_LEGACY_PROFILE: '0', DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_AUTH_MODE: 'builtin',
+    DALAN_WORKERS_FILE: path.join(config, 'workers.json'), DALAN_TEST_OAUTH: '1', NODE_ENV: 'test' });
+  const bin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
+  const dalan = (...args) => {
+    const run = spawnSync(process.execPath, [bin, ...args], { env, encoding: 'utf8' });
+    assert.equal(run.status, 0, `${args.join(' ')}: ${run.stderr}${run.stdout}`);
+    return run.stdout;
+  };
+  dalan('as-init', '--public-url', origin);
+  const server = spawn(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url))], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(async () => {
+    if (server.exitCode === null) { server.kill('SIGTERM'); await new Promise(resolve => server.once('exit', resolve)); }
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  let log = '';
+  await new Promise((resolve, reject) => {
+    server.stdout.on('data', data => { if (/MCP listening on /.test(String(data))) resolve(); });
+    server.stderr.on('data', data => { log += data; });
+    server.once('exit', () => reject(new Error(log)));
+  });
+  const secret = fs.readFileSync(path.join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+  const oauth = `${origin}/${secret}/oauth`, callback = 'http://127.0.0.1:43210/callback';
+  dalan('connect', 'start', '--worker', 'assistant');
+  const client = await (await fetch(`${oauth}/reg`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: [callback], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], application_type: 'native', client_name: 'Some App' }) })).json();
+  const query = new URLSearchParams({ client_id: client.client_id, response_type: 'code', redirect_uri: callback, scope: 'dalan.read dalan.work', state: 's',
+    code_challenge: 'x'.repeat(43), code_challenge_method: 'S256', resource: `${origin}/${secret}/mcp` });
+  const auth = await fetch(`${oauth}/auth?${query}`, { redirect: 'manual' });
+  const cookie = auth.headers.getSetCookie().map(line => line.split(';')[0]).join('; ');
+  const browser = async () => (await fetch(origin + auth.headers.get('location'), { headers: { cookie } })).text();
+
+  assert.match(await browser(), /<p>That content goes to its provider\. Through Dalan it has no tool to send, approve or publish a job\.<\/p>/);
+  assert.match(dalan('connect', 'pending'), NO_TOOL);
+
+  dalan('worker', 'push', 'assistant', 'on');
+  const spec = path.join(home, 'tool.json');
+  fs.writeFileSync(spec, JSON.stringify({ name: 'tell_me', description: 'Ask the owner a question.', class: 'write', handler: { kind: 't3_post', thread_id: 'thread-1' },
+    inputSchema: { type: 'object', properties: { kind: { type: 'string' }, text: { type: 'string' } }, required: ['kind', 'text'], additionalProperties: false } }), { mode: 0o600 });
+  dalan('tool', 'add', '--file', spec);
+  dalan('tool', 'grant', 'tell_me', 'assistant');
+
+  const screen = dalan('connect', 'pending');
+  assert.ok(screen.startsWith('The person at that browser wants to be your worker "assistant". Not checked: the app calls itself "Some App" (a program on their computer).\n'), screen);
+  assert.match(screen, /\(now: me\/private\)[\s\S]*may also push its own branch[\s\S]*tools you granted it: tell_me\./);
+  assert.doesNotMatch(screen, NO_TOOL);
+  assert.doesNotMatch(screen, /client_id/);
+  const page = await browser();
+  assert.match(page, /\(now: 1\)[\s\S]*may also push its own branch[\s\S]*tools you granted it: 1\./);
+  assert.doesNotMatch(page, /me\/private|tell_me|no tool to send/);
+  const json = JSON.parse(dalan('connect', 'pending', '--json'));
+  assert.deepEqual(Object.keys(json.pending[0]), ['code', 'worker', 'client_id', 'client_name', 'client_name_untrusted', 'native', 'redirect_uri', 'redirect_host', 'redirect_origin',
+    'redirect_punycode', 'known_client', 'resource', 'scopes', 'age_seconds', 'expires_in_seconds', 'plan_digest', 'plan_digest_short', 'plan_facts']);
+});
