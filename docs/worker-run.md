@@ -39,6 +39,12 @@ A job is `blocked` when its command stopped with an error after 30 s or more, re
 
 The runner removes a job's folder when Dalan has the work, or when the job is over on purpose (you cancelled it, or stopped the runner). Otherwise it keeps the folder and says where it is: the changes could not be sent, Dalan would not take the result, or Dalan did not answer and you stopped the runner. After a result that Dalan would not take, the runner also stops.
 
+## Inside a job
+
+The agent that the command starts is the worker, so it cannot hand the work on. Its Dalan plugin refuses to send jobs, and the `dalan` command only reads: `submit`, `correct`, `cancel`, `materialize` (publishing), `worker allow` and `deny`, `checks enable`, `connect` and every other command that sends work or changes a setting answer `You are the worker; do this work yourself.`
+
+This stops mistakes, not a hostile agent. The command runs with your own rights, so a program that means to can get around it.
+
 ## Stop, limits and failures
 
 - **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command.
@@ -56,6 +62,6 @@ The runner removes a job's folder when Dalan has the work, or when the job is ov
 - The runner does not start by itself after a restart of the computer.
 - macOS has not been tried. There, a later start cannot prove that a command has stopped when its first process has ended, and a process that leaves the command's process group is not found.
 - On Linux, a process that leaves the group and also clears its environment is not found.
-- Inside a job, the Dalan plugin refuses to send jobs. The `dalan` command line is not refused.
+- A job that should only answer is reported `done` when its command exits successfully, also when what it printed is a message that a usage limit was reached. Read the answer.
 
 A worker on another computer cannot use `worker run`. [Waking a worker](pull-workers.md) shows the other ways.

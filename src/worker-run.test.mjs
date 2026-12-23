@@ -1,6 +1,6 @@
 // `dalan worker run`: the command it starts is proved ended (or said not to be) before the next job.
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -483,6 +483,26 @@ test('after the sender cancels, the command is stopped and the next job starts w
   await run.says(/done: 1 file changed/);
   assert.ok(Date.now() - cancelled < 30_000);
   assert.equal((await w.job(next)).status, 'finished');
+});
+
+test('inside a job the dalan command reads, and refuses what would send work or change a setting', async () => {
+  const w = await world();
+  const inside = (...words) => spawnSync(node, [bin, ...words], { env: { ...w.env, HOME: w.home, DALAN_WORKER_RUN: 'a-mark' }, encoding: 'utf8' });
+  const sends = [['submit', '--worker', 'w1', '--brief', 'x'], ['correct', 'req_12345678', '--brief', 'x'], ['offer'], ['follow'], ['correct-active'],
+    ['cancel', 'req_12345678'], ['cancel-if-queued', 'req_12345678'], ['materialize', 'req_12345678'], ['tell', 'x'], ['approve', 'req_12345678'],
+    ['worker', 'allow', 'w2', 'ex/repo'], ['worker', 'deny', 'w1', 'ex/repo'], ['worker', 'run', 'w2', '--', 'true'], ['checks', 'enable', 'ex/repo'],
+    ['connect', 'start', '--worker', 'w2'], ['connect', 'approve', 'ABCD-1234', '--worker', 'w1'], ['setup'], ['service', 'install']];
+  for (const words of sends) {
+    const done = inside(...words);
+    assert.equal(done.status, 1, words.join(' '));
+    assert.match(done.stderr, /^dalan: You are the worker; do this work yourself\.$/m, words.join(' '));
+  }
+  assert.equal(JSON.parse(inside('cancel', 'req_12345678', '--json').stderr).code, 'worker_run_cannot_send');
+  for (const words of [['jobs', '--json'], ['worker', 'list'], ['connect', 'list'], ['submit', '--help']]) {
+    const done = inside(...words);
+    assert.equal(done.status, 0, `${words.join(' ')}: ${done.stderr}`);
+  }
+  assert.match(await w.cli('worker', 'list'), /ex\/repo/, 'nothing changed');
 });
 
 test('the command line is read as written, and the command gets your environment without Dalan in it', () => {

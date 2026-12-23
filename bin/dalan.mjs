@@ -11,6 +11,7 @@ import { followTarget, handOver } from '../src/follow-current.mjs';
 import { readDefaultHome } from '../src/default-home.mjs';
 import { contractDiscovery, workContractVersionRefusal } from '../src/contract-versions.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
+import { INSIDE_JOB, refusedInsideJob } from '../src/inside-job.mjs';
 // An explicit version fence is a leading global option, never part of a job brief or child tool payload.
 const versionFlag='--work-contract-version';
 if(process.argv[2]===versionFlag || process.argv[2]?.startsWith(versionFlag+'=')) {
@@ -54,6 +55,9 @@ if (help) {
   const extra = pathHelp ? '\n  dalan paths --backup-inputs [--json]   List selected workers, journal, audit log and checkpoint locations.' : '';
   (help.stream === 'stdout' ? process.stdout : process.stderr).write(`${help.text}${extra}\n`);
   process.exitCode = help.code;
+} else if (refusedInsideJob(process.argv.slice(2))) {
+  process.stderr.write(process.argv.includes('--json') ? `${JSON.stringify(INSIDE_JOB)}\n` : `dalan: ${INSIDE_JOB.error}\n`);
+  process.exitCode = 1;
 } else if (process.argv[2] === 'paths' && process.argv.slice(3).includes('--backup-inputs')) {
   const args = process.argv.slice(3);
   if (new Set(args).size !== args.length || args.some(arg => arg !== '--backup-inputs' && arg !== '--json')) {
