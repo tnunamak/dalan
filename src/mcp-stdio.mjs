@@ -48,6 +48,7 @@ import { returnThread } from './requester-thread.mjs';
 import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
+import { shortListHandler, shortListOn } from './mcp-short-list.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
@@ -1589,7 +1590,8 @@ async function* inputFrames(input, limit) {
   if (used || discard) yield read();
 }
 
-export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile } = {}) {
+export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile, env = process.env } = {}) {
+  const answer = shortListOn(env) ? shortListHandler(handleFrame) : handleFrame;
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
@@ -1616,7 +1618,7 @@ export async function main({ input = process.stdin, output = process.stdout, max
       if(ownerWaits.has(message.id)){void send(rpcError(message.id,-32600,'Duplicate active request ID')).catch(()=>{});return;}
       controller=new AbortController();ownerWaits.set(message.id,controller);
     }
-    const work=handleFrame(message,{requesterWork,signal:controller?.signal,clientProfile}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
+    const work=answer(message,{requesterWork,signal:controller?.signal,clientProfile}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
       if(message?.method==='tools/call'&&message.params?.name==='claim'){
         try {

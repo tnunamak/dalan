@@ -31,13 +31,13 @@ For a trial, add `--home /absolute/trial/home` (the **Home** path the trial prin
     "dalan": {
       "command": "/absolute/path/to/dalan",
       "args": ["mcp", "--client", "cursor"],
-      "env": { "DALAN_HOME": "/absolute/path/to/your/trial-home" }
+      "env": { "DALAN_TOOLS": "short", "DALAN_HOME": "/absolute/path/to/your/trial-home" }
     }
   }
 }
 ~~~
 
-For a remembered service home, omit `env` unless you need to select a different home. Reload or re-enable the server in Cursor and start a new Agent chat if it doesn't appear. Ask Cursor to call `dalan_status`. Confirm it reports the bridge you just started and the worker you intend to use before submitting. The subprocess has the same local Dalan access as the user who launches it, so only enable it in Cursor environments you trust. Do not add a password, key, or private worker URL to this local entry.
+For a remembered service home, omit `DALAN_HOME` unless you need to select a different home. Reload or re-enable the server in Cursor and start a new Agent chat if it doesn't appear. Ask Cursor to call `dalan_status`. Confirm it reports the bridge you just started and the worker you intend to use before submitting. The subprocess has the same local Dalan access as the user who launches it, so only enable it in Cursor environments you trust. Do not add a password, key, or private worker URL to this local entry.
 
 ## 3. Send one small job and read it back
 

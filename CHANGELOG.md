@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list.
+
 ## 0.9.110
 
 A change that comes back is now tested on your Linux computer once you allowed the repository's tests, and Dalan says why when that cannot work. A worker's change no longer loses its last lines without a word.

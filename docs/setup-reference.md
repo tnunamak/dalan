@@ -10,6 +10,7 @@ Set server variables in the process or service environment, then restart the bri
 |---|---|
 | `HOME` | Selects the bridge's private configuration, state and requester receipts. The server and requester must use the same home. |
 | `DALAN_HOME` | The `dalan` command uses this directory as its `HOME`, so it reads the home of a server started with that `HOME`. It overrides the remembered service home. `dalan try` uses it as the default trial home. |
+| `DALAN_TOOLS=short` | Set on `dalan mcp` in your agent's settings, not on the bridge: the agent sees [the short list of tools](local-agent-mcp.md#the-short-list). |
 | `DALAN_AUTH_MODE=builtin` | Uses the built-in OAuth authorization server. `oauth` selects an external issuer instead. |
 | `DALAN_LOOPBACK=1` | Runs authenticated HTTP on loopback only. Requires `DALAN_AUTH_MODE=builtin` and a fixed `DALAN_PORT`; the public URL must be `http://127.0.0.1:<port>`. |
 | `DALAN_PORT` | Sets the HTTP listener port; the server default is 8787. |

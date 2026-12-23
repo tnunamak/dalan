@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TOOLS_ENV } from './mcp-short-list.mjs';
 
 // The one capability table for local requester clients: agents that run `dalan mcp` on the bridge computer.
 //
@@ -30,6 +31,8 @@ import { fileURLToPath } from 'node:url';
 //   source        the primary documentation the row was checked against, with its check date.
 
 const DEFAULT_COMMAND = 'dalan';
+// What a new entry asks of `dalan mcp`: the short tool list. An older Dalan ignores it, which an option would not be.
+const entryEnv = home => ({ [TOOLS_ENV]: 'short', ...(home ? { DALAN_HOME: home } : {}) });
 const dalanLauncher = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
 const WAIT_SECONDS = 300;
 
@@ -39,7 +42,7 @@ const underHome = (...parts) => ({ env }) => path.join(homeDir(env), ...parts);
 
 // The usual stdio entry: command, args and an optional env object.
 const stdioEntry = extra => ({ command, args, home }) => ({
-  ...extra, command, args: [...args], ...(home ? { env: { DALAN_HOME: home } } : {}),
+  ...extra, command, args: [...args], env: entryEnv(home),
 });
 
 const row = spec => Object.freeze({
@@ -59,7 +62,7 @@ export const REQUESTER_CLIENTS = Object.freeze([
     config: {
       format: 'toml', key: ['mcp_servers'],
       file: ({ env }) => path.join((typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim()) || path.join(homeDir(env), '.codex'), 'config.toml'),
-      entry: ({ command, args, home }) => ({ command, args: [...args], tool_timeout_sec: 340, ...(home ? { env: { DALAN_HOME: home } } : {}) }),
+      entry: ({ command, args, home }) => ({ command, args: [...args], tool_timeout_sec: 340, env: entryEnv(home) }),
     },
     source: { url: 'https://learn.chatgpt.com/docs/extend/mcp?surface=cli', checkedAt: '2026-12-14' },
   }),
@@ -131,7 +134,7 @@ export const REQUESTER_CLIENTS = Object.freeze([
       // OpenCode takes one command array, an enable flag and a timeout in milliseconds.
       entry: ({ command, args, home }) => ({
         type: 'local', command: [command, ...args], enabled: true, timeout: (WAIT_SECONDS + 5) * 1000,
-        ...(home ? { environment: { DALAN_HOME: home } } : {}),
+        environment: entryEnv(home),
       }),
     },
     source: { url: 'https://opencode.ai/docs/mcp-servers/', checkedAt: '2026-12-14' },
@@ -203,12 +206,9 @@ export function renderTomlFragment(profile, entry) {
     if (name === 'env') continue;
     lines.push(`${tomlKey(name)} = ${Array.isArray(value) ? `[${value.map(tomlString).join(', ')}]` : typeof value === 'number' ? value : tomlString(value)}`);
   }
-  if (entry.env) {
-    lines.push('', `[${header}.env]`);
-    for (const [name, value] of Object.entries(entry.env)) lines.push(`${tomlKey(name)} = ${tomlString(value)}`);
-  } else {
-    lines.push('', '# For a trial or manual bridge, select the exact running home:', `# [${header}.env]`, '# DALAN_HOME = "/absolute/path/to/the-running-bridge-home"');
-  }
+  lines.push('', `[${header}.env]`);
+  for (const [name, value] of Object.entries(entry.env)) lines.push(`${tomlKey(name)} = ${tomlString(value)}`);
+  if (!entry.env.DALAN_HOME) lines.push('# For a trial or manual bridge, select the exact running home:', '# DALAN_HOME = "/absolute/path/to/the-running-bridge-home"');
   return lines.join('\n') + '\n';
 }
 

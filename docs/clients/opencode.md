@@ -36,14 +36,15 @@ Limits: no background push, so a finished job waits until the agent calls `dalan
            "type": "local",
            "command": ["dalan", "mcp", "--client", "opencode"],
            "enabled": true,
-           "timeout": 305000
+           "timeout": 305000,
+           "environment": { "DALAN_TOOLS": "short" }
          }
        }
      }
    }
    ```
 
-   If OpenCode cannot start `dalan` from its `PATH`, add `--command "$(command -v dalan)"`. For a trial or a hand-started bridge, add `--home /absolute/path/to/the-running-bridge-home` (or run setup with `DALAN_HOME` set); the entry then carries `"environment": { "DALAN_HOME": "..." }`. A service made by `dalan service install` needs no environment. A project `opencode.json` works too: `--write --path ./opencode.json`.
+   If OpenCode cannot start `dalan` from its `PATH`, add `--command "$(command -v dalan)"`. For a trial or a hand-started bridge, add `--home /absolute/path/to/the-running-bridge-home` (or run setup with `DALAN_HOME` set); the entry's `environment` then also carries `"DALAN_HOME": "..."`. A service made by `dalan service install` needs no `DALAN_HOME`. A project `opencode.json` works too: `--write --path ./opencode.json`.
 3. Check the registration with `opencode mcp list`; the Dalan tools appear with a `dalan_` prefix such as `dalan_dalan_submit`. Ask OpenCode to call `dalan_status` and confirm the bridge shown is the one you meant.
 
 Optionally copy the ready-made pieces from [integrations/harnesses/opencode](../../integrations/harnesses/opencode/README.md): the `@dalan` subagent (`dalan.md`) and the shared Dalan skill. They scope permissions so mutations still ask you first.

@@ -50,13 +50,14 @@ without MCP Tasks.
   "mcpServers": {
     "dalan": {
       "command": "/absolute/path/to/node",
-      "args": ["/absolute/path/to/dalan/bin/dalan.mjs", "mcp", "--client", "claude-desktop"]
+      "args": ["/absolute/path/to/dalan/bin/dalan.mjs", "mcp", "--client", "claude-desktop"],
+      "env": { "DALAN_TOOLS": "short" }
     }
   }
 }
 ```
 
-On the supported bridge host, a bridge made by `dalan service install` normally needs no `env` line: `dalan mcp` finds the remembered service home. For a `dalan try` bridge or one you started by hand, add `"env": { "DALAN_HOME": "/absolute/path/to/the-trial-home" }` with the exact home the running bridge printed (`--home` does this for you). `dalan mcp` needs Node 24 or newer (`node --version`).
+On the supported bridge host, a bridge made by `dalan service install` needs no `DALAN_HOME`: `dalan mcp` finds the remembered service home. For a `dalan try` bridge or one you started by hand, add `"DALAN_HOME": "/absolute/path/to/the-trial-home"` to `env` with the exact home the running bridge printed (`--home` does this for you). `dalan mcp` needs Node 24 or newer (`node --version`).
 
 ### Find the executable without changing anything
 

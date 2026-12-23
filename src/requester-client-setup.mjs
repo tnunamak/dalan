@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import util from 'node:util';
 import { readDefaultHome } from './default-home.mjs';
+import { TOOLS_ENV } from './mcp-short-list.mjs';
 import {
   configFilePath, literalAbsolutePath, renderFragment, requesterClientProfile, serverEntry,
 } from './requester-client-profile.mjs';
@@ -124,8 +125,23 @@ function assertConfigDepth(text, file) {
   }
 }
 
+// An entry written before the tool list could be chosen differs from today's only by that variable (or the person set
+// their own value). It counts as the same entry, so a second setup changes nothing. --replace-existing writes today's.
+function withoutToolsChoice(entry) {
+  if (!isRecord(entry)) return entry;
+  const plain = { ...entry };
+  for (const key of ['env', 'environment']) {
+    if (!isRecord(plain[key])) continue;
+    const { [TOOLS_ENV]: _choice, ...rest } = plain[key];
+    if (Object.keys(rest).length) plain[key] = rest; else delete plain[key];
+  }
+  return plain;
+}
+
 // Merge only the `dalan` key under the client's server key. A conflicting entry carries no file contents.
 export function mergeClientConfig(text, profile, entry, file = 'the settings file', { replaceExisting = false } = {}) {
+  const matches = current => util.isDeepStrictEqual(current, entry)
+    || (!replaceExisting && util.isDeepStrictEqual(withoutToolsChoice(current), withoutToolsChoice(entry)));
   let document = {};
   if (String(text ?? '').trim()) {
     assertConfigDepth(text, file);
@@ -147,16 +163,16 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
   for (const key of profile.config.staleKey ?? []) stale = isRecord(stale) ? stale[key] : undefined;
   const dropStale = profile.config.staleKey && isRecord(stale) && stale !== holder && Object.hasOwn(stale, 'dalan');
   // A stale entry that differs from ours may hold the user's own edits: same rule as a differing current entry.
-  if (dropStale && !util.isDeepStrictEqual(stale.dalan, entry) && !replaceExisting) return { action: 'conflict' };
+  if (dropStale && !matches(stale.dalan) && !replaceExisting) return { action: 'conflict' };
   if (dropStale) delete stale.dalan;
   if (Object.hasOwn(holder, 'dalan')) {
-    const same = util.isDeepStrictEqual(holder.dalan, entry);
+    const same = matches(holder.dalan);
     if (same && !dropStale) return { action: 'unchanged', text };
     if (!same && !replaceExisting) return { action: 'conflict' };
   }
-  const same = Object.hasOwn(holder, 'dalan') && util.isDeepStrictEqual(holder.dalan, entry);
+  const same = Object.hasOwn(holder, 'dalan') && matches(holder.dalan);
   const action = same && dropStale ? 'removed-stale' : Object.hasOwn(holder, 'dalan') ? 'replaced' : 'added';
-  holder.dalan = entry;
+  if (!(same && dropStale)) holder.dalan = entry;
   return { text: `${JSON.stringify(document, null, 2)}\n`, action };
 }
 

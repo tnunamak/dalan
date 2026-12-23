@@ -32,6 +32,14 @@ The job tools run the matching `dalan` command with `--json`, so receipts, assig
 
 On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot be combined with `--eligible`, `--policy`, or `--revises`.
 
+## The short list
+
+With `DALAN_TOOLS=short` in the environment of `dalan mcp`, your agent sees eleven tools: `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_inbox`, `dalan_jobs`, `dalan_cancel`, `dalan_publish`, `dalan_status` and `dalan_more`. `dalan setup --client NAME` writes it into a new entry; to change an entry that already exists, add the variable or use `--replace-existing`. Without it you get the full list below.
+
+`dalan_more` lists the other tools, says how to use one, and runs one with the same checks as a direct call. It does not send or cancel a job, remove a message or record a verdict: it names the command for you to run.
+
+[Claude Code](clients/claude-code.md) entries typed by hand keep the full list, because a session that `dalan wake` resumes calls a tool that the short list does not show.
+
 ## Results after you close the session
 
 A job keeps running after the session that submitted it ends. Its result stays in the bridge home until you read it. The server instructions ask the agent to call `dalan_inbox` once at session start, so a new session in any MCP client finds results that an earlier session asked for. Reading one with `dalan_result` marks it read.

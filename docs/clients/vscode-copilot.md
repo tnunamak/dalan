@@ -26,7 +26,7 @@ Use Copilot Chat as the **requester** and a separate Dalan worker to do the job.
       "type": "stdio",
       "command": "/absolute/path/to/dalan",
       "args": ["mcp", "--client", "vscode-copilot"],
-      "env": { "DALAN_HOME": "/absolute/path/from-the-bridge-Home-line" }
+      "env": { "DALAN_TOOLS": "short", "DALAN_HOME": "/absolute/path/from-the-bridge-Home-line" }
     }
   }
 }
