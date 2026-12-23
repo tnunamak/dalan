@@ -16,6 +16,10 @@ When the answer to a job gets lost and your agent sends it again, you get the fi
 - **`dalan get` names the next step.** For a finished change it prints the command that puts the change into your folder.
 - **When Dalan is not running, your agent hears that.** It says that nothing was sent, instead of a message about a connection.
 - **Shorter waits when many agents work.** For nearly every call Dalan read the whole log of repository permissions again. On an installation with a long history that stopped everybody for about 16 ms each time; now it takes under 1 ms.
+- **A public address on a Linux desktop that shares new folders.** Some desktops create folders that other accounts may write to. `dalan try --public` and `dalan service install` then stopped with "Unsafe service state path" and no next step. They now stop before anything about routes, name the folders and print the command that repairs them.
+- **After you stop a public trial, the command to run it again is the short one.** It names a second folder only when you chose the first one yourself, and says why.
+- **`dalan apply` says when there is nothing to apply.** A job that ended without a changed file was called a patch that does not match.
+- **The README fills nine gaps on the way to a first code change:** which file to save, how to make a request ID, how to find the commit, what the install asks you, and where the answer is.
 - **Two sign-ins at the same time no longer blame a stranger.** Your own app may have started again by itself. Dalan says so, and tells you to approve nothing if you cannot tell which code is yours.
 
 ## 0.9.108

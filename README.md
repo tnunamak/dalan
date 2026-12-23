@@ -113,7 +113,9 @@ dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-The install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things first: a provider that keeps your address the same (the install names one with a free plan, and [this list](https://github.com/tnunamak/gozar/blob/main/docs/providers.md) says what each needs), or an HTTPS address you already run. The free addresses that `dalan try --public` uses end with the trial. See [service setup](docs/service-setup.md#how-your-bridge-gets-a-public-address).
+The install first says that programs running under your own account on this computer can reach Dalan's owner key, and asks you to accept that: answer `y` to go on. `connect start` then opens a sign-in window for 10 minutes. It prints the window's settings as JSON; without an error, the window is open. Run it again if the time is over.
+
+For a hosted agent, the install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things first: a provider that keeps your address the same (the install names one with a free plan, and [this list](https://github.com/tnunamak/gozar/blob/main/docs/providers.md) says what each needs), or an HTTPS address you already run. The free addresses that `dalan try --public` uses end with the trial. See [service setup](docs/service-setup.md#how-your-bridge-gets-a-public-address).
 
 The install writes the private connector URL to a file and prints the file's path. Read it, add it to your agent's MCP settings and start the agent's sign-in:
 
@@ -127,13 +129,13 @@ Compare the code your agent's browser page shows with the code here:
 dalan connect pending
 ```
 
-Only if they match, approve it:
+Only if they match, copy the command that `pending` prints after `APPROVE` and run it. For a hosted agent it looks like this:
 
 ```sh
 dalan connect approve CODE --worker assistant
 ```
 
-For an agent on this computer, use the command after `APPROVE` that `pending` prints; it also names the address the code goes back to.
+For an agent on this computer it also names the address the code goes back to, so the short form is refused. Dalan then asks you to type a few characters it shows; that is your approval.
 
 Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](docs/workers/README.md).
 
@@ -171,14 +173,14 @@ Paste the line that starts with `Send your worker:` into the worker's chat. This
 
 ### 5. Get the result
 
-`dalan submit --wait` prints the result in the same terminal. For the full report, or if you stopped waiting, run:
+`dalan submit --wait` ends with the result as one line of JSON; the answer in it is `report_result`. To read it as text, or if you stopped waiting, run:
 
 ```sh
 dalan wait REQUEST_ID
-dalan get REQUEST_ID --json
+dalan get REQUEST_ID
 ```
 
-The answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 3 the worker has a question or a blocker (`dalan get REQUEST_ID` shows it and the command that answers it), 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
+With `--json`, `get` prints the full record: the answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 3 the worker has a question or a blocker (`dalan get REQUEST_ID` shows it and the command that answers it), 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
 
 If the result is useful, record that:
 
@@ -211,7 +213,13 @@ dalan worker allow assistant OWNER/REPO
 dalan worker list assistant --json
 ```
 
-Replace `assistant` if you used a different worker name. Confirm the repository list before submitting. Save the example as `repository-job.json` with a fresh `request_id`, your repository, its full pushed commit SHA, and a `README.md` that exists at that commit. The job reads only that file and returns a report, not a patch.
+Replace `assistant` if you used a different worker name. Confirm the repository list before submitting. Save the example as `repository-job.json` and fill in three things:
+
+- `request_id`: a name you make up for this one job, 8 to 128 letters, digits, `_` or `-`. Every job needs a new one: sending the same file again returns the earlier job and starts nothing.
+- `github_repo`: your repository.
+- `base_sha`: the commit the worker starts from. It must be on GitHub. In your clone, `git fetch && git rev-parse origin/HEAD` prints the newest one of the default branch.
+
+`scope_paths` names a file that exists at that commit. The job reads only that file and returns a report, not a patch.
 
 ```json
 {
@@ -238,7 +246,7 @@ Save the returned request ID. If your worker does not poll on its own, ask it to
 
 ### Ask for a change
 
-The same grant lets a job return a patch. Change three things in the file above: a fresh `request_id`, the brief, and `"execution_scope": "implementation"`. `scope_paths` names the only files the patch may touch:
+The same grant lets a job return a patch. Save this as `change-job.json`, with your repository, its commit and a new `request_id` as above. `"execution_scope": "implementation"` lets the worker change files, and `scope_paths` names the only files the patch may touch:
 
 ```json
 {
@@ -262,7 +270,7 @@ dalan submit --worker assistant --execution none --consumer owner-digest --file 
 
 ### Apply or publish a patch
 
-The patch stays with Dalan until you apply it. Apply it to your clone, then look at it with `git diff`:
+The patch stays with Dalan until you apply it. `PATH` is your clone of that repository, without uncommitted changes in the files the patch touches. Apply the patch, then look at it with `git diff`:
 
 ```sh
 dalan apply REQUEST_ID --dir PATH

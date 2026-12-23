@@ -33,3 +33,14 @@ export function assertPatchEvidenceBinding(report) {
      (candidate?.patch_sha256!=null&&candidate.artifact_id!=null&&candidate.artifact_id!==artifact.artifact_id))
     throw patchEvidenceMismatch('the sealed patch does not match the structured result digest and identity');
 }
+
+// The same refusal for `dalan apply`. A job that finished without changing a file is not a damaged patch, so it is said as it is.
+export function assertPatchToApply(report,requestId) {
+  try {assertPatchEvidenceBinding(report);}
+  catch(error) {
+    const evidence=report?.workspace_evidence;
+    if(evidence?.diff_bytes===0&&!(evidence.patch_artifact?.size>0)&&!evidence.named_finish_patch_digests?.length)
+      throw Object.assign(new Error(`${requestId} has no change to apply: the job ended without a changed file. Read what the worker says: dalan get ${requestId}`),{code:'no_patch_to_apply',cause:error});
+    throw error;
+  }
+}
