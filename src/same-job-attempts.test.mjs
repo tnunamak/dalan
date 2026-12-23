@@ -560,7 +560,7 @@ test('T8: each way of saying "I cannot" still passes the job on',t=>{
   let n=0;
   const moved=(id,label)=>assert.deepEqual([f.job(id).target_worker,f.job(id).report],['muse',null],label);
   const finishes=[['pin_unavailable'],['tests_not_runnable'],
-    ...['usage_break','usage_cap','transport_error','adapter_error'].map(type=>['other',type])];
+    ...['transport_error','adapter_error'].map(type=>['other',type])];
   for(const [code,type] of finishes) {
     const id=`job_cannot_${n++}`;
     f.submit(id); const c=f.claim('lark',id);
@@ -575,6 +575,45 @@ test('T8: each way of saying "I cannot" still passes the job on',t=>{
   }
   f.submit('job_not_started'); f.release('lark',f.claim('lark','job_not_started'),'my helper did not start',{end_kind:'handed_back',detail:'no_worker_started'});
   assert.deepEqual([f.job('job_not_started').target_worker,f.job('job_not_started').status],['lark','queued']);
+});
+
+test('a used-up allowance hands the job back to its sender: it never moves and never waits for the same worker again',t=>{
+  const names=['lark','muse','kite','wren','teal'];
+  conn.teal='conn-teal';
+  const f=bridge(t,{names,limits:{laneCapacity:1},worker:{wren:{repos:[]}}});
+  const inputs=[{github_repo:repo,ref:'main',base_sha:'a'.repeat(40)}];
+  // kite is busy with another job, teal is on a break the owner marked, wren is not allowed for the repository.
+  f.submit('job_busy_kite',{to:'kite',named:true,inputs}); f.claim('kite','job_busy_kite');
+  f.store.setBreak('away',null,undefined,'teal');
+  const sentenceFor=(id,words,free='allowed and free now: muse')=>
+    `lark's allowance at its provider is used up ("${words}"), so Dalan did not pass the job on; ${free}. Send it again when you choose: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  let n=0;
+  for(const named of [false,true]) for(const type of ['usage_cap','usage_break']) for(const [outcome,summary] of
+    [['blocked','reason: other, resets at 17:00'],['blocked','reason: tests_not_runnable, resets at 17:00'],['failed','resets at 17:00']]) {
+    const id=`job_used_up_${n++}`, label=`${type} ${outcome} ${summary} named=${named}`;
+    f.submit(id,{named,inputs}); const c=f.claim('lark',id);
+    const reply=f.store.finish(id,c.claim_id,outcome,summary,'Result',subject,null,'lark',null,null,conn.lark,[],[],type);
+    assert.notEqual(reply.moved,true,label);
+    const done=f.job(id);
+    assert.deepEqual([done.status,done.target_worker,done.report.worker],['finished','lark','lark'],label);
+    assert.equal(done.report.refusal_notice,sentenceFor(id,'resets at 17:00'),label);
+    assert.deepEqual([f.listed('lark'),f.listed('muse')],[[],[]],label);
+    assert.deepEqual([wakes(f.store,id),f.told(id).length],[1,0],label);
+  }
+  // Nobody else to name.
+  f.configure(config=>({lark:config.lark,wren:config.wren}));
+  f.submit('job_used_up_alone',{inputs}); const c=f.claim('lark','job_used_up_alone');
+  f.store.finish('job_used_up_alone',c.claim_id,'failed','',"Result",subject,null,'lark',null,null,conn.lark,[],[],'usage_cap');
+  assert.match(f.job('job_used_up_alone').report.refusal_notice,/^lark's allowance at its provider is used up, so Dalan did not pass the job on; no other worker you allowed is free now\./);
+});
+test('the reason code decides a used-up allowance, never the words',t=>{
+  const f=bridge(t);
+  const send=(id,type,summary)=>{ f.submit(id); const c=f.claim('lark',id);
+    return f.store.finish(id,c.claim_id,'blocked',`reason: other, ${summary}`,'Result',subject,null,'lark',null,null,conn.lark,[],[],type); };
+  assert.equal(send('job_words_limit','transport_error','usage limit reached, resets tomorrow').moved,true);
+  assert.equal(f.job('job_words_limit').target_worker,'muse');
+  send('job_words_network','usage_cap','network error, socket hang up');
+  assert.deepEqual([f.job('job_words_network').status,f.job('job_words_network').target_worker],['finished','lark']);
 });
 
 test('a blocked finish that says this worker could not do it moves the job; an exact retry gets the same answer',t=>{

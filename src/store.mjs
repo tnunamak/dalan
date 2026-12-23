@@ -5525,8 +5525,8 @@ export class Store {
     if(report?.outcome===PROVIDER_REFUSAL) report.failure_type='provider_refusal';
     else if(report?.failure_type==null&&report) delete report.failure_type;
     if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
-    const notice=report&&sameJobAttempts.refusalNotice(id,report,
-      report.outcome===PROVIDER_REFUSAL&&reportedRefusalKind(report.summary,report.result)==='execution_risk');
+    const notice=report&&(sameJobAttempts.usedUpNotice(this,id,report)??sameJobAttempts.refusalNotice(id,report,
+      report.outcome===PROVIDER_REFUSAL&&reportedRefusalKind(report.summary,report.result)==='execution_risk'));
     if(notice) report.refusal_notice=notice;
     const refusedLate=report&&sameJobAttempts.lateRefusalNotice(this.db,id);
     if(refusedLate) report.refusal_notice=[report.refusal_notice,refusedLate].filter(Boolean).join(' ');

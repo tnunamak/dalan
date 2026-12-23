@@ -256,13 +256,16 @@ Of these messages a job gets one, besides its result: the first. What happens la
 | `failure_type` `provider_refusal` or `guardian_denied` on a `blocked` or `failed` finish | ends: safety refusal |
 | `blocked` with `reason: other` and no patch | ends: no clear reason, so it counts as a refusal |
 | a release with `end_kind: "tool_unavailable"` | can pass on |
-| `blocked` with `reason: pin_unavailable` or `tests_not_runnable`, or either of them or `other` with `failure_type` `usage_break`, `usage_cap`, `transport_error` or `adapter_error` | can pass on |
+| `failure_type` `usage_cap` or `usage_break` on a `blocked` or `failed` finish with no patch | ends: the allowance is used up (below) |
+| `blocked` with `reason: pin_unavailable` or `tests_not_runnable`, or either of them or `other` with `failure_type` `transport_error` or `adapter_error` | can pass on |
 | `blocked` with `reason: brief_unclear`, `patch_does_not_apply` or `needs_decision` | the job itself is at fault: this is its report |
 | `blocked` with `reason: scope_denied`, with any `failure_type` | permission was denied: this is the job's report, and no other worker gets it |
 | `failed`, `completed`, or any finish with a patch | this is the job's report |
 | a release with `run_ending`, `no_worker_started`, `unspecified` or no `end_context` | handed back, not a refusal |
 | a release with `checkpoint_partial` | the run saved its progress: the job waits for the same worker and this does not count as a hand-back |
 
+
+**A used-up allowance hands the job back to you.** When a worker finishes with `usage_cap` or `usage_break`, the job does not move and does not wait for that worker. `get` says which worker it was, quotes what it said (which may tell when it can work again), and names the other workers you allowed for the repository that are listening, not on a break and have a free place. Sending it again is your choice and a new job. A release carries no such code.
 
 The partial report of a worker that declined stays with the job: `get` shows it under that attempt, marked as not the result, and the next worker does not see it.
 

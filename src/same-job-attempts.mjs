@@ -28,7 +28,10 @@ const JOB_FAULTS=new Set(['brief_unclear','patch_does_not_apply','needs_decision
 // Why a worker did not do a job, by the codes it reports and never by its words. Only "it cannot" passes the job on: a safety
 // refusal, and a report that does not clearly say which of the two it is, end it.
 const CANNOT_REASONS=new Set(['pin_unavailable','tests_not_runnable']);
-const CANNOT_FAILURES=new Set(['usage_break','usage_cap','transport_error','adapter_error']);
+const CANNOT_FAILURES=new Set(['transport_error','adapter_error']);
+// A used-up allowance at a provider never passes a job on, whatever reason comes with it: sending it elsewhere spends
+// another allowance, and that is the sender's choice (Amendment 13 item 3).
+const USED_UP=new Set(['usage_break','usage_cap']);
 const SAFETY_FAILURES=new Set(['provider_refusal','guardian_denied']);
 export const safetyRefusal=(outcome,failureType)=>outcome==='refused_by_provider'||SAFETY_FAILURES.has(failureType);
 const PARTIAL_BYTES=16*1024;
@@ -696,12 +699,28 @@ export function workerRecord(store,{worker,consumer,named,payload,execution,requ
 // no open question and no cause that faults the job itself. Every other ending is the job's report.
 export const finishEnds=(db,id,{outcome,reason,failureType,patched})=>outcome==='blocked'&&!safetyRefusal(outcome,failureType)
   // scope_denied is a policy denial, which another worker must not get round (Amendment 13 item 3): it never moves.
-  &&!JOB_FAULTS.has(reason)&&reason!=='scope_denied'&&(CANNOT_REASONS.has(reason)||CANNOT_FAILURES.has(failureType))&&!patched
+  &&!JOB_FAULTS.has(reason)&&reason!=='scope_denied'&&(CANNOT_REASONS.has(reason)||CANNOT_FAILURES.has(failureType))&&!USED_UP.has(failureType)&&!patched
   &&!db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND answer IS NULL').get(id)?'declined':null;
 // What the sender reads when a report ends a job as a safety refusal, or without clearly saying that the worker cannot do it.
+// The workers the sender allowed for this job that could take a new one now: listening, not on a break, with a free place.
+function freeNow(store,id,except) {
+  const a=assignmentRow(store.db,id), profile=profileOf(store);
+  if(!a||profile.legacy) return [];
+  const payload=JSON.parse(a.payload), subject=store.db.prepare('SELECT subject FROM claims WHERE request_id=?').get(id)?.subject;
+  return [...profile.workers.keys()].filter(worker=>worker!==except&&allowedNow(store,worker,payload,claimContext(a))
+    &&!store.holdingBreak(worker)&&heard(store,worker)&&store.freeLanes(subject,worker)>0);
+}
+// What the sender reads when a worker hands a job back because its allowance is used up. The code decides; the worker's
+// words are only quoted, for what they may say about when it can work again.
+export function usedUpNotice(store,id,{outcome,summary,worker,failure_type,workspace_evidence}) {
+  if(outcome==='completed'||safetyRefusal(outcome,failure_type)||!USED_UP.has(failure_type)||hasSealedWorkspacePatch(workspace_evidence)) return null;
+  const who=worker??'The worker', words=terminalSafeLine(sentence(String(summary??'').replace(/^reason: [a-z_]+,? */,'')));
+  const free=freeNow(store,id,worker);
+  return `${who}'s allowance at its provider is used up${words?` ("${words}")`:''}, so Dalan did not pass the job on; ${free.length?`allowed and free now: ${free.join(', ')}`:'no other worker you allowed is free now'}. Send it again when you choose: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+}
 export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_reason,workspace_evidence},executionRisk=false) {
   const safety=safetyRefusal(outcome,failure_type);
-  if(!safety&&!(outcome==='blocked'&&blocked_reason==='other'&&!CANNOT_FAILURES.has(failure_type)
+  if(!safety&&!(outcome==='blocked'&&blocked_reason==='other'&&!CANNOT_FAILURES.has(failure_type)&&!USED_UP.has(failure_type)
     &&!hasSealedWorkspacePatch(workspace_evidence))) return null;
   const who=worker??'The worker', words=terminalSafeLine(sentence(String(summary??'').replace(/^reason: [a-z_]+,? */,'')));
   const why=words?`"${words}".`:'the worker gave no reason.';
