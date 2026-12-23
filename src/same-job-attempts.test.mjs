@@ -481,6 +481,16 @@ test('a blocked finish with no patch and no open question moves the job once, an
   assert.equal(alone.job('job_no_other').report.outcome,'blocked','with no other worker it finishes as before');
 });
 
+test('a blocked report is stored when the next worker cannot get the repository',t=>{
+  const inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}];
+  const f=bridge(t,{copyRepositoryPin:()=>{throw new Error('no space left for the copy');},repositoryReady:()=>true});
+  f.submit('job_nocopy',{inputs});
+  const reply=f.finish('lark',f.claim('lark','job_nocopy'),'blocked','reason: tests_not_runnable, cannot run them','A long report.');
+  assert.deepEqual([reply.terminal,reply.moved],[true,undefined]);
+  const done=f.job('job_nocopy');
+  assert.deepEqual([done.status,done.report.outcome,done.report.result,done.target_worker],['finished','blocked','A long report.','lark']);
+});
+
 test('a blocked finish does not move a job with an open question or past its validity',t=>{
   const f=bridge(t);
   f.submit('job_asked'); const c=f.claim('lark','job_asked');
