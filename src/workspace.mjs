@@ -1101,6 +1101,11 @@ export function assertHostCheckAuthority(store,{requestId,claimId,subject,worker
   return row;
 }
 
+const noHostChecks=execution=>({execution,cause:'job_execution_mode',
+  worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
+  owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'});
+/** What an owner read says about the checks of a job that has ended. It reads no repository. */
+export const endedCheckAvailability=execution=>execution==='host'?{execution,cause:'job_ended'}:noHostChecks(execution);
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -1849,9 +1854,7 @@ export class Workspace {
       const unavailable=invalidEntries.map(([id])=>[id,{runnable:false,reason:'owner_check_invalid'}]);
       if(execution!=='host') return {...errors,available_checks:declared,
         available_check_runnable:Object.fromEntries([...declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}]),...unavailable]),
-        host_check_availability:{execution,cause:'job_execution_mode',
-          worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
-          owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'}};
+        host_check_availability:noHostChecks(execution)};
       const namedRequested=assignment.execution_scope==='implementation'&&Array.isArray(assignment.checks)&&assignment.checks.length>0;
       const invalidDefault=invalidOwnerChecks.get('default')?.reason;
       const defaultSpec=namedRequested&&!invalidDefault?(dir?detectCheck(repo,dir):this.checkMetadataFor(assignment,worker)?.default):null;

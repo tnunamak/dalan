@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.107
+
+Dalan stays quick while programs read many old results, and it no longer sends an agent a question that has already been answered.
+
+### Changes
+
+- Reading a job that has finished or was cancelled no longer looks up which checks could run for it: nobody can run one any more, and looking them up made everyone else wait when a program read hundreds of old results. In `dalan get JOB --json`, `available_checks` is empty for such a job, `host_check_availability.cause` is `job_ended` when the job had host checks, and `check_metadata` is left out. The checks that ran, their results and the worker's report are unchanged. For open jobs, and for workers, nothing changes.
+- A message to a T3 thread that has not been sent yet is written again when a question in it was answered in the meantime. A message that may already have arrived is still repeated with the same text.
+- `dalan questions JOB` shows, for each question you can answer, the command that answers it.
+- When a job is refused because it needs more minutes than a worker is given, only workers that can take the job now are suggested.
+- When you choose a thread for alerts, only alerts from after that moment are sent there. Older ones stay in the inbox.
+
 ## 0.9.106
 
 An agent in a T3 thread was not told when a worker had a question and gave the job back to wait for the answer, which is what workers are asked to do. Now the thread is told.
