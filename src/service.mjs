@@ -13,7 +13,7 @@ import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest 
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
-import { parseWorkers, addWorker, validWorkerName, NEW_WORKER } from './workers.mjs';
+import { parseWorkers, addWorker, validWorkerName, lenderNames, NEW_WORKER } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
@@ -262,7 +262,9 @@ function profileFor(home, workers, workspace = false) {
     if (!profile.workers.size || profile.legacy) fail(`${file} must contain a built-in OAuth worker profile`);
     const configuredWorkers = [...profile.workers.keys()].sort();
     // A reinstall may ADD names (dalan worker add does the same); it never drops one, which would drop its repository grants.
-    const dropped = configuredWorkers.filter(name => workers.length && !workers.includes(name));
+    // Nobody names a lender's worker (app-approval.mjs) on a command line; it is kept like every other.
+    const lenders = lenderNames(path.dirname(file));
+    const dropped = configuredWorkers.filter(name => workers.length && !workers.includes(name) && !lenders.has(name));
     if (dropped.length) {
       fail(`${file} already exists with worker${dropped.length === 1 ? '' : 's'} ${dropped.join(', ')}; pass the whole worker set or omit --worker. A reinstall keeps every configured worker and its repository grants (remove one with dalan worker remove)`);
     }
@@ -773,7 +775,7 @@ async function installServiceLocked(o, seams) {
     const { query, pick } = await resolveRouteWord({ gozar, query: wanted });
     try { return await ensureDurableRoute({ gozar, query, pick, consent, setup, remember, recovery: pending, external }); }
     // A computer behind a home router usually has no lasting public route yet. Say what the choices are, not which route failed.
-    catch (error) { if (error?.noRoute && !external && !wanted.route) fail(noLastingRouteMessage(o.workers?.[0] ?? profile.workers[0], error.lacksOnlySetup)); throw error; }
+    catch (error) { if (error?.noRoute && !external && !wanted.route) fail(noLastingRouteMessage(o.workers?.[0] ?? profile.workers.find(name => !lenderNames(configDir).has(name)), error.lacksOnlySetup)); throw error; }
   };
   if (allocate) {
     const view = await allocateRoute(saved?.origin ?? undefined);

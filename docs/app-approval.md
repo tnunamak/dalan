@@ -25,7 +25,7 @@ In Node, `spawn(node, [server], { env, stdio: ['ignore', 'pipe', 'pipe', 'pipe']
 
 One JSON object for each line, UTF-8, each line ended by a newline. Every message from the app has an `id` of its own (1 to 64 characters of `A-Z a-z 0-9 _ -`). Dalan answers each message once, with the same `id`, and handles messages strictly one after the other, in the order sent.
 
-The file [examples/app-approval-messages.json](examples/app-approval-messages.json) has a good and a bad example of each kind with the expected answer. Dalan's tests send it to a running Dalan. Test the app against the same file.
+The file [examples/app-approval-messages.json](examples/app-approval-messages.json) has a good and a bad example of each kind with the expected answer. Dalan's tests send it to a running Dalan. Test the app against the same file. A test that needs a person at this computer can use Dalan's stand-in (`markTestHuman`) only in a source checkout of Dalan; with the published package you get `human_confirmation_required`.
 
 ### What Dalan sends first
 
@@ -82,6 +82,7 @@ Dalan makes the worker if it does not exist, without a restart. The worker has t
 
 - The same click ID again, with the same fields, gives the same answer.
 - A new click ID for the same worker and circle ends the old approval, with its key, and makes a new one.
+- A new click with another key than the name's last one takes back the tools that the owner granted to the name. What every worker has stays, and a tool that the owner revoked stays revoked. A new click with the same key changes no tools.
 - A name that this feature did not make itself is refused (`name_in_use`). So a click never takes over a worker that the person already has.
 - A worker name belongs to the first circle that used it. A click for another circle is refused (`name_of_other_circle`), also after every approval of that name has ended, because jobs and notes sent to the name were meant for the first circle. The same circle may use its name again. So give each circle worker names of its own.
 
@@ -93,7 +94,7 @@ Dalan makes the worker if it does not exist, without a restart. The worker has t
 {"id":"a3","ok":true,"ended":["<click ID>"]}
 ```
 
-`end` ends one approval. `end_circle` ends every approval of one circle. `ended` lists the approvals that this message ended. It is empty if nothing was standing. **Say "ended" to the person only after this answer.** From the answer on, every request of that lender is refused, also during a job. That includes a request that Dalan was still working on: its result is not sent. What such a call had already done is not taken back, for example a message that a tool from the owner was sending. The job then has no worker, and the app decides what happens to it (for example `dalan cancel`).
+`end` ends one approval. `end_circle` ends every approval of one circle. `ended` lists the approvals that this message ended. It is empty if nothing was standing. **Say "ended" to the person only after this answer.** From the answer on, every request of that lender is refused, also during a job. That includes a request that Dalan was still working on: its result is not sent. What such a call had already done is not taken back, for example a message that a tool from the owner was sending. The job then has no worker, and the app decides what happens to it. A job that the lender had taken keeps the name's place for its lease, up to an hour. So cancel the job (`dalan cancel`): until then, a new click for the same name takes no other job. (For a job with more than text, see [When the borrower stops a job](#when-the-borrower-stops-a-job).)
 
 A click ID that was ended stays ended, also when `end` arrives before the click. To approve again, make a new click ID.
 
@@ -178,7 +179,7 @@ A refusal is an OAuth error (`error`, `error_description`). Two refusals also ca
 
 **Work:** `POST <work_path>`, `Authorization: Bearer <pass>`, at most 1 MiB. This is Dalan's MCP server, as every worker uses it: pass the MCP client's request headers (`Content-Type`, `Accept`, `Mcp-Session-Id`, `MCP-Protocol-Version` and its other `Mcp-*` headers), and pass back `Content-Type`, `Mcp-Session-Id` and `WWW-Authenticate`. `DELETE <work_path>` with `Mcp-Session-Id` ends an MCP session. A pass cannot open a listener (`subscriptions/listen`) or ask for events (`events/subscribe`).
 
-A pass lasts 10 minutes and opens the jobs sent to that one worker name, and nothing else. Status 401 means: get a new pass. If a new pass is refused too, the approval has ended.
+A pass lasts 10 minutes and opens the jobs sent to that one worker name, and nothing else. Status 401 means: get a new pass. If a new pass is refused with 401 and no `dalan_error`, the approval has ended. That holds for a request made as above with a new statement: a wrong key, `aud` or address gets the same answer while the approval stands.
 
 ### When the borrower stops a job
 

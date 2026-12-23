@@ -4,14 +4,13 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { APP_LINE_ENV, APP_LINE_ERRORS, APP_LINE_FD, APP_LINE_VERSION, MAX_APPROVALS, lineReader, parseAppMessage } from './app-line-messages.mjs';
+import { APP_APPROVAL_REDIRECT, APP_LINE_ENV, APP_LINE_ERRORS, APP_LINE_FD, APP_LINE_VERSION, MAX_APPROVALS, lineReader, parseAppMessage } from './app-line-messages.mjs';
 
 export const PASS_SECONDS = 600;
 export const STATEMENT_SECONDS = 300; // what a lender sends, by its own clock
 export const STATEMENT_MAX_SECONDS = 900; // and the furthest ahead that Dalan accepts
 export const PASS_SCOPES = 'dalan.read dalan.work';
 const GRANT_SECONDS = 100 * 365 * 86400; // an approval lasts until it is ended
-const REDIRECT = 'urn:dalan:app-approval'; // the connection record needs one; an approval has no browser
 
 // Only the line writes an approval. The records that can write never leave this file: the sign-in server gets `view`, which only
 // reads, and the server gets `serve`, which runs this file's handlers on the line that was taken at the start. `store` is the
@@ -72,7 +71,7 @@ function appRecords(store) {
     },
     add({ click, clientId, worker, circle, key, grantId, resource }) {
       store.tx(() => {
-        const connectionId = store.insertConnection({ worker, grantId, clientId, redirectUri: REDIRECT, resource, scopes: PASS_SCOPES });
+        const connectionId = store.insertConnection({ worker, grantId, clientId, redirectUri: APP_APPROVAL_REDIRECT, resource, scopes: PASS_SCOPES });
         db.prepare('INSERT INTO app_clicks(click,client_id,worker,circle,key,connection_id,grant_id) VALUES(?,?,?,?,?,?,?)')
           .run(click, clientId, worker, circle, key, connectionId, grantId);
       });
@@ -86,6 +85,8 @@ function appRecords(store) {
         grant_types: ['client_credentials'], response_types: [], redirect_uris: [], scope: PASS_SCOPES,
       };
     },
+    // The key of the last approval of the name, standing or ended.
+    lastKey: worker => db.prepare('SELECT k.key FROM app_clicks k JOIN connections c USING(connection_id) WHERE k.worker=? ORDER BY c.rowid DESC LIMIT 1').get(worker)?.key,
     // Ended approvals count: what was sent to the name, and what it kept, was meant for that circle.
     usedByOtherCircle: (worker, circle) => !!db.prepare('SELECT 1 FROM app_clicks WHERE worker=? AND circle<>? LIMIT 1').get(worker, circle),
     madeWorker: worker => !!db.prepare('SELECT 1 FROM app_workers WHERE worker=?').get(worker),
@@ -95,7 +96,7 @@ function appRecords(store) {
 }
 
 // What one message does. `signIn` is { records, provider, account, resource, issuerPath, assertClock }.
-// `workers` makes and guards worker names: { taken(name), ensure(name) }. Call it for one message at a time.
+// `workers` makes and guards worker names: { taken(name), ensure(name), takeBackTools(name) }. Call it for one message at a time.
 function createApprovals({ signIn, workers, log }) {
   const { records, provider, account, resource, issuerPath, assertClock } = signIn;
   const refusal = error => ({ ok: false, error, message: APP_LINE_ERRORS[error] });
@@ -121,6 +122,10 @@ function createApprovals({ signIn, workers, log }) {
     if (workers.taken(worker, replaced)) return refusal('name_in_use');
     if (standing.length - replaced.length >= MAX_APPROVALS) return refusal('too_many_approvals');
     workers.ensure(worker);
+    // What the owner gave the name was for the computer that had its key. Another key starts with what every worker has.
+    // Done before the approval is written, so that a failure leaves the name with fewer rights, never a new key with more.
+    const earlier = records.lastKey(worker);
+    if (earlier !== undefined && earlier !== key) workers.takeBackTools(worker);
     // A new click for the same lender ends the old one, with its key, before the new one exists.
     for (const row of replaced) records.end(row.click, 'app_replaced');
     const clientId = `dalan-app-${randomUUID()}`;
@@ -155,12 +160,13 @@ function createApprovals({ signIn, workers, log }) {
 
 // The worker a click names. It is made while Dalan runs: written to the worker file through the same path that `dalan worker add`
 // uses, then put into the profile that the server, the store and the sign-in server already hold.
-function lenderWorkers({ file, profile, db, records, addWorker, readEntry, loadEntry, activeConnection, startRelationship, registerTools }) {
+function lenderWorkers({ file, profile, db, records, addWorker, readEntry, loadEntry, activeConnection, startRelationship, registerTools, takeBackTools }) {
   // Exactly what ensure() writes: least rights, no repository. `dalan worker add` writes no workspaceAllowed, so a worker the
   // owner added under a name that was once a lender's does not pass for this feature's own.
   const least = entry => Object.keys(entry).sort().join() === 'repos,unmediated_effects,workspaceAllowed'
     && entry.repos.length === 0 && entry.unmediated_effects === true && entry.workspaceAllowed === false;
   return {
+    takeBackTools,
     // A name is taken unless this feature made it and nobody has changed or used it for something else since.
     taken(name, standing) {
       const connection = activeConnection(name);

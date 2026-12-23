@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// An end reaches a request that is already under way: one held open with its body unsent, and a call that waits for work.
-// Against real Dalan processes. Also an ordinary paired worker and `dalan connect revoke`, which share the check.
+// An end reaches a lender's request that is already under way: one held open with its body unsent, and a call that waits for
+// work. Against real Dalan processes.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -73,15 +73,18 @@ describe('a request held open while its sign-in ends', () => {
     await allRefused(world, held, 'job-while-refused');
   });
 
-  test('an ordinary paired worker gets nothing after `dalan connect revoke`', async () => {
+  // Only a lender's requests are checked again. Every other connection is answered as before, also in a Dalan that an app
+  // started: here the claim is taken up, and refuses the revoked connection itself.
+  test('an ordinary paired worker whose sign-in is revoked gets the answer it got before', async () => {
     const { world } = await inWorld();
     const token = await pairHostedWorker(world, 'local');
-    const held = await heldRequest(world, workPath(world), { token, body: toolBody('get', { request_id: 'job-after-revoke' }) });
+    const id = submitJob(world, 'local');
+    const held = await heldRequest(world, workPath(world), { token, body: toolBody('claim', { request_id: id, claimant: 'me' }) });
     world.must('connect', 'revoke', 'local');
-    submitJob(world, 'local', BRIEF, 'job-after-revoke');
     const reply = await held.finish();
-    assert.equal(reply.status, 401, reply.text.slice(0, 300));
-    assert.ok(!reply.text.includes(BRIEF));
+    assert.equal(reply.status, 200, reply.text.slice(0, 300));
+    assert.match(reply.text, /connection_not_live/);
+    assert.equal(job(world, id).status, 'queued');
   });
 
   test('a held request whose sign-in stands is answered as before', async () => {

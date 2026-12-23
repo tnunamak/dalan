@@ -698,13 +698,15 @@ export function addWorker(file,name,settings={}) {
 }
 // Remove `name`; its repository grants go with it, and the audit line records them as the `before` list so a later add of the
 // same name starts from none. Removal never waits for the worker's claimed jobs: the service fences them when told (v3 W6.1).
-export function removeWorker(file,name) {
+export function removeWorker(file,name,lenders=new Set()) {
   if(!validWorkerName(name)) fail('invalid worker name');
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
     if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
-    if(profile.workers.size===1) fail('cannot remove the only worker; add another first');
+    // A lender's name is not a worker of the owner's (app-approval.mjs), so it does not count as another one.
+    const own=[...profile.workers.keys()].filter(other=>!lenders.has(other));
+    if(profile.workers.size===1||own.length===1&&own[0]===name) fail('cannot remove the only worker; add another first');
     const before={mode:'exact',repos:profile.repoPolicy(name).repos};
     delete raw.workers[name];
     parseOwnerWorkers(raw);

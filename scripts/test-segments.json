@@ -999,5 +999,6 @@
   "node --test scripts/app-approval-sign-in-test.mjs",
   "node --test scripts/app-approval-end-test.mjs",
   "node --test scripts/app-approval-only-the-click-test.mjs",
-  "node --test scripts/app-approval-held-test.mjs"
+  "node --test scripts/app-approval-held-test.mjs",
+  "node --test scripts/app-approval-owner-test.mjs"
 ]

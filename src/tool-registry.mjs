@@ -436,6 +436,11 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
   }
   const grant = (name, worker, scope, options) => grantChange('grant', name, worker, scope, options);
   const revoke = (name, worker) => grantChange('revoke', name, worker);
+  // Takes back what was granted to one worker name, apart from the tools in `keep`. A revoked tool stays revoked.
+  const takeBack = (worker, keep) => atomically(() => {
+    for (const { tool } of db.prepare('SELECT DISTINCT tool FROM tool_grants WHERE worker IN (?,?)').all(worker, scopedGrantWorker(worker)))
+      if (!keep.includes(tool)) revoke(tool, worker);
+  });
 
   function list() {
     return db.prepare('SELECT * FROM registered_tools ORDER BY name').all().map(row => ({
@@ -857,7 +862,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
           age_seconds:Math.max(0,Math.floor((now()-Date.parse(row.granted_at))/1000)),expired:grantExpired(row)};
       });
   }
-  return { register, registerOwner, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads, dispatchT3Standing };
+  return { register, registerOwner, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, takeBack, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads, dispatchT3Standing };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------

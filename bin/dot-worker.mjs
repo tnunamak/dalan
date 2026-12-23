@@ -79,7 +79,7 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, lenderNames, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, lenderNames, ownWorkers, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -185,7 +185,7 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
     } finally { db?.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
-    removeWorker(file,name);
+    removeWorker(file,name,lenderNames(defaultPath(home,'.config/dot-bridge')));
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
     try {
@@ -2176,7 +2176,11 @@ async function main() {
         if(args.includes('--worker')&&(!option('--worker')||option('--worker').startsWith('--'))) throw new Error('--worker requires a name');
         const lines=[];
         const workersFile=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
-        const outcome=await runAuthCheck({home,workers:fs.existsSync(workersFile)?[...loadOwnerWorkers(workersFile).workers.keys()]:[],worker:option('--worker')??undefined,request,operator,say:line=>lines.push(line)});
+        const profile=fs.existsSync(workersFile)?loadOwnerWorkers(workersFile):null;
+        if(profile) profile.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
+        // Without --worker the check takes the owner's own worker: a lender's name (app-approval.mjs) is not one to choose.
+        const names=!profile?[]:option('--worker')?[...profile.workers.keys()]:ownWorkers(profile);
+        const outcome=await runAuthCheck({home,workers:names,worker:option('--worker')??undefined,request,operator,say:line=>lines.push(line)});
         if(!outcome.ok) process.exitCode=outcome.partial?2:1;
         result=json?{ok:outcome.ok,results:outcome.results}:lines.join('\n');plainOutput=!json;
         break;

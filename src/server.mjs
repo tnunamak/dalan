@@ -790,7 +790,7 @@ if(as) workers.lenders=lenderNames(configDir);
 // The old sign-in ends before a trial's Dalan listens (a saved route may already point here); a failure ends the start.
 if(trialWorker) endTrialSignIn('Trial sign-in of an earlier run ended.');
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
-const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.workers.keys()],publicUrl:as.publicUrl,log}):null;
+const signal=as?createSignal({dir:configDir,store,workerNames:()=>ownWorkers(workers),publicUrl:as.publicUrl,log}):null;
 // The owner-issued signal identifies pickup by polling. Only the current
 // authenticated work connection can supply the subject for claim capacity.
 if(signal)store.signalPollSubject=worker=>{
@@ -1247,6 +1247,8 @@ const registerWorkerTools=names=>{
   for(const name of [...toolRegistry.initializeWorkerTools([...specs,archiveReadRegistration],names),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
     log({kind:'worker_tool_registration_conflict',tool:name});
 };
+// Takes back from one worker name every tool but those that registerWorkerTools gives to each worker.
+const takeBackGivenTools=name=>toolRegistry.takeBack(name,[...registryWorkerDefinitions,refusalRegistration,archiveReadRegistration].map(tool=>tool.name));
 registerWorkerTools(workers.workers.keys());
 function assignmentRegistryRefusal(error) {
   if(isCrash(error)) return error;
@@ -1851,14 +1853,10 @@ const nap=(ms,signal)=>new Promise(resolve=>{
   const timer=setTimeout(done,ms);
   signal?.addEventListener('abort',done,{once:true});
 });
-// A request can wait: for its body, which arrives as slowly as its sender likes, for work, or for a program that it
-// started. The app or `dalan connect revoke` can end a built-in sign-in meanwhile.
-const signInStands=principal=>!principal.builtin||as.stillStands(principal);
-// The bearer check again, once a request's body is in: nothing has been read or done for it yet. False: it is answered.
-async function bearerStill(req,res,trace,challengeHeader) {
-  try { await as.verifyBearer(req.headers.authorization,trace); return true; }
-  catch { res.writeHead(401,{'WWW-Authenticate':challengeHeader}).end(); return false; }
-}
+// A lender's request (a connection made by a click in an app, app-approval.mjs) can wait: for its body, which arrives as
+// slowly as its sender likes, for work, or for a program that it started. The app can end the approval meanwhile. Every
+// other connection is handled as it always was.
+const lenderStands=principal=>!principal.lender||as.stillStands(principal);
 // One handoff per finished claim at a time: a retried finish that arrives while the first is still waiting or
 // claiming queues behind it, then finds the first one's grant instead of taking a second job.
 const handoffsInFlight=new Map();
@@ -2027,7 +2025,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal)).free_lanes,
       store.ordinaryUnstartedClaimRoom(subject,worker)??Infinity);
     for(;;) {
-      if(signal?.aborted||store.paused()||!signInStands(principal)||verifiedExchange&&!store.w1Exchanges.mayGrant(store.w1Exchanges.get(exchange.finish_key))||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
+      if(signal?.aborted||store.paused()||!lenderStands(principal)||verifiedExchange&&!store.w1Exchanges.mayGrant(store.w1Exchanges.get(exchange.finish_key))||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
       const free_lanes=freshRoom();
       if(free_lanes<=0) return jobs.length?{jobs}:{};
       if(store.hasQueuedFor([worker])||store.idleClaims(worker).length>0) {
@@ -2042,7 +2040,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
             const prior=replay(stuck);
             return {jobs,...(prior?{replays:[prior]}:{})};
           }
-          if(signal?.aborted||!signInStands(principal)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))||!store.routeReservationAllows(widthTicket,jobs.length,worker,subject,connectionId)) return jobs.length?{jobs}:{};
+          if(signal?.aborted||!lenderStands(principal)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))||!store.routeReservationAllows(widthTicket,jobs.length,worker,subject,connectionId)) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot,jobs.length);
           if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
@@ -2638,7 +2636,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(a.readiness!==undefined&&executorReadiness) store.recordExecutorReadiness(worker,connectionId,a.readiness);
       const waited_ms=await waitForPending(principal,a,signal);
       // A revoke or a replacement can land while this call waits: nothing queued since may reach the ended sign-in.
-      if(!signInStands(principal)) { principal.ended=true; throw new Error('connection inactive'); }
+      if(principal.builtin&&!as.store.connectionIsLive(principal.connection_id)||!lenderStands(principal)) { principal.ended=true; throw new Error('connection inactive'); }
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const departed=!!signal?.aborted;
@@ -3222,7 +3220,6 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       if(req.method==='GET'&&req.url==='/a2a/agent-card')return json(res,200,a2aRequester.card(version));
       if(req.method==='POST'&&req.url==='/a2a'){
         const raw=await readBody(req);
-        if(!await bearerStill(req,res,{},'Bearer'))return;
         let message;
         try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
         if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
@@ -3245,7 +3242,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
     const bytes=await readBodyBytes(req,outcome.state);
-    if(principal.builtin&&!await bearerStill(req,res,outcome.state,challenge(oauth)))return;
+    // The check above can be old by now for a lender, so it is made again before anything is read or done.
+    if(principal.lender) { try { await as.verifyBearer(req.headers.authorization,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return; } }
     // MCP 2025-11-25 Session Management: a client ends its session with DELETE. Only a session this bridge issued to this
     // principal can end; claims granted on it keep their state. Without the header DELETE stays unsupported, as before.
     if(req.method==='DELETE'&&ISSUE_TRANSPORT_SESSIONS&&req.headers['mcp-session-id']) {
@@ -3319,10 +3317,10 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Before every claim: only the named jobs' rows (primary-key reads). The lane/queue scan runs only after a -32603.
     const claimBefore=tracksClaim?snapshotClaimQueue({store,principal,args:claimArgs}):null;
     const claimTraceFrame=(message,error)=>claimInternalErrorFrame(message.id,recordClaimInternalError({log,principal,args:claimArgs,before:claimBefore,after:snapshotClaimQueue({store,principal,args:claimArgs,room:()=>batchRoom(principal)}),error,transport:'http'}));
-    // Whatever a call waited for, nothing that it found goes out to a sign-in that has ended. Checked where the call's reply
-    // is made, so that it holds for a streamed reply too.
+    // Whatever a lender's call waited for, nothing that it found goes out once its approval has ended. Checked where the call's
+    // reply is made, so that it holds for a streamed reply too.
     const unlessEnded=frame=>{
-      if(signInStands(principal)) return frame;
+      if(lenderStands(principal)) return frame;
       principal.ended=true;
       return rpcError(frame.id,-32602,'connection inactive');
     };
@@ -5323,7 +5321,7 @@ const serveApprovals=()=>as.app.serve({log,
     readEntry:(file,name)=>JSON.parse(fs.readFileSync(file,'utf8')).workers[name],
     loadEntry:(file,name)=>loadWorkers(file,{builtin:true,auditGrants:true}).workers.get(name),
     activeConnection:name=>as.store.activeConnection(name),
-    startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name])}});
+    startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name]),takeBackTools:takeBackGivenTools}});
 const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
 startWhenWindowCloses();
 void recoveryPoint.attempt();

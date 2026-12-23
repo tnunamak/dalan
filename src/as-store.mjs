@@ -22,6 +22,7 @@ const ATTEMPT_WINDOW_MS = 3600 * 1000; // the per-worker and service-wide attemp
 export const newPairingCode = () => Array.from({ length: PAIRING_CODE_LENGTH }, () => PAIRING_CODE_ALPHABET[randomInt(PAIRING_CODE_ALPHABET.length)]).join('');
 
 import { normalizeCode } from './as-files.mjs';
+import { APP_APPROVAL_REDIRECT } from './app-line-messages.mjs';
 export { normalizeCode } from './as-files.mjs';
 const showCode = code => code.match(/.{1,4}/g).join('-');
 
@@ -629,8 +630,9 @@ export class AsStore {
       .map(row=>row.connection_id).filter(id=>this.connectionIsLive(id));
   }
   connections() { return this.db.prepare('SELECT * FROM connections ORDER BY created_at').all().map(row => this.#resource(row)); }
-  // Whether this grant still holds a token that can be used or renewed. A connection stays unrevoked after its sign-in expired.
-  signedIn(grantId) { return this.db.prepare("SELECT 1 FROM oidc WHERE grant_id=? AND model IN ('AccessToken','RefreshToken') AND (expires_at IS NULL OR expires_at>?) LIMIT 1").get(grantId, this.now()) !== undefined; }
+  // Whether this connection's grant still holds a token that can be used or renewed. A connection stays unrevoked after its
+  // sign-in expired. A lender has no token to renew and its passes name no grant: it is signed in while its approval stands.
+  signedIn({ connection_id: connectionId, grant_id: grantId, redirect_uri: redirectUri }) { if (redirectUri === APP_APPROVAL_REDIRECT) return this.connectionIsLive(connectionId); return this.db.prepare("SELECT 1 FROM oidc WHERE grant_id=? AND model IN ('AccessToken','RefreshToken') AND (expires_at IS NULL OR expires_at>?) LIMIT 1").get(grantId, this.now()) !== undefined; }
 }
 
 export { showCode };

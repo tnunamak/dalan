@@ -1,6 +1,8 @@
 // The messages on the line between an app that ships Dalan and the Dalan it started (docs/app-approval.md). This file only reads
 // bytes into lines and checks their shape. It holds no state and does nothing: what a message does is in app-approval.mjs.
 
+// What the connection of an approval records as its redirect address: the record needs one, and an approval has no browser.
+export const APP_APPROVAL_REDIRECT = 'urn:dalan:app-approval';
 export const APP_LINE_VERSION = 1;
 export const APP_LINE_FD = 3;
 export const APP_LINE_ENV = 'DALAN_APP_LINE_FD';
