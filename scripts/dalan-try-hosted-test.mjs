@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { ownerCheck } from '../src/projects.mjs';
 import { randomBytes } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -124,7 +124,7 @@ async function withTrialPort(home, start) {
 }
 
 // ---- a hosted run ------------------------------------------------------------------------------------------------------
-async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess } = {}) {
+async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess, spawnServer } = {}) {
   const home = path.join(tmp, name);
   const route = fakeRoute();
   if (savedRoute) writeRouteSetting(savedRoute, { XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`) });
@@ -136,7 +136,7 @@ async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, r
   run.finished = withTrialPort(home, port => runTry({
     argv: ['--public', ...(noHome ? [] : ['--home', home]), '--port', String(port), ...argv], env: { PATH: process.env.PATH, XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`), XDG_STATE_HOME: path.join(tmp, `state-${name}`) },
     out, input: run.input, signal: run.controller.signal, errorContext: run.errorContext, clock,
-    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(trialMs ? { trialMs } : {}) },
+    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(spawnServer ? { spawnServer } : {}), ...(trialMs ? { trialMs } : {}) },
   })).then(() => ({}), error => ({ error })).finally(() => route.closeAll());
   run.gozar = route.gozar;
   run.until = async (pattern, ms = 60_000) => {
@@ -235,7 +235,8 @@ async function liveSelfCheck(wrapFetch) {
 }
 
 test('the public trial screen says what approval means, and a grant added at the question is shown and asked again', async () => {
-  const run = await hostedRun('changed');
+  let bridge;
+  const run = await hostedRun('changed', { spawnServer: (bin, args, options) => { bridge = { env: options.env, stdio: options.stdio }; return spawn(bin, args, options); } });
   try {
     const { url } = await run.handoff();
     const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
@@ -253,6 +254,8 @@ test('the public trial screen says what approval means, and a grant added at the
     run.input.write('y\n');
     await pairing.complete();
     await run.until(/Connection approved\./);
+    // The hosted trial's bridge is a trial's: it ends with `try`, and its worker's sign-in with it.
+    assert.deepEqual([bridge.env.DALAN_TRIAL_WORKER, bridge.stdio[0]], ['hosted', 'pipe']);
   } finally { await run.close(); }
 });
 

@@ -155,7 +155,7 @@ export function parsePending(result) {
 }
 
 // Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their browser page does.
-export const SEVERAL_SIGN_INS = 'More than one sign-in has asked for this worker. Approve only the code that your own browser page shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.';
+export const SEVERAL_SIGN_INS = "More than one sign-in has asked for this worker. Approve only the code that your own browser page, or your teammate's, shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.";
 
 // A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
 export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
@@ -165,13 +165,13 @@ export const APPROVAL_CHANGED = 'What this worker may do changed while you were 
 
 // What the owner sees for one attempt: first what approval means, then the IDs. The resource is the MCP URL the app asked to use. A bridge that does not report
 // it is shown as such (not hidden), and a resource that is not this bridge's own URL blocks approval.
-export function describeAttempt(attempt, expectedResource, ending = trialEnding()) {
+export function describeAttempt(attempt, expectedResource, ending = trialEnding(), command = 'dalan') {
   const q = value => JSON.stringify(untrusted(value, 200));
   const resourceMatches = attempt.resource === '' ? null : attempt.resource === expectedResource;
   const resourceLine = resourceMatches === null ? 'resource    (not reported: this bridge did not say which resource the app asked for)'
     : resourceMatches ? `resource    ${q(attempt.resource)}` : `resource    ${q(attempt.resource)}  <-- NOT this bridge's MCP URL`;
   const text = [
-    ...pendingSummary(attempt, { ending }), approveIfShown(attempt.code), '',
+    ...pendingSummary(attempt, { ending, command }), approveIfShown(attempt.code), '',
     `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(shownName(attempt.client_name))}`,
     `redirect    ${JSON.stringify(String(attempt.redirect_uri ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim())}`, resourceLine, `scopes      ${attempt.scopes.map(q).join(' ')}`,
     ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel.'] : []),
@@ -414,13 +414,13 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
   // Approving is the one command a person must confirm. This process already asked them on its own terminal (or is
   // approving its own demo worker), so the child gets a one-use nonce handoff, never an environment switch.
-  const runDalan = (args, { abortable = true } = {}) => {
+  const runDalan = args => {
     const env = { ...baseEnv, DALAN_PORT: String(port) };
     const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
     if (args[0] === 'connect' && args[1] === 'approve')
       return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, signal }).catch(error => { throw fail(error); });
     return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-      { env, cwd: repo, timeout: 30_000, signal: abortable ? signal : undefined }, (error, stdout, stderr) =>
+      { env, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
         error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
   };
 
@@ -462,7 +462,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     listening = false;
     addressInUse = false;
     // Server output is sanitized line by line before it is persisted; a partial line is held until it completes.
-    server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port), DALAN_TRIAL_WORKER: WORKER }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
     exited = false;
     const child = server;
     const sinks = [child.stdout, child.stderr].map(stream => {
@@ -471,6 +471,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         // The masker emits complete lines even when the child splits a marker across chunks.
         listening ||= /^MCP listening(?:[ \t]|$)/m.test(text);
         addressInUse ||= /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(text);
+        signInEnded ||= /^Trial sign-in ended\./m.test(text);
+        signInNotEnded ??= /^Trial sign-in not ended: (.*)/m.exec(text)?.[1] ?? null;
       });
       stream.setEncoding('utf8').on('data', chunk => persist(chunk));
       return persist;
@@ -496,8 +498,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   };
 
   let cleanupOnExit = false, failure;
-  // A sign-in can only exist once one was asked about here, or approved from another terminal while it was.
-  let signInAsked = false, signInEnded = false;
+  // What the bridge says about the sign-in it ends as it stops.
+  let signInEnded = false, signInNotEnded = null;
   try {
     if (!await cleanupTrial()) {
       throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
@@ -657,9 +659,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
           for (const attempt of view.pending) {
             if (seen.has(attempt.code)) continue;
             seen.add(attempt.code);
-            signInAsked = true;
             if (attempt.expires_in_seconds !== null) deadlines.set(attempt.code, clock.now() + attempt.expires_in_seconds * 1000);
-            const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl);
+            const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl, trialEnding(), ownCommand().trimEnd());
             say(`\n${text}`);
             if (blocked) { say('Not approving: this attempt names a different MCP URL than this bridge.'); continue; }
             if (seen.size > 1 || view.pending.length > 1) say(SEVERAL_SIGN_INS);
@@ -709,16 +710,6 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   } finally {
     lines.close();
     signal?.removeEventListener('abort', requestStop);
-    // "Undo: stop the trial" is true only if the worker's sign-in ends with it. No abort signal: Ctrl-C is how the owner stops.
-    if (signInAsked) {
-      try {
-        if (exited) throw new Error('the bridge had already stopped');
-        await runDalan(['connect', 'revoke', WORKER], { abortable: false });
-        signInEnded = true;
-      } catch (error) {
-        if (!/has no active connection/.test(error.message)) say(`Could not end your worker's sign-in (${safeDiagnostic(error.message.split('\n')[0], 300)}). The next start of this trial ends it.`);
-      }
-    }
     let stoppedCleanly = false;
     try { await stop(); stoppedCleanly = true; }
     catch (error) {
@@ -727,6 +718,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     }
     if (cleanupOnExit && stoppedCleanly && !await cleanupTrial()) failure ??= new Error('the trial could not be fully cleaned up');
   }
+  if (signInNotEnded) say(`Could not end your worker's sign-in (${safeDiagnostic(signInNotEnded, 300)}). The next start of this trial ends it.`);
   if (failure) throw failure;
   say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);

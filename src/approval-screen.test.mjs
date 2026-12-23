@@ -7,8 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { approvalAccess, approvalSummary, approvalWho, describeClient, pendingSummary, shownName } from './client-approval.mjs';
-import { connectCommand, formatPending, homePrefix } from './connect-cli.mjs';
+import { connectCommand, dalanCommand, formatPending } from './connect-cli.mjs';
 import { describeAttempt } from './try.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
 import { reservedPort } from './test-support/port.mjs';
@@ -129,19 +130,39 @@ test('ending a current sign-in is not in the command to paste', () => {
   }
 });
 
-test('a command names the bridge home when a bare one would act on another', () => {
+test('a command names the bridge home when a bare one would act on another, and runs this CLI', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "owner's-"));
   try {
-    const service = path.join(home, 'service');
-    assert.equal(homePrefix({ HOME: home }), '');
-    assert.equal(homePrefix({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') }),
-      `DALAN_HOME='${service.replaceAll("'", "'\\''")}' `);
+    const service = path.join(home, 'service'), bin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
+    const of = env => dalanCommand({ PATH: '', ...env }, bin);
+    assert.equal(of({ HOME: home }), 'dalan');
+    assert.equal(of({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') }),
+      `DALAN_HOME='${service.replaceAll("'", "'\\''")}' node '${bin.replaceAll("'", "'\\''")}'`);
     // The recorded default needs no prefix.
     fs.mkdirSync(path.join(service, '.config'), { recursive: true });
     fs.mkdirSync(path.join(home, '.config/dalan'), { recursive: true });
     fs.writeFileSync(path.join(home, '.config/dalan/home'), `${service}\n`);
-    assert.equal(homePrefix({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home }), '');
+    assert.equal(of({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home }), 'dalan');
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('the address shows its port when it is not the usual one, and a very long one keeps its end', () => {
+  const who = uri => approvalWho(view(uri), 'assistant')[0];
+  assert.match(who('https://chatgpt.com:444/cb'), /calls itself "Some App" at chatgpt\.com:444\.$/);
+  assert.match(who(HOSTED), /^ChatGPT \(chatgpt\.com, /);
+  const long = who(`https://${'approve-this-it-is-checked.'.repeat(5)}not-yours.evil.example/cb`);
+  assert.match(long, / at approve-this-it-is-…[a-z.-]*not-yours\.evil\.example\.$/);
+  assert.ok(long.split(' at ').at(-1).length <= 61, long);
+  // Signs that show nothing and are not default-ignorable.
+  assert.equal(shownName('A\u{13441}\u{13442}\u{1D159}\u{16FE4}B'), 'AB');
+});
+
+test('the owner guides ask for --verbose where they ask for the client ID and redirect', () => {
+  for (const name of ['chatgpt-worker-onboarding', 'claude-worker-onboarding', 'connect-chatgpt', 'manual-setup']) {
+    const text = fs.readFileSync(new URL(`../docs/${name}.md`, import.meta.url), 'utf8');
+    assert.match(text, /dalan connect pending --verbose/, name);
+    assert.doesNotMatch(text, /^\s*dalan connect pending$/m, name);
+  }
 });
 
 test('a refused approval names the next command for this bridge home', async t => {
@@ -151,7 +172,7 @@ test('a refused approval names the next command for this bridge home', async t =
   const request = async () => ({ window: { worker: 'assistant', expires_at: 'soon' }, pending: [] });
   const refused = await connectCommand(['approve', 'K7TQ-94AB', '--worker', 'assistant'], { request, operator: () => 'key', json: false,
     option: flag => flag === '--worker' ? 'assistant' : null }).then(() => null, error => error);
-  assert.match(refused.message, /compare codes with DALAN_HOME='\/elsewhere\/bridge' dalan connect pending before approval\./);
+  assert.match(refused.message, /compare codes with DALAN_HOME='\/elsewhere\/bridge' [^\n]*' connect pending before approval\./);
 });
 
 test('a bridge that sends no facts gets the one general line', () => {
@@ -241,11 +262,133 @@ test('a running bridge shows the live grants, and `connect pending --json` carri
   const page = await browser();
   assert.doesNotMatch(page, /me\/private|tell_me|no tool|can read|push|goes to its provider|sign-in lasts|Undo|replaces/);
   // A bare `dalan` of this owner acts on another home, so the printed commands name this one.
-  const elsewhere = spawnSync(process.execPath, [bin, 'connect', 'pending'], { env: { ...env, HOME: path.join(home, 'owner') }, encoding: 'utf8' });
-  assert.match(elsewhere.stdout, new RegExp(`\nUndo: DALAN_HOME='${home}' dalan connect revoke assistant\n[\\s\\S]*\nAPPROVE {5}DALAN_HOME='${home}' dalan connect approve `), elsewhere.stdout + elsewhere.stderr);
+  const elsewhere = spawnSync(process.execPath, [bin, 'connect', 'pending'], { env: { ...env, HOME: path.join(home, 'owner'), PATH: '' }, encoding: 'utf8' });
+  assert.match(elsewhere.stdout, new RegExp(`\nUndo: DALAN_HOME='${home}' node '[^']+dalan\\.mjs' connect revoke assistant\n[\\s\\S]*\nAPPROVE {5}DALAN_HOME='${home}' node '[^']+dalan\\.mjs' connect approve `), elsewhere.stdout + elsewhere.stderr);
   const json = JSON.parse(dalan('connect', 'pending', '--json'));
   const facts = JSON.parse(dalan('connect', 'pending', '--json', '--verbose')).pending[0].approval;
   assert.deepEqual([facts.repos, facts.access.push, facts.access.postTools], [['me/private'], true, ['tell_me']]);
   assert.deepEqual(Object.keys(json.pending[0]), ['code', 'worker', 'client_id', 'client_name', 'client_name_untrusted', 'native', 'redirect_uri', 'redirect_host', 'redirect_origin',
     'redirect_punycode', 'known_client', 'resource', 'scopes', 'age_seconds', 'expires_in_seconds', 'plan_digest', 'plan_digest_short', 'plan_facts']);
+});
+
+// A bridge in its own home, and a native client that signs in, is approved and holds tokens.
+async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-'));
+  const config = path.join(home, '.config/dot-bridge');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { assistant: { repos: [], ...worker } } }), { mode: 0o600 });
+  const port = await reservedPort(), origin = `http://127.0.0.1:${port}`;
+  const env = fixtureEnv(home, { DALAN_HOME: home, DALAN_LEGACY_PROFILE: '0', DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_AUTH_MODE: 'builtin',
+    DALAN_WORKERS_FILE: path.join(config, 'workers.json'), DALAN_TEST_OAUTH: '1', NODE_ENV: 'test', ...extraEnv });
+  const bin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
+  const dalan = (...args) => {
+    const run = spawnSync(process.execPath, [bin, ...args], { env, encoding: 'utf8' });
+    assert.equal(run.status, 0, `${args.join(' ')}: ${run.stderr}${run.stdout}`);
+    return run.stdout;
+  };
+  dalan('as-init', '--public-url', origin);
+  let server = null;
+  const ended = () => server.exitCode !== null || server.signalCode !== null ? Promise.resolve() : new Promise(resolve => server.once('exit', resolve));
+  const start = async (trial = {}) => {
+    server = spawn(process.execPath, [fileURLToPath(new URL('./server.mjs', import.meta.url))], { env: { ...env, ...trial }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let log = '';
+    await new Promise((resolve, reject) => {
+      server.stdout.on('data', data => { if (/MCP listening on /.test(String(data))) resolve(); });
+      server.stderr.on('data', data => { log += data; });
+      server.once('exit', () => reject(new Error(log)));
+    });
+    return server;
+  };
+  const stop = async (signal = 'SIGTERM') => { server.kill(signal); await ended(); };
+  t.after(async () => { if (server && server.exitCode === null && server.signalCode === null) await stop('SIGKILL'); fs.rmSync(home, { recursive: true, force: true }); });
+  const secret = () => fs.readFileSync(path.join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+  const signIn = async () => {
+    const mcp = `${origin}/${secret()}/mcp`, oauth = `${origin}/${secret()}/oauth`, redirect = 'http://127.0.0.1:43210/callback';
+    dalan('connect', 'stop');
+    dalan('connect', 'start', '--worker', 'assistant');
+    const client = await (await fetch(`${oauth}/reg`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [redirect], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], application_type: 'native', client_name: 'Some App' }) })).json();
+    const verifier = 'v'.repeat(43), jar = new Map();
+    const send = async url => {
+      const reply = await fetch(new URL(url, origin), { redirect: 'manual', headers: { connection: 'close', cookie: [...jar].map(pair => pair.join('=')).join('; ') } });
+      for (const line of reply.headers.getSetCookie()) { const [pair] = line.split(';'), at = pair.indexOf('='); if (pair.slice(at + 1)) jar.set(pair.slice(0, at), pair.slice(at + 1)); else jar.delete(pair.slice(0, at)); }
+      return reply;
+    };
+    const auth = await send(`${oauth}/auth?${new URLSearchParams({ client_id: client.client_id, response_type: 'code', redirect_uri: redirect, scope: 'dalan.read dalan.work', state: 's',
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', resource: mcp })}`);
+    const interaction = auth.headers.get('location');
+    const code = /class="code">([A-Z0-9-]+)</.exec(await (await send(interaction)).text())[1];
+    dalan('connect', 'approve', code, '--worker', 'assistant', '--confirm-redirect', redirect);
+    const done = await send(interaction);
+    const back = await send(done.headers.get('location'));
+    const token = await (await fetch(`${oauth}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: client.client_id, grant_type: 'authorization_code', code: new URL(back.headers.get('location'), origin).searchParams.get('code'), redirect_uri: redirect, code_verifier: verifier, resource: mcp }) })).json();
+    assert.ok(token.access_token, JSON.stringify(token));
+    const call = (name, args = {}) => fetch(mcp, { method: 'POST', headers: { connection: 'close', authorization: `Bearer ${token.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }).then(async reply => ({ status: reply.status, challenge: reply.headers.get('www-authenticate'), text: await reply.text() }));
+    return { call };
+  };
+  const live = () => JSON.parse(dalan('connect', 'list')).connections.filter(item => item.revoked_at === null).length;
+  return { home, env, dalan, start, stop, ended, signIn, live };
+}
+
+const TRIAL = { DALAN_TRIAL_WORKER: 'assistant' };
+const within = (promise, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(what)), 8000).unref())]);
+
+test('a trial bridge ends its sign-in when it stops and when it starts, and ends itself when its parent is gone', async t => {
+  const bridge = await ownBridge(t);
+  // A stop, by any of the signals, ends the sign-in: also one approved from another terminal that no trial screen ever showed.
+  for (const signal of ['SIGTERM', 'SIGHUP']) {
+    await bridge.start(TRIAL);
+    const { call } = await bridge.signIn();
+    assert.equal((await call('list_pending')).status, 200);
+    await bridge.stop(signal);
+    await bridge.start();
+    assert.equal(bridge.live(), 0, `after ${signal}`);
+    await bridge.stop();
+  }
+  // A trial's Dalan that was killed leaves a sign-in; the next start of the trial ends it before anything can use it.
+  await bridge.start(TRIAL);
+  const { call } = await bridge.signIn();
+  await bridge.stop('SIGKILL');
+  await bridge.start(TRIAL);
+  assert.equal((await call('list_pending')).status, 401);
+  // Its stdin closes when the process that started it is gone, however it went.
+  const server = await (async () => { await bridge.stop(); return bridge.start(TRIAL); })();
+  await bridge.signIn();
+  server.stdin.end();
+  await within(bridge.ended(), 'a trial bridge outlived its parent');
+  await bridge.start();
+  assert.equal(bridge.live(), 0, 'the sign-in ended with it');
+  await bridge.stop();
+});
+
+test('an ordinary Dalan keeps its sign-ins and does not watch who started it', async t => {
+  const bridge = await ownBridge(t);
+  const server = await bridge.start();
+  const { call } = await bridge.signIn();
+  await new Promise(resolve => server.stdin.end(resolve));
+  for (let asked = 0; asked < 5; asked++) assert.equal((await call('list_pending')).status, 200);
+  await bridge.stop();
+  await bridge.start();
+  assert.equal((await call('list_pending')).status, 200);
+  assert.equal(bridge.live(), 1);
+});
+
+test('a list_pending that waits gets nothing once the sign-in has ended', async t => {
+  const bridge = await ownBridge(t, { worker: { pending_wait: true }, extraEnv: { DALAN_CATALOG_PROFILE: 'batch-claim-v1' } });
+  await bridge.start();
+  const { call } = await bridge.signIn();
+  const held = call('list_pending', { wait_ms: 20_000, free_slots: 1 });
+  // A second list on the same connection answers without waiting only while the first one waits.
+  for (let probe = 0; probe < 100 && !/waited_ms\\?":0/.test((await call('list_pending', { wait_ms: 1, free_slots: 1 })).text); probe++);
+  bridge.dalan('connect', 'revoke', 'assistant');
+  const file = path.join(bridge.home, 'job.json');
+  fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: 'req_after_revoke_01', brief: 'SENT-AFTER-REVOKE', inputs: [], expected_output: 'Text.', execution_scope: 'read-only' }), { mode: 0o600 });
+  bridge.dalan('submit', '--worker', 'assistant', '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json');
+  const answer = await within(held, 'the held list never answered');
+  assert.equal(answer.status, 401, answer.text);
+  assert.match(answer.challenge, /^Bearer /);
+  assert.doesNotMatch(answer.text, /req_after_revoke|SENT-AFTER-REVOKE/);
+  assert.equal((await call('list_pending')).status, 401);
 });

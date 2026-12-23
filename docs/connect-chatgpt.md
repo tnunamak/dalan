@@ -34,7 +34,7 @@ A client you have not listed here follows the same flow: give it the complete MC
 2. Ask the owner to inspect the exact pending attempt on the bridge computer.
 
    ```sh
-   dalan connect pending
+   dalan connect pending --verbose
    ```
 
    Match the code on the browser page, worker `NAME`, resource, client ID, redirect and requested scopes. The client name is untrusted text; a curated ChatGPT label appears only for an exact `https://chatgpt.com` redirect and does not replace the code match. ChatGPT may use the stable redirect or a callback-ID-specific redirect described in [Check the redirect](chatgpt-worker-onboarding.md#2-check-the-redirect-before-approval). If attempts are ambiguous or a value differs unexpectedly, resolve that before approval.

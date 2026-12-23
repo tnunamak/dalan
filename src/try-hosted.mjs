@@ -247,7 +247,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600); fs.fchmodSync(log, 0o600); fs.closeSync(log);
     exited = false;
-    server = (deps.spawnServer ?? spawn)(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(bindPort) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    server = (deps.spawnServer ?? spawn)(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(bindPort), DALAN_TRIAL_WORKER: HOSTED_WORKER }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
     const forgetServer = registerChild({ registry, child: server });
     server.once('close', forgetServer);
     const child = server;

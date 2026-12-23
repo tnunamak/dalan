@@ -934,7 +934,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     await run.until(/Not approved\.\n/);
     await assert.rejects(refused.complete(), /not approved in time/);
     await run.until(new RegExp(`code\\s+${stale.code}`));
-    await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page shows/);
+    await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page, or your teammate's, shows/);
     run.stdout = run.stdout.slice(run.stdout.lastIndexOf(stale.code));
     await run.until(/Approve this connection for worker "local"\?/);
     run.child.stdin.write('n\n');
@@ -1202,9 +1202,15 @@ test('the CLI never prints or logs the path credential, on success or on failure
   const { run: ok } = await startAutoTry(okHome);
   try {
     await ok.until(/Waiting for your worker/, 250_000);
-    ok.child.stdin.end();
-    const exit = await ok.exitsWithin(30_000, 'input ended while waiting for a worker');
-    assert.equal(exit.code, 0, ok.stderr);
+    // kill -9 of `try` alone: its Dalan goes too, so nothing keeps serving the worker.
+    // A connection held on its owner socket closes when that Dalan ends; the test's time limit is the failure.
+    const held = net.connect({ path: defaultPath(okHome, '.local/share/dot-bridge', 'admin.sock') });
+    await new Promise((resolve, reject) => { held.once('connect', resolve); held.once('error', reject); });
+    const gone = new Promise(resolve => held.once('close', resolve));
+    held.on('error', () => {}).resume();
+    ok.child.kill('SIGKILL');
+    await gone;
+    assert.ok(await bridgeClosed(okHome), 'nothing serves this home after `try` was killed');
     assertSecretAbsent(homeSecret(okHome), okHome, ok, 'success');
   } finally { ok.child.kill('SIGKILL'); }
 
