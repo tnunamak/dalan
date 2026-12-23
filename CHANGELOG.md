@@ -1,7 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.9.111
 
+One command makes the coding agent you already have a Dalan worker, the first job you send goes through, and the approval screen says in plain words who gets your code.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.111` in the commands.
+- **If a script sends jobs from a folder with changes that are not pushed, and names no commit,** it is now refused. Name the commit or the branch in the job.
+
+### Changes
+
+- **Your agent's first job goes through.** An agent can send an ordinary job with a repository and a sentence, without nesting fields. A refused job says why and what to do next, and a step that would give you less than you asked for says to ask you first. From a terminal, `dalan submit --repo OWNER/REPO --brief TEXT` needs no job file.
+- **Dalan says when your unpushed work is not in a job.** Before a job leaves from your folder, Dalan compares the folder with GitHub. Changed files and commits that you did not push stop the job, and you choose what to do; new files are named and the job goes out. Your work leaves the computer only when you say so. In a repository with its own Git filter setting, Dalan does not read changed files; it says so and asks for a pushed branch.
+- **A job without a code change is called a reading job,** and the reply says that no patch comes back.
+- **A repeated job stays one job,** also when your folder changed since you sent it.
+- **What a worker writes is marked as information for your agent,** not as an instruction to follow.
 - **The approval screen says who gets your code.** When an app asks to connect, the first lines say who is asking, what it can read from then on, what it cannot do, how long that lasts and how to undo it. Worker push, tools you granted and your T3 threads each add a line. `dalan try` shows the same lines. If what the worker may do changes while you are reading, you are asked again. The IDs are still there with `dalan connect pending --verbose`. The browser page says only who is asking, the code and what to do. Stopping a local trial now ends your worker's sign-in, a command for a bridge in another folder names that folder, and replacing a current sign-in is a second step: add `--replace`.
 - **`dalan worker run NAME -- COMMAND...`** waits for jobs and starts your command for each one, in a new folder with the exact commit of the job. The changes and the command's last words come back to you. The command runs with your own rights, without a sandbox; read [Let Dalan start your agent](docs/worker-run.md) first.
 - **Nothing that did not reach you is deleted.** The runner keeps a job's folder when it holds anything Dalan did not get (a commit on another branch, a stash, ignored files, changes that could not be sent) and says where it is. A job you cancel is the exception.
