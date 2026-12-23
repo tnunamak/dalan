@@ -79,7 +79,7 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, lenderNames, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -1257,6 +1257,7 @@ async function main() {
       }
       if(localWorkers) {
         const policy=loadOwnerWorkers(localWorkers);
+        policy.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
         // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
         const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
         const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;

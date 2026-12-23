@@ -679,15 +679,15 @@ function writeWorkersWithBackup(file,raw) {
     syncAndRenameWorkerPolicy(temp,file);
   } finally { fs.rmSync(temp,{force:true}); }
 }
-// Add `name` with the entry `dalan service install --worker` writes (no repository is granted). Returns false
-// when the name already exists. The audit line has equal before/after grants and source 'worker-add'.
-export function addWorker(file,name) {
+// Add `name` with the entry `dalan service install --worker` writes (no repository is granted), and `settings` that narrow
+// it. Returns false when the name already exists. The audit line has equal before/after grants and source 'worker-add'.
+export function addWorker(file,name,settings={}) {
   if(!validWorkerName(name)) fail('invalid worker name');
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
     if(profile.workers.has(name)) return false;
-    raw.workers[name]={repos:[],...NEW_WORKER};
+    raw.workers[name]={repos:[],...NEW_WORKER,...settings};
     parseOwnerWorkers(raw);
     writeWorkersWithBackup(file,raw);
     const empty={mode:'exact',repos:[]};
@@ -887,10 +887,22 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
   } finally {if(fd!==undefined)fs.closeSync(fd);}
 }
 // Profile mode needs a named target. A one-worker profile defaults to that worker; otherwise the caller must choose.
+// The names that clicks in an app made for lenders (app-approval.mjs), from the sign-in database in `authDir`. Empty in a home
+// that never had a line to an app.
+export function lenderNames(authDir) {
+  let db;
+  try {
+    db=new DatabaseSync(path.join(authDir,'as.sqlite'),{readOnly:true});
+    return new Set(db.prepare('SELECT worker FROM app_workers').all().map(row=>row.worker));
+  } catch { return new Set(); }
+  finally { try { db?.close(); } catch {} }
+}
+// The workers a job that names none can go to: not one made for a lender (`lenders` of the profile).
+export const ownWorkers=profile=>[...profile.workers.keys()].filter(name=>!profile.lenders?.has(name));
 export function submitTarget(profile,requested,command='submit') {
   if(requested!==undefined) return assertTarget(profile,requested);
   if(profile.legacy===true) return undefined;
-  const names=[...profile.workers.keys()];
+  const names=ownWorkers(profile);
   if(names.length===1) return names[0];
   throw new Error(`${command} needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
 }
