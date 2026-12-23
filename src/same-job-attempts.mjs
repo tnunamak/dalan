@@ -248,7 +248,8 @@ export function assertReportAuthority(store,id,claimId) {
   } catch(error) {
     if(error.code!=='stale_attempt_authority') throw error;
     throw Object.assign(new Error(JSON.stringify({error:'stale_attempt_authority',
-      message:`Request ${id}: this report does not come from the current grant of attempt ${cur.number} (its epoch ended, expired or was replaced). It was not stored. Claim the job again to continue. This affects only ${id}.`,
+      message:`Request ${id}: this report does not come from the current grant of attempt ${cur.number} (its epoch ended, expired or was replaced). It was not stored. ${
+        held.ledger.attempts.slice(0,-1).some(a=>a.grant?.claim===claimId)?'The job has passed to another worker, so nothing more is needed from you for it.':'Claim the job again to continue.'} This affects only ${id}.`,
       request_id:id,attempt:cur.number})),{code:'stale_attempt_authority'});
   }
 }
@@ -518,16 +519,23 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   return null;
 }
 
+// Why nothing shows that this run stopped, or cannot have acted outside Dalan: in words, with the line to add where one
+// frees it. Null when neither stands in the way.
+function heldBecause(store,claim) {
+  const worker=claim.worker, profile=profileOf(store);
+  if(!profile.legacy&&!profile.workers.has(worker)) return `${worker} is no longer in workers.json`;
+  const why=String(store.fenceRefusal(claim)??'');
+  if(!why&&!store.outsideEffectTools(claim).length&&!store.exposureMark(claim)) return null;
+  if(why==='worker_unmediated_effects_undeclared') return `workers.json does not say whether ${worker} can act outside Dalan. To let Dalan pass such a job on, add "unmediated_effects": true inside "workers" -> "${worker}" and restart Dalan (false only if it has no access of its own)`;
+  if(why.startsWith('worker_push')) return `${worker} was told it may push, so its run may still do that`;
+  return `${worker} was lent a tool that acts outside Dalan, so its run may still use it`;
+}
+
 // The expired run keeps the job, because nothing shows that it stopped. No worker will say so, so the bridge does, when
 // the hold is made: why, and what frees it.
 export function afterHold(store,old,capped) {
   if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return;
-  const worker=old.worker, why=String(store.fenceRefusal(old)??'');
-  const listed=profileOf(store).legacy||profileOf(store).workers.has(worker);
-  const because=!listed?`${worker} is no longer in workers.json`
-    :why==='worker_unmediated_effects_undeclared'?`workers.json does not say whether ${worker} can act outside Dalan. To let Dalan pass such a job on, add "unmediated_effects": true inside "workers" -> "${worker}" and restart Dalan (false only if it has no access of its own)`
-    :why.startsWith('worker_push')?`${worker} was told it may push, so its run may still do that`
-    :`${worker} was lent a tool that acts outside Dalan, so its run may still use it`;
+  const worker=old.worker, because=heldBecause(store,old)??`${worker} may still be running`;
   tellOnce(store,old,'held',`${worker} ${capped?'did not finish this job within its time limit':'went quiet on this job'}, and Dalan cannot tell that its run stopped: ${because}. The job stays with ${worker}.`);
 }
 
@@ -546,7 +554,12 @@ export function afterExpiry(store,old) {
 function noOther(store,claim) {
   const ledger=readRow(store.db,claim.request_id)?.ledger, a=assignmentRow(store.db,claim.request_id), payload=JSON.parse(a.payload);
   const said=', and no other worker can take it';
-  if(ledger) return ledger.handOver===true?said:'';
+  if(ledger) {
+    if(ledger.handOver!==true) return '';
+    // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
+    const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
+    return because?`, and Dalan cannot pass it on: ${because}`:said;
+  }
   return [...store.workers.workers.keys()].some(name=>name!==claim.worker&&allowedNow(store,name,payload,claimContext(a)))?'':said;
 }
 

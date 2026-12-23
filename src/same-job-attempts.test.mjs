@@ -285,6 +285,19 @@ test('a job that named no worker and was never taken passes to an allowed worker
   assert.equal(f.told('job_named_untaken').length,1);
 });
 
+test('when another worker is allowed but cannot be given the job, the sender hears what is in the way, not that there is none',t=>{
+  const cannot={end_kind:'tool_unavailable',detail:'workspace_unavailable'};
+  const f=bridge(t,{worker:{lark:{unmediated_effects:undefined},muse:{unmediated_effects:undefined}}});
+  f.submit('job_undeclared'); f.release('lark',f.claim('lark','job_undeclared'),'my helper did not start',cannot);
+  assert.match(f.told('job_undeclared')[0],/and Dalan cannot pass it on: workers\.json does not say whether lark can act outside Dalan\. .*add "unmediated_effects": true inside "workers" -> "lark"/);
+  assert.doesNotMatch(f.told('job_undeclared')[0],/no other worker/);
+});
+test('a worker whose job has passed on is not told to claim it again',t=>{
+  const f=bridge(t);
+  f.submit('job_gone'); const old=f.claim('lark','job_gone'); f.quiet();
+  assert.throws(()=>f.finish('lark',old,'completed','done'),e=>/passed to another worker, so nothing more is needed/.test(e.message)&&!/Claim the job again/.test(e.message));
+});
+
 test('T7: the hand-back cap moves a job once, and the next worker cap ends it with a report that says what to do',t=>{
   const f=bridge(t);
   f.submit('job_back');
