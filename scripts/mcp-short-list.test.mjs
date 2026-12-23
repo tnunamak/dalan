@@ -59,9 +59,10 @@ test('the short list is eleven tools under 10,000 bytes, with one way to send, f
     const { instructions } = replies.get(1).result;
     assert.match(instructions, /dalan_submit, then dalan_wait, then dalan_result/);
     assert.doesNotMatch(instructions, /dalan_work_|dalan_delegate/);
+    assert.ok(instructions.includes("A verdict is your user's: ask them first; do not run dalan decide, accept or reject for them."), client);
     const submit = tools[0].inputSchema;
     assert.deepEqual(submit.required, ['brief']);
-    assert.deepEqual(Object.keys(submit.properties), ['brief', 'repo', 'base', 'execution_scope', 'publication', 'base_ref', 'worker', 'follows', 'after', 'consumer', 'tools', 'request_id']);
+    assert.deepEqual(Object.keys(submit.properties), ['brief', 'repo', 'base', 'execution_scope', 'publication', 'base_ref', 'execution', 'worker', 'follows', 'after', 'consumer', 'tools', 'request_id']);
     assert.equal(tools.at(-1).annotations.destructiveHint, true);
   }
 });
@@ -323,7 +324,48 @@ test('setup leaves the full list where the packaged @dalan agent is installed', 
     assert.equal(run.status, 0, run.stderr);
     assert.doesNotMatch(run.stdout, /DALAN_TOOLS/, row.id);
     assert.match(run.stderr, /needs the full list/, row.id);
+
+    // An entry that already asks for the short list is not up to date beside the agent file, and each way out works.
+    const config = row.config.file({ env: at, platform: process.platform });
+    const holder = doc => row.config.key.reduce((part, key) => part[key], doc).dalan;
+    const read = () => holder(JSON.parse(fs.readFileSync(config, 'utf8')));
+    const write = (...more) => spawnSync(process.execPath, [bin, 'setup', '--client', row.id, '--write', ...more], { env: at, encoding: 'utf8', timeout: 20_000 });
+    fs.rmSync(file);
+    assert.equal(write().status, 0, row.id);
+    fs.writeFileSync(file, 'agent');
+    const kept = write();
+    assert.equal(kept.status, 0, kept.stderr);
+    assert.doesNotMatch(kept.stdout, /Already up to date/, row.id);
+    assert.match(kept.stdout, /sets DALAN_TOOLS to short.*Remove DALAN_TOOLS from the entry, or run this command again with --replace-existing\./s, row.id);
+    const short = fs.readFileSync(config, 'utf8');
+    assert.equal(write('--replace-existing').status, 0, row.id);
+    assert.equal((read().env ?? read().environment)?.DALAN_TOOLS, undefined, row.id);
+    const removed = JSON.parse(short);
+    delete (holder(removed).env ?? holder(removed).environment).DALAN_TOOLS;
+    fs.writeFileSync(config, JSON.stringify(removed));
+    assert.match(write().stdout, /Already up to date/, row.id);
+
+    // A conflict does not promise the short list there.
+    fs.writeFileSync(config, JSON.stringify(row.config.key.reduceRight((inner, key) => ({ [key]: inner }), { dalan: { command: 'other' } })));
+    assert.doesNotMatch(write().stderr, /asks for the short tool list/, row.id);
+
+    // An entry in the old place is said to have moved.
+    if (row.config.staleKey) {
+      fs.writeFileSync(config, JSON.stringify(row.config.staleKey.reduceRight((inner, key) => ({ [key]: inner }), { dalan: holder(removed) })));
+      assert.match(write().stdout, /Moved your dalan entry, as it was, to its new place in/, row.id);
+    }
   }
+});
+
+test('the names the short list points to are ones it can reach', async () => {
+  const handle = shortListHandler(handleFrame);
+  const submit = (await handle(request(1, 'tools/list'))).result.tools[0].inputSchema.properties;
+  const pointed = /See (dalan_more), tool (dalan_tools)\./.exec(submit.tools.description);
+  assert.ok(pointed, submit.tools.description);
+  const reached = await handle(request(2, 'tools/call', { name: pointed[1], arguments: { tool: pointed[2] } }));
+  assert.equal(reached.result.structuredContent.name, 'dalan_tools');
+  // A reply's advice asks for execution host; the flat form takes it.
+  assert.deepEqual(submit.execution.enum, ['host']);
 });
 
 test('a second setup over an old entry writes nothing and reports no conflict', () => {

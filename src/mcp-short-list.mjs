@@ -11,24 +11,25 @@ export const toolsSettingWarning = env => (['short', 'full', '', undefined].incl
 export const SHORT_LIST = Object.freeze(['dalan_submit', 'dalan_wait', 'dalan_result', 'dalan_questions',
   'dalan_answer', 'dalan_inbox', 'dalan_jobs', 'dalan_cancel', 'dalan_publish', 'dalan_status', 'dalan_more']);
 
-export const SHORT_INSTRUCTIONS = 'Local requester tools for a Dalan bridge. To give a job to a worker, call dalan_submit, then dalan_wait, then dalan_result. On a waiting question call dalan_questions, dalan_answer, then dalan_wait again. At the start of a session, call dalan_inbox once: it lists finished results you have not read, including jobs from earlier sessions; tell the user about them. dalan_more reaches the other Dalan tools.';
+export const SHORT_INSTRUCTIONS = 'Local requester tools for a Dalan bridge. To give a job to a worker, call dalan_submit, then dalan_wait, then dalan_result. On a waiting question call dalan_questions, dalan_answer, then dalan_wait again. At the start of a session, call dalan_inbox once: it lists finished results you have not read, including jobs from earlier sessions; tell the user about them. A verdict is your user\'s: ask them first; do not run dalan decide, accept or reject for them. dalan_more reaches the other Dalan tools.';
 
 // One flat form. Each name is a top-level argument that the full dalan_submit accepts; the server checks the values.
 const text = description => ({ type: 'string', description });
 const submitForm = {
   description: 'Give one job to a Dalan worker. With repo and brief it is a reading job (a report, no patch); if files must change, set execution_scope to implementation. Returns the request_id for dalan_wait. A refusal gives the reasons: change the job and send again.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
-    brief: text('The job, in plain words, used exactly as written.'),
+    brief: text('The job, used exactly as written.'),
     repo: text('GitHub owner/repo, if the job is about one.'),
     base: text('Commit SHA, branch or #N to start at; needs repo. Left out: the default branch; the send stops with choices if your checkout has changes or commits it lacks. "working-tree" (read-only) sends your tracked changes and unpushed commits; use it only when your user asked for that work to be sent. Not where the repo has its own Git filter.'),
     execution_scope: { type: 'string', enum: ['read-only', 'implementation'], description: 'Left out: read-only.' },
     publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'Set draft, with base_ref, when the user asks for a pull request; dalan_publish opens it later. Left out: nothing is published.' },
     base_ref: text('The target branch of the pull request, such as main. Needs repo.'),
+    execution: { type: 'string', enum: ['host'], description: 'Only when asked.' },
     worker: text('Leave out unless the job needs one certain worker.'),
-    follows: text('The request_id of a finished job that this one continues.'),
-    after: text('The request_id of a job that must end before this one is sent.'),
-    consumer: text('Who takes the result in. Leave out for your session; else a real name (t3 thread, steward, owner-digest or session id), no placeholder.'),
-    tools: { type: 'array', items: { type: 'string' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. See dalan_tools.' },
+    follows: text('request_id of a finished job this one continues.'),
+    after: text('request_id of a job that must end before this one is sent.'),
+    consumer: text('Who takes the result in. Leave out for your session; else a real name (t3 thread, steward, owner-digest, session id).'),
+    tools: { type: 'array', items: { type: 'string' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. See dalan_more, tool dalan_tools.' },
     request_id: text('Leave out. To resend the same job, repeat your first ID.'),
   } },
 };
@@ -37,10 +38,10 @@ const MORE_TOOL = Object.freeze({
   name: 'dalan_more', title: 'Other Dalan tools',
   description: 'Message a running worker, add a note to a job, read a file a job returned. No arguments: the names. tool: how to use it. tool and arguments ({} if none): run it. It never sends, cancels, publishes or removes a job, or records a verdict.',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
-    tool: text('A name from the list this tool gives.'),
+    tool: text('A name from this tool\'s list.'),
     arguments: { type: 'object', description: 'The arguments of that tool.' },
   } },
-  annotations: { title: 'Other Dalan tools', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 });
 
 // dalan_more runs these and no other, so a tool added to the full list stays shut until it is named here. A person who
@@ -54,7 +55,7 @@ export const MORE_RUNS = Object.freeze(['dalan_forecast', 'dalan_tell', 'dalan_n
 // `listed` ones are shown by dalan_more; the rest are not, because a model that sees them tries them first.
 const askUser = command => `Ask your user to run: ${command}; do not run it for them.`;
 const VERDICT = 'A verdict on a result is recorded as your user\'s';
-const CORRECT = 'Run: dalan submit --revises REQUEST_ID --brief TEXT (for a job that changed files, add --repo OWNER/REPO --change, or the new job has no repository and brings no patch; if the first job did not start from the default branch, also add --base BRANCH-OR-COMMIT, or the new job starts from the default branch without saying so: dalan get REQUEST_ID --peek shows base_ref and base_sha of the first)';
+const CORRECT = 'Run: dalan submit --revises REQUEST_ID --brief TEXT (if the job had a repository, add --repo OWNER/REPO --base BASE_SHA, the base_sha that dalan get REQUEST_ID --peek shows, and --change if it changed files; without them the new job has no repository, or another start). A job that returned a patch cannot be corrected this way: call dalan_submit with follows, repo and base. A correction cannot become a pull request.';
 const REFUSED = new Map([
   ['dalan_accept', { listed: true, why: VERDICT, next: askUser('dalan accept REQUEST_ID (or: dalan reject REQUEST_ID)') }],
   ['dalan_untell', { listed: true, why: 'It removes a message', next: 'Run: dalan untell MESSAGE_ID' }],
