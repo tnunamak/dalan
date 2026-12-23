@@ -13,7 +13,7 @@ dalan worker run NAME -- claude -p --permission-mode acceptEdits
 dalan worker run NAME -- opencode run --standalone --auto
 ```
 
-OpenCode 1.x does not know `--standalone`; leave it out there. `dalan try --local` prints the line that fits the OpenCode it finds. On OpenCode 2 keep it: without it the work runs in OpenCode's background program, which the runner cannot stop.
+**Do not start OpenCode 1.x this way with Dalan 0.9.111.** It works in the folder where you started the runner, not in the job's folder, and can change your files there. `opencode --version` shows which one you have. `dalan try --local` still prints a line for it; do not use that line. On OpenCode 2 keep `--standalone`: without it the work runs in OpenCode's background program, which the runner cannot stop.
 
 Read this before you start it: **the command runs with your own rights, without a sandbox.** The text of a job can come from outside, for example from a GitHub issue that your agent read. `opencode run --auto` approves every tool call that your OpenCode settings do not deny.
 
