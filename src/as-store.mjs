@@ -49,6 +49,8 @@ export class AsStore {
     this.verifyPrivateDelivery=verifyPrivateDelivery;
     this.admission = new AsyncLocalStorage();
     this.refreshExchange = new AsyncLocalStorage();
+    // Set only for a Dalan that has a line to an app (app-approval.mjs): the client record of a lender, made from its approval.
+    this.appClient = null;
     // Create the file with mode 0600 before SQLite sees it; WAL and shared-memory files copy the mode of the main file.
     fs.closeSync(fs.openSync(file, 'a', 0o600));
     fs.chmodSync(file, 0o600);
@@ -105,6 +107,7 @@ export class AsStore {
         else self.upsert(this.model, id, payload, expiresIn);
       }
       async find(id) {
+        if (this.model === 'Client') { const made = self.appClient?.(id); if (made) return made; }
         const result = await self.find(this.model, id);
         if (this.model === 'AuthorizationCode' && result?.consumed) self.consume(this.model, id);
         const exchange = self.refreshExchange.getStore();
@@ -306,9 +309,14 @@ export class AsStore {
     }
     const expires = typeof expiresIn === 'number' ? now + expiresIn * 1000 : null; // the exact recorded expiry, no grace: a record is dead at expires_at
     const grantId = GRANTABLE.includes(model) || model === 'Grant' ? payload.grantId ?? null : null;
-    this.db.prepare(`INSERT INTO oidc(model,id,payload,grant_id,uid,user_code,consumed,created_at,expires_at) VALUES(?,?,?,?,?,?,NULL,?,?)
-      ON CONFLICT(model,id) DO UPDATE SET payload=excluded.payload,grant_id=excluded.grant_id,uid=excluded.uid,user_code=excluded.user_code,expires_at=excluded.expires_at`)
+    // A used client statement is remembered until it ends, and only the first use may write it (oidc-provider asks for an atomic
+    // insert-if-absent here: its own look-then-save lets two requests at once both pass).
+    const once = model === 'ReplayDetection';
+    const written = this.db.prepare(`INSERT INTO oidc(model,id,payload,grant_id,uid,user_code,consumed,created_at,expires_at) VALUES(?,?,?,?,?,?,NULL,?,?)
+      ON CONFLICT(model,id) DO UPDATE SET payload=excluded.payload,grant_id=excluded.grant_id,uid=excluded.uid,user_code=excluded.user_code,expires_at=excluded.expires_at
+      ${once ? 'WHERE oidc.expires_at<=excluded.created_at' : ''}`)
       .run(model, this.#id(model, id), this.#seal(JSON.stringify(payload), `oidc:${model}:${this.#id(model, id)}`), grantId, this.#lookup('uid', payload.uid), this.#lookup('user_code', payload.userCode), now, expires);
+    if (once && written.changes !== 1) throw new errors.InvalidClientAuth('client assertion tokens must only be used once');
   }
   #row(row) {
     if (!row || (row.expires_at !== null && row.expires_at <= this.now())) return undefined;
@@ -339,8 +347,9 @@ export class AsStore {
     if (connection) this.#bumpGeneration(connection.worker); // a code issued before this revocation is stale
   }
   // The one revocation path: tokens, codes and the Grant record go, and the connection row is marked. Idempotent.
-  revokeGrant(grantId, reason) {
-    this.tx(() => this.#revokeGrantRows(grantId, reason));
+  // `also` runs in the same transaction.
+  revokeGrant(grantId, reason, also = () => {}) {
+    this.tx(() => { this.#revokeGrantRows(grantId, reason); also(); });
     this.onGrantRevoked(grantId, reason);
   }
   addStaticClient(clientId, metadata) {
@@ -586,6 +595,13 @@ export class AsStore {
     });
     if(outcome.privateRefusal)throw outcome.privateRefusal;
     return outcome;
+  }
+  // A connection that no browser asked for (app-approval.mjs). The caller holds the transaction and has ended the worker's last one.
+  insertConnection({ worker, grantId, clientId, redirectUri, resource, scopes }) {
+    const connectionId = randomUUID();
+    this.db.prepare('INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at) VALUES(?,?,?,?,?,?,?,?)')
+      .run(connectionId, worker, grantId, clientId, redirectUri, this.#seal(resource, `connections:${connectionId}`), scopes, this.now());
+    return connectionId;
   }
   // The browser completes an approved pairing exactly once.
   finishPairing(uid) {
