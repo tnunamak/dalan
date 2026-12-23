@@ -39,7 +39,7 @@ A job is `blocked` when its command stopped with an error after 30 s or more, re
 
 ## When the job passes to another worker
 
-A job that you sent without naming a worker can pass to another worker that you had allowed for its repository when you sent it. That happens after 30 minutes without a sign of work (the computer sleeps, the runner was killed or stopped, or the command ended at once with an error and you did not start the runner again), or when the runner cannot give its command a text that long. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. Whoever sent the job reads one sentence, such as `w1 went quiet, so Dalan gave the job to w2.`
+A job that you sent without naming a worker can pass to another worker that you had allowed for its repository when you sent it. That happens after 30 minutes without a sign of work (the computer sleeps, the runner was killed or stopped, or the command ended at once with an error and you did not start the runner again), when the runner cannot give its command a text that long, or when repository tools are off for its worker and the job changes code. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. Whoever sent the job reads one sentence, such as `w1 went quiet, so Dalan gave the job to w2.`
 
 A runner that comes back after that stops its command, says `Dalan took this job back`, keeps the folder if anything in it did not arrive, and waits for the next job. Nothing that it does late changes the job.
 

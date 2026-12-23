@@ -133,6 +133,36 @@ test('without repository tools the runner says so, does not start the command fo
   assert.doesNotMatch(JSON.stringify(report), new RegExp(`DALAN_HOME|${w.home}`));
 });
 
+test('a change job that a worker without repository tools cannot take passes to an allowed worker that has them', async t => {
+  const w = await build({}, {}, { second: { workspaceAllowed: true } }), file = path.join(defaultPath(w.home, '.config/dot-bridge'), 'workers.json');
+  await w.cli('worker', 'allow', 'w2', 'ex/repo');
+  const profile = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete profile.workers.w1.workspaceAllowed;
+  fs.writeFileSync(file, JSON.stringify(profile), { mode: 0o600 });
+  // Sent before any runner listens, so Dalan takes the first allowed worker.
+  const id = await w.send(t, 'edit', undefined, null);
+  assert.equal((await w.job(id)).target_worker, 'w1');
+  // A job that passes on waits for a worker that has called, so w2 listens first.
+  const second = runner(t, w, { worker: 'w2' });
+  await second.says(/Waiting for jobs/);
+  const first = runner(t, w);
+  await first.says(/blocked: repository tools are off for "w1"[^\n]*\n {2}Dalan gave the job to another worker\.\n/);
+  await second.says(/done: 1 file changed/);
+  const job = await w.job(id);
+  assert.equal(job.target_worker, 'w2');
+  assert.equal(job.moved_notice, 'w1 said it cannot do it, so Dalan gave the job to w2.');
+  assert.equal(job.report.outcome, 'completed');
+  assert.match(job.runs[0].words, /repository tools are off for "w1"/);
+  assert.doesNotMatch(first.out(), /^I added a line\.$|Stopped:/m);
+
+  // A job that names its worker stays there, and its sender reads why.
+  const named = await w.send(t, 'edit');
+  await first.says(/(blocked: repository tools are off[\s\S]*){2}/);
+  const kept = await w.job(named);
+  assert.deepEqual([kept.status, kept.target_worker, kept.moved_notice], ['finished', 'w1', undefined]);
+  assert.match(kept.report.summary, /Turn them on: dalan service workspace on$/);
+});
+
 test('on a legacy profile the runner does not ask for a setting of the worker', async t => {
   const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot' });
   await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' }, 'dot');

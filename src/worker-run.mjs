@@ -412,7 +412,11 @@ export async function runWorker(options, deps = {}) {
         if (refusedForTools) throw fault('needs_decision', `repository tools are off for "${name}", so Dalan could not take a change back. The command was not started. Turn them on: dalan service workspace on`);
         start = await prepareFolder(assignment, folder, commandEnv(yours, secrets()));
       }
-      catch (error) { cause = blocked(error.blocked ?? 'needs_decision', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`); }
+      catch (error) {
+        cause = blocked(error.blocked ?? 'needs_decision', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`);
+        // Nothing ran and nobody decided anything: this worker cannot do the job, and another allowed one may.
+        if (refusedForTools) Object.assign(cause, blocked('other', error.message), { failure_type: 'adapter_error' });
+      }
       if (stop.aborted) { await stopping(); return; }
       const stdout = capture(), stderr = capture(), began = Date.now();
       if (!cause) {
@@ -543,6 +547,7 @@ export async function runWorker(options, deps = {}) {
       if (cause) {
         const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
         report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : why}`);
+        if (reply.moved) say('  Dalan gave the job to another worker.');
       }
       else report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
       // A job that was refused before the command started says nothing about the command.
