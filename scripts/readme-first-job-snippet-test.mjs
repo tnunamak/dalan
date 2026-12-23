@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
 const heading = '## Give your connected agent a job';
@@ -24,14 +25,17 @@ function runSnippet(shell) {
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin);
     const stub = path.join(bin, 'dalan');
-    // NUL separators retain argument boundaries, including the brief's spaces.
-    fs.writeFileSync(stub, `#!/bin/sh\nfor a in "$@"; do printf '%s\\0' "$a"; done > '${path.join(dir, 'argv.bin')}'\n`, { mode: 0o755 });
+    // NUL separators retain argument boundaries, including the brief's spaces. Each call appends its argument count and then
+    // its arguments, so a second submission is seen.
+    fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s\\0' "$#" "$@" >> '${path.join(dir, 'argv.bin')}'\n`, { mode: 0o755 });
     const result = spawnSync(shell, ['-s'], {
-      input: block, encoding: 'utf8', cwd: dir,
+      input: block, encoding: 'utf8', cwd: dir, timeout: 20_000, killSignal: 'SIGKILL',
       env: { PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin`, HOME: dir },
     });
-    const argv = fs.existsSync(path.join(dir, 'argv.bin')) ? fs.readFileSync(path.join(dir, 'argv.bin'), 'utf8').split('\0').slice(0, -1) : null;
-    return { result, argv };
+    const words = fs.existsSync(path.join(dir, 'argv.bin')) ? fs.readFileSync(path.join(dir, 'argv.bin'), 'utf8').split('\0').slice(0, -1) : [];
+    const calls = [];
+    while (words.length) calls.push(words.splice(0, Number(words.shift())));
+    return { result, calls };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -43,8 +47,111 @@ test('the README first-job section has one explicit submission command', () => {
 
 for (const shell of ['bash', 'zsh']) {
   test(`${shell}: the published first-job command preserves the CLI arguments`, { skip: !hasShell(shell) && `${shell} not installed` }, () => {
-    const { result, argv } = runSnippet(shell);
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(argv, ['submit', '--worker', 'assistant', '--execution', 'none', '--consumer', 'owner-digest', '--wait', '--brief', brief]);
+    const { result, calls } = runSnippet(shell);
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    assert.deepEqual(calls, [['submit', '--worker', 'assistant', '--execution', 'none', '--consumer', 'owner-digest', '--wait', '--brief', brief]]);
   });
 }
+
+// The pure parts of the release walk (scripts/stranger-walk.mjs), which runs the README's commands on a new machine.
+test('the release walk reads its commands from the README shell blocks only', () => {
+  const commands = readmeCommands('`dalan no`\n\n```sh\n# note\ndalan --version\n  dalan try --local\n```\n\n```text\ndalan other\n```\n');
+  assert.deepEqual(commands, ['dalan --version', 'dalan try --local']);
+  assert.equal(readmeCommand(commands, 'dalan try --local'), 'dalan try --local');
+  assert.throws(() => readmeCommand(commands, 'dalan try --public'), /README\.md no longer has the command: dalan try --public/);
+});
+
+test('the published README still has every command the release walk runs', () => {
+  const commands = readmeCommands(readme);
+  for (const command of ['npm install -g --prefix "$HOME/.local" @tnunamak/dalan', 'export PATH="$HOME/.local/bin:$PATH"', 'dalan --version', 'dalan try --local </dev/null', 'dalan try --local', 'dalan try --public',
+    'dalan service install --worker assistant --local', 'cat ~/.local/share/dalan-service/resource-url', 'dalan connect start --worker assistant', 'dalan connect pending']) readmeCommand(commands, command);
+  for (const start of ['dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief ', 'dalan get REQUEST_ID']) readmeCommandStarting(commands, start);
+});
+
+test('the README still has the commands and the job file of its path to a code change', () => {
+  const commands = readmeCommands(readme);
+  for (const command of ['dalan service workspace on', 'dalan worker allow assistant OWNER/REPO', 'dalan worker list assistant --json',
+    'dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait', 'dalan apply REQUEST_ID --dir PATH', 'dalan worker deny assistant OWNER/REPO']) readmeCommand(commands, command);
+  assert.deepEqual(readmeJson(readme, '"execution_scope": "implementation"').scope_paths, ['README.md']);
+});
+
+test('the release walk\'s scripted worker writes a patch git accepts', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-patch-'));
+  try {
+    for (const text of ['one\ntwo\nthree\nfour\n', '# only line\n']) {
+      fs.writeFileSync(path.join(dir, 'README.md'), text);
+      const applied = spawnSync('git', ['apply', '-'], { cwd: dir, input: firstLinePatch('README.md', text), encoding: 'utf8', env: { PATH: process.env.PATH, GIT_CEILING_DIRECTORIES: path.dirname(dir) } });
+      assert.equal(applied.status, 0, applied.stderr);
+      assert.equal(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), text.replace('\n', ' (edited by the release walk)\n'));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the release walk hides a connector secret in what it prints', () => {
+  const secret = 'ab'.repeat(32);
+  const shown = hideSecrets(`URL https://demo.example.test/${secret}/mcp and https://demo.example.test/short-password/mcp\nalone ${secret}\nhttp://127.0.0.1:8799/<secret>/mcp`);
+  assert.equal(shown, 'URL https://demo.example.test/<secret>/mcp and https://demo.example.test/<secret>/mcp\nalone <secret>\nhttp://127.0.0.1:8799/<secret>/mcp');
+  assert.deepEqual(lastLines(Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n') + '\n\n'), Array.from({ length: 20 }, (_, i) => `line ${i + 10}`));
+});
+
+// A made-up Dalan that shows a made-up pairing code on its terminal, serves the sign-in page with it, and then fails.
+const CODE = 'ZZQX-7Q4K';
+const FAKE = `#!/usr/bin/env node
+const fs = require('node:fs'), http = require('node:http');
+const [command] = process.argv.slice(2);
+if (command === '--version') console.log('9.9.9');
+else if (command === 'status') { console.log('cannot reach the bridge\\nNo worker is configured in this bridge home'); process.exit(1); }
+else {
+  const server = http.createServer((request, response) => {
+    const origin = 'http://127.0.0.1:' + server.address().port, url = request.url;
+    const json = (status, body) => response.writeHead(status).end(JSON.stringify(body));
+    if (url.startsWith('/.well-known/oauth-protected')) json(200, { authorization_servers: [origin + '/as'] });
+    else if (url.startsWith('/.well-known/')) json(200, { registration_endpoint: origin + '/register', authorization_endpoint: origin + '/authorize' });
+    else if (url === '/register') json(201, { client_id: 'made-up' });
+    else if (url.startsWith('/authorize')) response.writeHead(303, { location: '/page' }).end();
+    else {
+      response.end('<b class="code">${CODE}</b>');
+      console.log('code        ${CODE}\\nAPPROVE     dalan connect approve ${CODE.replace('-', '')}');
+      setTimeout(() => process.exit(1), 200);
+    }
+  }).listen(0, '127.0.0.1', () => {
+    const file = process.env.HOME + '/url';
+    fs.writeFileSync(file, 'http://127.0.0.1:' + server.address().port + '/made-up-password/mcp');
+    console.log('MCP URL file: ' + file + '\\nJob req_made-up is queued\\nWaiting for your worker');
+  });
+}
+`;
+
+test('a walk that fails during a sign-in prints neither the pairing code nor the screen', { skip: spawnSync('python3', ['--version']).status !== 0 && 'python3 not installed' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-code-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '9.9.9', bin: { dalan: 'dalan.js' } }));
+    fs.writeFileSync(path.join(dir, 'dalan.js'), FAKE, { mode: 0o755 });
+    const packed = spawnSync('npm', ['pack', '--silent'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(packed.status, 0, packed.stderr);
+    const lines = [];
+    const exit = await main(['--package', path.join(dir, packed.stdout.trim()), '--steps', 'agent'], line => lines.push(line));
+    const shown = lines.join('\n');
+    assert.equal(exit, 1, shown);
+    assert.match(shown, /FAIL agent .*the command ended \(1\) before .*<secret>[\s\S]*\(the sign-in screen is not shown\)/);
+    assert.doesNotMatch(shown, /ZZQX|7Q4K|APPROVE|made-up-password/);
+    assert.equal(hideSecrets(`${CODE} ${CODE.replace('-', '')}`, [CODE]), '<secret> <secret>');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the release walk stops only the units of the service folder it installed', () => {
+  const unit = unitOf('/home/x/.local/share/dalan-service');
+  for (const file of [`${unit}.service`, `${unit}-update.timer`, `${unit}-target.socket`, `org.dalan.${unit}.plist`]) assert.ok(ownsUnit(file, unit), file);
+  for (const file of ['dalan-0000000000.service', `${unit}x.service`, `${unit}-other.service`, 'dalan-one.service']) assert.ok(!ownsUnit(file, unit), file);
+});
+
+test('the release walk refuses an account that has had Dalan', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-account-'));
+  try {
+    assert.deepEqual(dalanTraces(home), []);
+    fs.mkdirSync(path.join(home, '.config/systemd/user'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config/systemd/user/dalan-0123456789.service'), '');
+    fs.mkdirSync(path.join(home, '.local/share/dalan-one'), { recursive: true });
+    assert.deepEqual(dalanTraces(home), ['.local/share/dalan-one', '.config/systemd/user/dalan-0123456789.service']);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});

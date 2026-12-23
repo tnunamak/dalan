@@ -57,7 +57,7 @@ try {
   const done = await h.admin('/delete', { id: f.id }, auth(f));
   assert.equal(done.status, 200, JSON.stringify(done));
   assert.equal(done.body.deleted, true);
-  assert.equal(fs.existsSync(file), process.platform!=='linux', 'physical cleanup requires a qualified root anchor');
+  assert.equal(fs.existsSync(file), !['linux','darwin'].includes(process.platform), 'physical cleanup requires a qualified root anchor');
   assert.equal(row('SELECT count(*) n FROM artifacts WHERE request_id=?', f.id).n, 0);
   const report = row('SELECT summary,result FROM reports WHERE request_id=?', f.id);
   assert.deepEqual([report.summary, report.result], ['', ''], 'the stored result text is gone');
