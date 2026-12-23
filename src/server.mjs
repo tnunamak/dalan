@@ -123,7 +123,7 @@ import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, 
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
-import { admitImplementation, unfinishedLook } from './check-readiness.mjs';
+import { admitImplementation, unfinishedLook, untestedCheckNote } from './check-readiness.mjs';
 import { publicationBar, readMaterializeGrant } from './publication-permission.mjs';
 import { admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
@@ -3812,9 +3812,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // Baseline admission has already validated the none route and sealed the
       // requested repository scope. A positive host observation may improve
       // only that ordinary job, never replace a required disclosure or approval.
-      let untestedBecause=null;
+      let untestedBecause=null,untestedNote=null;
       const chooseImplicitHost=()=>{
-        untestedBecause=null;
+        untestedBecause=null;untestedNote=null;
         if(!order||order.blocking||!['admissible','defer'].includes(order.verdict))return null;
         if(!mayObserveImplicitHost({requested:body.execution,admitted:admittedExecution,
           profileDefault:workers.defaultExecution,assignment:payload,isNew:isNew&&!store.hasAssignment(payload.request_id),
@@ -3832,10 +3832,10 @@ const adminServer=http.createServer(async(req,res)=>{
           const ready=checked?.host_check_observation?.checks?.some(check=>
             check.status==='prerequisites_observed'&&!check.check_id.startsWith('named/')&&
             !hostCheckAuthorization(repo,check.check_id).refusal);
-          if(!ready||!definitions.size){untestedBecause=unfinishedLook({observation:checked?.host_check_observation});return null;}
+          if(!ready||!definitions.size){untestedBecause=unfinishedLook({observation:checked?.host_check_observation});untestedNote=untestedCheckNote(payload);return null;}
           admitWholeRoute(payload,{execution:'host',requirements:store.verificationRequirements(payload,'host',{warn:false})});
           return {checked,definitions};
-        }catch(error){untestedBecause=unfinishedLook({error});return null;}
+        }catch(error){untestedBecause=unfinishedLook({error});untestedNote=untestedCheckNote(payload);return null;}
       };
       const baselineReadiness=order?.check_readiness??null;
       const baselineDefinitions=new Map(preparedCheckDefinitions);
@@ -3860,7 +3860,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
-      const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);};
+      const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
       if(dryRun)warnUntested();
       if(dryRun) {
         // This request is still identified and authorized as an exact retry by

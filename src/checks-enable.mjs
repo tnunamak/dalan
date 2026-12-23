@@ -86,6 +86,8 @@ export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs
     throw refuse('no_default_check', 'Dalan prepares Node dependencies only from package-lock.json or pnpm-lock.yaml; commit one, or pass --argv JSON (and --setup JSON) to name the command');
   const entry = {
     argv: argv ?? base.argv,
+    // The yes to this command is also the yes to running it for every job that changes code, with no --execution on the job.
+    runs_by_default: true,
     ...(setupArgv ? { setup: { argv: setupArgv, inputs: setupInputs } } : {}),
     ...(companion ? { companion } : {}),
     timeout_ms: 1200000, output_bytes: 262144, host_budget: { ...DEFAULT_HOST_BUDGET },
@@ -103,6 +105,7 @@ export function describePlan(plan, files) {
     ...(plan.entry.setup ? [`Setup (runs once per dependency change, with network, on the pinned commit): ${say(plan.entry.setup.argv)}`, `  setup inputs: ${plan.entry.setup.inputs.join(', ') || '(none)'}`] : ['Setup: none']),
     ...(plan.entry.companion ? [`Companion (read-only, verified at the pinned commit before setup): ${plan.entry.companion.repo} via ${plan.entry.companion.path}`, `  approved ${COMPANION_DIGEST_ALGORITHM}: ${plan.entry.companion.digest}`] : []),
     `Check: ${say(plan.entry.argv)}`,
+    `When: every job that changes code in ${plan.repo} runs it on this computer, without being asked`,
     `Limits: ${plan.entry.timeout_ms / 60000} min wall, ${plan.entry.host_budget.memory_bytes / 2 ** 30} GiB memory, ${plan.entry.host_budget.processes} processes, ${plan.entry.host_budget.disk_write_bytes / 2 ** 30} GiB disk writes`,
     ...(plan.note ? [`Note: ${plan.note}`] : []),
     `Will write: ${files.checks} (check entry and verification plan), ${files.allowlist} (allow ${plan.repo} ${plan.check_id})`,
@@ -255,7 +258,7 @@ export function listChecks(files) {
   const pairs = readHostCheckAllowlist(files.allowlist) ?? new Set();
   const rows = [];
   for (const [repo, value] of Object.entries(ownerChecks())) for (const [id, check] of Object.entries(value.checks ?? {}))
-    rows.push({ repo, check_id: id, enabled: pairs.has(`${repo}\0${id}`), command: check.argv?.join(' ') ?? null, setup: check.setup?.argv?.join(' ') ?? null, host_budget: check.host_budget ? true : false });
+    rows.push({ repo, check_id: id, enabled: pairs.has(`${repo}\0${id}`), command: check.argv?.join(' ') ?? null, setup: check.setup?.argv?.join(' ') ?? null, host_budget: check.host_budget ? true : false, ...(id === 'default' ? { runs_by_default: check.runs_by_default === true } : {}) });
   for (const key of pairs) { const [repo, check_id] = key.split('\0'); if (!rows.some(r => r.repo === repo && r.check_id === check_id)) rows.push({ repo, check_id, enabled: true, command: null, setup: null, host_budget: false }); }
   return rows.sort((a, b) => a.repo.localeCompare(b.repo) || a.check_id.localeCompare(b.check_id));
 }

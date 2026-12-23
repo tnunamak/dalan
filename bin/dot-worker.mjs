@@ -2230,7 +2230,7 @@ async function main() {
       if(sub==='list') {
         refuseUnknownOptions('checks list',{flags:['list','--json']});
         const rows=listChecks(files);
-        result=json?{checks:rows}:rows.length?rows.map(r=>`${r.repo}  ${r.check_id}  ${r.enabled?'allowed':'not allowed'}${r.command?`  ${r.command}`:''}${r.setup?`  [setup: ${r.setup}]`:''}`).join('\n'):'no owner checks configured';
+        result=json?{checks:rows}:rows.length?rows.map(r=>`${r.repo}  ${r.check_id}  ${r.enabled?'allowed':'not allowed'}${r.command?`  ${r.command}`:''}${r.setup?`  [setup: ${r.setup}]`:''}${r.enabled&&r.runs_by_default===false?`\n  not run by itself: enabled by an earlier version. To have jobs run it, run dalan checks enable ${r.repo} again (with the same options)`:''}`).join('\n'):'no owner checks configured';
         plainOutput=!json; break;
       }
       if(sub==='disable') {

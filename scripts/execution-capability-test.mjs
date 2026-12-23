@@ -8,12 +8,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { seedPinnedFixtureMirror } from '../src/test-support/pinned-fixture-mirror.mjs';
+import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { parseWorkers } from '../src/workers.mjs';
 import { admitHostExecution, admissionExecution, mayObserveImplicitHost, hostBackend, hostReadiness } from '../src/execution.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import { childOutput, directoryChanges, until } from '../src/test-support/until.mjs';
+import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 // `dalan doctor` words the darwin case for the operator ("unavailable on macOS; ..."); the admission and
@@ -73,9 +76,9 @@ const unavailableHost = process.platform === 'linux' ? /capability_not_available
 
 // ---- server ----
 const makeHome = () => fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-exec-cap-'));
-async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
+async function withServer({ port, workersFile, hideBwrap, hostFixture, hostChecksOn = hostFixture, files, ownerSetup, oauth }, fn) {
   const home = makeHome(), fixture = path.join(home, 'fixture');
-  const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, ...(hostFixture?{DALAN_HOST_CHECKS:'1'}:{}), ...(hideBwrap ? { DOT_BRIDGE_TEST_HIDE_BWRAP: '1' } : {}) };
+  const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, ...(hostChecksOn?{DALAN_HOST_CHECKS:'1'}:{}), ...(hideBwrap ? { DOT_BRIDGE_TEST_HIDE_BWRAP: '1' } : {}), ...(oauth ? { DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work') } : {}) };
   const git = (...args) => { const r = spawnSync('git', ['-C', fixture, ...args], { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   fs.mkdirSync(path.join(home, '.local/share/dot-bridge'),{recursive:true,mode:0o700});
   fs.mkdirSync(fixture, { recursive: true });
@@ -83,6 +86,8 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
   fs.mkdirSync(path.join(fixture, 'src')); fs.writeFileSync(path.join(fixture, 'src/a.js'), 'export const a=1;\n');
   // The default check needs a binary that is not on this host: only a host job may be blocked by it.
   fs.writeFileSync(path.join(fixture, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: ['sh', '-c', 'true'], prerequisites: { binaries: [hostFixture?'bash':'definitely-missing-binary-xyz'] } } } }));
+  for (const [name, text] of Object.entries(files ?? {})) { fs.mkdirSync(path.dirname(path.join(fixture, name)), { recursive: true }); fs.writeFileSync(path.join(fixture, name), text); }
+  if (files) fs.rmSync(path.join(fixture, '.dot-bridge.json'));
   git('add', '-A'); git('commit', '-m', 'base');
   const base = git('rev-parse', 'HEAD');
   const profile=structuredClone(workersFile??{default_execution:'host',workers:{dot:{unmediated_effects:false,connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}]}}});
@@ -94,9 +99,11 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
     fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'test/fixture':{check_read_scope:'repository',checks:{default:{argv:['sh','-c','true'],prerequisites:{binaries:['bash']},host_budget:budget}}}}),{mode:0o600});
     fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'test/fixture',check_id:'default'}]}),{mode:0o600});
   }
+  ownerSetup?.({ home, fixture, env });
+  if (oauth) { fs.writeFileSync(path.join(home, '.config/dot-bridge/oauth.env'), oauth.envFile, { mode: 0o600 }); seedPinnedFixtureMirror(fixture, path.join(home, 'work'), 'dot', 'test/fixture'); }
   const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const serviceExit = new Promise(resolve => service.once('exit', resolve));
-  let ready = false, stderr = ''; service.stdout.on('data', b => { if (String(b).includes('MCP listening')) ready = true; }); service.stderr.on('data', b => stderr += b);
+  let ready = false, stderr = '', stdout = ''; service.stdout.on('data', b => { stdout += b; if (String(b).includes('MCP listening')) ready = true; }); service.stderr.on('data', b => stderr += b);
   try {
     // Up to 30 s for a busy machine; it continues the moment the server listens or ends.
     await until(() => ready || service.exitCode !== null, childOutput(service), { timeoutMs: 30_000, label: 'the fixture server listens' });
@@ -106,8 +113,31 @@ async function withServer({ port, workersFile, hideBwrap, hostFixture }, fn) {
     const row = id => { const d = db(); try { return d.prepare('SELECT execution,required_capabilities,payload FROM assignments WHERE request_id=?').get(id); } finally { d.close(); } };
     const task = (extra = {}) => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Fix the bug in src/a.js', inputs: [{ github_repo: 'test/fixture', base_sha: base }], expected_output: 'A patch', execution_scope: 'implementation', scope_paths: ['src/a.js'], ...extra });
     const submit = (assignment, extra = {}) => admin('/submit', { delivery: 'none', assignment, owner_token: 'exec-cap-owner', ...extra });
-    await fn({ submit, task, row, admin, home });
+    // One tool call as a worker, over the public MCP route.
+    const work = async (name, args) => {
+      const secret = fs.readFileSync(path.join(home, '.config/dot-bridge/env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+      const reply = await (await fetchForPublicHost('dot-bridge.example.test')(`http://127.0.0.1:${portFromListeningBanner(stdout)}/${secret}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', ...(oauth ? { authorization: `Bearer ${oauth.token()}` } : {}) }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json();
+      const text = reply.result?.content?.[0]?.text ?? JSON.stringify(reply.error);
+      assert(!reply.result?.isError && !reply.error, `${name}: ${text}`);
+      return JSON.parse(text);
+    };
+    await fn({ submit, task, row, admin, home, work });
   } finally { if (service.exitCode === null) service.kill('SIGTERM'); await serviceExit; fs.rmSync(home, { recursive: true, force: true }); }
+}
+
+// A local sign-in service, so that a worker can use the tools that need a signed-in connection.
+async function workerOauth() {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwks = http.createServer((req, res) => res.end(JSON.stringify({ keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'exec-cap', use: 'sig' }] })));
+  await new Promise(resolve => jwks.listen(0, '127.0.0.1', resolve));
+  const issuer = `http://127.0.0.1:${jwks.address().port}/realm`, audience = 'https://dot-bridge.example.test';
+  return { issuer, close: () => jwks.close(),
+    envFile: `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`,
+    token: () => {
+      const part = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+      const body = `${part({ alg: 'RS256', kid: 'exec-cap' })}.${part({ iss: issuer, aud: audience, exp: Math.floor(Date.now() / 1000) + 300, sub: 'dot', azp: 'fixture', scope: 'dot-bridge.read dot-bridge.work' })}`;
+      return `${body}.${sign('RSA-SHA256', Buffer.from(body), privateKey).toString('base64url')}`;
+    } };
 }
 
 // The caller's own session must not decide where a fixture job's result goes.
@@ -193,7 +223,8 @@ await withServer({ port: 0, workersFile: { workers: dotWorker, default_execution
 });
 
 // The real ordinary submit route sees owner policy and pinned prerequisites; no check is launched by this test.
-if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/systemd-run','/usr/bin/python3','/sys/fs/cgroup/cgroup.controllers'].every(p=>fs.existsSync(p))) {
+const hostPositive = process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/systemd-run','/usr/bin/python3','/sys/fs/cgroup/cgroup.controllers'].every(p=>fs.existsSync(p));
+if(hostPositive) {
   await withServer({port:0,workersFile:{workers:{dot:{...dotWorker.dot,auto_implementation:true}}},hostFixture:true},async({submit,task,row,home})=>{
     const job=task({scope_paths:['.']});
     const got=await submit(job);
@@ -288,6 +319,52 @@ if(process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/syste
     assert.equal((await submit(job)).body.execution,'host','owner policy change does not rewrite the existing admission');
   });
 }else console.log('SKIP host-default submit positive control: host prerequisites unavailable');
+
+// `dalan checks enable` is all the owner does: the next ordinary job runs the tests (no --execution anywhere).
+if (hostPositive) {
+  const files = { 'package.json': JSON.stringify({ type: 'module', scripts: { test: 'node --test' } }), 'src/a.js': 'export const a=1;\n',
+    'test/a.test.js': "import { test } from 'node:test';\ntest('a', () => {});\n" };
+  const oauth = await workerOauth();
+  const profile = { default_execution: 'none', workers: { dot: { workspaceAllowed: true, connections: [{ issuer: oauth.issuer, subject: 'dot', client_id: 'fixture' }] } } };
+  // The real command, on a clone of the repository the job names.
+  const enable = (...extra) => ({ home, fixture, env }) => {
+    const run = spawnSync(process.execPath, ['bin/dalan.mjs', 'checks', 'enable', 'test/fixture', '--dir', fixture, '--yes', ...extra], { cwd: repo, env, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr + run.stdout);
+  };
+  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, oauth, ownerSetup: enable() }, async ({ submit, task, row, work }) => {
+    // A job that names only some paths cannot run a check that reads all of them; it says so.
+    const narrow = await submit(task());
+    assert.equal(narrow.body.execution, 'none');
+    assert.match(narrow.body.submission_warnings.join('\n'), /untested: scope_paths names only part/);
+    const job = task({ scope_paths: ['.'] }), accepted = await submit(job);
+    assert.equal(accepted.body.execution, 'host', JSON.stringify(accepted.body));
+    const claim = (await work('claim', { request_id: job.request_id, claimant: 'fixture', acquisition_id: 'fixture-1' })).claim_id;
+    const checked = await work('run_check', { request_id: job.request_id, claim_id: claim, check_id: 'default' });
+    assert.equal(checked.status, 'completed', JSON.stringify(checked));
+    assert.equal(checked.exit_code, 0, JSON.stringify(checked));
+    assert.match(checked.output_preview, /pass 1/);
+  });
+  console.log('PASS an enabled check runs for a job that names no execution');
+  // A check with a setup step (Python, Rust and the like) counts too: the owner saw and approved the setup command.
+  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, ownerSetup: enable('--argv', '["sh","-c","true"]', '--setup', '{"argv":["sh","-c","true"],"inputs":["package.json"]}') }, async ({ submit, task }) => {
+    assert.equal((await submit(task({ scope_paths: ['.'] }))).body.execution, 'host');
+  });
+  // A check enabled by an earlier version does not start running by itself; the job says so and names the command.
+  const earlier = ({ home }) => {
+    const config = path.join(home, '.config/dot-bridge'), budget = { cpu_ms: 1000, wall_ms: 5000, memory_bytes: 128 * 1024 ** 2, processes: 16, disk_write_bytes: 1024 ** 2, output_bytes: 4096 };
+    fs.writeFileSync(path.join(config, 'checks.json'), JSON.stringify({ 'test/fixture': { checks: { default: { argv: ['sh', '-c', 'true'], host_budget: budget } }, verification_plan: { id: 'dalan-checks-enable', version: 1, checks: ['default'] } } }), { mode: 0o600 });
+    fs.writeFileSync(path.join(config, 'host-check-allowlist.json'), JSON.stringify({ version: 1, checks: [{ repo: 'test/fixture', check_id: 'default' }] }), { mode: 0o600 });
+  };
+  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, ownerSetup: earlier }, async ({ submit, task, home }) => {
+    const accepted = await submit(task({ scope_paths: ['.'] }));
+    assert.equal(accepted.body.execution, 'none');
+    assert.match(accepted.body.submission_warnings.join('\n'), /untested.*dalan checks enable test\/fixture/s);
+    const listed = spawnSync(process.execPath, ['bin/dalan.mjs', 'checks', 'list'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' });
+    assert.match(listed.stdout, /test\/fixture +default .*not run by itself.*dalan checks enable test\/fixture/s);
+  });
+  console.log('PASS an earlier enabled check is named and does not start running by itself');
+  oauth.close();
+} else console.log('SKIP enabled check runs by default: host prerequisites unavailable');
 
 // worker_attested: a worker's own report is never labelled bridge_verified.
 {

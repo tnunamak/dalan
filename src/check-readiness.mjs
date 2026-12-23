@@ -1,7 +1,8 @@
 import { gitEnv } from './git-env.mjs';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo } from './projects.mjs';
+import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo, ownerCheck } from './projects.mjs';
+import { hostCheckPairAllowed } from './host-check-allowlist.mjs';
 import { hostCheckAuthorization, hostCheckRefusal, narrowScope, ownerWidensBuildReads } from './host-execution-policy.mjs';
 
 // The check sandbox ro-binds the host /usr and puts /usr/bin on PATH, so presence in /usr/bin on the host is the honest signal.
@@ -152,8 +153,10 @@ export function observeHostChecks(assignment, {
       }
       if (!spec) return unknown('check_not_registered');
       if (refuse(assignment, repo, id, spec)) return unknown('host_policy_not_observed');
-      if (spec.readiness_argv || spec.install_argv || spec.first_party_build || spec.setup || spec.companion) return unknown('setup_not_observed');
-      const p = spec.prerequisites;
+      // An owner who enabled the check approved its command and its setup command, so neither needs to be observed first.
+      const enabled = spec.runs_by_default === true;
+      if (spec.readiness_argv || spec.install_argv || spec.first_party_build || !enabled && (spec.setup || spec.companion)) return unknown('setup_not_observed');
+      const p = spec.prerequisites ?? (enabled ? {} : null);
       if (!p) return unknown('prerequisites_not_declared');
       if (named) {
         const file = spec.test_paths?.[0];
@@ -169,7 +172,7 @@ export function observeHostChecks(assignment, {
         facts.push(name !== 'node' ? 'unknown' : versionAtLeast(nodeVersion, need) ? 'present' : 'absent');
       }
       if (facts.includes('absent')) return observation(id, 'prerequisite_absent');
-      if (!facts.length || facts.includes('unknown')) return unknown('prerequisite_not_observed');
+      if (!facts.length && !enabled || facts.includes('unknown')) return unknown('prerequisite_not_observed');
       preparedDefinitions?.set(id,spec);
       return observation(id, 'prerequisites_observed');
     } catch { return unknown('observation_unavailable'); }
@@ -184,6 +187,22 @@ export function unfinishedLook({ observation, error } = {}) {
   if (error) return error.code === 'ETIMEDOUT' || /already in progress|timed out/.test(error.message ?? '') ? 'the repository could not be read in time' : null;
   return observation?.checks?.some(check => !check.check_id.startsWith('named/') &&
     ['prerequisite_not_observed', 'observation_unavailable'].includes(check.reason)) ? 'what the check needs could not be read' : null;
+}
+
+/** Why a code change that named no execution gets no run of the owner's enabled check, as one sentence for the requester. Null when the owner enabled none. */
+export function untestedCheckNote(assignment) {
+  const repo = assignment?.inputs?.[0]?.github_repo;
+  try {
+    if (!hostCheckPairAllowed(repo, 'default')) return null;
+    const spec = ownerCheck(repo, 'default');
+    if (!spec) return null;
+    const refusal = hostCheckRefusal();
+    const why = !spec.runs_by_default ? `the check for ${repo} was enabled before jobs ran checks by themselves. The owner can run \`dalan checks enable ${repo}\` again (with the same options) to turn that on`
+      : refusal ? `host checks do not work on the bridge computer now. The owner can run \`dalan doctor\` there`
+      : narrowScope(assignment) && !ownerWidensBuildReads(assignment) ? "scope_paths names only part of the repository, and a check reads all of it. Use scope_paths [\".\"]"
+      : null;
+    return why && `This job is untested: ${why}. For a tested change, send it under a new request ID, or ask for --execution host.`;
+  } catch { return null; }
 }
 
 function withBlockedObservation(message, assignment, options) {
