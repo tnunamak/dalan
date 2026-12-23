@@ -36,7 +36,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { submitIntent, alreadyOpenNote } from './submit-intent.mjs';
+import { submitIntent, senderIsDone, alreadySentNote } from './submit-intent.mjs';
 import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
@@ -618,7 +618,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
     const { request_id: freshId, ...content } = assignment;
     const intent = await submitIntent({ dir: path.join(defaultPath(serviceHomeFor(), '.local/share/dot-bridge'), 'submit-intents'),
       session: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || PROCESS_SESSION, content: { flags, job: content }, freshId,
-      stateOf: async id => { const { value } = await readJob(id, { peek: true }); return ['finished', 'cancelled'].includes(value?.status) ? 'ended' : 'open_or_unknown'; } });
+      isDone: async id => senderIsDone((await readJob(id, { peek: true })).value) });
     assignment.request_id = intent.id;
     repeated = intent.repeated;
     if (repeated) filled = filled.filter(line => !line.startsWith('request_id:'));
@@ -638,7 +638,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   }
   const { run, value, error } = sent;
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_open: alreadyOpenNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_sent: alreadySentNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
 }

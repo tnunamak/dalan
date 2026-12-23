@@ -2,7 +2,7 @@
 import {applySubmitAttemptFlags} from '../src/assignment-attempt-controls.mjs';
 import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
 import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
-import {submitIntent,alreadyOpenNote} from '../src/submit-intent.mjs';
+import {submitIntent,senderIsDone,alreadySentNote} from '../src/submit-intent.mjs';
 import { ownerQuestionCommands, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} from '../src/submit-controls.mjs';
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
@@ -1063,7 +1063,7 @@ async function main() {
         const {request_id:freshId,...job}=body;
         const intent=await submitIntent({dir:path.join(root,'submit-intents'),session:producerId(),freshId,
           content:{options:[...new Set(submitOptions.controls)].filter(name=>!['--json','--wait'].includes(name)).sort().map(name=>[name,submitOptions.values(name)]),job},
-          stateOf:async earlier=>{ try { return ['finished','cancelled'].includes((await submitBridgeRequest('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})).status)?'ended':'open_or_unknown'; } catch { return 'open_or_unknown'; } }});
+          isDone:async earlier=>{ try { return senderIsDone(await submitBridgeRequest('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})); } catch { return false; } }});
         body.request_id=intent.id;repeated=intent.repeated;
       }
       // How long the sender judges the job to be: used once, to choose a worker. A repeated option is two answers to one question.
@@ -1322,7 +1322,7 @@ async function main() {
         throw error;
       }
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
-      if(repeated&&result?.duplicate===true) { if(json) result={...result,already_open:alreadyOpenNote(id)}; else console.error(`dalan: ${alreadyOpenNote(id)}`); }
+      if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id)}; else console.error(`dalan: ${alreadySentNote(id)}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).

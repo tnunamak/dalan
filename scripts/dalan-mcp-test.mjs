@@ -1174,7 +1174,7 @@ try {
   const found = textOf(await as(mineSession, 'dalan_submit', lost));
   assert.equal(found.request_id, lostId, 'the second send is the same request');
   assert.equal(found.duplicate, true);
-  assert.equal(found.already_open, `This job is already open as ${lostId}; nothing new was sent. To send a second one on purpose, give it its own request_id.`);
+  assert.ok(found.already_sent.startsWith(`You sent this job before: it is ${lostId}, and no second one was made.`), found.already_sent);
   // Two equal sends at the same moment are one request too.
   const twin = { ...lost, brief: 'Twin fixture' };
   const twins = await Promise.all([as(mineSession, 'dalan_submit', twin), as(mineSession, 'dalan_submit', twin)]);
@@ -1191,7 +1191,7 @@ try {
     { env: { ...env, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, timeout: 30_000 }, (error, stdout, stderr) => error ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))));
   const typedFirst = await typed(mineSession, 'Typed fixture'), typedAgain = await typed(mineSession, 'Typed fixture');
   assert.equal(typedAgain.request_id, typedFirst.request_id);
-  assert.match(typedAgain.already_open, /nothing new was sent/);
+  assert.match(typedAgain.already_sent, /no second one was made/);
   // A terminal that names no session keeps its old behavior: nothing says that the two sends belong together.
   assert.notEqual((await typed(null, 'Typed fixture')).request_id, (await typed(null, 'Typed fixture')).request_id);
   assert.equal(rowsOf('Typed fixture').length, 3);
@@ -1200,8 +1200,21 @@ try {
   assert.notEqual((await as(otherSession, 'dalan_cancel', { request_id: lostId, reason: 'Stopped from another session.' })).isError, true);
   assert.equal(textOf(await call('dalan_result', { request_id: lostId })).status, 'cancelled');
   await assert.rejects(workerCall('finish', { request_id: lostId, claim_id: stoppedClaim, outcome: 'completed', summary: 'late', result: 'late' }));
-  assert.notEqual(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, lostId);
+  // The first job is over and known to be. The same words now mean one new job, also when they arrive twice at the same moment.
+  const afterwards = await Promise.all([as(mineSession, 'dalan_submit', lost), as(mineSession, 'dalan_submit', lost)]);
+  const againIds = new Set(afterwards.map(reply => textOf(reply).request_id));
+  assert.equal(againIds.size, 1);
+  assert.ok(!againIds.has(lostId));
   assert.equal(rowsOf(lost.brief).length, 5);
+  // A quick worker: the job is finished before its sender, who never got the first reply, sends it again. Nobody has read the
+  // result, so the sender gets that job. After it was read, the same words are a new job.
+  const [againId] = againIds;
+  const { claim_id: quickClaim } = await claimAsNext(againId);
+  await workerCall('finish', { request_id: againId, claim_id: quickClaim, outcome: 'completed', summary: 'quick', result: 'quick' });
+  assert.equal(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, againId);
+  assert.equal(textOf(await call('dalan_result', { request_id: againId })).status, 'finished');
+  assert.notEqual(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, againId);
+  assert.equal(rowsOf(lost.brief).length, 6);
 
   // The arguments a coding agent really sent on its first try: sentences where the names of the owner's checks belong.
   // The refusal must name that field and the repair, so that the agent's second try works.

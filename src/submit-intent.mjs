@@ -6,27 +6,45 @@ import { createHash, randomUUID } from 'node:crypto';
 // send used, so the second send is the same request and the bridge answers it as a duplicate.
 // One small file per (session, job content) holds that ID. It is written before anything is sent.
 const ID = /^[-\w]{8,128}$/;
+const KEEP_MS = 30 * 86_400_000;
 const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 
-// `content` is everything the sender chose; `freshId` is the ID made up for this send. `stateOf(id)` answers what became of an
-// earlier send: 'ended', or anything else. Only a job that has ended makes room for a new one: an open job, one the bridge
-// never got and one nobody can ask about all keep their ID. Returns the ID to send with, and whether it is an earlier one.
-export async function submitIntent({ dir, session, content, freshId, stateOf }) {
-  if (!session) return { id: freshId, repeated: false };
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = path.join(dir, createHash('sha256').update(JSON.stringify([1, session, canonical(content)])).digest('hex'));
-  const draft = `${file}.${randomUUID()}`;
-  fs.writeFileSync(draft, freshId, { mode: 0o600, flag: 'wx' });
+// Whether the sender is done with a job, so that the same words again mean a new job. A finished result that nobody has read
+// is not done: its sender may never have learned the ID.
+export const senderIsDone = job => job?.status === 'cancelled' || (job?.status === 'finished' && job.use_states?.unread?.value !== true);
+
+// `content` is everything the sender chose; `freshId` is the ID made up for this send. `isDone(id)` answers senderIsDone for an
+// earlier send; false also when nobody can say. Returns the ID to send with, and whether it is an earlier one.
+export async function submitIntent({ dir, session, content, freshId, isDone }) {
+  const fresh = { id: freshId, repeated: false };
+  if (!session) return fresh;
+  let draft;
   try {
-    // A link appears with its content and only once, so of two equal sends at the same moment one takes the other's ID.
-    try { fs.linkSync(draft, file); return { id: freshId, repeated: false }; }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
-    const earlier = fs.readFileSync(file, 'utf8');
-    if (ID.test(earlier) && await stateOf(earlier) !== 'ended') return { id: earlier, repeated: true };
-    fs.renameSync(draft, file);
-    return { id: freshId, repeated: false };
-  } finally { fs.rmSync(draft, { force: true }); }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    forgetOld(dir);
+    draft = path.join(dir, `draft-${randomUUID()}`);
+    fs.writeFileSync(draft, freshId, { mode: 0o600, flag: 'wx' });
+    // Each file is written once and never changed. When its job is done, the next equal send uses the file named after that
+    // job. So equal sends at the same moment always look for the same file, and only one of them can make it.
+    for (let after = '';;) {
+      const file = path.join(dir, createHash('sha256').update(JSON.stringify([2, session, canonical(content), after])).digest('hex'));
+      try { fs.linkSync(draft, file); return fresh; }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+      const earlier = fs.readFileSync(file, { encoding: 'utf8', flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+      if (!ID.test(earlier)) throw new Error('not a saved ID');
+      if (!await isDone(earlier)) return { id: earlier, repeated: true };
+      after = earlier;
+    }
+  } catch { return fresh; } // The note could not be kept or read. Sending the job matters more than recognising a repeat.
+  finally { if (draft) fs.rmSync(draft, { force: true }); }
 }
 
-export const alreadyOpenNote = id => `This job is already open as ${id}; nothing new was sent. To send a second one on purpose, give it its own request_id.`;
+function forgetOld(dir) {
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    try { if (Date.now() - fs.lstatSync(file).mtimeMs > KEEP_MS) fs.rmSync(file, { force: true }); } catch { /* another send removed it */ }
+  }
+}
+
+export const alreadySentNote = id => `You sent this job before: it is ${id}, and no second one was made. To send it once more on purpose, change its text or give it a request_id of its own.`;

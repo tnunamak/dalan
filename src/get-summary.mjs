@@ -115,7 +115,7 @@ export function checkEvidenceLines(verification, receipts, cli = 'dalan') {
 function partialPatch(job) {
   const report = job?.report, artifact = report?.workspace_evidence?.patch_artifact;
   return job?.status === 'finished' && report?.outcome === 'blocked' &&
-    artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 ? artifact : null;
+    !job.superseded_by && job.review !== true && artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 ? artifact : null;
 }
 
 const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
@@ -126,7 +126,7 @@ const hasSuccessfulReport = job => ['completed', 'done'].includes(job?.report?.o
 function completedUnappliedPatch(job) {
   const artifact = job?.report?.workspace_evidence?.patch_artifact;
   return job?.status === 'finished' && hasSuccessfulReport(job) &&
-    artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 &&
+    !job.superseded_by && job.review !== true && artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 &&
     !job.use_states?.landed?.value && !job.use_states?.used?.value && !job.use_states?.stale?.value &&
     !['applied', 'stale', 'rejected'].includes(job.decision?.decision);
 }
