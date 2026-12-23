@@ -1313,21 +1313,26 @@ function readingBridge(t,options={}) {
 }
 const onRepo={inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]};
 
-test('a worker that will not do a job ends it, also when it never read the repository or has a note unread',t=>{
+test('a worker that will not do a job ends it after the usual second look, and going quiet then moves nothing',t=>{
   const f=readingBridge(t);
   const unclear=(id,c)=>f.finish('lark',c,'blocked','reason: other, not this one');
   // The turn-back is armed: a blocked finish for another reason is held until the repository is read.
   f.submit('job_control',onRepo);
   assert.equal(f.finish('lark',f.claim('lark','job_control'),'blocked','reason: tests_not_runnable, no runner').deferred,true);
   f.submit('job_unread',onRepo); const c=f.claim('lark','job_unread');
+  assert.equal(unclear('job_unread',c).deferred,true);
   const done=unclear('job_unread',c);
   assert.equal(done.terminal,true);
   assert.equal(done.next_time,MISSING_TOOL_RELEASE);
   assert.match(f.job('job_unread').report.refusal_notice,/^lark did not do this job: "not this one"\./);
   f.submit('job_note_unread',onRepo); const d=f.claim('lark','job_note_unread');
   f.store.note('job_note_unread','One more thing.');
-  assert.equal(unclear('job_note_unread',d).terminal,true);
-  assert.deepEqual([f.job('job_note_unread').status,f.listed('heron')],['finished',[]]);
+  assert.equal(unclear('job_note_unread',d).deferred,true);
+  f.submit('job_then_quiet',onRepo); assert.equal(unclear('job_then_quiet',f.claim('lark','job_then_quiet')).deferred,true);
+  f.quiet();
+  // The job that said it cannot passes on; the two that gave no clear reason stay.
+  assert.deepEqual([f.job('job_note_unread').target_worker,f.job('job_then_quiet').target_worker,f.listed('heron')],['lark','lark',['job_control']]);
+  assert.match(f.told('job_then_quiet')[0],/lark did not do this job: "not this one"/);
 });
 
 test('a report without a reason code is turned back, and the later messages still carry its words',t=>{
@@ -1661,15 +1666,16 @@ function apply(w,event) {
         send(w,run,SAYS.cannot);
         return;
       }
-      let taken=false;
-      // An ending with no clear reason ends the job from any run but one that waits for an answer, whatever else is unread.
+      let taken=false, turnedBack=false;
+      // An ending with no clear reason ends the job from any run but one that waits for an answer. A live run may first be
+      // turned back once, as for any ending: the job is then still its own, and nobody else's.
       const waiting=store.parkedClaim(id,run.claim);
-      try { const reply=send(w,run,SAYS[form]); taken=reply?.deferred!==true; }
+      try { const reply=send(w,run,SAYS[form]); turnedBack=reply?.deferred===true; taken=!turnedBack; }
       finally {
         if(form==='used') { if(current) m.used={target:run.worker,waiting:!!waiting}; }
         else {
           // In so many words, or once the call was taken or the job ended: nobody gets the job again. Until then, no other worker.
-          const strong=EXPLICIT.has(form)||form==='unclear'&&current&&!waiting||taken||!open(w);
+          const strong=EXPLICIT.has(form)||form==='unclear'&&current&&!waiting&&!turnedBack||taken||!open(w);
           // The sender is told once, by the first that ended the job: any that said no may be the one named.
           m.said={by:run.worker,form:m.said?.strong?m.said.form:form,strong:strong||m.said?.strong===true,
             noes:[...(m.said?.noes??[]),[run.worker,QUOTED[form]]],safety:m.said?.safety===true||strong&&EXPLICIT.has(form)};
@@ -1835,11 +1841,13 @@ const WORLDS={
   'moving switched on later':{later:true,says:FEWER},
   'a stated length one worker cannot take':{minutes:20,longest:{heron:10},says:FEWER},
   'a sender with a thread':{thread:true,says:FEWER},
-  'a repository to read that no run has read':{repository:'read',talk:true,says:['unclear','bare','used','code']},
+  'a repository to read that no run has read':{repository:'read',talk:true,says:['unclear','used','code']},
   'a repository to change':{repository:'change',talk:true,says:['unclear','used','release','cannot']},
 };
-// DALAN_WALK_DEPTH walks deeper than the suite does, with every way of saying no in every world; DALAN_WALK_WORLD walks one
-// of the worlds only.
+// The suite walks 4 events deep and takes about half a minute on a quiet computer. The deep walk is a command of its own,
+// with every way of saying no in every world (minutes for each world at 6):
+//   DALAN_WALK_DEPTH=6 node --import=./src/test-support/fixture-consumer-preload.mjs --test --test-name-pattern='every order of events' src/same-job-attempts.test.mjs
+// DALAN_WALK_WORLD=NAME walks one of the worlds only.
 for(const [label,options] of Object.entries(WORLDS)) if(!process.env.DALAN_WALK_WORLD||label===process.env.DALAN_WALK_WORLD)
   test(`every order of events keeps the hand-over rules: ${label}`,async t=>{
     const depth=Number(process.env.DALAN_WALK_DEPTH)||4;
@@ -1862,8 +1870,8 @@ test('the hand-over rules hold in longer orders that only a deeper walk reaches'
 });
 
 test('the hand-over rules hold with the Store closed and opened again after every step',async t=>{
-  const orders=[[{},'claim quiet bare:0 gone'],[{},'claim quiet used:0 code:0'],[{names:['lark','heron','kite']},'quiet claim gone gone claim'],
-    [{thread:true},'quiet gone claim gone']];
+  // Between them: a move, a second move, an unclear ending, a used-up allowance, a refusal and a sender's wake.
+  const orders=[[{},'claim quiet used:0 code:0'],[{names:['lark','heron','kite'],thread:true},'claim quiet gone claim bare:0 gone']];
   let n=0;
   for(const [options,order] of orders) {
     const file=path.join(tmp,`walk-restart-${n++}.db`);
@@ -1874,6 +1882,8 @@ test('the hand-over rules hold with the Store closed and opened again after ever
       const {m}=w, clock=w.f.clock();
       w.f.store.db.close();
       w=world(t,{...options,file,reopen:true});
+      // What is checked is what a reopened Store reads, not what would survive a power cut: no waiting for the disk.
+      w.f.store.db.exec('PRAGMA synchronous=OFF');
       w.m=m; w.f.setClock(clock);
       assert.deepEqual(await broken(w,before),[],`${order}, after ${event}`);
     }

@@ -163,7 +163,7 @@ try {
           inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}],scope_paths:['src'],...extra},{mode:'none'},null,'owner');
         return reads.claim(id,'worker','subject',10);
       };
-      const blocked=(id,claim)=>reads.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, the clone failed an execution-risk check','no verdict','subject');
+      const blocked=(id,claim)=>reads.finish(id,claim.claim_id,'blocked','reason: other, the clone failed an execution-risk check','no verdict','subject');
       assert.doesNotMatch(reads.guidanceFor('worker',{execution_scope:'read-only',inputs:[{github_repo:'o/r'}]}),/Do not clone/);
       reads.workspaceReads=()=>true;
       assert.match(reads.guidanceFor('worker',{execution_scope:'read-only',inputs:[{github_repo:'o/r'}]}),/read_file; workspace_result shows the change against the base\. Do not clone/);
@@ -183,9 +183,6 @@ try {
       // A scope denial, unclear brief or owner decision is stored at once: reading cannot change it.
       const denied=job('denied-review');
       assert.notEqual(reads.finish('denied-review',denied.claim_id,'blocked','reason: scope_denied, the bundle is outside policy','No source bytes returned.','subject').deferred,true);
-      // So is an ending that does not clearly say the worker cannot: it ends the job as a refusal does.
-      const unclear=job('unclear-review');
-      assert.notEqual(reads.finish('unclear-review',unclear.claim_id,'blocked','reason: other, not this','no verdict','subject').deferred,true);
       // A safety refusal is stored at once: nothing asks that worker to try again.
       for(const [id,outcome,type] of [['refused-review','refused_by_provider'],['guarded-review','blocked','guardian_denied']]) {
         const refused=job(id);

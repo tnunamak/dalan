@@ -286,10 +286,6 @@ class FacadeFinishCutoff extends Error {
 class SealedPatchTurnBack extends Error {
   constructor() { super('sealed patch finished blocked'); }
 }
-// And for unread owner notes on a report that turns out to carry a patch: it is not a refusal, so the notes come first.
-class NotesTurnBack extends Error {
-  constructor(reply) { super('owner notes unread'); this.reply=reply; }
-}
 // Thrown for the same reason: the capture rolls back, then the job passes to another worker instead of ending.
 class FinishMovesJob extends Error {
   constructor(how,summary,result,digest) {
@@ -8940,7 +8936,6 @@ export class Store {
       }
       if(error instanceof DecisionQuestionTurnBack) return this.transaction(()=>this.turnBackDecision(id,claimId,subject,worker,connectionId));
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
-      if(error instanceof NotesTurnBack) return this.transaction(()=>{this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);return error.reply;});
       if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
         const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
         const note=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
@@ -9124,10 +9119,9 @@ export class Store {
     // A safety refusal or a used-up allowance ends the job at once. Asking this worker to finish again could end in silence,
     // and the job would move.
     const refused=sameJobAttempts.safetyRefusal(outcome,failureType)||sameJobAttempts.usedUp(failureType)&&outcome!=='completed';
-    // A blocked ending that does not clearly say the worker cannot ends the job as a refusal does (Amendment 13), so it is not
-    // held back either. With a patch it is an ordinary report, which shows only once the patch is sealed.
+    // A blocked ending that does not clearly say the worker cannot is turned back once like any other: what it says about
+    // passing the job on is already written, so a worker that then goes quiet keeps the job.
     const unclear=outcome==='blocked'&&!this.isProtocolJob(id)&&sameJobAttempts.keepsJob({outcome,summary,failureType})==='unclear';
-    let heldForNotes=null;
     if(!refused&&!this.isProtocolJob(id)) {
       let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
@@ -9142,13 +9136,11 @@ export class Store {
       }
       // Leave the note watermark alone until the authenticated holder reads the job.
       if(unseenNotes.length) {
-        const reply={request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
+        return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
           guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
-        if(!unclear) return reply;
-        if(a.execution_scope==='implementation') heldForNotes=reply;
       }
     }
-    const unread=refused||unclear?null:this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
+    const unread=refused?null:this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
     if(!refused) checkBlockedReportReason(outcome,summary);
     // The caller's earlier validation is advisory. The exact attachment must still bind this fresh finish
@@ -9209,7 +9201,6 @@ export class Store {
       evidence.local_attachment=this.localAttachmentResults.finish({work:id,claim_id:claim.claim_id,epoch:claim.epoch,
         recipient:this.localAttachmentResults.recipientFor({work:id,claim_id:claim.claim_id,epoch:claim.epoch})},envelope);
     }
-    if(heldForNotes&&hasSealedWorkspacePatch(evidence)) throw new NotesTurnBack(heldForNotes);
     // Once per claim, a decision only the owner can make is a question, not a blocked ending. It comes before the patch check so a patch plus a decision is asked about.
     if(!refused&&outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_decision_${claim.claim_id}`)) throw new DecisionQuestionTurnBack();
