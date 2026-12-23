@@ -228,7 +228,7 @@ On job format version 2 every job also carries an `action`: plain text, 1 to `AC
 
 **Passing a job to another worker.** A job does not have to die with the worker that had it. Three `limits.json` settings control this (v3 Amendment 13); older releases ignore them. Restart the bridge after editing them.
 
-- `carry_jobs` (boolean; default `true`) lets a job pass to another allowed worker. `false` keeps every job with its first worker and sends none of the messages below.
+- `carry_jobs` (boolean; default `true`) lets a job pass to another allowed worker. `false` keeps every job with its first worker and sends none of the messages below. It does not bring back every earlier behaviour. With it too: a safety refusal ends the job (see below), also when it came as a release, and is not held back for a second look; a cancelled job of a worker with no `unmediated_effects` value gives its place back when its lease ends; and the bridge still names the `workers.json` edit for such a worker.
 - `claim_silence_ms` (integer milliseconds, 60000 to 86400000, or 0; default 1800000, 30 minutes, while `carry_jobs` is on) is the silence limit for every worker with no `worker_claim_silence_ms` entry. The default applies only to a job another worker could take at that moment: with one worker, or none that can take it, a quiet job waits for its lease as before. A value you set applies to every job. 0 turns it off. With `carry_jobs: false` there is no such limit unless you set one here; a value you set applies in both cases.
 - `handback_cap` (integer 1 to 100; default 5) is how often one worker may release a job back to the queue in one attempt before Dalan acts. A release that saved progress (`checkpoint_partial`) is not counted.
 
