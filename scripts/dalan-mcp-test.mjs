@@ -1230,7 +1230,8 @@ try {
   assert.equal(rowsOf('Typed fixture').length, 3);
   // Only a repository and a text is a reading job, and the reply says so; a job that says what it is gets no such line.
   const reading = { brief: 'Reading note fixture', repo: 'example/fixture', base: fixtureSha, worker: WORKER, execution: 'none' };
-  assert.match(textOf(await as(null, 'dalan_submit', reading)).sent_as, /reading job.*execution_scope "implementation"/);
+  assert.equal(textOf(await as(null, 'dalan_submit', reading)).sent_as,
+    'This is a reading job, so it brings back no patch. If your user wanted a change, send it with execution_scope "implementation".');
   assert.equal(textOf(await as(null, 'dalan_submit', { ...reading, brief: 'Said so fixture', execution_scope: 'read-only' })).sent_as, undefined);
   // As an agent whose client gives no session name sends it: a placeholder for the reader, and no action.
   const bare = async (fields, assignment) => (await as(null, 'dalan_work_offer', { ...fields, assignment: { request_id: `req_${randomUUID()}`,

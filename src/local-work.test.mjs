@@ -28,6 +28,7 @@ function fixture(t) {
   write(shop, '.gitignore', 'secret.local\n');
   const first = commit(shop, 'first');
   git(shop, 'push', '-qu', 'origin', 'main');
+  git(shop, 'remote', 'set-head', 'origin', 'main'); // what a clone records
   return { root, bare, shop, first };
 }
 
@@ -144,7 +145,7 @@ test('programs named by the repository\'s own config do not run', async t => {
   const { root, shop } = fixture(t);
   const ran = path.join(root, 'ran'), program = path.join(root, 'program.sh');
   fs.writeFileSync(program, `#!/bin/sh\necho "$0 $*" >> ${ran}\ncat\n`, { mode: 0o755 });
-  write(shop, '.gitattributes', '*.js filter=own diff=own\n');
+  write(shop, '.gitattributes', '*.js diff=own\nold.js filter=own\n');
   commit(shop, 'attributes');
   git(shop, 'push', '-q');
   for (const [key, value] of [['filter.own.clean', program], ['filter.own.smudge', program], ['filter.own.required', 'true'],
@@ -154,12 +155,13 @@ test('programs named by the repository\'s own config do not run', async t => {
   fs.chmodSync(path.join(shop, 'hooks/post-index-change'), 0o755);
   // Same length, so that git has to look into the file to know that it changed.
   write(shop, 'src/login.js', 'export const login = 7;\n');
+  write(shop, 'old.js', 'new\n');
   const outside = { GIT_DIR: path.join(root, 'nowhere'), GIT_INDEX_FILE: path.join(root, 'index'), GIT_EXTERNAL_DIFF: program };
   Object.assign(process.env, outside);
   t.after(() => { for (const name of Object.keys(outside)) delete process.env[name]; });
   const work = await inspectLocalWork('you/shop', { cwd: shop });
   assert.equal(work.inspected, true);
-  assert.ok(work.changed.includes('src/login.js'));
+  assert.deepEqual([work.changed, work.filtered], [['src/login.js'], ['old.js']]);
   await work.committed();
   const diff = await workingTreeDiff('you/shop', { cwd: shop });
   assert.match(diff.patch, /\+export const login = 7;/);
@@ -203,4 +205,73 @@ test('a folder that cannot be looked at in time, or not at all, says so and is n
   process.env.PATH = root;
   try { assert.equal((await inspectLocalWork('you/shop', { cwd: shop })).reason, 'unreadable', 'no git'); }
   finally { process.env.PATH = pathBefore; }
+});
+
+// A stand-in for git-crypt: the repository's own filter stores the file encrypted and writes it back readable.
+function encrypted(t) {
+  const f = fixture(t), tool = path.join(f.root, 'enc.sh'), back = path.join(f.root, 'dec.sh');
+  fs.writeFileSync(tool, '#!/bin/sh\nprintf "\\0ENC\\0"; base64\n', { mode: 0o755 });
+  fs.writeFileSync(back, '#!/bin/sh\ntail -c +6 | base64 -d\n', { mode: 0o755 });
+  git(f.shop, 'config', 'filter.crypt.clean', tool);
+  git(f.shop, 'config', 'filter.crypt.smudge', back);
+  write(f.shop, '.gitattributes', 'secrets/** filter=crypt\n');
+  write(f.shop, 'secrets/prod.yaml', 'password: fixture-old\n');
+  commit(f.shop, 'encrypted secrets');
+  git(f.shop, 'push', '-q');
+  return f;
+}
+
+test('a file that a filter of the repository rewrites is never sent as it reads here, and is not counted as changed', async t => {
+  const { shop } = encrypted(t);
+  const soon = new Date(Date.now() + 5000);
+  fs.utimesSync(path.join(shop, 'secrets/prod.yaml'), soon, soon);
+  write(shop, 'secrets/new.yaml', 'key: FIXTURE-PLAINTEXT\n');
+  git(shop, 'add', 'secrets/new.yaml');
+  write(shop, 'src/login.js', 'export const login = 9;\n');
+  const work = await inspectLocalWork('you/shop', { cwd: shop });
+  assert.deepEqual([work.changed, work.filtered.sort()], [['src/login.js'], ['secrets/new.yaml', 'secrets/prod.yaml']]);
+  const diff = await workingTreeDiff('you/shop', { cwd: shop });
+  assert.deepEqual(diff.files, ['src/login.js']);
+  assert.doesNotMatch(diff.patch, /FIXTURE-PLAINTEXT|fixture-old|secrets\//);
+  assert.ok(diff.filtered.includes('secrets/new.yaml'));
+});
+
+test('a filter whose name holds "=" does not run either', async t => {
+  const { root, shop } = fixture(t), ran = path.join(root, 'ran');
+  write(shop, '.git/info/attributes', 'src/** filter=a=b\n');
+  git(shop, 'config', 'filter.a=b.clean', `sh -c 'echo RAN >> ${ran}; cat'`);
+  const soon = new Date(Date.now() + 5000);
+  fs.utimesSync(path.join(shop, 'src/login.js'), soon, soon);
+  await inspectLocalWork('you/shop', { cwd: shop });
+  await workingTreeDiff('you/shop', { cwd: shop });
+  assert.equal(fs.existsSync(ran), false, 'the filter of the repository ran');
+});
+
+// git that fails for one question and answers all others.
+async function withFailingGit(t, question, work) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'failing-git-')), real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\ncase " $* " in *" ${question} "*) exit 128;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+  const before = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${before}`;
+  try { return await work(); } finally { process.env.PATH = before; }
+}
+
+test('a question that fails is "unknown", never "none": filters, attributes, remotes and branches', async t => {
+  const { shop } = encrypted(t);
+  write(shop, 'src/login.js', 'export const login = 9;\n');
+  for (const question of ['--show-scope', 'check-attr', 'remote.origin.url', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']) {
+    await withFailingGit(t, question, async () => {
+      for (const look of [inspectLocalWork, workingTreeDiff]) {
+        const work = await look('you/shop', { cwd: shop });
+        assert.deepEqual([work.inspected, work.reason, work.patch], [false, 'unreadable', undefined], question);
+      }
+    });
+  }
+});
+
+test('a default branch that no remote names is not guessed', async t => {
+  const { shop } = fixture(t);
+  git(shop, 'remote', 'set-head', 'origin', '--delete');
+  assert.equal((await inspectLocalWork('you/shop', { cwd: shop })).defaultBranch, null);
 });

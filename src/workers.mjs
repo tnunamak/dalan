@@ -927,8 +927,10 @@ export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllow
   if(!autoAllowed)fail('worker_pin_required','Select an approved worker for work outside the automatic read-only route.');
   if(!candidates.length){
     // Said first: nothing about the workers themselves was looked at, so no other reason would be true.
-    if(unnamed)fail('no_eligible_worker','No configured worker is currently eligible for this request.',
-      `this change names no worker, and the owner lets Dalan choose none for changes; configured workers: ${unnamed.join(', ')}`);
+    if(unnamed?.allowed.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',
+      `this change names no worker, and the owner lets Dalan choose none for changes; configured workers: ${unnamed.allowed.join(', ')}`);
+    if(unnamed?.repo&&unnamed.configured.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',
+      `this change names no worker, and no worker is allowed for ${unnamed.repo}; configured workers: ${unnamed.configured.join(', ')}`);
     const detail=[...refusals].map(([w,m])=>`${w}: ${m}`);
     if(availabilityHint)detail.push(availabilityHint);
     fail('no_eligible_worker','No configured worker is currently eligible for this request.',detail.join('; ')||undefined);

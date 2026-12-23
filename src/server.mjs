@@ -3592,6 +3592,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const refusals=new Map();
       const candidateModes=new Map();
       let unavailableCandidate=false;
+      // For a change that names no worker: the workers this job and repository could go to, so that no other name is offered.
+      const unnamedChange=()=>({repo:payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo,configured:[...workers.workers.keys()],
+        allowed:[...workers.workers.keys()].filter(name=>{ try { assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); assertRepoAllowed(name,payload); return true; } catch { return false; } })});
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
@@ -3686,7 +3689,7 @@ const adminServer=http.createServer(async(req,res)=>{
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
             unavailableCandidate,
-            unnamed:autoImplementation&&!autoCandidates().length?[...workers.workers.keys()]:undefined})
+            unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
       // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,7 +12,8 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { unreceiptedByReader, UNREAD_BY_READER_LIMIT } from '../src/consumption.mjs';
 import { formatStatusSummary, unreadByReaderLine } from '../src/status-summary.mjs';
-import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, OFFER_ACTION, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { workOfferFingerprint } from '../src/owner-capability.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { DALAN_VERSION } from '../src/contract-versions.mjs';
 
@@ -25,8 +26,8 @@ const scrub = (home, extra = {}) => {
   for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER']) if (!(k in extra)) delete e[k];
   return e;
 };
-const run = (args, home, extra = {}) => new Promise(resolve => {
-  const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env: scrub(home, extra) });
+const run = (args, home, extra = {}, cwd = repo) => new Promise(resolve => {
+  const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { cwd, env: scrub(home, extra) });
   let stdout = '', stderr = '';
   child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
   child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
@@ -52,6 +53,8 @@ async function standIn(home) {
         reads.push({ url: req.url, body });
         return res.end(JSON.stringify({ request_id: 'req_standin0', status: 'finished', results: [], marked: 0, artifacts: [], report: { summary: 'x' } }));
       }
+      const admitted = new URL('http://x' + req.url);
+      if (admitted.pathname === '/admission') return res.end(JSON.stringify({ exists: seen.some(row => row.url === '/submit' && row.sent.assignment.request_id === admitted.searchParams.get('id')) }));
       res.statusCode = 404; res.end(JSON.stringify({ error: 'not found' }));
     });
   });
@@ -114,6 +117,129 @@ test('reads send the names they speak as', async () => {
     await run(['wait', id, '--timeout', '1', '--json'], fresh('real'), { DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: 'sess-r-1' });
     assert.equal(new URL('http://x' + b.reads.find(r => r.url.startsWith('/wait')).url).searchParams.get('reader'), 'session:claude:sess-r-1');
   } finally { await b.close(); }
+});
+
+test('a repeat keeps its reader: sent from a session, repeated by hand', async () => {
+  const home = fresh('keeps'), b = await standIn(home);
+  try {
+    const id = `req_${randomUUID()}`, file = path.join(fresh('keeps-file'), 'job.json');
+    fs.writeFileSync(file, JSON.stringify(job(id)));
+    const send = extra => run(['submit', '--file', file, '--worker', 'local', '--execution', 'none'], fresh('real'), { DALAN_HOME: home, ...extra });
+    assert.equal((await send({ CLAUDE_CODE_SESSION_ID: 'sess-keeps-1' })).code, 0);
+    assert.equal((await send({})).code, 0);
+    assert.deepEqual(b.seen.map(row => row.sent.consumer), ['session:claude:sess-keeps-1', undefined], 'the repeat names nobody, so the admitted reader stays');
+  } finally { await b.close(); }
+});
+
+// A checkout of you/shop with an uncommitted change, and a `gh` that knows its default branch.
+function dirtyCheckout(name) {
+  const root = fresh(name), shop = path.join(root, 'shop'), tools = path.join(root, 'tools');
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: shop, encoding: 'utf8' }).status, 0, args.join(' '));
+  fs.mkdirSync(shop); fs.mkdirSync(tools);
+  git('init', '-q', '-b', 'main'); git('remote', 'add', 'origin', 'https://github.com/you/shop.git');
+  fs.writeFileSync(path.join(shop, 'a.js'), 'one\n'); git('add', '-A'); git('commit', '-qm', 'one');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD'); git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  fs.writeFileSync(path.join(shop, 'a.js'), 'two\n');
+  fs.writeFileSync(path.join(tools, 'gh'), `#!/bin/sh\necho ${'c'.repeat(40)}\n`, { mode: 0o755 });
+  return { shop, env: { PATH: `${tools}${path.delimiter}${process.env.PATH}`, DALAN_TEST_NO_GITHUB: '' } };
+}
+
+test('a terminal send of a job file says what to set in the file, and a repeat of an admitted job is not stopped by the folder', async () => {
+  const home = fresh('folder'), b = await standIn(home), { shop, env } = dirtyCheckout('folder-shop');
+  await run(['worker', 'allow', 'local', 'you/shop'], fresh('real'), { DALAN_HOME: home });
+  try {
+    const id = `req_${randomUUID()}`, file = path.join(fresh('folder-file'), 'job.json');
+    const withRepo = input => fs.writeFileSync(file, JSON.stringify({ ...job(id), inputs: [input] }));
+    const send = () => run(['submit', '--file', file, '--worker', 'local', '--execution', 'none'], fresh('real'), { DALAN_HOME: home, ...env }, shop);
+    withRepo({ github_repo: 'you/shop' });
+    const stopped = await send();
+    assert.notEqual(stopped.code, 0);
+    assert.match(stopped.stderr, /"base_sha": "main"/);
+    assert.match(stopped.stderr, /Set one of these in the job file/);
+    assert.doesNotMatch(stopped.stderr, /Ask your user|base "main"/);
+    assert.equal(b.seen.length, 0);
+    withRepo({ github_repo: 'you/shop', base_sha: 'c'.repeat(40) });
+    const clean = await send();
+    assert.equal(clean.code, 0, clean.stderr);
+    // The same job again, as it was first written: the bridge has it, so the folder is not asked.
+    withRepo({ github_repo: 'you/shop' });
+    const again = await send();
+    assert.equal(again.code, 0, again.stderr);
+    assert.equal(b.seen.length, 2);
+  } finally { await b.close(); }
+});
+
+test('a tool send that names an admitted job is not stopped by the folder; one without an ID is told that an earlier send may exist', async () => {
+  const home = fresh('folder-tool'), b = await standIn(home), { shop, env } = dirtyCheckout('folder-tool-shop');
+  await run(['worker', 'allow', 'local', 'you/shop'], fresh('real'), { DALAN_HOME: home });
+  const tool = args => new Promise(resolve => {
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { cwd: shop, env: scrub(fresh('real'), { DALAN_HOME: home, ...env }), stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', chunk => {
+      out += chunk;
+      const reply = out.split('\n').slice(0, -1).map(line => JSON.parse(line)).find(frame => frame.id === 2);
+      if (reply) { child.stdin.end(); resolve(reply.result.content[0].text); }
+    });
+    for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } } },
+      { method: 'notifications/initialized' }, { id: 2, method: 'tools/call', params: { name: 'dalan_submit', arguments: args } }]) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`);
+  });
+  try {
+    const request_id = `req_${randomUUID()}`, ask = { repo: 'you/shop', brief: 'Read a.js', worker: 'local', execution: 'none' };
+    assert.match(await tool(ask), /Not sent\..*If you sent this job before, it may exist already: look with dalan_jobs\./s);
+    const admitted = await tool({ ...ask, base: 'c'.repeat(40), assignment: { request_id } });
+    assert.equal(b.seen.length, 1, admitted);
+    const again = await tool({ ...ask, assignment: { request_id } });
+    assert.doesNotMatch(again, /Not sent/);
+    assert.equal(b.seen.length, 2);
+  } finally { await b.close(); }
+});
+
+test('an offer that names no action and one that says the stored sentence are one offer, also at recovery', async () => {
+  const bridge = await bridgeUp('offer-action');
+  try {
+    const HANDLE = `sg_${'a'.repeat(30)}`;
+    const id = `req_${randomUUID()}`, offer = submitBody(job(id, 2), { consumer: `subagent:${HANDLE}`, subagent_id: HANDLE, continuing_worker_selection: true });
+    offer.command_key = `offer-${id}`;
+    const said = { ...offer, action: OFFER_ACTION };
+    const headers = { 'x-owner-capability': offer.owner_token };
+    const recover = wire => bridge.call(`/get?id=${id}&peek=1&subagent_id=${HANDLE}&offer_fingerprint=${workOfferFingerprint(wire, offer.owner_token)}`, 'GET', undefined, headers);
+    // The first answer is lost; the offer is sent once more with the sentence said out loud, and that answer is lost too.
+    const subagent = headers;
+    const first = await bridge.call('/submit', 'POST', offer, subagent);
+    assert.equal(first.status, 200, 'FIRST ' + JSON.stringify(first.body));
+    assert.equal((await bridge.call('/submit', 'POST', said, subagent)).body.duplicate, true);
+    for (const wire of [offer, said]) {
+      const found = await recover(wire);
+      assert.equal(found.status, 200, 'RECOVER ' + (wire === said ? 'said' : 'silent') + JSON.stringify(found.body));
+    }
+    assert.equal((await recover({ ...offer, action: 'Something else.' })).body.code, 'work_offer_conflict');
+    const key = offer.owner_token;
+    assert.notEqual(workOfferFingerprint(offer, key), workOfferFingerprint({ ...offer, action: 'Something else.' }, key));
+    // An offer of an earlier version that names no action keeps its fingerprint.
+    const { action: _none, ...plain } = offer;
+    assert.equal(workOfferFingerprint(plain, 'key'), createHmac('sha256', 'key').update('dalan:work-offer:v1\0').update(JSON.stringify(plain, (_k, value) => value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)).digest('hex'));
+  } finally { await bridge.stop(); }
+});
+
+test('a change that names no worker offers only workers that may take its repository', async () => {
+  const bridge = await bridgeUp('unnamed-change', () => {
+    const dir = path.join(fresh('unnamed-change'), '.config/dalan');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'workers.json'), JSON.stringify({ workers: Object.fromEntries([['alpha', ['you/shop']], ['beta', []]].map(([name, repos]) => [name, { repos, connections: [{ issuer: 'https://issuer.example', subject: name, client_id: name }] }])), default_execution: 'none' }), { mode: 0o600 });
+  });
+  try {
+    const HANDLE = `sg_${'b'.repeat(30)}`;
+    const refused = async repoName => {
+      const id = `req_${randomUUID()}`;
+      const reply = await bridge.call('/submit', 'POST', submitBody({ ...job(id), execution_scope: 'implementation', inputs: [{ github_repo: repoName, base_sha: 'c'.repeat(40) }] },
+        { subagent_id: HANDLE, consumer: `subagent:${HANDLE}`, continuing_worker_selection: true, command_key: id }), { 'x-owner-capability': 'owner-x' });
+      assert.equal(reply.body.code, 'no_eligible_worker', JSON.stringify(reply.body));
+      return reply.body.detail;
+    };
+    assert.equal(await refused('you/shop'), 'this change names no worker, and the owner lets Dalan choose none for changes; configured workers: alpha');
+    assert.equal(await refused('you/elsewhere'), 'this change names no worker, and no worker is allowed for you/elsewhere; configured workers: alpha, beta');
+  } finally { await bridge.stop(); }
 });
 
 test('every internal submit path names a consumer', () => {
@@ -378,7 +504,7 @@ test('a retry keeps its admitted consumer: an exact or consumer-less retry retur
     const sent = { consumer: 'session:claude:s1', caller_waiting: true, action: 'merge the fix' };
     const direct = job(undefined, 2);
     const first = await bridge.call('/submit', 'POST', submitBody(direct, sent));
-    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.status, 200, 'FIRST ' + JSON.stringify(first.body));
     const exact = await bridge.call('/submit', 'POST', submitBody(direct, sent));
     assert.equal(exact.status, 200, JSON.stringify(exact.body));
     assert.equal(exact.body.duplicate, true, 'an exact retry returns the original receipt');
@@ -651,7 +777,7 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
     const policyJob = { ...job(undefined, 2), valid_until: new Date(Date.now() + 3_600_000).toISOString() };
     const routed = extra => bridge.call('/submit', 'POST', submitBody(policyJob, { ...named, execution: 'worker', routing: { version: 1, allowed_workers: ['dot'], fan_out: 1 }, ...extra }));
     const first = await routed({ action: 'merge the fix' });
-    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.status, 200, 'FIRST ' + JSON.stringify(first.body));
     assert.equal((await routed({ action: 'merge the fix' })).status, 200, 'an exact policy retry is accepted');
     const policyOmitted = await routed({});
     assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));

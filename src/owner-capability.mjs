@@ -1,5 +1,6 @@
 // Reattach capability: HMAC-SHA256(secret, id). The secret is created once (mode 0600, published atomically). The token is
 // derived, not stored, so it is the same after a requester restart.
+import { OFFER_ACTION } from './consumer.mjs';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,7 +41,10 @@ export const ownerToken = (secret, id) => createHmac('sha256', secret).update(id
 // Fingerprint the exact wire offer before the server rewrites it for admission.
 // The owner key prevents the fingerprint from exposing the contents of the offer.
 export function workOfferFingerprint(offer, token) {
-  const wire=JSON.stringify(offer,(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)?
+  // An offer that names no action is stored with OFFER_ACTION, so saying that very sentence is the same offer. An offer of
+  // an earlier version that named no action has the same fingerprint as before.
+  const {action,...rest}=offer??{};
+  const wire=JSON.stringify(action===OFFER_ACTION?rest:offer,(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)?
     Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])):value);
   return createHmac('sha256',token).update('dalan:work-offer:v1\0').update(wire).digest('hex');
 }

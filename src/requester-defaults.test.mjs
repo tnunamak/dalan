@@ -165,9 +165,6 @@ test('a send with no revision that would leave work out is not sent: the reply n
   // A person at a command line is not told to ask a user.
   await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork, say: value => `--base ${value}` }),
     error => /Send again with one of these:\n  --base main /.test(error.message) && !/Ask your user/.test(error.message));
-  // Only new files: not sent either, and working-tree is not offered, because it would not carry them.
-  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ untracked: ['new.js'] }) }),
-    error => /1 new file\./.test(error.message) && /Not included: new\.js/.test(error.message) && !/working-tree/.test(error.message));
   // A code change cannot carry a diff, so the second choice is to push.
   await assert.rejects(completeRequest({ repo: 'o/r', assignment: { inputs: [], execution_scope: 'implementation' } },
     { resolve, localWork, workingTree: async () => assert.fail('no diff is read for a change') }), /push your branch, then base "fix"  with your commits/);
@@ -190,6 +187,36 @@ test('a send from a folder with no work of its own says only what differs, and a
   assert.match((await base(holding({ submodules: ['vendor/lib'] })))[0], /vendor\/lib \(submodule\): Dalan does not look inside/);
 });
 
+test('untracked files alone do not stop a send: they are named as files the worker does not see', async () => {
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ untracked: ['notes.txt', 'scratch/'] }) });
+  assert.equal(sent.args.base, SHA);
+  assert.ok(sent.filled.includes('base: the worker does not see notes.txt, scratch/ in /work/r (git does not track them). ' +
+    'To include one, commit and push it and start the job from that branch, or put what the job needs in the text.'), sent.filled.join('\n'));
+  // A new folder is counted as a folder.
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ changed: ['a'], untracked: ['notes.txt', 'scratch/'] }) }),
+    { message: /1 file with uncommitted changes, 1 new file, 1 new folder\./ });
+});
+
+test('a repeat of a job the bridge has is not stopped by what the folder holds now', async () => {
+  const localWork = holding({ changed: ['src/a.js'] });
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork, accepted: async () => true });
+  assert.equal(sent.args.base, SHA);
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork, accepted: async () => false }), { code: 'build_input_unpublished' });
+  // A diff that can no longer be built for it says that the job exists, not only that nothing was sent.
+  await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ tooLarge: true }), accepted: async () => true }),
+    { message: /already has a job with this ID/ });
+});
+
+test('a send in a preview, or with only changes that are not text, claims nothing it did not do', async () => {
+  const lines = async (extra, local = {}) => (await completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf(extra), ...local })).filled.join('\n');
+  assert.match(await lines({}, { preview: true }), /the job would carry your changes to src\/a\.js/);
+  assert.doesNotMatch(await lines({}, { preview: true }), /\bsent your/);
+  const binary = await lines({ files: [], binary: ['logo.bin'], patch: '', bytes: 0 });
+  assert.match(binary, /no change that can travel as text/);
+  assert.doesNotMatch(binary, /nothing tracked differs/);
+  assert.match(await lines({ files: [], patch: '', bytes: 0, filtered: ['secrets/a.yaml'] }), /secrets\/a\.yaml \(a filter of the repository rewrites it/);
+});
+
 test('base "working-tree" sends the pushed base and the diff, for a read-only job only', async () => {
   for (const input of [
     { repo: 'o/r', base: 'working-tree', assignment: { inputs: [], execution_scope: 'read-only' } },
@@ -203,7 +230,7 @@ test('base "working-tree" sends the pushed base and the diff, for a read-only jo
     assert.equal(excludeSensitive, true);
     assert.ok(filled.some(line => line.startsWith('base: working-tree of /work/r ->')), filled.join('\n'));
     assert.ok(filled.includes('Not included: notes.txt (new; git does not track it, so it is never sent)'));
-    assert.ok(filled.some(line => line.endsWith('; sent your changes to src/a.js (1 KB)')), filled.join('\n'));
+    assert.ok(filled.some(line => line.endsWith('; the job carries your changes to src/a.js (1 KB)')), filled.join('\n'));
   }
   const ask = (extra, assignment = { inputs: [], execution_scope: 'read-only' }) => completeRequest({ repo: 'o/r', base: 'working-tree', assignment }, { resolve, workingTree: diffOf(extra) });
   await assert.rejects(ask({}, { inputs: [], execution_scope: 'implementation' }), { code: 'working_tree_read_only' });

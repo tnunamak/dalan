@@ -90,7 +90,7 @@ const submitProperties = {
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
-  base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch; a send that would leave work of your checkout behind is then answered with the choices first. "working-tree" (read-only jobs) takes your checkout\'s tracked changes and unpushed commits along; files git does not track are never sent. A branch named here is also the target branch a published patch goes to.' },
+  base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch; a send that would leave work of your checkout behind is then answered with the choices first. "working-tree" (read-only jobs) takes your checkout\'s tracked changes and unpushed commits along; use it only when your user asked for that work to be sent. Files git does not track are never sent. A branch named here is also the target branch a published patch goes to.' },
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. Only the name of a configured worker is accepted here.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
@@ -601,7 +601,7 @@ const patchInstead = (asked, refusal) => {
 // A repository job that does not say read-only or implementation is read-only, and a worker then returns no patch.
 const readingJobNote = (asked, sent) => asked.execution_scope === undefined && asked.assignment?.execution_scope === undefined &&
   sent.execution_scope === 'read-only' && sent.inputs?.some(input => input?.github_repo)
-  ? { sent_as: 'A reading job: the worker reports and returns no patch. If you wanted a change, cancel this job and send it with execution_scope "implementation".' } : {};
+  ? { sent_as: 'This is a reading job, so it brings back no patch. If your user wanted a change, send it with execution_scope "implementation".' } : {};
 
 // A client that names no session of its own is one session for as long as this program runs.
 const PROCESS_SESSION = randomUUID();
@@ -611,8 +611,14 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
   let args = rawArgs, filled = [], excludeSensitive = false;
   const shorthand = expandShorthand(rawArgs);
-  try { ({ args, filled, excludeSensitive = false } = await completeRequest(shorthand.args)); filled = [...shorthand.defaulted, ...filled]; }
-  catch (e) { return { isError: true, value: { error: e.message, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } }; }
+  // A job that the sender names may be a repeat of one the bridge has; then what the folder holds now does not stop it.
+  const named = rawArgs.assignment?.request_id;
+  try { ({ args, filled, excludeSensitive = false } = await completeRequest(shorthand.args, { preview: forecast || rawArgs.dry_run === true,
+    ...(named === undefined ? {} : { accepted: async () => !(await readJob(named, { peek: true })).isError }) })); filled = [...shorthand.defaulted, ...filled]; }
+  catch (e) {
+    const earlier = named === undefined && e.code === 'build_input_unpublished' ? ' If you sent this job before, it may exist already: look with dalan_jobs.' : '';
+    return { isError: true, value: { error: e.message + earlier, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } };
+  }
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   const route = forecast || args.dry_run ? 'none' : wakeRoute(rawArgs.return_to);
@@ -960,7 +966,7 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest,answerReceiptsDir}) {
+export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=offered=>completeRequest(offered,{accepted:async()=>!(await readJob(offered.assignment?.request_id,{peek:true})).isError}),answerReceiptsDir}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
   function receiptStatus(id,token,delivery='none') {

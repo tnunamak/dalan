@@ -8,6 +8,11 @@ import { requesterErrorFields, adviceFor } from './requester-advice.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { handleFrame } from './mcp-stdio.mjs';
 
+function adviceCodeEndingIn(ending) {
+  const code = /\b([a-z0-9]+_metadata_timeout)\b/.exec(fs.readFileSync(new URL('./admin-http-client.mjs', import.meta.url), 'utf8'))?.[1];
+  assert.ok(code?.endsWith(ending), ending);
+  return code;
+}
 const read = file => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
 const literal = /(?:\bcode\s*(?::|===)\s*|INVALID_[A-Z_]+\s*=\s*)'([a-z][a-z0-9_]+)'/g;
 const codesIn = text => [...text.matchAll(literal)].map(match => match[1]);
@@ -20,9 +25,12 @@ const NOT_A_SEND = new Set(['unknown_request', 'owner_unattributable', 'invalid_
 // The status and certainty that the bridge really answers with, where it is not a plain 400 decline.
 const ANSWERS = {
   confined_workspace_unavailable: [503], successor_refusal_unconfirmed: [503, 'unconfirmed'], bridge_quiescing: [503, 'declined'],
-  t3_metadata_timeout: [503, 'declined'], deleted: [410, 'not_sent'], patch_artifact_mismatch: [409, 'declined'],
+  deleted: [410, 'not_sent'], patch_artifact_mismatch: [409, 'declined'],
   successor_settlement_capacity_full: [409, 'declined'], admission_deferred: [409, 'declined'],
 };
+// The one code whose name carries a host: a destination that could not be checked before anything was queued.
+const DESTINATION_TIMEOUT = adviceCodeEndingIn('_metadata_timeout');
+ANSWERS[DESTINATION_TIMEOUT] = [503, 'declined'];
 // An answer that does not say that nothing was stored: the sender is told to look, never that the job was declined.
 const NOT_CONFIRMED = new Set(['confined_workspace_unavailable', 'successor_refusal_unconfirmed', 'deleted']);
 
@@ -92,7 +100,8 @@ test('a send refused on this computer, before anything leaves it, has a text for
 const USER_DECIDES = ['output_paths_in_review', 'output_paths_with_patch', 'output_path_sensitive', 'output_path_taken', 'symlink_in_scope',
   'unknown_override', 'invalid_named_check', 'worker_push_not_requester', 'worker_push_not_owner', 'worker_push_route_unsupported',
   'confined_workspace_unavailable', 'invalid_publication', 'build_input_unpublished', 'working_tree_read_only', 'working_tree_unavailable',
-  'input_patch_too_large', 'confirmation_required', 'w1_configuration_unverified'];
+  'input_patch_too_large', 'confirmation_required', 'w1_configuration_unverified',
+  'return_mode_unsupported', 'return_mode_invalid', 'return_mode_requires_native_tasks', 'return_mode_conflict'];
 test('advice that would weaken what the user asked for names the user', () => {
   assert.deepEqual(USER_DECIDES.filter(code => !/your user/.test(adviceFor(code)?.fix ?? '')), []);
 });
@@ -128,4 +137,30 @@ test('an agent is sent to dalan_submit for one ordinary job', async () => {
   const described = name => result.tools.find(tool => tool.name === name).description;
   assert.match(described('dalan_submit'), /^The tool for one ordinary job/);
   assert.match(described('dalan_work_offer'), /for one ordinary job use dalan_submit/);
+});
+
+const submit = fields => requesterErrorFields(Object.assign(new Error('raw'), { kind: 'http', request_certainty: 'declined', ...fields }), { mutationSent: true, action: 'submit' });
+
+test('a held send blames the repository only when the answer says so, and offers the one job first', () => {
+  const unexplained = submit({ http_status: 409, code: 'confirmation_required' }).requester_advice[0];
+  assert.equal(unexplained.cause, 'The owner must confirm this exact job, so no job was made.');
+  assert.doesNotMatch(unexplained.fix, /worker allow/);
+  const held = submit({ http_status: 409, code: 'confirmation_required', held_repository: { worker: 'alpha', repo: 'you/shop' } }).requester_advice[0];
+  assert.match(held.cause, /you\/shop is not allowed for worker "alpha"/);
+  assert.ok(held.fix.indexOf('dalan approve') < held.fix.indexOf('dalan worker allow alpha you/shop'), held.fix);
+});
+
+test('no allowed worker for a change: the command that allows one', () => {
+  const reply = submit({ http_status: 400, code: 'no_eligible_worker', detail: 'this change names no worker, and no worker is allowed for you/elsewhere; configured workers: alpha, beta' });
+  assert.equal(reply.error, 'No worker is allowed for you/elsewhere yet, so this change has none to go to.');
+  assert.match(reply.requester_advice[0].fix, /^Ask your user to run `dalan worker allow WORKER you\/elsewhere` \(configured: alpha, beta\)/);
+});
+
+test('the tool text allows working-tree only when the user asked for it, and the usage page says what is never sent', async () => {
+  const { result } = await handleFrame({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+  const base = result.tools.find(tool => tool.name === 'dalan_submit').inputSchema.properties.base.description;
+  assert.match(base, /use it only when your user asked for that work to be sent/);
+  const usage = read('../docs/usage.md');
+  assert.match(usage, /Untracked files are never sent/);
+  assert.match(usage, /A script without a session that reads such a job marks it as taken in by the owner\./);
 });

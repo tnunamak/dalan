@@ -23,10 +23,10 @@ const facts = new Map(Object.entries({
   invalid_submit_controls:['admission','A submit option has a value that is not accepted.','Compare execution, worker, priority_class, requirements and minutes with the tool schema.'],
   invalid_attempt_controls:['admission','assignment.attempts is not accepted.','Leave out assignment.attempts, or give only pin (a worker name) and opt_out (true or false).'],
   work_contract_version_unsupported:['admission','This Dalan does not support the work contract version that was sent.','Leave out the work contract version, or update the Dalan plugin and the bridge together.'],
-  return_mode_unsupported:['admission','That return mode is not supported for this job.','Leave the return mode out: the result goes to your inbox.'],
-  return_mode_invalid:['admission','That return mode is not supported for this job.','Leave the return mode out: the result goes to your inbox.'],
-  return_mode_requires_native_tasks:['admission','That return mode needs a client with MCP Tasks.','Leave the return mode out: the result goes to your inbox.'],
-  return_mode_conflict:['admission','The return mode does not agree with where the result was asked to go.','Leave the return mode out: the result goes to your inbox.'],
+  return_mode_unsupported:['admission','That return mode is not supported for this job.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
+  return_mode_invalid:['admission','That return mode is not supported for this job.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
+  return_mode_requires_native_tasks:['admission','That return mode needs a client with MCP Tasks.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
+  return_mode_conflict:['admission','The return mode does not agree with where the result was asked to go.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
   worker_push_invalid:['admission','worker_push must be true or false.','Set worker_push to true or false, or leave it out.'],
   worker_push_not_requester:['admission','Only the sender of this job may ask for worker push.','Only the sender of the job can ask for it. Tell your user, and ask your user whether to go without it: you then get the patch back.'],
   worker_push_not_owner:['admission','Only the owner may ask for worker push on this job.','Only the owner of this Dalan can ask for it. Tell your user, and ask your user whether to go without it: you then get the patch back.'],
@@ -140,7 +140,7 @@ const facts = new Map(Object.entries({
   settlement_deadline:['activation','The job reached its settlement deadline before it finished.','Read its outcome with `dalan get ID`; submit a new job if the work is still needed.'],
   capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
   stale_question:['activation','This question is no longer open for answers.','Read current questions and answer the active question, if one is open.'],
-  confirmation_required:['admission','The repository is not allowed for this worker yet, so no job was made.','Ask your user to run `dalan worker allow WORKER OWNER/REPO` (`dalan status` names the workers), then send the same request. For this one job only they can instead confirm the preview with `dalan approve ID --revision DIGEST`.'],
+  confirmation_required:['admission','The owner must confirm this exact job, so no job was made.','Ask your user. They confirm this one job with `dalan approve ID --revision DIGEST`; then send the same request. No job exists until then.'],
   confirmation_stale:['admission','The confirmation is no longer current.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],
   confirmation_declined:['admission','The owner declined this exact job, so no job was created.','Change the job, or ask the owner; the owner is not asked about this exact job a second time.'],
   relationship_not_found:['admission','No relationship with that ID exists.','Run `dalan relationships` to see the current ones; `dalan worker allow` or `dalan connect start --worker NAME` creates one.'],
@@ -166,7 +166,7 @@ export function refusalText(code,detail='') {
 // The same cause and the same command as `dalan submit` gives for a repository that is not allowed yet.
 function heldRepositoryAdvice({worker,repo}) {
   return {...adviceFor('confirmation_required'),cause:`repository ${repo} is not allowed for worker "${worker}".`,
-    fix:`Ask your user to run \`dalan worker allow ${worker} ${repo}\`, then send the same request. For this one job only they can instead confirm the preview with \`dalan approve ID --revision DIGEST\`.`};
+    fix:`Ask your user. They can confirm this one job with \`dalan approve ID --revision DIGEST\`, or allow the repository for good with \`dalan worker allow ${worker} ${repo}\`; then send the same request.`};
 }
 const verdicts=new Set(['clarify','reject','defer']);
 export function adviceFor(code) {
@@ -291,10 +291,13 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     const item=adviceFor(error.code);
     const names=error.code==='no_eligible_worker'?/^unknown worker "[^"]*"; configured workers: ([A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*(?:, [A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*)*)(?=[.] |$)/.exec(error.detail??'')?.[1]:undefined;
     const unnamed=error.code==='no_eligible_worker'?/^this change names no worker, and the owner lets Dalan choose none for changes; configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??'')?.[1]:undefined;
-    const advised=unnamed?{...item,cause:'A change sent with dalan_work_offer has to name its worker: the owner lets Dalan choose none for changes.',
+    const closed=error.code==='no_eligible_worker'?/^this change names no worker, and no worker is allowed for ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}); configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??''):null;
+    const advised=closed?{...item,cause:`No worker is allowed for ${closed[1]} yet, so this change has none to go to.`,
+      fix:`Ask your user to run \`dalan worker allow WORKER ${closed[1]}\` (configured: ${closed[2]}), then send it with that \`worker\`.`}
+      :unnamed?{...item,cause:'A change sent with dalan_work_offer has to name its worker: the owner lets Dalan choose none for changes.',
       fix:`Set \`worker\` (configured: ${unnamed}; ask your user which if there are several), or send one ordinary job with dalan_submit.`}
       :names?{...item,fix:`Leave out \`worker\`, or use one of these: ${names}. If your user named this worker, ask your user which one to use.`}:item;
-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:unnamed?advised.cause:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
+    return {code:error.code,request_certainty:'declined',selected_worker:null,error:unnamed||closed?advised.cause:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[advised]};
   }
 
