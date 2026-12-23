@@ -63,7 +63,7 @@ import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
-import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
+import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
 import {forgeObservationHttpErrorFields, readForgeChecksBounded, readJobVerificationWithRecovery, resolveOwnerJobVerification, verificationEvidence, forgeObservationRouteMissing} from '../src/forge-verification.mjs';
@@ -1449,6 +1449,8 @@ async function main() {
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':'')+readerQuery(),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
+      // Only a read with the job's own capability may decide it.
+      if(!id.startsWith('msg_')&&headers['x-owner-capability']) { const command=decisionCommand(result,{id,cli}); if(command) result.decide_command=command; }
       // v3 W2b-32: a different session than the job recorded is reading it back; say the original did not resume.
       if(!id.startsWith('msg_')) { let reader=null; try { reader=currentSession({dataDir:root})?.session_id??null; } catch {}
         const notice=newSessionNotice(result?.delivery_mode,reader);

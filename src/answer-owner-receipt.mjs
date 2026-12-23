@@ -23,7 +23,7 @@ export function ownerQuestionReadback(listing,job,questionId) {
   return matches.length===1?matches[0]:undefined;
 }
 
-const shellId=id=>/^[A-Za-z0-9._:-]+$/.test(id)?id:"'"+id.replaceAll("'","'\"'\"'")+"'";
+export const shellId=id=>/^[A-Za-z0-9._:-]+$/.test(id)?id:"'"+id.replaceAll("'","'\"'\"'")+"'";
 // Only a pending clarification gets a suggested command, never an owner-only decision.
 export function ownerQuestionCommands(listing,job) {
   if(listing?.available===false||!Array.isArray(listing?.questions))return listing;

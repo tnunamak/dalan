@@ -52,15 +52,27 @@ test('on a terminal, get prints a human view with the result and the next comman
     assert.ok(lines.includes('Worker: local'), human.stdout);
     assert.match(human.stdout, /^Summary:\n  \| Answered the question\.$/m);
     assert.ok(lines.includes('  | The answer is 42.'), human.stdout);
-    assert.ok(lines.includes(`Next: dalan decide ${ID} accepted`), human.stdout);
+    const decide = `dalan decide ${ID} WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful`;
+    assert.ok(lines.includes(`Next: ${decide}`), 'the command names no decision for the reader: ' + human.stdout);
     assert.doesNotMatch(human.stdout, /"status"|"report"|[{}]/, 'a terminal shows no JSON');
     const asJson = await tty(['get', ID, '--json'], b.env);
     assert.equal(JSON.parse(asJson.stdout.split('\n').find(line => line.startsWith('{'))).report.result, 'The answer is 42.'); // a terminal shows stderr too
     const pipedOut = await piped(['get', ID], b.env);
     assert.equal(pipedOut.code, 0, pipedOut.stderr);
-    // The bridge's record byte for byte, plus the one field the CLI adds for a finished job: who checked its change.
+    // The bridge's record byte for byte, plus the two fields the CLI adds for a finished job: the command that records
+    // the owner's decision (dalan_result hands this document to an agent) and who checked its change.
     const { verificationEvidence } = await import('../src/forge-verification.mjs');
-    assert.equal(pipedOut.stdout, JSON.stringify({ ...finished, verification_evidence: verificationEvidence(finished) }, null, 2) + '\n', 'piped output is today\'s JSON byte for byte');
+    assert.equal(pipedOut.stdout, JSON.stringify({ ...finished, verification_evidence: verificationEvidence(finished), decide_command: decide }, null, 2) + '\n', 'piped output is today\'s JSON byte for byte');
+  } finally { await b.close(); }
+});
+
+test('a result that is already decided names no decision command', async () => {
+  const b = await bridge('decided', { ...finished, decision: { decision: 'accepted' } });
+  try {
+    const out = await piped(['get', ID], b.env);
+    assert.equal(out.code, 0, out.stderr);
+    assert.equal(Object.hasOwn(JSON.parse(out.stdout), 'decide_command'), false, out.stdout);
+    assert.doesNotMatch(out.stderr, /decide/, 'the stderr guidance does not ask again');
   } finally { await b.close(); }
 });
 

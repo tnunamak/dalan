@@ -3,6 +3,8 @@ import { formatUseStates } from './owner-use.mjs';
 import { verificationLines, verificationSummary } from './forge-verification.mjs';
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 import { quoted, REPORT_NOTICE_LINE, workerLines } from './owner-report-return.mjs';
+import { shellId } from './answer-owner-receipt.mjs';
+import { decideWords as DECISIONS } from './inbox.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -76,7 +78,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
       'This records "applied"; you can still apply it to your own folder.');
   }
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
-  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
+  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
       : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
     : state === 'cancelled' ? null
@@ -154,13 +156,20 @@ function completedUnappliedPatch(job) {
     !['applied', 'stale', 'rejected'].includes(job.decision?.decision);
 }
 
+// What the owner's `get` adds to a successful result nobody has decided yet. WORD stands for the reader's own choice:
+// no decision is suggested, and the line run as it is records nothing.
+export function decisionCommand(job, { id, cli }) {
+  if (job?.status !== 'finished' || !hasSuccessfulReport(job) || job.decision || job.superseded_by || job.revised_by) return null;
+  return `${cli} decide ${shellId(id)} WORD  # WORD: ${DECISIONS.split('|').slice(0, -1).join(', ')} or ${DECISIONS.split('|').at(-1)}`;
+}
+
 // Piped human output retains the full JSON record and adds only this stderr guidance.
 export function formatGetEndNote(job, { id, cli, decideWords }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
   if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
-  const decide = `decide: ${cli} decide ${id} ${decideWords}`;
-  if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}\nor ${decide}`;
+  const decide = job?.decision ? null : `decide: ${cli} decide ${id} ${decideWords}`;
+  if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
   return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : null;
 }
 

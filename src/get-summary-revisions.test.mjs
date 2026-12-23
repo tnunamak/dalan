@@ -115,7 +115,7 @@ test('a completed result that is not complete says so beside the checks, with Da
 test('unrevised completed report offers a decision', () => {
   const job = { status: 'finished', report: { outcome: 'completed' } };
   assert.equal(formatGetSummary(job, options),
-    'Job job-original: finished\nOutcome: completed\n\nNext: dalan decide job-original accepted\nFull record: dalan get job-original --json');
+    'Job job-original: finished\nOutcome: completed\n\nNext: dalan decide job-original WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful\nFull record: dalan get job-original --json');
   assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
 });
 test('completed report with an unapplied sealed workspace patch offers apply', () => {
@@ -141,7 +141,7 @@ test('an empty patch or unrelated artifact never offers apply', () => {
   for (const patch_artifact of [undefined, { artifact_id: 'empty', size: 0 }, { size: 42 }]) {
     const job = { status: 'finished', report: { outcome: 'completed', workspace_evidence: { patch_artifact } },
       artifacts: [{ id: 'other-artifact', size: 42 }] };
-    assert.match(formatGetSummary(job, options), /Next: dalan decide job-original accepted/);
+    assert.match(formatGetSummary(job, options), /Next: dalan decide job-original WORD /);
     assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
   }
 });
