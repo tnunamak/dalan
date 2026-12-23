@@ -48,6 +48,7 @@ import { returnThread } from './requester-thread.mjs';
 import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
+import { RUN_MARKER } from './worker-command.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
@@ -283,6 +284,8 @@ const workTools = [
 ];
 const submitTool = TOOLS[0];
 const { dry_run: _dryRun, ...delegateProperties } = submitTool.inputSchema.properties;
+// Every tool here that puts a new job in the queue.
+const SENDS_WORK = new Set(['dalan_submit', 'dalan_correct', 'dalan_delegate', 'dalan_work_offer', 'dalan_work_follow', 'dalan_work_correct']);
 const delegateTool = {
   ...submitTool,
   name: 'dalan_delegate',
@@ -1476,6 +1479,10 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
       case 'tools/list': return ok(modern ? {tools:[...toolsFor(clientProfile),...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...toolsFor(clientProfile),...workTools]});
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
+        // `dalan worker run` sets this for the command it starts: a worker's job that sends jobs can go round for ever.
+        if (process.env[RUN_MARKER] && SENDS_WORK.has(params.name)) {
+          return ok(asResult({isError:true,value:{code:'worker_run_cannot_send',error:'You are the worker; do this work yourself.'}}));
+        }
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
         }
