@@ -8,8 +8,8 @@ export const OWNER_OPERATION = 'owner_operated';
 export const SAME_UID_PLAN_LINE = "Same-UID standalone, operator-trusted: model tools running as this user can reach the bridge's owner key. Not tenant-isolated.";
 
 // A --public-url address is owner-managed; a Gozar-allocated route is Gozar's. Dalan verifies neither.
-export function installTrust({ ownerManagedOrigin, optIn }) {
-  return { ...(optIn ? { opt_in: optIn } : {}), isolation: SAME_UID_ISOLATION, operation: OWNER_OPERATION, origin_assurance: ownerManagedOrigin ? 'owner_asserted' : 'gozar_route' };
+export function installTrust({ local = false, ownerManagedOrigin, optIn }) {
+  return { ...(optIn ? { opt_in: optIn } : {}), isolation: SAME_UID_ISOLATION, operation: OWNER_OPERATION, origin_assurance: local ? 'loopback' : ownerManagedOrigin ? 'owner_asserted' : 'gozar_route' };
 }
 
 // A receipt without the fields predates the opt-in: same values, recorded:false.
@@ -26,6 +26,7 @@ export function trustLines(trust) {
   const origin = {
     owner_asserted: 'origin unverified (owner-asserted)',
     gozar_route: 'origin unverified (Gozar route, not verified by Dalan)',
+    loopback: 'this computer only; no public address',
     none: 'no remote origin recorded',
     unrecorded: 'origin unverified (install predates this record)',
   }[trust.origin_assurance] ?? `origin unverified (${trust.origin_assurance})`;

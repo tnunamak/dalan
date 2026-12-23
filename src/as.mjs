@@ -525,7 +525,6 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       return receipt;
     },
     start({ worker, minutes = 10 }) {
-      if(managedOwner!==null)throw Object.assign(new Error('New pairing is disabled on this managed service until a verified private invitation delivery adapter is installed. Keep using existing connections and ask the service installer for a supported enrollment path.'),{code:'private_invitation_unverified'});
       if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}; configured workers: ${workerNames().join(', ')}`);
       if (!Number.isInteger(minutes) || minutes < 1) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));

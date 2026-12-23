@@ -118,6 +118,34 @@ export async function chooseMode({ input, out, signal }) {
   } finally { lines.close(); }
 }
 
+// A trial that was killed (a crash, a closed laptop, a power cut) leaves its route recorded in its own home, and Gozar then refuses a
+// new session for the same local port. Each trial has a new home, so nobody would come back to that record: the next trial closes it.
+// Only homes named like a trial's, that no running trial holds, and that used this Gozar home. A record that cannot be settled stays.
+export async function closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ownHome }) {
+  let names = [], closed = 0;
+  try { names = fs.readdirSync(shareDir).filter(name => /^dalan-hosted-[A-Za-z0-9-]+$/.test(name)); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  for (const name of names) {
+    const home = path.join(shareDir, name), file = path.join(home, '.route-reference.json');
+    if (home === ownHome || !fs.lstatSync(home, { throwIfNoEntry: false })?.isDirectory() || !fs.existsSync(file)) continue;
+    let release;
+    try { release = acquireHomeLock(home); } catch { continue; } // a running trial owns this home
+    try {
+      const ref = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (ref?.home !== gozarHome || typeof ref.operationId !== 'string') continue;
+      const observed = await observeRetainedRoute(gozar, ref);
+      if (observed.state === 'unobserved') continue;
+      const view = observed.view;
+      const gone = !view || view.state === 'released' && view.published === null && view.cleanup.state === 'confirmed';
+      if (!gone && !(await closeExactRoute(gozar, { ...ref, handle: view.handle })).removed) continue;
+      fs.rmSync(file);
+      if (!gone) closed++;
+    } catch { /* the record stays for `dalan try --home` or `gozar route list` */ }
+    finally { release(); }
+  }
+  return closed;
+}
+
 // A stable route keeps its home (and so its sign-in); a temporary route gets a new home each time.
 export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`} --home ${shellQuote(stable ? home : freshHome)}`;
 
@@ -278,6 +306,10 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       } else if (durable || (options.port && routeRef.port && options.port !== routeRef.port)) {
         throw new RouteError('route_conflict', 'Resume the saved trial operation with its original route mode and port.');
       }
+    }
+    if (!durable) {
+      const closed = await closeAbandonedTrialRoutes({ gozar, gozarHome: routeHome, shareDir: path.join(realHome, '.local/share'), ownHome: home });
+      if (closed) say(`Closed ${closed} public route${closed === 1 ? '' : 's'} left by an earlier trial.`);
     }
     bindPort = await (deps.pickPort ?? choosePort)({ requested: options.port, stored: routeRef?.port ?? (durable ? 8789 : null), skip: new Set() });
     errorContext.bindPort = bindPort;

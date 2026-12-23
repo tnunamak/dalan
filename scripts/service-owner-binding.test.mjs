@@ -71,17 +71,24 @@ test('managed home stays pinned to its original operator, not the operating syst
   assert.throws(()=>binding.bindManagedServiceOwner(b.home,b.config,b.data,keyA,{...receipt,install_owner_sha256:owner}),{code:'service_owner_binding_mismatch'});
 });
 
-test('managed owner cannot reserve a new pairing without separately verified private delivery', t=>{
+test('an installed service pairs through the window its owner opens; half a delivery adapter never pairs', t=>{
+ for(const [name,adapter,allowed] of [['none',{},true],['recipient-only',{privateInviteRecipient:()=>'operator'},false],['receipt-only',{verifyPrivateDelivery:value=>value},false]]) {
   const {root}=fixture(t); let now=1000;
-  const store=new AsStore(path.join(root,'as.sqlite'),{now:()=>now,managedOwner:'fixture-owner'});
+  const store=new AsStore(path.join(root,'as.sqlite'),{now:()=>now,managedOwner:'fixture-owner',...adapter});
   t.after(()=>store.db.close());
   const window=store.openWindow('dot',1);
   const pairing=store.pairingFor('fixture-uid',{client_id:'fixture-client',client_name:'Fixture',redirect_uri:'https://fixture.invalid/callback',
     resource:'https://service.invalid/resource',scopes:'openid dalan.work',interaction_expires_at:40000},window);
   const plan={expected:'known-plan',digestOf:()=> 'known-plan'};
-  assert.throws(()=>store.reserve(pairing.code,plan),{code:'private_invitation_unverified'});
+  if(allowed) {
+    store.closeWindow();
+    assert.throws(()=>store.reserve(pairing.code,plan),undefined,'no open window, no pairing');
+    continue;
+  }
+  assert.throws(()=>store.reserve(pairing.code,plan),{code:'private_invitation_unverified'},name);
   assert.equal(store.pairingByCode(pairing.code).state,'pending');
   assert.equal(store.activeConnection('dot'),undefined);
+ }
 });
 
 test('a managed install receipt must not disappear into unmanaged mode, and never contains the operator key',t=>{

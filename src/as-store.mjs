@@ -530,10 +530,11 @@ export class AsStore {
     const digest = plan.digestOf(this.#resource(row), window); // the digest binds the opened resource the owner was shown
     if (digest === null || digest !== plan.expected) throw changed();
   }
-  // This verifier is an installed local authority adapter, not browser data. The managed route has
-  // no private delivery adapter yet and therefore never treats a callback URL or a code as proof.
+  // Without a delivery adapter, pairing uses the window the owner opens and the code the owner approves with the operator key
+  // (target-architecture-v3.md, Amendment 4 item 3). With an adapter installed, an approval also needs its receipt; the adapter is
+  // local authority, not browser data, so a callback URL or a code is never taken as proof of delivery. Half an adapter refuses.
   #privateInvite(row) {
-    if(this.managedOwner===null)return null;
+    if(this.managedOwner===null||this.privateInviteRecipient===null&&this.verifyPrivateDelivery===null)return null;
     const refused=()=>Object.assign(new Error('New managed pairing requires verified private invitation delivery to the exact worker operator.'),{code:'private_invitation_unverified'});
     const window=this.window(), now=this.now();
     if(!window||window.worker!==row.worker||!window.generation||!(now>=window.opened_at&&now<window.expires_at&&now<row.expires_at)

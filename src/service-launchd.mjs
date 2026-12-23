@@ -39,13 +39,13 @@ const plist = (label, body) => ['<?xml version="1.0" encoding="UTF-8"?>',
   '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
   `<!-- ${MARKER}. Remove with: dalan service uninstall -->`, '<plist version="1.0">', body, '</plist>', ''].join('\n');
 
-export function servicePlist({ unit, node, home, port, enableWorkspace = false, enableT3 = false, gozarService = true }) {
+export function servicePlist({ unit, node, home, port, enableWorkspace = false, enableT3 = false, gozarService = true, local = false }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) fail('LaunchAgent port must be an integer from 1 to 65535');
   const current = path.join(home, 'current');
   assertSafe({ home, node, current });
   const { service } = launchdLabels(unit);
   const env = { HOME: home, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_GOZAR_SERVICE: gozarService ? '1' : '0', DALAN_CATALOG_PROFILE: 'stable',
-    DALAN_ENABLE_WORKSPACE: enableWorkspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: enableT3 ? '1' : '0', DALAN_PORT: String(port), PATH: agentPath(node) };
+    DALAN_ENABLE_WORKSPACE: enableWorkspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: enableT3 ? '1' : '0', DALAN_PORT: String(port), ...(local ? { DALAN_LOOPBACK: '1' } : {}), PATH: agentPath(node) };
   const start = `${node} ${current}/bin/dalan.mjs service recover --home ${home} --quiet; case $? in 0) exec ${node} ${current}/src/server.mjs;; ${RECOVERY_HELD_EXIT}) exit 0;; *) exit 1;; esac`;
   return plist(service, dict([
     ['Label', str(service)],

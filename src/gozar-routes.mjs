@@ -373,10 +373,11 @@ export async function chooseRoute({ gozar, query, pick = pickCandidate, setup, m
 }
 
 function noCandidateError(catalog) {
-  const needsSetup = catalog.candidates.find(c => c.setup.state === 'action-required');
+  // Only a route that can meet the request is worth a setup step. A setup step of any other route leads nowhere.
+  const needsSetup = catalog.candidates.find(c => c.eligible && c.setup.state === 'action-required');
   if (needsSetup) return new RouteError('setup_required', 'A route needs one setup step before it can start.', { nextAction: needsSetup.setup.actions[0] ?? null });
-  if (catalog.candidates.length && catalog.candidates.every(c => c.setup.state === 'unsupported')) return new RouteError('unsupported', 'No route is supported on this computer yet.');
-  return new RouteError('requirements_unsatisfied', 'No route satisfies what Dalan needs.');
+  if (catalog.candidates.length && catalog.candidates.every(c => c.setup.state === 'unsupported')) return Object.assign(new RouteError('unsupported', 'No route is supported on this computer yet.'), { noRoute: true });
+  return Object.assign(new RouteError('requirements_unsatisfied', 'No route satisfies what Dalan needs.'), { noRoute: true });
 }
 
 // ---- durable routes and external services ----------------------------------------------------------------------------------------------
