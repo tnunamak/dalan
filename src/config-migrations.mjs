@@ -127,7 +127,7 @@ export const CONFIG_MIGRATIONS = Object.freeze([
   Object.freeze({ id: '0.9.91-publisher-missing-namespace', from: '0.9.90', to: '0.9.91', file: PUBLISHER_ATTESTATION, plan: planPublisher }),
   Object.freeze({ id: '0.9.91-limits-start-window', from: '0.9.90', to: '0.9.91', file: 'limits.json', plan: planLimits }),
   // optional: a workers.json this cannot safely rewrite (a link, another mode) is skipped, not a reason to refuse the update.
-  Object.freeze({ id: '0.9.111-workers-outside-effects', from: '0.9.110', to: '0.9.111', file: 'workers.json', plan: planWorkers, optional: true }),
+  Object.freeze({ id: '0.9.113-workers-outside-effects', from: '0.9.112', to: '0.9.113', file: 'workers.json', plan: planWorkers, optional: true }),
 ]);
 
 export const migrationsBetween = (fromVersion, toVersion, migrations = CONFIG_MIGRATIONS) =>

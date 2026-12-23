@@ -40,7 +40,7 @@ export function inboxItem(state) {
   return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,...evidence,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
 }
 function ownerItem(state,v) {
-  const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief)};
+  const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),...(v.moved_notice?{moved_notice:v.moved_notice}:{})};
   const failure=v.failure_type?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
   const get=`dalan get ${state.request_id}`;
   // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.
@@ -231,8 +231,9 @@ export function formatInbox(inbox) {
     // Two facts that stay apart: what Dalan's own checks saw, and the worker's own word that it did not finish.
     const tests=i.completion?.tests, checks=tests?` [Dalan's checks: ${tests==='none'?'none ran':tests}]`:'';
     const partial=i.completion?.partial?` [the worker's summary calls this partial: ${i.completion.partial}]`:'';
+    const moved=i.moved_notice?` [${i.moved_notice}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:i.group==='dot_pickup_stall'?
-      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+delivered+superseded+held+verification;
+      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+delivered+superseded+held+verification+moved;
     const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }

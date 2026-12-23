@@ -775,7 +775,9 @@ const handlers = {
     if(job.value?.request_id!==work) return unavailable();
     // The returned change is named in the report and not in the list of files.
     const patch=job.value.report?.workspace_evidence?.patch_artifact;
-    const matches=Array.isArray(job.value.artifacts)?job.value.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+    // What an earlier worker changed before the job moved is listed apart from the job's files.
+    const listed=[job.value.artifacts,job.value.set_aside_artifacts].flatMap(rows=>Array.isArray(rows)?rows:[]);
+    const matches=listed.filter(row=>row?.id===id||row?.artifact_id===id);
     if(!matches.length&&patch?.artifact_id===id) matches.push(patch);
     if(matches.length!==1) return unavailable();
     const {sha256,size}=matches[0];

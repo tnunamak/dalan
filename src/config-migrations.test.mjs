@@ -237,10 +237,10 @@ test('the actual 0.9.90 to 0.9.91 crossing repairs both missing fields without r
   assert.deepEqual(applyConfigMigrations(args).map(r=>r.status),['unchanged','unchanged']);
 });
 
-test('the update to 0.9.111 declares every undeclared worker as able to act outside Dalan, keeps owner values and a backup', () => {
+test('the update to 0.9.113 declares every undeclared worker as able to act outside Dalan, keeps owner values and a backup', () => {
   const workers = { default_execution: 'none', workers: { lark: { repos: [] }, heron: { repos: ['octo/cli'], unmediated_effects: false }, kite: { repos: [], unmediated_effects: true } } };
   const h = home({ 'workers.json': workers });
-  const args = { home: h.dir, fromVersion: '0.9.110', toVersion: '0.9.111' };
+  const args = { home: h.dir, fromVersion: '0.9.112', toVersion: '0.9.113' };
   const before = fs.readFileSync(h.file('workers.json'), 'utf8');
   assert.deepEqual(planConfigMigrations(args).map(m => [m.status, m.changes]), [['planned', ['Dalan now assumes worker lark can change things outside Dalan, for example push to GitHub, so a job it goes quiet on can pass to another worker. If it cannot, set "unmediated_effects": false for lark in workers.json.']]]);
   assert.equal(fs.readFileSync(h.file('workers.json'), 'utf8'), before);
@@ -249,7 +249,10 @@ test('the update to 0.9.111 declares every undeclared worker as able to act outs
   assert.equal(fs.readFileSync(applied.backup, 'utf8'), before);
   assert.deepEqual(h.read('workers.json').workers, { ...workers.workers, lark: { repos: [], unmediated_effects: true } });
   assert.equal(applyConfigMigrations(args)[0].status, 'unchanged');
-  assert.deepEqual(migrationsBetween('0.9.111', '0.9.112'), []);
+  // Also from the releases before, which went out without it, and never again after it.
+  for (const from of ['0.9.110', '0.9.111']) assert.deepEqual(migrationsBetween(from, '0.9.113').map(m => m.file), ['workers.json'], from);
+  assert.deepEqual(migrationsBetween('0.9.110', '0.9.112'), []);
+  assert.deepEqual(migrationsBetween('0.9.113', '0.9.114'), []);
 
   // A workers.json the update cannot rewrite safely is skipped; it does not stop the update.
   const linked = home({ 'real.json': workers });

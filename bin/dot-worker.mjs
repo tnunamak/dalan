@@ -522,7 +522,7 @@ function indexArtifacts(requestId,result) {
 }
 function indexArtifactIds(requestId,result) {
   const index=path.join(root,'artifact-index');fs.mkdirSync(index,{recursive:true,mode:0o700});
-  for(const entry of [...(result.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.artifact_ids||[]).map(x=>({artifact_id:x})),...(result.checks||[]).map(x=>({artifact_id:x.output_artifact_id})),result.report?.workspace_evidence?.patch_artifact,...(result.report?.workspace_evidence?.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.report?.workspace_evidence?.checks||[]).map(x=>({artifact_id:x.output_artifact_id}))]){
+  for(const entry of [...(result.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.set_aside_artifacts||[]).map(x=>({artifact_id:x.id})),...(result.artifact_ids||[]).map(x=>({artifact_id:x})),...(result.checks||[]).map(x=>({artifact_id:x.output_artifact_id})),result.report?.workspace_evidence?.patch_artifact,...(result.report?.workspace_evidence?.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.report?.workspace_evidence?.checks||[]).map(x=>({artifact_id:x.output_artifact_id}))]){
     const id=entry?.artifact_id; if(!id) continue;
     // Ids come from the bridge response. Never let one pick a path or abort the command that already got its result.
     if(typeof id!=='string'||!artifactIdPattern.test(id)) { console.error(`dalan: skipped invalid artifact id in response: ${JSON.stringify(String(id).slice(0,40))}`); continue; }

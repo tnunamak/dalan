@@ -2819,7 +2819,9 @@ export class Store {
       if(revises||supersedes) throw new Error('follows cannot be combined with revises or supersedes');
       if(follows.prior_id===payload.request_id) throw new Error('follows cycle');
       this.owner(follows.prior_id,follows.prior_token);
-      if(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(follows.prior_id)?.status!=='finished')
+      const prior=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(follows.prior_id);
+      // A job handed back for a used-up allowance ended too: the message about it says to send it again with --follows.
+      if(prior?.status!=='finished'&&!(prior?.status==='cancelled'&&prior.cancelled_reason?.startsWith('allowance_used_up:')))
         throw new Error('follows predecessor must be finished');
     }
     const followsId=follows?.prior_id??null;
@@ -5590,7 +5592,8 @@ export class Store {
     const attemptsView=sameJobAttempts.attemptsView(this.db,id);
     const runs=sameJobAttempts.runsView(this,id), moved=sameJobAttempts.movedNotice(this.db,id);
     const pendingPark=['queued','claimed'].includes(a.status)?openPark(this.db,id):null;
-    return {...(moved?{moved_notice:moved}:{}),...this.destinationFields(id),...(pendingPark?.state==='parked'?{waiting_for_question:{question_id:pendingPark.question_id,expires_at:iso(pendingPark.expires_ms)}}:{}),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,...(attemptsView?{attempts:attemptsView}:{}),...(runs.length>1||runs[0]?.partial?{runs}:{}),lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    const standing=sameJobAttempts.standingNotice(this.db,id,a);
+    return {...(moved?{moved_notice:moved}:{}),...(standing?{dalan_notice:standing}:{}),...this.destinationFields(id),...(pendingPark?.state==='parked'?{waiting_for_question:{question_id:pendingPark.question_id,expires_at:iso(pendingPark.expires_ms)}}:{}),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,...(attemptsView?{attempts:attemptsView}:{}),...(runs.length>1||runs[0]?.partial||moved?{runs}:{}),lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -8153,7 +8156,8 @@ export class Store {
     if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why,{words:summary})?sameJobAttempts.lateRefusalReply(id,claimId,why):null;
     const late=this.transaction(()=>{
       // With no reason to keep the job, only a clear 'cannot' says anything: an ending as done or failed lifts nothing.
-      if(why||outcome==='blocked') sameJobAttempts.noteReport(this,id,claimId,why,actor);
+      if(why||sameJobAttempts.saysCannot({outcome,summary,failureType})) sameJobAttempts.noteReport(this,id,claimId,why,actor);
+      if(!why&&outcome==='blocked') sameJobAttempts.noteLateEnding(this,id,claimId,actor,summary);
       return why&&sameJobAttempts.lateUsedUp(this,id,claimId,actor,{words:summary,failureType});
     });
     return late?sameJobAttempts.lateUsedUpReply(id,claimId,late.ends):null;
@@ -9931,11 +9935,12 @@ export class Store {
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
     }
     const requesterPickup=a.status==='finished'?this.requesterPickup(id):null;
+    const moved=sameJobAttempts.movedNotice(this.db,id);
     // Each run starts with a claim, so a job claimed fewer than three times cannot have three.
     const attempts=!['finished','cancelled'].includes(a.status)&&one("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'",id).n>=3
       ?sameJobAttempts.runsView(this,id).length:0;
     return {
-      ...(attempts>=3?{attempts_so_far:attempts}:{}),...(completion?{completion}:{}),
+      ...(attempts>=3?{attempts_so_far:attempts}:{}),...(completion?{completion}:{}),...(moved?{moved_notice:moved}:{}),
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
       finished_at:report?.created_at??null,outcome:report?.outcome??null,
       ...(verified?{verification:{state:verified.state,evidence:verified.evidence,reason:verified.reason}}:{}),

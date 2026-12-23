@@ -471,7 +471,7 @@ test('a NUL in the job\'s text is removed and said, and a command that cannot be
 test('a long answer keeps its start and its end and says that the middle was cut', async t => {
   const w = await world(), id = await w.send(t, script('echo THE-FIRST-LINE; seq 1 90000; echo THE-LAST-LINE'), ANSWER);
   const run = runner(t, w, { options: ['--quiet'] });
-  await run.says(/done: answer sent, not tested/);
+  await run.says(/done: answer sent, not tested by Dalan/);
   await stopRunner(run);
   const { result } = (await w.job(id)).report;
   assert.match(result, /^THE-FIRST-LINE\n1\n2\n[\s\S]*\[The middle was cut here: \d+ bytes\.\][\s\S]*\n90000\nTHE-LAST-LINE$/);
@@ -482,7 +482,7 @@ test('"tests passed" is said only when a test passed', async t => {
   const w = await world();
   await w.send(t, script('echo "# tests 3"; echo "# pass 0"; echo "# fail 0"; echo "# skipped 3"'), ANSWER);
   const run = runner(t, w);
-  await run.says(/done: answer sent, not tested/);
+  await run.says(/done: answer sent, not tested by Dalan/);
   await stopRunner(run);
 });
 

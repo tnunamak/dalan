@@ -1,3 +1,5 @@
+// What the runner's release says before the last line of a command that ended at once, so that the bridge can quote it.
+export const COMMAND_SAID=' It said: ';
 const DETAILS=Object.freeze({
   handed_back:Object.freeze(['run_ending','no_worker_started','refused','checkpoint_partial','unspecified']),
   tool_unavailable:Object.freeze(['workspace_unavailable','required_tool_missing','unspecified']),

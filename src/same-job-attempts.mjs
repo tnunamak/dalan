@@ -19,6 +19,8 @@ import {blockedReportReason} from './finish-result.mjs';
 import {hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 import {terminalSafeLine} from './terminal-safe.mjs';
 import {tooLongFor} from './stated-minutes.mjs';
+import {REPORT_NOTICE} from './owner-report-return.mjs';
+import {COMMAND_SAID} from './release-end-context.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
 const workerName=/^[a-z][a-z0-9_-]{0,31}$/;
@@ -36,6 +38,8 @@ const USED_UP=new Set(['usage_break','usage_cap']);
 const SAFETY_FAILURES=new Set(['provider_refusal','guardian_denied']);
 export const safetyRefusal=(outcome,failureType)=>outcome==='refused_by_provider'||SAFETY_FAILURES.has(failureType);
 export const usedUp=failureType=>USED_UP.has(failureType);
+// A report that says clearly that this worker cannot do the job.
+export const saysCannot=({outcome,summary,failureType})=>outcome==='blocked'&&(CANNOT_REASONS.has(blockedReportReason(summary))||CANNOT_FAILURES.has(failureType));
 const PARTIAL_BYTES=16*1024;
 
 export function migrateSameJobAttempts(db) {
@@ -193,7 +197,7 @@ export function forNextWorker(store,response) {
   if(!earlier.size) return response;
   const work=attemptWork(store.db,id);
   const oldRuns=new Set(store.db.prepare('SELECT id,claim_id FROM check_jobs WHERE request_id=?').all(id).filter(row=>!work.has(row.claim_id)).map(row=>row.id));
-  const {moved_notice,...shown}=response;
+  const {moved_notice,dalan_notice,...shown}=response;
   return {...shown,
     ...(response.progress?store.progressPage(id,null,{nextWorker:true}):{}),
     ...(response.runs?{runs:response.runs.map(run=>{ if(!earlier.has(run.worker)) return run; const {note,partial,...kept}=run; return kept; })}:{}),
@@ -282,7 +286,8 @@ const SAID={safety:'refused this job for safety',denied:'was denied a permission
 // A reason that was given is quoted, never called unclear: only a worker that gave none is said to have given none.
 const unclearly=words=>words?`did not do this job: "${words}"`:'did not do this job and gave no clear reason';
 // Why the job stays with a worker whose run is still on record, for the messages that say the job waits for it.
-const keptText=(ledger,why)=>why==='used_up'?'said its allowance is used up':why==='denied'?SAID.denied:unclearly(ledger.stays?.words);
+const keptText=(ledger,why)=>why==='used_up'?'said its allowance is used up':why==='denied'?SAID.denied
+  :why==='not_started'?'could not run its command':unclearly(ledger.stays?.words);
 
 const claimedBy=(db,id,claimId,{subject,worker})=>db.prepare("SELECT epoch FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' AND actor=? AND COALESCE(worker,?)=?")
   .get(id,claimId,`worker:${subject}`,worker,worker);
@@ -324,8 +329,8 @@ const theirReason=words=>words?`"${words}".`:'the worker gave no reason.';
 // next worker gets the job with nobody deciding that it should.
 const ASK_THE_USER="Show your user this reason. Whether to change the task, do it another way or drop it is your user's decision; do not send it to another worker without them.";
 
-// Whether what the sender was told of the job's end offers to send it again: it was handed back for a used-up allowance, or
-// ended on a reason that was not a refusal for safety.
+// Whether what the sender was told of the job's end is weaker than a refusal for safety: it was handed back for a used-up
+// allowance, or ended on a reason that was not one.
 function invitesAgain(db,id,a) {
   if(a.status==='cancelled') return /^(allowance_used_up|refusal):/.test(a.cancelled_reason??'');
   const report=a.status==='finished'&&db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
@@ -367,14 +372,13 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
     const report=db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(!again&&(earlier.length||report&&refusalNotice(id,{...report,blocked_reason:blockedReportReason(report.summary),
       workspace_evidence:JSON.parse(report.workspace_evidence??'null')}))) return true;
-    note=`[bridge] ${told}, ${from} The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get ${id}.${safety?` ${ASK_THE_USER}`:''}`;
+    note=`[bridge] ${told}, ${from} The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get ${id}. ${ASK_THE_USER}`;
   } else if(again) {
     note=`[bridge] BLOCKED: ${told}, ${from} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
   } else {
     // A message still being sent or waited for does not hold this stop back, as it would a sender's own cancel.
     store.cancelInTransaction(id,`${safety?'safety_refusal':'refusal'}: ${said}`,'system',{evenWhileSending:true});
-    note=`[bridge] BLOCKED: ${told}, ${from} Dalan stopped the job and passes it to no other worker. ${safety?ASK_THE_USER
-      :`Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`}`;
+    note=`[bridge] BLOCKED: ${told}, ${from} Dalan stopped the job and passes it to no other worker. ${ASK_THE_USER}`;
   }
   db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
   // After the cancel, which withholds what was still waiting to be sent. A message not yet sent is replaced by this one.
@@ -423,6 +427,41 @@ export function lateUsedUp(store,id,claimId,actor,{words,failureType}) {
 }
 export const lateUsedUpReply=(id,claimId,ends)=>ends?lateRefusalReply(id,claimId):{request_id:id,claim_id:claimId,terminal:true,result_authority:false,
   guidance:'Your report was recorded. This job is no longer yours. Nothing more is needed from you for it; call list_pending for your next job.'};
+// An ending that says no more than that its run did not get there, from a run whose job has passed on or ended: a time
+// limit, a command that failed, a folder that could not be made. It is kept for the sender, and nothing stops for it.
+export function noteLateEnding(store,id,claimId,actor,words) {
+  const db=store.db; need(db);
+  const a=assignmentRow(db,id);
+  if(!ordinary(store,a)) return;
+  const claim=db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+  if(claim&&store.takesOrdinaryCall(claim)) return;
+  const run=claimedBy(db,id,claimId,actor), ledger=readRow(db,id)?.ledger;
+  if(!run||db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)) return;
+  const has=ledger?ledger.attempts.at(-1).grant?.claim===claimId
+    :db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id===claimId;
+  if(has&&['queued','claimed'].includes(a.status)) return;
+  if(db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND reason='late_ended'").get(id,claimId)) return;
+  const {worker}=actor, said=theirWords(words).split(/\. (?=[A-Z])/)[0].replace(/\.$/,'');
+  store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,'late_ended',{claim_id:claimId,epoch:run.epoch,worker});
+  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+    .run(id,`${LATE}${worker}'s earlier run came back later without doing the job. That changes nothing for the job${said?`: "${said}"`:''}.`,store.stamp(),worker);
+}
+export const LATE='[bridge] Ended late: ';
+
+// Dalan's last word on a job that waits or that it stopped, while it still holds: a message can fail to arrive.
+export function standingNotice(db,id,{status,cancelled_reason}) {
+  if(!(['queued','claimed'].includes(status)||status==='cancelled'&&/^(safety_refusal|refusal|allowance_used_up):/.test(cancelled_reason??''))) return null;
+  const row=db.prepare("SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge] BLOCKED: %' ORDER BY id DESC LIMIT 1").get(id);
+  if(!row) return null;
+  // Of an open job, what was said before it changed worker or before a later run of it began is over. In the order of the
+  // job's events, not by the clock: two of them can carry the same time.
+  if(status!=='cancelled') {
+    const last=db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND (type='claimed' OR type='queued' AND reason GLOB 'handed_over to *' OR type='attempt_expired' AND reason GLOB 'owner_told:*') ORDER BY id DESC LIMIT 1").get(id);
+    if(!last?.reason?.startsWith('owner_told:')) return null;
+  }
+  return row.note.slice('[bridge] BLOCKED: '.length);
+}
+
 // The bridge's own messages to a sender, which carry no claim generation: 'refused' still counts after the job was stopped
 // or finished, 'told' while the job is open.
 export const bridgeNotice=id=>/^evt_(refused|told)_/.exec(String(id))?.[1]??null;
@@ -467,23 +506,33 @@ const tooLong=(store,worker,minutes)=>tooLongFor(store.limits?.workerLongestStat
 const hasJobTools=(db,id)=>!!db.prepare(`SELECT 1 FROM tool_grants WHERE substr(worker,1,1)='@'
   AND CASE WHEN json_valid(scope) THEN json_extract(scope,'$.request_id') END=? LIMIT 1`).get(id);
 
-// Whether `to` may take this job from `from`: a send that named it would be taken, it is reachable, it has no narrower way
-// to work on the job and it gets no wider grant.
-function mayReceive(store,a,payload,from,to) {
-  if(!choosableWorkers(store.workers,payload.execution_scope).includes(to)) return false;
-  if(tooLong(store,to,statedMinutes(store.db,a.request_id))||hasJobTools(store.db,a.request_id)) return false;
-  if(!allowedNow(store,to,payload,claimContext(a))||store.holdingBreak(to)||!heard(store,to)) return false;
+// Why `to` may not take this job from `from`; null when it may: a send that named it would be taken, it is reachable, it has
+// no narrower way to work on the job and it gets no wider grant. Where a right of the two is what differs, the words say
+// which, for the sender of a job that stays; anything else is ''.
+function whyNot(store,a,payload,from,to) {
+  if(!choosableWorkers(store.workers,payload.execution_scope).includes(to)) return '';
+  if(tooLong(store,to,statedMinutes(store.db,a.request_id))||hasJobTools(store.db,a.request_id)) return '';
+  if(!allowedNow(store,to,payload,claimContext(a))) {
+    const repo=(payload.inputs??[]).find(input=>input?.github_repo!==undefined)?.github_repo, profile=profileOf(store);
+    return repo&&!profile.legacy&&!profile.allowsRepo(to,repo)&&!repoConfirmed(store.db,a.request_id,to,repo)?`${to} is not allowed for ${repo}`:'';
+  }
+  if(store.holdingBreak(to)||!heard(store,to)) return '';
+  // A job of a worker that cannot act outside Dalan never goes to one that may.
+  if(store.workerUnmediatedEffects(from)===false&&store.workerUnmediatedEffects(to)!==false) return `${to} may change things outside Dalan, which ${from} may not`;
   try {
     if(usesRepo(payload)&&!store.workers.legacy) {
       const reads=worker=>profileOf(store).workers.get(worker)?.workspaceAllowed===true;
-      if((payload.execution_scope==='implementation'||reads(from))&&!reads(to)) return false;
+      if((payload.execution_scope==='implementation'||reads(from))&&!reads(to)) return `${to} has no repository tools`;
     }
     // The new worker's own relationship must be live and must allow exactly as much as the one that governs the job now.
     const next=store.relationshipForSubmission(to), now=governingId(store.db,a);
     const was=now&&store.db.prepare('SELECT publish_grant,worker_push_grant FROM relationships WHERE relationship_id=?').get(now);
-    return (was?.publish_grant??null)===(next?.publish_grant??null)&&(was?.worker_push_grant??null)===(next?.worker_push_grant??null);
-  } catch { return false; }
+    if((was?.publish_grant??null)!==(next?.publish_grant??null)) return `what ${to} may publish is not the same as for ${from}`;
+    if((was?.worker_push_grant??null)!==(next?.worker_push_grant??null)) return `what ${to} may push is not the same as for ${from}`;
+    return null;
+  } catch { return ''; }
 }
+const mayReceive=(store,a,payload,from,to)=>whyNot(store,a,payload,from,to)===null;
 
 const PENDING_CHECK="SELECT 1 FROM check_jobs k WHERE k.request_id=? AND (k.status='running' OR k.stop_verified IS NOT 1) LIMIT 1";
 const checkPending=(db,id)=>!!db.prepare(PENDING_CHECK).get(id);
@@ -621,7 +670,9 @@ function tellOnce(store,claim,why,text) {
   store.lifecycle(id,'attempt_expired','system',`owner_told:${why}`,claim);
   // One wake for the whole job besides its result: whatever comes after the first message is only in the job's history.
   const wake=!told.length;
-  const note=`[bridge] ${wake?'BLOCKED: ':''}${text} You can run it yourself instead: dalan cancel ${id}, then do the task.`, at=store.stamp();
+  const kept=keptBy(readRow(db,id)?.ledger??{},claim.claim_id);
+  const next=kept==='unclear'||kept==='denied'?ASK_THE_USER:`You can run it yourself instead: dalan cancel ${id}, then do the task.`;
+  const note=`[bridge] BLOCKED: ${text} ${next}`, at=store.stamp();
   db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,claim.worker);
   if(!wake) return;
   // No claim epoch in the body: a later claim must not withdraw this message before the sender has it.
@@ -647,8 +698,9 @@ function endJob(store,old,outcome,summary,reason,how) {
   const notes=store.db.prepare("SELECT note FROM progress WHERE request_id=? AND note NOT LIKE '[bridge]%' ORDER BY id DESC LIMIT 5").all(id).reverse()
     .map(r=>`- ${sentence(r.note)}`);
   const runs=runsView(store,id,how&&{claim:old.claim_id,how}).map((run,i)=>`${i+1}. ${run.worker}: ${run.words}${run.note?` ${run.note}`:''}`);
+  const next=outcome==='refused_by_provider'?ASK_THE_USER:`Run it yourself: the brief is in "dalan get ${id}".`;
   const result=[...(summary?[summary,'']:[]),...runs,...(notes.length?['','Last progress notes:',...notes]:[]),'',
-    `Run it yourself: the brief is in "dalan get ${id}". Dalan did not apply any of these attempts to your repository.`].join('\n');
+    `${next} Dalan did not apply any of these attempts to your repository.`].join('\n');
   return {ended:{receipt_id:store.systemTerminalReportInTransaction(id,old,outcome,summary,result,reason),failed:reason}};
 }
 
@@ -661,6 +713,9 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   // A safety refusal ends the job: nobody gets it again, also with hand-over off or a question open.
   if(how==='refused') return endJob(store,old,'refused_by_provider',words,'refused_by_provider',how);
   if(parked||!carrying(store)||savedProgress(disposition)) return null;
+  // The runner's command ended at once with an error. A program cannot tell a used-up allowance from another error, so the
+  // job stays with its worker and the sender, who decides what else to do with it, is told at once.
+  if(disposition?.detail==='no_worker_started') commandFailed(store,old,String(said??''));
   const cap=handbackCap(store), floor=attemptFloor(db,id);
   // This release is not in the receipts yet.
   const mine=handbacks(db,id,floor)+1, total=handbacks(db,id,0)+1;
@@ -674,7 +729,8 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
     }
   }
   const ledger=readRow(db,id)?.ledger;
-  if(mine<cap&&ledger?.handOver===true&&keptBy(ledger,old.claim_id))
+  // A command that failed at once has had its message above; a shorter one would hide it in dalan get.
+  if(mine<cap&&ledger?.handOver===true&&keptBy(ledger,old.claim_id)&&disposition?.detail!=='no_worker_started')
     tellOnce(store,old,'kept',`${old.worker} gave this job back${noOther(store,old)}. It waits for ${old.worker}.`);
   if(mine<cap) return null;
   const since=db.prepare("SELECT min(at) at FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
@@ -690,6 +746,17 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   }
   tellOnce(store,old,'cap',`${often}${noOther(store,old)}. Dalan stops after ${2*cap}.`);
   return null;
+}
+
+function commandFailed(store,old,said) {
+  const db=store.db, id=old.request_id, held=readRow(db,id), at=said.indexOf(COMMAND_SAID);
+  const words=at<0?'':sentence(terminalSafeLine(said.slice(at+COMMAND_SAID.length)));
+  if(held&&!held.ledger.terminal&&held.ledger.attempts.at(-1).grant?.claim===old.claim_id)
+    writeLedger(db,held.revision,{...held.ledger,revision:held.revision+1,stays:{claim:old.claim_id,why:'not_started'}});
+  const free=freeNow(store,id,old.worker);
+  const other=free.length?`Allowed and free now: ${free.join(', ')}. To use one, run dalan cancel ${id} and send the job again with dalan submit --worker NAME${sendWith(store,id)}.`
+    :'No other worker you allowed is free now.';
+  tellOnce(store,old,'not_started',`${old.worker}'s command ended at once with an error${words?`: "${words}"`:''}, so the job was not done. Dalan does not pass it on by itself: it waits for ${old.worker}, which takes it as usual once its runner is started again. ${other}`);
 }
 
 // Why nothing shows that this run stopped, or cannot have acted outside Dalan: in words, with the line to add where one
@@ -734,7 +801,10 @@ function noOther(store,claim) {
     if(kept) return `, and Dalan does not pass it on: ${claim.worker} ${keptText(ledger,kept)}`;
     // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
     const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
-    return because?`, and Dalan cannot pass it on: ${because}`:said;
+    if(because) return `, and Dalan cannot pass it on: ${because}`;
+    const barred=ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker))
+      .map(route=>whyNot(store,a,payload,claim.worker,route.worker)).find(Boolean);
+    return barred?`, and Dalan gives it to no other worker: ${barred}`:said;
   }
   return [...store.workers.workers.keys()].some(name=>name!==claim.worker&&allowedNow(store,name,payload,claimContext(a)))?'':said;
 }
@@ -835,7 +905,7 @@ function passAbandoned(store,before,ms,limit) {
     JOIN same_job_attempt_ledgers l ON l.job=a.request_id
     WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=? AND c.worker=a.target_worker AND json_extract(l.body,'$.handOver')=1
       AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=a.request_id AND p.state='parked')
-      AND NOT EXISTS(SELECT 1 FROM job_questions q WHERE q.request_id=a.request_id AND q.answered_at>?)`).iterate(before,before);
+      AND NOT EXISTS(SELECT 1 FROM job_questions q WHERE q.request_id=a.request_id AND q.answered_at>?) AND ${MOVED_AT}<=?`).iterate(before,before,before);
   const quiet=[];
   for(const claim of rows) {
     if(!called(store,claim.worker,ms)&&mayMove(store,claim,'worker_dark')) quiet.push(claim);
@@ -850,24 +920,28 @@ function passAbandoned(store,before,ms,limit) {
 
 // How often the queued jobs nobody took are looked at.
 const UNCLAIMED_PASS_MS=10_000;
+// When the job `a` last passed to another worker: the wait for that worker starts no earlier.
+const MOVED_AT="COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),'')";
 export function noticeUnclaimed(store,limit=20) {
   const ms=store.limits?.claimSilenceMs;
   if(!carrying(store)||!(ms>0)) return;
   const now=store.nowMs();
+  // While the bridge was down no worker could call it, so that time says nothing about any of them.
+  if(now-store.startedMs<ms) return;
   if(now>=store.unclaimedPassAt&&now-store.unclaimedPassAt<UNCLAIMED_PASS_MS) return;
   store.unclaimedPassAt=now;
   const before=new Date(store.nowMs()-ms).toISOString();
   // Only queued jobs that may still pass on: few, and looked at whether or not their sender has been told.
   let passed=0;
-  for(const row of store.db.prepare(`SELECT a.request_id,COALESCE(c.abandoned_at,a.created_at) since FROM assignments a
+  for(const row of store.db.prepare(`SELECT a.request_id,max(COALESCE(c.abandoned_at,a.created_at),${MOVED_AT}) since FROM assignments a
     JOIN same_job_attempt_ledgers l ON l.job=a.request_id LEFT JOIN claims c ON c.request_id=a.request_id
     WHERE a.status='queued' AND a.created_at<=? AND json_extract(l.body,'$.handOver')=1`).all(before)) {
     if(passed>=limit) break;
     if(passUnclaimed(store,row.request_id,row.since,ms)) passed++;
   }
   passAbandoned(store,before,ms,limit);
-  const query=store.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
-    WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=?
+  const query=store.db.prepare(`SELECT c.*,max(c.abandoned_at,${MOVED_AT}) waiting_since FROM assignments a JOIN claims c USING(request_id)
+    WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=? AND ${MOVED_AT}<=?
     AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed'))
     AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=a.request_id AND p.state='parked')
     AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
@@ -875,18 +949,18 @@ export function noticeUnclaimed(store,limit=20) {
     ORDER BY c.abandoned_at`);
   // Counted after the rows that are never told, so old ones of those cannot take up every place.
   const rows=[];
-  for(const claim of query.iterate(before)) {
+  for(const claim of query.iterate(before,before)) {
     if(ordinary(store,assignmentRow(store.db,claim.request_id))) rows.push(claim);
     if(rows.length>=limit) break;
   }
   // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody.
-  const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker FROM assignments a
-    WHERE a.status='queued' AND a.created_at<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
+  const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker,max(a.created_at,${MOVED_AT}) waiting_since FROM assignments a
+    WHERE a.status='queued' AND a.created_at<=? AND ${MOVED_AT}<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:unclaimed')
     AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
     ORDER BY a.created_at`);
-  for(const job of untaken.iterate(before)) {
+  for(const job of untaken.iterate(before,before)) {
     if(rows.length>=limit) break;
     if(ordinary(store,assignmentRow(store.db,job.request_id))&&!called(store,job.worker,ms)) rows.push(job);
   }
@@ -897,7 +971,7 @@ export function noticeUnclaimed(store,limit=20) {
       // A worker that had the job and gave it up has taken it: say that it has not taken it again.
       const had=claim.claim_id&&store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='claimed' AND worker=? LIMIT 1").get(claim.request_id,worker);
       const kept=had&&ledger?.handOver===true&&keptBy(ledger,claim.claim_id);
-      tellOnce(store,claim,'unclaimed',`this job has waited ${Math.round(ms/60000)} min for ${worker}${had?`: ${worker} had it before and has not taken it again`:` and ${worker} has not taken it`}.${kept?` Dalan does not pass it on: ${worker} ${keptText(ledger,kept)}.`:''}`);
+      tellOnce(store,claim,'unclaimed',`this job has waited ${minutesBetween(claim.waiting_since,store.stamp())} min for ${worker}${had?`: ${worker} had it before and has not taken it again`:` and ${worker} has not taken it`}.${kept?` Dalan does not pass it on: ${worker} ${keptText(ledger,kept)}.`:''}`);
     }
   });
 }
@@ -962,6 +1036,11 @@ function freeNow(store,id,except) {
   return [...profile.workers.keys()].filter(worker=>worker!==except&&allowedNow(store,worker,payload,claimContext(a))
     &&!tooLong(store,worker,statedMinutes(store.db,id))&&!store.holdingBreak(worker)&&heard(store,worker)&&store.freeLanes(subject,worker)>0);
 }
+// What follows the worker's name in a `dalan submit` that makes a job of the same kind as this one.
+function sendWith(store,id) {
+  const payload=JSON.parse(assignmentRow(store.db,id)?.payload??'{}'), repo=payload.inputs?.find(input=>input?.github_repo)?.github_repo;
+  return repo?` --repo ${repo}${payload.execution_scope==='implementation'?' --change':''} --brief "YOUR BRIEF"`:', with your brief';
+}
 // What the sender reads when a worker hands a job back because its allowance is used up. The code decides; the worker's
 // words are only quoted, for what they may say about when it can work again.
 export function usedUpNotice(store,id,{outcome,summary,worker,failure_type,workspace_evidence}) {
@@ -969,9 +1048,9 @@ export function usedUpNotice(store,id,{outcome,summary,worker,failure_type,works
   const who=worker??'The worker', words=theirWords(summary);
   const why=`${who}'s allowance at its provider is used up${words?` ("${words}")`:''}`;
   // A replacement of a job that ended with a patch is refused, so none is offered.
-  if(hasSealedWorkspacePatch(workspace_evidence)) return `${why}, so the work stopped there. What it changed up to then is sealed with this result and may not be all of it: read that patch and decide on it. Dalan does not pass the job on.`;
+  if(hasSealedWorkspacePatch(workspace_evidence)) return `${why}, so the work stopped there. What it changed up to then is kept with this result and may not be all of it: read that patch and decide on it. Dalan does not pass the job on.`;
   const free=freeNow(store,id,worker);
-  return `${why}, so Dalan does not pass the job on; ${free.length?`allowed and free now: ${free.join(', ')}`:'no other worker you allowed is free now'}. Send it again when you choose: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  return `${why}, so Dalan does not pass the job on; ${free.length?`allowed and free now: ${free.join(', ')}`:'no other worker you allowed is free now'}. Send it again when you choose: dalan submit --worker NAME --follows ${id}${sendWith(store,id)}. That is a new job, so name ${id} in the brief.`;
 }
 export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_reason,workspace_evidence},executionRisk=false) {
   const safety=safetyRefusal(outcome,failure_type);
@@ -980,7 +1059,7 @@ export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_re
   const who=worker??'The worker', words=theirWords(summary);
   const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`:`${who} refused this job for safety`;
   if(safety) return `${what}: ${theirReason(words)} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
-  return `${who} ${unclearly(words)}. Dalan does not pass it on. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  return `${who} ${unclearly(words)}. Dalan does not pass it on. ${ASK_THE_USER}`;
 }
 // What a worker's report said, kept for the sender when the job passes on.
 export function partialReport(summary,result) {
@@ -1018,17 +1097,27 @@ export function runsView(store,id,ending) {
     }
   }
   const attempts=readRow(db,id)?.ledger.attempts??[];
-  return runs.map(run=>{
+  const shown=runs.map(run=>{
     const receipt=run.how===null&&db.prepare('SELECT end_context_json FROM voluntary_release_receipts WHERE request_id=? AND claim_id=?').get(id,run.claim);
     const how=run.claim===ending?.claim?ending.how:run.to===undefined?'working':run.how??endKind(receipt?.end_context_json&&JSON.parse(receipt.end_context_json));
     const attempt=attempts.find(a=>a.grant?.claim===run.claim&&a.stage==='ended');
     const said=attempt?.said?`: "${attempt.said}"`:'';
-    const partial=attempt?.partial?{partial:attempt.partial}:{};
+    const partial=attempt?.partial?{partial:attempt.partial,partial_is:REPORT_NOTICE}:{};
     const words={working:'working',handed_back:`handed back after ${minutesBetween(run.from,run.to)} min`,
       worker_dark:'went quiet',never_started:'never started',declined:`said it cannot${said}`,refused:'refused',
       run_limit:'reached its run limit',completed:'finished',cancelled:'cancelled',withdrawn:'taken back by the owner'}[how];
     const kept=attempt&&db.prepare("SELECT note FROM progress WHERE request_id=? AND worker=? AND note LIKE '[bridge] Set aside:%' ORDER BY id DESC LIMIT 1").get(id,run.worker)?.note.slice('[bridge] '.length);
-    const note=[attempt?.unfenced&&`${run.worker} may still have acted outside Dalan (for example pushed a branch).`,kept].filter(Boolean).join(' ');
+    const late=db.prepare("SELECT note FROM progress WHERE request_id=? AND worker=? AND note LIKE ? ORDER BY id DESC LIMIT 1").get(id,run.worker,`${LATE}%`)?.note.slice(LATE.length);
+    const note=[attempt?.unfenced&&`${run.worker} may still have acted outside Dalan (for example pushed a branch).`,kept,attempt&&late].filter(Boolean).join(' ');
     return {worker:run.worker,how,words,...partial,...(note?{note}:{})};
   });
+  // A worker the job passed to that has not taken it has no run, and is listed all the same.
+  const openJob=['queued','claimed'].includes(assignmentRow(db,id)?.status);
+  attempts.forEach((attempt,i)=>{
+    if(attempt.grant||attempts.length<2) return;
+    const before=new Set(attempts.slice(0,i).map(x=>x.route.worker));
+    const words=attempt.stage==='ended'?'was not there to take it':openJob?'has not taken it yet':'never took it';
+    shown.splice(shown.findLastIndex(run=>before.has(run.worker))+1,0,{worker:attempt.route.worker,how:'untaken',words});
+  });
+  return shown;
 }

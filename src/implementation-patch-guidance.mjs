@@ -1,6 +1,7 @@
 // Worker guidance and advisory evidence only; neither changes scope or admission.
 import {RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {validPrBase} from './publication-binding.mjs';
+import {redactOutput} from './redaction.mjs';
 const IMPLEMENTATION_SEALED_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
 // Every job that is not given push guidance (v3 Amendment 12): the sealed patch is the whole return and the owner publishes it.
 export const IMPLEMENTATION_NO_PUSH_GUIDANCE="Return the sealed patch and do not push a branch or open a pull request: the owner publishes it.";
@@ -73,14 +74,19 @@ export function patchLeftOutNote(evidence) {
   return left?`Not in the patch, left out by Dalan: ${left}.`:null;
 }
 // The files that a diff leaves out, each with its reason, as one line of words; null when there is none.
-export function leftOutFiles(evidence) {
+export function leftOutFiles(evidence,say=reason=>reason) {
   const listed=Array.isArray(evidence?.diff_omissions)?evidence.diff_omissions:[];
   const left=listed.filter(entry=>entry.reason!=='excluded');
   if(!left.length)return null;
   const shown=left.slice(0,20),more=left.length-shown.length+Math.max(0,(evidence.diff_omissions_total??listed.length)-listed.length);
   // A name with a line break or another control sign is quoted, so that it cannot read as more of the note.
-  const name=file=>/[\x00-\x1f\x7f]/.test(file)?JSON.stringify(file):file;
-  return `${shown.map(entry=>`${name(entry.path)} (${entry.reason})`).join(', ')}${more?` and ${more} more`:''}`;
+  // A name is shown without a token in it, and only its start when it is very long.
+  const name=file=>{
+    if(typeof file!=='string') return 'more new files';
+    const clean=redactOutput(file), cut=clean.length>120?`${clean.slice(0,120)}...`:clean;
+    return /[\x00-\x1f\x7f]/.test(cut)?JSON.stringify(cut):cut;
+  };
+  return `${shown.map(entry=>`${name(entry.path)} (${say(entry.reason)})`).join(', ')}${more?` and ${more} more`:''}`;
 }
 
 export function implementationCompletionWarning(executionScope,outcome,evidence) {

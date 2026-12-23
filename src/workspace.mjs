@@ -585,6 +585,10 @@ function maskedOutputNote(paths,output) {
 
 // Entries a check or install leaves behind that no patch carries: dependency and build caches.
 const GENERATED_DIRS=new Set(['node_modules','.venv','target','__pycache__']);
+// Why a file of an ended attempt is in no patch, in words for the job's sender.
+const LEFT_OUT_WORDS={secret_in_file:'holds what looks like a password or token',too_many_untracked_files:'too many new files',too_large:'too large',
+  diff_total_cap:'too much in all',not_regular_file:'not an ordinary file',unreadable:'could not be read',unsafe_path:'a name Dalan does not accept',
+  ignored:'ignored by the repository',link:'a link'};
 const isGenerated=file=>file.split('/').some(part=>GENERATED_DIRS.has(part));
 // File names are bytes. A name that is not valid UTF-8 cannot be a JS string without loss, so it is carried as `<non-utf8 HEX "shown">`:
 // reversible (nameBytes), never equal to a scope path (so never writable), and readable in evidence and errors.
@@ -593,6 +597,15 @@ const decodeName=buf=>{try{return new TextDecoder('utf-8',{fatal:true}).decode(b
 const nameBytes=name=>{const m=RAW_NAME.exec(name);return m?Buffer.from(m[1],'hex'):Buffer.from(name);};
 const splitRaw=buf=>{const out=[];let start=0;for(let i=0;i<buf.length;i++) if(buf[i]===0){if(i>start) out.push(buf.subarray(start,i));start=i+1;}if(start<buf.length) out.push(buf.subarray(start));return out;};
 const splitNames=buf=>splitRaw(buf).map(decodeName);
+// What a diff passes over without a word: a file that the repository ignores, and a new link.
+function unseenByDiff(dir) {
+  const others=extra=>{
+    const run=spawnSync('git',['-C',dir,'ls-files','-z','--others','--exclude-standard',...extra],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
+    return run.status===0?splitNames(run.stdout).filter(file=>!isGenerated(file)):[];
+  };
+  const isLink=file=>{try{return fs.lstatSync(path.join(dir,file)).isSymbolicLink();}catch{return false;}};
+  return [...others(['--ignored']).map(file=>({path:file,reason:'ignored'})),...others([]).filter(isLink).map(file=>({path:file,reason:'link'}))];
+}
 const absBytes=(dir,name)=>Buffer.concat([Buffer.from(dir+path.sep),nameBytes(name)]);
 // An untracked file above the cap, or one that cannot be read, is left out of the diff and named in `omissions` ({path,size,reason}).
 // The diff stays bounded: the cap keeps `git diff --binary` output (base85, about 1.25x) well under its 12 MiB buffer.
@@ -1405,8 +1418,10 @@ export class Workspace {
       diff=this.diff(dir,row.base_sha,this.diffFilter(request.assignment),this.diffScope(request,dir));
     } catch {}
     // A patch with what looks like a token in it is one that the owner cannot download: then the files are what is kept.
-    const withheld=!!diff?.patch&&!!artifactSecretRule(Buffer.from(diff.patch)), left=diff&&leftOutFiles({diff_omissions:diff.omissions});
-    const whole=!!diff&&!diff.omissions.length&&!withheld;
+    const withheld=!!diff?.patch&&!!artifactSecretRule(Buffer.from(diff.patch));
+    const omitted=diff?[...diff.omissions,...unseenByDiff(dir).filter(one=>!diff.omissions.some(other=>other.path===one.path))]:[];
+    const left=leftOutFiles({diff_omissions:omitted},reason=>LEFT_OUT_WORDS[reason]??reason);
+    const whole=!!diff&&!omitted.length&&!withheld;
     if(whole&&!diff.patch) return;
     const worker=this.store.db.prepare("SELECT worker FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' LIMIT 1").get(requestId,row.claim_id)?.worker??'the worker';
     const id=`art_${randomUUID()}`, kept=path.join(root,'set-aside',`${requestId}-${row.claim_id}`);
@@ -1422,7 +1437,12 @@ export class Workspace {
           .run(requestId,`[bridge] Set aside: what ${worker} changed before the job moved is not part of it. ${where}`,this.store.stamp(),worker);
       });
     } catch(error) { for(const cleanup of rollback) cleanup(); throw error; }
-    if(!whole) { fs.mkdirSync(path.dirname(kept),{recursive:true,mode:0o700}); fs.renameSync(dir,kept); }
+    if(!whole) {
+      fs.mkdirSync(path.dirname(kept),{recursive:true,mode:0o700});
+      // Moved by git, the folder stays a checkout that git can read.
+      const mirror=savedWorkspaceMirror(dir,requestId);
+      if(!mirror||spawnSync('git',['-C',mirror,'worktree','move',dir,kept],{timeout:60000,env:gitEnv()}).status!==0) fs.renameSync(dir,kept);
+    }
   }
   // Right after a job moves, and at start for a move that a crash cut short.
   setAsideEndedCheckouts(requestId=null) {

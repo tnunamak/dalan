@@ -1,4 +1,4 @@
-// `dalan worker run NAME [--max 60m] [--quiet] -- COMMAND...`: Dalan starts your second agent for you. A plain program that asks
+// `dalan worker run NAME [--max 60m] [--quiet|--show-output] -- COMMAND...`: Dalan starts your second agent for you. A plain program that asks
 // for work, takes one job, makes a new folder with the exact commit, starts COMMAND there with the job as its last
 // argument, sends the changes and the last words back, and waits for the next one. It signs in, claims and finishes
 // through the same worker address as every other worker; it adds no new way into Dalan.
@@ -19,6 +19,7 @@ import { humanSeam } from './human-confirmation.mjs';
 import { defaultPath } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
+import { COMMAND_SAID } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -27,11 +28,11 @@ import { signInEnding } from './client-approval.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
-export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet] -- COMMAND...';
+export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--show-output] -- COMMAND...';
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
 const RESULT_BYTES = 262_144; // the longest result finish takes
 const SAID_BYTES = 120 * 1024; // of the start of what the command says, and as much of its end
-const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, waitMs: 60_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, hintMs: 30_000 };
+const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, waitMs: 60_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, hintMs: 30_000, silentMs: 120_000 };
 
 export function parseRunArgs(argv) {
   const split = argv.indexOf('--');
@@ -40,15 +41,17 @@ export function parseRunArgs(argv) {
   const bad = why => new Error(`${why}\n${RUN_USAGE}`);
   if (!name || name.startsWith('-')) throw bad('Name the worker.');
   if (!command.length) throw bad('Put the command to run after "--".');
-  let max = '60m', quiet = false;
+  let max = '60m', quiet = false, showOutput = false;
   for (let i = 0; i < options.length; i++) {
     if (options[i] === '--quiet') quiet = true;
+    else if (options[i] === '--show-output') showOutput = true;
     else if (options[i] === '--max') max = options[++i] ?? '';
     else throw bad(`Unknown option ${JSON.stringify(options[i])}.`);
   }
   const time = /^([1-9]\d{0,5})(s|m|h)$/.exec(max);
   if (!time) throw bad('--max is a time such as 90s, 60m or 2h.');
-  return { name, command, quiet, max, maxMs: Number(time[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[time[2]] };
+  if (quiet && showOutput) throw bad('Use --quiet or --show-output, not both.');
+  return { name, command, quiet, showOutput, max, maxMs: Number(time[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[time[2]] };
 }
 
 const repositoryOf = assignment => assignment.inputs?.find(input => input.github_repo);
@@ -118,15 +121,16 @@ export function middleCut(text, limit = RESULT_BYTES) {
 }
 
 export async function runWorker(options, deps = {}) {
-  const { name, command, quiet, max, maxMs } = options;
+  const { name, command, quiet, showOutput, max, maxMs } = options;
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
   const quick = Number(readFixtureEnv('DALAN_TEST_WORKER_RUN_MS', env)) || 0;
-  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, waitMs: quick * 20, fastMs: quick * 30, hintMs: quick * 100 } : {}), ...deps.timing };
-  // The command's own output goes to the terminal as it comes; a line of the runner's starts on a new line.
-  let midLine = false;
-  const pass = (stream, chunk) => { if (!quiet) { stream.write(chunk); midLine = chunk.at(-1) !== 10; } };
-  const say = line => { out.write(`${midLine ? '\n' : ''}${line}\n`); midLine = false; };
+  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, waitMs: quick * 20, fastMs: quick * 30, hintMs: quick * 100, silentMs: quick * 10 } : {}), ...deps.timing };
+  // The command's own output is captured, and reaches the terminal as it comes only with --show-output. A line of the
+  // runner's starts on a new line, or takes the place of the "still running" line.
+  let midLine = false, running_line = '';
+  const pass = (stream, chunk) => { if (showOutput) { stream.write(chunk); midLine = chunk.at(-1) !== 10; } };
+  const say = line => { out.write(`${running_line ? '\r\x1b[K' : midLine ? '\n' : ''}${line}\n`); midLine = false; running_line = ''; };
   const clock = (at = Date.now()) => new Date(at).toTimeString().slice(0, 5);
   const report = line => say(`${clock()}  ${line}`);
   const pause = ms => delay(ms, undefined, { signal: stop }).catch(() => {});
@@ -376,8 +380,10 @@ export async function runWorker(options, deps = {}) {
   // The command ran and did not deliver. A program cannot tell whether another try would go better (a used-up allowance
   // looks like any other error), so the sender decides: `needs_decision` says that, and it is never a reason for Dalan
   // to give the job to another worker by itself.
+  const lastLines = (output, errors) => [output, errors].flatMap(text => text.split('\n').filter(line => line.trim()).slice(-3)).map(line => terminalSafeLine(line).slice(0, 300));
+  const indented = lines => lines.map(line => `  ${line}`).join('\n');
   const undone = (what, output, errors) => {
-    const last = [output, errors].flatMap(text => text.split('\n').filter(line => line.trim()).slice(-3)).map(line => terminalSafeLine(line).slice(0, 300));
+    const last = lastLines(output, errors);
     return blocked('needs_decision', `the command of worker "${name}" ${what}. Sending the job again, to ${name} or to another allowed worker, is your choice.${last.length ? `\nIts last lines:\n${last.join('\n')}` : ''}`,
       [output, errors].filter(Boolean).join('\n\n'));
   };
@@ -430,8 +436,11 @@ export async function runWorker(options, deps = {}) {
       }
       if (running) {
         const { child, record } = running;
-        child.stdout.on('data', chunk => { stdout.add(chunk); pass(out, chunk); });
-        child.stderr.on('data', chunk => { stderr.add(chunk); pass(err, chunk); });
+        // Some agents say nothing and do not end once their free limit is used up: a long silence is said, and stops nothing.
+        let heard = Date.now();
+        const silence = () => Date.now() - heard >= timing.silentMs ? span(Date.now() - heard) : '';
+        child.stdout.on('data', chunk => { heard = Date.now(); stdout.add(chunk); pass(out, chunk); });
+        child.stderr.on('data', chunk => { heard = Date.now(); stderr.add(chunk); pass(err, chunk); });
         const ended = new AbortController();
         const closed = new Promise(resolve => child.once('close', resolve));
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
@@ -445,13 +454,17 @@ export async function runWorker(options, deps = {}) {
             else if (exit) break;
             else if (Date.now() - began >= maxMs) why = 'time';
             else {
+              // Only a terminal can rewrite a line; a log file gets nothing while the command runs.
+              const quietFor = silence();
+              const now = out.isTTY && !quiet && !showOutput ? `${clock()}  still running, ${span(Date.now() - began)}${quietFor ? `; nothing said for ${quietFor} (the agent may be at its limit)` : ''}` : '';
+              if (now && now !== running_line) { out.write(`\r${now}\x1b[K`); running_line = now; }
               const status = await jobStatus(job);
               if (status) why = `over:${status}`;
               else if (Date.now() - beat >= timing.beatMs || job.unread && !told) {
                 told = !!job.unread;
                 beat = Date.now();
                 // A note that changes keeps the job's time limit moving.
-                await call('progress', { ...ids(job), note: `The command is running (${Math.round((beat - began) / 1000)} s).${job.unread ? ` ${UNREAD_NOTE}` : ''}` }).catch(error => { if (error.fatal) throw error; });
+                await call('progress', { ...ids(job), note: `The command is running (${Math.round((beat - began) / 1000)} s).${job.unread ? ` ${UNREAD_NOTE}` : ''}${quietFor ? ` It has said nothing for ${quietFor}.` : ''}` }).catch(error => { if (error.fatal) throw error; });
               }
             }
           }
@@ -473,9 +486,10 @@ export async function runWorker(options, deps = {}) {
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
           const said = lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
           await tellSender(job, state);
-          await handBack(job, 'The command ended at once with an error.', { end_kind: 'handed_back', detail: 'no_worker_started' });
+          await handBack(job, `The command ended at once with an error.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
           report('The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again. The command said:');
-          say(`  ${said}`);
+          const last = quiet || showOutput ? [] : lastLines(output, errors);
+          say(indented(last.length ? last : [said]));
           halt = true;
           return;
         }
@@ -543,13 +557,17 @@ export async function runWorker(options, deps = {}) {
       // Dalan may hand the next job over with the answer.
       for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
       const test = parseTestSummary(output).test_count;
-      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'not tested';
+      const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'not tested by Dalan';
       if (cause) {
         const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
-        report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : why}`);
+        report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : terminalSafeLine(why)}`);
+        const last = cause.summary.split('\nIts last lines:\n')[1];
+        if (last && !quiet && !showOutput) say(indented(last.split('\n')));
         if (reply.moved) say('  Dalan gave the job to another worker.');
       }
       else report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
+      if (files.length) say(`  ${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`);
+      say(`  Full text: ${dalan} get ${job.request_id}`);
       // A job that was refused before the command started says nothing about the command.
       if (refusedForTools) return;
       if (cause && Date.now() - started < timing.fastMs && elapsed < timing.fastMs) {
@@ -580,7 +598,8 @@ export async function runWorker(options, deps = {}) {
         cancelled = await jobStatus(left) === 'cancelled';
         if (!cancelled) {
           await tellSender(left, left);
-          if (await handBack(left, 'An earlier run of the runner was cut off.')) report('An earlier run was cut off. Its job is back in the queue.');
+          report(await handBack(left, 'An earlier run of the runner was cut off.') ? 'An earlier run was cut off. Its job is back in the queue.'
+            : 'An earlier run was cut off. Its job has since passed to another worker or ended, so nothing is sent.');
         }
       } else if (left.claim && !left.claim_id) {
         // The answer to taking a job was lost. Asking again gives the same job, never a second one.

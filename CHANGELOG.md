@@ -4,20 +4,26 @@
 
 When the worker that has a job disappears, Dalan can give the job to another worker you allowed. When a worker refuses a job, the decision is yours.
 
+### Before you update
+
+- The update writes `"unmediated_effects": true` into `workers.json` for each worker that does not say whether it can act outside Dalan, and keeps a backup of the file. It changes no value that you set. Set `false` for a worker that cannot.
+
 ### Changes
 
-- **A job no longer waits for a worker that is gone.** A job that names no worker can pass to another worker that you had allowed for its repository when you sent it: after 30 minutes without a sign of work (also after you stopped its runner, or its command ended at once with an error), when the worker says it cannot do it, or after it handed the job back 5 times. It stays at most 3 workers' turns, and never goes to a worker that may publish or push more than the first. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. `"carry_jobs": false` in `limits.json` turns this off; `"claim_silence_ms"` and `"handback_cap"` change the limits.
-- **You read one sentence about it,** such as `w1 went quiet, so Dalan gave the job to w2.`, with the job's status and with its result.
+- **A job no longer waits for a worker that is gone.** A job that names no worker can pass to another worker that you had allowed for its repository when you sent it: after 30 minutes without a sign of work (also after you stopped its runner), when the worker says it cannot do it, or after it handed the job back 5 times. It stays at most 3 workers' turns, unless you set another number, and never goes to a worker that may publish, push or change things outside Dalan when the first may not. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. `"carry_jobs": false` in `limits.json` turns this off; `"claim_silence_ms"` and `"handback_cap"` change the limits.
+- **You read one sentence about it,** such as `w1 went quiet, so Dalan gave the job to w2.`, with the job's status, in your inbox and with its result.
 - **A change job does not stop at a worker without repository tools** when it names no worker and another allowed worker has them: it passes to that worker. A job that names its worker stays there and says why.
-- **What an earlier worker changed stays in a folder** when Dalan would not let you download a patch of it, or would leave a file out of one, and you are told why.
+- **What an earlier worker changed is kept for you.** `dalan get` prints the command that downloads it. When Dalan would not let you download a patch of it, or would leave a file out of one, it stays in a folder, and you are told why.
 - **`dalan worker run` stops its command for a job that passed on,** keeps the folder if anything in it did not arrive, and takes the next job.
 - **You can leave the worker name out when several workers are set up.** Dalan picks one that you allowed for the repository. Name a worker when the job must stay with it.
 - **A refusal for safety ends the job.** Dalan offers it to no other worker. The worker's reason is on the job at once, with no command for sending the job elsewhere, and goes to you in a message where your job can get one. A refusal that arrives after the job passed on counts too.
-- **An ending with no clear reason also stops the job,** and you read the worker's own words.
+- **An ending with no clear reason also stops the job,** and you read the worker's own words. As after a refusal, no command for sending it again comes with it. A late report that a run failed, timed out or could not send its result is no refusal: it is on the job, and stops nothing.
 - **A worker that has used up its allowance hands the job back to you,** and the message names the other workers that are free.
+- **A runner whose command ends at once with an error keeps the job,** and you are told at once what the command said and which other workers are free.
+- **`dalan worker run` shows a few lines for each job:** its title, that it still runs, what came out, the changed files and `dalan get ID`. It says when your command has been silent for 2 minutes. A job that was not checked says `not tested by Dalan`. `--show-output` shows all that your command prints, as before.
 - **Dalan says once about a job that is stuck** why it stays and what you can do. `dalan get` and `dalan wait` show it, and where your job can get messages you get one.
 - **Dalan keeps answering while it copies a repository for the next worker.**
-- **`dalan service workspace on` can be run again after a failed restart.** Before, it could then answer that nothing changed, while your workers were still without the tools.
+- **`dalan service workspace on|off` can be run again after a failed restart.** A failed run now puts the settings back. Before, the next one could answer that nothing changed, while the service still ran as before.
 - **Without an installed service, `dalan service workspace` says so** and what to do instead, not `ENOENT`.
 - **`dalan worker run` no longer says that repository tools are off on a legacy profile** when your bridge allows them.
 - **Jobs that are refused because the tools are off no longer stop the runner** after three of them.

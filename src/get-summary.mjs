@@ -15,14 +15,11 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (job.moved_notice) lines.push(job.moved_notice);
   // Dalan's own word on a job that waits or that it stopped. A message can fail to arrive; this stays with the job.
-  if (state === 'queued' || state === 'cancelled' && /^(safety_refusal|refusal|allowance_used_up):/.test(job.cancelled_reason ?? '')) {
-    const told = (job.progress ?? []).map(p => p?.note).findLast(n => typeof n === 'string' && n.startsWith('[bridge] BLOCKED: '));
-    if (told) lines.push(told.slice('[bridge] BLOCKED: '.length));
-  }
+  if (job.dalan_notice) lines.push(job.dalan_notice);
   if (job.runs?.length) {
     lines.push(`${job.runs.length} attempt${job.runs.length === 1 ? '' : 's'} so far:`);
     for (const [i, run] of job.runs.entries()) lines.push(`  ${i + 1}. ${run.worker}: ${run.words}`, ...(run.note ? [`     ${run.note}`] : []),
-      ...(run.partial ? ['     Its partial report (not the result of this job):', ...run.partial.split('\n').map(line => `       ${line}`)] : []));
+      ...(run.partial ? [`     Its partial report (not the result of this job). ${REPORT_NOTICE_LINE}`, ...run.partial.split('\n').map(line => `       ${line}`)] : []));
   } else if (job.attempts?.list?.length > 1) {
     lines.push(`Attempts (${job.attempts.list.length} of at most ${job.attempts.cap}):`);
     for (const a of job.attempts.list) lines.push(`  ${a.number}. ${a.worker}: ${a.stage}${a.expired ? ' (expired, not proved stopped)' : ''}${a.end_reason ? `, ended ${a.end_reason}${a.tool ? ` (${a.tool})` : ''}` : ''}`);
@@ -172,12 +169,15 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
   if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600`;
-  if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}`;
+  // Who had the job before, in a line of its own.
+  const moved = result?.moved_notice ? `\n${result.moved_notice}` : '';
+  if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}${moved}`;
+  if (state === 'cancelled' && result.dalan_notice) return `Job ${id}: cancelled. ${result.dalan_notice}${moved}`;
   const tail = state === 'cancelled' ? '' : `. Read it with: ${cli} get ${id}`;
   const verified=result?.delegated_result?.verification;
   const settled=['passed','failed','not_run'].includes(verified?.state)&&verified.reason!=='verification_pending';
   const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
   const evidence=verificationSummary(result?.verification_evidence);
-  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}`;
+  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${moved}`;
 }

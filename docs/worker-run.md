@@ -28,10 +28,10 @@ A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO
 ## What happens for each job
 
 1. Dalan makes a new folder with the exact commit of the job. It fetches with your own Git sign-in, so a private repository works when `git fetch` works for you. Files that Dalan withholds are not in the folder.
-2. It starts the command in that folder, with the job as its last argument. You see what the command says while it runs.
+2. It starts the command in that folder, with the job as its last argument. You see the time and the job's title, and on a terminal one line that says that it still runs and for how long. When the command has said nothing for 2 minutes, that line says so too: some agents wait without a word once their free limit is used up. Nothing is stopped for that. What the command prints is not shown; `--show-output` shows all of it.
 3. It sends back the changes and what the command said, removes the folder when nothing in it would be lost, and waits for the next job. A very long answer keeps its start and its end, and says that the middle was cut.
 
-The result line says `done` or `blocked`. `not tested` means that the command reported no test run; `the worker says: tests passed` is what the command printed, not a check by Dalan.
+The result line says `done` or `blocked`. Below it are the names of the changed files (at most five, then how many more) and the command that shows the full text, `dalan get ID`. When the command did not deliver, its last lines are there too. `not tested by Dalan` means that the command reported no test run that Dalan could read, and Dalan checked nothing itself; `the worker says: tests passed` is what the command printed, not a check by Dalan.
 
 ## When the command does not deliver
 
@@ -39,9 +39,9 @@ A job is `blocked` when its command stopped with an error after 30 s or more, re
 
 ## When the job passes to another worker
 
-A job that you sent without naming a worker can pass to another worker that you had allowed for its repository when you sent it. That happens after 30 minutes without a sign of work (the computer sleeps, the runner was killed or stopped, or the command ended at once with an error and you did not start the runner again), when the runner cannot give its command a text that long, or when repository tools are off for its worker and the job changes code. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. Whoever sent the job reads one sentence, such as `w1 went quiet, so Dalan gave the job to w2.`
+A job that you sent without naming a worker can pass to another worker that you had allowed for its repository when you sent it. That happens after 30 minutes without a sign of work (the computer sleeps, or the runner was killed or stopped), when the runner cannot give its command a text that long, or when repository tools are off for its worker and the job changes code. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. Whoever sent the job reads one sentence, such as `w1 went quiet, so Dalan gave the job to w2.`
 
-A runner that comes back after that stops its command, says `Dalan took this job back`, keeps the folder if anything in it did not arrive, and waits for the next job. Nothing that it does late changes the job.
+A runner that comes back after that stops its command, says `Dalan took this job back`, keeps the folder if anything in it did not arrive, and waits for the next job. What it sends late changes nothing for the job, unless the command's own words refuse it for safety. A command that ends at once with an error is different: the job stays with its worker.
 
 ## When the folder stays
 
@@ -69,8 +69,8 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command. When Dalan does not answer, the runner says that Dalan still holds the job; start it again to settle that.
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
 - **`--max 60m`** is the longest one job may take; `90s` and `2h` work too.
-- **`--quiet`** keeps the command's output off the terminal.
-- **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again.
+- **`--show-output`** passes everything that the command prints to your terminal as it comes. **`--quiet`** shows none of it, also not its last lines or the line that says it still runs. What Dalan sends back to the sender is the same in all three cases.
+- **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one.
 - **Three jobs in a row that fail within 30 s** also stop the runner.
 - **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job.
 

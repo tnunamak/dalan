@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
-import { beginPairing } from './demo-worker.mjs';
+import { beginPairing, openSession } from './demo-worker.mjs';
 import { formatGetSummary } from './get-summary.mjs';
 import { defaultPath } from './paths.mjs';
 import { reservedPort } from './test-support/port.mjs';
@@ -174,10 +174,11 @@ test('on a legacy profile the runner does not ask for a setting of the worker', 
 
 test('a job is taken, done in a new folder with the exact commit, and handed back; one runner for each name', async t => {
   const w = await world(), id = await w.send(t, 'edit'), run = runner(t, w);
-  await run.says(/done: 1 file changed, not tested/);
+  await run.says(/Full text: /);
   assert.match(run.out(), /You are letting this program work as "w1"/);
   assert.match(run.out(), /with your own rights, without a sandbox\.\n.*can come from outside.*\n {2}Its sign-in lasts at most 90 days, and at most 30 days without use\.\n {2}Undo: .*dalan connect revoke w1\n/);
-  assert.match(run.out(), /^I added a line\.$/m, 'the command speaks on the terminal');
+  assert.match(run.out(), new RegExp(`done: 1 file changed, not tested by Dalan\n {2}README\\.md\n {2}Full text: \\S* ?dalan get ${id}\n`));
+  assert.doesNotMatch(run.out(), /^I added a line\.$|still running|\r/m, 'a pipe gets neither the command\'s words nor a running line');
   assert.equal(JSON.parse(await w.cli('connect', 'pending', '--json')).window, null, 'the window it opened is closed again');
   const job = await w.job(id);
   assert.equal(job.status, 'finished');
@@ -227,7 +228,7 @@ test('a sign-in older than an hour is renewed, by the clock or when Dalan refuse
     fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), access_token: 'no-longer-good', expires_at }));
     await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' });
     const run = runner(t, w);
-    await run.says(/done: answer sent, not tested/);
+    await run.says(/done: answer sent, not tested by Dalan/);
     assert.doesNotMatch(run.out(), /Signing in/);
     run.child.kill('SIGINT');
     assert.equal(await run.exited, 0);
@@ -236,8 +237,8 @@ test('a sign-in older than an hour is renewed, by the clock or when Dalan refuse
 
 test('Ctrl-C stops the command and hands the job back; after the runner is killed, the next start does both', async t => {
   const w = await world(), id = await w.send(t, 'wait');
-  const first = runner(t, w), command = await pidOfCommand(w);
-  await first.says(/^working on it$/m); // what the command says is on the terminal while it runs
+  const first = runner(t, w, { options: ['--show-output'] }), command = await pidOfCommand(w);
+  await first.says(/^working on it$/m); // with --show-output, what the command says is there while it runs
   assert.equal(alive(command), true);
   first.child.kill('SIGINT');
   assert.equal(await first.exited, 0);
@@ -291,10 +292,13 @@ test('a command that ends at once with an error gives the job back, and no job i
   const w = await world(), id = await w.send(t, 'fail'), other = await w.send(t, 'edit'), run = runner(t, w);
   assert.equal(await run.exited, 1);
   assert.match(run.out(), /ended at once with an error\. The job is back in the queue.*until you start the runner again\. The command said:\n {2}You have used up your free quota\./);
-  assert.match(run.err(), /You have used up your free quota\./);
+  assert.equal(run.err(), '', 'what the command printed is not passed through');
   assert.equal(run.out().match(/ {2}started$/gm).length, 1);
   for (const job of [await w.job(id), await w.job(other)]) assert.equal(job.status, 'queued');
   assert.equal((await w.job(id)).timing.attempts.length, 1);
+  // The sender reads it now, with what the command said; no other job is spoken for.
+  assert.match((await w.job(id)).dalan_notice, /^w1's command ended at once with an error: "You have used up your free quota\.", so the job was not done\./);
+  assert.equal((await w.job(other)).dalan_notice, undefined);
 });
 
 test('three jobs in a row that fail at once, without an error, stop the runner, which shows the last words', async t => {
@@ -452,8 +456,8 @@ test('inside a job the dalan command reads, and refuses what would send work or 
 });
 
 test('the command line is read as written, and the command gets your environment without Dalan in it', () => {
-  assert.deepEqual(parseRunArgs(['a', '--max', '90s', '--', 'x', '--help', '--']), { name: 'a', command: ['x', '--help', '--'], quiet: false, max: '90s', maxMs: 90_000 });
-  for (const bad of [[], ['a'], ['a', '--'], ['--', 'x'], ['a', '--max', '1d', '--', 'x'], ['a', '--fast', '--', 'x']]) assert.throws(() => parseRunArgs(bad), /usage: dalan worker run/);
+  assert.deepEqual(parseRunArgs(['a', '--max', '90s', '--', 'x', '--help', '--']), { name: 'a', command: ['x', '--help', '--'], quiet: false, showOutput: false, max: '90s', maxMs: 90_000 });
+  for (const bad of [[], ['a'], ['a', '--'], ['--', 'x'], ['a', '--max', '1d', '--', 'x'], ['a', '--fast', '--', 'x'], ['a', '--quiet', '--show-output', '--', 'x']]) assert.throws(() => parseRunArgs(bad), /usage: dalan worker run/);
   assert.equal(resolveHelp(['worker', 'run', 'a', '--', 'x', '--help']), null);
   assert.match(resolveHelp(['worker', 'run', '--help']).text, /run NAME/);
   assert.deepEqual(commandEnv({ A: '1', DALAN_HOME: 'h', BRIDGE_PATH_SECRET: 's', URL: 'http://x/s3cret/mcp' }, ['s3cret']), { A: '1' });
@@ -529,7 +533,7 @@ test('beside `dalan try --local`, one answer signs the runner in and the trial\'
   // The two terminals show one code: the person compares them before answering.
   assert.equal(ASKED_CODE.exec(both.out())[1], OWN_CODE.exec(both.runOut())[1]);
   both.child.stdin.write('y\n');
-  await both.runSays(/done: answer sent, not tested/);
+  await both.runSays(/done: answer sent, not tested by Dalan/);
   await both.says(/Your worker finished req_.*Report:\nThe trial job is done\./);
   // The trial prints the whole line for the second terminal, with its own home.
   assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- opencode run (?:--standalone )?--auto$/m);
@@ -614,6 +618,7 @@ test('a job passes from a killed runner to another allowed worker, and the first
   const back = runner(t, w);
   await back.says(/Waiting for jobs/);
   assert.throws(() => process.kill(two.command, 0), 'its command is stopped');
+  assert.match(back.out() + back.err(), /Its job has since passed to another worker or ended, so nothing is sent\./);
   assert.match(back.out() + back.err(), /The work is kept in/);
   assert.equal((await w.job(id)).report.receipt_id, receipt);
   assert.equal(lines(fs.readFileSync(path.join(folder, 'README.md'), 'utf8')), 1);
@@ -635,4 +640,88 @@ test('a runner that was paused while its job passed on stops its command, keeps 
   assert.equal(lines(fs.readFileSync(path.join(folder, 'README.md'), 'utf8')), 1);
   await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' });
   await first.says(/done: answer sent/);
+});
+
+// A worker that edited through the repository tools: what it changed is set aside when the job moves, and its sender gets it.
+test('what an earlier worker changed is downloaded with the command exactly as printed, and by the sender\'s agent', async t => {
+  const w = await build({}, {}, { second: { workspaceAllowed: true } });
+  await w.cli('worker', 'allow', 'w2', 'ex/repo');
+  const session = {};
+  for (const name of ['w1', 'w2']) {
+    const sign = runner(t, w, { worker: name });
+    await sign.says(/Waiting for jobs/);
+    sign.child.kill('SIGINT');
+    await sign.exited;
+    const stored = JSON.parse(fs.readFileSync(path.join(path.dirname(w.runnerFiles), name, 'sign-in.json'), 'utf8'));
+    session[name] = await openSession(stored.resource, stored.access_token, { timeoutMs: 60_000 });
+    await session[name]('list_pending', {});
+  }
+  const id = await w.send(t, 'edit', undefined, null);
+  assert.equal((await w.job(id)).target_worker, 'w1');
+  const job = await session.w1('claim', { request_id: id, claimant: 'w1', acquisition_id: 'a-set-aside-0001' });
+  await session.w1('list_files', { request_id: id, claim_id: job.claim_id });
+  fs.appendFileSync(path.join(w.home, 'ws', 'worktrees', id, 'README.md'), 'left by the first worker\n');
+  await session.w1('release', { request_id: id, claim_id: job.claim_id, epoch: job.epoch, end_context: { end_kind: 'tool_unavailable', detail: 'required_tool_missing' } });
+  assert.equal((await w.job(id)).target_worker, 'w2');
+  await session.w2('claim', { request_id: id, claimant: 'w2', acquisition_id: 'a-set-aside-0002' });
+
+  const shown = await w.cli('get', id, '--peek');
+  const printed = /Read it with: dalan (artifact (art_[\w-]+) --output \S+\.patch)/.exec(shown);
+  assert.ok(printed, shown);
+  const env = { ...w.env, HOME: w.home };
+  await promisify(execFile)(process.execPath, [bin, ...printed[1].split(' ')], { cwd: w.seen, env, encoding: 'utf8' });
+  assert.match(fs.readFileSync(path.join(w.seen, `${id}-set-aside.patch`), 'utf8'), /^\+left by the first worker$/m);
+
+  const mcp = spawn(process.execPath, [bin, 'mcp'], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => mcp.kill());
+  const replies = collected(mcp.stdout);
+  const ask = async (number, method, params) => {
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: number, method, params })}\n`);
+    const reply = () => replies().split('\n').slice(0, -1).map(line => JSON.parse(line)).find(message => message.id === number);
+    await until(() => reply() !== undefined, every(20), { timeoutMs: 60_000, label: method });
+    return reply();
+  };
+  await ask(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } });
+  const read = await ask(2, 'tools/call', { name: 'dalan_artifact', arguments: { request_id: id, artifact_id: printed[2] } });
+  assert.match(Buffer.from(read.result.content[0].resource?.blob ?? '', 'base64').toString(), /left by the first worker/, JSON.stringify(read));
+});
+
+test('a terminal shows the title, that the job runs, what came out and which files changed; --show-output shows all', async t => {
+  const w = await world(), seen = scratchDir('wr-seen-'), printed = [], sink = { isTTY: true, write: text => printed.push(String(text)) };
+  const shown = () => printed.join(''), saying = pattern => until(() => pattern.test(shown()), every(20), { timeoutMs: 60_000, label: String(pattern) })
+    .catch(error => { throw new Error(`${error.message}\n${shown()}`); });
+  // The sign-in is made by a runner of its own: this process has no person at a terminal.
+  const sign = runner(t, w);
+  await sign.says(/Waiting for jobs/);
+  sign.child.kill('SIGINT');
+  await sign.exited;
+  // The title and the names come from outside: nothing of them may drive the terminal.
+  const brief = 'mode:script \u001b]0;x\u0007 end\nBEGIN\nwhile [ ! -e "$SEEN/go" ]; do sleep 0.05; done\necho HIDDEN-WORDS\nfor i in 1 2 3 4 5 6 7; do echo x > f$i.txt; done\nEND';
+  const held = await w.send(t, 'script', { brief, inputs: [{ github_repo: 'ex/repo', base_sha: w.sha }], scope_paths: ['.'], execution_scope: 'implementation' });
+  const stop = new AbortController();
+  const ended = runWorker({ name: 'w1', command: w.command, quiet: false, showOutput: false, max: '60m', maxMs: 3_600_000 },
+    { env: { ...w.env, SEEN: seen, GIT_CONFIG_GLOBAL: w.env.USER_GIT_CONFIG }, out: sink, err: sink, stop: stop.signal });
+  t.after(async () => { stop.abort(); await ended; });
+  await saying(/still running, /);
+  // A command that says nothing for a while is said to, on the same line and to the sender; it is not stopped.
+  await saying(/still running, \d+ seconds; nothing said for \d+ seconds? \(the agent may be at its limit\)/);
+  let told = false;
+  for (let i = 0; i < 100 && !told; i++) told = /The command is running \(\d+ s\)\. It has said nothing for /.test(JSON.stringify(await w.job(held)));
+  assert.ok(told, 'the sender reads of the silence');
+  fs.writeFileSync(path.join(seen, 'go'), '');
+  await saying(/Full text: /);
+  assert.match(shown(), /\r\d\d:\d\d {2}still running, \d+ seconds[^\n\u001b]*\u001b\[K/);
+  assert.match(shown(), /\r\u001b\[K\d\d:\d\d {2}done: 7 files changed, not tested by Dalan\n {2}f1\.txt, f2\.txt, f3\.txt, f4\.txt, f5\.txt, and 2 more\n {2}Full text: /);
+  assert.ok(shown().includes('mode:script \\x1b]0;x\\x07 end'), shown());
+  assert.doesNotMatch(shown(), /HIDDEN-WORDS\n|\u001b\]|\u0007/);
+  // A command that fails still shows its last lines.
+  await w.send(t, 'crash');
+  await saying(/blocked: the command of worker "w1" stopped with an error \(status 3\)[^\n]*\n(?: {2}[^\n]*\n)*? {2}It broke half way\.\n/);
+  stop.abort();
+  assert.equal(await ended, 0, shown());
+
+  await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' });
+  const all = runner(t, w, { options: ['--show-output'] });
+  await all.says(/done: answer sent/);
+  assert.match(all.out(), /^The answer is 4\.$/m);
 });
