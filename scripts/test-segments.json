@@ -993,5 +993,6 @@
   "node --test src/worker-run.test.mjs",
   "node --test src/worker-folder.test.mjs",
   "node --test scripts/mcp-short-list.test.mjs",
-  "node --test scripts/mcp-short-list-correction.test.mjs"
+  "node --test scripts/mcp-short-list-correction.test.mjs",
+  "node --test scripts/app-line-messages-test.mjs"
 ]
