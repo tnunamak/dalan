@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.110
+
+A worker's change no longer loses its last lines without a word, and Dalan stands still less often when it has a long history.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.110` in the commands.
+
+### Changes
+
+- **A change whose line count is wrong is refused, with the right numbers.** Workers write changes by hand and sometimes count the lines wrong. The rest of such a change was then cut off silently. Now the worker is told which header is wrong and what it must say.
+- **Fewer pauses on an installation with a long history.** Dalan counted all old results again every minute and answered nobody meanwhile, for more than a second with 49,000 jobs. A slow count is now kept longer: 500 times as long as it took, between 1 and 15 minutes.
+- **An update no longer asks for an administrator command that nothing uses.** The command serves one feature, a finished job that resumes your Claude Code session. Dalan now names it only while that is on, and when you turn it on.
+- **`dalan service workspace on` returns when Dalan answers again.** The next command could fail with "no bridge is running".
+- **`dalan jobs` says when no Dalan was set up yet,** and names the next command. It showed a database error.
+
 ## 0.9.109
 
 When the answer to a job gets lost and your agent sends it again, you get the first job back instead of a second one. Dalan also answers faster while many agents work.
