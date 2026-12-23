@@ -123,7 +123,7 @@ test('T2: a job whose sender named its worker stays with it when that worker goe
   assert.equal(f.told('job_named_quiet').length,1,'told once');
 });
 
-test('T3: a silent worker job moves in one transaction, the next worker starts clean, and the old claim can do nothing',t=>{
+test('a silent worker job moves in one transaction, the next worker starts clean, and the old claim can do nothing',t=>{
   const f=bridge(t);
   f.submit('job_dark'); const first=f.claim('dot','job_dark');
   assert.deepEqual(f.quiet(),['job_dark']);
@@ -373,7 +373,7 @@ test('a second release that says it cannot ends the job: a decline moves it once
 });
 
 test('a sender is told when the chosen worker has been giving their jobs back, counted through indexes',t=>{
-  const f=bridge(t), sender='session:claude:00000000-0000-4000-8000-000000000001', other='t3:another-thread';
+  const f=bridge(t), sender='session:claude:00000000-0000-4000-8000-000000000001', other='session:claude:00000000-0000-4000-8000-000000000002';
   const send=(id,extra={},from=sender)=>{ f.submit(id,extra); f.store.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(from,id); return f.claim(f.job(id).target_worker,id); };
   const ask=(extra={})=>workerRecord(f.store,{worker:'dot',consumer:sender,named:true,execution:'worker',payload:{execution_scope:'read-only',...extra}});
   for(const i of [1,2]) f.finish('dot',send(`job_back_${i}`,{named:true}),'blocked','reason: other, bounded review only');

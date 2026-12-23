@@ -109,7 +109,7 @@ import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detache
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
-import {currentAttemptClaims,movedFinishReplay,allowedNow,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
+import {movedFinishReplay,allowedNow,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -1339,7 +1339,7 @@ function hostCheckSummary(requestId,report) {
     END AS checked_diff
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
-  const attemptClaims=currentAttemptClaims(store.db,requestId);
+  const attemptClaims=store.currentAttemptClaims?.(requestId);
   const checks=rows.filter(c=>!attemptClaims||attemptClaims.has(c.claim_id)).map(c=>{
     // The projection fails closed when the snapshot cannot name its base.
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?

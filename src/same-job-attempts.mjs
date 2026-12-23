@@ -448,7 +448,6 @@ function workerReturns(store,who) {
     // The worker's own words, carried as quoted data.
     reason:terminalSafeLine(sentence(String(last??'').replace(/^reason: [a-z_]+,? */,''))).slice(0,80)};
 }
-export const carriesReturns=(store,who)=>carrying(store)&&workerReturns(store,who)!==null;
 // Among candidates, those without such a run for this sender; all of them when every one has it.
 export function preferredWorkers(store,names,{consumer,scope}) {
   if(!carrying(store)) return names;
