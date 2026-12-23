@@ -94,3 +94,8 @@ test('lines: split across and within chunks; an over-long line is reported once 
   assert.equal(tooLong, 1);
   assert.deepEqual(lines, ['after']);
 });
+
+test('a type that is not a word is bad_message, never an exception', () => {
+  for (const type of ['{"toString":1,"valueOf":1}', `${'['.repeat(30_000)}${']'.repeat(30_000)}`, '["approve"]', '{}', '7', 'true', 'null'])
+    assert.deepEqual(parseAppMessage(lineOf(`{"id":"a","type":${type}}`)), { error: 'bad_message', id: 'a', closes: true }, type.slice(0, 40));
+});

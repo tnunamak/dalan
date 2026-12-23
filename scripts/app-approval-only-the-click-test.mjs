@@ -4,12 +4,18 @@
 // worker sees are the same with the line, without it, and for a lender.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { appApprovals } from '../src/app-approval.mjs';
+import { initAsFiles } from '../src/as-files.mjs';
+import { createAs } from '../src/as.mjs';
+import { AsStore } from '../src/as-store.mjs';
+import { scratchDir } from '../src/test-support/scratch.mjs';
 import { appWorld, lender, pairHostedWorker, pass, rpc, workResult, REPO } from '../src/test-support/app-line-fixture.mjs';
 
 const cleanups = [];
@@ -32,13 +38,40 @@ const source = file => fs.readFileSync(path.join(REPO, file), 'utf8');
 const sources = dir => fs.readdirSync(path.join(REPO, dir), { recursive: true }).map(name => path.join(dir, name))
   .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs') && !name.startsWith('src/test-support'));
 
-test('no other code reaches the records: only the server takes the line, and only the handlers of the line approve', () => {
-  const using = pattern => ['bin', 'src', 'integrations'].flatMap(sources).filter(file => pattern.test(source(file))).sort();
-  assert.deepEqual(using(/from '[./]+(?:src\/)?app-approval\.mjs'/), ['src/as.mjs', 'src/server.mjs']);
-  assert.deepEqual(using(/\b(?:createApprovals|takeAppLine|serveAppLine)\b/), ['src/app-approval.mjs', 'src/server.mjs']);
-  assert.deepEqual(using(/\bapp_clicks\b/), ['src/app-approval.mjs']);
-  assert.deepEqual(using(/\brecords\.add\(/), ['src/app-approval.mjs']);
-  assert.doesNotMatch(source('src/as.mjs'), /\.(?:add|end|listed)\(\s*\{?\s*(?:click|clientId)/, 'the sign-in server only reads the records');
+// The records that can write (add, end, listed) never leave app-approval.mjs. Checked on what the module and the sign-in
+// server really hand out.
+describe('who gets the writing half of the records', () => {
+  after(cleanUp);
+  const READING = ['audience', 'byClient', 'client', 'madeWorkers', 'open', 'stands'];
+  const fakeLine = () => Object.assign(new EventEmitter(), { writable: true, destroyed: false, write: () => {} });
+
+  test('the sign-in server and the server get a view that only reads, and a way to start the line\'s own handlers', async () => {
+    assert.deepEqual(Object.keys(await import('../src/app-approval.mjs')).sort(),
+      ['PASS_SCOPES', 'PASS_SECONDS', 'STATEMENT_MAX_SECONDS', 'STATEMENT_SECONDS', 'appApprovals', 'appLineHello', 'serveAppLine', 'stopSelf', 'takeAppLine', 'writeAppLine']);
+    const dir = path.join(scratchDir('app-view-'), 'cfg'), resource = 'http://127.0.0.1:1/secret/mcp';
+    initAsFiles(dir, { publicUrl: 'http://127.0.0.1:1', allowHttp: true });
+    const as = createAs({ dir, resource, allowHttp: true, loopback: true, workerNames: () => [], appLine: fakeLine() });
+    hooks.after(() => as.close());
+    assert.deepEqual(Object.keys(as.app).sort(), ['serve', 'view']);
+    const { view } = as.app;
+    assert.deepEqual(Object.keys(view).sort(), READING);
+    assert.ok(Object.isFrozen(as.app) && Object.isFrozen(view));
+    const rows = () => JSON.stringify(['app_installation', 'app_clicks', 'app_workers', 'connections'].map(table => as.store.db.prepare(`SELECT * FROM ${table}`).all()));
+    const before = rows();
+    view.byClient('dalan-app-x'); view.client('dalan-app-x'); view.stands({ ended_at: null, connection_id: 'x' }); view.madeWorkers();
+    assert.equal(rows(), before);
+  });
+
+  test('the handlers can be started once, on the line that was taken at the start', () => {
+    const dir = scratchDir('app-serve-'), line = fakeLine(), store = new AsStore(path.join(dir, 'as.sqlite'), {});
+    hooks.after(() => store.close());
+    const approvals = appApprovals(store, line);
+    assert.deepEqual(Object.keys(approvals).sort(), ['serve', 'view']);
+    const deps = { signIn: {}, workers: {}, log: () => {}, stop: () => {} };
+    approvals.serve(deps);
+    assert.equal(line.listenerCount('data'), 1);
+    assert.throws(() => approvals.serve(deps), /served already/);
+  });
 });
 
 describe('nothing but the line can approve', () => {
