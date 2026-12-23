@@ -236,8 +236,15 @@ function walker({ spec, home, commands, markdown, account }) {
     async service() {
       expect(account, 'the service step installs a real service: run it with --throwaway-account on a machine you will discard');
       const readme = command => readmeCommand(commands, command);
-      const install = dalan(`${readme('dalan service install --worker assistant --local')} --accept-same-uid`, { terminal: true });
+      // The install asks a question. Answer it when the page says to; otherwise pass the flag that answers it.
+      const asks = markdown.includes('answer `y` to go on');
+      const installing = readme('dalan service install --worker assistant --local');
+      const install = dalan(asks ? installing : `${installing} --accept-same-uid`, { terminal: true });
       walk.installed = true;
+      if (asks) {
+        await install.until(/Accept this and install\? \[y\/N\]/, 60_000);
+        install.type('y\r');
+      }
       expect(await finish(install, 180_000) === 0, 'the service install failed');
       const open = dalan(readme('dalan connect start --worker assistant'), { terminal: true });
       expect(await finish(open, 60_000) === 0, 'dalan connect start failed: no worker can be connected to this install');
