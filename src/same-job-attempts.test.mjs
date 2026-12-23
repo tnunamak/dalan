@@ -215,6 +215,44 @@ test('a job lent an outside tool stays with its worker also after its runs are p
   }
 });
 
+test('a quiet job that stays with its worker says so to the sender once, when it is held, with why and what frees it',t=>{
+  const note=(id,why)=>`[bridge] BLOCKED: lark went quiet on this job, and Dalan cannot tell that its run stopped: ${why}. The job stays with lark. You can run it yourself instead: dalan cancel ${id}, then do the task.`;
+  const undeclared='workers.json does not say whether lark can act outside Dalan. To let Dalan pass such a job on, add "unmediated_effects": true inside "workers" -> "lark" and restart Dalan (false only if it has no access of its own)';
+  const ways={
+    job_held_removed:[f=>f.configure(({lark,...rest})=>rest),'lark is no longer in workers.json'],
+    job_held_undeclared:[f=>f.configure(c=>{delete c.lark.unmediated_effects;return c;}),undeclared],
+    job_held_lent:[f=>{f.store.outsideEffectTools=()=>['deploy'];},'lark was lent a tool that acts outside Dalan, so its run may still use it'],
+  };
+  for(const [id,[change,why]] of Object.entries(ways)) {
+    const f=bridge(t);
+    f.submit(id); f.claim('lark',id);
+    change(f);
+    f.quiet();
+    assert.deepEqual([f.job(id).status,f.job(id).target_worker],['claimed','lark'],id);
+    assert.deepEqual(f.told(id),[note(id,why)],id);
+    for(let i=0;i<3;i++) f.quiet(2*3_600_000);
+    assert.equal(f.told(id).length,1,id);
+  }
+});
+test('a sender is woken once for a job besides its result; what comes later is in the history',t=>{
+  const cannot={end_kind:'tool_unavailable',detail:'required_tool_missing'};
+  const history=(f,id)=>f.store.db.prepare("SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge]%' ORDER BY id").all(id).map(r=>r.note);
+  const f=bridge(t,{names:['lark']});
+  f.submit('job_one_wake');
+  for(let i=0;i<5;i++) f.release('lark',f.claim('lark','job_one_wake'),'no tool',cannot);
+  assert.equal(f.told('job_one_wake').length,1);
+  assert.match(f.told('job_one_wake')[0],/lark said it cannot do this job/);
+  assert.ok(history(f,'job_one_wake').some(n=>/^\[bridge\] lark handed this job back 3 times/.test(n)),JSON.stringify(history(f,'job_one_wake')));
+  // Passing it on at the limit is the one wake; a held quiet run after that is history.
+  const g=bridge(t);
+  g.submit('job_cap_then_held');
+  for(let i=0;i<3;i++) g.release('lark',g.claim('lark','job_cap_then_held'),'again');
+  g.claim('muse','job_cap_then_held'); g.store.outsideEffectTools=()=>['deploy']; g.quiet();
+  assert.equal(g.told('job_cap_then_held').length,1);
+  assert.match(g.told('job_cap_then_held')[0],/Dalan moved it to muse/);
+  assert.ok(history(g,'job_cap_then_held').some(n=>/^\[bridge\] muse went quiet/.test(n)),JSON.stringify(history(g,'job_cap_then_held')));
+});
+
 test('T7: the hand-back cap moves a job once, and the next worker cap ends it with a report that says what to do',t=>{
   const f=bridge(t);
   f.submit('job_back');

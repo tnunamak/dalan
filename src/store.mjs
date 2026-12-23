@@ -7943,6 +7943,7 @@ export class Store {
       if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
         .run(at,this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,old.claim_id);
       this.holdStopUnprovedInTransaction(old,reason);
+      if(!ownerHeld) sameJobAttempts.afterHold(this,old,capped);
       return {request_id:id,status:'claimed',stop_unproved:{claim_id:old.claim_id,epoch:old.epoch,reason,held_at:at}};
     }
     // W1-46 (v3 Amendment 1 item 3): the owner abandoning a live claim is a stop request, never stop proof. With no release basis

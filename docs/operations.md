@@ -242,11 +242,13 @@ An attempt ends in one of three ways, and the job then moves in the same transac
 
 | The attempt ended because | It moves | When it cannot move |
 |---|---|---|
-| the worker went quiet: silence, lease expiry, or it never started | to another worker | it waits for the same worker. The sender is told once when the lease expires, or when a silence limit you set is reached |
+| the worker went quiet: silence, lease expiry, or it never started | to another worker | it waits for the same worker. The sender is told once when the lease expires, or when a silence limit you set is reached. When nothing shows that the quiet run stopped, the job stays with that run, and the message says why and what frees it |
 | the worker handed it back `handback_cap` times | to another worker; the sender is told once | with one worker: the sender is told once, and the job ends at twice the cap. A later worker that reaches the cap with nowhere to go ends the job |
 | the worker says it cannot do it (the codes are below), with no patch and no open question | once, to another worker | a `blocked` finish is the job's report. A release puts the job back for the same worker, the sender is told once, and it counts as a hand-back |
 
-**A safety refusal ends the job.** Dalan offers it to no other worker and to the same worker never again, whether or not the job could move. You are woken at once, and `get` gives the worker's name and its reason. Change the task, do it yourself, or send it again as a new job to a worker you name (`dalan submit --worker NAME --follows ID`), with the old ID in the brief. Dalan reads the codes a worker reports, never its words:
+Of these messages a job gets one, besides its result: the first. What happens later is in the job's history (`dalan get ID`).
+
+**A safety refusal ends the job.** Dalan offers it to no other worker and to the same worker never again, whether or not the job could move. You are woken at once, and `get` gives the worker's name and its reason. Change the task, do it yourself, or send it again as a new job to a worker you name (`dalan submit --worker NAME --follows ID`), with the old ID in the brief. A refusal from a run that has already ended (the job passed on, or the run expired) counts too: the job is stopped as by a cancel, or, if it has finished, keeps its result and says who refused. Dalan reads the codes a worker reports, never its words:
 
 | The worker reports | What happens |
 |---|---|

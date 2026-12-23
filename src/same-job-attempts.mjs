@@ -432,10 +432,14 @@ export const closeWorkerGate=(store,job)=>{ store.db.prepare('DELETE FROM same_j
 // One wake per job and reason: the lifecycle row is the record that the sender was told, written with the wake.
 function tellOnce(store,claim,why,text) {
   const db=store.db, id=claim.request_id; need(db);
-  if(db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='attempt_expired' AND reason=?").get(id,`owner_told:${why}`)) return;
+  const told=db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='attempt_expired' AND reason LIKE 'owner_told:%'").all(id);
+  if(told.some(row=>row.reason===`owner_told:${why}`)) return;
   store.lifecycle(id,'attempt_expired','system',`owner_told:${why}`,claim);
-  const note=`[bridge] BLOCKED: ${text} You can run it yourself instead: dalan cancel ${id}, then do the task.`, at=store.stamp();
+  // One wake for the whole job besides its result: whatever comes after the first message is only in the job's history.
+  const wake=!told.length;
+  const note=`[bridge] ${wake?'BLOCKED: ':''}${text} You can run it yourself instead: dalan cancel ${id}, then do the task.`, at=store.stamp();
   db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,claim.worker);
+  if(!wake) return;
   // No claim epoch in the body: a later claim must not withdraw this message before the sender has it.
   db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
     .run(`evt_told_${why}_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
@@ -499,6 +503,19 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   }
   tellOnce(store,old,'cap',`${often}${noOther(store,old)}. Dalan stops after ${2*cap}.`);
   return null;
+}
+
+// The expired run keeps the job, because nothing shows that it stopped. No worker will say so, so the bridge does, when
+// the hold is made: why, and what frees it.
+export function afterHold(store,old,capped) {
+  if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return;
+  const worker=old.worker, why=String(store.fenceRefusal(old)??'');
+  const listed=profileOf(store).legacy||profileOf(store).workers.has(worker);
+  const because=!listed?`${worker} is no longer in workers.json`
+    :why==='worker_unmediated_effects_undeclared'?`workers.json does not say whether ${worker} can act outside Dalan. To let Dalan pass such a job on, add "unmediated_effects": true inside "workers" -> "${worker}" and restart Dalan (false only if it has no access of its own)`
+    :why.startsWith('worker_push')?`${worker} was told it may push, so its run may still do that`
+    :`${worker} was lent a tool that acts outside Dalan, so its run may still use it`;
+  tellOnce(store,old,'held',`${worker} ${capped?'did not finish this job within its time limit':'went quiet on this job'}, and Dalan cannot tell that its run stopped: ${because}. The job stays with ${worker}.`);
 }
 
 // Runs after an expired run (silence, lease, or never started) requeued the job.
