@@ -177,8 +177,8 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
   if(action==='add') {
     const db=openBridgeDatabaseIfPresent(dbFile);
     try {
-      if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
-      forgetLenderName(authDir,name); // the owner's now, also if a click once made the name
+      // The name is the owner's from here, also if a click once made it.
+      if(!addWorker(file,name,{},()=>forgetLenderName(authDir,name))) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
       if(db) {
         db.exec('PRAGMA busy_timeout=5000');
         if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
@@ -2117,6 +2117,7 @@ async function main() {
       assertBridgeDatabaseOpen(path.join(root,'bridge.db'),{allowPristine:true});
       result=initAsFiles(config,{publicUrl,loopback:readEnv('DALAN_LOOPBACK')==='1',allowHttp:fixtureOAuthHttpAllowed()});
       provisionEmptyBridgeDatabase(path.join(root,'bridge.db'));
+      if(profiled&&!legacy) forgetLenderName(config,name); // a worker file that was lost: a click may have made this name once
       if(profiled&&!legacy) result={...result,workers_profile:{file:writeGenericProfile(workersFile,name,{workspaceAllowed:args.includes('--enable-workspace')}),worker:name,default_execution:'none'}};
       else if(profiled) { writeLegacyMarker(config); result={...result,workers_profile:null,legacy_profile:path.join(config,'legacy-profile')}; console.error('dalan: --legacy wrote no workers.json; it wrote a legacy-profile marker so the server starts in legacy mode. Legacy mode (implicit default worker, t3 capability, host execution) is for older single-worker hosts; new hosts should use --worker NAME.'); }
       break;

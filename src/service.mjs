@@ -423,8 +423,12 @@ function prepareHome(o, profile) {
   fs.chmodSync(o.home, 0o700);
   const config = defaultPath(o.home, '.config/dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
-  if (!profile.existing) writePrivate(profile.file, `${JSON.stringify(profile.value, null, 2)}\n`);
-  for (const name of profile.added ?? []) { addWorker(profile.file, name); forgetLenderName(config, name); }
+  // A name the owner writes is the owner's, also if a click once made it (a lost worker file leaves that record behind).
+  if (!profile.existing) {
+    for (const name of profile.workers) forgetLenderName(config, name);
+    writePrivate(profile.file, `${JSON.stringify(profile.value, null, 2)}\n`);
+  }
+  for (const name of profile.added ?? []) addWorker(profile.file, name, {}, () => forgetLenderName(config, name));
   initAsFiles(config, { publicUrl: o.origin, loopback: o.local === true });
   const envFile = path.join(config, 'env');
   if (!fs.existsSync(envFile)) writePrivate(envFile, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`);

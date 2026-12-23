@@ -681,7 +681,8 @@ function writeWorkersWithBackup(file,raw) {
 }
 // Add `name` with the entry `dalan service install --worker` writes (no repository is granted), and `settings` that narrow
 // it. Returns false when the name already exists. The audit line has equal before/after grants and source 'worker-add'.
-export function addWorker(file,name,settings={}) {
+// `beforeWrite` runs once the entry is certain to be written: not for a name that is configured already, and not for a bad one.
+export function addWorker(file,name,settings={},beforeWrite=()=>{}) {
   if(!validWorkerName(name)) fail('invalid worker name');
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
@@ -689,6 +690,7 @@ export function addWorker(file,name,settings={}) {
     if(profile.workers.has(name)) return false;
     raw.workers[name]={repos:[],...NEW_WORKER,...settings};
     parseOwnerWorkers(raw);
+    beforeWrite();
     writeWorkersWithBackup(file,raw);
     const empty={mode:'exact',repos:[]};
     try { appendWorkerRepoAudit(auditFileOf(file),name,empty,empty,'worker-add',db); }
@@ -901,7 +903,8 @@ export function lenderNames(authDir) {
   finally { try { db?.close(); } catch {} }
 }
 // The owner makes a worker of their own under a name that a click once used: it is no lender's from then on, and no approval of
-// it is accepted any more (app-approval.mjs). This only takes away; nothing here can let anyone in.
+// it is accepted any more (app-approval.mjs). This only takes away; nothing here can let anyone in. Call it before the entry is
+// written: a failure in between then leaves the name with nobody, and the owner repeats the command.
 export function forgetLenderName(authDir,name) {
   const file=path.join(authDir,'as.sqlite');
   if(!fs.existsSync(file)) return;

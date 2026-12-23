@@ -158,16 +158,84 @@ test('a name that the owner removes and adds again is a worker of their own', { 
   world.must('worker', 'remove', 'local'); // the owner has others
 });
 
-test('a service reinstall that adds a name which a click once used takes it for the owner', async t => {
+test('a failure while the owner takes a name never leaves the lender signed in under it', { timeout: 120_000 }, async t => {
+  let { world, app } = await start(t);
+  const who = await approved(app), busy = await approved(app, lender('lender-b1'));
+  const names = () => Object.keys(JSON.parse(fs.readFileSync(configFile(world, 'workers.json'), 'utf8')).workers);
+  // A `worker add` that is refused, because the lender still has the name, takes nothing from the lender.
+  assert.notEqual(world.cli('worker', 'add', who.one.worker).status, 0);
+  assert.equal((await passRequest(world, who.approval, who.one)).status, 200);
+  await app.stop();
+  world.must('worker', 'remove', who.one.worker);
+  world.must('worker', 'remove', busy.one.worker);
+  // The click's record cannot be deleted, because another program holds the store: no worker is added, and the owner repeats.
+  const holder = new DatabaseSync(configFile(world, 'as.sqlite'));
+  holder.exec('BEGIN IMMEDIATE');
+  assert.notEqual(world.cli('worker', 'add', busy.one.worker).status, 0);
+  assert.deepEqual(names(), ['local']);
+  holder.exec('ROLLBACK');
+  holder.close();
+  world.must('worker', 'add', busy.one.worker);
+  // The entry cannot be written: the lender has lost the name by then.
+  const backup = configFile(world, 'workers.json.bak');
+  fs.rmSync(backup, { force: true });
+  fs.mkdirSync(backup);
+  assert.notEqual(world.cli('worker', 'add', who.one.worker).status, 0);
+  assert.ok(!names().includes(who.one.worker));
+  fs.rmdirSync(backup);
+  app = await world.start();
+  assert.deepEqual((await app.standing([who.one.click, busy.one.click])).standing, []);
+  assert.notEqual((await passRequest(world, who.approval, who.one)).status, 200);
+  world.must('worker', 'add', who.one.worker);
+});
+
+test('`dalan init` that writes a lost worker file again takes a lender\'s name for the owner', { timeout: 120_000 }, async t => {
+  let { world, app } = await start(t);
+  const who = await approved(app);
+  await app.stop();
+  fs.rmSync(configFile(world, 'workers.json'));
+  world.must('init', '--worker', who.one.worker, '--public-url', world.origin);
+  app = await world.start();
+  assert.deepEqual((await app.standing([who.one.click])).standing, []);
+  assert.notEqual((await passRequest(world, who.approval, who.one)).status, 200);
+});
+
+// What a click leaves behind for a name whose worker the owner has since removed: the record that a click made it.
+function recordClick(config, name) {
+  const db = new DatabaseSync(path.join(config, 'as.sqlite'));
+  db.exec('CREATE TABLE IF NOT EXISTS app_workers(worker TEXT PRIMARY KEY) WITHOUT ROWID');
+  db.prepare('INSERT INTO app_workers VALUES(?)').run(name);
+  db.close();
+}
+async function installed(t) {
   const root = makeRoot();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const box = installBox(root, 'owner'), config = defaultPath(box.home, '.config/dot-bridge');
-  await installService({ ...box.options(), gozar: true }, box.seams);
-  // What a click leaves behind for a name whose worker the owner has since removed: the record that a click made it.
-  const db = new DatabaseSync(path.join(config, 'as.sqlite'));
-  db.exec("CREATE TABLE IF NOT EXISTS app_workers(worker TEXT PRIMARY KEY) WITHOUT ROWID; INSERT INTO app_workers VALUES('lender-a1')");
-  db.close();
-  await installService({ ...box.options({ workers: ['muse', 'lender-a1'] }), gozar: true }, box.seams);
-  assert.ok(Object.hasOwn(JSON.parse(fs.readFileSync(path.join(config, 'workers.json'), 'utf8')).workers, 'lender-a1'));
+  const install = more => installService({ ...box.options(more), gozar: true }, box.seams);
+  await install();
+  const names = () => Object.keys(JSON.parse(fs.readFileSync(path.join(config, 'workers.json'), 'utf8')).workers);
+  return { config, install, names };
+}
+
+test('a service reinstall that adds a name which a click once used takes it for the owner', async t => {
+  const { config, install, names } = await installed(t);
+  recordClick(config, 'lender-a1');
+  // The entry cannot be written: the record is gone by then, so the failure leaves the name with nobody.
+  const backup = path.join(config, 'workers.json.bak');
+  fs.rmSync(backup, { force: true });
+  fs.mkdirSync(backup);
+  await assert.rejects(install({ workers: ['muse', 'lender-a1'] }));
+  assert.ok(!lenderNames(config).has('lender-a1'), 'the lender has lost the name');
+  fs.rmdirSync(backup);
+  await install({ workers: ['muse', 'lender-a1'] });
+  assert.ok(names().includes('lender-a1'));
+});
+
+test('a service install that writes a lost worker file again takes a lender\'s name for the owner', async t => {
+  const { config, install, names } = await installed(t);
+  recordClick(config, 'lender-a1');
+  fs.rmSync(path.join(config, 'workers.json'));
+  await install({ workers: ['muse', 'lender-a1'] });
+  assert.ok(names().includes('lender-a1'));
   assert.ok(!lenderNames(config).has('lender-a1'), 'the name is the owner\'s');
 });
