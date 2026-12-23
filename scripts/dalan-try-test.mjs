@@ -920,8 +920,8 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     const stale = await beginPairing(url, { redirect: 'http://localhost:43115/callback', clientName: 'middle', timeoutMs: 500 });
     const newest = await beginPairing(url, { redirect: 'http://localhost:43116/callback', clientName: 'newest', timeoutMs: 500 });
     run.child.stdin.write('n\n');
-    const later = await run.until(/Not approved\. Approve later with:\n  (DALAN_HOME=.*)\n/);
-    assert.deepEqual(argvOf(later[1]), [`DALAN_HOME=${home}`, 'node', path.resolve(dalanBin), 'connect', 'approve', refused.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43112/callback', '--replace'], 'the later-approval command (a native callback needs its exact redirect), as a shell reads it');
+    // While another code waits, only the refusal is said: the way to approve the refused one after all would be in the way.
+    await run.until(/Not approved\.\n/);
     await assert.rejects(refused.complete(), /not approved in time/);
     await run.until(new RegExp(`code\\s+${stale.code}`));
     await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page shows/);
@@ -932,7 +932,9 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     run.stdout = run.stdout.slice(run.stdout.lastIndexOf(newest.code));
     await run.until(/Approve this connection for worker "local"\?/);
     run.child.stdin.write('n\n');
-    await run.until(/Not approved\. Approve later with:\n/);
+    assert.equal(run.stdout.includes('Approve later with:'), false);
+    const later = await run.until(/Not approved\. Approve later with:\n  (DALAN_HOME=.*)\n/);
+    assert.deepEqual(argvOf(later[1]), [`DALAN_HOME=${home}`, 'node', path.resolve(dalanBin), 'connect', 'approve', newest.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43116/callback', '--replace'], 'the later-approval command (a native callback needs its exact redirect), as a shell reads it');
     await assert.rejects(newest.complete(), /not approved in time/);
 
     // The owner says yes: the client pairs, takes the job and the owner accepts the report.
@@ -1278,7 +1280,7 @@ test('an approval answered after the attempt was withdrawn is refreshed, not fat
     assert.equal(reset.status, 0, reset.stderr);
     run.input.write('y\n');
     await run.until(/no longer waiting/);
-    await run.until(/No other attempt is waiting\. Start the sign-in again in your worker; its new code appears here\./);
+    await run.until(/No other new attempt is waiting\. Start the sign-in again in your worker; its new code appears here\./);
     assert.equal(await Promise.race([run.finished, sleepMs(500).then(() => 'running')]), 'running', `the bridge was stopped\n${scrub(run.out)}`);
     run.out = '';
     const second = await beginPairing(url, { redirect: 'http://localhost:43182/callback', clientName: 'second' });

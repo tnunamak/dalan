@@ -550,7 +550,7 @@ try {
   });
   await check('5b', 'crossed interactions stay isolated and an exact code selects one pending pairing', async () => {
     main.start_window('lark');
-    // Only the newest attempt of a worker can be approved, so A is begun last.
+    // Both attempts wait at the same time, and each code approves only its own.
     const b = await vendorB.begin(), a = await vendor.begin();
     assert.notEqual(a.code, b.code);
     const wrongPath = await hit(main.pub + b.loc, { jar: a.jar }); // A's browser asks for B's page

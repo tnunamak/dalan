@@ -17,7 +17,7 @@ const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] 
 const q = value => JSON.stringify(String(value ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim());
 
 // Two sign-ins wait at once when an app tried again, or when somebody else has the connector URL. Names, hosts and age cannot tell which.
-const SEVERAL_WAITING = 'More than one sign-in is waiting. Approve only the code that your own browser page shows, even if it is not the newest. If you started only one sign-in, someone else has the connector URL: approve none and run dalan connect stop.';
+const SEVERAL_WAITING = 'More than one sign-in is waiting. Approve only the code that your own browser page shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, approve none and run dalan connect stop.';
 
 export function formatPending(result) {
   if (!result.window) return 'No pairing window is open. Run: dalan connect start --worker NAME';

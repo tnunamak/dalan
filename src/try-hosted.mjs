@@ -549,7 +549,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
             break;
           }
           if (stopRequested()) { say('\nNot approved.'); break; }
-          say(`Not approved. Start sign-in again in your MCP client; approve the new matching code here to get the demo prompt.`);
+          if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
+          else say(`Not approved. Start sign-in again in your MCP client; approve the new matching code here to get the demo prompt.`);
         }
       } else if (stage !== 'claimed') { stage = 'claimed'; say(`Hosted worker claimed ${requestId}.`); }
       if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) { say(`\n${stageNote()}${trialLeft()}`); if (stage === 'approved') showPrompt(); reminded++; remindAt = clock.now() + DIAGNOSE_EVERY_MS; }
