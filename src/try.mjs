@@ -69,6 +69,7 @@ function formatTryError(error, context, alternate = null) {
   const cause = safeDiagnostic(error?.message ?? String(error), 4000);
   const cli = context.cli ?? `node ${context.shellCli}`;
   const flags = context.tryFlags ?? ''; // a public trial restarts as a public trial
+  if (error?.tryKind === 'shared_folder') return cause; // it already holds the commands to run
   const newHome = label => alternate && commandBlock(label, `${cli} try${flags} --home ${shellQuote(alternate.home)}${alternate.port ? ` --port ${alternate.port}` : ''}`);
   if (error?.tryKind === 'route_lost') {
     const command = context.freshTrialCommand ?? `${cli} try${flags}`;

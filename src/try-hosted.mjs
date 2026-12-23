@@ -15,7 +15,7 @@ import { defaultPath } from './paths.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { PAIRING_MINUTES, writeAtomic } from './as-files.mjs';
 import { verifyPublicReady, watchPublicIdentity } from './try-exposure.mjs';
-import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, monitorRoute, waitForPublication, resolveRouteWord, buildQuery, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError, gozarHomeFor, resolveGozar, startSessionRoute } from './gozar-routes.mjs';
+import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, monitorRoute, waitForPublication, resolveRouteWord, buildQuery, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError, gozarHomeFor, resolveGozar, sharedFolderRefusal, startSessionRoute } from './gozar-routes.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
@@ -156,6 +156,14 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   const saved = options.route === undefined ? readRouteSetting(env) : null;
   const durable = saved !== null && saved.routeId !== null;
   const realHome = fs.realpathSync(os.homedir());
+  // Before any folder is made or anything about routes is said. A test that supplies its own Gozar has no state folder.
+  if (!deps.gozar) {
+    const again = [errorContext.cli ?? `node ${errorContext.shellCli ?? shellQuote(path.join(repo, 'bin/dalan.mjs'))}`, 'try --public',
+      ...(options.route === undefined ? [] : ['--route', shellQuote(options.route)]), ...(options.home ? ['--home', shellQuote(options.home)] : []),
+      ...(options.port ? ['--port', String(options.port)] : [])].join(' ');
+    const refusal = sharedFolderRefusal(saved?.gozarHome ?? gozarHomeFor(env), again);
+    if (refusal) throw refusal;
+  }
   let stableAddress = durable; // a session route learns its stability from Gozar once it exists
   const home = prepareHome(options.home ?? env.DALAN_HOME ?? path.join(realHome, '.local/share', durable ? 'dalan-hosted' : `dalan-hosted-${randomBytes(3).toString('hex')}`), realHome);
   errorContext.home = home;

@@ -16,7 +16,8 @@ import { initAsFiles, writeAtomic } from './as-files.mjs';
 import { parseWorkers, addWorker, validWorkerName } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
-import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched } from './gozar-routes.mjs';
+import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
+import { cliCommand } from './cli-name.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
@@ -536,8 +537,10 @@ export function socketIsReady(socketPath, timeoutMs = 30000) {
 
 // Gozar refuses a state path whose ancestors are writable by group or others, but only
 // when `service add` runs, after the bridge is already started. Apply the same rule first.
-function assertGozarStatePath(env) {
+function assertGozarStatePath(env, again) {
   const stateHome = env.GOZAR_HOME ?? path.join(env.HOME ?? os.homedir(), '.local', 'state', 'gozar');
+  const refusal = sharedFolderRefusal(stateHome, again);
+  if (refusal) throw refusal;
   let canonical = path.resolve(stateHome);
   const missing = [];
   for (;;) {
@@ -730,7 +733,7 @@ async function installServiceLocked(o, seams) {
   }
   if (o.useGozar) {
     gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
-    assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
+    assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome }, o.again ?? `${cliCommand(process.argv[1], env)} service install`);
   }
   const needsEnrollmentRestart = replaceLegacyUnit || !!previous && (!previous.repo || previous.enrollment_pending === true || previous.install_owner_sha256===undefined);
   const spawn = seams.spawn ?? spawnSync;
@@ -1166,6 +1169,8 @@ export async function serviceMain(argv, seams = {}) {
   }
   const o = parseOptions(args, seams.env ?? process.env);
   if (o.help) return serviceMain(['help'], seams);
+  // The command to repeat, when the install has to stop for something the owner can fix.
+  o.again = [cliCommand(process.argv[1], seams.env ?? process.env), 'service install', ...args.map(arg => /^[A-Za-z0-9_./:=@-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`)].join(' ');
   const out0 = seams.out ?? console.log;
   // v3 W6.1: same-UID standalone mode needs an explicit operator-trusted opt-in. The caveat comes before anything is written.
   if (!o.writeUnitsOnly || o.sameUidAccepted) {
