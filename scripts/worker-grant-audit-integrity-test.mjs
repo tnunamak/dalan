@@ -251,5 +251,40 @@ try {
     assert.equal(inside,'busy','another connection cannot take a write lock while the audit lock is held');
     assert.equal(tryWriteLock(),'acquired','the audit lock is released when the writer returns');
   }
+
+  // An unchanged log is read once, and every change to it is seen by the next load.
+  {
+    const t=fresh();dirs.push(t.dir);
+    t.save({workers:{acme:{repos:[]}}});updateWorkerRepoPolicy(t.file,'acme','allow','octo/cli');updateWorkerRepoPolicy(t.file,'acme','allow','octo/two');
+    const settle=()=>new Promise(resolve=>setTimeout(resolve,2100));
+    const open=fs.openSync;let reads=0;
+    fs.openSync=(target,...rest)=>{if(target===t.auditFile) reads++;return open(target,...rest);};
+    const readsOf=fn=>{reads=0;fn();return reads;};
+    try {
+      assert.equal(readsOf(()=>{t.load();t.load();}),2,'a log that changed a moment ago is read each time');
+      await settle();
+      assert.equal(readsOf(()=>{t.load();t.load();t.load();}),1,'an unchanged log is read once');
+      assert.equal(t.load().allowsRepo('acme','octo/two'),true);
+      // The config is never remembered: a grant taken out by hand stops at once, with the log still unread.
+      t.save({workers:{acme:{repos:['octo/cli']}}});
+      assert.equal(t.load().allowsRepo('acme','octo/two'),false,'a removal by hand applies to the next load');
+      updateWorkerRepoPolicy(t.file,'acme','deny','octo/cli');
+      assert.equal(t.load().allowsRepo('acme','octo/cli'),false,'a deny applies to the next load');
+      updateWorkerRepoPolicy(t.file,'acme','allow','octo/cli');
+      await settle();
+      assert.equal(t.load().allowsRepo('acme','octo/cli'),true);
+      // Same size, same inode, modification time put back: only the change time tells, and it is enough.
+      const stat=fs.statSync(t.auditFile),text=fs.readFileSync(t.auditFile,'utf8');
+      const fd=open(t.auditFile,'r+');fs.writeSync(fd,text.replaceAll('octo/cli','octo/clx'),0);fs.closeSync(fd);
+      fs.utimesSync(t.auditFile,stat.atime,stat.mtime);
+      assert.equal(fs.statSync(t.auditFile).size,stat.size);
+      assert.equal(t.load().allowsRepo('acme','octo/cli'),false,'a rewritten log fails closed on the next load');
+      await settle();
+      assert.equal(t.load().allowsRepo('acme','octo/cli'),false,'and stays closed');
+      assert.match(inspectGrantAudit(t.file).integrity_error??'',/does not match/);
+      fs.rmSync(t.auditFile);
+      assert.equal(t.load().allowsRepo('acme','octo/cli'),false,'a removed log fails closed');
+    } finally {fs.openSync=open;}
+  }
 } finally {for(const d of dirs) fs.rmSync(d,{recursive:true,force:true});}
 console.log('PASS grant audit is serialized and fails closed when its log is removed or truncated');
