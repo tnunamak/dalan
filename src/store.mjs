@@ -8121,15 +8121,30 @@ export class Store {
   }
   // Worker release is affirmative, authenticated and epoch-bound. A
   // progress message, safety refusal, or idle budget observation is not a release.
-  // A safety refusal from a run that has ended still ends the job (Amendment 13). True when this call was one.
-  lateSafetyRefusal(id,claimId,actor) {
-    return this.transaction(()=>sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor));
+  // A refusal from a run that has ended still ends the job (Amendment 13). True when this call was one. why: see keepsJob.
+  // What the report says about passing the job on is written first, whether the run is live or not.
+  lateSafetyRefusal(id,claimId,actor,why='safety',{release=false}={}) {
+    return this.transaction(()=>{
+      sameJobAttempts.noteReport(this,id,claimId,why,actor);
+      return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,{release});
+    });
   }
-  // The same for a finish, by the codes it reports and by the text older worker runtimes send. Null leaves it to finish.
+  // Whether this claim's own finish or release is still handled the ordinary way: it is live, or the call is a release and
+  // the run is held, when that release is its stop proof. A run waiting for an answer has not ended either, except that a
+  // refusal for safety is taken from it as from one that has.
+  takesOrdinaryCall(claim,{release=false,why='safety'}={}) {
+    if(why!=='safety'&&this.parkedClaim(claim.request_id,claim.claim_id)) return true;
+    const hold=this.stopUnprovedHold(claim.request_id,claim.claim_id);
+    return hold?release&&!hold.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`):!this.leaseExpired(claim);
+  }
+  // Read before every finish, by the codes it reports and by the text older worker runtimes send. A reply means the run had
+  // ended and the report ended the job; null leaves the call to finish.
   lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},actor) {
-    const safety=sameJobAttempts.safetyRefusal(outcome,failureType)||outcome==='blocked'&&!!reportedRefusalKind(summary,result);
-    if(!safety||this.isProtocolJob(id)||!this.lateSafetyRefusal(id,claimId,actor)) return null;
-    return sameJobAttempts.lateRefusalReply(id,claimId);
+    if(this.isProtocolJob(id)) return null;
+    const why=sameJobAttempts.keepsJob({outcome,summary,failureType},!!reportedRefusalKind(summary,result));
+    if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why)?sameJobAttempts.lateRefusalReply(id,claimId):null;
+    this.transaction(()=>sameJobAttempts.noteReport(this,id,claimId,why,actor));
+    return null;
   }
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
     const disposition=normalizeReleaseEndContext(endContext);
@@ -8139,7 +8154,7 @@ export class Store {
     const actor='worker:'+subject;
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     sameJobAttempts.copyForMove(this,id);
-    if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker}))
+    if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true}))
       return {request_id:id,claim_id:claimId,epoch,released:true,end_context:disposition,...sameJobAttempts.lateRefusalReply(id,claimId)};
     return this.transaction(()=>{
       const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
@@ -9086,8 +9101,9 @@ export class Store {
       return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||!unchanged||kept.failure_type!==label)};
     }
     this.assertQuestionsResolved(id,claimId,submittedOutcome);
-    // A safety refusal ends the job at once. Asking this worker to finish again could end in silence, and the job would move.
-    const refused=sameJobAttempts.safetyRefusal(outcome,failureType);
+    // A safety refusal or a used-up allowance ends the job at once. Asking this worker to finish again could end in silence,
+    // and the job would move.
+    const refused=sameJobAttempts.safetyRefusal(outcome,failureType)||sameJobAttempts.usedUp(failureType)&&outcome!=='completed';
     if(!refused&&!this.isProtocolJob(id)) {
       let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
@@ -9162,7 +9178,7 @@ export class Store {
         recipient:this.localAttachmentResults.recipientFor({work:id,claim_id:claim.claim_id,epoch:claim.epoch})},envelope);
     }
     // Once per claim, a decision only the owner can make is a question, not a blocked ending. It comes before the patch check so a patch plus a decision is asked about.
-    if(outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
+    if(!refused&&outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_decision_${claim.claim_id}`)) throw new DecisionQuestionTurnBack();
     // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
     if(!refused&&sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
@@ -9298,11 +9314,11 @@ export class Store {
     const workCancelled=this.pullQueue.cancel(id,reason)??cancelHeld(this,id,reason);if(workCancelled)return workCancelled;
     return this.isProtocolJob(id)?cancelProtocolJob(this,id,reason,ownerToken,ctx):this.transaction(()=>this.cancelInTransaction(id,reason));
   }
-  cancelInTransaction(id,reason=null,actor='owner') {
+  cancelInTransaction(id,reason=null,actor='owner',{evenWhileSending=false}={}) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found'); if(a.status==='finished') throw new Error('already finished');
     if(a.status!=='cancelled') {
-      this.assertNoUncertainDelivery(id);
+      if(!evenWhileSending) this.assertNoUncertainDelivery(id);
       const released=this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0;
       const at=this.stamp();
       this.retireOpenQuestionsInTransaction(id,at);
@@ -9620,7 +9636,7 @@ export class Store {
   suppressFinishedQuestions(requestId=null) {
     // One job, or every finished job. The two statements are not merged with `? IS NULL OR`: that form defeats the request_id index
     // and scanned every pending row on each finish.
-    const supersede="UPDATE notifications SET state='suppressed',last_error='result superseded question' WHERE (kind='blocker' OR kind='wait' AND body IS NOT NULL) AND state IN ('pending','failed')";
+    const supersede="UPDATE notifications SET state='suppressed',last_error='result superseded question' WHERE (kind='blocker' OR kind='wait' AND body IS NOT NULL) AND state IN ('pending','failed') AND id NOT GLOB 'evt_refused_*'";
     if(requestId===null) this.db.prepare(`${supersede} AND request_id IN (SELECT request_id FROM assignments WHERE status='finished')`).run();
     else this.db.prepare(`${supersede} AND request_id=? AND request_id IN (SELECT request_id FROM assignments WHERE status='finished' AND request_id=?)`).run(requestId,requestId);
   }
@@ -9694,8 +9710,10 @@ export class Store {
   w2OccurrenceCurrent(id,eventId) {
     const n=this.db.prepare('SELECT kind,body,state FROM notifications WHERE id=? AND request_id=?').get(eventId,id);
     const a=this.db.prepare('SELECT status,delivery_adapter FROM assignments WHERE request_id=?').get(id);
-    if(!n||!a||!['sending','pending','failed'].includes(n.state)||a.status==='cancelled'||this.newerRevision(id)||
+    const notice=sameJobAttempts.bridgeNotice(eventId);
+    if(!n||!a||!['sending','pending','failed'].includes(n.state)||a.status==='cancelled'&&notice!=='refused'||this.newerRevision(id)||
       this.db.prepare('SELECT 1 FROM job_deletions WHERE request_id=?').get(id)) return false;
+    if(notice) return notice==='refused'||['queued','claimed'].includes(a.status);
     if(n.kind==='blocker'||n.kind==='wait'&&n.body!==null) {
       if(!['queued','claimed'].includes(a.status))return false;
       let body;try {body=JSON.parse(n.body);}catch{return false;}
@@ -9739,7 +9757,8 @@ export class Store {
     if(!this.questionWakeCurrent(row)) { this.db.prepare("UPDATE notifications SET state='suppressed',last_error='question answer wake no longer current' WHERE id=?").run(id);return null; }
     const a=row.request_id?this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(row.request_id):null;
     const message=row.message_id?this.db.prepare('SELECT status FROM messages WHERE message_id=?').get(row.message_id):null;
-    if (a?.status==='cancelled' || a?.status==='finished'&&(row.kind==='blocker'||row.kind==='wait'&&row.body!==null) || message && message.status!=='pending' || row.kind==='watch' && (a.status==='finished'||this.db.prepare('SELECT state,notification_id FROM watches WHERE request_id=?').get(row.request_id)?.notification_id!==id)) {
+    const ended=sameJobAttempts.bridgeNotice(id)!=='refused'&&(a?.status==='cancelled'||a?.status==='finished'&&(row.kind==='blocker'||row.kind==='wait'&&row.body!==null));
+    if (ended || message && message.status!=='pending' || row.kind==='watch' && (a.status==='finished'||this.db.prepare('SELECT state,notification_id FROM watches WHERE request_id=?').get(row.request_id)?.notification_id!==id)) {
       this.db.prepare("UPDATE notifications SET state='suppressed' WHERE id=?").run(id); return null;
     }
     // v3 T6: a result whose job has a newer revision is not sent to the parent. It moves to the wait queue (quietDelivery), so

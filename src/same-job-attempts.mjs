@@ -18,6 +18,7 @@ import {redactOutput} from './redaction.mjs';
 import {blockedReportReason} from './finish-result.mjs';
 import {hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 import {terminalSafeLine} from './terminal-safe.mjs';
+import {tooLongFor} from './stated-minutes.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
 const workerName=/^[a-z][a-z0-9_-]{0,31}$/;
@@ -34,6 +35,7 @@ const CANNOT_FAILURES=new Set(['transport_error','adapter_error']);
 const USED_UP=new Set(['usage_break','usage_cap']);
 const SAFETY_FAILURES=new Set(['provider_refusal','guardian_denied']);
 export const safetyRefusal=(outcome,failureType)=>outcome==='refused_by_provider'||SAFETY_FAILURES.has(failureType);
+export const usedUp=failureType=>USED_UP.has(failureType);
 const PARTIAL_BYTES=16*1024;
 
 export function migrateSameJobAttempts(db) {
@@ -117,7 +119,8 @@ const assignmentRow=(db,id)=>db.prepare('SELECT * FROM assignments WHERE request
 
 // The grant checks a claim by this worker meets now: the bridge knows it, the owner allows it for the job's repository, the
 // destination it would disclose to is the approved one, and it admits the job's required tools. Never widens a grant.
-export function allowedNow(store,worker,payload,{requestId=payload.request_id,execution='host',requiredCapabilities=null}={}) {
+// A job not yet given an ID has no approval or confirmation of its own: null reads nothing on every Node, a missing value does not.
+export function allowedNow(store,worker,payload,{requestId=payload.request_id??null,execution='host',requiredCapabilities=null}={}) {
   try {
     if(!canSee(store.workers,worker,worker)) return false;
     const profile=profileOf(store);
@@ -155,9 +158,11 @@ export function openAtAdmission(store,id,{named=true,minutes}={}) {
 export const statedMinutes=(db,id)=>readRow(db,id)?.ledger.minutes;
 export const admittedWorker=(db,id)=>readRow(db,id)?.ledger.attempts[0].route.worker;
 
-// The epoch of the last grant of the attempt before the current one; 0 while no attempt has ended. A claim at or below it
-// belongs to an ended attempt: its checkout, uploads and checks are not part of the job's work any more.
-export const attemptFloor=(db,id)=>readRow(db,id)?.ledger.attempts.at(-2)?.grant?.epoch??0;
+// The last grant of an earlier attempt. An attempt nobody took has none, so the one before it counts.
+const earlierGrant=ledger=>ledger?.attempts.slice(0,-1).findLast(a=>a.grant)?.grant;
+// Its epoch; 0 while no earlier attempt was taken. A claim at or below it belongs to an ended attempt: its checkout,
+// uploads and checks are not part of the job's work any more.
+export const attemptFloor=(db,id)=>earlierGrant(readRow(db,id)?.ledger)?.epoch??0;
 // The claim ids of the current attempt, or null while every claim of the job counts.
 export function currentAttemptClaims(db,id) {
   const floor=attemptFloor(db,id);
@@ -190,9 +195,9 @@ export function forNextWorker(store,response) {
 
 // What the claim reply says to the first claim of an attempt that follows another worker's.
 export const movedClaimFields=(db,id,epoch)=>{
-  const attempts=readRow(db,id)?.ledger.attempts;
-  return attempts?.length>1&&epoch===(attempts.at(-2).grant?.epoch??0)+1
-    ?{checkout:'clean',moved_from_attempt:attempts.length-1,note:'This job was moved to you. The checkout is clean at the pinned commit: nothing an earlier worker changed is in it. Start from the brief.'}:{};
+  const ledger=readRow(db,id)?.ledger, before=earlierGrant(ledger);
+  return before&&epoch===before.epoch+1
+    ?{checkout:'clean',moved_from_attempt:ledger.attempts.length-1,note:'This job was moved to you. The checkout is clean at the pinned commit: nothing an earlier worker changed is in it. Start from the brief.'}:{};
 };
 
 // A grant was written (new claim, takeover or a new epoch of the held claim). It must come from the current attempt's worker.
@@ -239,7 +244,7 @@ export function assertReportAuthority(store,id,claimId) {
   const c=db.prepare('SELECT claim_id,epoch,worker FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
   // An epoch the claims row no longer holds is refused by the Store's own claim check (claim_superseded), which the worker already understands.
   if(!c) return;
-  const cur=held.ledger.attempts.at(-1), before=held.ledger.attempts.at(-2)?.grant?.epoch??0;
+  const cur=held.ledger.attempts.at(-1), before=earlierGrant(held.ledger)?.epoch??0;
   // A grant written by a version that does not keep the ledger is newer than anything the ledger knows: the claim check decides.
   if(cur.grant?c.epoch>cur.grant.epoch:c.worker===cur.route.worker&&c.epoch>before) return;
   try {
@@ -254,27 +259,81 @@ export function assertReportAuthority(store,id,claimId) {
   }
 }
 
-// A safety refusal counts from every run this worker really held, also one that has already ended (the job moved on, or
-// the run expired). It is not work of that run: nothing the late call carries is kept, only that this worker refused the
-// job. A job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to
-// the ordinary finish and release: the job's live run, a claim this caller never held, or one already answered.
-export function lateSafetyRefusal(store,id,claimId,{subject,worker}) {
+// Why a report means the job must not pass to another worker, or null when it may: 'safety' in so many words, 'denied' for a
+// refused permission and 'unclear' for a blocked ending that does not say the worker cannot do the job (all three end it),
+// 'used_up' for a spent allowance. refusalText: the report's words are the ones older worker runtimes send for a refusal.
+export function keepsJob({outcome,summary,failureType},refusalText=false) {
+  if(safetyRefusal(outcome,failureType)||outcome==='blocked'&&refusalText) return 'safety';
+  if(outcome==='completed') return null;
+  if(USED_UP.has(failureType)) return 'used_up';
+  if(outcome!=='blocked'||CANNOT_FAILURES.has(failureType)) return null;
+  const reason=blockedReportReason(summary);
+  return reason==='scope_denied'?'denied':!reason||reason==='other'?'unclear':null;
+}
+const SAID={safety:'refused this job for safety',denied:'was denied a permission this job needs',
+  unclear:'did not do this job and gave no clear reason'};
+// Why the job stays with a worker whose run is still on record, for the message that says the job waits for it.
+const STAYS={used_up:'said its allowance is used up',denied:SAID.denied,unclear:SAID.unclear};
+
+const claimedBy=(db,id,claimId,{subject,worker})=>db.prepare("SELECT epoch FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' AND actor=? AND COALESCE(worker,?)=?")
+  .get(id,claimId,`worker:${subject}`,worker,worker);
+const lateOnes=(db,id)=>db.prepare("SELECT claim_id,worker,reason FROM lifecycle_events WHERE request_id=? AND type='attempt_ended' AND reason IN ('late_safety','late_denied','late_unclear') ORDER BY id").all(id);
+
+// Written before anything can turn the report back or refuse its run, so that the job does not pass on even when the call
+// fails. A refusal in so many words holds for good. An unclear one or a denied permission (stays) holds until the worker, on
+// a run that still takes calls, says clearly that it cannot. A used-up allowance (spent) holds until the worker takes the job
+// up again: nothing the same run says takes it back.
+export function noteReport(store,id,claimId,why,actor) {
   const db=store.db; need(db);
   const held=readRow(db,id);
-  if(!held) return false;
-  if(held.ledger.refused?.claim===claimId) return held.ledger.refused.worker===worker;
-  if(db.prepare("SELECT 1 FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId)
-    ||db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)
-    ||db.prepare("SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND json_extract(end_context_json,'$.detail')='refused'").get(id,claimId)) return false;
-  const claimed=db.prepare("SELECT epoch FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' AND actor=? AND COALESCE(worker,?)=?")
-    .get(id,claimId,`worker:${subject}`,worker,worker);
+  if(!held||held.ledger.terminal||!claimedBy(db,id,claimId,actor)) return;
+  const ledger={...held.ledger};
+  if(why==='safety') { if(ledger.handOver===false) return; ledger.handOver=false; }
+  else if(ledger.attempts.at(-1).grant?.claim!==claimId) return;
+  else if(why==='used_up') { if(ledger.spent===claimId) return; ledger.spent=claimId; }
+  else if(why) { if(ledger.stays?.claim===claimId&&ledger.stays.why===why) return; ledger.stays={claim:claimId,why}; }
+  else {
+    // A call from a run that has ended can keep the job where it is, never let it pass on.
+    const claim=db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+    if(!ledger.stays||!claim||!store.takesOrdinaryCall(claim)) return;
+    delete ledger.stays;
+  }
+  writeLedger(db,held.revision,{...ledger,revision:held.revision+1});
+}
+
+// Why the job stays with the worker of this run, or null.
+const keptBy=(ledger,claimId)=>ledger.spent===claimId?'used_up':ledger.stays?.why??null;
+
+// A refusal counts from every run this worker really held, also one that has already ended (the job moved on, or the run
+// expired or is held). It is not work of that run: nothing the late call carries is kept, only that this worker said no. A
+// job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to the
+// ordinary finish and release: a run whose claim still takes that call, a claim this caller never held, or one already answered.
+export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=false}={}) {
+  const db=store.db; need(db);
   const a=assignmentRow(db,id);
-  if(!claimed||a.status==='cancelled') return false;
-  const at=store.stamp();
-  writeLedger(db,held.revision,{...held.ledger,revision:held.revision+1,refused:{claim:claimId,worker,at}});
-  if(a.status==='finished') return true;
-  store.cancelInTransaction(id,`safety_refusal: ${worker} refused this job for safety`,'system');
-  const note=`[bridge] BLOCKED: ${worker} refused this job for safety, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  if(!ordinary(store,a)) return false;
+  const earlier=lateOnes(db,id), mine=earlier.find(row=>row.claim_id===claimId);
+  if(mine) return mine.worker===actor.worker;
+  const claim=db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+  if(claim&&store.takesOrdinaryCall(claim,{release,why})) return false;
+  if(db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)
+    ||db.prepare("SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND json_extract(end_context_json,'$.detail')='refused'").get(id,claimId)) return false;
+  const run=claimedBy(db,id,claimId,actor);
+  if(!run||a.status==='cancelled') return false;
+  const {worker}=actor, at=store.stamp(), said=`${worker} ${SAID[why]}`;
+  store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,`late_${why}`,{claim_id:claimId,epoch:run.epoch,worker});
+  let note;
+  if(a.status==='finished') {
+    // One message per job, and none when the job's own result already is a refusal.
+    const report=db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+    if(earlier.length||report&&refusalNotice(id,{...report,blocked_reason:blockedReportReason(report.summary),
+      workspace_evidence:JSON.parse(report.workspace_evidence??'null')})) return true;
+    note=`[bridge] ${said}, from a run that had already ended. The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get ${id}.`;
+  } else {
+    // A message still being sent or waited for does not hold this stop back, as it would a sender's own cancel.
+    store.cancelInTransaction(id,`${why==='safety'?'safety_refusal':'refusal'}: ${said}`,'system',{evenWhileSending:true});
+    note=`[bridge] BLOCKED: ${said}, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  }
   db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
   // After the cancel, which withholds what was still waiting to be sent.
   db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
@@ -283,11 +342,14 @@ export function lateSafetyRefusal(store,id,claimId,{subject,worker}) {
 }
 // What a finished job's result says when a worker refused it after its run had ended.
 export function lateRefusalNotice(db,id) {
-  const refused=readRow(db,id)?.ledger.refused;
-  return refused?`${refused.worker} refused this job for safety, from a run that had already ended. The result above is another run's.`:null;
+  const [first]=lateOnes(db,id);
+  return first?`${first.worker} ${SAID[first.reason.slice('late_'.length)]}, from a run that had already ended. The result above is another run's.`:null;
 }
 export const lateRefusalReply=(id,claimId)=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
-  guidance:'Your refusal was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.'});
+  guidance:'Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.'});
+// The bridge's own messages to a sender, which carry no claim generation: 'refused' still counts after the job was stopped
+// or finished, 'told' while the job is open.
+export const bridgeNotice=id=>/^evt_(refused|told)_/.exec(String(id))?.[1]??null;
 
 // A result or a cancel closes the ledger.
 export function settleTerminal(store,id) {
@@ -324,9 +386,16 @@ export const movedTo=(db,worker)=>db.prepare(`SELECT a.request_id FROM same_job_
 const heard=(store,worker)=>store.activeSubscriptions().some(sub=>sub.worker===worker)||
   !!store.db.prepare('SELECT 1 FROM worker_calls WHERE worker=? AND minute>=? LIMIT 1').get(worker,Math.floor((store.nowMs()-HEARD_MS)/60000));
 
-// Whether `to` may take this job from `from`: allowed now, reachable, with no narrower way to work on it and no wider grant.
+const tooLong=(store,worker,minutes)=>tooLongFor(store.limits?.workerLongestStatedMinutes??{},worker,minutes);
+// Tools attached to one job are granted to the worker it was sent to, and a saved tool may be limited to some workers.
+const hasJobTools=(db,id)=>!!db.prepare(`SELECT 1 FROM tool_grants WHERE substr(worker,1,1)='@'
+  AND CASE WHEN json_valid(scope) THEN json_extract(scope,'$.request_id') END=? LIMIT 1`).get(id);
+
+// Whether `to` may take this job from `from`: a send that named it would be taken, it is reachable, it has no narrower way
+// to work on the job and it gets no wider grant.
 function mayReceive(store,a,payload,from,to) {
   if(!choosableWorkers(store.workers,payload.execution_scope).includes(to)) return false;
+  if(tooLong(store,to,statedMinutes(store.db,a.request_id))||hasJobTools(store.db,a.request_id)) return false;
   if(!allowedNow(store,to,payload,claimContext(a))||store.holdingBreak(to)||!heard(store,to)) return false;
   try {
     if(usesRepo(payload)&&!store.workers.legacy) {
@@ -350,6 +419,7 @@ function movePlan(store,old,how) {
   if(!held||held.ledger.terminal||held.ledger.handOver!==true) return null;
   const {ledger}=held, cur=ledger.attempts.at(-1);
   if(cur.grant?.claim!==old.claim_id||cur.grant.epoch!==old.epoch||cur.route.worker!==old.worker) return null;
+  if(keptBy(ledger,old.claim_id)) return null;
   // A decline moves a job once.
   if(ledger.attempts.length>=ledger.cap||how==='declined'&&ledger.attempts.some(x=>x.endReason===how)) return null;
   // A worker lent a tool that acts outside Dalan may have used it, and no proof that its runs stopped says what they did.
@@ -556,6 +626,8 @@ function noOther(store,claim) {
   const said=', and no other worker can take it';
   if(ledger) {
     if(ledger.handOver!==true) return '';
+    const kept=keptBy(ledger,claim.claim_id);
+    if(kept) return `, and Dalan does not pass it on: ${claim.worker} ${STAYS[kept]}`;
     // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
     const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
     return because?`, and Dalan cannot pass it on: ${because}`:said;
@@ -611,7 +683,8 @@ function passUnclaimed(store,id,since,ms) {
       try { store.requireRepositoryReady(payload,route.worker); } catch { return false; }
       writeLedger(db,fresh.revision,{...fresh.ledger,revision:fresh.revision+1,
         attempts:[...fresh.ledger.attempts.slice(0,-1),{...cur,stage:'ended',endReason:'never_taken'},{number:cur.number+1,route,stage:'queued'}]});
-      repoint(store,id,from,route);
+      // An earlier attempt's ended claim row is what the next worker takes over, so it moves with the job.
+      repoint(store,id,from,route,db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id);
       store.lifecycle(id,'attempt_ended','system',`attempt ${cur.number}: never_taken`,{request_id:id,worker:from});
       handedOver(store,id,route.worker);
       return true;
@@ -721,15 +794,18 @@ function freeNow(store,id,except) {
   if(!a||profile.legacy) return [];
   const payload=JSON.parse(a.payload), subject=store.db.prepare('SELECT subject FROM claims WHERE request_id=?').get(id)?.subject;
   return [...profile.workers.keys()].filter(worker=>worker!==except&&allowedNow(store,worker,payload,claimContext(a))
-    &&!store.holdingBreak(worker)&&heard(store,worker)&&store.freeLanes(subject,worker)>0);
+    &&!tooLong(store,worker,statedMinutes(store.db,id))&&!store.holdingBreak(worker)&&heard(store,worker)&&store.freeLanes(subject,worker)>0);
 }
 // What the sender reads when a worker hands a job back because its allowance is used up. The code decides; the worker's
 // words are only quoted, for what they may say about when it can work again.
 export function usedUpNotice(store,id,{outcome,summary,worker,failure_type,workspace_evidence}) {
-  if(outcome==='completed'||safetyRefusal(outcome,failure_type)||!USED_UP.has(failure_type)||hasSealedWorkspacePatch(workspace_evidence)) return null;
+  if(outcome==='completed'||safetyRefusal(outcome,failure_type)||!USED_UP.has(failure_type)) return null;
   const who=worker??'The worker', words=terminalSafeLine(sentence(String(summary??'').replace(/^reason: [a-z_]+,? */,'')));
+  const why=`${who}'s allowance at its provider is used up${words?` ("${words}")`:''}`;
+  // A replacement of a job that ended with a patch is refused, so none is offered.
+  if(hasSealedWorkspacePatch(workspace_evidence)) return `${why}, so the work stopped there. What it changed up to then is sealed with this result and may not be all of it: read that patch and decide on it. Dalan does not pass the job on.`;
   const free=freeNow(store,id,worker);
-  return `${who}'s allowance at its provider is used up${words?` ("${words}")`:''}, so Dalan did not pass the job on; ${free.length?`allowed and free now: ${free.join(', ')}`:'no other worker you allowed is free now'}. Send it again when you choose: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  return `${why}, so Dalan does not pass the job on; ${free.length?`allowed and free now: ${free.join(', ')}`:'no other worker you allowed is free now'}. Send it again when you choose: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
 }
 export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_reason,workspace_evidence},executionRisk=false) {
   const safety=safetyRefusal(outcome,failure_type);
@@ -739,7 +815,7 @@ export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_re
   const why=words?`"${words}".`:'the worker gave no reason.';
   const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`
     :safety?`${who} refused this job for safety`:`${who} did not do this job and gave no clear reason`;
-  return `${what}: ${why} Dalan did not pass it to another worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  return `${what}: ${why} Dalan does not pass it on. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
 }
 // What a worker's report said, kept for the sender when the job passes on.
 export function partialReport(summary,result) {

@@ -57,18 +57,6 @@ export function planNextAttempt(s,{job,revision,now,consent,route,available,gene
   return structuredClone({...s,revision:s.revision+1,attempts:[...s.attempts.slice(0,-1),{...old,stage:'ended',retirement,...ended},next]});
 }
 
-// The cap is spent or no verified untried worker is left: the job ends once as tool_unavailable and names the verified workers.
-// Like a move, it needs an accepted release of the old attempt; the deadline and an expiry alone never end it.
-export function exhaustAttempts(s,{job,revision,tool,verifiedWorkers,retirement}={}) {
-  if(!s||job!==s.job||revision!==s.revision||s.terminal||!str(tool)||!Array.isArray(verifiedWorkers)||verifiedWorkers.some(w=>!str(w)))
-    throw fail('attempt_route_not_approved');
-  const old=current(s);
-  assertOldAttemptReleased(old,job,retirement);
-  if(!nat(s.revision+1))throw fail('attempt_revision_exhausted');
-  return structuredClone({...s,revision:s.revision+1,terminal:true,outcome:'tool_unavailable',tool,verifiedWorkers,
-    attempts:[...s.attempts.slice(0,-1),{...old,stage:'ended',retirement,endReason:'tool_unavailable',endTool:tool}]});
-}
-
 // A terminal job outcome (result or cancel) closes the ledger: nothing moves and no later report is authoritative.
 export function settleAttemptLedger(s) {
   if(s.terminal)return s;

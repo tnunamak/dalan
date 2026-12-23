@@ -2393,7 +2393,7 @@ function lateRefusalCall(name,a,{worker,subject}) {
   const actor={subject,worker};
   let reply=null;
   if(call==='release'&&sent.end_context?.detail==='refused') {
-    if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor))
+    if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor,'safety',{release:true}))
       reply={...lateRefusalReply(sent.request_id,sent.claim_id),released:true,epoch:sent.epoch};
   } else if(call==='finish') {
     reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
