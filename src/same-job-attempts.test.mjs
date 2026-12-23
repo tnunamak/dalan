@@ -8,7 +8,7 @@ import {test} from 'node:test';
 import {Store,loadRedeliveryLimits} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
 import {recordGrant,workerRecord,preferredWorkers,workerReturnQueries} from './same-job-attempts.mjs';
-import {parseWorkers} from './workers.mjs';
+import {parseWorkers,writeGenericProfile} from './workers.mjs';
 import {buildInbox,formatInbox} from './inbox.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 
@@ -25,12 +25,12 @@ const refusal=(fn,code)=>assert.throws(fn,e=>{
 // Named workers, each with a live built-in connection, so a job can pass from one to the next. profile() is read at every
 // check, so a test can revoke or narrow a grant while a job is running.
 const conn={dot:'conn-dot',muse:'conn-muse',kite:'conn-kite'};
-function bridge(t,{names=['dot','muse'],worker={},limits={},file=':memory:',repositoryReady,copyRepositoryPin}={}) {
+function bridge(t,{names=['dot','muse'],worker={},limits={},file=':memory:',repositoryReady,copyRepositoryPin,capacity=8}={}) {
   let now=start,mono=5000;
   const parse=config=>parseWorkers({workers:config},{builtin:true,builtinConnectionIds:()=>Object.values(conn)});
   const config=Object.fromEntries(names.map(name=>[name,{unmediated_effects:false,repos:[repo],...worker[name]}]));
   let workers=parse(config);
-  const store=new Store(file,{capacity:8,now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot',workers,destinationProfile:()=>workers,
+  const store=new Store(file,{capacity,now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot',workers,destinationProfile:()=>workers,
     connectionIsLive:id=>Object.values(conn).includes(id),...(repositoryReady?{repositoryReady}:{}),...(copyRepositoryPin?{copyRepositoryPin}:{})});
   Object.assign(store.limits,{carryJobs:true,claimSilenceMs:silence,handbackCap:3,...limits});
   for(const name of names)
@@ -45,7 +45,7 @@ function bridge(t,{names=['dot','muse'],worker={},limits={},file=':memory:',repo
     return store.submit(a,{mode:'none'},null,'owner',false,null,'normal',null,a,null,to,'worker','worker',
       null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named,minutes});
   };
-  const claim=(name,id,acq=`run-${++runs}`)=>store.claim(id,`runner-${name}`,subject,8,null,name,acq,3_600_000,null,conn[name]);
+  const claim=(name,id,acq=`run-${++runs}`)=>store.claim(id,`runner-${name}`,subject,capacity,null,name,acq,3_600_000,null,conn[name]);
   const release=(name,c,note,endContext)=>store.releaseWorkerClaim(c.request_id,c.claim_id,c.epoch,note,{subject,worker:name,connectionId:conn[name],endContext});
   const finish=(name,c,outcome,summary,result='Result')=>store.finish(c.request_id,c.claim_id,outcome,summary,result,subject,null,name,null,null,conn[name]);
   const job=id=>store.get(id);
@@ -531,3 +531,45 @@ test('fresh admission closes attempt controls even with carrying off; malformed 
   assert.ok(on.claim('dot','job_old_attempts').claim_id,'ordinary legacy claim remains usable');
   assert.equal(on.ledger('job_old_attempts'),undefined,'an old malformed record must not open a new hand-over ledger');
 });
+
+// Seen on a new one-worker install: one cancel of a claimed job, and the only worker could take nothing else.
+const full=/capacity|lane/i;
+function cancelledRun(t,worker,before=()=>{}) {
+  const f=bridge(t,{names:['dot'],capacity:1,worker:{dot:worker}});
+  f.submit('job_dropped'); f.claim('dot','job_dropped');
+  before(f);
+  f.cancelled=f.store.cancel('job_dropped','not needed');
+  f.submit('job_next');
+  return f;
+}
+
+test('a worker profile written at install frees the only slot at the cancel itself',t=>{
+  const file=path.join(tmp,'installed-workers.json');
+  writeGenericProfile(file,'dot');
+  const f=cancelledRun(t,{unmediated_effects:JSON.parse(fs.readFileSync(file,'utf8')).workers.dot.unmediated_effects});
+  assert.ok(f.claim('dot','job_next'));
+});
+
+test('a worker that declared nothing gets the slot of a cancelled job back when that lease is over, with no setting',t=>{
+  const f=cancelledRun(t,{unmediated_effects:undefined});
+  f.quiet(60_000);
+  assert.throws(()=>f.claim('dot','job_next'),full,'the cancelled run may still be working while its lease lasts');
+  assert.match(f.cancelled.stop_report,/The lane remains charged until that claim's lease is over\./);
+  // The lease ends like any other: at its deadline, or sooner once the run has been quiet for the limit.
+  f.quiet();
+  assert.ok(f.claim('dot','job_next'));
+  f.store.sweepDebtReviews();
+  assert.deepEqual(f.store.db.prepare("SELECT state FROM w1_debt_reviews WHERE request_id='job_dropped'").all().map(r=>r.state),['retained'],'the owner is not left with a review to decide');
+  const hold=f.store.db.prepare("SELECT resolution,resolved_by,residual FROM stop_unproved_holds WHERE request_id='job_dropped'").get();
+  assert.deepEqual({...hold},{resolution:'epoch_fenced_no_outside_effect',resolved_by:'bridge: the cancelled job\'s lease is over',residual:'worker_unmediated_effects_possible'},
+    'nothing was declared, so the record says the run may have acted outside Dalan');
+});
+
+test('a cancelled job keeps its slot after the lease when the run could still act through Dalan',t=>{
+  for(const act of [f=>{f.store.outsideEffectTools=()=>['deploy'];},f=>{f.store.workerPushGuided=()=>true;}]) {
+    const f=cancelledRun(t,{unmediated_effects:undefined},act);
+    f.quiet(7_200_000);
+    assert.throws(()=>f.claim('dot','job_next'),full);
+  }
+});
+
