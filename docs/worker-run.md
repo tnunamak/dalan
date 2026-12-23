@@ -58,7 +58,7 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 ## Not covered
 
 - One job at a time for each worker name.
-- A command cannot ask you a question while it works.
+- A command cannot ask you a question while it works, and reads no notes: a note you send then is not given to it, and the job's result says so.
 - The runner does not start by itself after a restart of the computer.
 - On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, a later start cannot prove that a command has stopped when its first process has ended, and a process that leaves the command's process group is not found.
 - On Linux, a process that leaves the group and also clears its environment is not found.

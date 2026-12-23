@@ -6,6 +6,7 @@ Dalan can now start your second agent for you: you run one command in a terminal
 
 - **`dalan worker run NAME -- COMMAND...`** waits for jobs and starts your command for each one, in a new folder with the exact commit of the job. The changes and the command's last words come back to you. The command runs with your own rights, without a sandbox; read [Let Dalan start your agent](docs/worker-run.md) first.
 - **`dalan try --local` prints the line for it,** ready to copy, with the flags that fit the OpenCode you have.
+- **A note you send while the command runs is not given to it,** and the job's result says so.
 - **A job that the command did not finish stays with you.** When it stops with an error, runs out of time or does nothing, the report names the worker and gives its last lines. Dalan does not give the job to another worker by itself.
 - **The second agent cannot hand its job on.** In a job that Dalan started, sending work and changing settings are refused, through the plugin and through the `dalan` command. This stops mistakes, not a hostile agent.
 - **When no worker is listening, Dalan says what to tell your agent.**

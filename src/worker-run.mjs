@@ -77,6 +77,10 @@ export function commandEnv(env, secrets = []) {
 }
 
 // A fault of this job that the sender can read: a blocked report's code, and why.
+// What a sender reads about a note that came too late for the command.
+const UNREAD_NOTE = 'A note arrived while the command was running; this worker reads no notes during a run.';
+// Dalan also writes notes of its own to a job; those are not from the sender.
+const newNote = (notes, given) => !!notes?.some(note => !note.id.startsWith('note_bridge_') && !given.has(note.id));
 const fault = (code, message) => Object.assign(new Error(message), { blocked: code });
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
 const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
@@ -105,7 +109,7 @@ async function prepareFolder(assignment, folder, env) {
   }
   if (failure) throw fault('pin_unavailable', `your git sign-in could not fetch ${input.github_repo} at ${input.base_sha.slice(0, 12)}: ${failure}`);
   const policy = sensitivePolicyPaths();
-  if (policy.error) throw fault('other', `the list of files to withhold cannot be read: ${policy.error}`);
+  if (policy.error) throw fault('needs_decision', `the list of files to withhold cannot be read: ${policy.error}`);
   const excluded = (assignment.scope_excluded ?? []).map(entry => entry.path);
   const withheld = file => excluded.some(path_ => file === path_ || file.startsWith(`${path_}/`)) || withheldRepoPath(file, policy.paths);
   const files = async commit => (await raw(source, ['ls-tree', '-r', '-z', '--name-only', commit])).split('\0').filter(Boolean);
@@ -152,7 +156,7 @@ async function changes({ base, patchFile, raw }) {
 export function patchPieces(patch, limit = PATCH_CHARS) {
   const pieces = [];
   for (const file of patch.split(/^(?=diff --git )/m)) {
-    if (file.length > limit) throw fault('other', 'one changed file is too large to send back');
+    if (file.length > limit) throw fault('patch_does_not_apply', 'one changed file is too large to send back');
     if (pieces.length && pieces.at(-1).length + file.length <= limit) pieces[pieces.length - 1] += file;
     else if (file) pieces.push(file);
   }
@@ -335,6 +339,7 @@ export async function runWorker(options, deps = {}) {
   const jobStatus = async job => {
     try {
       const now = await call('get', { request_id: job.request_id });
+      if (job.given && newNote(now.owner_notes, job.given)) job.unread = true;
       return now.status !== 'claimed' || now.cancellation_requested === true || now.holds_your_slot === false ? now.status : null;
     } catch (error) { if (error.fatal) throw error; return null; }
   };
@@ -362,6 +367,8 @@ export async function runWorker(options, deps = {}) {
   let failures = 0, lastWords = '', halt = false;
   const lastLine = texts => terminalSafeLine(texts.find(Boolean)?.split('\n').filter(line => line.trim()).at(-1) ?? '').slice(0, 300);
   const declined = new Set(), granted = [];
+  // Also for a note that came after the last look at the job: Dalan then answers with it instead of storing the report.
+  const withUnreadNote = sent => sent.result.includes(UNREAD_NOTE) ? sent : { ...sent, result: `${sent.result}\n\n${UNREAD_NOTE}` };
   // Dalan can answer that it has not stored a report yet: a reminder that it gives once per job, or a note that just
   // arrived. Reading the job and sending the report again stores it.
   const deliver = async () => {
@@ -369,6 +376,7 @@ export async function runWorker(options, deps = {}) {
       const reply = await answered('finish', state.finish);
       if (!reply.deferred) return reply;
       if (tries === 5) throw Object.assign(new Error('it did not store it'), { refused: true });
+      if (reply.owner_notes) save({ finish: withUnreadNote(state.finish) });
       await answered('get', { request_id: state.finish.request_id });
     }
   };
@@ -392,7 +400,7 @@ export async function runWorker(options, deps = {}) {
     const text = jobText(assignment, job.owner_notes), bytes = Buffer.byteLength(text), limit = deps.argumentBytes ?? ARGUMENT_BYTES;
     if (bytes > limit) {
       const why = `I can't: the job's text is ${bytes} bytes and a program takes at most ${limit} in one argument`;
-      if (declined.has(job.request_id)) await finish(job, blocked('other', why));
+      if (declined.has(job.request_id)) await finish(job, blocked('needs_decision', why));
       else { declined.add(job.request_id); await handBack(job, why, { end_kind: 'tool_unavailable', detail: 'unspecified' }); }
       report(why);
       return;
@@ -407,7 +415,7 @@ export async function runWorker(options, deps = {}) {
     try {
       let tree, cause, exit = null, output = '', errors = '', elapsed = 0;
       try { tree = await prepareFolder(assignment, folder, commandEnv(yours, secrets())); }
-      catch (error) { cause = blocked(error.blocked ?? 'other', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`); }
+      catch (error) { cause = blocked(error.blocked ?? 'needs_decision', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`); }
       if (stop.aborted) { await stopping(); return; }
       if (!cause) {
         const stdout = tail(), stderr = tail(), marker = randomUUID(), began = Date.now();
@@ -418,7 +426,8 @@ export async function runWorker(options, deps = {}) {
         const closed = new Promise(resolve => child.once('close', resolve));
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
         child.once('exit', (code, signal) => { exit = { code, signal }; ended.abort(); });
-        let why = null, beat = began;
+        let why = null, beat = began, told = false;
+        job.given = new Set((job.owner_notes ?? []).map(note => note.id));
         keep = true;
         try {
           while (!exit && !why) {
@@ -429,10 +438,11 @@ export async function runWorker(options, deps = {}) {
             else {
               const status = await jobStatus(job);
               if (status) why = `over:${status}`;
-              else if (Date.now() - beat >= timing.beatMs) {
+              else if (Date.now() - beat >= timing.beatMs || job.unread && !told) {
+                told = !!job.unread;
                 beat = Date.now();
                 // A note that changes keeps the job's time limit moving.
-                await call('progress', { ...ids(job), note: `The command is running (${Math.round((beat - began) / 1000)} s).` }).catch(error => { if (error.fatal) throw error; });
+                await call('progress', { ...ids(job), note: `The command is running (${Math.round((beat - began) / 1000)} s).${job.unread ? ` ${UNREAD_NOTE}` : ''}` }).catch(error => { if (error.fatal) throw error; });
               }
             }
           }
@@ -459,7 +469,7 @@ export async function runWorker(options, deps = {}) {
           keep = false;
           return;
         }
-        else if (exit.error) cause = blocked('other', `the command could not be started (${exit.error})`);
+        else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
         // A run that is cut off from here on keeps the folder, also at the next start, until the report is delivered.
         save({ done: true });
@@ -483,7 +493,7 @@ export async function runWorker(options, deps = {}) {
       if (!cause && !files.length && !output) cause = undone('ended without saying anything', output, errors);
       const args = cause ?? { outcome: 'completed', summary: output.split('\n').filter(line => line.trim()).at(-1)?.slice(0, 500) ?? `${files.length} files changed`, result: output || `${files.length} files changed.` };
       let reply;
-      try { reply = await finish(job, args); }
+      try { reply = await finish(job, job.unread ? withUnreadNote(args) : args); }
       catch (error) {
         if (!error.refused) throw error;
         const status = await jobStatus(job);
@@ -541,7 +551,11 @@ export async function runWorker(options, deps = {}) {
     const tell = line => { if (line !== told) report(line); told = line; };
     while (!stop.aborted) {
       let job = granted.shift();
-      if (job && !job.assignment) job.assignment = (await answered('get', { request_id: job.request_id })).assignment;
+      // A job handed over with a finish reply comes without its text and the sender's notes.
+      if (job && !job.assignment) {
+        const got = await answered('get', { request_id: job.request_id });
+        Object.assign(job, { assignment: got.assignment, owner_notes: got.owner_notes?.filter(note => !note.id.startsWith('note_bridge_')) });
+      }
       if (!job) {
         const list = await answered('list_pending', {});
         const next = list.assignments.find(item => item.kind === 'assignment');

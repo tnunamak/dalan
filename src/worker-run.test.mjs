@@ -127,6 +127,8 @@ const summary = () => console.log('# tests 2\\n# pass 2\\n# fail 0\\n# skipped 0
 if (!mode) console.log('The trial job is done.');
 if (mode === 'edit') { edit(); console.log('I added a line.'); }
 if (mode === 'answer') console.log('The answer is 4.');
+if (mode === 'echo') console.log(text);
+if (mode === 'hold') { fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('Done holding.'); process.exit(0); } }, 50); }
 if (mode === 'nothing') console.log('I looked and did nothing.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
@@ -147,7 +149,8 @@ if (mode === 'look') {
 
 const collected = stream => { let text = ''; stream.on('data', chunk => { text += chunk; }); return () => text; };
 
-async function build() {
+// `first` is added to the first worker's settings before the bridge starts.
+async function build(first = {}) {
   const home = scratchDir('wr-home-'), user = scratchDir('wr-user-'), host = scratchDir('wr-host-'), seen = scratchDir('wr-seen-');
   markTestHuman(home); markTestHuman(user);
   const source = path.join(host, 'source');
@@ -216,6 +219,9 @@ async function build() {
   const cli = async (...args) => (await promisify(execFile)(node, [bin, ...args], { env, encoding: 'utf8' })).stdout;
   await cli('init', '--worker', 'w1', '--enable-workspace', '--public-url', `http://127.0.0.1:${frontPort}`);
   await cli('worker', 'add', 'w2');
+  const config = path.join(defaultPath(home, '.config/dot-bridge'), 'workers.json'), workers = JSON.parse(fs.readFileSync(config, 'utf8'));
+  Object.assign(workers.workers.w1, first);
+  fs.writeFileSync(config, JSON.stringify(workers));
   const server = spawn(node, [fileURLToPath(new URL('./server.mjs', import.meta.url))], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   cleanups.push(() => stopChild(server, { graceMs: 5000 }));
   bridgePort = await fixtureListening(server, { timeout: 60_000 });
@@ -471,6 +477,45 @@ test('a job too long for one argument is handed back as one this worker cannot d
   const job = await w.job(id);
   assert.equal(job.lifecycle_events.find(event => event.type === 'detach').end_context.end_kind, 'tool_unavailable');
   assert.equal(job.report.outcome, 'blocked');
+  assert.match(job.report.summary, /^reason: needs_decision, I can't: /);
+});
+
+test('a folder that cannot be prepared leaves the job to its sender', async t => {
+  const w = await world(), run = runner(t, w), jobs = path.join(w.runnerFiles, 'jobs');
+  await run.says(/Waiting for jobs/);
+  // A file where the folder for jobs belongs: no job folder can be made.
+  fs.rmSync(jobs, { recursive: true, force: true });
+  fs.writeFileSync(jobs, '');
+  t.after(() => { fs.rmSync(jobs, { force: true }); fs.mkdirSync(jobs, { mode: 0o700 }); });
+  const id = await w.send(t, 'edit');
+  await run.says(/blocked: the folder could not be prepared: /);
+  run.child.kill('SIGINT');
+  await run.exited;
+  assert.match((await w.job(id)).report.summary, /^reason: needs_decision, the folder could not be prepared: /);
+});
+
+test('a note sent during a run does not reach the command, and the sender is told', async t => {
+  // With `finish_handoff` Dalan hands the next job over with the answer to a finish, without its text and notes.
+  const w = await build({ finish_handoff: true }), readOnly = { inputs: [], execution_scope: 'read-only' };
+  const slow = await w.send(t, 'hold', readOnly), next = await w.send(t, 'echo', readOnly);
+  fs.rmSync(path.join(w.seen, 'pid'), { force: true }); // an earlier test may have left one
+  const run = runner(t, w);
+  // Before the second job starts: its command is given this one.
+  await w.cli('note', next, 'Use the blue one.');
+  await pidOfCommand(w);
+  await w.cli('note', slow, 'Mind the title too.');
+  // Said in the job while the command still runs.
+  // Each look runs a command, so the loop needs no pause.
+  let progress = false;
+  for (let i = 0; i < 100 && !progress; i++) progress = /The command is running \(\d+ s\)\. A note arrived/.test(JSON.stringify(await w.job(slow)));
+  assert.ok(progress, 'the progress note');
+  fs.writeFileSync(path.join(w.seen, 'go'), '');
+  await run.says(/done: answer sent[^]*done: answer sent/);
+  const unread = /A note arrived while the command was running; this worker reads no notes during a run\./;
+  const late = await w.job(slow), early = await w.job(next);
+  assert.match(late.report.result, unread);
+  assert.match(early.report.result, /Notes from the sender:\n- Use the blue one\./);
+  assert.doesNotMatch(early.report.result, unread);
 });
 
 test('after the sender cancels, the command is stopped and the next job starts within 30 s', async t => {
