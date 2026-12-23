@@ -23,7 +23,7 @@ The first start for a worker asks you to type six characters, as every sign-in o
 
 Beside `dalan try --local`, the trial prints the whole line for a second terminal, with its `DALAN_HOME`. Answer `y` in the trial's terminal if it shows the code that the runner printed. With a service of your own, no `DALAN_HOME` is needed.
 
-A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`.
+A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`. To change code, the worker also needs repository tools: `dalan service workspace on`. A trial has them. Run it again after you add a worker. Without them the runner says so and does not start your command for a job that changes code.
 
 ## What happens for each job
 
@@ -42,7 +42,7 @@ A job is `blocked` when its command stopped with an error after 30 s or more, re
 **A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** There are two exceptions: a job that you cancelled, and a folder that holds nothing but ignored files after its result arrived (see below). In every other case (a finished job, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
 
 - changed or new files that could not be sent, for example a symbolic link, a file that is too large, more than 200 new files, or a repository inside the repository;
-- commits on another branch, commits whose work a later commit took back, and a stash;
+- commits on another branch, commits before one that put a file back as it was at the start, and a stash. Of several commits on the same file you get the last state; the steps before it do not keep the folder;
 - files that the repository ignores, such as `node_modules/` or a report written to an ignored folder;
 - files that the command wrote beside the working folder;
 - a change that Dalan does not hand out, because it holds something that looks like a password or token;

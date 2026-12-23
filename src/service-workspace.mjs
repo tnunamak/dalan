@@ -40,9 +40,12 @@ export async function setWorkspace({ home, enabled }, seams = {}) {
     if (!pattern.test(before)) fail(`${unitFile} has no workspace setting; reinstall the service with the current release`);
     const after = before.replace(pattern, `$1${flag}${mac ? '$2' : ''}`);
     const unitChanged = after !== before;
-    if (!unitChanged && receipt.enable_workspace === enabled) return { home, workspace: enabled, changed: false };
+    const same = !unitChanged && receipt.enable_workspace === enabled, unchanged = { home, workspace: enabled, changed: false };
+    if (same && !enabled) return unchanged;
     // Grant first, so a service that starts with the tools never has a worker that is refused for lack of a profile flag.
     const workers = enabled ? setWorkspaceAllowed(path.join(config, 'workers.json')) : { workers: [] };
+    // A worker that was added while the tools were on gets them now; the service reads that at its start.
+    if (same && !workers.workers.length) return unchanged;
     if (unitChanged) {
       const mode = fs.statSync(unitFile).mode & 0o777;
       if (mac) await (seams.control ?? controlService)(receipt, 'stop', seams.controlOptions);

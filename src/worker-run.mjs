@@ -134,6 +134,14 @@ export async function runWorker(options, deps = {}) {
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : os.homedir();
   const configDir = defaultPath(home, '.config/dot-bridge'), root = defaultPath(home, '.local/share/dot-bridge');
   const workersFile = readEnv('DALAN_WORKERS_FILE', env) || path.join(configDir, 'workers.json');
+  const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan`;
+  // Without repository tools Dalan takes no change back from this worker. Read each time: they can be turned on meanwhile.
+  const toolsOff = () => {
+    let service = {};
+    try { service = JSON.parse(fs.readFileSync(path.join(configDir, 'service-install.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return service.enable_workspace === false || loadOwnerWorkers(workersFile).workers.get(name)?.workspaceAllowed !== true;
+  };
+  const turnOn = `Turn them on: ${dalan} service workspace on`;
   let workers, address, pathSecret;
   try {
     workers = loadOwnerWorkers(workersFile).workers;
@@ -218,7 +226,6 @@ export async function runWorker(options, deps = {}) {
     const pairing = await beginPairing(address, { clientName: 'Dalan worker runner', signal: stop, ...(waitMs ? { timeoutMs: waitMs } : {}) });
     const request = (await pendingSignIns()).pending.find(item => item.code === pairing.code);
     const facts = request?.plan_facts;
-    const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan`;
     // A trial says in its own terminal how long the sign-in lasts.
     const trial = fs.existsSync(path.join(home, '.dalan-trial')), lasts = request?.approval?.sign_in_seconds;
     const covers = [
@@ -390,7 +397,10 @@ export async function runWorker(options, deps = {}) {
     let fate = {};
     try {
       let start, cause, exit = null, output = '', errors = '', elapsed = 0, running;
-      try { start = await prepareFolder(assignment, folder, commandEnv(yours, secrets())); }
+      try {
+        if (changesCode(assignment) && toolsOff()) throw fault('needs_decision', `repository tools are off for "${name}", so Dalan could not take a change back. The command was not started. Turn them on: dalan service workspace on`);
+        start = await prepareFolder(assignment, folder, commandEnv(yours, secrets()));
+      }
       catch (error) { cause = blocked(error.blocked ?? 'needs_decision', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`); }
       if (stop.aborted) { await stopping(); return; }
       const stdout = capture(), stderr = capture(), began = Date.now();
@@ -559,6 +569,7 @@ export async function runWorker(options, deps = {}) {
       forget();
     }
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
+    if (toolsOff()) say(`Repository tools are off for "${name}": it can answer, but not change code. ${turnOn}`);
     let told = '';
     const tell = line => { if (line !== told) report(line); told = line; };
     while (!stop.aborted) {
