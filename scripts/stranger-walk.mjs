@@ -37,9 +37,6 @@ export function hideSecrets(text) {
 
 export const lastLines = (text, count = 20) => hideSecrets(text).replace(/\s+$/, '').split('\n').slice(-count);
 
-const hasTailscale = () => [...(process.env.PATH ?? '').split(path.delimiter).map(dir => path.join(dir, 'tailscale')),
-  '/Applications/Tailscale.app/Contents/MacOS/Tailscale'].some(file => fs.existsSync(file));
-
 const readable = raw => stripVTControlCharacters(raw).replace(/\r+\n/g, '\n').replace(/\r/g, '\n');
 
 // Gives the command a real pseudo-terminal, so it behaves as it does for a person. What the walk writes here is typed
@@ -192,11 +189,14 @@ function walker({ spec, home, commands }) {
     },
 
     async public() {
-      // An empty HOME hides every route account except Tailscale's, which belongs to the whole machine. Approving its
-      // route would publish an address on this person's own tailnet.
-      expect(!hasTailscale(), 'this machine has Tailscale, so it is not a new machine; run this step on one without it');
       const run = dalan(readmeCommand(commands, 'dalan try --public'), { terminal: true });
       await run.until(/Use this route\? \[y\/N\]/, 120_000);
+      // An empty HOME hides the route accounts kept there, not a network client that runs for the whole machine. Its
+      // route ends TLS on this computer and would publish an address on this person's own account, so it is declined.
+      if (/ends TLS at: endpoint\b/.test(run.text)) {
+        run.type('n\r');
+        throw new Error('the route offered runs on this machine\'s own network account, so this is not a new machine');
+      }
       run.type('y\r');
       const [, waiting] = await run.until(/(Waiting for sign-in)|^dalan: /m, 180_000);
       if (!waiting) {
