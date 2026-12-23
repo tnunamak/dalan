@@ -265,7 +265,13 @@ function walker({ spec, home, commands, markdown, account }) {
       await workJob(url, token, requestId, { claimant: 'stranger-walk', report: REPORT, signal });
       expect(await finish(submit, 120_000) === 0, 'dalan submit --wait did not end with the finished job');
       expect(submit.text.includes(REPORT), 'dalan submit --wait did not print the report');
-      const get = dalan(readme('dalan get REQUEST_ID --json').replace('REQUEST_ID', requestId));
+      // A page shows `get` as text or as the full record. Run what it shows, then read the record for the proof.
+      const shown = readmeCommandStarting(commands, 'dalan get REQUEST_ID').replace('REQUEST_ID', requestId);
+      if (!shown.endsWith(' --json')) {
+        const read = dalan(shown);
+        expect(await finish(read, 60_000) === 0 && read.text.includes(REPORT), `${shown} did not show the report`);
+      }
+      const get = dalan(shown.endsWith(' --json') ? shown : `${shown} --json`);
       expect(await finish(get, 60_000) === 0, 'dalan get failed');
       const job = JSON.parse(get.text.slice(get.text.indexOf('{'), get.text.lastIndexOf('}') + 1));
       expect(job.status === 'finished' && job.report?.outcome === 'completed' && job.report.result === REPORT,

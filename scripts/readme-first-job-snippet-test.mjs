@@ -61,8 +61,8 @@ test('the release walk reads its commands from the README shell blocks only', ()
 test('the published README still has every command the release walk runs', () => {
   const commands = readmeCommands(readme);
   for (const command of ['npm install -g --prefix "$HOME/.local" @tnunamak/dalan', 'export PATH="$HOME/.local/bin:$PATH"', 'dalan --version', 'dalan try --local </dev/null', 'dalan try --local', 'dalan try --public',
-    'dalan service install --worker assistant --local', 'cat ~/.local/share/dalan-service/resource-url', 'dalan connect start --worker assistant', 'dalan connect pending', 'dalan get REQUEST_ID --json']) readmeCommand(commands, command);
-  readmeCommandStarting(commands, 'dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief ');
+    'dalan service install --worker assistant --local', 'cat ~/.local/share/dalan-service/resource-url', 'dalan connect start --worker assistant', 'dalan connect pending']) readmeCommand(commands, command);
+  for (const start of ['dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief ', 'dalan get REQUEST_ID']) readmeCommandStarting(commands, start);
 });
 
 test('the README still has the commands and the job file of its path to a code change', () => {
