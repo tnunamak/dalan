@@ -7985,6 +7985,10 @@ export class Store {
     // false is hintGeneration's unattributed caller: it holds no handback, like a null generation.
     return generation==null||generation===false?null:createHash('sha256').update(generation).digest('hex');
   }
+  hasOwnRelease(id,claimId,subject,worker) {
+    return !!this.db.prepare('SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND subject=? AND worker=?')
+      .get(id,claimId,subject,worker);
+  }
   handbackReserved(id,generation,subject=null) {
     // W1's live chooser owns queue eligibility and its durable domain scan. Don't introduce a caller-specific
     // reservation on that path without its own qualification. This fallback never reserves a physical seat.
