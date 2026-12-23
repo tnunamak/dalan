@@ -184,18 +184,24 @@ async function build() {
     ...(helper ? ['[credential]', '\thelper = "!f() { echo username=me; echo password=word; }; f"'] : []), ''].join('\n'));
   gitConfig(true);
 
-  const lose = new Set(), lost = [];
+  // `lose` drops one answer of a tool, `silent` every answer of it, and `refuse` makes Dalan seem to say no.
+  const lose = new Set(), lost = [], silent = new Set(), refuse = new Set();
   let bridgePort;
   const front = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      let tool;
-      try { const message = JSON.parse(body); if (message.method === 'tools/call') tool = message.params.name; } catch {}
+      let tool, id;
+      try { const message = JSON.parse(body); if (message.method === 'tools/call') { tool = message.params.name; id = message.id; } } catch {}
+      if (refuse.has(tool)) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'the test says no' }] } }));
+        return;
+      }
       const up = http.request({ host: '127.0.0.1', port: bridgePort, path: req.url, method: req.method, headers: req.headers }, answer => {
         // The bridge has done the work; only its answer is lost.
-        if (lose.delete(tool)) { lost.push(tool); answer.resume(); answer.on('end', () => res.destroy()); return; }
+        if (lose.delete(tool) || silent.has(tool)) { lost.push(tool); answer.resume(); answer.on('end', () => res.destroy()); return; }
         res.writeHead(answer.statusCode, answer.headers); answer.pipe(res);
       });
       up.on('error', () => res.destroy());
@@ -222,7 +228,7 @@ async function build() {
 
   const runnerFiles = path.join(defaultPath(home, '.local/share/dot-bridge'), 'worker-run', 'w1');
   return {
-    home, user, seen, lose, lost, cli, gitConfig, runnerFiles, command: [node, agent],
+    home, user, seen, lose, lost, silent, refuse, cli, gitConfig, runnerFiles, command: [node, agent],
     env: { ...shared, HOME: user, SEEN: seen, DALAN_TEST_WORKER_RUN_MS: '100', USER_GIT_CONFIG: path.join(user, '.gitconfig'),
       NODE_OPTIONS: `${shared.NODE_OPTIONS} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
     secret: () => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'env'), 'utf8'))[1],
@@ -248,8 +254,8 @@ const cleanups = [];
 after(async () => { for (const clean of cleanups.reverse()) await clean(); });
 
 // Starts the runner and collects what it prints. Whatever the test does, it is stopped with its command.
-function runner(t, w, { options = [], env = {} } = {}) {
-  const child = spawn(node, [bin, 'worker', 'run', 'w1', ...options, '--', ...w.command], { env: { ...w.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+function runner(t, w, { worker = 'w1', options = [], env = {} } = {}) {
+  const child = spawn(node, [bin, 'worker', 'run', worker, ...options, '--', ...w.command], { env: { ...w.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const out = collected(child.stdout), err = collected(child.stderr);
   const exited = new Promise(resolve => child.once('close', (code, signal) => resolve(signal ?? code)));
   t.after(async () => {
@@ -359,16 +365,30 @@ test('Ctrl-C stops the command and hands the job back; after the runner is kille
   assert.deepEqual(jobFolders(w), []);
 });
 
-test('a time limit stops the command; a late error and a code job without a change are blocked, never done', async t => {
-  const w = await world(), slow = await w.send(t, 'wait'), run = runner(t, w, { options: ['--max', '5s', '--quiet'] });
-  await run.says(/blocked: stopped at the time limit of 5s/);
-  assert.equal(alive(await pidOfCommand(w)), false);
+test('a time limit, a late error and a command that changes nothing leave the job to its sender', async t => {
+  const w = await world();
+  // A second worker that is allowed for the repository and takes jobs: none of these may reach it.
+  await w.cli('worker', 'allow', 'w2', 'ex/repo');
+  t.after(() => w.cli('worker', 'deny', 'w2', 'ex/repo'));
+  const second = runner(t, w, { worker: 'w2' });
+  await second.says(/Waiting for jobs for "w2"/);
+  const slow = await w.send(t, 'wait'), run = runner(t, w, { options: ['--max', '5s', '--quiet'] });
+  await run.says(/blocked: the command of worker "w1" was stopped at the time limit of 5s\. Sending the job again, to w1 or to another allowed worker, is your choice\./);
   const broken = await w.send(t, 'crash');
-  await run.says(/blocked: the command ended with status 3/);
+  await run.says(/blocked: the command of worker "w1" stopped with an error \(status 3\) after \d+ seconds\./);
   const empty = await w.send(t, 'nothing');
-  await run.says(/blocked: the command ended without changing any file/);
+  await run.says(/blocked: the command of worker "w1" ended without changing any file\./);
   assert.doesNotMatch(run.out() + run.err(), /I looked|It broke/, '--quiet keeps the command off the terminal');
-  for (const id of [slow, broken, empty]) assert.equal((await w.job(id)).report.outcome, 'blocked');
+  for (const [id, last] of [[slow, 'working on it'], [broken, 'It broke'], [empty, 'I looked and did nothing.']]) {
+    // Dalan answers some first reports with "not stored yet"; the job is finished, not left with the worker.
+    const job = await w.job(id);
+    assert.equal(job.status, 'finished');
+    assert.equal(job.report.outcome, 'blocked');
+    assert.match(job.report.summary, /^reason: needs_decision, the command of worker "w1" /);
+    assert.ok(job.report.summary.includes(`Its last lines:\n${last}`), job.report.summary);
+    assert.equal(job.timing.attempts.length, 1);
+  }
+  assert.doesNotMatch(second.out(), / started$/m);
 });
 
 test('a command that ends at once with an error gives the job back, and no job is taken again by itself', async t => {
@@ -386,7 +406,7 @@ test('three jobs in a row that fail at once, without an error, stop the runner, 
   for (let i = 0; i < 4; i++) ids.push(await w.send(t, 'nothing'));
   const run = runner(t, w);
   assert.equal(await run.exited, 1);
-  assert.equal(run.out().match(/blocked: the command ended without changing any file/g).length, 3);
+  assert.equal(run.out().match(/blocked: the command of worker "w1" ended without changing any file/g).length, 3);
   assert.match(run.out(), /Stopped: three jobs in a row failed.*\n {2}I looked and did nothing\./);
   assert.equal((await w.job(ids[3])).status, 'queued');
 });
@@ -398,6 +418,48 @@ test('a repository that your git sign-in cannot fetch makes the job blocked, and
   const id = await w.send(t, 'edit'), run = runner(t, w);
   await run.says(/blocked: your git sign-in could not fetch ex\/repo/);
   assert.equal((await w.job(id)).report.outcome, 'blocked');
+});
+
+const kept = (text, pattern) => pattern.exec(text)?.[1];
+const changedFile = folder => fs.readFileSync(path.join(folder, 'work', 'README.md'), 'utf8');
+
+test('when Dalan stops answering and the runner is stopped, the work is kept, also at the next start', async t => {
+  const w = await world(), id = await w.send(t, 'edit');
+  // The answers about the changes never arrive, as when the service is down while the command finishes.
+  w.silent.add('workspace_result');
+  t.after(() => w.silent.clear());
+  const run = runner(t, w);
+  await run.says(/Dalan does not answer\. Trying again\./);
+  run.child.kill('SIGINT');
+  assert.equal(await run.exited, 0, run.out() + run.err());
+  const folder = kept(run.out(), /The work is kept in (.+)$/m);
+  assert.match(changedFile(folder), new RegExp(PATCHED));
+
+  w.silent.clear();
+  const next = runner(t, w);
+  await next.says(/done: 1 file changed/);
+  next.child.kill('SIGINT');
+  await next.exited;
+  assert.equal(kept(next.out(), /The work of that job is kept in (.+)$/m), folder);
+  assert.match(changedFile(folder), new RegExp(PATCHED), 'the next start and the next job left it alone');
+  assert.deepEqual(jobFolders(w), [path.basename(folder)]);
+  assert.equal((await w.job(id)).status, 'finished');
+  fs.rmSync(folder, { recursive: true });
+});
+
+test('a result that Dalan will not take keeps the work and stops the runner', async t => {
+  const w = await world(), id = await w.send(t, 'edit');
+  w.refuse.add('finish');
+  t.after(() => w.refuse.clear());
+  const run = runner(t, w);
+  assert.equal(await run.exited, 1, run.out() + run.err());
+  assert.match(run.out(), /Dalan would not take the result: .*the test says no/);
+  assert.match(run.out(), /no job is taken until you start the runner again\./);
+  const folder = kept(run.out(), /The work is kept in (.+)$/m);
+  assert.match(changedFile(folder), new RegExp(PATCHED));
+  assert.equal(run.out().match(/ {2}started$/gm).length, 1);
+  assert.equal((await w.job(id)).status, 'queued');
+  fs.rmSync(folder, { recursive: true });
 });
 
 test('a job too long for one argument is handed back as one this worker cannot do, then finished as such', async t => {
