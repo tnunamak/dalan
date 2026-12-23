@@ -18,6 +18,7 @@ import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
 import { cliCommand, typedCommand } from './cli-name.mjs';
+import { docsUrl } from './docs-url.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
@@ -595,7 +596,7 @@ export const localConnectLines = ({ worker, urlFile }) => [
   'Then add the bridge to the agent on this computer and start its sign-in:',
   `  Claude Code: claude mcp add --transport http dalan-worker "$(cat ${urlFile})", then /mcp in Claude Code`,
   `  Codex CLI:   codex mcp add dalan-worker --url "$(cat ${urlFile})"`,
-  '  opencode:    opencode mcp add, choose Remote, and paste the connector URL',
+  `  opencode:    give the worker a folder of its own with this URL in it: ${docsUrl('docs/worker-clients.md', 'cli-worker-opencode')}`,
   `Approve it: dalan connect pending, then dalan connect approve CODE --worker ${worker} --confirm-redirect URI (the redirect that pending shows)`,
 ];
 

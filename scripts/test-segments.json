@@ -676,8 +676,6 @@
   "node scripts/ecosystem-checks-test.mjs",
   "node --test scripts/ecosystem-prepared-fixtures.test.mjs",
   "node scripts/checks-enable-test.mjs",
-  "node scripts/host-sandbox-probe-test.mjs",
-  "node scripts/finish-check-folder-test.mjs",
   "timeout --kill-after=5s 300s nice -n 10 node --test scripts/prepared-env-test.mjs",
   "node scripts/publish-from-any-client-test.mjs",
   "node --test scripts/forge-verification-test.mjs",
@@ -986,5 +984,7 @@
   "node scripts/worker-tool-list-test.mjs",
   "node scripts/publication-proof-test.mjs",
   "node --test src/public-text.test.mjs",
-  "node scripts/mcp-after-update-test.mjs"
+  "node scripts/mcp-after-update-test.mjs",
+  "node scripts/host-sandbox-probe-test.mjs",
+  "node scripts/finish-check-folder-test.mjs"
 ]

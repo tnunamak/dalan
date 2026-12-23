@@ -2,7 +2,7 @@
 
 ## 0.9.110
 
-A worker's change no longer loses its last lines without a word, and Dalan stands still less often when it has a long history.
+A change that comes back is now tested on your Linux computer once you allowed the repository's tests, and Dalan says why when that cannot work. A worker's change no longer loses its last lines without a word.
 
 ### Before you update
 
@@ -11,6 +11,11 @@ A worker's change no longer loses its last lines without a word, and Dalan stand
 
 ### Changes
 
+- **Your tests run without being asked for.** After `dalan checks enable OWNER/REPO`, every job that changes code there runs the tests on your computer, and the command says so before you answer yes. Before, a job had to ask for it, and most agents did not. Tests you enabled with an earlier version do not start by themselves: `dalan checks list` shows them, and the same command turns it on.
+- **Dalan tries the sandbox before it says that tests are on.** On a new Ubuntu the sandbox often cannot start. `dalan checks enable` and `dalan doctor` now start it once, and print the cause and the commands that repair it. `dalan checks enable` also names folders that other accounts can write to; they stopped every test of a finished change.
+- **`dalan doctor` no longer says that tests are off when they are on,** and `dalan service status` says when no service is installed.
+- **An agent's first job is no longer refused because it names no reader for the result.** The connection that `dalan setup --client` writes fills that in.
+- **The guide for OpenCode as a worker matches the version that installs today** and gives the worker a folder of its own, so that it does not mix up sending jobs with doing them.
 - **A change whose line count is wrong is refused, with the right numbers.** Workers write changes by hand and sometimes count the lines wrong. The rest of such a change was then cut off silently. Now the worker is told which header is wrong and what it must say.
 - **Cancelling a job no longer blocks your only worker.** On a new install, the worker can take the next job right after the cancel. On an older install it can once the cancelled run is out of time (an hour, if you changed nothing); before, the place could stay taken for good. To get it back at once there too, add `"unmediated_effects": true` to the worker in `workers.json` and restart Dalan. It means that this worker can act outside Dalan with its own accounts, as most agents can. (#1057)
 - **A worker that reports real progress may take its next job.** With `max_unstarted_claims` set, Dalan counted a job as not started until the worker opened its files, also when it already reported progress. A busy worker was refused while jobs waited. A worker that only takes jobs is still stopped.
