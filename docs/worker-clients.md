@@ -113,26 +113,15 @@ opencode run --auto "PROMPT"
 
 `--auto` approves every tool call that `opencode.json` does not deny, including the Dalan tools. With this configuration the worker cannot fetch a page, run a command or edit a file on its own computer. An opencode release that adds a tool can change this; check your configuration again after an upgrade. Add `-m PROVIDER/MODEL` to choose a model.
 
-### Start a run when there is work
+### Let Dalan start it for each job
 
-opencode does not start by itself. On the bridge computer, run these once. The first prints the path of a file that holds the worker's private signal URL:
-
-```sh
-dalan connect signal-token --worker NAME
-dalan worker prompt NAME > ~/dalan-worker/standing-prompt.txt
-```
-
-Then leave this loop running in a terminal, with `SIGNAL_FILE` replaced by the printed path. It asks once a minute whether work waits, and starts one run only when it does:
+opencode does not start by itself. On the bridge computer, this waits for jobs and starts it for each one:
 
 ```sh
-cd ~/dalan-worker
-while true; do
-  curl -fsS "$(cat SIGNAL_FILE)" | grep -q '"work":true' && opencode run --auto "$(cat standing-prompt.txt)"
-  sleep 60
-done
+dalan worker run NAME -- opencode run --standalone --auto
 ```
 
-For a `dalan try` bridge, set `export DALAN_HOME="$HOME/.local/share/dalan-trial"` before the two `dalan` commands. When the worker runs on another computer, copy the signal file there and keep it mode 0600. See [waking a worker](pull-workers.md).
+This does not use the folder above: opencode runs in the job's folder, with your own opencode settings and your own rights, and can edit files and run commands. OpenCode 1.x does not know `--standalone`; leave it out there. Read [worker run](worker-run.md) first. For a worker on another computer, see [waking a worker](pull-workers.md).
 
 To remove the worker, run `opencode mcp logout local` in its folder, then delete the folder.
 

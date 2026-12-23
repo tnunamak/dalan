@@ -20,7 +20,9 @@ Give a self-hosted worker only the tools it needs. A coding CLI can also run she
 
 ## Run it without a person
 
-A worker needs something to start each run. Print the standing instructions once:
+On the computer of the Dalan service, one command waits for jobs and starts your agent for each one: [`dalan worker run NAME -- COMMAND...`](../worker-run.md).
+
+For a worker on another computer, or one that keeps its own connection to Dalan, something must start each run. Print the standing instructions once:
 
 ```sh
 dalan worker prompt NAME --json
