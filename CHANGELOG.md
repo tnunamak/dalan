@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **The approval screen says who gets your code.** When an app asks to connect, the first lines say who is asking, what it can read from then on, what it cannot do, how long that lasts and how to undo it. Worker push, tools you granted and your T3 threads each add a line. `dalan try` shows the same lines. If what the worker may do changes while you are reading, you are asked again. The IDs are still there with `dalan connect pending --verbose`.
+- **The approval screen says who gets your code.** When an app asks to connect, the first lines say who is asking, what it can read from then on, what it cannot do, how long that lasts and how to undo it. Worker push, tools you granted and your T3 threads each add a line. `dalan try` shows the same lines. If what the worker may do changes while you are reading, you are asked again. The IDs are still there with `dalan connect pending --verbose`. The browser page says only who is asking, the code and what to do. Stopping a local trial now ends your worker's sign-in, a command for a bridge in another folder names that folder, and replacing a current sign-in is a second step: add `--replace`.
 
 ## 0.9.110
 

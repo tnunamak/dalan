@@ -537,7 +537,6 @@ export async function runHosted({ options, env, out, input, signal, errorContext
           if (blocked) { say('Not approving: this attempt names a different resource than this trial.'); continue; }
           if (attempt.native) { say('Not approving: this is a local program, not a hosted client.'); continue; }
           if (seen.size > 1 || view.pending.length > 1) say(SEVERAL_SIGN_INS);
-          say('Check that the code matches the Dalan sign-in page you opened.');
           const answer = await askOnce('Approve this connection? [y/N] ');
           remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
           if (answer?.trim().toLowerCase() === 'y' && !routeDied) {

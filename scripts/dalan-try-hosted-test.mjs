@@ -241,8 +241,8 @@ test('the public trial screen says what approval means, and a grant added at the
     const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
     await run.until(/Approve this connection\? \[y\/N\] /);
     const shown = run.out.slice(run.out.indexOf('ChatGPT (chatgpt.com'));
-    assert.ok(shown.startsWith('ChatGPT (chatgpt.com, checked by its address) wants to be your worker "hosted".\n'), shown);
-    assert.match(shown, /no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs, (3 h 00|2 h 59) min more at most\.\nUndo: stop the trial \(Ctrl-C\)\.\n\ncode /);
+    assert.ok(shown.startsWith('ChatGPT (chatgpt.com, checked by its address, not whose account it is) wants to be your worker "hosted".\n'), shown);
+    assert.match(shown, /no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs, (3 h 00|2 h 59) min more at most\.\nUndo: stop the trial \(Ctrl-C\)\.\nCode [-A-Z0-9]+\. Approve only if the page you opened, or your teammate read to you, shows this code\.\n\ncode /);
     run.out = '';
     const push = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'worker', 'push', 'hosted', 'on'],
       { env: { PATH: process.env.PATH, HOME: run.home, DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.errorContext.bindPort) }, encoding: 'utf8' });

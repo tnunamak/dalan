@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { cliCommand } from './cli-name.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
-import { pendingSummary } from './client-approval.mjs';
+import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { workerPrompt } from './worker-prompt.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
@@ -171,8 +171,8 @@ export function describeAttempt(attempt, expectedResource, ending = trialEnding(
   const resourceLine = resourceMatches === null ? 'resource    (not reported: this bridge did not say which resource the app asked for)'
     : resourceMatches ? `resource    ${q(attempt.resource)}` : `resource    ${q(attempt.resource)}  <-- NOT this bridge's MCP URL`;
   const text = [
-    ...(attempt.approval ? [...pendingSummary(attempt, { ending }), ''] : []),
-    `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(attempt.client_name)}`,
+    ...pendingSummary(attempt, { ending }), approveIfShown(attempt.code), '',
+    `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(shownName(attempt.client_name))}`,
     `redirect    ${JSON.stringify(String(attempt.redirect_uri ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim())}`, resourceLine, `scopes      ${attempt.scopes.map(q).join(' ')}`,
     ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel.'] : []),
   ].join('\n');
@@ -414,13 +414,13 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
   // Approving is the one command a person must confirm. This process already asked them on its own terminal (or is
   // approving its own demo worker), so the child gets a one-use nonce handoff, never an environment switch.
-  const runDalan = args => {
+  const runDalan = (args, { abortable = true } = {}) => {
     const env = { ...baseEnv, DALAN_PORT: String(port) };
     const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
     if (args[0] === 'connect' && args[1] === 'approve')
       return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, signal }).catch(error => { throw fail(error); });
     return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-      { env, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
+      { env, cwd: repo, timeout: 30_000, signal: abortable ? signal : undefined }, (error, stdout, stderr) =>
         error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
   };
 
@@ -496,6 +496,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   };
 
   let cleanupOnExit = false, failure;
+  // A sign-in can only exist once one was asked about here, or approved from another terminal while it was.
+  let signInAsked = false, signInEnded = false;
   try {
     if (!await cleanupTrial()) {
       throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
@@ -655,6 +657,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
           for (const attempt of view.pending) {
             if (seen.has(attempt.code)) continue;
             seen.add(attempt.code);
+            signInAsked = true;
             if (attempt.expires_in_seconds !== null) deadlines.set(attempt.code, clock.now() + attempt.expires_in_seconds * 1000);
             const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl);
             say(`\n${text}`);
@@ -680,7 +683,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             if (stopRequested()) { say('\nNot approved.'); break; }
             // Another code is asked next: how to approve the refused one would only be in the way.
             if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
-            else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace'))}`);
+            else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : [])))}${attempt.approval?.replaces ? '\nadd --replace to end the current sign-in' : ''}`);
           }
           if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
             remind();
@@ -706,6 +709,16 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   } finally {
     lines.close();
     signal?.removeEventListener('abort', requestStop);
+    // "Undo: stop the trial" is true only if the worker's sign-in ends with it. No abort signal: Ctrl-C is how the owner stops.
+    if (signInAsked) {
+      try {
+        if (exited) throw new Error('the bridge had already stopped');
+        await runDalan(['connect', 'revoke', WORKER], { abortable: false });
+        signInEnded = true;
+      } catch (error) {
+        if (!/has no active connection/.test(error.message)) say(`Could not end your worker's sign-in (${safeDiagnostic(error.message.split('\n')[0], 300)}). The next start of this trial ends it.`);
+      }
+    }
     let stoppedCleanly = false;
     try { await stop(); stoppedCleanly = true; }
     catch (error) {
@@ -715,7 +728,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     if (cleanupOnExit && stoppedCleanly && !await cleanupTrial()) failure ??= new Error('the trial could not be fully cleaned up');
   }
   if (failure) throw failure;
-  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.`);
+  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
 }
 

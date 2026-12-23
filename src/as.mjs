@@ -8,7 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, PAIRING_CODE_LENGTH, PAIRING_WINDOW_MAX_MINUTES, loadAsConfig, loadKeys, isLoopbackCallback, matchesCallback, parseAsConfig, parseCallbackPattern, parseNativeLoopback, saveAsCallbacks, untrusted } from './as-files.mjs';
 import { AsStore, LIMITS, normalizeCode, showCode } from './as-store.mjs';
 import { matchRegisteredRedirect, validateRedirectUri } from './redirect-policy.mjs';
-import { approvalFacts, approvalRecord, approvalSummary, describeClient } from './client-approval.mjs';
+import { approvalFacts, approvalRecord, approvalWho, describeClient } from './client-approval.mjs';
 import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import { pairingPlanDigest } from './service-plan-binding.mjs';
 import { refusalText } from './requester-advice.mjs';
@@ -55,7 +55,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => ({}), log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
@@ -417,12 +417,6 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     const live = read => { try { return read(pairing.worker) ?? null; } catch { return null; } };
     return { repos: live(workerRepos), access: live(workerAccess), replaces: !!store.activeConnection(pairing.worker), sign_in_seconds: SIGN_IN_SECONDS };
   };
-  // The browser page gives counts for repository and tool names: anyone with the connector URL can open it.
-  const pendingSummaryOf = pairing => {
-    const { sign_in_seconds: signInSeconds, ...facts } = approvalFactsNow(pairing);
-    return approvalSummary({ view: describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: '', scopes: [] }),
-      worker: pairing.worker, scopes: pairing.scopes.split(' '), ...facts, signInSeconds, names: false });
-  };
   async function interactionPage(req, res, uid) {
     if (req.method !== 'GET') { res.writeHead(405, { allow: 'GET' }); res.end(); return; }
     let details;
@@ -450,9 +444,11 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     if (pairing.expires_at <= now() || !window || window.worker !== pairing.worker || pairing.worker_generation !== store.workerGeneration(pairing.worker)) return unavailable();
     const code = showCode(pairing.code);
     const native = isLoopbackCallback(new URL(pairing.redirect_uri));
-    const facts = approvalFacts(describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), code }));
+    const view = describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), code });
+    const facts = approvalFacts(view);
     const planShort = planView(pairing, window).plan_digest_short;
-    const summary = pendingSummaryOf(pairing).map(line => `<p>${html(line)}</p>`).join('');
+    // Anyone with the connector URL can open this page, so it says who asks and nothing about what this bridge holds.
+    const summary = approvalWho(view, pairing.worker).map(line => `<p>${html(line)}</p>`).join('');
     const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
     page(res, 200, 'Connect to Dalan', `<p>Pairing code</p><p class="code">${html(code)}</p>${summary}${factList}<p>Run approval on the bridge computer:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>${native ? '<p>Native client, identity not verified: host and name prove nothing. The owner approves only the code that the person at this browser reads from this page. The redirect confirmation is only a typo check, not proof of identity.</p>' : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>'}<p>This page waits. It checks again every few seconds.</p>`, { refresh: 3 });
   }

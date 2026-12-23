@@ -7,8 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { approvalAccess, approvalSummary, describeClient } from './client-approval.mjs';
-import { connectCommand, formatPending } from './connect-cli.mjs';
+import { approvalAccess, approvalSummary, approvalWho, describeClient, pendingSummary, shownName } from './client-approval.mjs';
+import { connectCommand, formatPending, homePrefix } from './connect-cli.mjs';
+import { describeAttempt } from './try.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
 import { reservedPort } from './test-support/port.mjs';
 
@@ -22,10 +23,10 @@ const summary = (change = {}) => approvalSummary({ view: view(HOSTED), worker: '
 
 test('a checked hosted client with no grants: who, what it reads, what it cannot do, how long, how to undo', () => {
   assert.equal(summary(), [
-    'ChatGPT (chatgpt.com, checked by its address) wants to be your worker "assistant".',
+    'ChatGPT (chatgpt.com, checked by its address, not whose account it is) wants to be your worker "assistant".',
     'Now it can read: every job sent to assistant, and the repositories you allow for it (none yet).',
     'That content goes to its provider. Through Dalan it has no tool to send, approve or publish a job.',
-    'It must sign in again after 90 days, or after 30 days without use.',
+    'Its sign-in lasts at most 90 days, and at most 30 days without use.',
     'Undo: dalan connect revoke assistant',
   ].join('\n'));
 });
@@ -65,18 +66,31 @@ test('what could not be read is said, never assumed to be nothing', () => {
   assert.match(text, /could not read what else this worker was granted/);
 });
 
-test('allowed repositories are named on the terminal and only counted on the browser page', () => {
-  const change = { repos: ['me/one', 'me/two'], access: { ...NOTHING, commandTools: ['run_tests'] } };
-  assert.match(summary(change), /\(now: me\/one, me\/two\)[\s\S]*tools you granted it: run_tests\./);
-  const page = summary({ ...change, names: false });
-  assert.match(page, /\(now: 2\)[\s\S]*tools you granted it: 1\./);
-  assert.doesNotMatch(page, /me\/one|run_tests/);
+test('an app name cannot pass for a line or a word of Dalan', () => {
+  // A closing quote that is not one, blank and invisible characters that would wrap into a line of their own, and length.
+  assert.equal(shownName('x\u201d (a program). ChatGPT'), "x' (a program). ChatGPT");
+  assert.equal(shownName('a"b\uff02c\u00abd\u2018\u2018e'), "a'b'c'd'e");
+  assert.equal(shownName('App\u2800\u2800\u3164\u115f\uffa0\u200b\ufe0f Checked'), 'App Checked');
+  const long = shownName(`Your own ChatGPT.${' '.repeat(3)}${'y'.repeat(60)}`);
+  assert.equal([...long].length, 40);
+  assert.ok(long.endsWith('…'), long);
+  const [who] = approvalWho(describeClient({ name: 'x\u201d. Checked.', clientId: 'c', redirectUri: 'https://vendor.example/cb', worker: 'assistant', issuer: '', resource: '', scopes: [] }), 'assistant');
+  assert.ok(who.endsWith(`Not checked: the app calls itself "x'. Checked." at vendor.example.`), who);
+  // A trial's screen shows the same name and asks for the same check of the code.
+  const { text } = describeAttempt({ code: 'ABCD-1234', client_id: 'c', client_name: 'App\u2800\u201d ok', redirect_uri: 'https://vendor.example/cb', resource: '', scopes: ['dalan.read'] }, '');
+  assert.match(text, /\nCode ABCD-1234\. Approve only if the page you opened, or your teammate read to you, shows this code\.\n/);
+  assert.match(text, /client_name \[untrusted, set by the app\] "App' ok"/);
 });
 
 test('a sign-in that asks for no job or work access claims none', () => {
   const text = summary({ scopes: ['t3.read'], access: { ...NOTHING, push: true, commandTools: ['run_tests'] } });
-  assert.match(text, /It did not ask to read your jobs\./);
-  assert.doesNotMatch(text, /push its own branch|run commands/);
+  assert.match(text, /It did not ask to read your jobs\.\nThrough Dalan it has no tool/);
+  assert.doesNotMatch(text, /goes to its provider|push its own branch|run commands/);
+  assert.doesNotMatch(summary({ scopes: [], replaces: true }), /gets its queued/);
+  // Read alone sees jobs; repositories come with a claimed job, which only work can do.
+  const readOnly = summary({ scopes: ['dalan.read'], repos: ['me/one'] });
+  assert.match(readOnly, /Now it can read: every job sent to assistant\.\nThat content goes to its provider\./);
+  assert.doesNotMatch(readOnly, /repositor|me\/one/);
 });
 
 test('access comes from the grants that are live now', () => {
@@ -96,13 +110,55 @@ test('access comes from the grants that are live now', () => {
 
 test('the pending screen puts those lines first and the IDs behind --verbose', () => {
   const pairing = { code: 'K7TQ-94AB', worker: 'assistant', client_id: 'client-1', client_name: 'Some App', redirect_uri: HOSTED, resource: 'https://bridge.example/<secret>/mcp',
-    scopes: ['dalan.read'], age_seconds: 1, expires_in_seconds: 90, native: false, approval: { repos: [], access: NOTHING, replaces: false, sign_in_seconds: signInSeconds }, plan_digest_short: '9f3a-11c0-7b2e', plan_facts: { repos: [] } };
+    scopes: ['dalan.read', 'dalan.work'], age_seconds: 1, expires_in_seconds: 90, native: false, approval: { repos: [], access: NOTHING, replaces: false, sign_in_seconds: signInSeconds }, plan_digest_short: '9f3a-11c0-7b2e', plan_facts: { repos: [] } };
   const result = { window: { worker: 'assistant', expires_at: 'soon' }, pending: [pairing] };
   const short = formatPending(result);
-  assert.equal(short, [...summary().split('\n'), 'Code K7TQ-94AB. Approve only if the browser page that asked shows this code.',
+  assert.equal(short, [...summary().split('\n'), 'Code K7TQ-94AB. Approve only if the page you opened, or your teammate read to you, shows this code.',
     'Plan digest 9f3a-11c0-7b2e. Approval is refused if the facts behind it change.',
     'APPROVE     dalan connect approve K7TQ-94AB --worker assistant', '', 'Pairing window open for worker assistant until soon (--verbose: all IDs)'].join('\n'));
   assert.match(formatPending(result, { verbose: true }), /client_id {3}"client-1"/);
+});
+
+test('ending a current sign-in is not in the command to paste', () => {
+  const pairing = (native, redirect_uri) => ({ code: 'K7TQ-94AB', worker: 'assistant', client_id: 'c', client_name: 'App', redirect_uri, resource: '', scopes: ['dalan.read'], native,
+    age_seconds: 1, expires_in_seconds: 9, approval: { repos: [], access: NOTHING, replaces: true, sign_in_seconds: signInSeconds }, plan_facts: { repos: [], replaces_connection: 'conn-1' } });
+  for (const p of [pairing(false, HOSTED), pairing(true, 'http://127.0.0.1:43210/callback')]) {
+    const text = formatPending({ window: { worker: 'assistant', expires_at: 'soon' }, pending: [p] });
+    assert.match(text, /\nAPPROVE {5}dalan connect approve K7TQ-94AB (?:(?!--replace)[^\n])*\n(?:[^\n]*typo check[^\n]*\n|[^\n]*this code only[^\n]*\n)* {12}add --replace to end the current sign-in\n/, text);
+    assert.doesNotMatch(text.split('\n').find(line => line.startsWith('APPROVE')), /--replace/);
+  }
+});
+
+test('a command names the bridge home when a bare one would act on another', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "owner's-"));
+  try {
+    const service = path.join(home, 'service');
+    assert.equal(homePrefix({ HOME: home }), '');
+    assert.equal(homePrefix({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home, XDG_CONFIG_HOME: path.join(home, 'xdg') }),
+      `DALAN_HOME='${service.replaceAll("'", "'\\''")}' `);
+    // The recorded default needs no prefix.
+    fs.mkdirSync(path.join(service, '.config'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.config/dalan'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config/dalan/home'), `${service}\n`);
+    assert.equal(homePrefix({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home }), '');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('a refused approval names the next command for this bridge home', async t => {
+  const before = process.env.DALAN_HOME;
+  process.env.DALAN_HOME = '/elsewhere/bridge';
+  t.after(() => { if (before === undefined) delete process.env.DALAN_HOME; else process.env.DALAN_HOME = before; });
+  const request = async () => ({ window: { worker: 'assistant', expires_at: 'soon' }, pending: [] });
+  const refused = await connectCommand(['approve', 'K7TQ-94AB', '--worker', 'assistant'], { request, operator: () => 'key', json: false,
+    option: flag => flag === '--worker' ? 'assistant' : null }).then(() => null, error => error);
+  assert.match(refused.message, /compare codes with DALAN_HOME='\/elsewhere\/bridge' dalan connect pending before approval\./);
+});
+
+test('a bridge that sends no facts gets the one general line', () => {
+  const general = 'After you approve, this client can read every job sent to assistant.';
+  assert.deepEqual(pendingSummary({ worker: 'assistant' }), [general]);
+  const text = formatPending({ window: { worker: 'assistant', expires_at: 'soon' }, pending: [{ code: 'K7TQ-94AB', worker: 'assistant', client_id: 'c', client_name: 'App', redirect_uri: HOSTED, resource: '', scopes: [], age_seconds: 1, expires_in_seconds: 9, native: false }] });
+  assert.ok(text.startsWith(`${general}\nCode K7TQ-94AB. Approve only if`), text);
 });
 
 test('a grant added between reading and typing shows the new screen and asks again', async () => {
@@ -165,7 +221,8 @@ test('a running bridge shows the live grants, and `connect pending --json` carri
   const cookie = auth.headers.getSetCookie().map(line => line.split(';')[0]).join('; ');
   const browser = async () => (await fetch(origin + auth.headers.get('location'), { headers: { cookie } })).text();
 
-  assert.match(await browser(), /<p>That content goes to its provider\. Through Dalan it has no tool to send, approve or publish a job\.<\/p>/);
+  const first = await browser();
+  assert.match(first, /<p>The person at that browser wants to be your worker &quot;assistant&quot;\. Not checked:/);
   assert.match(dalan('connect', 'pending'), NO_TOOL);
 
   dalan('worker', 'push', 'assistant', 'on');
@@ -180,9 +237,12 @@ test('a running bridge shows the live grants, and `connect pending --json` carri
   assert.match(screen, /\(now: me\/private\)[\s\S]*may also push its own branch[\s\S]*tools you granted it: tell_me\./);
   assert.doesNotMatch(screen, NO_TOOL);
   assert.doesNotMatch(screen, /client_id/);
+  // Anyone with the connector URL can open the page: it says who asks, and nothing about what this bridge holds.
   const page = await browser();
-  assert.match(page, /\(now: 1\)[\s\S]*may also push its own branch[\s\S]*tools you granted it: 1\./);
-  assert.doesNotMatch(page, /me\/private|tell_me|no tool to send/);
+  assert.doesNotMatch(page, /me\/private|tell_me|no tool|can read|push|goes to its provider|sign-in lasts|Undo|replaces/);
+  // A bare `dalan` of this owner acts on another home, so the printed commands name this one.
+  const elsewhere = spawnSync(process.execPath, [bin, 'connect', 'pending'], { env: { ...env, HOME: path.join(home, 'owner') }, encoding: 'utf8' });
+  assert.match(elsewhere.stdout, new RegExp(`\nUndo: DALAN_HOME='${home}' dalan connect revoke assistant\n[\\s\\S]*\nAPPROVE {5}DALAN_HOME='${home}' dalan connect approve `), elsewhere.stdout + elsewhere.stderr);
   const json = JSON.parse(dalan('connect', 'pending', '--json'));
   const facts = JSON.parse(dalan('connect', 'pending', '--json', '--verbose')).pending[0].approval;
   assert.deepEqual([facts.repos, facts.access.push, facts.access.postTools], [['me/private'], true, ['tell_me']]);

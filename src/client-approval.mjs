@@ -34,7 +34,7 @@ export function describeClient({ name, clientId, redirectUri, worker, issuer, re
 // Plain-text lines for the browser page (the caller escapes them for HTML).
 export function approvalFacts(view) {
   return [
-    ['Client name (set by the app, not verified)', view.client_name || '(none)'],
+    ['Client name (set by the app, not verified)', shownName(view.client_name) || '(none)'],
     ...(view.known_client ? [['Known client (matched by redirect origin; a label only, not proof)', view.known_client]] : []),
     ['Redirect host', view.redirect_host ?? '(invalid)'],
     ['Full redirect', view.redirect_uri],
@@ -69,27 +69,48 @@ export function approvalAccess({ worker, grants, kindOf, push, t3, t3ReadTools, 
   return access;
 }
 
+// An app picks its own name. Shown, it may not pass for a line or a word of Dalan's: no invisible or blank characters, nothing
+// that looks like the closing quote, and short. Only what is shown changes.
+export function shownName(name) {
+  const text = String(name ?? '').replace(/[\p{Default_Ignorable_Code_Point}\u2800]+/gu, '')
+    .replace(/["'`´«»‹›ʹʺˮ˝˶״׳‘’‚‛“”„‟′″‴‵‶‷⁗❛❜❝❞❮❯⹂〃〝〞〟＂＇🙶🙷🙸]+/gu, "'")
+    .replace(/[\p{C}\p{Z}]+/gu, ' ').trim();
+  const characters = [...text];
+  return characters.length > 40 ? `${characters.slice(0, 39).join('').trimEnd()}…` : text;
+}
+
+// Who asks. Also all that the browser page says about the sign-in: anyone with the connector URL can open that page.
+export function approvalWho(view, worker) {
+  const native = view.redirect_kind === 'loopback';
+  return [
+    view.known_client
+      ? `${view.known_client} (${view.redirect_host}, checked by its address, not whose account it is) wants to be your worker "${worker}".`
+      : `The person at that browser wants to be your worker "${worker}". Not checked: the app calls itself ${JSON.stringify(shownName(view.client_name))}${native ? ' (a program on their computer)' : ` at ${view.redirect_host}`}.`,
+    ...(view.redirect_punycode ? ['WARNING: the address contains punycode (xn--). It may look like another name when decoded.'] : []),
+  ];
+}
+
+// The one check that tells the owner's own sign-in from a stranger's.
+export const approveIfShown = code => `Code ${code}. Approve only if the page you opened, or your teammate read to you, shows this code.`;
+
 // The first lines of an approval: who asks, what it can read from now on, what it cannot do, how long that lasts and how to
-// undo it. `access` is what this worker holds now beyond its jobs; null means it could not be read. `names: false` gives
-// counts in place of repository and tool names, for the browser page, which anyone with the connector URL can open.
-export function approvalSummary({ view, worker, scopes, repos, access, signInSeconds, replaces = false, names = true, ending = null }) {
+// undo it. `access` is what this worker holds now beyond its jobs; null means it could not be read. `home` goes before each
+// command when a bare `dalan` would act on another bridge home.
+export function approvalSummary({ view, worker, scopes, repos, access, signInSeconds, replaces = false, home = '', ending = null }) {
   const held = canonicalScopes(scopes), work = held.has('dalan.work'), read = work || held.has('dalan.read');
-  const said = JSON.stringify(view.client_name), native = view.redirect_kind === 'loopback';
-  const who = view.known_client
-    ? `${view.known_client} (${view.redirect_host}, checked by its address) wants to be your worker "${worker}".`
-    : `The person at that browser wants to be your worker "${worker}". Not checked: the app calls itself ${said}${native ? ' (a program on their computer)' : ` at ${view.redirect_host}`}.`;
-  const list = items => names ? items.join(', ') : String(items.length);
+  const list = items => items.join(', ');
   const reach = !Array.isArray(repos) ? 'could not be read' : !repos.length ? 'none yet' : `now: ${list(repos)}`;
   const push = work && access?.push;
   const command = work ? access?.commandTools ?? [] : [], post = work ? access?.postTools ?? [] : [], other = work ? access?.otherTools ?? [] : [];
   const files = read ? access?.fileTools ?? [] : [], send = work && access?.t3Send;
   const noTool = !!access && !push && !send && !command.length && !post.length && !other.length;
+  const limits = [...(read ? ['That content goes to its provider.'] : []), ...(noTool ? ['Through Dalan it has no tool to send, approve or publish a job.'] : [])];
   const days = seconds => `${Math.round(seconds / 86400)} days`;
   return [
-    who,
-    ...(view.redirect_punycode ? ['WARNING: the address contains punycode (xn--). It may look like another name when decoded.'] : []),
-    read ? `Now it can read: every job sent to ${worker}, and the repositories you allow for it (${reach}).` : 'It did not ask to read your jobs.',
-    `That content goes to its provider.${noTool ? ' Through Dalan it has no tool to send, approve or publish a job.' : ''}`,
+    ...approvalWho(view, worker),
+    // Repositories come with a claimed job, so only a sign-in that can do work reaches them.
+    !read ? 'It did not ask to read your jobs.' : `Now it can read: every job sent to ${worker}${work ? `, and the repositories you allow for it (${reach})` : ''}.`,
+    ...(limits.length ? [limits.join(' ')] : []),
     ...(push ? ['It may also push its own branch and open a draft pull request under its own access, for a job that asks for this, in a repository you allow.'] : []),
     ...(command.length ? [`It can also run commands with tools you granted it: ${list(command)}.`] : []),
     ...(files.length ? [`It can also read files with tools you granted it: ${list(files)}.`] : []),
@@ -97,18 +118,19 @@ export function approvalSummary({ view, worker, scopes, repos, access, signInSec
     ...(other.length ? [`It can also use other tools you granted it: ${list(other)}.`] : []),
     ...(read && access?.t3Read ? ['It can also read the T3 thread that a job of its reports to, while it holds that job.'] : []),
     ...(send ? ['It also has your approval to send one exact message to one of your T3 threads.'] : []),
-    ...(access ? [] : ['Dalan could not read what else this worker was granted. Check dalan tool list before you approve.']),
-    ...(replaces ? [`It replaces the current connection of ${worker}, and gets its queued and future jobs.`] : []),
-    ...(ending ?? [`It must sign in again after ${days(signInSeconds.grant)}, or after ${days(signInSeconds.refresh)} without use.`, `Undo: dalan connect revoke ${worker}`]),
+    ...(access ? [] : [`Dalan could not read what else this worker was granted. Check ${home}dalan tool list before you approve.`]),
+    ...(replaces ? [`It replaces the current connection of ${worker}${read ? ', and gets its queued and future jobs' : ''}.`] : []),
+    ...(ending ?? [`Its sign-in lasts at most ${days(signInSeconds.grant)}, and at most ${days(signInSeconds.refresh)} without use.`, `Undo: ${home}dalan connect revoke ${worker}`]),
   ];
 }
 
 // The same lines for one waiting sign-in as the bridge reports it: `approval` holds the live facts. A trial passes its own
-// `ending` (how long it lasts and how to undo it).
-export function pendingSummary(pairing, { ending = null } = {}) {
+// `ending` (how long it lasts and how to undo it). A bridge from before these facts gets the one general line.
+export function pendingSummary(pairing, { home = '', ending = null } = {}) {
+  if (!pairing.approval) return [`After you approve, this client can read every job sent to ${pairing.worker}.`];
   const view = describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: '', resource: '', scopes: [] });
   const { repos, access, replaces, sign_in_seconds: signInSeconds } = pairing.approval;
-  return approvalSummary({ view, worker: pairing.worker, scopes: pairing.scopes, repos, access, replaces, signInSeconds, ending });
+  return approvalSummary({ view, worker: pairing.worker, scopes: pairing.scopes, repos, access, replaces, signInSeconds, home, ending });
 }
 
 // The record of one approval. The origin groups review and revocation only; it grants nothing to another client, path or port.
