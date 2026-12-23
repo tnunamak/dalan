@@ -298,6 +298,16 @@ try {
    assert(/stopped before the row/.test(stopped),'injected stop: '+stopped);
    job.clean();
   }
+  // Stops after the changes are saved and before the tree is removed: they are not saved a second time.
+  {
+   const job=movedJob('saved',{missed:true}),discard=space.discardCheckout.bind(space);
+   space.discardCheckout=()=>{space.discardCheckout=discard;fs.rmSync(path.join(home,'work/worktrees',job.id,'allowed.txt'));throw new Error('stopped before the tree was removed');};
+   let stopped='';try{space.read(job.id,job.second,'subject','allowed.txt',1,200,'muse');}catch(e){stopped=e.message;}
+   assert(/stopped before the tree/.test(stopped),'injected stop: '+stopped);
+   job.clean();
+   const count=sql=>moving.db.prepare(sql).get(job.id).n;
+   assert(count("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='set-aside-patch'")===1&&count("SELECT count(*) n FROM progress WHERE request_id=? AND note LIKE '[bridge] Set aside%'")===1,'saved and told once');
+  }
   // Stops after the new tree is made and before its row is written: the leftover tree is remade, never adopted with changes.
   {
    const job=movedJob('norow');

@@ -1340,6 +1340,8 @@ export class Workspace {
   }
   // The changes become a file the owner can read; a tree whose changes cannot all be written that way is kept as it is.
   setAsideChanges(requestId,row,dir) {
+    // Saved already, when a stop came before the tree was removed: a second copy would be of a tree half gone.
+    if(this.store.db.prepare("SELECT 1 FROM artifacts WHERE request_id=? AND claim_id=? AND kind='set-aside-patch'").get(requestId,row.claim_id)) return;
     let diff=null;
     try {
       const request=this.store.assignmentMetadata(requestId);
