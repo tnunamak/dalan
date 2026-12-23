@@ -347,11 +347,11 @@ function tellOnce(store,claim,why,text) {
 }
 
 const endKind=disposition=>disposition?.detail==='refused'?'refused'
-  :disposition?.end_kind==='tool_unavailable'||disposition?.detail==='no_worker_started'?'declined':'handed_back';
-// Releases that put the job back in the queue as a plain hand-back. A release after a question is a park, not one.
-const handbacks=(db,id,after)=>db.prepare(`SELECT end_context_json FROM voluntary_release_receipts r WHERE request_id=? AND epoch>?
-  AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=r.request_id AND p.claim_id=r.claim_id)`).all(id,after)
-  .filter(r=>endKind(r.end_context_json&&JSON.parse(r.end_context_json))==='handed_back').length;
+:disposition?.end_kind==='tool_unavailable'?'declined':'handed_back';
+// Releases that count toward the hand-back limit, also "I cannot" from a worker the job stayed with. A release after a
+// question is a park, not one.
+const handbacks=(db,id,after)=>db.prepare(`SELECT count(*) n FROM voluntary_release_receipts r WHERE request_id=? AND epoch>?
+  AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=r.request_id AND p.claim_id=r.claim_id)`).get(id,after).n;
 
 const sentence=text=>String(redactOutput(String(text??''))).replace(/\s+/g,' ').trim().slice(0,200);
 // The job ends with a report from the bridge: what each run did, then what to do next.
@@ -375,21 +375,22 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   // A safety refusal ends the job: nobody gets it again, also with hand-over off or a question open.
   if(how==='refused') return endJob(store,old,'refused_by_provider',words,'refused_by_provider',how);
   if(parked||!carrying(store)) return null;
-  if(how==='declined') {
-    const moved=tryMove(store,old,how,{said:words});
-    if(moved) return {moved};
-    const cannot=(worker,text)=>`${worker} said it cannot do this job${text?`: "${text}"`:''}`;
-    const earlier=readRow(db,id)?.ledger.attempts.find(a=>a.endReason===how);
-    return endJob(store,old,'failed',earlier?`declined: ${cannot(earlier.route.worker,earlier.said)}; ${cannot(old.worker,words)}`
-      :`declined: ${cannot(old.worker,words)}, and no other worker can take it`,'attempt_declined',how);
-  }
   const cap=handbackCap(store), floor=attemptFloor(db,id);
   // This release is not in the receipts yet.
   const mine=handbacks(db,id,floor)+1, total=handbacks(db,id,0)+1;
+  // "I cannot" passes the job on at once. With nobody to take it the job goes back to the queue, and only the limit ends it.
+  if(how==='declined') {
+    const moved=tryMove(store,old,how,{said:words});
+    if(moved) return {moved};
+    if(mine<cap) {
+      tellOnce(store,old,'cannot',`${old.worker} said it cannot do this job${words?`: "${words}"`:''}, and no other worker can take it. It waits for ${old.worker}; Dalan stops after ${floor>0?cap:2*cap} hand-backs.`);
+      return null;
+    }
+  }
   if(mine<cap) return null;
   const since=db.prepare("SELECT min(at) at FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
   const often=`${old.worker} handed this job back ${mine} times in ${minutesBetween(since,store.stamp())} min without finishing it`;
-  const moved=tryMove(store,old,how,{said:words});
+  const moved=tryMove(store,old,'handed_back',{said:words});
   if(moved) {
     tellOnce(store,old,'cap',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} hands it back ${cap} times too, Dalan moves it again only if another allowed worker is left and fewer than ${readRow(db,id).ledger.cap} workers have had it; otherwise the job ends.`);
     return {moved};

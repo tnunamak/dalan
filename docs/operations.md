@@ -240,7 +240,7 @@ An attempt ends in one of three ways, and the job then moves in the same transac
 |---|---|---|
 | the worker went quiet: silence, lease expiry, or it never started | to another worker | it waits for the same worker; the sender is told once |
 | the worker handed it back `handback_cap` times | to another worker; the sender is told once | with one worker: the sender is told once, and the job ends at twice the cap. A later worker that reaches the cap with nowhere to go ends the job |
-| the worker says it cannot do it (the codes are below), with no patch and no open question | once, to another worker | the job ends with that report |
+| the worker says it cannot do it (the codes are below), with no patch and no open question | once, to another worker | a `blocked` finish is the job's report. A release puts the job back for the same worker, the sender is told once, and it counts as a hand-back |
 
 **A safety refusal ends the job.** Dalan offers it to no other worker and to the same worker never again, whether or not the job could move. You are woken at once, and `get` gives the worker's name and its reason. Change the task, do it yourself, or send it again as a new job to a worker you name (`dalan submit --worker NAME --follows ID`), with the old ID in the brief. Dalan reads the codes a worker reports, never its words:
 
@@ -249,11 +249,11 @@ An attempt ends in one of three ways, and the job then moves in the same transac
 | a release with `detail: "refused"`, or a finish with `refused_by_provider` (the `finish_provider_refusal` tool) | ends: safety refusal |
 | `failure_type` `provider_refusal` or `guardian_denied` on a `blocked` or `failed` finish | ends: safety refusal |
 | `blocked` with `reason: other` and no patch | ends: no clear reason, so it counts as a refusal |
-| a release with `end_kind: "tool_unavailable"` or `detail: "no_worker_started"` | can pass on |
+| a release with `end_kind: "tool_unavailable"` | can pass on |
 | `blocked` with `reason: pin_unavailable`, `scope_denied` or `tests_not_runnable`, or any of them or `other` with `failure_type` `usage_break`, `usage_cap`, `transport_error` or `adapter_error` | can pass on |
 | `blocked` with `reason: brief_unclear`, `patch_does_not_apply` or `needs_decision` | the job itself is at fault: this is its report |
 | `failed`, `completed`, or any finish with a patch | this is the job's report |
-| a release with `run_ending`, `checkpoint_partial`, `unspecified` or no `end_context` | handed back, not a refusal |
+| a release with `run_ending`, `no_worker_started`, `checkpoint_partial`, `unspecified` or no `end_context` | handed back, not a refusal |
 
 
 The partial report of a worker that declined stays with the job: `get` shows it under that attempt, marked as not the result, and the next worker does not see it.
