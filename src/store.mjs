@@ -9425,7 +9425,7 @@ export class Store {
     const done=[];
     // v3 W1.3: an untrusted clock freezes release; nothing expires early and nothing is resurrected.
     if(!this.clockAllowsRelease()) return done;
-    if(!handoffsOnly){this.sweepQueuedFencedCap(limit);this.sweepCancelledHolds(limit);sameJobAttempts.noticeUnclaimed(this,limit);}
+    if(!handoffsOnly){this.sweepQueuedFencedCap(limit);this.sweepCancelledHolds(limit);sameJobAttempts.retryAfterChecks(this,limit);sameJobAttempts.noticeUnclaimed(this,limit);}
     const eligible=c=>!this.heldAfterStart(c,c.handoff_pending)
       &&(this.fenceReleases(c)||!this.stopUnprovedHold(c.request_id,c.claim_id))&&this.leaseExpired(c);
     let stale;
