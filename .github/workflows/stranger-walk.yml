@@ -14,6 +14,9 @@ on:
       - 'src/try*.mjs'
       - 'src/service*.mjs'
       - 'src/as*.mjs'
+      - src/confined-descriptor.mjs
+      - src/workspace.mjs
+      - src/status-summary.mjs
       - src/connect-cli.mjs
       - src/setup.mjs
       - src/gozar-routes.mjs
@@ -34,7 +37,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macos-latest often gets no machine before GitHub ends the job; macos-15 starts at once.
+        os: [ubuntu-latest, macos-15]
         # The public step needs a relay on the internet, so it has its own job: a relay fault shows there and nowhere else.
         name: [Local steps, Public trial]
         include:
@@ -68,3 +72,30 @@ jobs:
             VERSION="$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
           fi
           node scripts/stranger-walk.mjs --package "$VERSION" --steps "$STEPS" $ACCOUNT
+
+  confined-files:
+    name: Confined files (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # /var and /tmp are links on a Mac, and these tests need the real path.
+      - run: echo "TMPDIR=$(cd "$(mktemp -d /tmp/dl.XXXXXXXX)" && pwd -P)" >> "$GITHUB_ENV"
+      - run: npm install --ignore-scripts
+      - name: Workspace files stay confined
+        env:
+          DALAN_CONSUMER: owner-digest
+        run: |
+          export NODE_OPTIONS="--import=$PWD/src/test-support/fixture-consumer-preload.mjs"
+          failed=0
+          for test in confined-workspace.test workspace-list-cursor-test scope-exclude-test job-delete-test; do
+            echo "::group::$test"
+            node "scripts/$test.mjs" || { echo "::error::$test failed"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit "$failed"

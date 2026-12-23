@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
-import { DEMO_REDIRECT, beginPairing, workJob } from '../src/demo-worker.mjs';
+import { beginPairing, workJob } from '../src/demo-worker.mjs';
 
 const PACKAGE = '@tnunamak/dalan';
 export const STEPS = ['install', 'local', 'agent', 'service', 'public'];
@@ -216,27 +216,30 @@ function walker({ spec, home, commands, account }) {
     async service() {
       expect(account, 'the service step installs a real service: run it with --throwaway-account on a machine you will discard');
       const readme = command => readmeCommand(commands, command);
-      const install = dalan(`${readme('dalan service install --worker assistant')} --accept-same-uid --local`, { terminal: true });
+      const install = dalan(`${readme('dalan service install --worker assistant --local')} --accept-same-uid`, { terminal: true });
       walk.installed = true;
       expect(await finish(install, 180_000) === 0, 'the service install failed');
-      const [, urlFile] = await install.until(/Connector URL \(keep private\): in (.+)$/m, 1_000);
       const open = dalan(readme('dalan connect start --worker assistant'), { terminal: true });
       expect(await finish(open, 60_000) === 0, 'dalan connect start failed: no worker can be connected to this install');
 
       const signal = AbortSignal.timeout(180_000);
-      const url = fs.readFileSync(urlFile.trim(), 'utf8').trim();
+      const read = dalan(readme('cat ~/.local/share/dalan-service/resource-url'));
+      expect(await finish(read, 30_000) === 0, 'the connector URL file is not where the README says');
+      const url = read.text.trim();
       const pairing = await beginPairing(url, { clientName: 'stranger walk', signal });
       const pending = dalan(readme('dalan connect pending'));
-      expect(await finish(pending, 60_000) === 0 && pending.text.includes(pairing.code), `dalan connect pending does not show the code ${pairing.code}`);
-      // A worker on this computer also needs its exact callback confirmed, as `connect pending` says.
-      const approve = dalan(`${readme('dalan connect approve CODE --worker assistant').replace('CODE', pairing.code)} --confirm-redirect '${DEMO_REDIRECT}'`, { terminal: true });
+      expect(await finish(pending, 60_000) === 0, 'dalan connect pending failed');
+      // For a worker on this computer the README says to use the command after APPROVE, exactly as printed.
+      const command = /^APPROVE\s+(dalan connect approve (\S+) --worker assistant --confirm-redirect '[^'\n]+')/m.exec(pending.text);
+      expect(command?.[2] === pairing.code, `dalan connect pending shows no APPROVE command for the code ${pairing.code}`);
+      const approve = dalan(command[1], { terminal: true });
       // The person at the terminal reads the digest and types its first characters.
       const [, digest] = await approve.until(/type the first 6 characters of the digest shown above \(([0-9a-f]{6})\): /, 60_000);
       approve.type(`${digest}\r`);
       expect(await finish(approve, 60_000) === 0, 'dalan connect approve failed');
       const token = await pairing.complete();
 
-      const submit = dalan(readmeCommandStarting(commands, 'dalan submit --worker assistant --execution none'), { terminal: true });
+      const submit = dalan(readmeCommandStarting(commands, 'dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief '), { terminal: true });
       const [requestId] = await submit.until(/req_[0-9a-f]+(?:-[0-9a-f]+)*(?=\W)/, 60_000);
       await workJob(url, token, requestId, { claimant: 'stranger-walk', report: REPORT, signal });
       expect(await finish(submit, 120_000) === 0, 'dalan submit --wait did not end with the finished job');
