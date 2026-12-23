@@ -165,9 +165,9 @@ export async function runWorker(options, deps = {}) {
     registerSecret(fs.readFileSync(path.join(configDir, 'operator.key'), 'utf8').trim());
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    throw new Error(`No Dalan service is set up in ${home}. Set one up first: dalan service install --worker ${name}`);
+    throw new Error(`No Dalan service is set up in ${home}. Set one up first: ${dalan} service install --worker ${name}`);
   }
-  if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: dalan worker add ${name}`);
+  if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: ${dalan} worker add ${name}`);
   // Dalan's side reads the Dalan home, like every `dalan` command. Your command and your git get your own HOME back.
   const yours = env.DALAN_CALLER_HOME ? { ...env, HOME: env.DALAN_CALLER_HOME } : env;
   const policy = sensitivePolicyPaths();
@@ -245,7 +245,7 @@ export async function runWorker(options, deps = {}) {
     const covers = [
       `\nYou are letting this program work as "${name}":`,
       `  It takes the jobs sent to "${name}", also those already waiting, and reports on them.`,
-      facts?.repos.length ? `  Repositories these jobs may use: ${facts.repos.join(', ')}` : `  No repository is allowed yet. To allow one: dalan worker allow ${name} OWNER/REPO`,
+      facts?.repos.length ? `  Repositories these jobs may use: ${facts.repos.join(', ')}` : `  No repository is allowed yet. To allow one: ${dalan} worker allow ${name} OWNER/REPO`,
       ...(facts?.replaces_connection ? [`  The sign-in that "${name}" has now ends. Whatever used it can no longer take its jobs.`] : []),
       `  "${command.join(' ')}" then runs on this computer with your own rights, without a sandbox.`,
       '  The text of a job can come from outside, for example from a GitHub issue that your agent read.',
@@ -657,7 +657,7 @@ export async function runWorker(options, deps = {}) {
       save({ claim_id: job.claim_id, request_id: job.request_id, epoch: job.epoch });
       await work(job);
       // A folder that is kept when the runner stops by itself stays on record, so the next start names it again.
-      const stays = halt && state.folder && fs.existsSync(state.folder) ? { folder: state.folder, start: state.start } : null;
+      const stays = (halt || failures >= 3) && state.folder && fs.existsSync(state.folder) ? { folder: state.folder, start: state.start } : null;
       forget();
       if (stays) save(stays);
       if (halt) return 1;

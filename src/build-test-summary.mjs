@@ -1,7 +1,7 @@
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
 import { checkRunOutcome } from './delegated-result-fields.mjs';
 import { redactOutput } from './redaction.mjs';
-import { terminalSafeLine } from './terminal-safe.mjs';
+import { terminalSafeLine, REPORT_NOTICE } from './terminal-safe.mjs';
 
 const code = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : null;
 const checkName = value => typeof value === 'string' && /^[A-Za-z0-9_./-]{1,128}$/.test(value) ? value : 'owner check';
@@ -22,7 +22,7 @@ function checkText(label,exit,count) {
 // The worker's own first words say it did not finish. A quote for the reader, not Dalan's verdict: the outcome stays as filed.
 function partialQuote(report) {
   if(!['completed','done'].includes(report?.outcome)||!/^\s*partial/i.test(report.summary??'')) return null;
-  return terminalSafeLine(JSON.stringify(String(redactOutput(report.summary)).trim().split(/[\r\n\u0085\u2028\u2029]/)[0].slice(0,160)));
+  return terminalSafeLine(`${JSON.stringify(String(redactOutput(report.summary)).trim().split(/[\r\n\u0085\u2028\u2029]/)[0].slice(0,160))} (${REPORT_NOTICE})`);
 }
 
 // The one checks line `get`, the MCP result and ACP show: what Dalan itself saw of the tests, then, apart from it, the quote.

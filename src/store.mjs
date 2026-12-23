@@ -178,6 +178,8 @@ export function validateProtocol(value) {
   return value;
 }
 
+// Dalan's own notes start with "[bridge]"; a worker's note that does so is shown as the worker's.
+const asWorkerNote=note=>/^\s*\[bridge\]/i.test(note)?`The worker wrote: ${note}`:note;
 const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
 // Who is answering. A purpose other than clarification marks a question only a human may answer, so the Store refuses it
 // unless the caller states 'operator' authority. A caller that states nothing, or 'owner', has owner authority only.
@@ -8208,7 +8210,7 @@ export class Store {
         (status='running' OR stop_verified IS NOT 1) LIMIT 1`).get(id))
         throw new Error('release requires the confined check to be stopped first');
       if(continuity?.trim()) this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
-        .run(id,continuity,this.stamp(),worker);
+        .run(id,asWorkerNote(continuity),this.stamp(),worker);
       const work=this.handbackProgress(claim);
       const checkpoint=this.handbackCheckpoint(claim);
       const handback=work||checkpoint?'handback_with_progress':'handback_without_progress';
@@ -8787,7 +8789,7 @@ export class Store {
     if(changed)this.db.prepare(`INSERT INTO claim_progress_dedup(request_id,claim_id,note_digest) VALUES(?,?,?)
       ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,note_digest=excluded.note_digest`).run(id,claimId,fingerprint);
     const at=this.stamp();
-    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
+    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,asWorkerNote(note),at,worker);
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);

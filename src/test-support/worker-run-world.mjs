@@ -162,6 +162,7 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
   const runnerFiles = path.join(defaultPath(home, '.local/share/dot-bridge'), 'worker-run', 'w1');
   return {
     home, user, seen, sha, lose, lost, silent, refuse, answers, cli, gitConfig, runnerFiles, command: [node, agent],
+    url, cliEnv: env,
     env: { ...shared, HOME: user, SEEN: seen, DALAN_TEST_WORKER_RUN_MS: '100', USER_GIT_CONFIG: path.join(user, '.gitconfig'),
       NODE_OPTIONS: `${shared.NODE_OPTIONS} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
     secret: () => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'env'), 'utf8'))[1],

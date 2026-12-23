@@ -3,7 +3,7 @@
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
-import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
+import { liveClaimQuestions } from '../src/live-claim-questions.mjs'; import { quoted } from '../src/terminal-safe.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1047,7 +1047,7 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
   if (ctl.cancelled || savedOnly) return;
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {
     ctl.lastBlocker = notice.blocker_text;
-    await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);
+    await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text_is ? quoted(notice.blocker_text) : notice.blocker_text} (waiting; child turn held).\n\n`);
   }
 }
 async function readRowOrThrow(rid, signal, admission = false) {

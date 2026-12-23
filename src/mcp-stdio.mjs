@@ -418,8 +418,9 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
 }
 
 // The one exit for tool results: every message and value is redacted, success or error.
-// A report from a worker follows in this value (nested, or flat as dalan_wait returns it).
-const hasReportText = value => isRecord(value) && (value.report!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null);
+// Words of a worker follow in this value: a report (nested, or flat as dalan_wait returns it), its notes or its questions.
+const hasReportText = value => isRecord(value) && (value.report!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null||
+  (Array.isArray(value.progress)&&value.progress.length>0)||(Array.isArray(value.questions)&&value.questions.length>0));
 const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
@@ -798,7 +799,7 @@ const handlers = {
         blob:bytes.toString('base64')}}]};
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
   },
-  async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
+  async dalan_questions(args) { return asResult({...await readQuestions(args.id),reportNotice:true}); },
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
     if (Buffer.byteLength(args.text) > MAX_ANSWER_BYTES) throw fail(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);

@@ -19,9 +19,7 @@ import {blockedReportReason} from './finish-result.mjs';
 import {hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 import {terminalSafeLine} from './terminal-safe.mjs';
 import {tooLongFor} from './stated-minutes.mjs';
-import {REPORT_NOTICE} from './owner-report-return.mjs';
-// Every word of a worker or its command that Dalan repeats: quoted, and marked as data wherever an agent may read it.
-const quoted=words=>`"${words}" (${REPORT_NOTICE})`;
+import {quoted,REPORT_NOTICE} from './owner-report-return.mjs';
 import {COMMAND_SAID} from './release-end-context.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
@@ -705,12 +703,13 @@ const sentence=text=>String(redactOutput(String(text??''))).replace(/\s+/g,' ').
 function endJob(store,old,outcome,summary,reason,how) {
   const id=old.request_id;
   const notes=store.db.prepare("SELECT note FROM progress WHERE request_id=? AND note NOT LIKE '[bridge]%' ORDER BY id DESC LIMIT 5").all(id).reverse()
-    .map(r=>`- ${sentence(r.note)}`);
+    .map(r=>`- ${quoted(sentence(r.note))}`);
   const runs=runsView(store,id,how&&{claim:old.claim_id,how}).map((run,i)=>`${i+1}. ${run.worker}: ${run.words}${run.note?` ${run.note}`:''}`);
   const no=outcome!=='refused_by_provider'&&refusedOf(store.db,id);
   const next=outcome==='refused_by_provider'?ASK_THE_USER:no?`${refusalWords(readRow(store.db,id)?.ledger,no)}. ${ASK_THE_USER}`
     :`Run it yourself: the brief is in "dalan get ${id}".`;
-  const result=[...(summary?[summary,'']:[]),...runs,...(notes.length?['','Last progress notes:',...notes]:[]),'',
+  // A refusal's summary is the worker's note; the others are Dalan's own sentences.
+  const result=[...(summary?[how==='refused'?quoted(summary):summary,'']:[]),...runs,...(notes.length?['','Last progress notes:',...notes]:[]),'',
     `${next} Dalan did not apply any of these attempts to your repository.`].join('\n');
   return {ended:{receipt_id:store.systemTerminalReportInTransaction(id,old,outcome,summary,result,reason),failed:reason}};
 }

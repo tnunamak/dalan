@@ -253,7 +253,14 @@ export function folderKeeper({ mine, env, report }) {
     // Only a look: nothing is signalled here. A command that is not proved to have ended keeps its folder.
     if (record.command && whatIsLeft(record.command).state !== 'ended') { report(`The work is kept in ${folder}`); return; }
     // Without a start, the command never ran: nothing in the folder is its work.
-    if (cancelled || !record.start) { remove(folder); return; }
+    if (!record.start) { remove(folder); return; }
+    // The one folder that goes with work in it, so that is said.
+    if (cancelled) {
+      const lost = await inspect(record, have);
+      remove(folder);
+      if (anything(lost)) report(`The job's folder is removed, and these changes with it: ${some(lost)}`);
+      return;
+    }
     const left = await inspect(record, have);
     if (!anything(left)) { remove(folder); return; }
     if (left.kept.length || !delivered) { report(withheld ? `${NOT_HANDED_OUT} The work is kept in ${folder}` : `The work is kept in ${folder}\n       ${unconfirmed ? 'Delivery not confirmed' : 'Not sent'}: ${some(left)}`); return; }

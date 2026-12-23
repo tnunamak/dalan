@@ -2,7 +2,7 @@ import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { formatUseStates } from './owner-use.mjs';
 import { verificationLines, verificationSummary } from './forge-verification.mjs';
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
-import { REPORT_NOTICE_LINE } from './owner-report-return.mjs';
+import { quoted, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -56,7 +56,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
-  if (!waiting.length && asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
+  if (!waiting.length && asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${quoted(n.trim())}`), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
