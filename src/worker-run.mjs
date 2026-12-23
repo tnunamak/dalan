@@ -487,9 +487,11 @@ export async function runWorker(options, deps = {}) {
           const said = lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
           await tellSender(job, state);
           await handBack(job, `The command ended at once with an error.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
-          report('The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again. The command said:');
-          const last = quiet || showOutput ? [] : lastLines(output, errors);
-          say(indented(last.length ? last : [said]));
+          // With --quiet none of the command's words are shown, and with --show-output they have been shown.
+          const repeat = !quiet && !showOutput;
+          report(`The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again.${repeat ? ' The command said:' : ''}`);
+          const last = repeat ? lastLines(output, errors) : [];
+          if (repeat) say(indented(last.length ? last : [said]));
           halt = true;
           return;
         }
@@ -565,7 +567,11 @@ export async function runWorker(options, deps = {}) {
         if (last && !quiet && !showOutput) say(indented(last.split('\n')));
         if (reply.moved) say('  Dalan gave the job to another worker.');
       }
-      else report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
+      else {
+        report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
+        // A command that succeeds can still warn there. It is for the person here, not part of the answer.
+        if (errors && !quiet && !showOutput) say(`  It also wrote to stderr, last line: ${lastLine([errors])}`);
+      }
       if (files.length) say(`  ${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`);
       say(`  Full text: ${dalan} get ${job.request_id}`);
       // A job that was refused before the command started says nothing about the command.
@@ -642,10 +648,14 @@ export async function runWorker(options, deps = {}) {
       told = '';
       save({ claim_id: job.claim_id, request_id: job.request_id, epoch: job.epoch });
       await work(job);
+      // A folder that is kept when the runner stops by itself stays on record, so the next start names it again.
+      const stays = halt && state.folder && fs.existsSync(state.folder) ? { folder: state.folder, start: state.start } : null;
       forget();
+      if (stays) save(stays);
       if (halt) return 1;
       if (failures >= 3) {
-        say(`Stopped: three jobs in a row failed within ${Math.round(timing.fastMs / 1000)} s, so no more are taken. The last words were:\n  ${lastWords}\nCheck the command (a used-up quota can look like this), then start the runner again.`);
+        const words = quiet || showOutput ? '' : ` The last words were:\n  ${lastWords}\n`;
+        say(`Stopped: three jobs in a row failed within ${Math.round(timing.fastMs / 1000)} s, so no more are taken.${words || ' '}Check the command (a used-up quota can look like this), then start the runner again.`);
         return 1;
       }
     }

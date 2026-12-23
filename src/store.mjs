@@ -8155,8 +8155,7 @@ export class Store {
     const why=sameJobAttempts.keepsJob({outcome,summary,failureType},!!reportedRefusalKind(summary,result));
     if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why,{words:summary})?sameJobAttempts.lateRefusalReply(id,claimId,why):null;
     const late=this.transaction(()=>{
-      // With no reason to keep the job, only a clear 'cannot' says anything: an ending as done or failed lifts nothing.
-      if(why||sameJobAttempts.saysCannot({outcome,summary,failureType})) sameJobAttempts.noteReport(this,id,claimId,why,actor);
+      if(why) sameJobAttempts.noteReport(this,id,claimId,why,actor);
       if(!why&&outcome==='blocked') sameJobAttempts.noteLateEnding(this,id,claimId,actor,summary);
       return why&&sameJobAttempts.lateUsedUp(this,id,claimId,actor,{words:summary,failureType});
     });

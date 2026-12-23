@@ -271,7 +271,11 @@ for (const [wayName, way] of Object.entries(WAYS)) {
         await until(() => run.out().includes(`The work is kept in ${folder}`) || said.includes(`The work is kept in ${folder}`), every(50), { timeoutMs: 10_000, label: `${cell}: the folder named\n${said}` });
         // The sender can find it: in the result, or in the job's progress when the job went back.
         if (!way.ends) assert.ok(JSON.stringify(job).includes(folder), `${cell}: ${JSON.stringify(job)}`);
-      } else assert.doesNotMatch(said, /The work is kept/, cell);
+      } else {
+        // A start names again a folder that a runner kept when it stopped by itself: that one is an earlier job's.
+        const now = before.reduce((text, name) => text.replaceAll(`The work is kept in ${path.join(w.runnerFiles, 'jobs', name)}`, ''), said);
+        assert.doesNotMatch(now, /The work is kept/, cell);
+      }
       if (way.sends) {
         const report = `${job.report.summary}\n${job.report.result}`;
         if (kind.differs && !kind.unsendable) {
