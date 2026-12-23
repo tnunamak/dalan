@@ -257,13 +257,15 @@ test('a sender is woken once for a job besides its result; what comes later is i
   assert.equal(f.told('job_one_wake').length,1);
   assert.match(f.told('job_one_wake')[0],/lark said it cannot do this job/);
   assert.ok(history(f,'job_one_wake').some(n=>/^\[bridge\] BLOCKED: lark handed this job back 3 times/.test(n)),JSON.stringify(history(f,'job_one_wake')));
-  // Passing it on at the limit is the one wake; a held quiet run after that is history.
+  // Passing it on at the limit wakes the sender. The new worker's silence is news too, once.
   const g=bridge(t);
   g.submit('job_cap_then_held');
   for(let i=0;i<3;i++) g.release('lark',g.claim('lark','job_cap_then_held'),'again');
   g.claim('heron','job_cap_then_held'); g.store.outsideEffectTools=()=>['deploy']; g.quiet();
-  assert.equal(g.told('job_cap_then_held').length,1);
+  for(let i=0;i<3;i++) g.quiet();
+  assert.equal(g.told('job_cap_then_held').length,2);
   assert.match(g.told('job_cap_then_held')[0],/Dalan moved it to heron/);
+  assert.match(g.told('job_cap_then_held')[1],/^\[bridge\] BLOCKED: heron went quiet/);
   assert.ok(history(g,'job_cap_then_held').some(n=>/^\[bridge\] BLOCKED: heron went quiet/.test(n)),JSON.stringify(history(g,'job_cap_then_held')));
 });
 
@@ -285,7 +287,10 @@ test('a job that named no worker and was never taken passes to an allowed worker
   // The next one is silent too: the job does not go back to a worker it has left.
   f.quiet(); calls('lark'); f.store.sweepStaleLeases();
   assert.equal(f.job(id).target_worker,'heron');
-  assert.equal(f.told(id).length,1);
+  // The sender heard about lark; that heron has not taken it either is news, once.
+  for(let i=0;i<3;i++) f.quiet();
+  assert.equal(f.told(id).length,2);
+  assert.match(f.told(id)[1],/for heron and heron has not taken it/);
   const taken=f.claim('heron',id);
   f.finish('heron',taken,'completed','done');
   assert.deepEqual([f.job(id).status,f.job(id).report.worker],['finished','heron']);
@@ -2116,10 +2121,15 @@ async function broken(w,before) {
   if(a.status==='claimed'&&c?.worker!==a.target_worker) out.push(`e: held by ${c?.worker}, the job says ${a.target_worker}`);
   if(a.status==='finished'&&results!==1) out.push(`e: finished with ${results} result messages`);
   if(a.status==='cancelled'&&a.cancelled_reason!=='sender'&&refusalNotes!==1) out.push(`e: ended by the bridge with ${refusalNotes} messages`);
-  const told=count(w,"SELECT count(*) n FROM notifications WHERE request_id=? AND id GLOB 'evt_told_*'",id);
-  // Once for the whole job, and once more for each run whose command ended at once.
-  const failedAtOnce=count(w,"SELECT count(*) n FROM notifications WHERE request_id=? AND id GLOB 'evt_told_not_started_*'",id);
-  if(told-failedAtOnce>1) out.push(`e: the sender was woken ${told} times besides the result`);
+  // Once for each worker that has the job, once for each move that says why, and once more for each run whose command
+  // ended at once. A message's ID ends with the number of moves before it.
+  const wakes=new Map();
+  for(const row of db(w).prepare("SELECT id FROM notifications WHERE request_id=? AND id GLOB 'evt_told_*'").all(id)) {
+    if(row.id.startsWith('evt_told_not_started_')) continue;
+    const key=`${row.id.startsWith('evt_told_cap_moved_')?'moved':'worker'} ${row.id.slice(row.id.indexOf(id)+id.length)}`;
+    wakes.set(key,(wakes.get(key)??0)+1);
+  }
+  for(const [key,n] of wakes) if(n>1) out.push(`e: the sender was woken ${n} times besides the result (${key})`);
   if(before!==a.target_worker&&!sendAccepted(w,a.target_worker)) out.push(`f: moved to ${a.target_worker}, which a send would refuse`);
   const declared=name=>store.workerUnmediatedEffects(name);
   if(before!==a.target_worker&&declared(before)!==true&&declared(a.target_worker)!==false) out.push(`g: moved from ${before} to ${a.target_worker}, which may do more outside Dalan`);
@@ -2276,3 +2286,25 @@ test('while the record of lenders cannot be read, no job passes on and none is g
   assert.equal(f.job('job_round').target_worker,'lark');
   assert.deepEqual(ownWorkers(f.store.workers),[]);
 });
+
+// The sender was told that the job waits for its first worker. After it passed on, that is no longer true, so what the new
+// worker does is news: one message for each worker that has the job, and no more while it stays as it is.
+for(const [how,takes] of [['goes quiet on it',true],['never takes it',false]])
+  test(`after a move the sender hears once when the new worker ${how}`,t=>{
+    const f=bridge(t), stopped=()=>f.store.retireConnectionSubscriptions(conn.heron,'runner stopped');
+    const starts=()=>f.store.subscribe('sub-heron-again','https://inert-heron.invalid/hook','synthetic-fixture-key',new Date(start+86_400_000*30).toISOString(),subject,'heron',
+      {builtin:true,issuer:'fixture',connection_id:conn.heron,connection:{worker:'heron'}});
+    stopped();
+    f.submit('job_round',{to:'lark'}); f.claim('lark','job_round'); f.quiet();
+    assert.equal(f.told('job_round').length,1);
+    assert.match(f.told('job_round')[0],/lark went quiet on this job.* It waits for lark\./);
+    starts(); f.quiet();
+    assert.equal(f.job('job_round').target_worker,'heron');
+    if(takes) f.claim('heron','job_round');
+    f.quiet();
+    assert.equal(f.told('job_round').length,2,f.told('job_round').join('\n'));
+    assert.match(f.told('job_round')[1],takes?/heron went quiet on this job.* It waits for heron\./:/has waited .* for heron and heron has not taken it/);
+    assert.equal(f.job('job_round').dalan_notice,f.told('job_round')[1].slice('[bridge] BLOCKED: '.length));
+    f.quiet(); f.quiet(3_600_000);
+    assert.equal(f.told('job_round').length,2,f.told('job_round').join('\n'));
+  });

@@ -671,12 +671,15 @@ export const closeWorkerGate=(store,job)=>{ store.db.prepare('DELETE FROM same_j
 // The lifecycle row is the record that the sender was told, written with the wake.
 function tellOnce(store,claim,why,text) {
   const db=store.db, id=claim.request_id; need(db);
-  const told=db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='attempt_expired' AND reason LIKE 'owner_told:%'").all(id);
+  // Only what was said since the job last changed worker: after a move, what the next one does is news.
+  const moves=db.prepare("SELECT count(*) n,COALESCE(max(id),0) last FROM lifecycle_events WHERE request_id=? AND type='queued' AND reason GLOB 'handed_over to *'").get(id);
+  const told=db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='attempt_expired' AND reason LIKE 'owner_told:%' AND id>?").all(id,moves.last);
   if(told.some(row=>row.reason===`owner_told:${why}`)) return;
   store.lifecycle(id,'attempt_expired','system',`owner_told:${why}`,claim);
-  // One wake for the whole job besides its result: whatever comes after the first message is only in the job's history.
-  // Except a command that ended at once: each run that fails so is news.
-  const wake=!told.length||why.startsWith('not_started_');
+  // One wake for each worker that has the job, besides its result: what comes after its first message is only in the job's
+  // history. The message that the job moved is about the worker before. Except a command that ended at once: each run that
+  // fails so is news. The number of moves is limited, so this stays a handful.
+  const wake=!told.some(row=>row.reason!=='owner_told:cap_moved')||why.startsWith('not_started_');
   const no=refusedOf(db,id), refused=no&&refusalWords(readRow(db,id)?.ledger,no);
   const next=no?`${text.includes(refused)?'':`Dalan does not pass it on: ${refused}. `}${ASK_THE_USER}`:`You can run it yourself instead: dalan cancel ${id}, then do the task.`;
   const note=`[bridge] BLOCKED: ${text} ${next}`, at=store.stamp();
@@ -684,7 +687,7 @@ function tellOnce(store,claim,why,text) {
   if(!wake) return;
   // No claim epoch in the body: a later claim must not withdraw this message before the sender has it.
   db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
-    .run(`evt_told_${why}_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
+    .run(`evt_told_${why}_${id}${moves.n?`_${moves.n}`:''}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
 }
 
 const endKind=disposition=>disposition?.detail==='refused'?'refused'
@@ -748,7 +751,7 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   const often=`${old.worker} handed this job back ${mine} times in ${minutesBetween(since,store.stamp())} min without finishing it`;
   const moved=tryMove(store,old,'handed_back',{said:words});
   if(moved) {
-    tellOnce(store,old,'cap',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} hands it back ${cap} times too, Dalan moves it again only if another allowed worker is left and fewer than ${readRow(db,id).ledger.cap} workers have had it; otherwise the job ends.`);
+    tellOnce(store,old,'cap_moved',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} hands it back ${cap} times too, Dalan moves it again only if another allowed worker is left and fewer than ${readRow(db,id).ledger.cap} workers have had it; otherwise the job ends.`);
     return {moved};
   }
   if(floor>0||total>=2*cap) {
@@ -854,7 +857,7 @@ export function retryAfterChecks(store,limit=20) {
     JOIN claims c ON c.request_id=a.request_id
     WHERE a.status='queued' AND c.state='abandoned' AND json_extract(l.body,'$.waiting.claim')=c.claim_id
       AND EXISTS(${PENDING_CHECK.replace('?','a.request_id')}) AND NOT EXISTS(SELECT 1 FROM check_jobs k WHERE k.request_id=a.request_id AND k.status='running')
-      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:check') LIMIT ?`).all(limit))
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:check' AND ${SINCE_MOVE}) LIMIT ?`).all(limit))
     store.inTransaction(()=>tellOnce(store,claim,'check',`${claim.worker} went quiet on this job. It waits for ${claim.worker}.${CHECK.unproved(claim.request_id)}`));
   const rows=store.db.prepare(`SELECT c.* FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
     JOIN claims c ON c.request_id=a.request_id
@@ -937,6 +940,8 @@ function passAbandoned(store,before,ms,limit) {
 const UNCLAIMED_PASS_MS=10_000;
 // When the job `a` last passed to another worker: the wait for that worker starts no earlier.
 const MOVED_AT="COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),'')";
+// Of a lifecycle event `e` of assignment `a`: it is later than the job's last change of worker.
+const SINCE_MOVE="e.id>COALESCE((SELECT max(m.id) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),0)";
 export function noticeUnclaimed(store,limit=20) {
   const ms=store.limits?.claimSilenceMs;
   if(!carrying(store)||!(ms>0)) return;
@@ -957,7 +962,7 @@ export function noticeUnclaimed(store,limit=20) {
   passAbandoned(store,before,ms,limit);
   const query=store.db.prepare(`SELECT c.*,max(c.abandoned_at,${MOVED_AT}) waiting_since FROM assignments a JOIN claims c USING(request_id)
     WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=? AND ${MOVED_AT}<=?
-    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed'))
+    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed') AND ${SINCE_MOVE})
     AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=a.request_id AND p.state='parked')
     AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
@@ -971,7 +976,7 @@ export function noticeUnclaimed(store,limit=20) {
   // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody.
   const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker,max(a.created_at,${MOVED_AT}) waiting_since FROM assignments a
     WHERE a.status='queued' AND a.created_at<=? AND ${MOVED_AT}<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
-    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:unclaimed')
+    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:unclaimed' AND ${SINCE_MOVE})
     AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
     ORDER BY a.created_at`);
