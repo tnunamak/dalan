@@ -287,9 +287,9 @@ class SealedPatchTurnBack extends Error {
 }
 // Thrown for the same reason: the capture rolls back, then the job passes to another worker instead of ending.
 class FinishMovesJob extends Error {
-  constructor(how,summary,digest) {
+  constructor(how,summary,result,digest) {
     super('finish moves the job');
-    Object.assign(this,{how,digest,said:String(redactOutput(summary??'')).replace(/^reason: [a-z_]+,? */,'').replace(/\s+/g,' ').trim().slice(0,200)});
+    Object.assign(this,{how,digest,partial:sameJobAttempts.partialReport(summary,result),said:String(redactOutput(summary??'')).replace(/^reason: [a-z_]+,? */,'').replace(/\s+/g,' ').trim().slice(0,200)});
   }
 }
 // Thrown for the same reason: the capture rolls back, then the decision is turned back into a question.
@@ -5562,7 +5562,7 @@ export class Store {
     const attemptsView=sameJobAttempts.attemptsView(this.db,id);
     const runs=sameJobAttempts.runsView(this,id);
     const pendingPark=['queued','claimed'].includes(a.status)?openPark(this.db,id):null;
-    return {...this.destinationFields(id),...(pendingPark?.state==='parked'?{waiting_for_question:{question_id:pendingPark.question_id,expires_at:iso(pendingPark.expires_ms)}}:{}),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,...(attemptsView?{attempts:attemptsView}:{}),...(runs.length>1?{runs}:{}),lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(pendingPark?.state==='parked'?{waiting_for_question:{question_id:pendingPark.question_id,expires_at:iso(pendingPark.expires_ms)}}:{}),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,...(attemptsView?{attempts:attemptsView}:{}),...(runs.length>1||runs[0]?.partial?{runs}:{}),lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -8935,12 +8935,12 @@ export class Store {
   }
   // The finish that ends an attempt instead of the job: the claim is released as the worker's own release is, and the job passes
   // on. Null when it can no longer move.
-  moveOnFinishInTransaction(id,claimId,subject,worker,connectionId,{how,said,digest}) {
+  moveOnFinishInTransaction(id,claimId,subject,worker,connectionId,{how,said,partial,digest}) {
     const claim=this.assertFinishConnection(id,claimId,subject,worker,connectionId);
     if(!sameJobAttempts.mayMove(this,claim,how)) return null;
     const actor='worker:'+subject;
     const released=this.abandonInTransaction(id,{actor,reason:'worker_declined',
-      requeued:old=>{const moved=sameJobAttempts.tryMove(this,old,how,{said,finish:digest});return moved&&{moved};}});
+      requeued:old=>{const moved=sameJobAttempts.tryMove(this,old,how,{said,partial,finish:digest});return moved&&{moved};}});
     // Throwing rolls the release back: the next worker's copy of the repository could not be made ready.
     if(!released.handed_over) throw new Error('attempt_move_unavailable: the job could not pass to another worker just now; call finish again');
     this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
@@ -9083,8 +9083,8 @@ export class Store {
     // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
     if(sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_patch_${claim.claim_id}`)) throw new SealedPatchTurnBack();
-    const how=moveWith&&sameJobAttempts.finishEnds({outcome,reason:blockedReportReason(summary),delivered:declared.length>0||hasSealedWorkspacePatch(evidence)});
-    if(how&&sameJobAttempts.mayMove(this,claim,how)) throw new FinishMovesJob(how,summary,moveWith);
+    const how=moveWith&&sameJobAttempts.finishEnds(this.db,id,{outcome,reason:blockedReportReason(summary),patched:hasSealedWorkspacePatch(evidence)});
+    if(how&&sameJobAttempts.mayMove(this,claim,how)) throw new FinishMovesJob(how,summary,result,moveWith);
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);

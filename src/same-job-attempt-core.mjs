@@ -14,9 +14,10 @@ export const ATTEMPT_END_REASONS = ['tool_unavailable','worker_dark','handed_bac
 const endReasonOf = r => {
   if(r===undefined) return {};
   if(!r||!ATTEMPT_END_REASONS.includes(r.type)||(r.type==='tool_unavailable'&&!str(r.tool))) throw fail('attempt_end_reason_invalid');
-  // said: the worker's own words for why it ended. unfenced: the worker can act outside Dalan and may still have done so.
+  // said: the worker's own words for why it ended. partial: the report it wrote, for the sender to read; it is not the job's
+  // result. unfenced: the worker can act outside Dalan and may still have done so.
   return {endReason:r.type,...(r.type==='tool_unavailable'?{endTool:r.tool}:{}),
-    ...(str(r.said)?{said:r.said}:{}),...(r.unfenced===true?{unfenced:true}:{})};
+    ...(str(r.said)?{said:r.said}:{}),...(str(r.partial)?{partial:r.partial}:{}),...(r.unfenced===true?{unfenced:true}:{})};
 };
 // The old attempt may end only with durable never-disclosed evidence, exact non-start evidence, or an accepted release basis.
 function assertOldAttemptReleased(old,job,retirement) {

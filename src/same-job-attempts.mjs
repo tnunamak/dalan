@@ -19,7 +19,10 @@ import {redactOutput} from './redaction.mjs';
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
 const workerName=/^[a-z][a-z0-9_-]{0,31}$/;
 const HEARD_MS=24*3_600_000;
-const CANNOT_REASONS=new Set(['tests_not_runnable','pin_unavailable','other']);
+// The typed causes of a blocked report that fault the job itself (the brief, the base, a decision only the owner can make).
+// Another worker would meet them too. Every other blocked report may be this worker not doing this kind of work.
+const JOB_FAULTS=new Set(['brief_unclear','patch_does_not_apply','needs_decision']);
+const PARTIAL_BYTES=16*1024;
 
 export function migrateSameJobAttempts(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS same_job_attempt_ledgers(
@@ -269,14 +272,16 @@ function movePlan(store,old,how) {
   if(!held||held.ledger.terminal||held.ledger.handOver!==true) return null;
   const {ledger}=held, cur=ledger.attempts.at(-1);
   if(cur.grant?.claim!==old.claim_id||cur.grant.epoch!==old.epoch||cur.route.worker!==old.worker) return null;
-  if(ledger.attempts.length>=ledger.cap||how==='refused'&&ledger.attempts.some(x=>x.endReason==='refused')) return null;
+  // A refusal and a decline each move a job once.
+  if(ledger.attempts.length>=ledger.cap||['refused','declined'].includes(how)&&ledger.attempts.some(x=>x.endReason===how)) return null;
   // A host check of the ending attempt must be over, so none of its output can appear as the next worker's evidence.
   if(db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id)) return null;
   const stopProved=!!db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(id,old.claim_id);
   const basis=stopProved?'verified_stop':store.fenceReleases(old)?'qualified_no_outside_effect':null;
   if(basis===null||store.workerPushAsk(id)) return null;
   const a=assignmentRow(db,id);
-  if(!ordinary(store,a)) return null;
+  // Past the sender's own deadline the job is not offered again. A learned queue deadline does not count against a claimed job.
+  if(!ordinary(store,a)||a.valid_until&&a.valid_until_source!=='queue_p90'&&a.valid_until<=store.stamp()) return null;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return null; }
   const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(db,worker,store.nowMs()).evidenced_mode);
@@ -289,7 +294,7 @@ export const mayMove=(store,claim,how)=>movePlan(store,claim,how)!==null;
 // The one move. The Store has just requeued this abandoned claim in this transaction. The attempt ends with its reason and a new
 // one opens for the next worker, with the job's target worker changed in the same transaction. Returns {from,to}, or null when
 // the job stays with its worker. finish: the digest of the report that asked for the move, so a retry gets the same answer.
-export function tryMove(store,old,how,{said,finish}={}) {
+export function tryMove(store,old,how,{said,partial,finish}={}) {
   const db=store.db; need(db);
   const plan=movePlan(store,old,how);
   if(!plan||!db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='queued'").get(old.request_id)) return null;
@@ -302,7 +307,7 @@ export function tryMove(store,old,how,{said,finish}={}) {
     const unfenced=how==='worker_dark'&&store.workerUnmediatedEffects(old.worker)===true;
     moveAttemptInTransaction(db,{job:id,expectedRevision:held.revision,readFacts:()=>({now,consent:true,route,available:true,generation,
       observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
-      retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:how,said,unfenced}})});
+      retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:how,said,partial,unfenced}})});
     openWorkerGate(store,id,route.worker);
     const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
       passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,old.worker);
@@ -361,9 +366,13 @@ export function afterRelease(store,old,{disposition,said}) {
     const moved=tryMove(store,old,how,{said:words});
     if(moved) return {moved};
     const because=words?`: "${words}"`:'';
+    const earlier=readRow(db,id)?.ledger.attempts.find(a=>a.endReason===how);
+    const each=verb=>[earlier&&[earlier.route.worker,earlier.said],[old.worker,words]].filter(Boolean)
+      .map(([worker,text])=>`${worker} ${verb}${text?`: "${text}"`:''}`).join('; ');
     return how==='refused'
-      ?endJob(store,old,'refused_by_provider',`refused_by_provider: ${refusals(store,id,{worker:old.worker,said:words})}`,'refused_by_provider')
-      :endJob(store,old,'failed',`declined: ${old.worker} said it cannot do this job${because}, and no other worker can take it`,'attempt_declined');
+      ?endJob(store,old,'refused_by_provider',`refused_by_provider: ${each('refused this task')}`,'refused_by_provider')
+      :endJob(store,old,'failed',earlier?`declined: ${each('said it cannot do this job')}`
+        :`declined: ${old.worker} said it cannot do this job${because}, and no other worker can take it`,'attempt_declined');
   }
   const cap=handbackCap(store), floor=attemptFloor(db,id);
   // This release is not in the receipts yet.
@@ -383,11 +392,6 @@ export function afterRelease(store,old,{disposition,said}) {
   tellOnce(store,old,'cap',`${often}, and no other worker can take it. Dalan stops after ${2*cap}.`);
   return null;
 }
-const refusals=(store,id,last)=>{
-  const first=readRow(store.db,id)?.ledger.attempts.find(a=>a.endReason==='refused');
-  const one=(worker,said)=>`${worker} refused this task${said?`: "${said}"`:''}`;
-  return [first&&one(first.route.worker,first.said),one(last.worker,last.said)].filter(Boolean).join('; ');
-};
 
 // Runs after an expired run (silence, lease, or never started) requeued the job.
 export function afterExpiry(store,old) {
@@ -416,10 +420,16 @@ export function noticeUnclaimed(store,limit=20) {
   });
 }
 
-// The way a finish ends an attempt instead of the job: a safety refusal, or a blocked report that says this worker could not do
-// it and delivered nothing. Every other ending is the job's report.
-export const finishEnds=({outcome,reason,delivered})=>outcome==='refused_by_provider'?'refused'
-  :outcome==='blocked'&&CANNOT_REASONS.has(reason)&&!delivered?'declined':null;
+// The way a finish ends an attempt instead of the job: a safety refusal, or a blocked report with no patch, no open question
+// and no cause that faults the job itself. Every other ending is the job's report.
+export const finishEnds=(db,id,{outcome,reason,patched})=>outcome==='refused_by_provider'?'refused'
+  :outcome==='blocked'&&!JOB_FAULTS.has(reason)&&!patched
+    &&!db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND answer IS NULL').get(id)?'declined':null;
+// What a worker's report said, kept for the sender when the job passes on.
+export function partialReport(summary,result) {
+  const text=String(redactOutput([summary,result].filter(Boolean).join('\n\n')));
+  return Buffer.byteLength(text)<=PARTIAL_BYTES?text:`${Buffer.from(text).subarray(0,PARTIAL_BYTES).toString('utf8').replace(/\ufffd+$/,'')}\n[cut off here]`;
+}
 export const finishDigest=({outcome,summary,result,failureType,artifactIds})=>createHash('sha256')
   .update(JSON.stringify([outcome,summary??'',result??'',failureType??null,[...(artifactIds??[])].sort()])).digest('hex');
 export const movedReply=(id,claimId,duplicate=false)=>({request_id:id,claim_id:claimId,duplicate,moved:true,terminal:true,result_authority:false,
@@ -456,11 +466,12 @@ export function runsView(store,id) {
     const how=run.to===undefined?'working':run.how??endKind(receipt?.end_context_json&&JSON.parse(receipt.end_context_json));
     const attempt=attempts.find(a=>a.grant?.claim===run.claim&&a.stage==='ended');
     const said=attempt?.said?`: "${attempt.said}"`:'';
+    const partial=attempt?.partial?{partial:attempt.partial}:{};
     const quiet=store.limits?.workerClaimSilenceMs?.[run.worker]??store.limits?.claimSilenceMs;
     const words={working:'working',handed_back:`handed back after ${minutesBetween(run.from,run.to)} min`,
       worker_dark:quiet>0?`went quiet; no work for ${Math.round(quiet/60000)} min`:'went quiet',never_started:'never started',
       declined:`said it cannot${said}`,refused:`refused${said}${run.moved?' (moved once, brief unchanged)':''}`,
       run_limit:'reached its run limit',completed:'finished',cancelled:'cancelled',withdrawn:'taken back by the owner'}[how];
-    return {worker:run.worker,how,words,...(attempt?.unfenced?{note:`${run.worker} may still have acted outside Dalan (for example pushed a branch).`}:{})};
+    return {worker:run.worker,how,words,...partial,...(attempt?.unfenced?{note:`${run.worker} may still have acted outside Dalan (for example pushed a branch).`}:{})};
   });
 }
