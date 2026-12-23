@@ -239,7 +239,8 @@ try {
   prepareGithubRepo({github_repo:'example-owner/fixture',base_sha:base},{worker:'lark'});
   const space=new Workspace(moving,false);
   const bytes=Buffer.from(edit('allowed.txt','ok','from-upload')),digest=createHash('sha256').update(bytes).digest('hex');
-  const movedJob=(label,crash)=>{
+  // missed: the removal right after the move did not happen, as after a stop there; the next worker's first call does it.
+  const movedJob=(label,{missed=false}={})=>{
    const id=`req_${label}_${randomUUID().slice(0,8)}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};
    moving.submit(assignment,{mode:'none'},null,'owner',false,null,'normal',null,assignment,null,'lark','worker','worker',null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named:false});
    const first=moving.claim(id,'runner-lark','subject',8,null,'lark',`acq-${label}`,3_600_000,null,conn.lark).claim_id;
@@ -251,10 +252,13 @@ try {
     .run(`check_${label}`,id,first,'0'.repeat(64),new Date(now).toISOString(),new Date(now).toISOString());
    const tree=path.join(home,'work/worktrees',id);
    now+=700_000;
+   const removeAtMove=moving.onAttemptEnded;
+   if(missed) moving.onAttemptEnded=null;
    assert(moving.sweepStaleLeases().includes(id)&&moving.get(id).target_worker==='muse',`${label}: the job moved to muse`);
+   moving.onAttemptEnded=removeAtMove;
    const second=moving.claim(id,'runner-muse','subject',8,null,'muse',`acq2-${label}`,3_600_000,null,conn.muse).claim_id;
-   assert(fs.readFileSync(path.join(tree,'allowed.txt'),'utf8')==='changed-by-lark\n',`${label}: the old tree is still there until the next worker uses it`);
-   crash?.(tree);
+   if(missed) assert(fs.readFileSync(path.join(tree,'allowed.txt'),'utf8')==='changed-by-lark\n',`${label}: the old tree is still there`);
+   else assert(!fs.existsSync(tree),`${label}: the move removes the earlier worker's checkout`);
    const clean=()=>{
     assert(space.read(id,second,'subject','allowed.txt',1,200,'muse').text==='ok\n',`${label}: the pinned content, not the earlier worker's`);
     assert(!fs.existsSync(path.join(tree,'created-by-lark.txt')),`${label}: a file the earlier worker created is gone`);
@@ -268,7 +272,7 @@ try {
   movedJob('plain').clean();
   // Stops after the tree is gone and before the row is: the next call finishes the removal.
   {
-   const job=movedJob('rowkept'),forget=space.forgetCheckout.bind(space);
+   const job=movedJob('rowkept',{missed:true}),forget=space.forgetCheckout.bind(space);
    space.forgetCheckout=()=>{space.forgetCheckout=forget;throw new Error('stopped before the row was deleted');};
    let stopped='';try{space.read(job.id,job.second,'subject','allowed.txt',1,200,'muse');}catch(e){stopped=e.message;}
    assert(/stopped before the row/.test(stopped),'injected stop: '+stopped);
