@@ -125,7 +125,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation, unfinishedLook, untestedCheckNote } from './check-readiness.mjs';
 import { publicationBar, readMaterializeGrant } from './publication-permission.mjs';
-import { admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
+import { hostReadiness, admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
 import { admitWholeRoute } from './w4-route.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
@@ -3418,7 +3418,7 @@ const adminServer=http.createServer(async(req,res)=>{
         serving_schema:servingSchema,serving_release:packageVersion,
         setup_readiness:{...setup,first_worker_observations:firstMcp},
         owner_attention:{channel:alert.channel,state:alert.state,reason:alert.reason},
-        workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
+        host_checks:hostReadiness(),workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
         update_restore_marker:pendingRestore,update_restore_marker_mode_ok:markerModeOk,clock,expired_grants:expiredGrants});
     }
     dryRequested=url.pathname==='/submit-preview';

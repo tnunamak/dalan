@@ -2140,7 +2140,7 @@ async function main() {
       const {folderWarning}=await import('../src/checks-enable.mjs');
       const {workspaceRoot}=await import('../src/paths.mjs');
       const folders=macHost?null:folderWarning(path.join(workspaceRoot(home),'materialized-candidates'));
-      const readiness=macHost?{ready:false,reason:macReason}:sandbox?{ready:false,reason:sandbox}:hostReadiness(), backend=macHost?null:hostBackend(), pasta=macHost?null:['/usr/bin/pasta','/usr/local/bin/pasta'].find(f=>fs.existsSync(f))??null;
+      let readiness=macHost?{ready:false,reason:macReason}:sandbox?{ready:false,reason:sandbox}:hostReadiness(), backend=macHost?null:hostBackend(), pasta=macHost?null:['/usr/bin/pasta','/usr/local/bin/pasta'].find(f=>fs.existsSync(f))??null;
       // Doctor diagnoses a broken setup, so it runs with no bridge home selected and reports that as one finding. A home
       // directory with bridge files is a bridge home (an older single-worker host), so that counts as selected.
       const trialHome=path.join(home,'.local/share/dalan-trial');
@@ -2214,6 +2214,9 @@ async function main() {
       const serviceSchema=Number.isSafeInteger(snapshot?.serving_schema)?snapshot.serving_schema:null;
       let supportedSchema=null;
       try { supportedSchema=(await import('../src/store.mjs')).SUPPORTED_SCHEMA_VERSION; } catch { /* Not observed. */ }
+      // Whether host checks are on is a setting of the running service, not of this shell: take its answer when it gave one.
+      const served=snapshot?.host_checks;
+      if(!macHost&&!sandbox&&typeof served?.ready==='boolean') { readiness={ready:served.ready,reason:served.ready?null:String(served.reason)}; backend=hostBackend(readiness); }
       const installObservation=homeSelected?readServiceReadiness(home):null;
       const diskFloor=workspaceDiskFloor();
       const {layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,

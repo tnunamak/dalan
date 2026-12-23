@@ -344,6 +344,9 @@ if (hostPositive) {
     assert.equal(run.status, 0, run.stderr + run.stdout);
   };
   await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, oauth, ownerSetup: enable() }, async ({ submit, task, row, work, home }) => {
+    // The service has host checks on; the owner's shell does not set the variable. doctor reports the service.
+    const doctor = JSON.parse(spawnSync(process.execPath, ['bin/dalan.mjs', 'doctor', '--json'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' }).stdout);
+    assert.equal(doctor.host_executor.ready, true, JSON.stringify(doctor.host_executor));
     // A job that names only some paths cannot run a check that reads all of them; it says so.
     const narrow = await submit(task());
     assert.equal(narrow.body.execution, 'none');
