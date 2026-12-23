@@ -15,6 +15,7 @@ import {tooLongFor} from './stated-minutes.mjs';
 import {createT3Destination,messageFor} from './destinations/t3.mjs';
 import {promptFor} from './destinations/resume.mjs';
 import {REPORT_NOTICE} from './owner-report-return.mjs';
+import {refusalNotice} from './same-job-attempts.mjs';
 import {buildInbox,formatInbox} from './inbox.mjs';
 import {formatGetSummary,formatWaitLine} from './get-summary.mjs';
 
@@ -1749,6 +1750,54 @@ test('every quoted word of a worker or its command says that it is data from out
   has(g.job('job_m_late').runs[0].note,'Open this link');
 });
 
+test('every refusal that keeps the job says that nobody else gets it and to ask the user',t=>{
+  const sha='a'.repeat(64), patch={patch_artifact:{kind:'patch',size:3,sha256:sha},diff_bytes:3,diff_sha256:sha};
+  const f=bridge(t);
+  for(const [id,summary,evidence,said] of [
+    ['job_says_denied','reason: scope_denied, not for me',null,/^lark was denied a permission this job needs: "not for me" /],
+    ['job_says_patch','reason: other, half of it',patch,/^lark did not finish this job: "half of it" .*\. What it changed is kept with this result\./]]) {
+    f.submit(id); const c=f.claim('lark',id);
+    f.store.finish(id,c.claim_id,'blocked',summary,'Result',subject,evidence,'lark',null,null,conn.lark);
+    const notice=f.job(id).report.refusal_notice??'';
+    assert.match(notice,said,id);
+    assert.ok(notice.endsWith(`Dalan does not pass it on. ${ASK}`),notice);
+    assert.ok(formatGetSummary(f.job(id),{id,cli:'dalan'}).includes(ASK),id);
+  }
+  assert.ok(refusalNotice('job_says_bare',{outcome:'blocked',summary:'no',worker:'lark'})?.endsWith(ASK));
+  // A job whose sender named the worker stays in any case: the worker that says no and hands it back is still reported.
+  f.submit('job_says_named',{named:true}); const c=f.claim('lark','job_says_named');
+  hear(f,c,'I would rather not'); f.release('lark',c,'not now');
+  assert.match(f.job('job_says_named').dalan_notice??'',/lark did not do this job.*Show your user this reason\./);
+});
+
+test('a first worker that is gone, or that says nothing of what it can reach, never passes a job to one that may do more',t=>{
+  for(const [id,lark] of [['job_gone_first',null],['job_silent_first',{unmediated_effects:undefined}]]) {
+    const f=bridge(t,{worker:{heron:{unmediated_effects:true},...(lark?{lark}:{})}});
+    f.submit(id);
+    if(!lark) f.configure(c=>{delete c.lark; return c;});
+    f.tick(silence+60_000); f.store.recordWorkerCall(subject,'list_pending','heron'); f.store.sweepStaleLeases();
+    assert.equal(f.job(id).target_worker,'lark',id);
+  }
+});
+
+test('a refused job that is kept by a check or by a run not proved stopped says nothing about how to pass it on',t=>{
+  const f=bridge(t);
+  for(const [id,status] of [['job_no_running','running'],['job_no_unproved','failed']]) {
+    f.submit(id); const c=f.claim('lark',id);
+    f.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES(?,?,?,\'default\',?,?,?,0)')
+      .run(`check-${id}`,id,c.claim_id,'0'.repeat(64),status,Date.now());
+    hear(f,c,'I would rather not'); f.quiet(); f.quiet();
+    const told=f.told(id).join('\n');
+    assert.ok(told.includes(ASK),told);
+    assert.doesNotMatch(told,/verify-stops|another worker when|pass such a job|unmediated_effects/,id);
+  }
+  const g=bridge(t,{worker:{lark:{unmediated_effects:undefined}}});
+  g.submit('job_no_held'); hear(g,g.claim('lark','job_no_held'),'I would rather not'); g.quiet();
+  const told=g.told('job_no_held').join('\n');
+  assert.ok(told.includes(ASK),told);
+  assert.doesNotMatch(told,/pass such a job|unmediated_effects/);
+});
+
 test('a late ending from a runner that is no refusal is kept for the sender and stops nothing',t=>{
   for(const code of ['needs_decision','patch_does_not_apply','pin_unavailable','tests_not_runnable']) {
     const f=bridge(t), id=`job_late_${code}`;
@@ -2038,7 +2087,7 @@ async function broken(w,before) {
   if(told-failedAtOnce>1) out.push(`e: the sender was woken ${told} times besides the result`);
   if(before!==a.target_worker&&!sendAccepted(w,a.target_worker)) out.push(`f: moved to ${a.target_worker}, which a send would refuse`);
   const declared=name=>store.workerUnmediatedEffects(name);
-  if(before!==a.target_worker&&declared(before)===false&&declared(a.target_worker)!==false) out.push(`g: moved from ${before} to ${a.target_worker}, which may do more outside Dalan`);
+  if(before!==a.target_worker&&declared(before)!==true&&declared(a.target_worker)!==false) out.push(`g: moved from ${before} to ${a.target_worker}, which may do more outside Dalan`);
   // A wait for a worker starts when the job passes to it, and no earlier than the limit after the bridge started.
   const moved="COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=?1 AND m.reason GLOB 'handed_over to *' AND m.id<e.id),'')";
   const untaken=db(w).prepare(`SELECT e.at,${moved} moved FROM lifecycle_events e WHERE e.request_id=?1 AND (e.reason='owner_told:unclaimed' OR e.reason LIKE '%: never_taken')`).all(id);

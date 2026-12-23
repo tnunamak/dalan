@@ -520,8 +520,11 @@ function whyNot(store,a,payload,from,to) {
     return repo&&!profile.legacy&&!profile.allowsRepo(to,repo)&&!repoConfirmed(store.db,a.request_id,to,repo)?`${to} is not allowed for ${repo}`:'';
   }
   if(store.holdingBreak(to)||!heard(store,to)) return '';
-  // A job of a worker that cannot act outside Dalan never goes to one that may.
-  if(store.workerUnmediatedEffects(from)===false&&store.workerUnmediatedEffects(to)!==false) return `${to} may change things outside Dalan, which ${from} may not`;
+  // A job of a worker that cannot act outside Dalan never goes to one that may. A worker that is gone, or that says nothing
+  // about it, counts as one that cannot.
+  const outside=store.workerUnmediatedEffects(from);
+  if(outside!==true&&store.workerUnmediatedEffects(to)!==false)
+    return `${to} may change things outside Dalan, ${outside===false?`which ${from} may not`:`and nothing says that ${from} may`}`;
   try {
     if(usesRepo(payload)&&!store.workers.legacy) {
       const reads=worker=>profileOf(store).workers.get(worker)?.workspaceAllowed===true;
@@ -738,7 +741,7 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   }
   const ledger=readRow(db,id)?.ledger;
   // A command that failed at once has had its message above; a shorter one would hide it in dalan get.
-  if(mine<cap&&ledger?.handOver===true&&keptBy(db,ledger,id,old.claim_id)&&disposition?.detail!=='no_worker_started')
+  if(mine<cap&&disposition?.detail!=='no_worker_started'&&(refusedOf(db,id)||ledger?.handOver===true&&keptBy(db,ledger,id,old.claim_id)))
     tellOnce(store,old,'kept',`${old.worker} gave this job back${noOther(store,old)}. It waits for ${old.worker}.`);
   if(mine<cap) return null;
   const since=db.prepare("SELECT min(at) at FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
@@ -784,8 +787,9 @@ function heldBecause(store,claim) {
 // the hold is made: why, and what frees it.
 export function afterHold(store,old,capped) {
   if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return;
-  const worker=old.worker, because=heldBecause(store,old)??`${worker} may still be running`;
-  tellOnce(store,old,'held',`${worker} ${capped?'did not finish this job within its time limit':'went quiet on this job'}, and Dalan cannot tell that its run stopped: ${because}. The job stays with ${worker}.`);
+  // Of a refused job nothing says what would let it pass on.
+  const worker=old.worker, because=refusedOf(store.db,old.request_id)?'':`: ${heldBecause(store,old)??`${worker} may still be running`}`;
+  tellOnce(store,old,'held',`${worker} ${capped?'did not finish this job within its time limit':'went quiet on this job'}, and Dalan cannot tell that its run stopped${because}. The job stays with ${worker}.`);
 }
 
 // Runs after an expired run (silence, lease, or never started) requeued the job.
@@ -809,7 +813,9 @@ function noOther(store,claim) {
     const kept=keptBy(store.db,ledger,claim.request_id,claim.claim_id);
     if(kept) return `, and Dalan does not pass it on: ${claim.worker} ${keptText(ledger,kept)}`;
     // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
-    const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
+    // A worker that says nothing of what it can reach is barred from most others too: the line to add is what helps.
+    const undeclared=ledger.routes.length>1&&store.workers.workers.has(claim.worker)&&store.workerUnmediatedEffects(claim.worker)===undefined;
+    const because=undeclared||nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
     if(because) return `, and Dalan cannot pass it on: ${because}`;
     const barred=ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker))
       .map(route=>whyNot(store,a,payload,claim.worker,route.worker)).find(Boolean);
@@ -822,7 +828,7 @@ function noOther(store,claim) {
 // stand in the way of a move, so the ledger notes the run, and the sweep looks again when the check is over.
 function awaitCheck(store,old) {
   const db=store.db, held=readRow(db,old.request_id);
-  if(!held||held.ledger.terminal||held.ledger.handOver!==true||!checkPending(db,old.request_id)) return null;
+  if(!held||held.ledger.terminal||held.ledger.handOver!==true||!checkPending(db,old.request_id)||refusedOf(db,old.request_id)) return null;
   writeLedger(db,held.revision,{...held.ledger,revision:held.revision+1,waiting:{claim:old.claim_id,epoch:old.epoch}});
   return checkRuns(db,old.request_id)?'running':'unproved';
 }
@@ -1062,14 +1068,18 @@ export function usedUpNotice(store,id,{outcome,summary,worker,failure_type,works
   const free=freeNow(store,id,worker);
   return `${why}, so Dalan does not pass the job on; ${free.length?`allowed and free now: ${free.join(', ')}`:'no other worker you allowed is free now'}. Send it again when you choose: dalan submit --worker NAME --follows ${id}${sendWith(store,id)}. That is a new job, so name ${id} in the brief.`;
 }
-export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_reason,workspace_evidence},executionRisk=false) {
-  const safety=safetyRefusal(outcome,failure_type);
-  if(!safety&&!(outcome==='blocked'&&blocked_reason==='other'&&!CANNOT_FAILURES.has(failure_type)&&!USED_UP.has(failure_type)
-    &&!hasSealedWorkspacePatch(workspace_evidence))) return null;
+export function refusalNotice(id,{outcome,summary,worker,failure_type,workspace_evidence},executionRisk=false) {
+  const why=keepsJob({outcome,summary,failureType:failure_type});
+  if(!why||why==='used_up') return null;
   const who=worker??'The worker', words=theirWords(summary);
-  const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`:`${who} refused this job for safety`;
-  if(safety) return `${what}: ${theirReason(words)} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
-  return `${who} ${unclearly(words)}. Dalan does not pass it on. ${ASK_THE_USER}`;
+  if(why==='safety') {
+    const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`:`${who} refused this job for safety`;
+    return `${what}: ${theirReason(words)} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
+  }
+  const what=why==='denied'?`${who} ${SAID.denied}${words?`: ${quoted(words)}`:''}`
+    :!hasSealedWorkspacePatch(workspace_evidence)?`${who} ${unclearly(words)}`
+    :`${who} did not finish this job${words?`: ${quoted(words)}`:' and gave no clear reason'}. What it changed is kept with this result`;
+  return `${what}. Dalan does not pass it on. ${ASK_THE_USER}`;
 }
 // What a worker's report said, kept for the sender when the job passes on.
 export function partialReport(summary,result) {
