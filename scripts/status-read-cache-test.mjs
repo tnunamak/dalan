@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
+import { attentionStatus } from '../src/owner-attention.mjs';
 
 const MIN=60000, dir=mkdtempSync(join(tmpdir(),'dalan-status-read-cache-'));
 let now=Date.parse('2026-12-01T00:00:00.000Z');
@@ -71,4 +72,20 @@ try {
     assert.equal(s.cachedStatusRead(key,slow(took)).computed_at,new Date(now).toISOString(),`and made again at ${keep} ms`);
   }
   pass('a slow count is kept longer, at most 15 minutes');
+
+  // Counting blocked results is slow with a long history. A question that a worker asks meanwhile must show at once, and what else a
+  // person decides within the window of a minute.
+  const slowRead=(key,compute)=>s.cachedStatusRead(key,at=>{ if(key.endsWith('_slow')) elapsed+=1200; return compute(at); });
+  const unseen=()=>attentionStatus(s.db,null,true,null,slowRead).unseen, counted=new Date(now).toISOString();
+  assert.equal(unseen().counts.open_questions,0);
+  const asked='req_cache_question';
+  s.submit({schema_version:1,request_id:asked,brief:'ask',inputs:[],expected_output:'one result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  const grant=s.claim(asked,'dot','subject_a',6); s.askQuestion(asked,grant.claim_id,'Q1','Which one?','subject_a');
+  assert.equal(unseen().counts.open_questions,1,'an open question shows on the next status');
+  assert.equal(unseen().total,1);
+  now+=5*MIN;
+  assert.equal(unseen().computed_at,counted,'the time shown is that of the oldest part');
+  now+=5*MIN;
+  assert.equal(unseen().computed_at,new Date(now).toISOString());
+  pass('a slow count of old results never hides an open question');
 } finally { s.db.close(); rmSync(dir,{recursive:true,force:true}); }

@@ -1,7 +1,7 @@
 import { localAlertEvent } from './diagnostic-events.mjs';
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
-import { OWNER_UNSEEN_CACHE_KEY,unseenCounts,unseenView } from './owner-unseen.mjs';
+import { unseenView, statusUnseenCounts } from './owner-unseen.mjs';
 
 const prefix='attention:receipt:';
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -143,7 +143,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
     items:items.map(publicReceipt),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck),
     unseen:(read=>({...unseenView(read.value,Date.now(),{channel,suppressed:suppressed.length}),computed_at:read.computed_at}))(
-      statusRead(OWNER_UNSEEN_CACHE_KEY,at=>unseenCounts(db,at)))};
+      statusUnseenCounts(db,statusRead))};
 }
 
 /**

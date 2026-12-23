@@ -217,7 +217,9 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
-  lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}`, `Do now: ${todo}`);
+  // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
+  const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
+  lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
   if (trial && (!envHome || path.resolve(envHome) !== path.resolve(home))) lines.push(`In this shell, select this bridge home: export DALAN_HOME=${shellQuote(home)}`);
   return [...lines, '', `More: ${cli} status --all`].join('\n');
 }

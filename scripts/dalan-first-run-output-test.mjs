@@ -164,6 +164,9 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   assert.match(screen(idle), /^Address: http:\/\/127\.0\.0\.1:8789 \(this computer only\)$/m);
   assert.match(screen(idle), /^  assistant  last seen 5 h ago · 0 waiting · 0 in progress · 4 finished$/m);
   assert.match(screen(idle), /^Waiting for you: nothing$/m);
+  const countedAt = minutes => ({ ...idle, unconsumed_results_computed_at: ago(minutes) });
+  assert.match(screen(countedAt(1)), /^Waiting for you: nothing$/m);
+  assert.match(screen(countedAt(9)), /^Waiting for you: nothing \(finished results counted 9 min ago\)$/m, 'an old count is not a plain nothing');
   assert.doesNotMatch(screen(idle, { url: 'https://bridge.example.test' }), /this computer only/);
 
   assert.match(first({ by_worker: {} }), /has no worker yet/);

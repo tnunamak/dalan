@@ -11,6 +11,21 @@ export const REFUSED_NOTE_WINDOW_MS=7*24*3600*1000;
 
 /** The Store.cachedStatusRead key /status reads these counts through (one computation per status window). */
 export const OWNER_UNSEEN_CACHE_KEY='owner_unseen';
+// Counting blocked results reads every blocked report, so with a long history it is slow and is kept longer. It has its own key:
+// what a person must answer or decide is quick to count and must not wait for it. Open questions are read afresh each time.
+const SLOW_KINDS=Object.freeze(['blocked_results']), FRESH_KINDS=Object.freeze(['open_questions']);
+
+/** The counts for /status, read through the kept window; computed_at is the time of the oldest part. */
+export function statusUnseenCounts(db,statusRead,now=Date.now()) {
+  const kept=OWNER_UNSEEN_KINDS.filter(kind=>!SLOW_KINDS.includes(kind)&&!FRESH_KINDS.includes(kind));
+  const reads=[statusRead(OWNER_UNSEEN_CACHE_KEY,at=>unseenCounts(db,at,kept)),
+    statusRead(`${OWNER_UNSEEN_CACHE_KEY}_slow`,at=>unseenCounts(db,at,SLOW_KINDS))];
+  const parts=[...reads.map(read=>read.value),unseenCounts(db,now,FRESH_KINDS)];
+  const unknown=parts.flatMap(part=>part.unknown??[]);
+  const inOrder=field=>Object.fromEntries(OWNER_UNSEEN_KINDS.map(kind=>[kind,parts.find(part=>kind in part[field])[field][kind]]));
+  return {value:{counts:inOrder('counts'),oldest_ms:inOrder('oldest_ms'),...(unknown.length?{unknown}:{})},
+    computed_at:reads.map(read=>read.computed_at).sort()[0]};
+}
 
 // Each query returns rows of {n, oldest}: a count and the oldest time (ISO text or epoch ms) of one part. Rows are summed, so no
 // query builds a row per item; parts whose times use different types stay separate rows. A missing table counts as none.
@@ -72,9 +87,9 @@ function blockedNoteRows(rows) {
  * minimal database) counts as none; any other failure makes that kind's count null (unknown) and lists it in `unknown`, so a
  * failed read is never shown, or cached, as zero.
  */
-export function unseenCounts(db,now=Date.now()) {
+export function unseenCounts(db,now=Date.now(),kinds=OWNER_UNSEEN_KINDS) {
   const counts={},oldest_ms={},unknown=[];
-  for(const kind of OWNER_UNSEEN_KINDS) {
+  for(const kind of kinds) {
     let rows;
     try { rows=db.prepare(UNSEEN_SQL[kind]).all(...(kind==='refused_notes'?[new Date(now-REFUSED_NOTE_WINDOW_MS).toISOString()]:kind==='held'?[activeInboxScopes(db)]:[])); }
     catch(error) {
