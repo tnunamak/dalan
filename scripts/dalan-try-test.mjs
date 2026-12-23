@@ -1231,6 +1231,7 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
     const commands = commandLines(stdout).map(argvOf);
     assert.deepEqual(commands, [
       [...cli, 'try', '--home', run.home, '--callback', 'PATTERN'],
+      [home, ...cli, 'worker', 'run', 'local', '--', 'opencode', 'run', '--standalone', '--auto'],
       [home, ...cli, 'connect', 'approve', declined.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43161/callback', '--replace'],
       [home, ...cli, 'decide', jobId, 'accepted'],
     ]);

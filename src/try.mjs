@@ -603,6 +603,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say(commandLine(`${cli} try --home ${shellHome}${options.callbacks.map(pattern => ` --callback ${shellQuote(pattern)}`).join('')} --callback PATTERN`));
       say(`Job ${jobId} is queued for your worker. When it is connected, send it:`);
       say(`  "${workerPrompt(jobId)}"`);
+      say('Or let Dalan start your agent for each job. Run this in a second terminal:');
+      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- opencode run --standalone --auto`));
+      say('The part after -- can be another agent\'s command.');
       say('Waiting for your worker. Ctrl-C stops the bridge.');
 
       const seen = new Set();
