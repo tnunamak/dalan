@@ -1217,7 +1217,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
           ...(readable.length?{requester_advice:readable}:{}),...(notice?{session_notice:notice}:{})}});
       }
       const root=a?.request_id;
@@ -1318,7 +1318,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
           ...(result.subagent_id===handle?{subagent_id:handle}:{}),...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }

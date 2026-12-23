@@ -13,6 +13,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   const lines = [`Job ${id}: ${waiting[0]?.message ?? state}`, ...waiting.slice(1).map(q => `  ${q.message}`)];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
+  if (job.moved_notice) lines.push(job.moved_notice);
   if (job.runs?.length) {
     lines.push(`${job.runs.length} attempt${job.runs.length === 1 ? '' : 's'} so far:`);
     for (const [i, run] of job.runs.entries()) lines.push(`  ${i + 1}. ${run.worker}: ${run.words}`, ...(run.note ? [`     ${run.note}`] : []),

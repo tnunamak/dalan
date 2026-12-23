@@ -177,6 +177,13 @@ export function attemptWork(db,id) {
   const has=claim=>!claims||claim==null||claims.has(claim);
   return {has,rows:(rows,field='claim_id')=>claims?rows.filter(row=>has(row[field])):rows};
 }
+// One sentence for the sender of a job that changed worker: who had it, why it left them, and who got it.
+const LEFT={worker_dark:'went quiet',declined:'said it cannot do it',handed_back:'kept handing it back',never_taken:'was not there to take it'};
+export function movedNotice(db,id) {
+  const attempts=readRow(db,id)?.ledger.attempts??[];
+  const moves=attempts.slice(1).map((next,i)=>`${attempts[i].route.worker} ${LEFT[attempts[i].endReason]??'no longer had it'}, so Dalan gave the job to ${next.route.worker}`);
+  return moves.length?`${moves.join('; ')}.`:null;
+}
 export const earlierWorkers=(db,id)=>new Set(readRow(db,id)?.ledger.attempts.slice(0,-1).map(a=>a.route.worker));
 
 // What the worker that has a moved job is shown about it: an earlier worker's notes are marked as such, and nothing that
@@ -186,7 +193,8 @@ export function forNextWorker(store,response) {
   if(!earlier.size) return response;
   const work=attemptWork(store.db,id);
   const oldRuns=new Set(store.db.prepare('SELECT id,claim_id FROM check_jobs WHERE request_id=?').all(id).filter(row=>!work.has(row.claim_id)).map(row=>row.id));
-  return {...response,
+  const {moved_notice,...shown}=response;
+  return {...shown,
     ...(response.progress?store.progressPage(id,null,{nextWorker:true}):{}),
     ...(response.runs?{runs:response.runs.map(run=>{ if(!earlier.has(run.worker)) return run; const {note,partial,...kept}=run; return kept; })}:{}),
     ...(response.lifecycle_events?{lifecycle_events:response.lifecycle_events.filter(event=>
@@ -350,7 +358,6 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
   const run=claimedBy(db,id,claimId,actor);
   if(!run||a.status==='cancelled'&&!again) return false;
   const {worker}=actor, at=store.stamp(), reason=theirWords(words), safety=why==='safety';
-  if(!run||a.status==='cancelled'&&!usedUp) return false;
   const said=`${worker} ${SAID[why]}`, told=why==='unclear'&&!reason?`${said} and gave no clear reason`:said;
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,`late_${why}`,{claim_id:claimId,epoch:run.epoch,worker});
   const from=`from a run that had already ended${reason?`: "${reason}".`:safety?`: ${theirReason(reason)}`:'.'}`;

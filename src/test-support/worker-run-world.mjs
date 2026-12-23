@@ -33,6 +33,7 @@ if (mode === 'script') process.exit(spawnSync('sh', ['-c', /^BEGIN\\n([\\s\\S]*?
 if (mode === 'answer') console.log('The answer is 4.');
 if (mode === 'echo') console.log(text);
 if (mode === 'hold') { fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('Done holding.'); process.exit(0); } }, 50); }
+if (mode === 'keep') { edit(); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('I added a line.'); process.exit(0); } }, 50); }
 if (mode === 'nothing') console.log('I looked and did nothing.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
@@ -53,8 +54,9 @@ if (mode === 'look') {
 
 export const collected = stream => { let text = ''; stream.on('data', chunk => { text += chunk; }); return () => text; };
 
-// `first` is added to the first worker's settings before the bridge starts; `files` to the repository.
-export async function build(first = {}, files = {}) {
+// `first` and `second` are added to the two workers' settings before the bridge starts; `files` to the repository;
+// `server` to the bridge's Node options.
+export async function build(first = {}, files = {}, { second = {}, server: serverArgs = [] } = {}) {
   const home = scratchDir('wr-home-'), user = scratchDir('wr-user-'), host = scratchDir('wr-host-'), seen = scratchDir('wr-seen-');
   markTestHuman(home); markTestHuman(user);
   const source = path.join(host, 'source');
@@ -134,8 +136,9 @@ export async function build(first = {}, files = {}) {
   await cli('worker', 'add', 'w2');
   const config = path.join(defaultPath(home, '.config/dot-bridge'), 'workers.json'), workers = JSON.parse(fs.readFileSync(config, 'utf8'));
   Object.assign(workers.workers.w1, first);
+  Object.assign(workers.workers.w2, second);
   fs.writeFileSync(config, JSON.stringify(workers));
-  const server = spawn(node, [fileURLToPath(new URL('../server.mjs', import.meta.url))], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const server = spawn(node, [...serverArgs, fileURLToPath(new URL('../server.mjs', import.meta.url))], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   cleanups.push(() => stopChild(server, { graceMs: 5000 }));
   bridgePort = await fixtureListening(server, { timeout: 60_000 });
   await cli('worker', 'allow', 'w1', 'ex/repo');
@@ -151,10 +154,11 @@ export async function build(first = {}, files = {}) {
     env: { ...shared, HOME: user, SEEN: seen, DALAN_TEST_WORKER_RUN_MS: '100', USER_GIT_CONFIG: path.join(user, '.gitconfig'),
       NODE_OPTIONS: `${shared.NODE_OPTIONS} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
     secret: () => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'env'), 'utf8'))[1],
-    async send(t, mode, extra = { inputs: [{ github_repo: 'ex/repo', base_sha: sha }], scope_paths: ['.'], execution_scope: 'implementation' }) {
+    // `named: false` sends without naming a worker, so Dalan may give the job to another one later.
+    async send(t, mode, extra = { inputs: [{ github_repo: 'ex/repo', base_sha: sha }], scope_paths: ['.'], execution_scope: 'implementation' }, { named = true } = {}) {
       const id = `req_${/^\w+/.exec(mode)[0]}_${randomUUID().slice(0, 8)}`, file = path.join(home, `${id}.json`);
       fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: id, brief: `mode:${mode}`, expected_output: 'A result.', ...extra }));
-      await cli('submit', '--worker', 'w1', '--execution', 'none', '--deliver', 'none', '--exclude-sensitive', '--file', file, '--json');
+      await cli('submit', ...(named ? ['--worker', 'w1'] : []), '--execution', 'none', '--deliver', 'none', '--exclude-sensitive', '--file', file, '--json');
       // A job that a test leaves in the queue must not reach the next test.
       t.after(() => cli('cancel', id).catch(() => {}));
       return id;

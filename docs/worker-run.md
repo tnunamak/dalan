@@ -37,6 +37,12 @@ The result line says `done` or `blocked`. `not tested` means that the command re
 
 A job is `blocked` when its command stopped with an error after 30 s or more, reached the time limit, ended without saying anything, or changed no file for a job that should change code. The report names the worker, says which of these happened and gives the command's last lines. A program cannot tell a used-up allowance from another error, so **Dalan does not give such a job to another worker by itself**. Send it again, to the same worker or to another allowed one, if you want that.
 
+## When the job passes to another worker
+
+A job that you sent without naming a worker can pass to another worker that you had allowed for its repository when you sent it. That happens after 30 minutes without a sign of work (the computer sleeps, the runner was killed or stopped, or the command ended at once with an error and you did not start the runner again), or when the runner cannot give its command a text that long. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. Whoever sent the job reads one sentence, such as `w1 went quiet, so Dalan gave the job to w2.`
+
+A runner that comes back after that stops its command, says `Dalan took this job back`, keeps the folder if anything in it did not arrive, and waits for the next job. Nothing that it does late changes the job.
+
 ## When the folder stays
 
 **A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** The one exception is a job that you cancelled. In every other case (a finished job, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
@@ -66,7 +72,7 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - **`--quiet`** keeps the command's output off the terminal.
 - **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.
-- **A runner that was killed** stops what its command left running when you start it again, then puts that job back. If it cannot prove that the command has stopped, it says so and takes no job.
+- **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job.
 
 ## Not covered
 

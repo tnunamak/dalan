@@ -6,7 +6,9 @@ When the worker that has a job disappears, Dalan can give the job to another wor
 
 ### Changes
 
-- **A job no longer waits for a worker that is gone.** A job that names no worker can pass to another worker you allowed for its repository: after 30 minutes without a sign of work, when its worker says it cannot do it, or after it handed the job back 5 times. It stays at most 3 workers' turns, and never goes to a worker that may publish or push more than the first. `"carry_jobs": false` in `limits.json` turns this off; `"claim_silence_ms"` and `"handback_cap"` change the limits.
+- **A job no longer waits for a worker that is gone.** A job that names no worker can pass to another worker that you had allowed for its repository when you sent it: after 30 minutes without a sign of work (also after you stopped its runner, or its command ended at once with an error), when the worker says it cannot do it, or after it handed the job back 5 times. It stays at most 3 workers' turns, and never goes to a worker that may publish or push more than the first. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. `"carry_jobs": false` in `limits.json` turns this off; `"claim_silence_ms"` and `"handback_cap"` change the limits.
+- **You read one sentence about it,** such as `w1 went quiet, so Dalan gave the job to w2.`, with the job's status and with its result.
+- **`dalan worker run` stops its command for a job that passed on,** keeps the folder if anything in it did not arrive, and takes the next job.
 - **You can leave the worker name out when several workers are set up.** Dalan picks one that you allowed for the repository. Name a worker when the job must stay with it.
 - **A refusal for safety ends the job.** Dalan offers it to no other worker. You get the worker's reason at once, and no command for sending the job elsewhere. A refusal that arrives after the job passed on counts too.
 - **An ending with no clear reason also stops the job,** and you read the worker's own words.

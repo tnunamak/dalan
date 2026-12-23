@@ -9,6 +9,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
 import { beginPairing } from './demo-worker.mjs';
+import { formatGetSummary } from './get-summary.mjs';
 import { defaultPath } from './paths.mjs';
 import { reservedPort } from './test-support/port.mjs';
 import { stopChild } from './test-support/process.mjs';
@@ -496,4 +497,83 @@ test('beside `dalan try --local`, an answer of n leaves the runner with no acces
   assert.equal(await both.exited, 1);
   assert.match(both.runErr(), /^dalan: Nobody approved the sign-in in time, so this program has no access to your jobs\..*\n$/);
   assert.equal(fs.existsSync(both.signIn), false);
+});
+
+// Two real runners and the real bridge. Only the bridge's clock is the test's: it moves past the 30 minutes without a sign
+// of work, which a test cannot wait out.
+async function twoRunners(t) {
+  const ahead = path.join(scratchDir('wr-clock-'), 'ms');
+  const clock = `import fs from 'node:fs';globalThis[Symbol.for('dalan.fixture.clock')]=()=>Number(process.hrtime.bigint()/1000000n)+(fs.existsSync(${JSON.stringify(ahead)})?Number(fs.readFileSync(${JSON.stringify(ahead)},'utf8')):0);`;
+  // A job that changes code passes only to a worker that has the repository tools too.
+  const w = await build({}, {}, { second: { workspaceAllowed: true }, server: [`--import=data:text/javascript,${encodeURIComponent(clock)}`] });
+  // Allowed before the job is sent: a later permission never widens where a job may go.
+  await w.cli('worker', 'allow', 'w2', 'ex/repo');
+  const first = runner(t, w);
+  await first.says(/Waiting for jobs/);
+  // Only w1 listens at the send, so Dalan picks it.
+  const id = await w.send(t, 'keep', undefined, { named: false });
+  const command = await pidOfCommand(w);
+  const other = scratchDir('wr-seen2-');
+  const second = runner(t, w, { worker: 'w2', env: { SEEN: other } });
+  await second.says(/Waiting for jobs/);
+  const [folder] = jobFolders(w);
+  return { w, id, first, second, command, folder: path.join(w.runnerFiles, 'jobs', folder, 'work'),
+    async silence() {
+      // A heartbeat that the runner sent before it stopped is taken in first, so that it is not stamped after the jump.
+      await w.job(id);
+      fs.writeFileSync(ahead, String(31 * 60_000));
+    },
+    async finishSecond() {
+      await pidOfCommand({ seen: other });
+      fs.writeFileSync(path.join(other, 'go'), '');
+      await second.says(/done: 1 file changed/);
+    } };
+}
+const lines = text => text.split('\n').filter(line => line.includes(PATCHED)).length;
+const SENTENCE = 'w1 went quiet, so Dalan gave the job to w2.';
+// The sender has the second worker's result and one sentence about the first, also where the short tool list reads it.
+async function oneResult(w, id, folder) {
+  const job = await w.job(id);
+  assert.equal(job.status, 'finished');
+  assert.equal(job.target_worker, 'w2');
+  assert.equal(job.moved_notice, SENTENCE);
+  assert.equal(JSON.parse(await w.cli('wait', id, '--timeout', '30', '--json')).moved_notice, SENTENCE);
+  assert.ok(formatGetSummary(job, { id, cli: 'dalan' }).split('\n').includes(SENTENCE), 'also in the short view that a person gets');
+  assert.equal(lines(await w.patch(id)), 1);
+  assert.equal(lines(fs.readFileSync(path.join(folder, 'README.md'), 'utf8')), 1, 'what the first worker did is still in its folder');
+  return job.report.receipt_id;
+}
+
+test('a job passes from a killed runner to another allowed worker, and the first one coming back changes nothing', async t => {
+  const two = await twoRunners(t), { w, id, first, folder } = two;
+  first.child.kill('SIGKILL');
+  await first.exited;
+  await two.silence();
+  await two.finishSecond();
+  const receipt = await oneResult(w, id, folder);
+
+  const back = runner(t, w);
+  await back.says(/Waiting for jobs/);
+  assert.throws(() => process.kill(two.command, 0), 'its command is stopped');
+  assert.match(back.out() + back.err(), /The work is kept in/);
+  assert.equal((await w.job(id)).report.receipt_id, receipt);
+  assert.equal(lines(fs.readFileSync(path.join(folder, 'README.md'), 'utf8')), 1);
+});
+
+test('a runner that was paused while its job passed on stops its command, keeps its folder and goes on', { skip: process.platform === 'win32' && 'a process is paused with a signal' }, async t => {
+  const two = await twoRunners(t), { w, id, first, folder } = two;
+  first.child.kill('SIGSTOP');
+  await two.silence();
+  await two.finishSecond();
+  const receipt = await oneResult(w, id, folder);
+  process.kill(two.command, 0); // its command still runs
+
+  first.child.kill('SIGCONT');
+  await first.says(/Dalan took this job back; the command is stopped/);
+  await first.says(/The work is kept in/);
+  assert.throws(() => process.kill(two.command, 0));
+  assert.equal((await w.job(id)).report.receipt_id, receipt);
+  assert.equal(lines(fs.readFileSync(path.join(folder, 'README.md'), 'utf8')), 1);
+  await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' });
+  await first.says(/done: answer sent/);
 });

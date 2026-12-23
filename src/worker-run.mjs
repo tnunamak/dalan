@@ -300,10 +300,17 @@ export async function runWorker(options, deps = {}) {
       const now = await call('get', { request_id: job.request_id });
       if (job.given && newNote(now.owner_notes, job.given)) job.unread = true;
       return now.status !== 'claimed' || now.cancellation_requested === true || now.holds_your_slot === false ? now.status : null;
-    } catch (error) { if (error.fatal) throw error; return null; }
+    } catch (error) {
+      if (error.fatal) throw error;
+      // A job that passed to another worker is no longer shown to this one. A read that fails once must stop nothing, so
+      // the claim is asked too: Dalan takes its note only from the worker that has the job.
+      if (!error.refused || !job.claim_id) return null;
+      return call('progress', { ...ids(job), note: 'The runner asks whether this job is still its own.' })
+        .then(() => null, refusal => { if (refusal.fatal) throw refusal; return refusal.refused ? 'gone' : null; });
+    }
   };
-  // The job is over in Dalan (cancelled by the sender, mostly), so there is nothing to hand back.
-  const over = (status, stoppedNow) => report(`${status === 'cancelled' ? 'cancelled by the sender' : 'Dalan ended this job'}; ${stoppedNow ? 'the command is stopped' : 'nothing is sent'}`);
+  // The job is no longer this runner's (cancelled by the sender, or given to another worker), so there is nothing to hand back.
+  const over = (status, stoppedNow) => report(`${status === 'cancelled' ? 'cancelled by the sender' : 'Dalan took this job back'}; ${stoppedNow ? 'the command is stopped' : 'nothing is sent'}`);
   // Said on the job before it is given back, so that its sender can find what stays on this computer.
   const tellSender = async (job, record) => {
     if (!record.folder || !record.start) return;
