@@ -1214,6 +1214,14 @@ try {
   assert.equal(sentences.structuredContent.request_certainty, 'declined');
   assert.match(sentences.structuredContent.requester_advice[0].fix, /omit the field.*Put free-text acceptance wishes in the brief/);
 
+  // The next two mistakes of the same kind of agent: an empty ID, and a word that is not a worker. Each refusal says what to send instead.
+  const offer = more => as(mineSession, 'dalan_work_offer', { repo: 'example/fixture', base: fixtureSha, ...more, assignment: { schema_version: 1, request_id: `req_${randomUUID()}`,
+    brief: 'Show how long the rehearsal took.', inputs: [], expected_output: 'A focused patch.', execution_scope: 'implementation', ...more.assignment } });
+  assert.match((await offer({ assignment: { request_id: '' } })).content[0].text, /must be a new ID that you choose: 8 to 128 letters/);
+  const guessed = (await offer({ worker: 'lowest-cost' })).structuredContent;
+  assert.equal(guessed.request_certainty, 'declined');
+  assert.ok(guessed.detail.includes(`configured workers: ${WORKER}`), guessed.detail);
+
   // Bad arguments and unknown ids are tool errors, not crashes or transport errors.
   const noId = await call('dalan_wait', {});
   assert.equal(noId.isError, true);
