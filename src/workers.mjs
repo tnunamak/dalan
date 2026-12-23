@@ -679,16 +679,18 @@ function writeWorkersWithBackup(file,raw) {
     syncAndRenameWorkerPolicy(temp,file);
   } finally { fs.rmSync(temp,{force:true}); }
 }
-// Add `name` with the entry `dalan service install --worker` writes (no repository is granted). Returns false
-// when the name already exists. The audit line has equal before/after grants and source 'worker-add'.
-export function addWorker(file,name) {
+// Add `name` with the entry `dalan service install --worker` writes (no repository is granted), and `settings` that narrow
+// it. Returns false when the name already exists. The audit line has equal before/after grants and source 'worker-add'.
+// `beforeWrite` runs once the entry is certain to be written: not for a name that is configured already, and not for a bad one.
+export function addWorker(file,name,settings={},beforeWrite=()=>{}) {
   if(!validWorkerName(name)) fail('invalid worker name');
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
     if(profile.workers.has(name)) return false;
-    raw.workers[name]={repos:[],...NEW_WORKER};
+    raw.workers[name]={repos:[],...NEW_WORKER,...settings};
     parseOwnerWorkers(raw);
+    beforeWrite();
     writeWorkersWithBackup(file,raw);
     const empty={mode:'exact',repos:[]};
     try { appendWorkerRepoAudit(auditFileOf(file),name,empty,empty,'worker-add',db); }
@@ -698,13 +700,16 @@ export function addWorker(file,name) {
 }
 // Remove `name`; its repository grants go with it, and the audit line records them as the `before` list so a later add of the
 // same name starts from none. Removal never waits for the worker's claimed jobs: the service fences them when told (v3 W6.1).
-export function removeWorker(file,name) {
+export function removeWorker(file,name,authDir) {
   if(!validWorkerName(name)) fail('invalid worker name');
+  const lenders=authDir?lenderNames(authDir):new Set();
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
     if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
-    if(profile.workers.size===1) fail('cannot remove the only worker; add another first');
+    // A lender's name is not a worker of the owner's (app-approval.mjs), so it does not count as another one.
+    const own=[...profile.workers.keys()].filter(other=>!lenders.has(other));
+    if(profile.workers.size===1||own.length===1&&own[0]===name) fail('cannot remove the only worker; add another first');
     const before={mode:'exact',repos:profile.repoPolicy(name).repos};
     delete raw.workers[name];
     parseOwnerWorkers(raw);
@@ -887,10 +892,35 @@ export function readWorkerRepoHistory(file,{workersFile=path.join(path.dirname(f
   } finally {if(fd!==undefined)fs.closeSync(fd);}
 }
 // Profile mode needs a named target. A one-worker profile defaults to that worker; otherwise the caller must choose.
+// The names that clicks in an app made for lenders (app-approval.mjs), from the sign-in database in `authDir`. Empty in a home
+// that never had a line to an app.
+export function lenderNames(authDir) {
+  let db;
+  try {
+    db=new DatabaseSync(path.join(authDir,'as.sqlite'),{readOnly:true});
+    return new Set(db.prepare('SELECT worker FROM app_workers').all().map(row=>row.worker));
+  } catch { return new Set(); }
+  finally { try { db?.close(); } catch {} }
+}
+// The owner makes a worker of their own under a name that a click once used: it is no lender's from then on, and no approval of
+// it is accepted any more (app-approval.mjs). This only takes away; nothing here can let anyone in. Call it before the entry is
+// written: a failure in between then leaves the name with nobody, and the owner repeats the command.
+export function forgetLenderName(authDir,name) {
+  const file=path.join(authDir,'as.sqlite');
+  if(!fs.existsSync(file)) return;
+  const db=new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_workers'").get())
+      db.prepare('DELETE FROM app_workers WHERE worker=?').run(name);
+  } finally { db.close(); }
+}
+// The workers a job that names none can go to: not one made for a lender (`lenders` of the profile).
+export const ownWorkers=profile=>[...profile.workers.keys()].filter(name=>!profile.lenders?.has(name));
 export function submitTarget(profile,requested,command='submit') {
   if(requested!==undefined) return assertTarget(profile,requested);
   if(profile.legacy===true) return undefined;
-  const names=[...profile.workers.keys()];
+  const names=ownWorkers(profile);
   if(names.length===1) return names[0];
   throw new Error(`${command} needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
 }

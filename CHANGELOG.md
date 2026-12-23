@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+An app that comes with Dalan can let a person you know take jobs from this computer after one click, without a code or a terminal.
+
+### Changes
+
+- **One click in the app lets a known person's computer in.** It then signs in with its own key, takes only the jobs meant for it, and has no repository until one is allowed. Only a click in the app that started Dalan can approve: no command, agent tool or web address can.
+- **The app can end this at any time.** The person's computer is refused at its next step, also during a job, and jobs waiting for it are given to nobody else.
+- **Nothing changes for a Dalan that you start yourself.** The feature is off unless an app starts Dalan with it. For people who build such an app: [Approvals from an app that ships Dalan](docs/app-approval.md).
+
 ## 0.9.112
 
 **Update if you use `dalan worker run` of 0.9.111 with OpenCode 1.** There the agent worked in the folder where you had started the command, not in the job's own folder. It could change or delete your files in it, and the job said that nothing was changed. Update, start the command again, and look at that folder: in a Git repository, `git status` and `git diff` show what changed. OpenCode 2 and Claude Code were not affected in our runs, and neither were older versions of Dalan, which do not have the command.

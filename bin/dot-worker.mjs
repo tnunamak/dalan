@@ -79,7 +79,7 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, lenderNames, forgetLenderName, ownWorkers, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -171,13 +171,14 @@ function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
 
 // Add or remove a worker name in workers.json. A running service reads the names once at start, so the reply names the one
 // restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
-async function workerAddRemove({action,name,file,root,request,operator}) {
+async function workerAddRemove({action,name,file,root,authDir,request,operator}) {
   const dbFile=path.join(root,'bridge.db');
   let revoked=false,fenced=[],held=[],fenceStatus='unconfirmed';
   if(action==='add') {
     const db=openBridgeDatabaseIfPresent(dbFile);
     try {
-      if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      // The name is the owner's from here, also if a click once made it.
+      if(!addWorker(file,name,{},()=>forgetLenderName(authDir,name))) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
       if(db) {
         db.exec('PRAGMA busy_timeout=5000');
         if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
@@ -185,7 +186,7 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
     } finally { db?.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
-    removeWorker(file,name);
+    removeWorker(file,name,authDir);
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
     try {
@@ -990,7 +991,7 @@ async function main() {
       }
       if(action==='add'||action==='remove') {
         if(!name||repo!==undefined||extra.length) throw new Error(`usage: dalan worker ${action} NAME [--json]`);
-        const {text,...summary}=await workerAddRemove({action,name,file,root,request,operator});
+        const {text,...summary}=await workerAddRemove({action,name,file,root,authDir:defaultPath(home,'.config/dot-bridge'),request,operator});
         if(json) result=summary; else { result=text; plainOutput=true; }
         break;
       }
@@ -1269,6 +1270,7 @@ async function main() {
       }
       if(localWorkers) {
         const policy=loadOwnerWorkers(localWorkers);
+        policy.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
         // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
         const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
         const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;
@@ -2115,6 +2117,7 @@ async function main() {
       assertBridgeDatabaseOpen(path.join(root,'bridge.db'),{allowPristine:true});
       result=initAsFiles(config,{publicUrl,loopback:readEnv('DALAN_LOOPBACK')==='1',allowHttp:fixtureOAuthHttpAllowed()});
       provisionEmptyBridgeDatabase(path.join(root,'bridge.db'));
+      if(profiled&&!legacy) forgetLenderName(config,name); // a worker file that was lost: a click may have made this name once
       if(profiled&&!legacy) result={...result,workers_profile:{file:writeGenericProfile(workersFile,name,{workspaceAllowed:args.includes('--enable-workspace')}),worker:name,default_execution:'none'}};
       else if(profiled) { writeLegacyMarker(config); result={...result,workers_profile:null,legacy_profile:path.join(config,'legacy-profile')}; console.error('dalan: --legacy wrote no workers.json; it wrote a legacy-profile marker so the server starts in legacy mode. Legacy mode (implicit default worker, t3 capability, host execution) is for older single-worker hosts; new hosts should use --worker NAME.'); }
       break;
@@ -2175,7 +2178,11 @@ async function main() {
         if(args.includes('--worker')&&(!option('--worker')||option('--worker').startsWith('--'))) throw new Error('--worker requires a name');
         const lines=[];
         const workersFile=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
-        const outcome=await runAuthCheck({home,workers:fs.existsSync(workersFile)?[...loadOwnerWorkers(workersFile).workers.keys()]:[],worker:option('--worker')??undefined,request,operator,say:line=>lines.push(line)});
+        const profile=fs.existsSync(workersFile)?loadOwnerWorkers(workersFile):null;
+        if(profile) profile.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
+        // Without --worker the check takes the owner's own worker: a lender's name (app-approval.mjs) is not one to choose.
+        const names=!profile?[]:option('--worker')?[...profile.workers.keys()]:ownWorkers(profile);
+        const outcome=await runAuthCheck({home,workers:names,worker:option('--worker')??undefined,request,operator,say:line=>lines.push(line)});
         if(!outcome.ok) process.exitCode=outcome.partial?2:1;
         result=json?{ok:outcome.ok,results:outcome.results}:lines.join('\n');plainOutput=!json;
         break;
