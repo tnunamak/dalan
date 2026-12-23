@@ -21,7 +21,7 @@ import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from '
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { OLDER_UNREAD_CONTINUATION } from './inbox.mjs';
-import { encodeRequesterResult, isOwnerWorkReply } from './owner-report-return.mjs';
+import { encodeRequesterResult, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
@@ -392,7 +392,7 @@ export function cliError(run, label, requestId) {
   return { isError: true, value:requesterTransportFields(context) };
 }
 
-function capped(value,allowOwnerExact=false,ownerHistory=false) {
+function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=false) {
   const rowHistory=ownerHistory&&allowOwnerExact&&Array.isArray(value?.work);
   const ownerExact=allowOwnerExact&&(value?.owner_report_exact===true||
     rowHistory&&value.work.some(row=>row?.owner_report_exact===true));
@@ -400,23 +400,27 @@ function capped(value,allowOwnerExact=false,ownerHistory=false) {
     ? JSON.stringify({...redactOutput({...value,work:[]}),work:value.work.map(row=>JSON.parse(encodeRequesterResult(row,true)))})
     : encodeRequesterResult(value,ownerExact);
   const cap=ownerExact?OWNER_REPORT_ARTIFACT_LIMIT:RESULT_CAP_BYTES;
-  if (Buffer.byteLength(text) <= cap) return { text, structured: JSON.parse(text) };
+  // The notice is part of the text a reader sees, so it counts toward the cap; structuredContent is unchanged.
+  const prefix=reportNotice?`${REPORT_NOTICE_LINE}\n`:'';
+  if (Buffer.byteLength(prefix+text) <= cap) return { text: prefix+text, structured: JSON.parse(text) };
   if(ownerExact) {
     const hint={error:'Owner report exceeds the MCP frame limit. Use the verified owner CLI or the sealed owner report artifact.'};
     return {text:JSON.stringify(hint),structured:hint};
   }
-  const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
+  const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES-Buffer.byteLength(prefix)).toString('utf8').replace(/�$/, '');
   // The note is part of the frame the client sees, so it is redacted too.
-  return { text: `${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
+  return { text: `${prefix}${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
 }
 
 // The one exit for tool results: every message and value is redacted, success or error.
-const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false }) => {
+// A report from a worker follows in this value (nested, or flat as dalan_wait returns it).
+const hasReportText = value => isRecord(value) && (value.report!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null);
+const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
   if (isError && typeof value?.code === 'string')
     value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
-  const { text, structured } = capped(value,allowOwnerExact,ownerHistory);
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&hasReportText(value));
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
@@ -740,9 +744,9 @@ const handlers = {
       return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:'The wait reply did not identify the requested job. Recover the original job.'}});
     // The wait schema has a flat report. A nested report is not an owner-wait reply, even with a matching outer ID.
     if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
-    return asResult({value,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
+    return asResult({value,reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
-  async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
+  async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true,reportNotice:true}); },
   // The plain verb reads with the same owner authority as dalan_result: this home's saved receipt for the job, through
   // the CLI. `get` lists the artifact and indexes it for `artifact`; the bytes must match the listed size and sha256.
   async dalan_artifact(args) {

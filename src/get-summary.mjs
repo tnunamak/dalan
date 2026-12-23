@@ -2,6 +2,7 @@ import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { formatUseStates } from './owner-use.mjs';
 import { verificationLines, verificationSummary } from './forge-verification.mjs';
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
+import { REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -32,6 +33,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   }
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
+  if (report?.summary || report?.result) lines.push(REPORT_NOTICE_LINE);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);
   if (report?.result) lines.push('', report.result);
   if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
