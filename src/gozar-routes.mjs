@@ -220,12 +220,13 @@ function routeEnding(route, type, origin) {
   return null;
 }
 
-export async function waitForPublication({ gozar, home, handle, origin, signal, timeoutMs }) {
+export async function waitForPublication({ gozar, home, handle, origin, signal, timeoutMs, onRoute = () => {} }) {
   const deadline = AbortSignal.timeout(timeoutMs);
   const watchSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   let latest;
   for await (const { route, type } of gozar.watchRoutes({ home, handle, signal: watchSignal })) {
     latest = route;
+    onRoute(route);
     if (routeEnding(route, type, origin) || route.state === 'uncertain' || route.consentChange) break;
     if (isPublished(route) && route.published === origin) return route;
   }
@@ -342,11 +343,12 @@ export function monitorRoute({ gozar, home, view, candidate, remove = true }) {
   const exited = new Promise(resolve => { resolveEnded = resolve; });
   const end = why => { if (reason === null) reason = why; resolveEnded(reason); };
   let watcher;
-  const watchPublished = (onProof = () => {}) => watcher ??= (async () => {
+  const watchPublished = (onProof = () => {}, onRoute = () => {}) => watcher ??= (async () => {
     let published;
     try {
       for await (const { route, type } of gozar.watchRoutes({ home, handle, signal: watch.signal })) {
         if (watch.signal.aborted) return;
+        onRoute(route);
         const ending = routeEnding(route, type, origin);
         if (ending) { end(ending); return; }
         const next = isPublished(route);

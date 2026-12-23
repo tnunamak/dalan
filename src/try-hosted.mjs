@@ -21,6 +21,7 @@ import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
+import { routeCheckLog } from './try-route-log.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HOSTED_WORKER = 'hosted';
@@ -150,7 +151,25 @@ export async function closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ow
 // command makes one, so a folder is named only when the user chose one and the next run must not reuse it.
 export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable, chosen }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`}${stable || chosen ? ` --home ${shellQuote(stable ? home : freshHome)}` : ''}`;
 
-export async function runHosted({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }) {
+// A public link the relay or the network did not confirm gets one more try, with a new link. The first try has closed its
+// route and nothing of it was handed out. Both sentences are for the person at the terminal.
+export const RETRY_NOTICE = 'The public relay or the network did not confirm the link, so Dalan closed it and is trying once more with a new link.';
+export const relayFailure = (cli, seen) => `The public relay or the network did not confirm the link${seen ? ` (${seen})` : ''}, so no link was handed out; start the trial again later, or run \`${cli} try --local\``;
+
+export async function runHosted(args) {
+  const attempt = { number: 1, approved: null, lines: [], retry: false };
+  try { return await runHostedAttempt(args, attempt); }
+  catch (error) {
+    if (!attempt.retry || args.signal?.aborted) throw error;
+    args.out.write(`${RETRY_NOTICE}\n`);
+    args.errorContext.started = false;
+    attempt.number = 2;
+    return await runHostedAttempt(args, attempt);
+  }
+}
+
+async function runHostedAttempt({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }, attempt) {
+  attempt.retry = false;
   const { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
@@ -178,6 +197,10 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   const freshRestartHome = path.join(realHome, '.local/share', `dalan-hosted-${randomBytes(3).toString('hex')}`);
   const retry = (keepReference = false) => commandLine(restartCommand({ cli, home, freshHome: freshRestartHome, shellQuote, route: options.route, stable: stableAddress || keepReference, chosen: Boolean(options.home ?? env.DALAN_HOME) }));
   errorContext.freshTrialCommand = retry().trim();
+  // A second try needs an empty identity, so it is offered only where this run makes all of it and may remove it again.
+  const made = [configDir, path.dirname(adminSocketPath(defaultPath(home, '.local/share/dot-bridge'))), defaultPath(home, '.local/share/dot-bridge')]
+    .filter(dir => dir.startsWith(`${home}${path.sep}`));
+  const emptyIdentity = made.every(dir => !fs.existsSync(dir));
 
   // A bridge or ssh that an earlier trial left behind (its process was killed without cleanup) is ended first; only a recorded, matching process is touched.
   const registry = childRegistry(env);
@@ -245,7 +268,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   };
 
   const startServer = () => {
-    const log = fs.openSync(logFile, 'w', 0o600); fs.fchmodSync(log, 0o600); fs.closeSync(log);
+    const log = fs.openSync(logFile, 'w', 0o600); fs.fchmodSync(log, 0o600); fs.writeSync(log, attempt.lines.join('')); fs.closeSync(log);
     exited = false;
     server = (deps.spawnServer ?? spawn)(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(bindPort), DALAN_TRIAL_WORKER: HOSTED_WORKER }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
     const forgetServer = registerChild({ registry, child: server });
@@ -288,6 +311,13 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   };
   let identityWatcher = null;
   let trialEndsAt = null;
+  // What the route check saw goes to the private server log. Lines from before the bridge starts are kept for it.
+  const checks = routeCheckLog({ fetchImpl: deps.fetchImpl ?? fetch, lookup: deps.lookup, intervalMs: deps.probeMs, write: line => {
+    attempt.lines.push(line);
+    if (server) fs.appendFileSync(logFile, line);
+  } });
+  let relayFault = false;
+  const fromRelay = error => { relayFault = true; return error; };
   let releaseHome;
   try { releaseHome = acquireHomeLock(home); } catch (error) { lines.close(); throw error; }
   try {
@@ -335,10 +365,15 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         lines.once('line', onLine); lines.once('close', onClose); signal?.addEventListener('abort', onClose, { once: true });
       });
     };
+    // A second try does not ask again about a route and terms that read exactly as the ones already approved.
     const consent = async candidate => {
+      const terms = [...describeCandidate(candidate), ...describeDisclosure(candidate)].join('\n');
+      if (attempt.approved === terms) { say('Using the route and terms you approved above.'); return true; }
       say(describeCandidate(candidate).join('\n'));
       say(describeDisclosure(candidate).join('\n'));
-      return /^y(es)?$/i.test(String(await askRoute('Use this route? [y/N]') ?? '').trim());
+      const yes = /^y(es)?$/i.test(String(await askRoute('Use this route? [y/N]') ?? '').trim());
+      if (yes) attempt.approved = terms;
+      return yes;
     };
     const setup = candidate => runRouteSetup({ gozar, candidate, home: routeHome, env, say, ask: askRoute,
       ...(terminal.terminal && {
@@ -362,6 +397,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     }
     catch (error) {
       if (error && typeof error === 'object' && !signal?.aborted) {
+        if (error.code === 'verification_failed') { fromRelay(error); checks.note(`gozar refused the new route: ${safeDiagnostic(error.message, 240)}`); }
         if (error.tryKind !== 'consent') {
           const known = explainRouteError(error);
           if (known.code && !(error instanceof RouteError && error.tryKind)) error.message = `${known.line}${known.fix ? `\nNext: ${known.fix}` : ''}`;
@@ -403,10 +439,13 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     const mcpUrl = `${origin}/${secret}/mcp`;
     const shownResource = `${origin}/<secret>/mcp`;
     const urlFile = path.join(home, 'resource-url');
-    try { await waitForPublication({ gozar, home: routeHome, handle: route.handle, origin, signal, timeoutMs: deps.readyMs ?? PUBLIC_READY_MS }); }
+    checks.watch(origin);
+    try { await waitForPublication({ gozar, home: routeHome, handle: route.handle, origin, signal, timeoutMs: deps.readyMs ?? PUBLIC_READY_MS, onRoute: checks.route }); }
     catch (error) {
+      if (!signal?.aborted) fromRelay(error);
       const { fix } = explainRouteError(error);
-      if (fix) say(`Next: ${fix}`);
+      // A temporary link gets a second try or a final sentence; a hint to check this address by hand would only mislead.
+      if (fix && stableAddress) say(`Next: ${fix}`);
       throw error;
     }
     let sdkPublished = false, handoffEnabled = false;
@@ -422,11 +461,15 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         publication = Promise.withResolvers();
         if (handoffEnabled) say('Gozar withdrew route proof. Waiting for verification of the same address.');
       }
-    });
+    }, checks.route);
     // A local handoff failure the route watcher already recorded is the cause; a readiness failure it raced with is a symptom.
     const ready = await verifyPublicReady({ origin, secret, fetchImpl: deps.fetchImpl ?? fetch, clock, timeoutMs: deps.readyMs ?? PUBLIC_READY_MS, say, signal })
       .catch(error => { if (!stopRequested()) checkHandoff(); throw error; });
-    if (!ready.ready) { if (!stopRequested()) checkHandoff(); const error = new Error(`The public route is not ready (${ready.last}); the trial is stopping.`); error.tryKind = 'route'; throw error; }
+    checks.note(ready.ready ? 'dalan check of the public address passed' : `dalan check of the public address failed: ${ready.last}`);
+    if (!ready.ready) { if (!stopRequested()) checkHandoff(); const error = new Error(`The public route is not ready (${ready.last}); the trial is stopping.`); error.tryKind = 'route';
+      // An owner page that answers in public is Dalan's own fault and is reported as it is.
+      if (ready.last.endsWith('answers on the public address')) throw error;
+      error.seen = ready.last; throw fromRelay(error); }
     say("Public HTTPS, OAuth discovery and the authorization server's metadata verified.");
 
     if (!durable) {
@@ -438,11 +481,11 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       const watcherReady = await identityWatcher.ready;
       if (!watcherReady) markRouteLost('identity_changed');
       checkHandoff();
-      if (routeDied) throw Object.assign(new Error('The temporary demo link changed or stopped responding during startup; the trial is stopping.'), { tryKind: 'route_lost' });
+      if (routeDied) throw fromRelay(Object.assign(new Error('The temporary demo link changed or stopped responding during startup; the trial is stopping.'), { tryKind: 'route_lost' }));
     }
 
     checkHandoff();
-    if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
+    if (routeDied) throw fromRelay(Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' }));
     await dalan(['connect', 'stop']); // a window left from an earlier run cannot be extended
     await openSignIn({ dalan, worker: HOSTED_WORKER, say, clock });
     const requestId = `req_${randomUUID()}`;
@@ -469,8 +512,12 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     }
     if (stopRequested()) throw earlyStop;
     checkHandoff();
-    if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
-    if (!sdkPublished || trialOver()) throw Object.assign(new Error('Gozar did not verify the same public address before the handoff deadline.'), { tryKind: 'route' });
+    if (routeDied) throw fromRelay(Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' }));
+    if (!sdkPublished || trialOver()) {
+      checks.note('gozar did not confirm the same public address before the handoff deadline');
+      throw fromRelay(Object.assign(new Error('Gozar did not verify the same public address before the handoff deadline.'), { tryKind: 'route' }));
+    }
+    checks.stop();
     handoffEnabled = true;
     writeHandoff();
     if (trialEndsAt !== null) say(`This trial has a local shutdown limit of ${timeLeft(trialEndsAt - clock.now())}; the temporary link can stop earlier or without warning. Run \`dalan setup\` to choose a stable route. Setup does not install a background service.`);
@@ -583,6 +630,9 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     }
 
   } finally {
+    checks.stop();
+    // A route that was refused before the bridge started has no server log yet.
+    if (!server && attempt.lines.length) { try { fs.writeFileSync(logFile, attempt.lines.join(''), { mode: 0o600 }); } catch { /* the failure itself is reported */ } }
 
     const cleanup = async (step, run) => {
       try { await run(); }
@@ -645,6 +695,16 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     }
   }
   if (trialFailed) {
+    // A failure of the relay or network before any link was shown. A second try needs everything of the first confirmed gone.
+    if (relayFault && !handoffAnnounced) {
+      const gone = !cleanupError && !revocationUnconfirmed && (routeStopped ? routeStopped.removed : !dispatchedHere);
+      if (attempt.number === 1 && gone && !stableAddress && emptyIdentity && !signal?.aborted) {
+        for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+        attempt.retry = true;
+      } else if (!signal?.aborted) {
+        trialError = Object.assign(new Error(relayFailure(cli, trialError.seen), { cause: trialError }), { tryKind: trialError.tryKind });
+      }
+    }
     // Cleanup that threw, or a started route whose removal was not confirmed, is reported with the trial failure as its
     // cause. A route that never started keeps the trial's own error.
     if (cleanupError || (route && !cleaned)) {
