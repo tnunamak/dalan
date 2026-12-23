@@ -901,6 +901,23 @@ test('a job stays where it is while a host check of the quiet run is not proved 
   assert.deepEqual([f.job('job_checking').target_worker,f.job('job_checking').status],['muse','queued']);
 });
 
+test('a quiet worker whose check runs on this computer keeps the job, and gets one more quiet period when the check ends',t=>{
+  const f=bridge(t);
+  f.submit('job_waiting'); const c=f.claim('lark','job_waiting');
+  const started=start, stop=JSON.stringify({admitted_at:new Date(started).toISOString(),supervised_started_ms:started,timeout_ms:1_800_000});
+  f.store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES('check-1','job_waiting',?,'default',?,'running',?,?)")
+    .run(c.claim_id,'0'.repeat(64),new Date(started).toISOString(),stop);
+  f.quiet(silence*2);
+  assert.deepEqual([f.job('job_waiting').target_worker,f.job('job_waiting').status],['lark','claimed'],'the check is within its time limit');
+  // A check that ran counts as work by its claim, recorded with its result.
+  assert.equal(f.store.recordSuccessfulClaimWork('job_waiting',c.claim_id,subject,'lark',conn.lark),true);
+  f.store.db.prepare("UPDATE check_jobs SET status='completed',stop_verified=1").run();
+  f.quiet(silence-1000);
+  assert.equal(f.job('job_waiting').target_worker,'lark','the worker has time to read the result');
+  f.quiet(2000);
+  assert.deepEqual([f.job('job_waiting').target_worker,f.job('job_waiting').status],['muse','queued']);
+});
+
 test('a job that can never move is not described as one no other worker can take',t=>{
   const f=bridge(t,{limits:{handbackCap:2}});
   f.submit('job_mine',{named:true,minutes:5});
