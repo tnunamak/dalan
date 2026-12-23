@@ -76,7 +76,9 @@ The other agent starts from what is on GitHub, so push first. Started as in step
 | Agent | Command |
 |---|---|
 | Claude Code | `claude -p --permission-mode acceptEdits` |
-| opencode | `opencode run --auto`; with opencode 2, `opencode run --standalone --auto` |
+| opencode 2 | `opencode run --standalone --auto` |
+
+**Do not use opencode 1 here yet.** With Dalan 0.9.111 it works in the folder where you started it, not in the job's own folder, and can change your files there. `opencode --version` shows which one you have.
 
 The agent uses its own account and limits. opencode's free models have a daily limit. If the agent stops at once with an error, such as a used-up limit, Dalan puts the job back, stops and shows you the error.
 
