@@ -160,7 +160,9 @@ test('a change job that a worker without repository tools cannot take passes to 
   await first.says(/(blocked: repository tools are off[\s\S]*){2}/);
   const kept = await w.job(named);
   assert.deepEqual([kept.status, kept.target_worker, kept.moved_notice], ['finished', 'w1', undefined]);
-  assert.match(kept.report.summary, /Turn them on: dalan service workspace on$/);
+  assert.match(kept.report.summary, /^reason: tests_not_runnable, repository tools are off for "w1".*Turn them on: dalan service workspace on$/s);
+  // Nothing ran, so the sender is not sent to look for a fault in the runner.
+  assert.doesNotMatch(JSON.stringify(kept), /adapter_error|worker adapter/);
 });
 
 test('on a legacy profile the runner does not ask for a setting of the worker', async t => {

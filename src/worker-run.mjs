@@ -413,9 +413,9 @@ export async function runWorker(options, deps = {}) {
         start = await prepareFolder(assignment, folder, commandEnv(yours, secrets()));
       }
       catch (error) {
-        cause = blocked(error.blocked ?? 'needs_decision', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`);
-        // Nothing ran and nobody decided anything: this worker cannot do the job, and another allowed one may.
-        if (refusedForTools) Object.assign(cause, blocked('other', error.message), { failure_type: 'adapter_error' });
+        // With the tools off nothing ran and nobody decided anything, so the code says that this worker cannot do the
+        // job: another allowed one may. It names no failure of the runner, which the sender would be told to look into.
+        cause = blocked(refusedForTools ? 'tests_not_runnable' : error.blocked ?? 'needs_decision', error.blocked || refusedForTools ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`);
       }
       if (stop.aborted) { await stopping(); return; }
       const stdout = capture(), stderr = capture(), began = Date.now();
