@@ -8,7 +8,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { COMMANDS } from '../src/cli-help.mjs';
-import { formatStatusSummary } from '../src/status-summary.mjs';
+import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.mjs';
 import { tryCommand } from '../src/try-command.mjs';
 import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';
 
@@ -152,6 +152,41 @@ const sampleStatus = {
   by_worker: { local: { counts: [{ status: 'finished', count: 2 }, { status: 'queued', count: 1 }], active_claims: 0, subscriptions_active: 0, last_call_at: null } },
 };
 
+test('the status screen says whether Dalan works, what waits and what to do', () => {
+  const now = Date.parse('2026-11-07T00:00:00Z'), ago = minutes => new Date(now - minutes * 60_000).toISOString();
+  const worker = (last, counts = {}) => ({ last_call_at: last, counts: Object.entries(counts).map(([status, count]) => ({ status, count })) });
+  const screen = (status, options = {}) => formatStatusScreen(status, { home: '/h', url: 'http://127.0.0.1:8789', now, ...options });
+  const first = (status, options) => screen(status, options).split('\n')[0];
+  const doNow = (status, options) => /^Do now: (.*)$/m.exec(screen(status, options))[1];
+  const idle = { by_worker: { assistant: worker(ago(300), { finished: 4 }) } };
+  // A hosted worker comes only when asked, so a long silence with nothing queued is not a fault.
+  assert.equal(first(idle), 'Dalan is working.');
+  assert.match(screen(idle), /^Address: http:\/\/127\.0\.0\.1:8789 \(this computer only\)$/m);
+  assert.match(screen(idle), /^  assistant  last seen 5 h ago · 0 waiting · 0 in progress · 4 finished$/m);
+  assert.match(screen(idle), /^Waiting for you: nothing$/m);
+  assert.doesNotMatch(screen(idle, { url: 'https://bridge.example.test' }), /this computer only/);
+
+  assert.match(first({ by_worker: {} }), /has no worker yet/);
+  assert.match(first({ by_worker: { assistant: worker(null) } }), /no worker has connected yet/);
+  assert.match(doNow({ by_worker: { assistant: worker(null) } }), /^connect one: dalan connect start --worker assistant /);
+  assert.match(first({ ...idle, paused: true, pause_reason: 'moving house' }), /paused, so no job is handed out \(moving house\)/);
+  assert.equal(doNow({ ...idle, paused: true }), 'dalan resume');
+  assert.equal(doNow({ ...idle, recovery_point: { code: 'recovery_point_unverified', message: 'held' } }), 'dalan backup');
+  assert.equal(first({ ...idle, recovery_point: { code: 'recovery_point_unverified', enforced: false } }), 'Dalan is working.');
+
+  const queued = { by_worker: { assistant: worker(ago(300), { queued: 2 }) } };
+  assert.equal(first({ ...queued, oldest_queue_age_ms: 60_000 }), 'Dalan is working.', 'a job that was just sent is not late');
+  assert.equal(first({ ...queued, oldest_queue_age_ms: 20 * 60_000 }), 'Dalan is running, but 2 jobs wait for assistant, which has not come for work.');
+  assert.match(doNow({ ...queued, oldest_queue_age_ms: 20 * 60_000 }), /dalan worker prompt assistant/);
+  assert.equal(first({ by_worker: { assistant: worker(ago(1), { queued: 2, claimed: 1 }) }, oldest_queue_age_ms: 20 * 60_000 }), 'Dalan is working.', 'a busy worker is not late');
+
+  const waiting = { ...idle, held_wakes: 1, owner_attention: { unseen: { total: 3, counts: { open_questions: 1, held: 2, blocked_results: 9 } } },
+    unconsumed_results: { 'owner-digest': { count: 2 }, 'unnamed-legacy': { count: 500 } } };
+  assert.match(screen(waiting), /^Waiting for you: 1 question from a worker, 2 jobs on hold, 2 finished results nobody has read, 1 message held because the asking thread stopped$/m);
+  assert.match(doNow(waiting), /dalan inbox --all$/);
+  assert.match(screen(idle, { trial: true }), /^In this shell, select this bridge home: export DALAN_HOME='\/h'$/m);
+});
+
 test('the status summary names the bridge, each worker and one next step', () => {
   const text = formatStatusSummary(sampleStatus, { home: '/h/trial', url: 'http://127.0.0.1:8799', trial: true, now: Date.parse('2026-11-07T00:00:00Z') });
   const lines = text.split('\n');
@@ -194,18 +229,21 @@ test('plain status prints the summary; --json keeps the full status document', a
   fs.writeFileSync(path.join(home, '.dalan-trial'), '');
   const bridge = await standIn(home, () => [500, {}]);
   try {
-    const plain = await run(['status'], fresh('status-real'), { DALAN_HOME: home });
+    const plain = await run(['status', '--all'], fresh('status-real'), { DALAN_HOME: home });
     assert.equal(plain.code, 0, plain.stderr);
     assert.match(plain.stdout, new RegExp(`^Bridge: running \\(trial home ${home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)$`, 'm'));
     assert.match(plain.stdout, /^Worker local: no calls yet · 1 queued/m);
     assert.match(plain.stdout, new RegExp(`^Next: .*; list your jobs: ${escape(byPath)} inbox --all$`, 'm'));
     assert.match(plain.stdout, new RegExp(`^Full detail: ${escape(byPath)} status --json$`, 'm'));
     assert.doesNotMatch(plain.stdout, /^\{/);
-    const npx = await run(['status'], fresh('status-real'), { DALAN_HOME: home, ...underNpx });
+    const npx = await run(['status', '--all'], fresh('status-real'), { DALAN_HOME: home, ...underNpx });
     assert.match(npx.stdout, /^Next: .*; list your jobs: npx @tnunamak\/dalan inbox --all$/m);
     assert.match(npx.stdout, /^Full detail: npx @tnunamak\/dalan status --json$/m);
-    const installed = await run(['status'], fresh('status-real'), { DALAN_HOME: home, ...onPath });
+    const installed = await run(['status', '--all'], fresh('status-real'), { DALAN_HOME: home, ...onPath });
     assert.match(installed.stdout, /^Next: .*; list your jobs: dalan inbox --all$/m);
+    const screen = await run(['status'], fresh('status-real'), { DALAN_HOME: home, ...onPath });
+    assert.match(screen.stdout, /^Dalan is running, but no worker has connected yet\.$/m);
+    assert.ok(screen.stdout.trimEnd().split('\n').length <= 12, screen.stdout);
     const json = await run(['status', '--json'], fresh('status-real'), { DALAN_HOME: home });
     assert.equal(json.code, 0, json.stderr);
     const { wake, caller_routes: callerRoutes, ...statusDoc } = JSON.parse(json.stdout);

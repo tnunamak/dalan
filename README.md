@@ -97,16 +97,31 @@ If you tried the trial first, [save any reports you want to keep](docs/service-s
 unset DALAN_HOME
 ```
 
-On Linux, including WSL, the service requires a running systemd user manager. If that is not available, use the [foreground trial](#verify-the-install-with-a-local-first-job) instead. See [service prerequisites](docs/service-setup.md#owner-setup).
+On Linux, including WSL, the service requires a running systemd user manager. If that is not available, use the [foreground trial](#2-try-it-in-one-command) instead. See [service prerequisites](docs/service-setup.md#owner-setup).
+
+**If your agent runs on this computer** (Claude Code, Codex CLI, opencode), it needs no public address and no account:
+
+```sh
+dalan service install --worker assistant --local
+dalan connect start --worker assistant
+```
+
+**If your agent is hosted** (ChatGPT, Claude, Muse), it reaches Dalan over a public HTTPS address:
 
 ```sh
 dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-A hosted worker reaches Dalan over a public HTTPS address. The install asks which route to use and shows what each one offers. For a lasting connection, pick a route that stays up, such as your own HTTPS address; free tunnel routes can end with the session. See [service setup](docs/service-setup.md).
+The install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things first: a free [Tailscale](https://tailscale.com/download) account with Funnel turned on, or an HTTPS address you already run. The free addresses that `dalan try --public` uses end with the trial. See [service setup](docs/service-setup.md#how-your-bridge-gets-a-public-address).
 
-Add the private connector URL that Dalan prints to your agent's MCP settings and start its sign-in. Compare the code your agent's browser shows with the code here:
+The install writes the private connector URL to a file and prints the file's path. Read it, add it to your agent's MCP settings and start the agent's sign-in:
+
+```sh
+cat ~/.local/share/dalan-service/resource-url
+```
+
+Compare the code your agent's browser page shows with the code here:
 
 ```sh
 dalan connect pending
@@ -117,6 +132,8 @@ Only if they match, approve it:
 ```sh
 dalan connect approve CODE --worker assistant
 ```
+
+For an agent on this computer, use the command after `APPROVE` that `pending` prints; it also names the address the code goes back to.
 
 Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](docs/workers/README.md).
 
@@ -161,7 +178,7 @@ dalan wait REQUEST_ID
 dalan get REQUEST_ID --json
 ```
 
-The answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 3 the worker has a question or a blocker, 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
+The answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 3 the worker has a question or a blocker (`dalan get REQUEST_ID` shows it and the command that answers it), 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
 
 If the result is useful, record that:
 
@@ -179,9 +196,13 @@ After the first report, try [answering a worker's question](docs/cookbook/03-ans
 
 ## Repository jobs and pull requests
 
-The text-only job shows that the connection works. Repository access is a separate grant. Use the same installed service and connected worker. You need Git and Python 3.8 or newer on the bridge computer, a GitHub credential that can read the repository (`gh auth login`), and a service installed with `--enable-workspace`. A repository grant alone does not enable workspaces.
+The text-only job shows that the connection works. Repository access is a separate grant. Use the same installed service and connected worker. You need Git and Python 3.8 or newer on the bridge computer. A private repository also needs a GitHub credential that can read it (`gh auth login`).
 
-If the existing service was installed without workspace access, stop before submitting this job. Re-running install with `--enable-workspace` cannot change that saved service. The [manual loopback setup](docs/manual-setup.md#owner-and-requester-setup) uses a separate bridge home; it does not upgrade the service.
+Turn repository tools on once. This restarts the service and keeps your workers and jobs. Then refresh the connector in a hosted worker so it sees the new tools:
+
+```sh
+dalan service workspace on
+```
 
 Grant just the repository you want the worker to read:
 
@@ -215,15 +236,39 @@ dalan submit --worker assistant --execution none --consumer owner-digest --file 
 
 Save the returned request ID. If your worker does not poll on its own, ask it to claim that ID as above. Use `dalan wait REQUEST_ID` and `dalan get REQUEST_ID --json` to read the report. This example neither edits the repository nor runs checks. The trial's sample repository does not grant access to your repository.
 
+### Ask for a change
+
+The same grant lets a job return a patch. Change three things in the file above: a fresh `request_id`, the brief, and `"execution_scope": "implementation"`. `scope_paths` names the only files the patch may touch:
+
+```json
+{
+  "schema_version": 1,
+  "request_id": "first_change_1",
+  "brief": "Fix the typos in README.md. Change nothing else.",
+  "inputs": [
+    { "github_repo": "OWNER/REPO", "base_sha": "FULL_PUSHED_COMMIT_SHA" }
+  ],
+  "execution_scope": "implementation",
+  "scope_paths": ["README.md"],
+  "expected_output": "A patch to README.md."
+}
+```
+
+```sh
+dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait
+```
+
+`--execution none` means no tests run on your computer. To get changes back tested, [turn on tested results](docs/features/tested-results.md).
+
 ### Apply or publish a patch
 
-A separately authorized repository job can return a patch. Review the patch before applying it to your clone:
+The patch stays with Dalan until you apply it. Apply it to your clone, then look at it with `git diff`:
 
 ```sh
 dalan apply REQUEST_ID --dir PATH
 ```
 
-Or preview publication as a draft pull request on a new branch `dalan/REQUEST_ID`:
+Or preview publication as a draft pull request on a new branch:
 
 ```sh
 dalan materialize REQUEST_ID --dir PATH --dry-run
@@ -297,7 +342,7 @@ Replace `REQUEST_ID` with a job's ID.
 | Release changes | [Changelog](CHANGELOG.md) |
 | Report a security issue | [Security](SECURITY.md) |
 
-Automatic updates are on by default. An update that changes the tools your worker sees waits for your approval, and each connected client then needs a refresh.
+Automatic updates are off in a new install; turn them on with `dalan service auto-update on`. An update that changes the tools your worker sees waits for your approval, and each connected client then needs a refresh.
 
 When you ask for help, share the failing step and the error. Never share connector URLs, pairing codes or credentials.
 
