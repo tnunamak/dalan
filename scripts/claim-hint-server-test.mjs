@@ -526,6 +526,7 @@ const runAdmission=runInNewContext(admissionSource.slice(admissionStart,admissio
     sweepStaleLeases(limit,{handoffsOnly,worker}){prepared.handoffSweeps.push({limit,handoffsOnly,worker});}},
   sweepExpired(){prepared.state='swept';},
   repairArguments(_name,args){return {args};},
+  lateRefusalCall(){return null;},
   validate(_name,args){if(args.invalid)throw Error('invalid arguments');},
   oauth:true,scopeFor(){return 'read';},
   needScope(principal,scope){if(principal.scope!==scope)throw Error('insufficient scope');},

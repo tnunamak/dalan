@@ -2384,15 +2384,12 @@ async function trackRestartEffect(run) {
   finally { admittedInFlight--; }
 }
 
-// Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
 // The three ways a worker says its provider refused for safety. The reply when that run has already ended, else null.
-function lateRefusalCall(name,a,principal,oauth) {
-  const {worker,subject}=principal;
+function lateRefusalCall(name,a,{worker,subject}) {
   const through=name==='call_tool_write'&&a?.tool===refusalRegistration.name;
   const call=through?'finish':name;
   const sent=through?{...a.arguments,outcome:PROVIDER_REFUSAL}:call==='finish'||call==='release'?repairArguments(call,a).args:null;
   if(typeof sent?.request_id!=='string'||typeof sent.claim_id!=='string') return null;
-  if(oauth) needScope(principal,scopeFor(name));
   const actor={subject,worker};
   let reply=null;
   if(call==='release'&&sent.end_context?.detail==='refused') {
@@ -2405,6 +2402,7 @@ function lateRefusalCall(name,a,principal,oauth) {
   if(reply) notifyAttachedWaiter(sent.request_id);
   return reply;
 }
+// Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
@@ -2582,9 +2580,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type,artifactIds:sent.artifact_ids});
     if(moved) return moved;
   }
-  // Amendment 13: a safety refusal counts also from a run that has ended, so it is read before that run's worker is refused.
-  const refusedLate=lateRefusalCall(name,a,principal,oauth);
-  if(refusedLate) return refusedLate;
+  const named=a;
   // A release that handed the job on is repeated by a worker the job no longer names; its own receipt still answers it.
   const releasedBefore=name==='release'&&typeof a?.request_id==='string'&&store.hasOwnRelease(a.request_id,a.claim_id,principal.subject,worker);
   if(a&&typeof a==='object') {
@@ -2595,6 +2591,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   a=repaired.args;
   validate(name,a,registryDefinition??undefined);
   if(oauth) needScope(principal,scopeFor(name));
+  // Amendment 13: a safety refusal counts also from a run that has ended. Read by the ID as sent: the job is already hidden
+  // above from a worker that no longer has it.
+  const refusedLate=lateRefusalCall(name,named,principal);
+  if(refusedLate) return refusedLate;
   if(disabled.has(name)&&!workspaceHost.available) throw confinedWorkspaceUnavailable();
   if(disabled.has(name)&&!(workspaceEnabled&&workerWorkspaceAllowed(worker,a?.request_id))) throw new Error(refusalText('capability_not_enabled',`Tool ${name} needs workspace tools, which are not enabled for this worker.`));
   if(a.request_id===absentId&&disabled.has(name)) throw new Error('assignment not found');

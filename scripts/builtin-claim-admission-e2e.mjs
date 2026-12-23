@@ -351,7 +351,10 @@ test('a worker whose run has ended can still refuse the job for safety: the job 
   const ways={
     finish:(worker,claim,id)=>f.rpc(worker,'finish',{...late(claim,id),outcome:'blocked',failure_type:'provider_refusal',summary:'late words',result:'late words'}),
     release:(worker,claim,id)=>f.rpc(worker,'release',{...late(claim,id),epoch:claim.epoch,note:'late words',end_context:{end_kind:'handed_back',detail:'refused'}}),
-    tool:(worker,claim,id)=>f.rpc(worker,'call_tool_write',{tool:'finish_provider_refusal',arguments:{...late(claim,id),result:'late words'},idempotency_key:'late-refusal'}),
+    tool:async(worker,claim,id)=>{
+      const {schema_hash}=(await f.rpc(worker,'list_tools')).tools.find(tool=>tool.name==='finish_provider_refusal');
+      return f.rpc(worker,'call_tool_write',{tool:'finish_provider_refusal',arguments:{...late(claim,id),result:'late words'},schema_hash,idempotency_key:'late-refusal'});
+    },
   };
   for(const [way,refuse] of Object.entries(ways)) {
     const id=`req_refused_after_move_${way}`;
