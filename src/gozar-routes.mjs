@@ -50,12 +50,15 @@ export async function resolveGozar({ env = process.env, home = gozarHomeFor(env)
 export const gozarHomeFor = (env = process.env) => path.resolve(env.GOZAR_HOME ?? path.join(env.HOME ?? os.homedir(), '.local', 'state', 'gozar'));
 
 // ---- requests --------------------------------------------------------------------------------------------------------------------------
-export const dalanRequirements = ({ address = 'any' } = {}) => ({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address, setup: 'allow', protocols: ['sse', 'streamable-http', 'oauth-dcr'] });
+// A trial keeps one address for its lifetime and ends when that address changes. Gozar cannot prove MCP transport or sign-in for a relay session:
+// asked for them, it withdraws the route. Dalan checks both itself before it shows the URL (`verifyPublicReady`), so a session asks only for streaming.
+export const dalanRequirements = ({ address = 'any', session = false } = {}) => ({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address, setup: 'allow',
+  protocols: session ? ['sse'] : ['sse', 'streamable-http', 'oauth-dcr'] });
 
 // `route` is the owner's name for a Gozar route, passed through exactly. An empty or non-string value is refused only because it is no name at all.
 export function buildQuery({ home, target, usage, route, origin, intent, migrationRef, address = 'any', requirements }) {
   if (route !== undefined && (typeof route !== 'string' || route.length === 0)) throw new RouteError('invalid_input', '--route needs a name');
-  const query = { schemaVersion: SCHEMA_VERSION, owner: OWNER, target, usage, requirements: requirements ?? dalanRequirements({ address }), home };
+  const query = { schemaVersion: SCHEMA_VERSION, owner: OWNER, target, usage, requirements: requirements ?? dalanRequirements({ address, session: usage?.kind === 'session' }), home };
   if (route !== undefined) query.route = route;
   if (origin !== undefined) query.origin = origin;
   if (intent !== undefined) query.intent = intent;
