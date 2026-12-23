@@ -2,7 +2,7 @@
 
 Most cloud agents cannot receive a push from your bridge. They act only when something starts a run: a schedule, a hook, or a person. This page shows how to wake such a worker, the "pull worker", and what each run must do. The patterns do not depend on the vendor.
 
-Worker support depends on the client and its scheduling features. See the support matrix in the [README](../README.md#support-matrix).
+Worker support depends on the client and its scheduling features. See [Workers](workers/README.md).
 
 Start a new [ChatGPT worker](chatgpt-worker-onboarding.md) or [Claude worker](claude-worker-onboarding.md) with a manual, repository-free, execution-none smoke. These recipes do not establish background-worker availability. Leave schedules and hooks off until a separately authorized, vendor-specific acceptance run; the optional patterns below are not onboarding defaults.
 

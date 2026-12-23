@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// A machine that has never had Dalan follows README.md, as a new user would. Run before every release:
+// A machine that has never had Dalan follows docs/getting-started.md, as a new user would. Run before every release:
 //   node scripts/stranger-walk.mjs --package 0.9.106
 //   node scripts/stranger-walk.mjs --package ./tnunamak-dalan-X.Y.Z.tgz --steps install,local
 //   node scripts/stranger-walk.mjs --package 0.9.106 --throwaway-account   (a machine or account you will discard)
-// It installs into an empty temporary HOME and runs the README's own commands. It prints one line per step and exits 1
+// It installs into an empty temporary HOME and runs the guide's own commands. It prints one line per step and exits 1
 // when any step fails. The `public` step opens a real public route through a relay on the internet.
 // The `change` step goes on from there to a patch, on a small public repository that it only reads.
 // The `service` step installs a real service, which the system's service manager only reads from the account's own home,
@@ -18,35 +18,36 @@ import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { beginPairing, claimQueued, openSession, workJob } from '../src/demo-worker.mjs';
 
 const PACKAGE = '@tnunamak/dalan';
+const GUIDE = 'docs/getting-started.md';
 export const STEPS = ['install', 'local', 'agent', 'service', 'change', 'public'];
 const REPORT = 'bridge first report';
 // GitHub's own practice repository: public, three files, and it has a README.md. The walk clones and reads it.
 const REPOSITORY = 'octocat/Spoon-Knife';
 const MARK = '(edited by the release walk)';
 
-// Every command line inside the README's `sh` blocks.
+// Every command line inside the guide's `sh` blocks.
 export function readmeCommands(markdown) {
   return [...markdown.matchAll(/^```sh\r?\n([\s\S]*?)^```/gm)]
     .flatMap(block => block[1].split('\n').map(line => line.trim()))
     .filter(line => line && !line.startsWith('#'));
 }
 
-// A README command that takes a long argument is named by how it starts.
+// A command that takes a long argument is named by how it starts.
 export function readmeCommandStarting(commands, start) {
   const found = commands.find(command => command.startsWith(start));
-  if (!found) throw new Error(`README.md no longer has a command that starts with: ${start}`);
+  if (!found) throw new Error(`${GUIDE} no longer has a command that starts with: ${start}`);
   return found;
 }
 
 export function readmeCommand(commands, command) {
-  if (!commands.includes(command)) throw new Error(`README.md no longer has the command: ${command}`);
+  if (!commands.includes(command)) throw new Error(`${GUIDE} no longer has the command: ${command}`);
   return command;
 }
 
-// The README's example job file that holds `marker`.
+// The guide's example job file that holds `marker`.
 export function readmeJson(markdown, marker) {
   const found = [...markdown.matchAll(/^```json\r?\n([\s\S]*?)^```/gm)].map(block => block[1]).find(block => block.includes(marker));
-  if (!found) throw new Error(`README.md no longer has a JSON example with: ${marker}`);
+  if (!found) throw new Error(`${GUIDE} no longer has a JSON example with: ${marker}`);
   return JSON.parse(found);
 }
 
@@ -201,7 +202,7 @@ function walker({ spec, home, commands, markdown, account }) {
     expect(!walk.stopping, 'the walk is stopping');
     return run(['sh', '-c', script], options);
   };
-  // The README's PATH line, then the command in the same shell. `exec` sends Ctrl-C to Dalan, not to the shell.
+  // The guide's PATH line, then the command in the same shell. `exec` sends Ctrl-C to Dalan, not to the shell.
   const pathLine = () => readmeCommand(commands, 'export PATH="$HOME/.local/bin:$PATH"');
   const dalan = (command, options) => shell(`${pathLine()}\nexec ${command}`, options);
   const finish = async (session, ms) => {
@@ -260,7 +261,7 @@ function walker({ spec, home, commands, markdown, account }) {
       expect(code === 0, `exit status ${code}`);
     },
 
-    // The lasting setup: a service, one connected worker, the README's first job and its result.
+    // The lasting setup: a service, one connected worker, the guide's first job and its result.
     async service() {
       expect(account, 'the service step installs a real service: run it with --throwaway-account on a machine you will discard');
       const readme = command => readmeCommand(commands, command);
@@ -282,7 +283,7 @@ function walker({ spec, home, commands, markdown, account }) {
 
       const signal = AbortSignal.timeout(180_000);
       const read = dalan(readme('cat ~/.local/share/dalan-service/resource-url'));
-      expect(await finish(read, 30_000) === 0, 'the connector URL file is not where the README says');
+      expect(await finish(read, 30_000) === 0, 'the connector URL file is not where the guide says');
       const url = read.text.trim();
       walk.secrets.add(url);
       const pairing = await beginPairing(url, { clientName: 'stranger walk', signal });
@@ -290,7 +291,7 @@ function walker({ spec, home, commands, markdown, account }) {
       const pending = dalan(readme('dalan connect pending'));
       pending.private = true;
       expect(await finish(pending, 60_000) === 0, 'dalan connect pending failed');
-      // For a worker on this computer the README says to use the command after APPROVE, exactly as printed.
+      // For a worker on this computer the guide says to use the command after APPROVE, exactly as printed.
       const command = /^APPROVE\s+(dalan connect approve (\S+) --worker assistant --confirm-redirect '[^'\n]+')/m.exec(pending.text);
       expect(command?.[2] === pairing.code, 'dalan connect pending shows no APPROVE command for the code of this sign-in');
       const approve = dalan(command[1], { terminal: true });
@@ -325,7 +326,7 @@ function walker({ spec, home, commands, markdown, account }) {
       return `a worker signed in and finished the first job; dalan get shows it ${job.status}, outcome ${job.report.outcome}${added}`;
     },
 
-    // From that worker's first report on to a changed file, as the README tells it.
+    // From that worker's first report on to a changed file, as the guide tells it.
     async change() {
       expect(walk.worker, 'needs the worker that the service step connects, and that step did not get that far');
       const { url, token, first } = walk.worker;
@@ -338,7 +339,7 @@ function walker({ spec, home, commands, markdown, account }) {
       // The page gives the command for the commit from 0.9.109 on. An older page does not, and the walk says what it ran.
       const how = 'git fetch && git rev-parse origin/HEAD';
       const told = markdown.includes(how);
-      expect(told || walk.version.localeCompare('0.9.109', 'en', { numeric: true }) < 0, `README.md no longer has the command that prints the commit: ${how}`);
+      expect(told || walk.version.localeCompare('0.9.109', 'en', { numeric: true }) < 0, `${GUIDE} no longer has the command that prints the commit: ${how}`);
       const work = fs.mkdtempSync(path.join(home, 'walk-change-'));
       const clone = path.join(work, 'clone');
       try {
@@ -488,7 +489,7 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
   }
   const spec = /^\d+\.\d+\.\d+/.test(values.package) && !fs.existsSync(values.package)
     ? `${PACKAGE}@${values.package}` : path.resolve(values.package);
-  const markdown = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const markdown = fs.readFileSync(new URL(`../${GUIDE}`, import.meta.url), 'utf8');
   const commands = readmeCommands(markdown);
   const home = fs.realpathSync(account ? os.userInfo().homedir : fs.mkdtempSync(path.join(os.tmpdir(), 'walk-')));
   const traces = account ? dalanTraces(home) : [];

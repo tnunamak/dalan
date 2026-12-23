@@ -1,0 +1,33 @@
+name: README first command
+# What a visitor copies first from README.md must work on a machine that has never had Dalan.
+on:
+  pull_request:
+    paths: [README.md, .github/readme/step1.py, .github/workflows/readme-first-command.yml]
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  first-command:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel] # GitHub has these Macs free more often
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run it as written, outside the checkout
+        run: |
+          first=$(awk '/^```sh/{f=1;next} /^```/{if(f)exit} f' README.md)
+          echo "README says: $first"
+          cd "$(mktemp -d)"
+          set -o pipefail # a command that fails after its good news must fail here
+          npm_config_yes=true bash -c "$first" < /dev/null 2>&1 | tee out.txt
+          grep -q 'Self-check passed' out.txt
+      - name: Follow step 1, with a stand-in for the agent
+        run: python3 .github/readme/step1.py
