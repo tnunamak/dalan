@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { materializeDelegatedCandidate, untrustedFolders } from '../src/delegated-materialized-candidate.mjs';
 import { folderWarning } from '../src/checks-enable.mjs';
+import { serviceStatus } from '../src/service-update.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-folder-'));
 const shared = path.join(base, 'shared'), root = path.join(shared, 'home/candidates'), work = path.join(base, 'work');
@@ -29,5 +30,7 @@ assert.match(folderWarning(root), new RegExp(`chmod go-w ${shared}`));
 fs.chmodSync(shared, 0o755);
 assert.deepEqual(untrustedFolders(root), []);
 assert.equal(folderWarning(root), null);
+// `service status` on a computer with no service says so; it does not call a missing file unsupported.
+assert.throws(() => serviceStatus({ home: work }), error => /no Dalan service is installed/.test(error.message) && !/unsupported/.test(error.message));
 fs.rmSync(base, { recursive: true, force: true });
 console.log('PASS a folder that stops the check of a finished patch is named with its repair');
