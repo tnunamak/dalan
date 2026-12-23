@@ -144,11 +144,11 @@ async function workerOauth() {
 const requesterEnv = home => { const env = { ...process.env, HOME: home, DALAN_HOME: home }; for (const name of ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) delete env[name]; return env; };
 
 // Call one requester tool in a real `dalan mcp` process, the program that every agent plugin starts, and return its answer.
-async function agentTool(home, name, args) {
-  const child = spawn(process.execPath, ['bin/dalan.mjs', 'mcp'], { cwd: repo, env: requesterEnv(home), stdio: ['pipe', 'pipe', 'pipe'] });
+async function agentTool(home, name, args, client) {
+  const child = spawn(process.execPath, ['bin/dalan.mjs', 'mcp', ...(client ? ['--client', client] : [])], { cwd: repo, env: requesterEnv(home), stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '', err = ''; child.stderr.on('data', b => err += b);
   const answer = new Promise((resolve, reject) => {
-    child.stdout.on('data', b => { out += b; for (const line of out.split('\n').slice(0, -1)) { const m = JSON.parse(line); if (m.id === 2) { if (m.result.isError) console.error(name, JSON.stringify(m.result.structuredContent)); resolve(m.result.structuredContent); } } });
+    child.stdout.on('data', b => { out += b; for (const line of out.split('\n').slice(0, -1)) { const m = JSON.parse(line); if (m.id === 2) { if (m.result.isError) console.error(name, JSON.stringify(m.result.structuredContent)); resolve(m.result.structuredContent ?? m.result); } } });
     child.once('exit', () => reject(new Error(`dalan mcp ended: ${err}`)));
   });
   const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
@@ -274,6 +274,18 @@ if(hostPositive) {
       const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'));
       try{db.exec('PRAGMA busy_timeout=5000');assert.equal(db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id).changes,1);}finally{db.close();}
     };
+    // The first submit of an agent that names no session, through the server `dalan setup --client X` writes: the
+    // result has a reader (the owner, through that agent), and execution_scope may sit beside brief.
+    const first=await agentTool(home,'dalan_submit',{return_to:'none',brief:'Fix the bug in src/a.js',worker:'dot',repo:'test/fixture',base:change().inputs[0].base_sha,execution_scope:'implementation'},'opencode');
+    assert.ok(first.request_id&&!first.code,JSON.stringify(first));
+    assert.equal(JSON.parse(row(await stored(first.request_id,'agent submit')).payload).execution_scope,'implementation');
+    {
+      const db=new DatabaseSync(path.join(home,'.local/share/dot-bridge/bridge.db'));
+      try{assert.equal(db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(first.request_id).consumer,'owner-digest');}finally{db.close();}
+    }
+    // Two different answers to one question are refused with the repair, and nothing is sent.
+    const torn=await agentTool(home,'dalan_submit',{return_to:'none',worker:'dot',execution_scope:'implementation',assignment:{brief:'x',execution_scope:'read-only'}},'opencode');
+    assert.match(JSON.stringify(torn),/execution_scope.*only one/);
     const ways={
       'dalan submit':async()=>(await cli('submit','--file',file(change()),'--worker','dot','--deliver','none','--consumer','owner-digest')).request_id,
       'dalan submit --after, released later':async()=>{

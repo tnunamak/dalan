@@ -82,10 +82,11 @@ const submitProperties = {
           pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' }, examples: [['unit']],
         description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs. Put free-text acceptance wishes in assignment.brief.' },
       publication: { type: 'string', enum: SUBMIT_PUBLICATIONS, description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published, now or later: dalan_publish opens only what was asked for here. When the user asked for a pull request, set draft and name the target branch in base_ref (beside repo, or on the repository input). It needs the owner\'s permission and check for that one public repository. Where that is missing, and for a follow-up, a correction or an inline diff, the job is sent as patch_only and the reply says why in publication.reason.' } } },
+  execution_scope: { type: 'string', enum: workExecutionScopes, description: 'Shorthand for assignment.execution_scope, for use beside brief: implementation when the worker must change files.' },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: SUBMIT_PRIORITIES, description: 'Queue priority (default normal).' },
   minutes: { type: 'integer', minimum: 1, maximum: MAX_STATED_MINUTES, description: 'How many minutes of work you judge this job to be. A worker that is given only shorter jobs is left out. Leave it out if you do not know.' },
-  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
+  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. In a server set up with dalan setup --client, a submit with no session is read by you (owner-digest); elsewhere a job with no consumer is refused.' },
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
@@ -516,13 +517,14 @@ function workInstructionRefusal(name,args) {
 // Turn the shorthand into an assignment: top-level brief becomes task, and what the assignment leaves out gets the CLI's
 // --brief defaults. Returns the new args and the names of the defaults used. Never widens authority: the scope defaults to read-only.
 function expandShorthand(args) {
-  const { brief, ...rest } = args;
+  const { brief, execution_scope: scope, ...rest } = args;
+  if (scope !== undefined && (rest.assignment?.execution_scope ?? scope) !== scope) throw fail('execution_scope is given twice with different values; give only one: top-level execution_scope or assignment.execution_scope');
   if (brief !== undefined && (rest.task !== undefined || taskInstructionFields({ task: brief, assignment: rest.assignment }).length)) throw fail('supply the job text once: top-level brief, top-level task or assignment.brief, not several');
   const text = brief ?? rest.task;
   const given = rest.assignment ?? {};
   if (text === undefined && rest.assignment === undefined) throw fail('supply the job text: {"brief":"...","worker":"NAME"}, or an assignment object');
   const defaulted = [];
-  const assignment = { ...given };
+  const assignment = { ...given, ...(scope !== undefined ? { execution_scope: scope } : {}) };
   if (assignment.request_id === undefined) { assignment.request_id = `req_${randomUUID()}`; defaulted.push('request_id: a new one'); }
   for (const [key, value] of Object.entries(ASSIGNMENT_DEFAULTS)) {
     if (assignment[key] !== undefined) continue;
@@ -1413,6 +1415,11 @@ function toolsFor(profile) {
     inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
       timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds to wait; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
 }
+// A server that `dalan setup --client NAME` started serves the owner's own agent. When that agent names no session, the
+// owner reads the result through it, so a job it submits is not refused for naming nobody.
+const withClientReader = (name, args, clientProfile) => clientProfile && ['dalan_submit', 'dalan_forecast'].includes(name) &&
+  isRecord(args) && args.consumer === undefined && !consumerCandidates({ env: process.env }).length ? { ...args, consumer: 'owner-digest' } : args;
+
 export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
@@ -1487,7 +1494,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         }
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
-        const result = await callTool(params.name, callArgs,{signal});
+        const result = await callTool(params.name, withClientReader(params.name, callArgs, clientProfile),{signal});
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);
