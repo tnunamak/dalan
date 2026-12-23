@@ -105,6 +105,7 @@ import { ownerBuildRead, isExactOwnerArtifact } from './owner-report-return.mjs'
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
+import {buildReceiptIndex} from './receipt-index.mjs';
 import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detachedQuestionRouteChange } from './limits.mjs';
@@ -5249,6 +5250,11 @@ function startBackground() {
     loopbackProbe=createLoopbackProbe({url:()=>{const {address,port}=publicServer.address();return `http://${['0.0.0.0','::'].includes(address)?'127.0.0.1':address.includes(':')?`[${address}]`:address}:${port}/`;},log,intervalMs:loopbackProbeMs});
     void publicListening.then(()=>loopbackProbe.start());
   }
+// A session's inbox opens only its own receipts once they are indexed. An existing installation has no index yet, so the
+// service builds it here; no command of an agent has to.
+  void Promise.all([adminListening,publicListening])
+    .then(()=>buildReceiptIndex(path.join(defaultPath(home,'.local/share/dot-bridge'),'receipts')))
+    .catch(error=>log({kind:'receipt_index_failed',error:String(error?.message).slice(0,200)}));
 // Cleanup removes worktrees and dependency caches; it starts only after both servers listen, and
 // cleanupExpired is async and single-flight, so neither startup nor the hourly tick blocks requests.
 if(workspace) {
