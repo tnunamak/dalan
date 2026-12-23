@@ -151,7 +151,7 @@ export async function closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ow
 export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable, chosen }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`}${stable || chosen ? ` --home ${shellQuote(stable ? home : freshHome)}` : ''}`;
 
 export async function runHosted({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }) {
-  const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
+  const { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -444,7 +444,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     checkHandoff();
     if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
     await dalan(['connect', 'stop']); // a window left from an earlier run cannot be extended
-    await dalan(['connect', 'start', '--worker', HOSTED_WORKER]);
+    await openSignIn({ dalan, worker: HOSTED_WORKER, say, clock });
     const requestId = `req_${randomUUID()}`;
     const phrase = `${REPORT} ${randomBytes(4).toString('hex')}`;
     const requestFile = path.join(home, `${requestId}.json`);
@@ -529,7 +529,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       }
       if (current.status === 'queued') {
         let view = await pendingNow();
-        if (!view.window) { await dalan(['connect', 'start', '--worker', HOSTED_WORKER]); view = await pendingNow(); }
+        if (!view.window) { await openSignIn({ dalan, worker: HOSTED_WORKER, say, clock }); view = await pendingNow(); }
         for (const attempt of view.pending) {
           if (seen.has(attempt.code)) continue;
           seen.add(attempt.code);
