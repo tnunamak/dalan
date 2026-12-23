@@ -105,6 +105,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     lines.push(terminalSafeLine(`Backup check: not yet verified (report only; new work is not held): ${point.reason??'No backup has been verified yet.'}`));
   else if(point?.code==='recovery_point_unverified') lines.push(terminalSafeLine(point.message));
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
+  for(const notice of status?.worker_setting_notices??[]) lines.push(terminalSafeLine(notice));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
     const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(value==='undeclared'?value:JSON.stringify(value))}`);
@@ -217,6 +218,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
+  if (status?.worker_setting_notices?.length) lines.push('', ...status.worker_setting_notices.map(notice => terminalSafeLine(notice)));
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}`, `Do now: ${todo}`);
   if (trial && (!envHome || path.resolve(envHome) !== path.resolve(home))) lines.push(`In this shell, select this bridge home: export DALAN_HOME=${shellQuote(home)}`);
   return [...lines, '', `More: ${cli} status --all`].join('\n');
