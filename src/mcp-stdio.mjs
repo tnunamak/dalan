@@ -49,6 +49,7 @@ import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONT
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
+import { INSIDE_JOB } from './inside-job.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
@@ -1481,7 +1482,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         // `dalan worker run` sets this for the command it starts: a worker's job that sends jobs can go round for ever.
         if (process.env[RUN_MARKER] && SENDS_WORK.has(params.name)) {
-          return ok(asResult({isError:true,value:{code:'worker_run_cannot_send',error:'You are the worker; do this work yourself.'}}));
+          return ok(asResult({isError:true,value:INSIDE_JOB}));
         }
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
