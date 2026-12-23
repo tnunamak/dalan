@@ -293,6 +293,8 @@ class FinishMovesJob extends Error {
     Object.assign(this,{how,digest,partial:sameJobAttempts.partialReport(summary,result),said:String(redactOutput(summary??'')).replace(/^reason: [a-z_]+,? */,'').replace(/\s+/g,' ').trim().slice(0,200)});
   }
 }
+// Thrown to roll back a release made for a move that then could not happen; the report is stored as the job's report.
+class MoveUnavailable extends Error {}
 // Thrown for the same reason: the capture rolls back, then the decision is turned back into a question.
 class DecisionQuestionTurnBack extends Error {
   constructor() { super('needs_decision finished blocked while a question could be asked'); }
@@ -8830,9 +8832,11 @@ export class Store {
     } catch(error) {
       for(const cleanup of rollback)cleanup();
       if(error instanceof FinishMovesJob) {
-        const moved=this.transaction(()=>this.moveOnFinishInTransaction(id,claimId,subject,worker,connectionId,error));
+        let moved=null;
+        try { moved=this.transaction(()=>this.moveOnFinishInTransaction(id,claimId,subject,worker,connectionId,error)); }
+        catch(failed) { if(!(failed instanceof MoveUnavailable)) throw failed; }
         if(moved) return moved;
-        // The next worker stopped being eligible between the two transactions: this report is the job's report after all.
+        // No worker can take it after all (no longer allowed, or its copy of the repository failed): this is the job's report.
         return this.finish(id,claimId,sent.outcome,sent.summary,sent.result,subject,evidence,worker,ctx,captureEvidence,connectionId,replayArtifactIds,noteAcks,failureType,{move:false});
       }
       if(error instanceof DecisionQuestionTurnBack) return this.transaction(()=>this.turnBackDecision(id,claimId,subject,worker,connectionId));
@@ -8952,8 +8956,7 @@ export class Store {
     const actor='worker:'+subject;
     const released=this.abandonInTransaction(id,{actor,reason:'worker_declined',
       requeued:old=>{const moved=sameJobAttempts.tryMove(this,old,how,{said,partial,finish:digest});return moved&&{moved};}});
-    // Throwing rolls the release back: the next worker's copy of the repository could not be made ready.
-    if(!released.handed_over) throw new Error('attempt_move_unavailable: the job could not pass to another worker just now; call finish again');
+    if(!released.handed_over) throw new MoveUnavailable();
     this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
       WHERE request_id=? AND claim_id=?`).run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId);
     for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
