@@ -88,7 +88,7 @@ test('repository tools turn on after install and keep the home', async () => {
   const secret = fs.readFileSync(path.join(config, 'env'), 'utf8');
   const resourceUrl = fs.readFileSync(path.join(home, 'resource-url'), 'utf8');
   const control = [];
-  const seams = { platform: 'linux', control: async (receipt, action) => control.push([action, receipt.enable_workspace]) };
+  const seams = { platform: 'linux', control: async (receipt, action) => control.push([action, receipt.enable_workspace]), waitForSocket: async () => { control.push(['answers']); return true; } };
 
   const on = await setWorkspace({ home, enabled: true }, seams);
   assert.equal(on.changed, true);
@@ -101,10 +101,10 @@ test('repository tools turn on after install and keep the home', async () => {
   assert.deepEqual(JSON.parse(fs.readFileSync(workersFile, 'utf8')).workers.assistant.repos, []);
   assert.equal(fs.readFileSync(path.join(config, 'env'), 'utf8'), secret, 'the connector secret is kept');
   assert.equal(fs.readFileSync(path.join(home, 'resource-url'), 'utf8'), resourceUrl, 'the connector URL is kept');
-  assert.deepEqual(control, [['daemon-reload', true], ['restart', true]]);
+  assert.deepEqual(control, [['daemon-reload', true], ['restart', true], ['answers']], 'it returns only when the service answers');
 
   assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, false, 'running it twice changes nothing');
-  assert.equal(control.length, 2, 'a repeat does not restart the service');
+  assert.equal(control.length, 3, 'a repeat does not restart the service');
 
   // An owner who set a worker to false keeps that choice; turning off flips only the host setting.
   const raw = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
@@ -113,6 +113,10 @@ test('repository tools turn on after install and keep the home', async () => {
   assert.match(fs.readFileSync(unitFile, 'utf8'), /DALAN_ENABLE_WORKSPACE=0/);
   assert.deepEqual(JSON.parse(fs.readFileSync(workersFile, 'utf8')), raw);
   assert.equal(JSON.parse(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8')).enable_workspace, false);
+
+  // A service that does not come back is said so, with the place to look; the setting itself is kept.
+  await assert.rejects(setWorkspace({ home, enabled: true }, { ...seams, waitForSocket: async () => false }), /repository tools are on, but Dalan did not answer after the restart\. Look at: systemctl --user status /);
+  await setWorkspace({ home, enabled: false }, seams);
 
   // The installer names the command instead of a bare refusal when its flag disagrees with the receipt.
   await setWorkspace({ home, enabled: true }, seams);
@@ -128,7 +132,7 @@ test('a macOS service gets the same setting in its plist', async () => {
   const plist = path.join(unitDir, `${launchdLabels(receipt.unit).service}.plist`);
   fs.writeFileSync(plist, servicePlist({ unit: receipt.unit, node: receipt.node, home, port: receipt.port, gozarService: false }));
   const control = [];
-  await setWorkspace({ home, enabled: true }, { platform: 'darwin', control: async (_receipt, action) => control.push(action) });
+  await setWorkspace({ home, enabled: true }, { platform: 'darwin', control: async (_receipt, action) => control.push(action), waitForSocket: async () => true });
   const text = fs.readFileSync(plist, 'utf8');
   assert.match(text, /<key>DALAN_ENABLE_WORKSPACE<\/key>\s*<string>1<\/string>/);
   assert.match(text, /<key>DALAN_GOZAR_SERVICE<\/key>\s*<string>0<\/string>/, 'the Gozar setting is kept');
