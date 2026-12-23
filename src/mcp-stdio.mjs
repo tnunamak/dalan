@@ -741,11 +741,15 @@ const handlers = {
   async dalan_artifact(args) {
     const {request_id:work,artifact_id:id}=args;
     const unavailable=()=>asResult({isError:true,value:{code:'work_artifact_unavailable',
-      error:'This sealed artifact could not be verified for the requested work.'}});
+      error:'This sealed artifact could not be verified for the requested work.',
+      next_step:'dalan_result names the files of this job. To put a returned change into a checkout, run dalan apply '+work+' there.'}});
     const job=await readJob(work,{peek:true});
     if(job.value===undefined) return asResult(job);
     if(job.value?.request_id!==work) return unavailable();
+    // The returned change is named in the report and not in the list of files.
+    const patch=job.value.report?.workspace_evidence?.patch_artifact;
     const matches=Array.isArray(job.value.artifacts)?job.value.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+    if(!matches.length&&patch?.artifact_id===id) matches.push(patch);
     if(matches.length!==1) return unavailable();
     const {sha256,size}=matches[0];
     if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(size)||size<0) return unavailable();

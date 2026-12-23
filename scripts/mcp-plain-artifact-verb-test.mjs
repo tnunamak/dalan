@@ -50,20 +50,32 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     // Sealed bytes are only served from the bridge's own artifact directory, under the artifact id.
     const artifactDir=join(defaultPath(h.home,'.tmp/dot-bridge'),'artifacts');await mkdir(artifactDir,{recursive:true,mode:0o700});
     await writeFile(join(artifactDir,'art_fixture_plain'),bytes,{mode:0o600});await writeFile(join(artifactDir,'art_fixture_large'),big,{mode:0o600});
+    const patch=Buffer.from('diff --git a/a b/a\n'),patchSha=createHash('sha256').update(patch).digest('hex');
+    await writeFile(join(artifactDir,'art_fixture_patch'),patch,{mode:0o600});
     const claim=await h.tool('claim',{request_id:work,claimant:'fixture runner'});
     assert.ok(claim.claim_id,claim.error);
     h.inspect(s=>{
       const add=s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,?,?,1,?)`);
       add.run('art_fixture_plain',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_plain'),bytes.length,sha256,s.stamp());
       add.run('art_fixture_large',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_large'),big.length,bigSha,s.stamp());
+      const {origin_epoch:epoch}=s.db.prepare('SELECT epoch origin_epoch FROM claims WHERE claim_id=?').get(claim.claim_id);
+      s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,origin_claim_id,origin_epoch,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,'patch',?,?,?,1,?)`)
+        .run('art_fixture_patch',work,claim.claim_id,claim.claim_id,epoch,join(artifactDir,'art_fixture_patch'),patch.length,patchSha,s.stamp());
       s.finish(work,claim.claim_id,'completed','Done','Fixture result.','local-principal',{artifacts:[{id:'art_fixture_plain'},{id:'art_fixture_large'}]});
     });
     const r=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_plain'});
     assert.equal(r.isError,undefined,JSON.stringify(r));
     assert.deepEqual(r.structuredContent,{request_id:work,artifact_id:'art_fixture_plain',sha256,size:bytes.length});
     assert.deepEqual(Buffer.from(r.content[0].resource.blob,'base64'),bytes);
+    // The returned change is named in the report, not in the list of files.
+    const job=await rpc('dalan_result',{request_id:work});
+    assert.ok(!(job.structuredContent.artifacts??[]).some(row=>(row.id??row.artifact_id)==='art_fixture_patch'),JSON.stringify(job.structuredContent.artifacts));
+    const change=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_patch'});
+    assert.equal(change.isError,undefined,JSON.stringify(change));
+    assert.deepEqual(Buffer.from(change.content[0].resource.blob,'base64'),patch);
     const other=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_other'});
     assert.equal(other.isError,true);assert.equal(other.structuredContent.code,'work_artifact_unavailable');
+    assert.match(other.structuredContent.next_step,/dalan apply fixture_plain_cli_job/);
     assert.ok(!other.content.some(x=>x.type==='resource'));
     const large=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_large'});
     assert.equal(large.isError,true);assert.equal(large.structuredContent.code,'work_artifact_inline_limit');
