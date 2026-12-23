@@ -246,7 +246,5 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
       throw noReceipt(`owner notification not sent (${result.disposition})`,result.disposition===DELIVERY_PAUSED?DELIVERY_PAUSED:undefined);
     });
   }
-  /** Since when this thread gets the alerts, in milliseconds. A restart does not change it; another owner thread starts anew. */
-  const alertsSince=()=>threadId?db.prepare("SELECT updated_ms FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND route=? AND enabled=1").get(owner,attentionRoute(threadId))?.updated_ms??0:0;
-  return {status,alert,alertResult,alertsSince,notify};
+  return {status,alert,alertResult,notify};
 }
