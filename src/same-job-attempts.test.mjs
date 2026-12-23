@@ -70,6 +70,7 @@ test('the settings default to on, parse and reject bad values; same_job_attempts
   const file=path.join(tmp,'limits.json');
   const load=value=>{fs.writeFileSync(file,JSON.stringify(value),{mode:0o600});return loadRedeliveryLimits(file);};
   const read=value=>{const l=load(value);return [l.carryJobs,l.claimSilenceMs,l.handbackCap];};
+  assert.deepEqual([load({}).claimSilenceDefault,load({claim_silence_ms:1_800_000}).claimSilenceDefault],[true,false]);
   assert.deepEqual(read({}),[true,1_800_000,5]);
   assert.deepEqual(read({carry_jobs:false,claim_silence_ms:0,handback_cap:2}),[false,0,2]);
   // With carrying off there is no default silence limit, as before; one the owner set counts either way.
@@ -615,6 +616,27 @@ test('a hand-over keeps the owner consent for unnamed implementation work, also 
   const r=bridge(t,{worker:{lark:marked,muse:plain}});
   r.submit('job_read'); r.claim('lark','job_read'); r.quiet();
   assert.equal(r.job('job_read').target_worker,'muse');
+});
+
+test('the limit Dalan chooses applies only while another worker could take the job; one the owner set always applies',t=>{
+  const state=(f,id)=>[f.job(id).status,f.job(id).target_worker];
+  const one=bridge(t,{names:['lark'],limits:{claimSilenceDefault:true}});
+  one.submit('job_one',{minutes:1}); const c=one.claim('lark','job_one'); one.quiet();
+  assert.deepEqual(state(one,'job_one'),['claimed','lark']);
+  one.finish('lark',c,'completed','Done after a long silence');
+  assert.equal(one.job('job_one').status,'finished','the late result counts');
+  // Another worker is allowed but has not been heard from: it could not take the job now, so nothing changes until it can.
+  const away=bridge(t,{limits:{claimSilenceDefault:true}});
+  away.submit('job_away'); away.claim('lark','job_away');
+  away.store.db.exec("UPDATE subscriptions SET state='revoked' WHERE worker='muse'");
+  away.quiet();
+  assert.deepEqual(state(away,'job_away'),['claimed','lark']);
+  away.store.db.exec("UPDATE subscriptions SET state='active' WHERE worker='muse'");
+  away.quiet(1);
+  assert.deepEqual(state(away,'job_away'),['queued','muse']);
+  const set=bridge(t,{names:['lark']});
+  set.submit('job_set'); set.claim('lark','job_set'); set.quiet();
+  assert.deepEqual(state(set,'job_set'),['queued','lark']);
 });
 
 test('expiry fences the exact epoch: a late report is refused, the lane stays charged, and nothing is proved stopped',t=>{

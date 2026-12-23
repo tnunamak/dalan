@@ -4709,6 +4709,9 @@ export class Store {
     const age=this.nowMs()-newest;
     // Preserve the configured limit's existing exact-deadline rule.
     if(age<limitMs) return null;
+    // The limit Dalan chose is there to pass the job on. With nobody to take it now, a quiet worker is left to its lease, as
+    // before there was any such limit. A limit the owner set counts in every case.
+    if(this.limits.claimSilenceDefault&&!Object.hasOwn(limits,claim.worker)&&!sameJobAttempts.mayMove(this,row,'worker_dark')) return null;
     if(this.hasSupervisedCheck(row)) return null;
     if(this.hasWorkingLentClaim(row)) return null;
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;

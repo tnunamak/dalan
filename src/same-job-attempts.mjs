@@ -67,8 +67,8 @@ export function parseSameJobAttempts(value) {
 }
 
 // limits.json: carry_jobs (default true), claim_silence_ms (how long a claim may go without work; 0 for no default limit;
-// unset, 30 minutes while jobs are carried and no limit while they are not) and handback_cap (how often one worker may hand a
-// job back, default 5). Older versions ignore all three.
+// unset, 30 minutes while jobs are carried, and then only for a job another worker could take now) and handback_cap (how often
+// one worker may hand a job back, default 5). Older versions ignore all three.
 export function parseCarrySettings(value) {
   const carryJobs=value.carry_jobs??true, handbackCap=value.handback_cap??5;
   if(typeof carryJobs!=='boolean') throw new Error('invalid carry_jobs');
@@ -76,7 +76,7 @@ export function parseCarrySettings(value) {
   const claimSilenceMs=value.claim_silence_ms??(carried?1_800_000:0);
   if(!Number.isSafeInteger(claimSilenceMs)||claimSilenceMs!==0&&(claimSilenceMs<60_000||claimSilenceMs>86_400_000)) throw new Error('invalid claim_silence_ms');
   if(!Number.isInteger(handbackCap)||handbackCap<1||handbackCap>100) throw new Error('invalid handback_cap');
-  return {carryJobs:carried,claimSilenceMs,handbackCap};
+  return {carryJobs:carried,claimSilenceMs,handbackCap,claimSilenceDefault:value.claim_silence_ms===undefined};
 }
 export const carrying=store=>store.limits?.carryJobs===true;
 const attemptCap=store=>store.limits?.sameJobAttempts?.cap??3;
