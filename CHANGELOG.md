@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.9.112
+
+An agent that Dalan starts now works in the job's own folder in every case, and `dalan try` starts again after a restart of the computer.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.112` in the commands.
+- **If you used `dalan worker run` of 0.9.111 with OpenCode 1,** look at the folder where you started it: the agent may have changed files there. Stop the runner and start it again after the update.
 
 ### Changes
 
+- **OpenCode 1 works in the job's folder.** With 0.9.111 it worked in the folder where you had started `dalan worker run`, could change your files there, and the job said that nothing was changed. Now the command is told only of the job's folder. The same holds for any other agent that takes its folder or its Git repository from the settings of your terminal.
 - **`dalan try` works again after a restart of the computer.** A trial that you had used before stopped with `clock_unverified` when you started it after a restart or a long break. Now it says that it checks the clock, waits about a minute and goes on.
 - **A trial that you stopped in its first seconds starts again.** Its own unfinished demo job no longer keeps the only place for an hour. If a job of yours is still open from an earlier start, the trial skips its self-check, says so and starts.
 
