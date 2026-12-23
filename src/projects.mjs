@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { isMainThread } from 'node:worker_threads';
 import { assignmentInput, validRepo } from './assignment-input.mjs';
 import { normalizeCompanion } from './check-companions.mjs';
 import { setupInputsOk } from './prepared-env.mjs';
@@ -233,25 +234,29 @@ export function pinnedMirrorReady(assignment,worker) {
   try {
     const input=assignmentInput(assignment);
     mirror=mirrorPath(input.github_repo,{worker});
-    const version=objectStoreVersion(mirror);
-    // An alternate object store can change independently of this mirror.
-    const hasAlternates=fs.existsSync(path.join(mirror,'objects','info','alternates'));
-    let entry=verifiedMirrors.get(mirror);
-    if(!entry||entry.version!==version||hasAlternates) {
-      entry={version,pins:new Map()};
-      verifiedMirrors.set(mirror,entry);
-    }
     const key=JSON.stringify([input.base_sha,input.head_sha??null]);
-    if(!entry.pins.has(key)) {
+    // A fetch for another job may add objects while this check runs. Then the check says nothing either way: run it again.
+    for(let turn=0;turn<5;turn++) {
+      const version=objectStoreVersion(mirror);
+      // An alternate object store can change independently of this mirror.
+      const hasAlternates=fs.existsSync(path.join(mirror,'objects','info','alternates'));
+      let entry=verifiedMirrors.get(mirror);
+      if(!entry||entry.version!==version||hasAlternates) {
+        entry={version,pins:new Map()};
+        verifiedMirrors.set(mirror,entry);
+      }
+      if(entry.pins.has(key)) return entry.pins.get(key);
       let ready=false;
       try {
         verifyFetchedCommit(mirror,input.base_sha,'base');
         if(input.head_sha&&input.head_sha!==input.base_sha) verifyFetchedCommit(mirror,input.head_sha,'head');
-        ready=objectStoreVersion(mirror)===version;
+        ready=true;
       } catch { /* an unavailable mirror must stay out of the offer set */ }
+      if(objectStoreVersion(mirror)!==version) continue;
       entry.pins.set(key,ready);
+      return ready;
     }
-    return entry.pins.get(key);
+    return false;
   } catch {
     if(mirror) verifiedMirrors.delete(mirror);
     return false;
@@ -270,10 +275,21 @@ export function prepareGithubRepo(input,{worker}={}) {
   // The completeness repair below fetches a second time; both fetches share one 120-second budget.
   const pins=[['base',input.base_sha],...(input.head_sha?[['head',input.head_sha]]:[])];
   const deadline=performance.now()+120000;
+  // One process at a time fetches into a mirror, and another one is refused at once. A send's admission scan runs in its
+  // own thread and waits its turn there, within the same budget; the server's own thread never waits.
+  const fetchInTurn = options => {
+    for(let pause=100;;pause=Math.min(1000,pause*2)) {
+      try { return fetchMirror(mirror, url, env, Math.floor(deadline-performance.now()), pins.map(([,sha])=>sha), options); }
+      catch(error) {
+        if(isMainThread||!error.message.includes('mirror fetch already in progress')||deadline-performance.now()<=pause+1000) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,pause);
+      }
+    }
+  };
   const fetch = options => {
     const budget=Math.floor(deadline-performance.now());
     if(budget<=0) throw Object.assign(new Error('GitHub mirror fetch timed out before the incomplete mirror could be refetched'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
-    try { fetchMirror(mirror, url, env, budget, pins.map(([,sha])=>sha), options); }
+    try { fetchInTurn(options); }
     catch (error) {
       const lines=String(error.message).split(/\r?\n/);
       const missing=pins.find(([,sha])=>lines.some(line=>line.endsWith(`not our ref ${sha}`)||line.endsWith(`couldn't find remote ref ${sha}`)));

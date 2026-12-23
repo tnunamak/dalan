@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {execFileSync,spawnSync} from 'node:child_process';
-import {prepareGithubRepo,mirrorPath,hostGitEnv} from '../src/projects.mjs';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
+import {prepareGithubRepo,mirrorPath,hostGitEnv,githubCloneOverrideKey,pinnedMirrorReady} from '../src/projects.mjs';
+import {every,until} from '../src/test-support/until.mjs';
 import {fetchMirror} from '../src/mirror-fetch.mjs';
 const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','pinned-fetch-'));
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
@@ -67,6 +68,14 @@ try {
  // Legacy full-ref callers retain their contract; later pin fetches must not prune those refs.
  fetchMirror(mirror,'file://'+fixture,process.env,10000);const prior=refs();
  prepareGithubRepo({github_repo:'fixture/repo',base_sha:head},{worker:'test'});assert.equal(refs(),prior);
+ // Another send's fetch may add objects while a commit is being checked. That is not a missing commit.
+ const realPath=process.env.PATH,writer=path.join(root,'writer');fs.mkdirSync(writer);
+ const realGit=execFileSync('/bin/sh',['-c','command -v git'],{encoding:'utf8'}).trim();
+ fs.writeFileSync(path.join(writer,'git'),`#!/bin/sh\ncase " $* " in *" cat-file "*) [ -e ${JSON.stringify(path.join(writer,'done'))} ] || { echo x > ${JSON.stringify(path.join(writer,'done'))}; : > ${JSON.stringify(path.join(mirror,'objects','pack','another-fetch.tmp'))}; };; esac\nexec ${realGit} "$@"\n`,{mode:0o700});
+ process.env.PATH=writer+':'+realPath;
+ try { assert.equal(pinnedMirrorReady({inputs:[input],execution_scope:'read-only'},'test'),true,'a commit that is there stays there while the mirror grows'); }
+ finally { process.env.PATH=realPath; }
+ assert(fs.existsSync(path.join(writer,'done')),'the mirror did change during the check');
  const missing='f'.repeat(40);
  const invalidPin=label=>error=>error.code==='DOT_BRIDGE_INVALID_INPUT'&&error.pinnedSourceUnavailable===true&&error.message.includes(`${label} SHA`);
  assert.throws(()=>prepareGithubRepo({github_repo:'fixture/repo',base_sha:missing},{worker:'test'}),invalidPin('base'));
@@ -78,3 +87,64 @@ try {
  git('-C',mirror,'fsck','--full');
  console.log('PASS legacy refs and existing pins survive repeat and failed pinned fetch; settled failure cleans attempt');
 }finally{fs.rmSync(root,{recursive:true,force:true});}
+
+// Several sends at once share one private mirror, and one process at a time may fetch into it. A send waits for the fetch
+// ahead of it in its admission thread; it is not refused. Real server, real send command, a local repository, no network.
+await test('sends that arrive together are all accepted, also after a fetch whose owner was killed',async()=>{
+  const {DotBridgeAdapter}=await import('./conformance/adapter-dot-bridge.mjs');
+  const work=fs.mkdtempSync(path.join(os.homedir(),'.tmp','send-race-'));
+  const src=path.join(work,'src');git('init','-q','-b','main',src);
+  git('-C',src,'config','user.name','Fixture');git('-C',src,'config','user.email','fixture@example.invalid');
+  const commit=text=>{fs.writeFileSync(path.join(src,'file'),text);git('-C',src,'add','.');git('-C',src,'commit','-qm',text);return git('-C',src,'rev-parse','HEAD');};
+  const commits=[commit('one'),commit('two')];
+  // A git whose first fetch stays open until the test lets it go, so that the other sends meet a held mirror; with HOLD
+  // set it starts a fetch and never ends it. A python3 that notes each attempt to take the mirror.
+  const bin=path.join(work,'bin'),attempts=path.join(work,'attempts'),held=path.join(work,'held');fs.mkdirSync(bin);
+  const gate=path.join(work,'gate'),open=path.join(work,'open'),first=path.join(work,'first');execFileSync('mkfifo',[gate]);
+  const tried=()=>fs.existsSync(attempts)?fs.readFileSync(attempts,'utf8').split('\n').length-1:0;
+  const which=name=>execFileSync('/bin/sh',['-c',`command -v ${name}`],{encoding:'utf8'}).trim();
+  const stub=(name,body)=>fs.writeFileSync(path.join(bin,name),`#!/bin/sh\n${body}\nexec ${which(name)} "$@"\n`,{mode:0o700});
+  stub('git',`case " $* " in *" fetch "*)
+  if [ -n "$HOLD" ]; then echo x > "$HOLD"; exec tail -f /dev/null; fi
+  if [ ! -e ${JSON.stringify(open)} ]; then echo x > ${JSON.stringify(first)}; cat ${JSON.stringify(gate)} > /dev/null; fi;;
+esac`);
+  stub('python3',`case "$2" in -*|'') ;; *) echo x >> ${JSON.stringify(attempts)};; esac`);
+  const PATH=[bin,path.dirname(process.execPath),'/usr/bin','/bin'].join(':');
+  const override=githubCloneOverrideKey('fixture/race');
+  const a=new DotBridgeAdapter({serverEnv:{PATH,[override]:'file://'+src}});
+  let owner;
+  try {
+    await a.init();await a.reset();await a.killServer();
+    fs.writeFileSync(path.join(a.home,'.config/dot-bridge/workers.json'),JSON.stringify({workers:{dot:{connections:[{issuer:`http://127.0.0.1:${a.jwksPort}/realms/fake`,subject:'W1',client_id:'pull-test'}],repos:['fixture/race']}}}),{mode:0o600});
+    await a.startServer();
+    const env={...process.env,PATH,HOME:a.home,DALAN_HOME:a.home};
+    for(const name of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','T3CODE_THREAD_ID'])delete env[name];
+    const send=(name,sha)=>new Promise(done=>{
+      const file=path.join(work,name+'.json');
+      fs.writeFileSync(file,JSON.stringify({schema_version:1,request_id:'race_'+name,brief:'say one word',inputs:[{github_repo:'fixture/race',base_sha:sha}],
+        expected_output:'answer',execution_scope:'read-only'}));
+      const child=spawn(process.execPath,['bin/dalan.mjs','submit','--file',file,'--execution','worker','--deliver','none','--consumer','owner-digest','--action','Read it.','--json'],{env,stdio:['ignore','pipe','pipe']});
+      let out='';child.stdout.on('data',b=>out+=b);child.stderr.on('data',b=>out+=b);child.on('close',code=>done({name,code,out}));
+    });
+    const accepted=sends=>{for(const s of sends)assert.equal(s.code,0,s.name+': '+s.out);};
+    const together=Promise.all([0,1,2,3,4].map(i=>send('send_'+i,commits[i%2])));
+    await until(()=>fs.existsSync(first)&&tried()>=15,every(20),{timeoutMs:60000,label:'the other sends met the held mirror'});
+    fs.writeFileSync(open,'x');fs.writeFileSync(gate,'');
+    accepted(await together);
+
+    // A fetch is under way in another process; a send arrives and waits; that process group is killed.
+    const third=commit('three');
+    owner=spawn(process.execPath,['--input-type=module','-e',
+      `import {prepareGithubRepo} from ${JSON.stringify(new URL('../src/projects.mjs',import.meta.url).href)};prepareGithubRepo({github_repo:'fixture/race',base_sha:'${third}'},{worker:'dot'});`],
+      {env:{...env,[override]:'file://'+src,HOLD:held,DOT_BRIDGE_WORKSPACE_ROOT:path.join(a.home,'work')},detached:true,stdio:'ignore'});
+    await until(()=>fs.existsSync(held),every(20),{timeoutMs:30000,label:'the other process is fetching'});
+    fs.writeFileSync(attempts,'');
+    const waiting=send('waits',third);
+    await until(()=>tried()>=2,every(20),{timeoutMs:30000,label:'the send met the held mirror twice'});
+    process.kill(-owner.pid,'SIGKILL');owner=null;
+    accepted([await waiting]);
+  } finally {
+    if(owner)process.kill(-owner.pid,'SIGKILL');
+    await a.close();fs.rmSync(work,{recursive:true,force:true});
+  }
+});
