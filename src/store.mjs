@@ -4861,6 +4861,11 @@ export class Store {
   }
   // The worker record's declaration: true (it can act outside Dalan with its own credentials), false, or undefined.
   workerUnmediatedEffects(worker) { return this.workers.workers.get(worker)?.unmediatedEffects; }
+  // Whether cancelling a job held for this reason frees its lane later with nothing else done (sweepCancelledHolds).
+  static cancelFreesAtLeaseEnd(refusal) { return refusal==='worker_unmediated_effects_undeclared'; }
+  static cancelLaneWords(refusal) { return Store.cancelFreesAtLeaseEnd(refusal)
+    ?'Cancelling the job ends it, and this lane is free again when this claim\'s lease is over.'
+    :'Cancelling the job ends it but does not free this lane, because the run may still be working.'; }
   static UNMEDIATED_EFFECTS_TEXT={
     true:'this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub',
     false:'this worker declares it cannot act outside Dalan; a fenced run can change nothing',
@@ -5413,7 +5418,7 @@ export class Store {
         'Retiring this charge ends the job and frees only its lane; it does not prove the old run stopped. Inspect the held charge with dalan retire list (the retirement policy is off by default; see dalan retire policy show). Running dalan abandon again does not retire it (it is refused as generation_required); retire with dalan retire decide REVIEW_ID --generation N. Then submit a new job for any further work.'}}
     :hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
-      remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked, but only when the epoch was never exposed to those tools; an exposed epoch stays held after revocation, and that release is not stop proof). Retiring this charge ends the job and frees only its lane; it does not prove the old run stopped. Inspect the held charge with dalan retire list (the retirement policy is off by default; see dalan retire policy show). A plain dalan abandon does not retire it (it is refused as generation_required); retire with dalan retire decide REVIEW_ID --generation N. Then submit a new job for any further work. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
+      remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked, but only when the epoch was never exposed to those tools; an exposed epoch stays held after revocation, and that release is not stop proof). Retiring this charge ends the job and frees only its lane; it does not prove the old run stopped. Inspect the held charge with dalan retire list (the retirement policy is off by default; see dalan retire policy show). A plain dalan abandon does not retire it (it is refused as generation_required); retire with dalan retire decide REVIEW_ID --generation N. Then submit a new job for any further work. '+Store.cancelLaneWords(hold.fence_refused)}}:{};
   }
   // Authorization stays with the caller's existing owner/claim checks. Workspace
   // and finish need assignment state, not the activity/report projections.
@@ -7913,7 +7918,7 @@ export class Store {
     if(unproved) {
       this.retirementDecisionInTransaction(hold??old,`${actor}: ${reason}`);
       throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
-        message:`Request ${id}: its run (epoch ${old.epoch}) went quiet without proof that it stopped, and abandoning it does not retire it, so the job stays with that run. It is freed when the run comes back or releases it, or when stop proof is recorded. Cancelling the job ends it but does not free this lane, because the run may still be working.`,
+        message:`Request ${id}: its run (epoch ${old.epoch}) went quiet without proof that it stopped, and abandoning it does not retire it, so the job stays with that run. It is freed when the run comes back or releases it, or when stop proof is recorded. ${Store.cancelLaneWords(hold?hold.fence_refused:this.fenceRefusal(old))}`,
         request_id:id,epoch:old.epoch,retirement_policy:Store.HELD_RUN_RETIREMENT})),{code:'stop_unproved'});
     }
     if(expired) this.recordFencedRecovery(old,reason,actor);
@@ -8319,6 +8324,28 @@ export class Store {
       UNION SELECT c.request_id,c.lane_scope,c.lane_key,1 cancelled_held FROM stop_unproved_holds h CROSS JOIN claims c
       ON c.request_id=h.request_id AND c.claim_id=h.claim_id CROSS JOIN assignments a ON a.request_id=h.request_id
       WHERE h.resolved_at IS NULL AND a.status='cancelled' AND c.worker=?`).all(worker,worker);
+  }
+  // A cancelled job never runs again, so its held charge protects only the worker's capacity. It ends with the claim's lease
+  // when the one thing against releasing it is that the worker declared nothing about outside effects; every other fence
+  // refusal keeps it. The record says the run may have acted. A job ended execution_unknown keeps its charge (v3 W1.2).
+  sweepCancelledHolds(limit) {
+    // Open holds are few, and ones that never qualify must not hide the rest, so the limit counts releases.
+    const held=this.db.prepare(`SELECT c.* FROM stop_unproved_holds h CROSS JOIN claims c ON c.request_id=h.request_id AND c.claim_id=h.claim_id
+      CROSS JOIN assignments a ON a.request_id=h.request_id WHERE h.resolved_at IS NULL AND a.status='cancelled'
+      AND a.cancelled_reason IS NOT 'execution_unknown'`).all();
+    let left=limit;
+    for(const c of held) {
+      if(left<=0) break;
+      if(this.heldAfterStart(c)||!this.leaseExpired(c)||this.fenceRefusal(c)!=='worker_unmediated_effects_undeclared') continue;
+      this.transaction(()=>{
+        if(!this.stopUnprovedHold(c.request_id,c.claim_id)) return;
+        this.db.prepare('UPDATE stop_unproved_holds SET residual=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL')
+          .run('worker_unmediated_effects_possible',c.request_id,c.claim_id);
+        this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'epoch_fenced_no_outside_effect',"bridge: the cancelled job's lease is over");
+        this.laneFreed();
+      });
+      left--;
+    }
   }
   // A job the W4 deadline ended while its epoch was held (heldJobDeadline). Its claim row stays active and fenced.
   static EXECUTION_UNKNOWN_JOB="a.status='cancelled' AND a.cancelled_reason='execution_unknown'";
@@ -9170,8 +9197,8 @@ export class Store {
     const bridge=box.reason==='verified'?`Bridge side: ${box.host_sandboxes} host sandbox check${box.host_sandboxes===1?'':'s'} stopped and verified.`
       :box.reason==='no_host_sandbox_ran'?'Bridge side: no host sandbox ran for this job, so there was nothing to stop here.'
       :`Bridge side: ${box.unverified.length} host sandbox check${box.unverified.length===1?'':'s'} not verified stopped.`;
-    const held=this.db.prepare('SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL LIMIT 1').get(id);
-    const capacity=held?' The lane remains charged while the stop is unverified.':'';
+    const held=this.db.prepare('SELECT fence_refused FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL').all(id);
+    const capacity=!held.length?'':held.every(h=>Store.cancelFreesAtLeaseEnd(h.fence_refused))?" The lane remains charged until that claim's lease is over.":' The lane remains charged while the stop is unverified.';
     return `Withdrawn: the job no longer has authority. ${bridge} Not stopped: the worker's own compute. A hosted agent may keep thinking until its next call; that call is refused. Only a bounded report from the still-authorized original holder can be kept as audit evidence, not a result.${capacity}`;
   }
   // Cancel only while the row is still queued, in one transaction, so a claim cannot slip in between a check and the cancel.
@@ -9309,7 +9336,7 @@ export class Store {
     const done=[];
     // v3 W1.3: an untrusted clock freezes release; nothing expires early and nothing is resurrected.
     if(!this.clockAllowsRelease()) return done;
-    if(!handoffsOnly)this.sweepQueuedFencedCap(limit);
+    if(!handoffsOnly){this.sweepQueuedFencedCap(limit);this.sweepCancelledHolds(limit);}
     const eligible=c=>!this.heldAfterStart(c,c.handoff_pending)
       &&(this.fenceReleases(c)||!this.stopUnprovedHold(c.request_id,c.claim_id))&&this.leaseExpired(c);
     let stale;
