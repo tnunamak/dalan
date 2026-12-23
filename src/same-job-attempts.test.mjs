@@ -24,7 +24,7 @@ const refusal=(fn,code)=>assert.throws(fn,e=>{
 
 // Named workers, each with a live built-in connection, so a job can pass from one to the next. profile() is read at every
 // check, so a test can revoke or narrow a grant while a job is running.
-const conn={dot:'conn-dot',muse:'conn-muse',kite:'conn-kite'};
+const conn={dot:'conn-dot',muse:'conn-muse',kite:'conn-kite',wren:'conn-wren'};
 function bridge(t,{names=['dot','muse'],worker={},limits={},file=':memory:',repositoryReady,copyRepositoryPin,capacity=8}={}) {
   let now=start,mono=5000;
   const parse=config=>parseWorkers({workers:config},{builtin:true,builtinConnectionIds:()=>Object.values(conn)});
@@ -571,5 +571,13 @@ test('a cancelled job keeps its slot after the lease when the run could still ac
     f.quiet(7_200_000);
     assert.throws(()=>f.claim('dot','job_next'),full);
   }
+});
+
+test('a job passes to at most two further workers, also when a fourth is allowed',t=>{
+  const f=bridge(t,{names:['dot','muse','kite','wren']});
+  f.submit('job_three');
+  for(const name of ['dot','muse','kite']) { assert.equal(f.job('job_three').target_worker,name); f.claim(name,'job_three'); f.quiet(); }
+  assert.deepEqual([f.job('job_three').target_worker,f.job('job_three').attempts.list.length],['kite',3]);
+  assert.deepEqual(f.listed('wren'),[],'the fourth worker is never offered it');
 });
 
