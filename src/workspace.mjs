@@ -4,11 +4,12 @@ import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachm
 import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
-import {gitEnv} from './git-env.mjs';
+import {binaryAttribute,gitEnv} from './git-env.mjs';
 import { CREDENTIAL_ISOLATION_UNAVAILABLE } from './host-credential-isolation.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {isUtf8} from 'node:buffer';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy, withCheckOutcome, checkRunOutcome } from './lifecycle.mjs';
@@ -437,6 +438,8 @@ function hunkCountError(file,hunk,lines,index) {
   const right=hunk[0].replace(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/,(_,a,b)=>`@@ -${a},${old} +${b},${added} @@`);
   return coded('patch_hunk_count',`${file}: the hunk ${hunk[0]} has more lines than its header says, and git would leave them out without a message, from ${JSON.stringify(lines[index].slice(0,80))} on. Nothing was applied. Send the patch again with the header ${right}`);
 }
+// Git ends a ---/+++ line with a tab when the name has a space in it.
+const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0,counted=null;
   const lines=patch.split('\n');
@@ -466,8 +469,8 @@ function patchPaths(patch) {
     if(hunk) {counted=hunk;inHeader=false;hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
     else if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
-    if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&line!==`--- a/${current}`)throw new Error('patch header path mismatch');oldHeader=true;}
-    if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&line!==`+++ b/${current}`)throw new Error('patch header path mismatch');newHeader=true;}
+    if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&!namesPath(line,`--- a/${current}`))throw new Error('patch header path mismatch');oldHeader=true;}
+    if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&!namesPath(line,`+++ b/${current}`))throw new Error('patch header path mismatch');newHeader=true;}
     if(/^(new file mode|old mode|new mode) (120000|160000)/.test(line)||/^(rename|copy) (from|to) /.test(line)) throw new Error('symlink, submodule or rename denied');
   }
   if(current&&oldHeader!==newHeader) throw new Error('incomplete patch headers');
@@ -844,6 +847,16 @@ function gitPathRead(text) {
     else bytes.push(named[next]??next.charCodeAt(0));
   }
   return Buffer.from(bytes).toString('utf8');
+}
+// A patch is kept and sent as text, which would change a file that is not UTF-8. Git writes a file as a binary patch when
+// told that it is binary.
+function asBinary(files,run) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-attributes-'));
+  try {
+    const file=path.join(dir,'attributes');
+    fs.writeFileSync(file,files.map(binaryAttribute).join(''));
+    return run(['-c',`core.attributesFile=${file}`]);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 }
 // The paths one diff section names: its ---/+++ lines, and its header when both sides spell the same path.
 function sectionPaths(lines) {
@@ -1388,13 +1401,27 @@ export class Workspace {
       if(outside.length) throw Object.assign(new Error(`output_paths_violation: the workspace changed files outside output_paths (${[...only].join(', ')}): ${[...new Set(outside)].sort().slice(0,10).join(', ')}. A read-only job may change only its declared output files, as regular files; remove the others.`),{outputViolation:true});
     }
     base=this.deltaBase(dir,base);
-    // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
-    let patch=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--binary',base,'--']);
     const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'})));
+    const omissions=[],omit=(file,size,reason)=>{omissions.push({path:file,size,reason});changed.add(file);};
+    // Names are written as they are, so apply_patch and a publisher can read them; one that is not UTF-8 stays in git's octal form.
+    const names=[...changed].some(file=>RAW_NAME.test(file))?[]:['-c','core.quotePath=false'];
+    // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
+    const tracked=(only=[],config=[])=>git(['-C',dir,...names,...config,'diff','--no-ext-diff','--no-textconv','--binary',base,'--',...only],{encoding:'buffer'});
+    let bytes=tracked();
+    if(!isUtf8(bytes)) {
+      const unreadable=[...changed].filter(file=>!RAW_NAME.test(file)&&!isUtf8(tracked([`:(literal)${file}`])));
+      asBinary(unreadable,config=>{
+        bytes=tracked([],config);
+        if(isUtf8(bytes)) return;
+        // The repository says that these are text. They are named as left out rather than changed.
+        bytes=tracked(unreadable.map(file=>`:(exclude,literal)${file}`),config);
+        for(const file of unreadable) omit(file,null,'non_utf8_content');
+      });
+    }
+    let patch=bytes.toString('utf8');
     const others=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
     if(others.status!==0) throw new Error('cannot enumerate untracked files');
     const files=splitNames(others.stdout).filter(file=>!isGenerated(file));
-    const omissions=[],omit=(file,size,reason)=>{omissions.push({path:file,size,reason});changed.add(file);};
     for(const file of files.slice(UNTRACKED_FILE_COUNT)) omit(file,null,'too_many_untracked_files');
     for(const file of files.slice(0,UNTRACKED_FILE_COUNT)) {
       // A check runs inside this workspace and may leave or briefly create entries the worker never addresses by path: lock files
@@ -1412,10 +1439,13 @@ export class Workspace {
       if(!entry.isFile()) {omit(file,entry.size,'not_regular_file');continue;}
       if(entry.size>UNTRACKED_FILE_CAP) {omit(file,entry.size,'too_large');continue;}
       try{fs.accessSync(source,fs.constants.R_OK);}catch{omit(file,entry.size,'unreadable');continue;}
-      const result=spawnSync('git',['diff','--no-index','--no-ext-diff','--no-textconv','--binary','--','/dev/null',file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,env:gitEnv()});
+      const added=(config=[])=>spawnSync('git',['-c','core.quotePath=false',...config,'diff','--no-index','--no-ext-diff','--no-textconv','--binary','--','/dev/null',file],{cwd:dir,timeout:10000,maxBuffer:12*1024*1024,env:gitEnv()});
+      let result=added();
+      if(result.status===1&&!result.error&&!isUtf8(result.stdout)) result=asBinary([file],added);
       if(result.error||result.status!==1) {if(!fs.existsSync(source)) continue;omit(file,entry.size,result.error?.code==='ENOBUFS'?'too_large':'diff_failed');continue;}
-      if(Buffer.byteLength(patch)+Buffer.byteLength(result.stdout)>DIFF_TOTAL_CAP) {omit(file,entry.size,'diff_total_cap');continue;}
-      patch+=result.stdout;changed.add(file);
+      if(!isUtf8(result.stdout)) {omit(file,entry.size,'non_utf8_content');continue;}
+      if(Buffer.byteLength(patch)+result.stdout.length>DIFF_TOTAL_CAP) {omit(file,entry.size,'diff_total_cap');continue;}
+      patch+=result.stdout.toString('utf8');changed.add(file);
     }
     // Defense in depth for implementation jobs: apply_patch and the post-check restore keep the diff inside scope_paths and output_paths,
     // and this refuses a diff that still carries anything else. `changed` holds tracked changes (a tracked file under node_modules or target

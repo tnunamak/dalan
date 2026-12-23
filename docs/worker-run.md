@@ -29,7 +29,7 @@ A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO
 
 1. Dalan makes a new folder with the exact commit of the job. It fetches with your own Git sign-in, so a private repository works when `git fetch` works for you. Files that Dalan withholds are not in the folder.
 2. It starts the command in that folder, with the job as its last argument. You see what the command says while it runs.
-3. It sends back the changes and the command's last words, removes the folder, and waits for the next job.
+3. It sends back the changes and what the command said, removes the folder when nothing in it would be lost, and waits for the next job. A very long answer keeps its start and its end, and says that the middle was cut.
 
 The result line says `done` or `blocked`. `not tested` means that the command reported no test run; `the worker says: tests passed` is what the command printed, not a check by Dalan.
 
@@ -37,7 +37,19 @@ The result line says `done` or `blocked`. `not tested` means that the command re
 
 A job is `blocked` when its command stopped with an error after 30 s or more, reached the time limit, ended without saying anything, or changed no file for a job that should change code. The report names the worker, says which of these happened and gives the command's last lines. A program cannot tell a used-up allowance from another error, so **Dalan does not give such a job to another worker by itself**. Send it again, to the same worker or to another allowed one, if you want that.
 
-The runner removes a job's folder when Dalan has the work, or when the job is over on purpose (you cancelled it, or stopped the runner). Otherwise it keeps the folder and says where it is: the changes could not be sent, Dalan would not take the result, or Dalan did not answer and you stopped the runner. After a result that Dalan would not take, the runner also stops.
+## When the folder stays
+
+**A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** The one exception is a job that you cancelled. In every other case (a finished job, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
+
+- changed or new files that could not be sent, for example a symbolic link, a file that is too large, or a repository inside the repository;
+- commits on another branch, commits that the changes do not hold, and a stash;
+- files that the repository ignores, such as `node_modules/` or a report written to an ignored folder;
+- files that the command wrote beside the working folder;
+- anything, when the folder can no longer be read with git.
+
+The job's result, or its progress when the job went back to the queue, says the same. After a job that did deliver its result, a folder that holds nothing but ignored files stays only until a later job leaves such files, so that they cannot fill the disk. The other kept folders stay until you delete them; they are under `worker-run/NAME/jobs` in Dalan's data folder.
+
+After a result that Dalan would not take, the runner also stops. While Dalan does not answer, the runner tries again, and after a minute it says what it waits for.
 
 ## Inside a job
 
@@ -47,7 +59,7 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 
 ## Stop, limits and failures
 
-- **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command.
+- **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command. When Dalan does not answer, the runner says that Dalan still holds the job; start it again to settle that.
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
 - **`--max 60m`** is the longest one job may take; `90s` and `2h` work too.
 - **`--quiet`** keeps the command's output off the terminal.
@@ -58,6 +70,7 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 ## Not covered
 
 - One job at a time for each worker name.
+- Changes go back as one patch: no symbolic links, no new submodules, and no file whose own part of the patch is over 256 KB.
 - A command cannot ask you a question while it works, and reads no notes: a note you send then is not given to it, and the job's result says so.
 - The runner does not start by itself after a restart of the computer.
 - On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, a later start cannot prove that a command has stopped when its first process has ended, and a process that leaves the command's process group is not found.

@@ -5,12 +5,15 @@
 Dalan can now start your second agent for you: you run one command in a terminal and leave it open, and you do not type anything into that agent.
 
 - **`dalan worker run NAME -- COMMAND...`** waits for jobs and starts your command for each one, in a new folder with the exact commit of the job. The changes and the command's last words come back to you. The command runs with your own rights, without a sandbox; read [Let Dalan start your agent](docs/worker-run.md) first.
+- **Nothing that did not reach you is deleted.** The runner keeps a job's folder when it holds anything Dalan did not get (a commit on another branch, a stash, ignored files, changes that could not be sent) and says where it is. A job you cancel is the exception.
 - **`dalan try --local` prints the line for it,** ready to copy, with the flags that fit the OpenCode you have.
 - **A note you send while the command runs is not given to it,** and the job's result says so.
 - **A job that the command did not finish stays with you.** When it stops with an error, runs out of time or does nothing, the report names the worker and gives its last lines. Dalan does not give the job to another worker by itself.
 - **The second agent cannot hand its job on.** In a job that Dalan started, sending work and changing settings are refused, through the plugin and through the `dalan` command. This stops mistakes, not a hostile agent.
 - **When no worker is listening, Dalan says what to tell your agent.**
 - **A warning from `dalan submit` shows its words** and no longer `[object Object]`.
+- **A worker can change a file whose name has a space.** Dalan refused such a patch with "patch header path mismatch".
+- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is.
 
 ## 0.9.110
 

@@ -13,3 +13,7 @@ export function gitEnv(base=process.env) {
     GIT_CONFIG_COUNT:'4',GIT_CONFIG_KEY_0:'core.hooksPath',GIT_CONFIG_VALUE_0:'/dev/null',GIT_CONFIG_KEY_1:'core.fsmonitor',GIT_CONFIG_VALUE_1:'false',
     GIT_CONFIG_KEY_2:'core.excludesFile',GIT_CONFIG_VALUE_2:'/dev/null',GIT_CONFIG_KEY_3:'core.attributesFile',GIT_CONFIG_VALUE_3:'/dev/null'};
 }
+
+// A line for a git attributes file: git then writes this one file as a binary patch. Glob signs and quotes in the name
+// are taken as they are written.
+export const binaryAttribute = file => `"/${file.replace(/[*?[\\]/g,'\\$&').replace(/[\\"]/g,'\\$&').replace(/\n/g,'\\n').replace(/\t/g,'\\t')}" -diff\n`;

@@ -1,0 +1,229 @@
+// A job's folder for `dalan worker run`: how it is made, what is sent back from it, and what in it Dalan does not have.
+import { execFile } from 'node:child_process';
+import { isUtf8 } from 'node:buffer';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { writeAtomic } from './as-files.mjs';
+import { binaryAttribute, gitEnv } from './git-env.mjs';
+import { sensitivePolicyPaths, withheldRepoPath } from './submission-policy.mjs';
+import { endCommand } from './worker-command.mjs';
+
+export const PATCH_BYTES = 262_144; // the most apply_patch takes at once
+const NAMES_SHOWN = 5;
+// What this program itself puts into a job's folder, beside the working folder `work`.
+const OWN = new Set(['work', 'source.git', 'index', 'sender.patch', 'changes.patch', 'check.index']);
+const run = promisify(execFile);
+const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
+// A fault of this job that the sender can read: a blocked report's code, and why.
+export const fault = (code, message) => Object.assign(new Error(message), { blocked: code });
+const repositoryOf = assignment => assignment.inputs?.find(input => input.github_repo);
+
+async function git(dir, args, env, encoding = 'utf8') {
+  return (await run('git', ['-C', dir, ...args], { env, encoding, maxBuffer: 256 * 1024 * 1024, timeout: 600_000 })).stdout;
+}
+
+// Makes `work` with the job's exact commit, fetched with your own git sign-in. Files that Dalan withholds are left out
+// of every commit the folder gets, so their content is not in it in any form. Returns where the command starts: the
+// commit the changes are compared with, and every commit that the folder has before the command runs.
+export async function prepareFolder(assignment, folder, env) {
+  const work = path.join(folder, 'work'), source = path.join(folder, 'source.git');
+  fs.mkdirSync(work, { recursive: true, mode: 0o700 });
+  // Fetching uses your git configuration; everything else runs without it.
+  // Git never looks above the job's folder, also when the command has removed `.git`.
+  const own = { GIT_CEILING_DIRECTORIES: folder, GIT_AUTHOR_NAME: 'Dalan', GIT_AUTHOR_EMAIL: 'dalan@localhost', GIT_COMMITTER_NAME: 'Dalan', GIT_COMMITTER_EMAIL: 'dalan@localhost' };
+  const plain = { ...gitEnv(env), ...own };
+  const raw = (dir, args, extra = {}, base = plain) => git(dir, args, { ...base, ...extra });
+  const out = async (...call) => (await raw(...call)).trim();
+  await out(work, ['init', '-q']);
+  const input = repositoryOf(assignment);
+  if (input) await checkOut();
+  // A job without a repository starts from nothing; an empty commit says so.
+  else await out(work, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'No repository']);
+  const base = await out(work, ['rev-parse', 'HEAD']);
+  return { base, commits: (await out(work, ['rev-list', '--all', '--reflog', 'HEAD'])).split('\n') };
+
+  async function checkOut() {
+    // SSH must not stop to ask for a password or a new host either; a command of your own for it is left as it is.
+    const sshIsYours = env.GIT_SSH_COMMAND || env.GIT_SSH || await out(folder, ['config', '--get', 'core.sshCommand'], {}, env).catch(() => '');
+    const mine = { ...env, GIT_TERMINAL_PROMPT: '0', ...(sshIsYours ? {} : { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' }) };
+    // A job that looks at a change and changes nothing also gets the changed commit.
+    const reads = assignment.review || assignment.execution_scope !== 'implementation';
+    const commits = [input.base_sha, ...(input.head_sha && reads ? [input.head_sha] : [])];
+    await out(folder, ['init', '-q', '--bare', source]);
+    let failure;
+    for (const url of [`https://github.com/${input.github_repo}`, `git@github.com:${input.github_repo}.git`]) {
+      try { await out(source, ['fetch', '-q', '--no-tags', '--depth', '1', url, ...commits], {}, mine); failure = null; break; }
+      catch (error) { failure ??= firstLine(error.stderr || error.message); }
+    }
+    if (failure) throw fault('pin_unavailable', `your git sign-in could not fetch ${input.github_repo} at ${input.base_sha.slice(0, 12)}: ${failure}`);
+    const policy = sensitivePolicyPaths();
+    if (policy.error) throw fault('needs_decision', `the list of files to withhold cannot be read: ${policy.error}`);
+    const excluded = (assignment.scope_excluded ?? []).map(entry => entry.path);
+    const withheld = file => excluded.some(path_ => file === path_ || file.startsWith(`${path_}/`)) || withheldRepoPath(file, policy.paths);
+    const files = async commit => (await raw(source, ['ls-tree', '-r', '-z', '--name-only', commit])).split('\0').filter(Boolean);
+    const held = [];
+    for (const commit of commits) held.push((await files(commit)).filter(withheld));
+    if (held.some(list => list.length)) {
+      let parent = null;
+      for (const [i, commit] of commits.entries()) {
+        // Git wants a work tree named to change an index, also when it touches no file in it.
+        const index = { GIT_INDEX_FILE: path.join(folder, 'index'), GIT_WORK_TREE: work };
+        await out(source, ['read-tree', commit], index);
+        for (let at = 0; at < held[i].length; at += 500) await out(source, ['update-index', '--force-remove', '--', ...held[i].slice(at, at + 500)], index);
+        const tree = await out(source, ['write-tree'], index);
+        commits[i] = parent = await out(source, ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'The job\'s commit, without withheld files']);
+      }
+    }
+    const refs = ['refs/heads/dalan-base', 'refs/heads/dalan-head'].slice(0, commits.length);
+    for (const [i, commit] of commits.entries()) await out(source, ['update-ref', refs[i], commit]);
+    await out(work, ['fetch', '-q', '--update-shallow', source, ...refs.map(ref => `${ref}:${ref}`)]);
+    await out(work, ['checkout', '-q', '--detach', commits.at(-1)]);
+    fs.rmSync(source, { recursive: true, force: true });
+    if (input.input_patch) {
+      const file = path.join(folder, 'sender.patch');
+      fs.writeFileSync(file, input.input_patch);
+      try {
+        // The sender's checkout may already be in the commit.
+        await out(work, ['apply', '--reverse', '--check', file]).catch(() => out(work, ['apply', '--whitespace=nowarn', ...excluded.map(name => `--exclude=${name}`), file]));
+      } catch (error) { throw fault('patch_does_not_apply', `the sender's patch does not apply: ${firstLine(error.stderr || error.message)}`); }
+      // Also a file that the repository ignores: it is the sender's, so it is part of the start.
+      await out(work, ['add', '-A', '-f']);
+      await out(work, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'The sender\'s patch']);
+    }
+  }
+}
+
+// Git on a folder after the command. The repository is named, so nothing that the command left chooses another one, and
+// the index is this program's own, so nothing that the command told its index hides a change.
+function checker(folder, env) {
+  const work = path.join(folder, 'work'), index = path.join(folder, 'check.index');
+  const settings = { ...gitEnv(env), GIT_CEILING_DIRECTORIES: folder, GIT_DIR: path.join(work, '.git'), GIT_WORK_TREE: work, GIT_INDEX_FILE: index };
+  const raw = (args, encoding) => git(work, ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.quotePath=false', ...args], settings, encoding);
+  const text = async args => (await raw(args)).trim();
+  const list = async args => (await raw(args)).split('\0').filter(Boolean);
+  const indexOf = async commit => { fs.rmSync(index, { force: true }); await raw(['read-tree', commit]); };
+  // The files as they are now, as a tree of git. Files that the repository ignores are not in it.
+  const now = async base => { await indexOf(base); await raw(['add', '-A']); return text(['write-tree']); };
+  return { work, raw, text, list, indexOf, now };
+}
+
+const DIFF = ['diff', '--binary', '--full-index', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
+
+// Everything that differs from the start, also what the command committed or newly made, as one patch. The patch is
+// sent as text, so git writes a file that is not UTF-8 as a binary patch. The patch is then tried on the start: it must
+// give exactly the folder's files, or nothing of it is sent.
+export async function folderPatch(folder, start, env) {
+  const { work, raw, list, text, indexOf, now } = checker(folder, env);
+  const tree = await now(start.base);
+  const files = await list(['diff', '--name-only', '--no-renames', '-z', start.base, tree, '--']);
+  const diff = only => raw([...DIFF, start.base, tree, '--', ...only], 'buffer');
+  let bytes = await diff([]);
+  if (!isUtf8(bytes)) {
+    const unreadable = [];
+    for (const file of files) if (!isUtf8(await diff([`:(literal)${file}`]))) unreadable.push(file);
+    const info = path.join(work, '.git', 'info');
+    fs.mkdirSync(info, { recursive: true });
+    fs.appendFileSync(path.join(info, 'attributes'), `\n${unreadable.map(binaryAttribute).join('')}`);
+    bytes = await diff([]);
+    if (!isUtf8(bytes)) throw fault('patch_does_not_apply', 'a changed file is not UTF-8 text, and git would not write it as a binary patch');
+  }
+  const patch = bytes.toString('utf8');
+  if (patch) {
+    const file = path.join(folder, 'changes.patch');
+    fs.writeFileSync(file, patch);
+    await indexOf(start.base);
+    await raw(['apply', '--cached', '--whitespace=nowarn', file]);
+  }
+  if ((patch ? await text(['write-tree']) : await text(['rev-parse', `${start.base}^{tree}`])) !== tree) throw fault('patch_does_not_apply', 'the patch does not give the same files as the folder');
+  return { tree, files, patch };
+}
+
+const few = names => names.length > NAMES_SHOWN ? `${names.slice(0, NAMES_SHOWN).join(', ')} and ${names.length - NAMES_SHOWN} more` : names.join(', ');
+
+// What in the folder differs from the start and is not in `have`, the tree of the files that Dalan has (null: none).
+// `kept` says it in words; `ignored` names the files that the repository ignores, by their first folder.
+export async function folderLeft(folder, start, have, env) {
+  const { work, raw, text, list, now } = checker(folder, env);
+  const tree = await now(start.base), atStart = await text(['rev-parse', `${start.base}^{tree}`]);
+  const kept = [];
+  if (tree !== atStart && tree !== have) kept.push(`changed files: ${few(await list(['diff', '--name-only', '--no-renames', '-z', have ?? atStart, tree, '--']))}`);
+
+  // Commits that the patch stands for are those the folder is on, and only when Dalan has these files and they differ.
+  const covered = tree !== atStart && tree === have;
+  const stashed = await text(['rev-parse', '-q', '--verify', 'refs/stash'])
+    .then(async () => (await text(['rev-list', '-g', 'refs/stash'])).split('\n'), error => { if (error.code !== 1) throw error; return []; });
+  const made = (await text(['rev-list', '--all', '--reflog', 'HEAD', '--not', ...start.commits, ...stashed, ...(covered ? ['HEAD'] : [])])).split('\n').filter(Boolean);
+  if (made.length) {
+    const tips = (await text(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads', 'refs/tags'])).split('\n')
+      .map(line => line.split(' ')).filter(([commit, name]) => made.includes(commit) && !/^dalan-(base|head)$/.test(name)).map(([, name]) => name);
+    kept.push(`${made.length} commit${made.length === 1 ? '' : 's'}${tips.length ? ` (${few(tips)})` : ''}`);
+  }
+  if (stashed.length) kept.push('a stash');
+
+  const beside = fs.readdirSync(folder).filter(name => !OWN.has(name));
+  if (beside.length) kept.push(`files beside the working folder: ${few(beside)}`);
+  // Git looks into no submodule that was not set up, so what a command writes there is in no list of git's.
+  for (const line of await list(['ls-tree', '-r', '-z', start.base])) {
+    const [mode, name] = [line.slice(0, 6), line.slice(line.indexOf('\t') + 1)];
+    if (mode !== '160000') continue;
+    let inside = [];
+    try { inside = fs.readdirSync(path.join(work, name)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (inside.length) kept.push(`files in the submodule folder ${name}`);
+  }
+  const ignored = [...new Set((await list(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory', '-z']))
+    .map(name => name.includes('/') ? `${name.slice(0, name.indexOf('/'))}/` : name))];
+  return { kept, ignored: ignored.length ? few(ignored) : '' };
+}
+
+// Whole files per piece; one file's part is never cut.
+export function patchPieces(patch, limit = PATCH_BYTES) {
+  const pieces = [];
+  let size = 0;
+  for (const file of patch.split(/^(?=diff --git )/m)) {
+    const bytes = Buffer.byteLength(file);
+    if (bytes > limit) throw fault('patch_does_not_apply', 'one changed file is too large to send back');
+    if (pieces.length && size + bytes <= limit) { pieces[pieces.length - 1] += file; size += bytes; }
+    else if (file) { pieces.push(file); size = bytes; }
+  }
+  return pieces;
+}
+
+export const anything = left => left.kept.length > 0 || Boolean(left.ignored);// What would be lost, in words.
+export const some = left => [...left.kept, ...(left.ignored ? [`files that the repository ignores: ${left.ignored}`] : [])].join('; ');
+
+// The folders of one runner, under `mine`: what Dalan does not have of one, and the one place that deletes one.
+export function folderKeeper({ mine, env, report }) {
+  const jobs = path.join(mine, 'jobs'), ignoredKept = path.join(mine, 'ignored-kept.json');
+  // Removes one job's folder, and nothing outside this runner's own jobs folder.
+  const remove = folder => {
+    if (!folder || path.dirname(path.resolve(folder)) !== jobs) return;
+    try { fs.rmSync(folder, { recursive: true, force: true }); }
+    catch (error) { report(`Could not remove ${folder}: ${error.code ?? error.message}`); }
+  };
+  // What is in a job's folder that differs from its start and is not in `have`. What cannot be read counts as such.
+  const inspect = async (record, have = null) => {
+    try { return await folderLeft(record.folder, record.start, have, env); }
+    catch (error) { return { kept: [`what Dalan cannot read in it (${firstLine(error.stderr || error.message)})`], ignored: '' }; }
+  };
+  // A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.
+  // `have` is the tree of the files that Dalan has; `delivered` says that it has the result and that only ignored files
+  // may stay behind. A job that its sender cancelled is the one exception.
+  const settle = async (record, { have = null, delivered = false, cancelled = false } = {}) => {
+    const { folder } = record;
+    if (!folder || !fs.existsSync(folder)) return;
+    if (record.command && !(await endCommand(record.command, { own: true, graceMs: 0 })).ended) { report(`The work is kept in ${folder}`); return; }
+    // Without a start, the command never ran: nothing in the folder is its work.
+    if (cancelled || !record.start) { remove(folder); return; }
+    const left = await inspect(record, have);
+    if (!anything(left)) { remove(folder); return; }
+    if (left.kept.length || !delivered) { report(`The work is kept in ${folder}\n       Not sent: ${some(left)}`); return; }
+    // Only ignored files are left, of a job whose result Dalan has. One such folder stays, so they cannot fill the disk.
+    let before;
+    try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')).folder; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (before !== folder) remove(before);
+    writeAtomic(ignoredKept, `${JSON.stringify({ folder })}\n`);
+    report(`Files that the repository ignores were not sent (${left.ignored}). They stay in ${folder} until a later job leaves such files.`);
+  };
+  return { inspect, settle };
+}
