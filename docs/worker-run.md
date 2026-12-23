@@ -39,7 +39,7 @@ A job is `blocked` when its command stopped with an error after 30 s or more, re
 
 ## When the folder stays
 
-**A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** The one exception is a job that you cancelled. In every other case (a finished job, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
+**A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** There are two exceptions: a job that you cancelled, and a folder that holds nothing but ignored files after its result arrived (see below). In every other case (a finished job, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
 
 - changed or new files that could not be sent, for example a symbolic link, a file that is too large, more than 200 new files, or a repository inside the repository;
 - commits on another branch, commits that the changes do not hold, and a stash;
