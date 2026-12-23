@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+An app that comes with Dalan can let a person you know take jobs from this computer after one click, without a code or a terminal.
+
+### Changes
+
+- **One click in the app lets a known person's computer in.** It then signs in with its own key, takes only the jobs meant for it, and has no repository until one is allowed. Only a click in the app that started Dalan can approve: no command, agent tool or web address can.
+- **The app can end this at any time.** The person's computer is refused at its next step, also during a job, and jobs waiting for it are given to nobody else.
+- **Nothing changes for a Dalan that you start yourself.** The feature is off unless an app starts Dalan with it. For people who build such an app: [Approvals from an app that ships Dalan](docs/app-approval.md).
+
 ## 0.9.111
 
 One command makes the coding agent you already have a Dalan worker, the first job you send goes through, and the approval screen says in plain words who gets your code.
