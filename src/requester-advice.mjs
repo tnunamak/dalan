@@ -83,6 +83,7 @@ const facts = new Map(Object.entries({
   action_changed:['admission','This request ID was already admitted with a different action.','Send changed intent under a new request ID; keep the same request ID only to repeat the same request.'],
   consumer_unreachable:['admission','The named consumer cannot receive or read this job\'s result, so it would go unread.','Submit with --wait so this caller takes the result in, or name --consumer owner-digest (in a tool call: consumer owner-digest) and read it with dalan get / dalan wait; for continuing work use dalan_work_offer.'],
   input_ref_required:['admission','The brief names an input that this job does not bind to bytes this requester owns.','Bind every [[input:ALIAS]] in input_files to the exact repository file or sealed artifact, then resubmit.'],
+  build_input_unpublished:['admission','The matching local checkout has work that the published revision may omit.','Name a published revision explicitly to omit the local work, or arrange an approved publication and name that revision.'],
   input_unverified:['admission','A job input does not match its declared repository pin, digest, size, generation or media type, is not a confined regular file, or is not kept until the job\'s deadline plus its readback period.','Prepare the input again (a fresh sealed upload or the exact pinned file) and resubmit with its exact fields.'],
   immutable_input_unsupported:['admission','A job input is not an immutable input this bridge supports (a full commit ID, a supported artifact kind, projection and media type).','Pin a full commit ID, or prepare the input as a supported sealed artifact with a supported media type, and resubmit.'],
   invalid_arguments:['runner','The arguments are invalid or out of bounds for this read.','Fix the arguments (entry name, offset, max_bytes) to the documented bounds and retry.'],
@@ -235,6 +236,16 @@ export const safeDeferHint=value=>Number.isSafeInteger(value)&&value>=60&&value<
 function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   const acceptanceCheck=definiteAcceptanceCheckError(error);
   if(acceptanceCheck) return acceptanceCheck;
+  if(!mutationSent && error?.code==='build_input_unpublished' && error.request_certainty==='not_sent') {
+    const item=adviceFor('build_input_unpublished');
+    const { changed, commits }=error.unpublished_counts??{};
+    const validCount=value=>Number.isSafeInteger(value)&&value>=0;
+    const counts=validCount(changed)&&validCount(commits)?{changed,commits}:null;
+    // The message was written on this computer from the sender's own folder: it names that folder and the choices.
+    return {code:item.code,cause_code:item.code,request_certainty:'not_sent',
+      error:error.message||item.cause,requester_advice:[item],
+      ...(counts?{unpublished_counts:counts}:{})};
+  }
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
     return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),

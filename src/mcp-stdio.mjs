@@ -24,7 +24,7 @@ import { OLDER_UNREAD_CONTINUATION } from './inbox.mjs';
 import { encodeRequesterResult, isOwnerWorkReply } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
-import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
+import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
@@ -90,7 +90,7 @@ const submitProperties = {
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
-  base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch. A branch named here is also the target branch a published patch goes to.' },
+  base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch; a send that would leave work of your checkout behind is then answered with the choices first. "working-tree" (read-only jobs) takes your checkout\'s tracked changes and unpushed commits along; files git does not track are never sent. A branch named here is also the target branch a published patch goes to.' },
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. Only the name of a configured worker is accepted here.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
@@ -547,7 +547,7 @@ function normalizedAssignment(args) {
   if (taskInstructionFields(args).length) throw fail('supply task or assignment brief/objective/stop_rule, not both');
   if (args.repo !== undefined && (!Array.isArray(args.assignment.inputs) || args.assignment.inputs.length)) throw fail('repo and base require empty assignment.inputs');
   const assignment = { ...args.assignment, ...(args.task !== undefined ? { brief: args.task } : {}),
-    ...(args.repo !== undefined ? { inputs: [{ github_repo: args.repo, base_sha: args.base, head_sha: args.base, ...(args.base_ref !== undefined ? { base_ref: args.base_ref } : {}) }] } : {}) };
+    ...(args.repo !== undefined ? { inputs: [repositoryInput(args)] } : {}) };
   return assignment;
 }
 
@@ -600,9 +600,9 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if(forecast)validateMcpSubmitControls({...rawArgs,dry_run:true});
   try { rawArgs = withResolvedConsumer(rawArgs); }
   catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
-  let args = rawArgs, filled = [];
+  let args = rawArgs, filled = [], excludeSensitive = false;
   const shorthand = expandShorthand(rawArgs);
-  try { ({ args, filled } = await completeRequest(shorthand.args)); filled = [...shorthand.defaulted, ...filled]; }
+  try { ({ args, filled, excludeSensitive = false } = await completeRequest(shorthand.args)); filled = [...shorthand.defaulted, ...filled]; }
   catch (e) { return { isError: true, value: { error: e.message, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } }; }
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
@@ -611,6 +611,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if (!forecast && !args.dry_run && rawArgs.return_to !== undefined) flags.push('--deliver', rawArgs.return_to);
   else if (route !== 'none') flags.push('--deliver', route);
   if (args.worker) flags.push('--worker', args.worker);
+  if (excludeSensitive) flags.push('--exclude-sensitive');
   for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
   if (args.priority_class === 'background') flags.push('--background');
@@ -1084,9 +1085,14 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const refusal=workOfferRepositoryRefusal(rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
       }
+      let excludeSensitive=false;
       if(rawArgs.assignment!==undefined&&submitsAssignment) {
-        try { ({args,filled}=await complete(rawArgs)); }
-        catch(e) { throw unavailable(['invalid_repo','invalid_base','base_unresolved','repo_not_allowed'].includes(e?.code)?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
+        try { ({args,filled,excludeSensitive=false}=await complete(rawArgs)); }
+        catch(e) {
+          // The reply about unpushed work names the folder, the files and the choices: it goes out whole.
+          if(e?.request_certainty==='not_sent') return asResult({isError:true,value:{code:e.code,error:e.message,request_certainty:'not_sent',selected_worker:null}});
+          throw unavailable(['invalid_repo','invalid_base','base_unresolved','repo_not_allowed'].includes(e?.code)?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.');
+        }
       }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(offering&&a)portable(a,args);
@@ -1231,6 +1237,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
           ...(args.overlap===true?{overlap:true}:{}),
           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
+          ...(excludeSensitive?{exclude_sensitive:true}:{}),
           // A plain request (defaults filled for implementation work) asks for the usual landing: the owner's tools open a PR for it.
           ...(name==='dalan_work_offer'&&!correcting&&filled.length&&a.execution_scope==='implementation'?{meta:{objective_key:'plain-request'}}:{}),
           ...(correcting?{revises:{prior_id:prior,prior_token:token,withdraw_prior:true,require_active_prior:true}}

@@ -83,7 +83,7 @@ test('CLI validates and wires only explicit nested attempts',()=>{
   assert.equal(submit(['--attempt-opt-out']).has('--attempt-opt-out'),true);
   assert.equal(submit(['--attempt-pin','muse']).value('--attempt-pin'),'muse');
   assert.ok(cli.includes('applySubmitAttemptFlags(body,parsedOptions)'));
-  assert.ok(cli.indexOf('applySubmitAttemptFlags(body,parsedOptions)')<cli.indexOf('await pinRepositoryInputs(body.inputs)'));
+  assert.ok(cli.indexOf('applySubmitAttemptFlags(body,parsedOptions)')<cli.indexOf('await pinRepositoryInputs(body.inputs,'));
   // The same translation the CLI makes: each parsed attempt option becomes one entry.
   const apply=(b,args)=>{
     const parsed=submit(args);

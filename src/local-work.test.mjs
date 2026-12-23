@@ -1,0 +1,141 @@
+// The folder question, on a real repository with a local "origin": url.insteadOf stands in for GitHub.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { completeShortCommit, inspectLocalWork, workingTreeDiff } from './local-work.mjs';
+
+process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+for (const name of ['GIT_AUTHOR_NAME', 'GIT_COMMITTER_NAME']) process.env[name] = 'fixture';
+for (const name of ['GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_EMAIL']) process.env[name] = 'fixture@example.invalid';
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const write = (dir, file, text) => { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), text); };
+const commit = (dir, message) => { git(dir, 'add', '-A'); git(dir, 'commit', '-qm', message); return git(dir, 'rev-parse', 'HEAD'); };
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'local-work-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bare = path.join(root, 'origin.git'), shop = path.join(root, 'shop');
+  git(root, 'init', '-q', '--bare', '-b', 'main', bare);
+  git(root, 'init', '-q', '-b', 'main', shop);
+  git(shop, 'remote', 'add', 'origin', 'https://github.com/you/shop.git');
+  git(shop, 'config', `url.${bare}.insteadOf`, 'https://github.com/you/shop.git');
+  write(shop, 'src/login.js', 'export const login = 1;\n');
+  write(shop, 'old.js', 'old\n');
+  write(shop, '.gitignore', 'secret.local\n');
+  const first = commit(shop, 'first');
+  git(shop, 'push', '-qu', 'origin', 'main');
+  return { root, bare, shop, first };
+}
+
+test('a clean checkout, and one behind origin, hold nothing GitHub lacks', async t => {
+  const { shop, first } = fixture(t);
+  let work = await inspectLocalWork('You/Shop', { cwd: path.join(shop, 'src') });
+  assert.equal(work.inspected, true);
+  assert.equal(work.folder, fs.realpathSync(shop));
+  assert.deepEqual([work.changed, work.commits, work.branch, work.defaultBranch], [[], 0, 'main', 'main']);
+  write(shop, 'src/login.js', 'export const login = 2;\n');
+  commit(shop, 'second');
+  git(shop, 'push', '-q');
+  git(shop, 'reset', '-q', '--hard', first);
+  work = await inspectLocalWork('you/shop', { cwd: shop });
+  assert.deepEqual([work.changed, work.commits], [[], 0]);
+});
+
+test('another folder is not looked at', async t => {
+  const { root, shop } = fixture(t);
+  for (const [repo, cwd] of [['you/other', shop], ['you/shop', root]]) {
+    const work = await inspectLocalWork(repo, { cwd });
+    assert.equal(work.inspected, false);
+    assert.equal(work.reason, 'other_folder');
+    assert.ok(work.folder);
+  }
+});
+
+test('unpushed commit, edited, staged, deleted and new files: all in the diff but the new and ignored ones', async t => {
+  const { shop, first } = fixture(t);
+  write(shop, 'src/session.js', 'export const session = 1;\n');
+  commit(shop, 'local only');
+  write(shop, 'src/login.js', 'export const login = 3;\n');
+  write(shop, 'staged.js', 'staged\n');
+  git(shop, 'add', 'staged.js');
+  fs.rmSync(path.join(shop, 'old.js'));
+  write(shop, 'notes.txt', 'not tracked PRIVATE-NOTE\n');
+  write(shop, 'secret.local', 'IGNORED-VALUE\n');
+  write(shop, 'logo.bin', '\u0000\u0001binary');
+  git(shop, 'add', 'logo.bin');
+  const work = await inspectLocalWork('you/shop', { cwd: shop });
+  assert.equal(work.commits, 1);
+  assert.deepEqual(work.changed.sort(), ['logo.bin', 'old.js', 'src/login.js', 'staged.js']);
+  assert.deepEqual(work.untracked, ['notes.txt']);
+  const diff = await workingTreeDiff('you/shop', { cwd: shop });
+  assert.equal(diff.base, first);
+  assert.deepEqual(diff.files.sort(), ['old.js', 'src/login.js', 'src/session.js', 'staged.js']);
+  assert.deepEqual(diff.binary, ['logo.bin']);
+  assert.doesNotMatch(diff.patch, /PRIVATE-NOTE|IGNORED-VALUE|logo\.bin/);
+  // The diff applies to the pushed commit and gives the tracked text files as they are here.
+  const copy = path.join(shop, '..', 'copy');
+  git(shop, 'worktree', 'add', '-q', '--detach', copy, diff.base);
+  execFileSync('git', ['apply', '--index', '-'], { cwd: copy, input: diff.patch });
+  assert.equal(fs.readFileSync(path.join(copy, 'src/login.js'), 'utf8'), 'export const login = 3;\n');
+  assert.equal(fs.existsSync(path.join(copy, 'old.js')), false);
+});
+
+test('user diff settings do not change the form of the diff', async t => {
+  const { shop } = fixture(t);
+  git(shop, 'config', 'diff.noprefix', 'true');
+  git(shop, 'config', 'diff.mnemonicprefix', 'true');
+  write(shop, 'src/login.js', 'export const login = 4;\n');
+  const diff = await workingTreeDiff('you/shop', { cwd: path.join(shop, 'src') });
+  assert.match(diff.patch, /^diff --git a\/src\/login\.js b\/src\/login\.js\n/);
+});
+
+test('a pushed branch, and a branch that left main long ago', async t => {
+  const { shop, first } = fixture(t);
+  git(shop, 'switch', '-qc', 'feature');
+  write(shop, 'feature.js', 'one\n');
+  const pushed = commit(shop, 'feature');
+  git(shop, 'push', '-qu', 'origin', 'feature');
+  git(shop, 'switch', '-q', 'main');
+  for (let i = 0; i < 3; i++) { write(shop, 'src/login.js', `${i}\n`); commit(shop, `main ${i}`); }
+  git(shop, 'push', '-q');
+  git(shop, 'switch', '-q', 'feature');
+  let work = await inspectLocalWork('you/shop', { cwd: shop });
+  assert.deepEqual([work.commits, work.changed, work.branch, work.pushedBranch], [0, [], 'feature', true]);
+  write(shop, 'feature.js', 'two\n');
+  commit(shop, 'not pushed');
+  const diff = await workingTreeDiff('you/shop', { cwd: shop });
+  assert.equal(diff.base, pushed);
+  assert.notEqual(diff.base, first);
+  assert.deepEqual(diff.files, ['feature.js']);
+});
+
+test('a diff over the job limit is not read into a job', async t => {
+  const { shop } = fixture(t);
+  write(shop, 'src/login.js', 'x'.repeat(300000) + '\n');
+  const diff = await workingTreeDiff('you/shop', { cwd: shop });
+  assert.equal(diff.tooLarge, true);
+  assert.equal(diff.patch, undefined);
+});
+
+test('a short commit name is completed only when it names one commit on an origin branch', async t => {
+  const { root, shop, first } = fixture(t);
+  assert.equal((await completeShortCommit('you/shop', first.slice(0, 7), { cwd: shop })).sha, first);
+  write(shop, 'src/login.js', 'local\n');
+  const local = commit(shop, 'local');
+  assert.match((await completeShortCommit('you/shop', local.slice(0, 8), { cwd: shop })).problem, /on no origin branch/);
+  assert.match((await completeShortCommit('you/shop', 'ffffffffff', { cwd: shop })).problem, /names no commit/);
+  assert.equal(await completeShortCommit('you/shop', first.slice(0, 7), { cwd: root }), null);
+  // Two commits with the same first four characters: made by varying the message until one turns up.
+  const tree = git(shop, 'rev-parse', 'HEAD^{tree}'), seen = new Map();
+  const input = Array.from({ length: 1200 }, (_, i) => `tree ${tree}\nauthor a <a@example.invalid> 1 +0000\ncommitter a <a@example.invalid> 1 +0000\n\n${i}\n`);
+  const files = input.map((text, i) => { const file = path.join(root, `c${i}`); fs.writeFileSync(file, text); return file; });
+  const shas = git(shop, 'hash-object', '-t', 'commit', '-w', ...files).split('\n');
+  let prefix = null;
+  for (const sha of shas) { const short = sha.slice(0, 4); if (seen.has(short)) { prefix = short; break; } seen.set(short, sha); }
+  assert.ok(prefix, 'among 1200 commits two share four characters');
+  assert.match((await completeShortCommit('you/shop', prefix, { cwd: shop })).problem, /names \d+ commits/);
+});
