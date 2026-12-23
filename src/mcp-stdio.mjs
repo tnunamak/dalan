@@ -21,7 +21,7 @@ import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from '
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { OLDER_UNREAD_CONTINUATION } from './inbox.mjs';
-import { encodeRequesterResult, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
+import { encodeRequesterResult, hasReportText, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
@@ -418,9 +418,6 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
 }
 
 // The one exit for tool results: every message and value is redacted, success or error.
-// Words of a worker follow in this value: a report (nested, or flat as dalan_wait returns it), its notes or its questions.
-const hasReportText = value => isRecord(value) && (value.report!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null||
-  (Array.isArray(value.progress)&&value.progress.length>0)||(Array.isArray(value.questions)&&value.questions.length>0));
 const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.

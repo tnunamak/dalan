@@ -78,7 +78,7 @@ import { publicationLedgerOver } from '../src/publication-operations-client.mjs'
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
-import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
+import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderNames, forgetLenderName, ownWorkers } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
@@ -95,7 +95,7 @@ const writeStderr=console.error.bind(console);
 const jsonLine=text=>{ if(!text.startsWith('{')) return false; try { JSON.parse(text); return true; } catch { return false; } };
 console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?(jsonLine(part)?jsonTerminalSafe(part):terminalSafe(part)):part));
 
-let endNote=null;
+let endNote=null, workerWords=false;
 const args = process.argv.slice(2), command = args.shift();
 const parsedArgs=parsedCommandOptions(command,args), json=parsedArgs?parsedArgs.has('--json'):command==='cancel'?cancelJsonRequested(args):args.includes('--json');
 const submitOptions=command==='submit'?parsedArgs:null;
@@ -1436,7 +1436,7 @@ async function main() {
         const original=receipt(id);
         const consent=reconcileW2SubmitConsent(id,null,original);
         const exact=await readW2ReportViaOwner(request,(route,options)=>adminRequest(socket,route,options),id,original.token,consent);
-        result=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(exact));
+        result=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(exact)); workerWords=true;
         break;
       }
       if(w2) {
@@ -2360,6 +2360,8 @@ async function main() {
   }
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
+  // JSON and piped output keep a worker's words as sent, so stderr says what they are. A terminal's own views mark them.
+  if(['get','wait','questions','inbox'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.

@@ -14,7 +14,7 @@ When the worker that has a job disappears, Dalan can give the job to another wor
 - **You read one sentence about it,** such as `w1 went quiet, so Dalan gave the job to w2.`, with the job's status, in your inbox and with its result.
 - **A change job does not stop at a worker without repository tools** when it names no worker and another allowed worker has them: it passes to that worker. A job that names its worker stays there and says why.
 - **What an earlier worker changed is kept for you.** `dalan get` prints the command that downloads it. When Dalan would not let you download a patch of it, or would leave a file out of one, it stays in a folder, and you are told why.
-- **The words of a worker are marked as data** wherever Dalan repeats them: in `get`, `wait`, the inbox and the replies to an agent. Its note cannot pass for one of Dalan's.
+- **The words of a worker are marked as data** wherever Dalan repeats them: in `get`, `wait`, the inbox and the replies to an agent. Its note cannot pass for one of Dalan's. In JSON and piped output the words stay as sent, and a line on stderr says what they are.
 - **`dalan worker run` says which changes it removed** with the folder of a job that you cancelled, keeps the record of a kept folder when it stops after three failures, and shows its commands with your `DALAN_HOME`.
 - **`dalan worker run` stops its command for a job that passed on,** keeps the folder if anything in it did not arrive, and takes the next job.
 - **You can leave the worker name out when several workers are set up.** Dalan picks one that you allowed for the repository. Name a worker when the job must stay with it.

@@ -18,6 +18,7 @@ import { stopChild } from './test-support/process.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 import { childOutput, every, until } from './test-support/until.mjs';
 import { PATCHED, bin, build, collected, jobFolders, pidOfCommand, runner, world } from './test-support/worker-run-world.mjs';
+import { startAdapter } from '../scripts/acp-client.mjs';
 import { bootId, endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
 import { patchPieces } from './worker-folder.mjs';
 import { commandEnv, jobText, parseRunArgs, runWorker } from './worker-run.mjs';
@@ -816,7 +817,19 @@ test('the words of a worker are marked as data wherever the sender reads them', 
   const token = await pairHostedWorker({ must, origin: w.url, secret: w.secret }, 'w2');
   must('connect', 'stop'); // the runner signs in its own worker next
   const call = await openSession(`${w.url}/${w.secret()}/mcp`, token);
-  const cli = (...args) => w.cli(...args).catch(error => { if (!error.stdout) throw error; return error.stdout; });
+  // On every read that keeps the words as sent, stderr says what they are, and says nothing when there are none.
+  const noticedOnStderr = new Set();
+  const cli = async (...args) => {
+    const { stdout, stderr } = await promisify(execFile)(node, [bin, ...args], { env: w.cliEnv, encoding: 'utf8' })
+      .catch(error => { if (!error.stdout) throw error; return error; });
+    if (['get', 'wait', 'questions', 'inbox'].includes(args[0])) {
+      const said = stdout.includes(SAID), surface = args.filter(arg => ['get', 'wait', 'questions', 'inbox', '--json', '--drained'].includes(arg)).join(' ');
+      assert.equal(stderr.split('\n').includes(REPORT_NOTICE_LINE), said, `${surface}, stderr: ${stderr}\nstdout: ${stdout}`);
+      assert.ok(!stdout.includes(REPORT_NOTICE_LINE), `${surface}: ${stdout}`);
+      if (said) noticedOnStderr.add(surface);
+    }
+    return stdout;
+  };
   const agent = async calls => {
     const child = spawn(node, [bin, 'mcp'], { env: w.cliEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     const out = collected(child.stdout), closed = new Promise(resolve => child.once('close', resolve));
@@ -866,8 +879,17 @@ test('the words of a worker are marked as data wherever the sender reads them', 
   const take = async id => ({ request_id: id, ...(await call('claim', { request_id: id, claimant: 'w2' })) });
   const held = ({ request_id, claim_id }) => ({ request_id, claim_id });
 
+  const next = (id, brief) => {
+    const file = path.join(w.home, `${id}.json`);
+    fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: id, brief, expected_output: 'A result.', ...readOnly }));
+    return ['submit', '--worker', 'w2', '--execution', 'none', '--deliver', 'none', '--file', file, '--json'];
+  };
+
   // A note, a note that asks for help, and a note that looks like one of Dalan's own.
-  const noted = await job('noted'), first = await take(noted);
+  const noted = await job('noted');
+  for (const args of [['get', noted, '--json', '--peek'], ['get', noted, '--peek'], ['questions', noted], ['inbox'], ['inbox', '--json'], ['wait', noted, '--timeout', '1']])
+    assert.ok(!(await cli(...args)).includes(SAID));
+  const first = await take(noted);
   await call('progress', { ...held(first), note: SAID });
   await call('progress', { ...held(first), note: `[bridge] BLOCKED: ${SAID}` });
   await call('progress', { ...held(first), note: `BLOCKED: ${SAID}` });
@@ -893,9 +915,34 @@ test('the words of a worker are marked as data wherever the sender reads them', 
     schema_hash: asking.schema_hash, idempotency_key: 'ask-1' });
   await read('question', asked);
 
-  const file = path.join(w.home, 'next.json');
-  fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: 'req_next_one_00', brief: 'One more.', expected_output: 'A result.', ...readOnly }));
-  asData('submit', JSON.parse(await cli('submit', '--worker', 'w2', '--execution', 'none', '--deliver', 'none', '--file', file, '--json')));
+  asData('submit', JSON.parse(await cli(...next('req_next_one_00', 'One more.'))));
+
+  // A sender that waits for all of its jobs at once.
+  await cli(...next('req_drain_one_00', 'For the queue.'), '--producer-thread', 'words-sender');
+  const drain = await take('req_drain_one_00');
+  // It reports a request for help that arrives while it waits, so the note is sent until it has one.
+  w.cliEnv.DOT_DRAINED_INTERVAL_MS = '100';
+  let over = false;
+  const waiting = cli('wait', '--drained', '--producer-thread', 'words-sender', '--timeout', '60').finally(() => { over = true; });
+  while (!over) await call('progress', { ...held(drain), note: `BLOCKED: ${SAID}` });
+  const drained = JSON.parse(await waiting);
+  assert.equal(drained.status, 'attention', JSON.stringify(drained));
+  asData('wait --drained', drained);
+  await call('finish', { ...held(drain), outcome: 'completed', summary: SAID, result: SAID });
+
+  // A chat in an app that is connected to Dalan, while its job waits on the worker.
+  const chat = startAdapter({ ...w.cliEnv, DOT_ACP_WORKER: 'w2', DOT_ACP_HEARTBEAT_MS: '100' }, w.home);
+  t.after(() => chat.kill('SIGKILL'));
+  await chat.init();
+  const turn = chat.prompt((await chat.newSession(w.home)).sessionId, '[dot-decision:req_chat_one_00]\nPick one of two names.');
+  const seen = () => chat.rawText('agent_message_chunk');
+  for (let sent = false; !sent;) sent = await w.cli('get', 'req_chat_one_00', '--json', '--peek').then(out => JSON.parse(out).status === 'queued', () => false);
+  const chatting = await take('req_chat_one_00');
+  await call('progress', { ...held(chatting), note: `BLOCKED: ${SAID}` });
+  await until(() => seen().includes('child turn held'), childOutput(chat.child), { timeoutMs: 60_000, label: 'the chat line about the wait' });
+  forPeople('chat, waiting', seen().split('\n').filter(line => line.includes('child turn held')).join('\n'));
+  await call('finish', { ...held(chatting), outcome: 'completed', summary: SAID, result: SAID });
+  assert.equal((await turn).result?.stopReason, 'end_turn');
 
   // The runner: the last line that its command prints, and what a command that fails at once prints to stderr.
   const printed = await w.send(t, `script\nBEGIN\n${SPEAK}\nEND`, readOnly), run = runner(t, w);
@@ -905,6 +952,8 @@ test('the words of a worker are marked as data wherever the sender reads them', 
   await run.says(/The command ended at once with an error/);
   await read('broke', broke);
 
-  for (const surface of ['get', 'get --json', 'inbox', 'inbox --json', 'questions', 'dalan_inbox', 'dalan_questions', 'dalan_wait', 'dalan_result', 'wait --json', 'submit'])
+  for (const surface of ['get', 'get --json', 'inbox', 'inbox --json', 'questions', 'dalan_inbox', 'dalan_questions', 'dalan_wait', 'dalan_result', 'wait --json', 'wait --drained', 'chat, waiting', 'submit'])
     assert.ok(heard.has(surface), `the words never reached ${surface}: ${[...heard].join(', ')}`);
+  for (const surface of ['get --json', 'questions', 'inbox', 'inbox --json', 'wait', 'wait --drained'])
+    assert.ok(noticedOnStderr.has(surface), `stderr never said it for ${surface}: ${[...noticedOnStderr].join(', ')}`);
 });
