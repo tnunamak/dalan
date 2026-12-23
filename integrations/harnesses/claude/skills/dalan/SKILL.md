@@ -39,7 +39,7 @@ Example of a repository-free read-only offer (replace the ID with a fresh stable
 }
 ```
 
-Triage the outcome with the original IDs. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
+Triage the outcome with the original IDs. A job that a worker refused for safety has ended, and Dalan gives it to no other worker: tell the user which worker refused and why. Then change the task, do it yourself, or send it to a worker you name as a new job whose brief names the refused job. After an uncertain offer, use the original handle and request to recover; do not start the work locally or enqueue another request on unconfirmed acceptance. If a keyed retry is needed, use the identical offer and same ID. A native wait deadline, lost message or disconnected child does not cancel the job or prove local fallback is safe. If still pending at the allowed deadline, report pending with the IDs and retain them.
 
 For a requested follow-up, use the host's continuation action on the same native agent ID. Send the saved Dalan ID as top-level `subagent_id`, the original work ID as top-level `prior_request_id`, and a distinct stable new ID as `assignment.request_id`. It must link to the predecessor on the same Dalan handle, not start another native agent.
 

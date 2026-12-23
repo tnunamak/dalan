@@ -5503,10 +5503,10 @@ export class Store {
     if(report?.workspace_evidence) report.workspace_evidence=JSON.parse(report.workspace_evidence);
     if(report?.outcome===PROVIDER_REFUSAL) report.failure_type='provider_refusal';
     else if(report?.failure_type==null&&report) delete report.failure_type;
-    if(report?.outcome===PROVIDER_REFUSAL) report.refusal_notice=reportedRefusalKind(report.summary,report.result)==='execution_risk'
-      ? "The worker's execution-risk check stopped it from working on this repository. The job was not re-run."
-      : "The worker's provider refused this job. It was not re-run.";
     if(report?.outcome==='blocked') report.blocked_reason=blockedReportReason(report.summary);
+    const notice=report&&sameJobAttempts.refusalNotice(id,report,
+      report.outcome===PROVIDER_REFUSAL&&reportedRefusalKind(report.summary,report.result)==='execution_risk');
+    if(notice) report.refusal_notice=notice;
     // Existing report prose is the worker's statement; delegated facts below are generated separately by the bridge.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     if(report) {
@@ -6442,11 +6442,11 @@ export class Store {
   workspaceReadsAvailable(worker,id) {
     try { return typeof this.workspaceReads==='function'&&this.workspaceReads(worker,id)===true; } catch { return false; }
   }
-  // A read-only repository job that ends blocked or refused without ever reading its workspace has no verdict:
+  // A read-only repository job that ends blocked without ever reading its workspace has no verdict:
   // the worker most often stopped on its own clone. Once per claim, the bridge turns that finish back with the
   // route that works. The marker is a bridge note, so the turn-back is durable and visible in owner_notes.
   unreadRepositoryFinish(id,claim,outcome,worker,summary) {
-    if(outcome!=='blocked'&&outcome!==PROVIDER_REFUSAL) return null;
+    if(outcome!=='blocked') return null;
     // Reading the workspace cannot change a scope denial, an unclear brief or a decision only the owner can make.
     if(outcome==='blocked'&&['scope_denied','brief_unclear','needs_decision'].includes(blockedReportReason(summary))) return null;
     if(claim.first_workspace_tool_at!=null||!this.workspaceReadsAvailable(worker,id)) return null;
@@ -7966,8 +7966,12 @@ export class Store {
     // lane, but keep the unanswered park authoritative for eligibility and
     // owner delivery; it is not a new queued lifecycle or expiry strike.
     if(park?.state==='parked') {
+      // Only a safety refusal ends a job that waits for an answer.
+      const ended=requeued?.(old,{parked:true})?.ended;
       this.updatePickupClock(old.worker);
       this.laneFreed();
+      if(ended) return {request_id:id,status:'finished',failed:ended.failed,
+        abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
       return {request_id:id,status:'queued',waiting_for_question:{question_id:park.question_id,expires_at:iso(park.expires_ms)},
         abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
     }
@@ -8130,7 +8134,7 @@ export class Store {
         iso(this.nowMs()+(this.limits.workerHandbackHoldMs?.[worker]??600_000)):null;
       const workObservation=disposition===null?null:this.releaseWorkObservation(claim);
       const released=this.abandonInTransaction(id,{actor,reason:'worker_released',
-        requeued:old=>sameJobAttempts.afterRelease(this,old,{disposition,said:continuity})});
+        requeued:(old,state)=>sameJobAttempts.afterRelease(this,old,{disposition,said:continuity,...state})});
       this.db.prepare(`INSERT INTO voluntary_release_receipts
         (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -9007,7 +9011,9 @@ export class Store {
       return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||!unchanged||kept.failure_type!==label)};
     }
     this.assertQuestionsResolved(id,claimId,submittedOutcome);
-    if(!this.isProtocolJob(id)) {
+    // A safety refusal ends the job at once. Asking this worker to finish again could end in silence, and the job would move.
+    const refused=sameJobAttempts.safetyRefusal(outcome,failureType);
+    if(!refused&&!this.isProtocolJob(id)) {
       let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
       if(unseenNotes.some(note=>!note.id.startsWith('note_owner_'))) {
@@ -9023,9 +9029,9 @@ export class Store {
       if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
         guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
     }
-    const unread=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
+    const unread=refused?null:this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
-    checkBlockedReportReason(outcome,summary);
+    if(!refused) checkBlockedReportReason(outcome,summary);
     // The caller's earlier validation is advisory. The exact attachment must still bind this fresh finish
     // at the transaction cut, including after capture. An already accepted replay never reopens its bytes.
     const attachmentFacts=rows=>rows.map(a=>[a.id,a.request_id,a.claim_id,a.origin_claim_id,a.origin_epoch,
@@ -9084,9 +9090,9 @@ export class Store {
     if(outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_decision_${claim.claim_id}`)) throw new DecisionQuestionTurnBack();
     // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
-    if(sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
+    if(!refused&&sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_patch_${claim.claim_id}`)) throw new SealedPatchTurnBack();
-    const how=moveWith&&sameJobAttempts.finishEnds(this.db,id,{outcome,reason:blockedReportReason(summary),patched:hasSealedWorkspacePatch(evidence)});
+    const how=moveWith&&sameJobAttempts.finishEnds(this.db,id,{outcome,reason:blockedReportReason(summary),failureType,patched:hasSealedWorkspacePatch(evidence)});
     if(how&&sameJobAttempts.mayMove(this,claim,how)) throw new FinishMovesJob(how,summary,result,moveWith);
     const completionWarning=implementationCompletionWarning(a.execution_scope,outcome,evidence);
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};

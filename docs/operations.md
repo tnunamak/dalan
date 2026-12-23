@@ -238,20 +238,33 @@ On job format version 2 every job also carries an `action`: plain text, 1 to `AC
 
 Name no worker unless you need that one. A job that named its worker stays with it. A job that named none goes to a worker Dalan picks among those allowed for its repository, and can move later. One attempt is one worker's turn. A job has at most 3 attempts, each by a different worker; `"same_job_attempts":{"enabled":true,"cap":2}` changes that number (1 to 10), and `"enabled":false` has the effect of `carry_jobs: false`.
 
-An attempt ends in one of four ways, and the job then moves in the same transaction when another worker can take it:
+An attempt ends in one of three ways, and the job then moves in the same transaction when another worker can take it:
 
 | The attempt ended because | It moves | When it cannot move |
 |---|---|---|
 | the worker went quiet: silence, lease expiry, or it never started | to another worker | it waits for the same worker; the sender is told once |
 | the worker handed it back `handback_cap` times | to another worker; the sender is told once | with one worker: the sender is told once, and the job ends at twice the cap. A later worker that reaches the cap with nowhere to go ends the job |
-| the worker did not do it: a release that says it cannot, or a `blocked` finish with no patch and no open question | once, to another worker | the job ends with that report |
-| the worker refused it for safety | once, with the brief unchanged | the job ends with the report; a second refusal ends it with both reasons |
+| the worker says it cannot do it (the codes are below), with no patch and no open question | once, to another worker | the job ends with that report |
 
-A `blocked` finish whose reason is `brief_unclear`, `patch_does_not_apply` or `needs_decision` faults the job itself and is its report. The partial report of a worker that declined stays with the job: `get` shows it under that attempt, marked as not the result, and the next worker does not see it.
+**A safety refusal ends the job.** Dalan offers it to no other worker and to the same worker never again, whether or not the job could move. You are woken at once, and `get` gives the worker's name and its reason. Change the task, do it yourself, or send it again as a new job to a worker you name (`dalan submit --worker NAME --follows ID`), with the old ID in the brief. Dalan reads the codes a worker reports, never its words:
+
+| The worker reports | What happens |
+|---|---|
+| a release with `detail: "refused"`, or a finish with `refused_by_provider` (the `finish_provider_refusal` tool) | ends: safety refusal |
+| `failure_type` `provider_refusal` or `guardian_denied` on a `blocked` or `failed` finish | ends: safety refusal |
+| `blocked` with `reason: other` and no patch | ends: no clear reason, so it counts as a refusal |
+| a release with `end_kind: "tool_unavailable"` or `detail: "no_worker_started"` | can pass on |
+| `blocked` with `reason: pin_unavailable`, `scope_denied` or `tests_not_runnable`, or any of them or `other` with `failure_type` `usage_break`, `usage_cap`, `transport_error` or `adapter_error` | can pass on |
+| `blocked` with `reason: brief_unclear`, `patch_does_not_apply` or `needs_decision` | the job itself is at fault: this is its report |
+| `failed`, `completed`, or any finish with a patch | this is the job's report |
+| a release with `run_ending`, `checkpoint_partial`, `unspecified` or no `end_context` | handed back, not a refusal |
+
+
+The partial report of a worker that declined stays with the job: `get` shows it under that attempt, marked as not the result, and the next worker does not see it.
 
 A job can move only if the sender named no worker, it did not opt out (`"attempts":{"opt_out":true}`) or pin (`"attempts":{"pin":"WORKER"}`), and it has no local attachment, no granted write or command tool that acts outside the claim, no worker-push ask, no host check still running, and a `valid_until` the sender set has not passed. The old run must be released on an accepted basis (see **Expiry and stop proof**): a worker with no `unmediated_effects` declaration keeps its quiet jobs. The next worker must be allowed for the repository now, not only at submit, with the same publish and worker-push grants; it must have a subscription or a call in the last 24 hours, and no open capacity break. A grant is never widened.
 
-The next worker starts from a clean checkout at the pinned commit. Uploads, checkpoints and checks of the earlier attempt are not part of the job any more; owner notes and answers are. The old claim can do nothing further. A worker that can act outside Dalan may still have done so, and `get` says that for its attempt. A job moved by a blocked or refused finish answers that finish with `moved: true`, and the same again on a retry.
+The next worker starts from a clean checkout at the pinned commit. Uploads, checkpoints and checks of the earlier attempt are not part of the job any more; owner notes and answers are. The old claim can do nothing further. A worker that can act outside Dalan may still have done so, and `get` says that for its attempt. A job moved by a blocked finish answers that finish with `moved: true`, and the same again on a retry.
 
 When the worker a job goes to gave back 3 or more of this sender's jobs of the same kind in the last 24 hours (blocked with nothing to apply, or declined), the reply to submit and to a work offer says so, with a `worker_record` field: how many of how many, the last reason as quoted data, and which other workers are allowed. It is information; nothing is refused. A job that names no worker prefers a worker without such a run.
 

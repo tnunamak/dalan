@@ -16,6 +16,7 @@ import {readOnlyWorkerMode} from './worker-mode.mjs';
 import {w1IsLegacyRow} from './w1-chooser.mjs';
 import {redactOutput} from './redaction.mjs';
 import {blockedReportReason} from './finish-result.mjs';
+import {hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 import {terminalSafeLine} from './terminal-safe.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
@@ -24,6 +25,12 @@ const HEARD_MS=24*3_600_000;
 // The typed causes of a blocked report that fault the job itself (the brief, the base, a decision only the owner can make).
 // Another worker would meet them too. Every other blocked report may be this worker not doing this kind of work.
 const JOB_FAULTS=new Set(['brief_unclear','patch_does_not_apply','needs_decision']);
+// Why a worker did not do a job, by the codes it reports and never by its words. Only "it cannot" passes the job on: a safety
+// refusal, and a report that does not clearly say which of the two it is, end it.
+const CANNOT_REASONS=new Set(['pin_unavailable','scope_denied','tests_not_runnable']);
+const CANNOT_FAILURES=new Set(['usage_break','usage_cap','transport_error','adapter_error']);
+const SAFETY_FAILURES=new Set(['provider_refusal','guardian_denied']);
+export const safetyRefusal=(outcome,failureType)=>outcome==='refused_by_provider'||SAFETY_FAILURES.has(failureType);
 const PARTIAL_BYTES=16*1024;
 
 export function migrateSameJobAttempts(db) {
@@ -277,8 +284,8 @@ function movePlan(store,old,how) {
   if(!held||held.ledger.terminal||held.ledger.handOver!==true) return null;
   const {ledger}=held, cur=ledger.attempts.at(-1);
   if(cur.grant?.claim!==old.claim_id||cur.grant.epoch!==old.epoch||cur.route.worker!==old.worker) return null;
-  // A refusal and a decline each move a job once.
-  if(ledger.attempts.length>=ledger.cap||['refused','declined'].includes(how)&&ledger.attempts.some(x=>x.endReason===how)) return null;
+  // A decline moves a job once.
+  if(ledger.attempts.length>=ledger.cap||how==='declined'&&ledger.attempts.some(x=>x.endReason===how)) return null;
   // A host check of the ending attempt must be over, so none of its output can appear as the next worker's evidence.
   if(db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id)) return null;
   const stopProved=!!db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(id,old.claim_id);
@@ -352,32 +359,33 @@ const handbacks=(db,id,after)=>db.prepare(`SELECT end_context_json FROM voluntar
 
 const sentence=text=>String(redactOutput(String(text??''))).replace(/\s+/g,' ').trim().slice(0,200);
 // The job ends with a report from the bridge: what each run did, then what to do next.
-function endJob(store,old,outcome,summary,reason) {
+// how: how the run that is ending now ended; its release receipt is not written yet.
+function endJob(store,old,outcome,summary,reason,how) {
   const id=old.request_id;
   const notes=store.db.prepare("SELECT note FROM progress WHERE request_id=? AND note NOT LIKE '[bridge]%' ORDER BY id DESC LIMIT 5").all(id).reverse()
     .map(r=>`- ${sentence(r.note)}`);
-  const runs=runsView(store,id).map((run,i)=>`${i+1}. ${run.worker}: ${run.words}${run.note?` ${run.note}`:''}`);
-  const result=[summary,'',...runs,...(notes.length?['','Last progress notes:',...notes]:[]),'',
+  const runs=runsView(store,id,how&&{claim:old.claim_id,how}).map((run,i)=>`${i+1}. ${run.worker}: ${run.words}${run.note?` ${run.note}`:''}`);
+  const result=[...(summary?[summary,'']:[]),...runs,...(notes.length?['','Last progress notes:',...notes]:[]),'',
     `Run it yourself: the brief is in "dalan get ${id}". Dalan did not apply any of these attempts to your repository.`].join('\n');
   return {ended:{receipt_id:store.systemTerminalReportInTransaction(id,old,outcome,summary,result,reason),failed:reason}};
 }
 
-// Runs after a worker's own release requeued the job. disposition: the release's end_context. said: its note.
-export function afterRelease(store,old,{disposition,said}) {
+// Runs after a worker's own release requeued the job. disposition: the release's end_context. said: its note. parked: the
+// job waits for an answer to this worker's question.
+export function afterRelease(store,old,{disposition,said,parked=false}) {
   const db=store.db, id=old.request_id;
-  if(!carrying(store)||!ordinary(store,assignmentRow(db,id))) return null;
+  if(!ordinary(store,assignmentRow(db,id))) return null;
   const how=endKind(disposition), words=sentence(said);
-  if(how!=='handed_back') {
+  // A safety refusal ends the job: nobody gets it again, also with hand-over off or a question open.
+  if(how==='refused') return endJob(store,old,'refused_by_provider',words,'refused_by_provider',how);
+  if(parked||!carrying(store)) return null;
+  if(how==='declined') {
     const moved=tryMove(store,old,how,{said:words});
     if(moved) return {moved};
-    const because=words?`: "${words}"`:'';
+    const cannot=(worker,text)=>`${worker} said it cannot do this job${text?`: "${text}"`:''}`;
     const earlier=readRow(db,id)?.ledger.attempts.find(a=>a.endReason===how);
-    const each=verb=>[earlier&&[earlier.route.worker,earlier.said],[old.worker,words]].filter(Boolean)
-      .map(([worker,text])=>`${worker} ${verb}${text?`: "${text}"`:''}`).join('; ');
-    return how==='refused'
-      ?endJob(store,old,'refused_by_provider',`refused_by_provider: ${each('refused this task')}`,'refused_by_provider')
-      :endJob(store,old,'failed',earlier?`declined: ${each('said it cannot do this job')}`
-        :`declined: ${old.worker} said it cannot do this job${because}, and no other worker can take it`,'attempt_declined');
+    return endJob(store,old,'failed',earlier?`declined: ${cannot(earlier.route.worker,earlier.said)}; ${cannot(old.worker,words)}`
+      :`declined: ${cannot(old.worker,words)}, and no other worker can take it`,'attempt_declined',how);
   }
   const cap=handbackCap(store), floor=attemptFloor(db,id);
   // This release is not in the receipts yet.
@@ -387,7 +395,7 @@ export function afterRelease(store,old,{disposition,said}) {
   const often=`${old.worker} handed this job back ${mine} times in ${minutesBetween(since,store.stamp())} min without finishing it`;
   const moved=tryMove(store,old,how,{said:words});
   if(moved) {
-    tellOnce(store,old,'cap',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} does not finish it either, Dalan stops.`);
+    tellOnce(store,old,'cap',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} hands it back ${cap} times too, Dalan moves it again only if another allowed worker is left and fewer than ${readRow(db,id).ledger.cap} workers have had it; otherwise the job ends.`);
     return {moved};
   }
   if(floor>0||total>=2*cap) {
@@ -470,11 +478,22 @@ export function workerRecord(store,{worker,consumer,named,payload,execution,requ
     note:`${worker} returned ${found.without} of your last ${found.of} ${scope} jobs without doing them (last: '${found.reason}').${also}`};
 }
 
-// The way a finish ends an attempt instead of the job: a safety refusal, or a blocked report with no patch, no open question
-// and no cause that faults the job itself. Every other ending is the job's report.
-export const finishEnds=(db,id,{outcome,reason,patched})=>outcome==='refused_by_provider'?'refused'
-  :outcome==='blocked'&&!JOB_FAULTS.has(reason)&&!patched
-    &&!db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND answer IS NULL').get(id)?'declined':null;
+// The way a finish ends an attempt instead of the job: a blocked report that says this worker cannot do it, with no patch,
+// no open question and no cause that faults the job itself. Every other ending is the job's report.
+export const finishEnds=(db,id,{outcome,reason,failureType,patched})=>outcome==='blocked'&&!safetyRefusal(outcome,failureType)
+  &&!JOB_FAULTS.has(reason)&&(CANNOT_REASONS.has(reason)||CANNOT_FAILURES.has(failureType))&&!patched
+  &&!db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND answer IS NULL').get(id)?'declined':null;
+// What the sender reads when a report ends a job as a safety refusal, or without clearly saying that the worker cannot do it.
+export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_reason,workspace_evidence},executionRisk=false) {
+  const safety=safetyRefusal(outcome,failure_type);
+  if(!safety&&!(outcome==='blocked'&&blocked_reason==='other'&&!CANNOT_FAILURES.has(failure_type)
+    &&!hasSealedWorkspacePatch(workspace_evidence))) return null;
+  const who=worker??'The worker', words=terminalSafeLine(sentence(String(summary??'').replace(/^reason: [a-z_]+,? */,'')));
+  const why=words?`"${words}".`:'the worker gave no reason.';
+  const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`
+    :safety?`${who} refused this job for safety`:`${who} did not do this job and gave no clear reason`;
+  return `${what}: ${why} Dalan did not pass it to another worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+}
 // What a worker's report said, kept for the sender when the job passes on.
 export function partialReport(summary,result) {
   const text=String(redactOutput([summary,result].filter(Boolean).join('\n\n')));
@@ -495,7 +514,7 @@ const runEnd=reason=>reason==='run_cap_ended'?'run_limit':reason==='handoff_star
   :/^(silent|unworked|lease_expired)/.test(reason??'')?'worker_dark':reason==='worker_released'?null:'withdrawn';
 const minutesBetween=(from,to)=>Math.max(0,Math.round((Date.parse(to)-Date.parse(from))/60000));
 // Every run of a job in plain words, from its lifecycle: who held it and how that run ended.
-export function runsView(store,id) {
+export function runsView(store,id,ending) {
   const db=store.db, runs=[];
   let open=null;
   for(const e of db.prepare("SELECT claim_id,worker,type,at,reason FROM lifecycle_events WHERE request_id=? AND type IN ('claimed','abandoned','attempt_ended','completed','cancelled') ORDER BY id").all(id)) {
@@ -513,14 +532,12 @@ export function runsView(store,id) {
   const attempts=readRow(db,id)?.ledger.attempts??[];
   return runs.map(run=>{
     const receipt=run.how===null&&db.prepare('SELECT end_context_json FROM voluntary_release_receipts WHERE request_id=? AND claim_id=?').get(id,run.claim);
-    const how=run.to===undefined?'working':run.how??endKind(receipt?.end_context_json&&JSON.parse(receipt.end_context_json));
+    const how=run.claim===ending?.claim?ending.how:run.to===undefined?'working':run.how??endKind(receipt?.end_context_json&&JSON.parse(receipt.end_context_json));
     const attempt=attempts.find(a=>a.grant?.claim===run.claim&&a.stage==='ended');
     const said=attempt?.said?`: "${attempt.said}"`:'';
     const partial=attempt?.partial?{partial:attempt.partial}:{};
-    const quiet=store.limits?.workerClaimSilenceMs?.[run.worker]??store.limits?.claimSilenceMs;
     const words={working:'working',handed_back:`handed back after ${minutesBetween(run.from,run.to)} min`,
-      worker_dark:quiet>0?`went quiet; no work for ${Math.round(quiet/60000)} min`:'went quiet',never_started:'never started',
-      declined:`said it cannot${said}`,refused:`refused${said}${run.moved?' (moved once, brief unchanged)':''}`,
+      worker_dark:'went quiet',never_started:'never started',declined:`said it cannot${said}`,refused:'refused',
       run_limit:'reached its run limit',completed:'finished',cancelled:'cancelled',withdrawn:'taken back by the owner'}[how];
     return {worker:run.worker,how,words,...partial,...(attempt?.unfenced?{note:`${run.worker} may still have acted outside Dalan (for example pushed a branch).`}:{})};
   });

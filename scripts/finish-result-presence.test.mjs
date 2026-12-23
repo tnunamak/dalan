@@ -119,7 +119,7 @@ test('content or mixed refusal retains the original provider notice and stays te
  assert.equal(receipt.terminal,true);
  assert.equal(saved.status,'finished');
  assert.equal(saved.report.outcome,'refused_by_provider');
- assert.equal(saved.report.refusal_notice,"The worker's provider refused this job. It was not re-run.");
+ assert.match(saved.report.refusal_notice,/^\S+ refused this job for safety: "Claimed assignment content failed a safety check\.?"\. Dalan did not pass it to another worker\./);
  assert.equal(saved.report.summary,content);
  assert.equal(saved.report.result,execution);
 });
