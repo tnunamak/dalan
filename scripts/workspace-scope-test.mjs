@@ -131,6 +131,9 @@ try {
   assert(ws.read(hid,hc,'subject','src/counted.js').text==='one\ntwo\n\nfour\n','every line arrived');
   const change=(a,b)=>`diff --git a/src/counted.js b/src/counted.js\n--- a/src/counted.js\n+++ b/src/counted.js\n${a}\n-one\n+1\n two\n${b}\n \n-four\n+4\n`;
   assert(codeOf(()=>ws.apply(hid,hc,'subject',change('@@ -1 +1 @@','@@ -3,2 +3,2 @@')))==='patch_hunk_count','a hunk followed by another hunk is counted too');
+  // Lines under a file without any @@ header: git makes an empty file (or changes nothing) and exits 0.
+  for(const body of ['new file mode 100644\n+line one\n','new file mode 100644\nindex 0000000..e69de29\n+line one\n'])
+    assert(codeOf(()=>ws.apply(hid,hc,'subject',`diff --git a/src/loose.js b/src/loose.js\n${body}`))==='patch_hunk_count','lines without a header are refused');
   assert(ws.apply(hid,hc,'subject',change('@@ -1,2 +1,2 @@','@@ -3,2 +3,2 @@')).files.length===1,'two complete hunks apply');
   assert(ws.read(hid,hc,'subject','src/counted.js').text==='1\ntwo\n\n4\n','both hunks arrived');
 }

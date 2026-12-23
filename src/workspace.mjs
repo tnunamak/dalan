@@ -460,6 +460,9 @@ function patchPaths(patch) {
     const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
     // git leaves out body lines beyond the counts of the header, and says nothing. A mail signature ('-- ') is no body line.
     if(!hunk&&counted&&/^[-+ ]/.test(line)&&line.trim()&&!/^(?:-- ?$|--- |\+\+\+ )/.test(line)) throw hunkCountError(current,counted,lines,index);
+    // The same for lines under a file that has no @@ header at all: git makes an empty file, or changes nothing.
+    if(!hunk&&!counted&&/^[-+ ]/.test(line)&&line.trim()&&!/^(?:-- ?$|--- |\+\+\+ )/.test(line))
+      throw coded('patch_hunk_count',`${current}: the lines from ${JSON.stringify(line.slice(0,80))} on have no @@ header above them, and git would leave them out without a message. Nothing was applied. Send the patch again with a header such as "@@ -0,0 +1,N @@" for a new file, where N is the number of its lines.`);
     if(hunk) {counted=hunk;inHeader=false;hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
     else if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
