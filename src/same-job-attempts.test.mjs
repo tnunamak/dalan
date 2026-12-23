@@ -405,7 +405,8 @@ const endedFor=(f,id,worker,message)=>{
   return done;
 };
 const wakes=(store,id)=>store.db.prepare("SELECT count(*) n FROM notifications WHERE request_id=? AND kind NOT IN ('blocker','event','watch') AND body IS NULL AND state='pending'").get(id).n;
-const next=(id,worker,why)=>`${worker} refused this job for safety: ${why} Dalan does not pass it on. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+const ASK="Show your user this reason. Whether to change the task, do it another way or drop it is your user's decision; do not send it to another worker without them.";
+const next=(id,worker,why)=>`${worker} refused this job for safety: ${why} Dalan passes the job to no other worker. ${ASK}`;
 
 test('T8: a safety refusal ends the job on the first run, and the sender is woken with who, why and what can be done',t=>{
   const f=bridge(t,{names:['lark','heron','kite']});
@@ -463,12 +464,12 @@ test('T8: a safety refusal also ends a job that another worker already had',t=>{
 });
 
 // Lark goes quiet and the job passes to heron; lark then comes back and refuses the job for safety.
-test('a safety refusal from a run that has already ended ends the job, and only the fact of it counts',t=>{
-  const lateWords='lark-private-words';
-  const stopped=(id,worker='lark')=>`[bridge] BLOCKED: ${worker} refused this job for safety, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
-  const ways={release:(f,c)=>f.release('lark',c,lateWords,refused),
-    finish:(f,c)=>f.finish('lark',c,'refused_by_provider',lateWords,lateWords),
-    failure:(f,c)=>f.store.finish(c.request_id,c.claim_id,'blocked',lateWords,lateWords,subject,null,'lark',null,null,conn.lark,[],[],'guardian_denied')};
+test('a safety refusal from a run that has already ended ends the job, and only its reason is kept',t=>{
+  const lateWords='lark-private-words', reason='this is not safe';
+  const stopped=`[bridge] BLOCKED: lark refused this job for safety, from a run that had already ended: "${reason}". Dalan stopped the job and passes it to no other worker. ${ASK}`;
+  const ways={release:(f,c)=>f.release('lark',c,reason,refused),
+    finish:(f,c)=>f.finish('lark',c,'refused_by_provider',reason,lateWords),
+    failure:(f,c)=>f.store.finish(c.request_id,c.claim_id,'blocked',`reason: other, ${reason}`,lateWords,subject,null,'lark',null,null,conn.lark,[],[],'guardian_denied')};
   for(const [way,refuse] of Object.entries(ways)) for(const next of ['waiting','working']) {
     const f=bridge(t), id=`job_late_${way}_${next}`, label=`${way}, the next worker ${next}`;
     f.submit(id); const old=f.claim('lark',id); f.quiet();
@@ -478,7 +479,7 @@ test('a safety refusal from a run that has already ended ends the job, and only 
     assert.deepEqual([reply.terminal,reply.result_authority],[true,false],label);
     const done=f.job(id);
     assert.deepEqual([done.status,done.cancelled_reason],['cancelled','safety_refusal: lark refused this job for safety'],label);
-    assert.deepEqual(f.told(id),[stopped(id)],label);
+    assert.deepEqual(f.told(id),[stopped],label);
     assert.equal(f.store.db.prepare("SELECT state FROM notifications WHERE id=?").get(`evt_refused_${id}`).state,'pending',label);
     assert.deepEqual([f.listed('heron'),f.listed('lark')],[[],[]],label);
     // The present run is stopped as by a cancel.
@@ -495,18 +496,25 @@ test('a late safety refusal of a finished job keeps the result and adds one line
   f.submit('job_late_done'); const old=f.claim('lark','job_late_done'); f.quiet();
   f.finish('heron',f.claim('heron','job_late_done'),'completed','heron did it','The heron result');
   const before=f.job('job_late_done');
-  f.finish('lark',old,'refused_by_provider','lark-private-words');
+  f.finish('lark',old,'refused_by_provider','this is not safe','lark-private-words');
   const done=f.job('job_late_done');
   assert.deepEqual([done.status,done.report.outcome,done.report.worker,done.report.result],['finished','completed','heron',before.report.result]);
   assert.equal(done.report.refusal_notice,"lark refused this job for safety, from a run that had already ended. The result above is another run's.");
   // The sender is told at once, apart from the result, and the message is still sent although the job is finished.
   const messages=()=>f.store.db.prepare("SELECT id,body FROM notifications WHERE request_id='job_late_done' AND id GLOB 'evt_refused_*'").all();
   assert.deepEqual(messages().map(row=>JSON.parse(row.body).note),
-    ['[bridge] lark refused this job for safety, from a run that had already ended. The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get job_late_done.']);
+    [`[bridge] lark refused this job for safety, from a run that had already ended: "this is not safe". The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get job_late_done. ${ASK}`]);
   assert.ok(f.store.startAttempt(messages()[0].id));
   assert.equal(f.finish('lark',old,'refused_by_provider','again').terminal,true);
   assert.equal(f.job('job_late_done').report.refusal_notice,done.report.refusal_notice);
   assert.equal(messages().length,1,'once');
+});
+
+test('a late ending with no clear reason still says how to send the job again',t=>{
+  const f=bridge(t);
+  f.submit('job_late_unclear'); const old=f.claim('lark','job_late_unclear'); f.quiet();
+  assert.equal(f.store.lateRefusedFinish('job_late_unclear',old.claim_id,{outcome:'blocked',summary:'reason: other, not this one',result:'R'},{subject,worker:'lark'}).terminal,true);
+  assert.deepEqual(f.told('job_late_unclear'),['[bridge] BLOCKED: lark did not do this job and gave no clear reason, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows job_late_unclear, with your brief. That is a new job, so name job_late_unclear in the brief.']);
 });
 
 test('two late refusals of a finished job send one message and name the first',t=>{
@@ -617,7 +625,10 @@ test('T8: a finish that does not clearly say this worker cannot do the job ends 
     assert.notEqual(reply.moved,true,id);
     const done=f.job(id);
     assert.deepEqual([done.status,done.report.outcome,done.target_worker],['finished',outcome,'lark'],id);
-    assert.ok(done.report.refusal_notice.startsWith(`${opening} Dalan does not pass it on.`),`${id}: ${done.report.refusal_notice}`);
+    const safety=opening.includes('for safety'), notice=done.report.refusal_notice;
+    assert.ok(notice.startsWith(`${opening} ${safety?'Dalan passes the job to no other worker.':'Dalan does not pass it on.'}`),`${id}: ${notice}`);
+    // After a refusal for safety there is no command to send the job elsewhere: the user decides.
+    assert.deepEqual([notice.includes('--worker'),notice.endsWith(ASK)],[!safety,safety],`${id}: ${notice}`);
   }
   // An ordinary failure is the job's report, with no refusal words.
   f.submit('job_plain_fail'); f.finish('lark',f.claim('lark','job_plain_fail'),'failed','It broke');

@@ -83,6 +83,8 @@ test('explicit execution-risk refusals stay terminal and retain the original rep
   assert.equal(saved.report.summary,summary);
   assert.equal(saved.report.result,result);
   assert.match(saved.report.refusal_notice,/execution-risk check stopped it/);
+ assert.match(saved.report.refusal_notice,/Dalan passes the job to no other worker\. Show your user this reason\..*do not send it to another worker without them\./);
+ assert.doesNotMatch(saved.report.refusal_notice,/--worker/);
   assert.ok(formatGetSummary(saved,{id,cli:'dalan'}).includes(text));
   assert.match(formatWaitLine({status:'finished',refusal_notice:saved.report.refusal_notice},{id,cli:'dalan'}),/execution-risk check stopped it/);
   assert.equal(saved.lifecycle_events.filter(event=>event.type==='claimed').length,1);
@@ -119,7 +121,7 @@ test('content or mixed refusal retains the original provider notice and stays te
  assert.equal(receipt.terminal,true);
  assert.equal(saved.status,'finished');
  assert.equal(saved.report.outcome,'refused_by_provider');
- assert.match(saved.report.refusal_notice,/^\S+ refused this job for safety: "Claimed assignment content failed a safety check\.?"\. Dalan does not pass it on\./);
+ assert.match(saved.report.refusal_notice,/^\S+ refused this job for safety: "Claimed assignment content failed a safety check\.?"\. Dalan passes the job to no other worker\. Show your user this reason\./);
  assert.equal(saved.report.summary,content);
  assert.equal(saved.report.result,execution);
 });

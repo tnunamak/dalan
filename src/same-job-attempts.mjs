@@ -304,11 +304,18 @@ export function noteReport(store,id,claimId,why,actor) {
 // Why the job stays with the worker of this run, or null.
 const keptBy=(ledger,claimId)=>ledger.spent===claimId?'used_up':ledger.stays?.why??null;
 
+// The reason a report gives, as it is quoted to the sender: redacted, on one line and short, without its code.
+const theirWords=text=>terminalSafeLine(sentence(String(text??'').replace(/^reason: [a-z_]+,? */,'')));
+const theirReason=words=>words?`"${words}".`:'the worker gave no reason.';
+// What follows a refusal for safety. No command to send the job elsewhere: an agent that reads one runs it, and then the
+// next worker gets the job with nobody deciding that it should.
+const ASK_THE_USER="Show your user this reason. Whether to change the task, do it another way or drop it is your user's decision; do not send it to another worker without them.";
+
 // A refusal counts from every run this worker really held, also one that has already ended (the job moved on, or the run
-// expired or is held). It is not work of that run: nothing the late call carries is kept, only that this worker said no. A
-// job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to the
+// expired or is held). It is not work of that run: of what the late call carries only this worker's reason is kept, quoted
+// in the message to the sender. A job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to the
 // ordinary finish and release: a run whose claim still takes that call, a claim this caller never held, or one already answered.
-export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=false}={}) {
+export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=false,words}={}) {
   const db=store.db; need(db);
   const a=assignmentRow(db,id);
   if(!ordinary(store,a)) return false;
@@ -322,17 +329,20 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
   if(!run||a.status==='cancelled') return false;
   const {worker}=actor, at=store.stamp(), said=`${worker} ${SAID[why]}`;
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,`late_${why}`,{claim_id:claimId,epoch:run.epoch,worker});
+  const safety=why==='safety';
+  const from=`from a run that had already ended${safety?`: ${theirReason(theirWords(words))}`:'.'}`;
   let note;
   if(a.status==='finished') {
     // One message per job, and none when the job's own result already is a refusal.
     const report=db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(earlier.length||report&&refusalNotice(id,{...report,blocked_reason:blockedReportReason(report.summary),
       workspace_evidence:JSON.parse(report.workspace_evidence??'null')})) return true;
-    note=`[bridge] ${said}, from a run that had already ended. The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get ${id}.`;
+    note=`[bridge] ${said}, ${from} The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get ${id}.${safety?` ${ASK_THE_USER}`:''}`;
   } else {
     // A message still being sent or waited for does not hold this stop back, as it would a sender's own cancel.
-    store.cancelInTransaction(id,`${why==='safety'?'safety_refusal':'refusal'}: ${said}`,'system',{evenWhileSending:true});
-    note=`[bridge] BLOCKED: ${said}, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+    store.cancelInTransaction(id,`${safety?'safety_refusal':'refusal'}: ${said}`,'system',{evenWhileSending:true});
+    note=`[bridge] BLOCKED: ${said}, ${from} Dalan stopped the job and passes it to no other worker. ${safety?ASK_THE_USER
+      :`Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`}`;
   }
   db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
   // After the cancel, which withholds what was still waiting to be sent.
@@ -800,7 +810,7 @@ function freeNow(store,id,except) {
 // words are only quoted, for what they may say about when it can work again.
 export function usedUpNotice(store,id,{outcome,summary,worker,failure_type,workspace_evidence}) {
   if(outcome==='completed'||safetyRefusal(outcome,failure_type)||!USED_UP.has(failure_type)) return null;
-  const who=worker??'The worker', words=terminalSafeLine(sentence(String(summary??'').replace(/^reason: [a-z_]+,? */,'')));
+  const who=worker??'The worker', words=theirWords(summary);
   const why=`${who}'s allowance at its provider is used up${words?` ("${words}")`:''}`;
   // A replacement of a job that ended with a patch is refused, so none is offered.
   if(hasSealedWorkspacePatch(workspace_evidence)) return `${why}, so the work stopped there. What it changed up to then is sealed with this result and may not be all of it: read that patch and decide on it. Dalan does not pass the job on.`;
@@ -811,10 +821,10 @@ export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_re
   const safety=safetyRefusal(outcome,failure_type);
   if(!safety&&!(outcome==='blocked'&&blocked_reason==='other'&&!CANNOT_FAILURES.has(failure_type)&&!USED_UP.has(failure_type)
     &&!hasSealedWorkspacePatch(workspace_evidence))) return null;
-  const who=worker??'The worker', words=terminalSafeLine(sentence(String(summary??'').replace(/^reason: [a-z_]+,? */,'')));
-  const why=words?`"${words}".`:'the worker gave no reason.';
+  const who=worker??'The worker', why=theirReason(theirWords(summary));
   const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`
     :safety?`${who} refused this job for safety`:`${who} did not do this job and gave no clear reason`;
+  if(safety) return `${what}: ${why} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
   return `${what}: ${why} Dalan does not pass it on. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
 }
 // What a worker's report said, kept for the sender when the job passes on.

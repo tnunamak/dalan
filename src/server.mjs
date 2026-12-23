@@ -2388,12 +2388,14 @@ async function trackRestartEffect(run) {
 function lateRefusalCall(name,a,{worker,subject}) {
   const through=name==='call_tool_write'&&a?.tool===refusalRegistration.name;
   const call=through?'finish':name;
-  const sent=through?{...a.arguments,outcome:PROVIDER_REFUSAL}:call==='finish'||call==='release'?repairArguments(call,a).args:null;
+  // The tool's arguments carry the reason in result, so they get the summary a finish would derive from it.
+  const sent=through?repairArguments(call,{...a.arguments,outcome:PROVIDER_REFUSAL}).args
+    :call==='finish'||call==='release'?repairArguments(call,a).args:null;
   if(typeof sent?.request_id!=='string'||typeof sent.claim_id!=='string') return null;
   const actor={subject,worker};
   let reply=null;
   if(call==='release'&&sent.end_context?.detail==='refused') {
-    if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor,'safety',{release:true}))
+    if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor,'safety',{release:true,words:sent.note}))
       reply={...lateRefusalReply(sent.request_id,sent.claim_id),released:true,epoch:sent.epoch};
   } else if(call==='finish') {
     reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,

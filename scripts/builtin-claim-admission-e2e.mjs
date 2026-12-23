@@ -349,11 +349,11 @@ test('a worker whose run has ended can still refuse the job for safety: the job 
   // The three ways a worker says its provider refused it, each sent by a run that has already ended.
   const late=(claim,id)=>({request_id:id,claim_id:claim.claim_id});
   const ways={
-    finish:(worker,claim,id)=>f.rpc(worker,'finish',{...late(claim,id),outcome:'blocked',failure_type:'provider_refusal',summary:'late words',result:'late words'}),
-    release:(worker,claim,id)=>f.rpc(worker,'release',{...late(claim,id),epoch:claim.epoch,note:'late words',end_context:{end_kind:'handed_back',detail:'refused'}}),
+    finish:(worker,claim,id)=>f.rpc(worker,'finish',{...late(claim,id),outcome:'blocked',failure_type:'provider_refusal',summary:'late reason',result:'late work'}),
+    release:(worker,claim,id)=>f.rpc(worker,'release',{...late(claim,id),epoch:claim.epoch,note:'late reason',end_context:{end_kind:'handed_back',detail:'refused'}}),
     tool:async(worker,claim,id)=>{
       const {schema_hash}=(await f.rpc(worker,'list_tools')).tools.find(tool=>tool.name==='finish_provider_refusal');
-      return f.rpc(worker,'call_tool_write',{tool:'finish_provider_refusal',arguments:{...late(claim,id),result:'late words'},schema_hash,idempotency_key:'late-refusal'});
+      return f.rpc(worker,'call_tool_write',{tool:'finish_provider_refusal',arguments:{...late(claim,id),result:'late reason\nlate work'},schema_hash,idempotency_key:'late-refusal'});
     },
   };
   for(const [way,refuse] of Object.entries(ways)) {
@@ -372,6 +372,8 @@ test('a worker whose run has ended can still refuse the job for safety: the job 
     const got=await f.owned('/get?id='+id+'&peek=1');
     assert.deepEqual([got.status,got.cancelled_reason],['cancelled',`safety_refusal: ${first} refused this job for safety`],JSON.stringify(got));
     assert.match(JSON.stringify(got.progress),/refused this job for safety, from a run that had already ended/,way);
-    assert.doesNotMatch(JSON.stringify(got),/late words/,way);
+    // The late worker's reason is quoted to the sender; nothing else of its call is kept.
+    assert.match(got.progress.map(p=>p.note).join('\n'),/from a run that had already ended: "late reason"\. /,way);
+    assert.doesNotMatch(JSON.stringify(got),/late work/,way);
   }
 });

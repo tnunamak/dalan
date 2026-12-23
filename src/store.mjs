@@ -8123,10 +8123,10 @@ export class Store {
   // progress message, safety refusal, or idle budget observation is not a release.
   // A refusal from a run that has ended still ends the job (Amendment 13). True when this call was one. why: see keepsJob.
   // What the report says about passing the job on is written first, whether the run is live or not.
-  lateSafetyRefusal(id,claimId,actor,why='safety',{release=false}={}) {
+  lateSafetyRefusal(id,claimId,actor,why='safety',{release=false,words}={}) {
     return this.transaction(()=>{
       sameJobAttempts.noteReport(this,id,claimId,why,actor);
-      return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,{release});
+      return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,{release,words});
     });
   }
   // Whether this claim's own finish or release is still handled the ordinary way: it is live, or the call is a release and
@@ -8142,7 +8142,7 @@ export class Store {
   lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},actor) {
     if(this.isProtocolJob(id)) return null;
     const why=sameJobAttempts.keepsJob({outcome,summary,failureType},!!reportedRefusalKind(summary,result));
-    if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why)?sameJobAttempts.lateRefusalReply(id,claimId):null;
+    if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why,{words:summary})?sameJobAttempts.lateRefusalReply(id,claimId):null;
     this.transaction(()=>sameJobAttempts.noteReport(this,id,claimId,why,actor));
     return null;
   }
@@ -8154,7 +8154,7 @@ export class Store {
     const actor='worker:'+subject;
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     sameJobAttempts.copyForMove(this,id);
-    if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true}))
+    if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true,words:note}))
       return {request_id:id,claim_id:claimId,epoch,released:true,end_context:disposition,...sameJobAttempts.lateRefusalReply(id,claimId)};
     return this.transaction(()=>{
       const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
