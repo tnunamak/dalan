@@ -149,7 +149,7 @@ test('pairing preview classifies only the requested live worker and never writes
     const second = { ...pairing, code: 'ZYXW-VTSR-QPNM-LKJH-GFED-CBA9-87' };
     const several = (await preview({ window, pending: [pairing, second] }, { ...list, connections: [revoked] })).out.result;
     assert.equal(several.status, 'relink');
-    assert.match(several.message, /More than one sign-in is waiting\. Approve only the code that your own browser page, or your teammate's, shows, even if it is not the newest\./);
+    assert.match(several.message, /More than one sign-in is waiting\. Approve only the code that your own browser page or "dalan worker run" terminal, or your teammate's, shows, even if it is not the newest\./);
     assert.doesNotMatch(several.message, /approve the newest|ZYXW/);
 
     const { out, calls } = await preview(pending, { ...list, connections: [active] },
