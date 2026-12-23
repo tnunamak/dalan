@@ -91,13 +91,13 @@ const submitProperties = {
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch. A branch named here is also the target branch a published patch goes to.' },
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit; the default branch is never used as a target.' },
-  worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. Only the name of a configured worker is accepted here.' },
+  worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. A job sent without one can also pass to another worker if the first disappears. Only the name of a configured worker is accepted here.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
   execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Leave out. For a change to a repository Dalan then runs the change\'s tests on the owner\'s computer when that is set up. worker or none turns those tests off: worker lets only the worker run commands, so you have only its word for the result; none runs nothing. host asks for the owner\'s computer. A retry keeps the mode of the first try.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
-const jobProperties = { brief: { type: 'string', description: 'Shorthand for a plain-text job (the same as `dalan submit --brief`): the job text, read-only, no repository. Same as task. Add worker if the profile has several.' }, ...submitProperties };
+const jobProperties = { brief: { type: 'string', description: 'Shorthand for a plain-text job (the same as `dalan submit --brief`): the job text, read-only, no repository. Same as task. Name no worker unless you need that one.' }, ...submitProperties };
 
 // Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
 const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
