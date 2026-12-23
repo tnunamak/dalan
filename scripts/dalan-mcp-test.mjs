@@ -1160,7 +1160,7 @@ try {
   // A sender whose first reply was lost sends the same job again. Each `as` is a new program of the named agent session,
   // the way an agent comes back after a restart; the first one's reply is thrown away.
   const as = (session, name, args) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, DALAN_HOME: home, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, stdio: ['pipe', 'pipe', 'ignore'] });
     child.once('error', reject);
     readline.createInterface({ input: child.stdout }).on('line', line => { const frame = JSON.parse(line); if (frame.id === 2) { child.stdin.end(); resolve(frame.result); } });
     for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } },
@@ -1202,6 +1202,17 @@ try {
   await assert.rejects(workerCall('finish', { request_id: lostId, claim_id: stoppedClaim, outcome: 'completed', summary: 'late', result: 'late' }));
   assert.notEqual(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, lostId);
   assert.equal(rowsOf(lost.brief).length, 5);
+
+  // The arguments a coding agent really sent on its first try: sentences where the names of the owner's checks belong.
+  // The refusal must name that field and the repair, so that the agent's second try works.
+  const sentences = await as(mineSession, 'dalan_work_offer', { execution: 'worker', worker: WORKER, assignment: { schema_version: 1, request_id: `req_${randomUUID()}`,
+    brief: 'Show how long the rehearsal took.', inputs: [{ github_repo: 'example/fixture', base_sha: fixtureSha }], expected_output: 'A focused patch.', execution_scope: 'implementation',
+    required_acceptance_checks: ['Verify the duration is shown on success and does not alter failure behavior.', 'Run relevant project checks and report exact results.'] } });
+  assert.equal(sentences.isError, true);
+  assert.equal(sentences.structuredContent.code, 'invalid_acceptance_checks');
+  assert.equal(sentences.structuredContent.field, 'required_acceptance_checks[0]');
+  assert.equal(sentences.structuredContent.request_certainty, 'declined');
+  assert.match(sentences.structuredContent.requester_advice[0].fix, /omit the field.*Put free-text acceptance wishes in the brief/);
 
   // Bad arguments and unknown ids are tool errors, not crashes or transport errors.
   const noId = await call('dalan_wait', {});
