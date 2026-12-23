@@ -11,10 +11,11 @@ A change that comes back is now tested on your Linux computer once you allowed t
 
 ### Changes
 
-- **Your tests run without being asked for.** After `dalan checks enable OWNER/REPO`, every job that changes code there runs the tests on your computer, and the command says so before you answer yes. Before, a job had to ask for it, and most agents did not. Tests you enabled with an earlier version do not start by themselves: `dalan checks list` shows them, and the same command turns it on.
+- **Your tests run without being asked for.** After `dalan checks enable OWNER/REPO`, every job that may change the whole repository runs the tests on your computer, and the command says so before you answer yes. Before, a job had to ask for it, and most agents did not. A job that you limit to some folders is not tested by itself; its reply says so. Tests you enabled with an earlier version do not start by themselves: `dalan checks list` shows them, and the same command turns it on.
 - **Dalan tries the sandbox before it says that tests are on.** On a new Ubuntu the sandbox often cannot start. `dalan checks enable` and `dalan doctor` now start it once, and print the cause and the commands that repair it. `dalan checks enable` also names folders that other accounts can write to; they stopped every test of a finished change.
 - **`dalan doctor` no longer says that tests are off when they are on,** and `dalan service status` says when no service is installed.
 - **An agent's first job is no longer refused because it names no reader for the result.** The connection that `dalan setup --client` writes fills that in.
+- **A job that names no worker, with several workers set up, is still refused by `dalan submit` and `dalan_submit`.** The notes of 0.9.109 read as if Dalan always chose one. With one worker you can leave the name out; with several, name one for now.
 - **Your agent can read a returned change.** Its download tool refused the patch of a finished job, so agents reported a failed download and looked for another way. A refusal now also names `dalan apply`.
 - **The guide for OpenCode as a worker matches the version that installs today** and gives the worker a folder of its own, so that it does not mix up sending jobs with doing them.
 - **A change whose line count is wrong is refused, with the right numbers.** Workers write changes by hand and sometimes count the lines wrong. The rest of such a change was then cut off silently. Now the worker is told which header is wrong and what it must say.

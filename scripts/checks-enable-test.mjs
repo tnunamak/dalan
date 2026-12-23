@@ -44,6 +44,7 @@ try {
   assert.equal(plan.ecosystem, 'python-uv');
   assert.deepEqual(plan.entry.host_budget, { cpu_ms: 900000, wall_ms: 1200000, memory_bytes: 6442450944, processes: 512, disk_write_bytes: 2147483648, output_bytes: 262144 });
   assert.match(describePlan(plan, files), /uv sync --frozen[\s\S]*uv run --offline --frozen pytest -q/);
+  assert.match(describePlan(plan, files), /When: every job that may change all of o\/r runs it[^\n]*\n  A job limited to some folders or files is not tested by itself/);
   const first = applyEnable(plan, files);
   assert.equal(first.already_enabled, false);
   assert.equal(first.checks.backup, null);
@@ -69,6 +70,9 @@ try {
   current['o/r'].other_key = 1;
   fs.writeFileSync(files.checks, JSON.stringify(current), { mode: 0o600 });
   const custom = planEnable({ repo: 'o/other', checkId: 'unit', argv: ['pytest', '-q', 'tests/unit'], setup: { argv: ['uv', 'sync'], inputs: ['uv.lock'] } });
+  // Dalan runs only the check named default by itself, so the text for another one must not promise it.
+  assert.equal(custom.entry.runs_by_default, undefined);
+  assert.match(describePlan(custom, files), /When: only for a job that asks for this check by name/);
   assert.equal(custom.ecosystem, 'custom');
   const second = applyEnable(custom, files);
   assert.ok(second.checks.backup && second.allowlist.backup);
@@ -146,9 +150,11 @@ try {
   assert.equal(path.basename(on.wrote), '20-dalan-checks.conf');
   assert.equal(on.restart, `systemctl --user daemon-reload && systemctl --user restart ${unit}.service`);
   assert.deepEqual(calls, [], 'no restart without --yes');
+  assert.match(on.message, /counts after the restart/, 'a written setting is not a running one');
   assert.equal(hostChecksStep(opts).state, 'on', 'second run changes nothing');
   assert.deepEqual(fs.readdirSync(path.dirname(on.wrote)), ['20-dalan-checks.conf']);
   const changed = hostChecksStep({ ...opts, env: { PATH: '/usr/bin' }, restart: true });
+  assert.match(changed.message, /^turned host checks on for the service/);
   assert.ok(changed.backup && fs.existsSync(changed.backup), 'a changed drop-in is backed up');
   assert.equal(changed.restarted, true);
   assert.deepEqual(calls.map(c => c[1].join(' ')), ['--user daemon-reload', `--user restart ${unit}.service`]);

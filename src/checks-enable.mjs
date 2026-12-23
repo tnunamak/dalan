@@ -90,8 +90,9 @@ export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs
     throw refuse('no_default_check', 'Dalan prepares Node dependencies only from package-lock.json or pnpm-lock.yaml; commit one, or pass --argv JSON (and --setup JSON) to name the command');
   const entry = {
     argv: argv ?? base.argv,
-    // The yes to this command is also the yes to running it for every job that changes code, with no --execution on the job.
-    runs_by_default: true,
+    // The yes to this command is also the yes to running it for jobs that change code, with no --execution on the job. Dalan
+    // chooses only the check named default by itself.
+    ...(checkId === 'default' ? { runs_by_default: true } : {}),
     ...(setupArgv ? { setup: { argv: setupArgv, inputs: setupInputs } } : {}),
     ...(companion ? { companion } : {}),
     timeout_ms: 1200000, output_bytes: 262144, host_budget: { ...DEFAULT_HOST_BUDGET },
@@ -109,7 +110,9 @@ export function describePlan(plan, files) {
     ...(plan.entry.setup ? [`Setup (runs once per dependency change, with network, on the pinned commit): ${say(plan.entry.setup.argv)}`, `  setup inputs: ${plan.entry.setup.inputs.join(', ') || '(none)'}`] : ['Setup: none']),
     ...(plan.entry.companion ? [`Companion (read-only, verified at the pinned commit before setup): ${plan.entry.companion.repo} via ${plan.entry.companion.path}`, `  approved ${COMPANION_DIGEST_ALGORITHM}: ${plan.entry.companion.digest}`] : []),
     `Check: ${say(plan.entry.argv)}`,
-    `When: every job that changes code in ${plan.repo} runs it on this computer, without being asked`,
+    ...(plan.entry.runs_by_default
+      ? [`When: every job that may change all of ${plan.repo} runs it on this computer, without being asked`, '  A job limited to some folders or files is not tested by itself; its reply says so']
+      : ['When: only for a job that asks for this check by name']),
     `Limits: ${plan.entry.timeout_ms / 60000} min wall, ${plan.entry.host_budget.memory_bytes / 2 ** 30} GiB memory, ${plan.entry.host_budget.processes} processes, ${plan.entry.host_budget.disk_write_bytes / 2 ** 30} GiB disk writes`,
     ...(plan.note ? [`Note: ${plan.note}`] : []),
     `Will write: ${files.checks} (check entry and verification plan), ${files.allowlist} (allow ${plan.repo} ${plan.check_id})`,
@@ -254,13 +257,13 @@ export function hostChecksStep({ platform = process.platform, home = os.homedir(
   }
   const toolPath = trustedToolPath(env.PATH ?? '');
   const wanted = `[Service]\nEnvironment=DALAN_HOST_CHECKS=1\n${toolPath ? `Environment=DALAN_TOOL_PATH=${toolPath}\n` : ''}`;
-  if (fs.existsSync(dropIn) && fs.readFileSync(dropIn, 'utf8') === wanted) return { state: 'on', message: 'host checks are on for the installed service', wrote: null, restart: null };
+  if (fs.existsSync(dropIn) && fs.readFileSync(dropIn, 'utf8') === wanted) return { state: 'on', message: 'host checks are set to on for the installed service; dalan doctor shows whether the running service uses that setting', wrote: null, restart: null };
   fs.mkdirSync(path.dirname(dropIn), { recursive: true, mode: 0o755 });
   const { backup } = backupThenWrite(dropIn, wanted);
   const command = `systemctl --user daemon-reload && systemctl --user restart ${unit}.service`;
   let restarted = false;
   if (restart) restarted = run('systemctl', ['--user', 'daemon-reload']).status === 0 && run('systemctl', ['--user', 'restart', `${unit}.service`]).status === 0;
-  return { state: 'enabled', wrote: dropIn, backup, tool_path: toolPath, restarted, message: `turned host checks on for the service (${dropIn})`, restart: restarted ? null : command };
+  return { state: 'enabled', wrote: dropIn, backup, tool_path: toolPath, restarted, message: `${restarted ? 'turned host checks on for the service' : 'wrote the setting that turns host checks on; it counts after the restart below'} (${dropIn})`, restart: restarted ? null : command };
 }
 
 // ---- list -----------------------------------------------------------------------------------------------------------
