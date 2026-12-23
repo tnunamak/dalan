@@ -126,7 +126,6 @@ test('pairing preview classifies only the requested live worker and never writes
       ['first_link', pending, { ...list, connections: [{ ...active, worker: 'other' }] }, routes],
       ['replacement', pending, { ...list, connections: [{ ...active, brief: 'queued-fixture-body' }, revoked] }, routes],
       ['relink', pending, { ...list, connections: [revoked] }, routes],
-      ['superseded', { window, pending: [{ ...pairing, superseded: true, superseded_by: 'fixture-private-code' }] }, list, onlyPending],
       ['no_match_or_expired', { window, pending: [{ ...pairing, expires_in_seconds: 0 }] }, list, onlyPending],
       ['no_match_or_expired', { window, pending: [{ ...pairing, worker: 'other' }] }, list, onlyPending],
       ['no_match_or_expired', { window: { ...window, worker: 'other' }, pending: [pairing] }, list, onlyPending],
@@ -145,6 +144,13 @@ test('pairing preview classifies only the requested live worker and never writes
       assert.match(out.result.message, /Nothing was approved\. This preview does not verify client identity\./);
       assert.deepEqual(calls, expectedRoutes, status);
     }
+
+    // Two sign-ins at once: the person is told how to tell them apart, and never to take the newest.
+    const second = { ...pairing, code: 'ZYXW-VTSR-QPNM-LKJH-GFED-CBA9-87' };
+    const several = (await preview({ window, pending: [pairing, second] }, { ...list, connections: [revoked] })).out.result;
+    assert.equal(several.status, 'relink');
+    assert.match(several.message, /More than one sign-in is waiting\. Approve only the code that your own browser page shows, even if it is not the newest\./);
+    assert.doesNotMatch(several.message, /approve the newest|ZYXW/);
 
     const { out, calls } = await preview(pending, { ...list, connections: [active] },
       { json: false, extra: ['--replace', '--confirm-redirect', pairing.redirect_uri] });

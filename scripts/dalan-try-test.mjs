@@ -404,7 +404,7 @@ test('a bridge that does not start prints its log, a retry and a concrete new-ho
 
 test('pending output is read as data, and a changed shape stops the command instead of skipping an attempt', () => {
   const ok = parsePending({ window: { worker: 'local', expires_at: 'x' }, pending: [attempt({ superseded: true }), attempt({ code: 'WXYZ-9876' })] });
-  assert.deepEqual(ok.pending.map(p => [p.code, p.superseded, p.resource]), [['ABCD-1234', true, ''], ['WXYZ-9876', false, '']]);
+  assert.deepEqual(ok.pending.map(p => [p.code, p.superseded, p.resource]), [['ABCD-1234', undefined, ''], ['WXYZ-9876', undefined, '']], 'every waiting code is kept, and none is marked as replaced');
   assert.equal(parsePending({ window: null, pending: [] }).window, null);
   for (const bad of [null, 'text', {}, { window: null }, { window: {}, pending: [] }, { window: null, pending: [attempt({ code: undefined })] },
     { window: null, pending: [attempt({ redirect_uri: 5 })] }, { window: null, pending: [attempt({ scopes: 'a b' })] }, { window: null, pending: ['code ABCD-1234'] }]) {
@@ -909,7 +909,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     assert.deepEqual(argvOf(commandLines(run.stdout).find(line => line.includes('--callback'))), ['node', path.resolve(dalanBin), 'try', '--home', home, '--callback', 'PATTERN']);
 
     // The owner says no: the client stays unpaired and the output says how to approve later. While try waits for that
-    // answer, the same client registers twice more, leaving an older attempt that can no longer finish.
+    // answer, two more sign-ins start. Each is asked by its own code, oldest first, with a warning.
     const refused = await beginPairing(url, { redirect: 'http://localhost:43112/callback', clientName: 'stand-in client', timeoutMs: 1500 });
     await run.until(new RegExp(`code\\s+${refused.code}`));
     assert.match(run.stdout, /redirect\s+"http:\/\/localhost:43112\/callback"/);
@@ -917,14 +917,18 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     // The resource line is shown whatever the bridge reports: either the bridge's own URL or a plain "not reported".
     assert.match(run.stdout, /^resource +(\(not reported: |"http:\/\/127\.0\.0\.1:\d+\/<secret>\/mcp")/m);
     assert.doesNotMatch(run.stdout, /NOT this bridge's MCP URL/);
-    const stale = await beginPairing(url, { redirect: 'http://localhost:43115/callback', clientName: 'stale', timeoutMs: 500 });
+    const stale = await beginPairing(url, { redirect: 'http://localhost:43115/callback', clientName: 'middle', timeoutMs: 500 });
     const newest = await beginPairing(url, { redirect: 'http://localhost:43116/callback', clientName: 'newest', timeoutMs: 500 });
     run.child.stdin.write('n\n');
     const later = await run.until(/Not approved\. Approve later with:\n  (DALAN_HOME=.*)\n/);
     assert.deepEqual(argvOf(later[1]), [`DALAN_HOME=${home}`, 'node', path.resolve(dalanBin), 'connect', 'approve', refused.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43112/callback', '--replace'], 'the later-approval command (a native callback needs its exact redirect), as a shell reads it');
     await assert.rejects(refused.complete(), /not approved in time/);
+    await run.until(new RegExp(`code\\s+${stale.code}`));
+    await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page shows/);
+    run.stdout = run.stdout.slice(run.stdout.lastIndexOf(stale.code));
+    await run.until(/Approve this connection for worker "local"\?/);
+    run.child.stdin.write('n\n');
     await run.until(new RegExp(`code\\s+${newest.code}`));
-    assert.ok(!run.stdout.includes(stale.code), 'the superseded attempt was never put to the owner');
     run.stdout = run.stdout.slice(run.stdout.lastIndexOf(newest.code));
     await run.until(/Approve this connection for worker "local"\?/);
     run.child.stdin.write('n\n');
@@ -1232,9 +1236,9 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
   } finally { await run.close(); }
 });
 
-// The owner is shown attempt A, the client starts B (which supersedes A), and the owner answers y to A. The bridge rejects
-// the approval of A. That is a refresh, not a failure: B is shown and the bridge stays up.
-test('an approval answered after a newer attempt superseded it is refreshed, not fatal', { timeout: 120_000 }, async () => {
+// The owner is shown code A, someone starts B, and the owner answers y to A. A is approved, because that is the code the
+// owner compared. B is asked for itself, with a warning, and gets nothing without its own answer.
+test('an approval goes to the code on the screen, never to a newer one that began meanwhile', { timeout: 120_000 }, async () => {
   const run = await liveTry('stale-approval');
   try {
     const url = await tryUrl(run);
@@ -1245,11 +1249,10 @@ test('an approval answered after a newer attempt superseded it is refreshed, not
     await run.until(/Approve this connection for worker "local"\? /);
     const second = await beginPairing(url, { redirect: 'http://localhost:43172/callback', clientName: 'second' });
     run.input.write('y\n');
+    await run.until(/Approved\. Waiting for the worker to finish the job\./);
+    assert.ok(!run.out.includes(second.code), 'the newer code was not offered in place of the one that was answered');
     await run.until(new RegExp(`code\\s+${second.code}`));
-    await run.until(/no longer current/);
-    assert.doesNotMatch(run.out, /Looking for the newest/, 'the stale notice never ends on a promise');
-    assert.ok(run.out.indexOf(second.code) > run.out.indexOf('no longer current'), 'the current code follows at once');
-    assert.doesNotMatch(run.out, /Approved\. Waiting/, 'the superseded attempt was not approved');
+    await run.until(/More than one sign-in has asked for this worker/);
     assert.equal(await Promise.race([run.finished, sleepMs(300).then(() => 'running')]), 'running', `the bridge was stopped\n${scrub(run.out)}`);
     run.out = run.out.slice(run.out.lastIndexOf(second.code));
     await run.until(/Approve this connection for worker "local"\? /);
@@ -1274,9 +1277,8 @@ test('an approval answered after the attempt was withdrawn is refreshed, not fat
     const reset = spawnSync(process.execPath, [dalanBin, 'connect', 'reset'], { env: { PATH: process.env.PATH, HOME: run.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' });
     assert.equal(reset.status, 0, reset.stderr);
     run.input.write('y\n');
-    await run.until(/no longer current/);
-    await run.until(/No newer attempt is waiting\. Start the sign-in again in your worker; its new code appears here\./);
-    assert.doesNotMatch(run.out, /Looking for the newest/);
+    await run.until(/no longer waiting/);
+    await run.until(/No other attempt is waiting\. Start the sign-in again in your worker; its new code appears here\./);
     assert.equal(await Promise.race([run.finished, sleepMs(500).then(() => 'running')]), 'running', `the bridge was stopped\n${scrub(run.out)}`);
     run.out = '';
     const second = await beginPairing(url, { redirect: 'http://localhost:43182/callback', clientName: 'second' });
@@ -1304,7 +1306,7 @@ async function approveRaceRun(name, change) {
   const second = { pairing: null };
   hook = () => change({ run, url, second });
   run.input.write('y\n');
-  await run.until(/no longer current/);
+  await run.until(/no longer waiting/);
   assert.equal(await Promise.race([run.finished, sleepMs(300).then(() => 'running')]), 'running', `the bridge was stopped\n${scrub(run.out)}`);
   assert.doesNotMatch(run.out, /Approved\. Waiting/, 'the changed attempt was not approved');
   return { run, url, jobId, second };
@@ -1332,7 +1334,7 @@ test('an approval answered after the attempt expired says it expired and names t
     };
     run.input.write('y\n');
     await run.until(/That attempt expired after 10 minutes\./);
-    assert.doesNotMatch(run.out, /no longer current/, 'an expired attempt is not called stale');
+    assert.doesNotMatch(run.out, /no longer waiting/, 'an expired attempt is not called stale');
     await run.until(/connect start --worker local/);
     assert.match(run.out, /Start the sign-in again in your worker/);
   } finally { await run.close(); }
@@ -1372,7 +1374,7 @@ test('a native attempt that a newer one follows before the approval runs is appr
     hook = async () => { second = await beginPairing(url, { redirect: 'http://localhost:43193/callback', clientName: 'second' }); };
     run.input.write('y\n');
     await run.until(/Approved\. Waiting for the worker to finish the job\./);
-    assert.doesNotMatch(run.out, /no longer current/);
+    assert.doesNotMatch(run.out, /no longer waiting/);
     await run.until(new RegExp(`code\\s+${second.code}`));
     run.out = run.out.slice(run.out.lastIndexOf(second.code));
     await run.until(/Approve this connection for worker "local"\? /);

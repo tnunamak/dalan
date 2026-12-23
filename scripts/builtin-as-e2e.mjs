@@ -932,7 +932,7 @@ try {
       assert.ok(!tls.list().connections.some(connection => connection.client_id === unregistered.body.client_id), 'DCR native client has no connection before exact owner confirmation');
       const pendingText = tls.cli(['connect', 'pending']).stdout;
       assert.match(pendingText, /identity not verified/i);
-      assert.doesNotMatch(pendingText, /--confirm-redirect/, 'pending output must not present the typo check as proof of identity');
+      assert.match(pendingText, /redirect confirmation is a typo check only; it is not identity proof/, 'the printed redirect is not presented as proof of identity');
       assert.match(flow.page, /pairing code/i);
       assert.doesNotMatch(flow.page, /--confirm-redirect/, 'the interaction page must not present a copyable confirmation flag');
       const compactCode = flow.code.replaceAll('-', '');
@@ -1009,7 +1009,7 @@ try {
       for (const [flowShown, vendorShown] of [[intruderFlow, intruder], [retry, teammate]]) {
         assert.ok(shownText.includes(`approve ${flowShown.code} --worker lark`), `pending shows the approve command for ${flowShown.code}`);
         assert.ok(shownText.includes(vendorShown.redirect), `pending shows the full redirect ${vendorShown.redirect}`);
-        assert.doesNotMatch(shownText, /--confirm-redirect/, 'the typo check is never offered as a copyable flag');
+        assert.match(shownText, /redirect confirmation is a typo check only; it is not identity proof/);
       }
       // Approving one native code approves no other.
       const retryApproval = tls.cli(['connect', 'approve', retry.code, '--worker', 'lark', '--confirm-redirect', teammate.redirect, '--replace']); assert.equal(retryApproval.code, 0); assert.match(retryApproval.stdout, /Replaced connection .*every queued and future job for worker "lark"/s, 'replacement output names the worker and the hand-over');

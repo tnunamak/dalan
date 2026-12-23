@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.108
+
+You can connect an agent to a newly installed Dalan again, and Dalan works on a Mac again. Since 0.9.91 a new install refused every new agent; since 0.9.93 an agent could not read any file on a Mac, so `dalan try` stopped there; and the public trial did not start for people without a Tailscale account.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.108` in the commands.
+
+### Changes
+
+- **Connecting an agent to an installed service works.** `dalan connect start` opens the sign-in window again. As before 0.9.91, nobody can connect while you have not opened it, it closes by itself, and nothing is granted until you approve the matching code with your owner key.
+- **On a Mac, agents can read the files of a job.** `dalan try` finishes there, and so do jobs that read or change a repository. Reads stay inside the job's own folder and never follow a link out of it. Deleted jobs now give their disk space back on a Mac too.
+- **Approve only the code you see in your own browser.** When two sign-ins waited, Dalan refused the older one and told you to approve the newest. Somebody else who has your connector address could have made that newest one. Now each code stands for itself, and Dalan says when more than one sign-in is waiting and how to stop.
+- **An agent on this computer needs no public address.** `dalan service install --worker assistant --local` installs a lasting service for Claude Code, Codex CLI or opencode on the same computer: no route, no account. It prints the command that adds it to each of them.
+- **The public trial starts without an account.** `dalan try --public` now finds a free temporary address on a computer without Tailscale. The address ends with the trial.
+- **An install that finds no lasting address says what to do.** It named a setup step of a route that could not serve. Now it changes nothing and prints three choices: an agent on this computer, a provider with a lasting address, or your own HTTPS address.
+- **A trial that was cut off no longer blocks the next one.** After a crash or a power cut, the next `dalan try --public` closes the address that was left open.
+- **`dalan status` is one screen.** It says whether Dalan is working, what is waiting and what to do now. The long text is in `dalan status --all`; `--json` is unchanged.
+- `dalan connect pending` prints a complete approve command for an agent on this computer.
+- The README shows how to ask for a code change, and no longer says that an installed service cannot get repository tools later.
+
 ## 0.9.107
 
 Dalan stays quick while programs read many old results, and it no longer sends an agent a question that has already been answered.

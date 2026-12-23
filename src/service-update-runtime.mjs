@@ -320,7 +320,9 @@ function prepareProbeConfig(from, to) {
     fs.copyFileSync(a, b, fs.constants.COPYFILE_EXCL); fs.chmodSync(b, stat.mode & 0o777);
   }
   const origin = JSON.parse(fs.readFileSync(path.join(source, 'as.json'), 'utf8'));
-  initAsFiles(target, { publicUrl: origin.public_url });
+  // The probe listens on a port the system picks, so a local-only service (http://127.0.0.1:PORT) cannot keep its address here.
+  // The address does not shape the catalog; a reserved HTTPS name that resolves nowhere takes its place.
+  initAsFiles(target, { publicUrl: /^http:/.test(origin.public_url) ? 'https://local-service.invalid' : origin.public_url });
   fs.writeFileSync(path.join(target, 'operator.key'), `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
 }
 

@@ -4,8 +4,16 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import * as binding from '../src/service-home-binding.mjs';
 import { AsStore } from '../src/as-store.mjs';
+import { createAs } from '../src/as.mjs';
+import { initAsFiles, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH, PAIRING_WINDOW_MAX_MINUTES } from '../src/as-files.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { Vendor, CALLBACK } from './live-trial/fake-vendor.mjs';
+import { Bridge, repo as REPO_ROOT } from './w6a-bridge-fixture.mjs';
+import { spawn } from 'node:child_process';
+import { fixtureListening } from '../src/test-support/port.mjs';
 
 const pinned = (a, key, receipt={schema_version:1,home:a.home,unit:'fixture'}) =>
   ({...receipt,install_owner_sha256:binding.verifyManagedServiceOwner(a.home,a.config,key,receipt)});
@@ -71,17 +79,24 @@ test('managed home stays pinned to its original operator, not the operating syst
   assert.throws(()=>binding.bindManagedServiceOwner(b.home,b.config,b.data,keyA,{...receipt,install_owner_sha256:owner}),{code:'service_owner_binding_mismatch'});
 });
 
-test('managed owner cannot reserve a new pairing without separately verified private delivery', t=>{
+test('an installed service pairs through the window its owner opens; half a delivery adapter never pairs', t=>{
+ for(const [name,adapter,allowed] of [['none',{},true],['recipient-only',{privateInviteRecipient:()=>'operator'},false],['receipt-only',{verifyPrivateDelivery:value=>value},false]]) {
   const {root}=fixture(t); let now=1000;
-  const store=new AsStore(path.join(root,'as.sqlite'),{now:()=>now,managedOwner:'fixture-owner'});
+  const store=new AsStore(path.join(root,'as.sqlite'),{now:()=>now,managedOwner:'fixture-owner',...adapter});
   t.after(()=>store.db.close());
   const window=store.openWindow('dot',1);
   const pairing=store.pairingFor('fixture-uid',{client_id:'fixture-client',client_name:'Fixture',redirect_uri:'https://fixture.invalid/callback',
     resource:'https://service.invalid/resource',scopes:'openid dalan.work',interaction_expires_at:40000},window);
   const plan={expected:'known-plan',digestOf:()=> 'known-plan'};
-  assert.throws(()=>store.reserve(pairing.code,plan),{code:'private_invitation_unverified'});
+  if(allowed) {
+    store.closeWindow();
+    assert.throws(()=>store.reserve(pairing.code,plan),undefined,'no open window, no pairing');
+    continue;
+  }
+  assert.throws(()=>store.reserve(pairing.code,plan),{code:'private_invitation_unverified'},name);
   assert.equal(store.pairingByCode(pairing.code).state,'pending');
   assert.equal(store.activeConnection('dot'),undefined);
+ }
 });
 
 test('a managed install receipt must not disappear into unmanaged mode, and never contains the operator key',t=>{
@@ -330,4 +345,271 @@ test('the explicit installer publishes a legacy owner pin before starting the se
   assert.equal(restarted,true);
   assert.equal(binding.readManagedInstallReceipt(config).install_owner_sha256,original.install_owner_sha256);
   assert.equal(fs.readFileSync(unitFile,'utf8'),generated);
+});
+
+// ---- pairing on a MANAGED service: the real authorization server with managedOwner set, a real listener, an injected clock -----
+async function managedAs(t) {
+  const {root}=fixture(t), dir=path.join(root,'as'), clock={now:Date.now()};
+  let as;
+  const server=http.createServer(async(req,res)=>{
+    if(!as.hostOk(req)){res.writeHead(421);res.end();return;}
+    if(!(await as.handle(req,res))){res.writeHead(404);res.end();}
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const pub=`http://127.0.0.1:${server.address().port}`, resource=`${pub}/secret/mcp`, issuer=`${pub}/secret/oauth`;
+  initAsFiles(dir,{publicUrl:pub,allowHttp:true});
+  const open=()=>createAs({dir,resource,managedOwner:'fixture-owner',allowHttp:true,now:()=>clock.now,
+    workerNames:()=>['dot','lark'],workerRepos:()=>['org/alpha'],log:()=>{}});
+  as=open();
+  t.after(async()=>{as.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  const vendor=()=>{
+    const v=new Vendor({resource});
+    v.metadata={issuer,registration_endpoint:issuer+'/reg',authorization_endpoint:issuer+'/auth',token_endpoint:issuer+'/token'};
+    return v;
+  };
+  // A registered client that waits at the interaction page with a pairing code.
+  const pending=async()=>{
+    const v=vendor(); assert.equal((await v.register()).status,201);
+    const flow=await v.begin(); assert.ok(flow.code,`no code: ${flow.res.status}`);
+    const view=as.ops.pending().pending.find(p=>p.code===flow.code);
+    return {v,flow,code:flow.code,digest:view.plan_digest};
+  };
+  const count=(sql)=>as.store.db.prepare(sql).get().n;
+  const granted=()=>({connections:count('SELECT count(*) n FROM connections'),
+    grants:count("SELECT count(*) n FROM oidc WHERE model IN ('Grant','AccessToken','RefreshToken','AuthorizationCode')")});
+  return {root,clock,pub,issuer,resource,vendor,pending,count,granted,get as(){return as;},restart(){as.close();as=open();}};
+}
+const NOTHING={connections:0,grants:0};
+const refusedApproval=(rig,p,extra={},expected)=>assert.rejects(rig.as.ops.approve({code:p.code,worker:'dot',plan_digest:p.digest,...extra}),expected);
+
+test('managed pairing: without an open window nothing registers, waits with a code, or gets a token',async t=>{
+  const rig=await managedAs(t);
+  assert.equal(rig.as.store.managedOwner,'fixture-owner');
+  const v=rig.vendor();
+  assert.equal((await v.register()).status,403);
+  for(const spelling of ['/REG','/reg/']) assert.equal((await fetch(rig.issuer+spelling,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({redirect_uris:[CALLBACK]})})).status,403,spelling);
+  // Even a client the owner added by hand gets no code while no window is open.
+  v.client_id=rig.as.ops.addClient({redirectUri:CALLBACK}).client_id;
+  const flow=await v.begin();
+  assert.equal(flow.res.status,403); assert.equal(flow.code,undefined);
+  assert.equal((await v.exchange('A'.repeat(43),'B'.repeat(43))).status,400);
+  assert.deepEqual(rig.as.ops.pending().pending,[]);
+  assert.equal(rig.count('SELECT count(*) n FROM pairings'),0);
+  assert.equal(rig.count("SELECT count(*) n FROM oidc WHERE model='Interaction'"),0);
+  assert.equal(rig.count("SELECT count(*) n FROM oidc WHERE model='Client'"),1);
+  assert.deepEqual(rig.granted(),NOTHING);
+  // A client registered in a window that the owner closed cannot start again, and its waiting code cannot be approved.
+  rig.as.ops.start({worker:'dot',minutes:5});
+  const earlier=await rig.pending();
+  rig.as.ops.stop();
+  assert.equal((await earlier.v.begin()).res.status,403);
+  await refusedApproval(rig,earlier,{},/no open pairing window/);
+  assert.deepEqual(rig.granted(),NOTHING);
+});
+
+test('managed pairing: the window ends at its deadline, also exactly at it and across a restart, and is never longer than the maximum',async t=>{
+  const rig=await managedAs(t);
+  for(const minutes of [PAIRING_WINDOW_MAX_MINUTES+1,60,1e9,Infinity,0,-1,1.5,'10']) {
+    assert.throws(()=>rig.as.ops.start({worker:'dot',minutes}),undefined,String(minutes));
+    assert.equal(rig.as.store.window(),null,String(minutes));
+  }
+  assert.throws(()=>rig.as.store.openWindow('dot',PAIRING_WINDOW_MAX_MINUTES+1),/pairing_window_too_long/);
+  const opened=rig.clock.now;
+  rig.as.ops.start({worker:'dot',minutes:PAIRING_WINDOW_MAX_MINUTES});
+  const deadline=rig.as.store.window().expires_at;
+  assert.equal(deadline-opened,PAIRING_WINDOW_MAX_MINUTES*60000);
+  rig.clock.now=opened+60000;
+  assert.throws(()=>rig.as.ops.start({worker:'dot',minutes:PAIRING_WINDOW_MAX_MINUTES}),/pairing_window_open/);
+  rig.restart();
+  assert.equal(rig.as.store.window().expires_at,deadline,'a restart moved the deadline');
+  const waiting=await rig.pending();
+  assert.ok(rig.as.store.pairingByCode(waiting.code).expires_at<=deadline,'a code outlives its window');
+  rig.clock.now=deadline-1;
+  assert.equal((await rig.vendor().register()).status,201,'the window closed before its deadline');
+  rig.clock.now=deadline;
+  const closed=async label=>{
+    assert.equal(rig.as.store.window(),null,label);
+    assert.equal((await rig.vendor().register()).status,403,label);
+    assert.equal((await waiting.v.begin()).res.status,403,label);
+    assert.equal((await waiting.v.finish(waiting.flow)).status,404,label);
+    await refusedApproval(rig,waiting,{},/expired/);
+    assert.deepEqual(rig.granted(),NOTHING,label);
+  };
+  await closed('at the deadline');
+  rig.restart();
+  await closed('after a restart at the deadline');
+});
+
+test('managed pairing: wrong, old, reused and changed approvals all fail, and the public side takes no guess',async t=>{
+  const rig=await managedAs(t);
+  assert.ok(PAIRING_CODE_LENGTH*Math.log2(PAIRING_CODE_ALPHABET.length)>=128);
+  rig.as.ops.start({worker:'dot',minutes:10});
+  const first=await rig.pending();
+  // Guessing needs the owner socket; the public listener has no route that takes a code.
+  const raw=first.code.replaceAll('-','');
+  for(const url of [`${rig.issuer}/interaction/${raw}`,`${rig.pub}/connect/approve`,`${rig.issuer}/connect/approve`]) {
+    assert.equal((await fetch(url)).status,404,url);
+    assert.equal((await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:first.code,worker:'dot',plan_digest:first.digest})})).status>=400,true,url);
+  }
+  for(let i=0;i<500;i++) {
+    const guess=Array.from({length:PAIRING_CODE_LENGTH},(_,j)=>PAIRING_CODE_ALPHABET[(i*7+j*11+i%13*j)%32]).join('');
+    await assert.rejects(rig.as.ops.approve({code:guess,worker:'dot',plan_digest:first.digest}),/unknown pairing code/);
+  }
+  await assert.rejects(rig.as.ops.approve({code:first.code,worker:'lark',plan_digest:first.digest}),/belongs to worker (?!lark)[a-z]+/);
+  await refusedApproval(rig,first,{plan_digest:'0'.repeat(64)},{code:'pairing_plan_changed'});
+  assert.equal(rig.as.store.pairingByCode(first.code).state,'pending');
+  assert.deepEqual(rig.granted(),NOTHING);
+  // An earlier window: the code stays dead in the next one.
+  rig.as.ops.stop(); rig.as.ops.start({worker:'dot',minutes:10});
+  await refusedApproval(rig,first,{},/unknown pairing code|pairing_plan_changed/);
+  const stale=rig.as.store.pairingByCode(first.code);
+  assert.equal(stale,undefined,'a new window keeps unapproved attempts of the old one');
+  // A window replaced without that purge: the store still refuses the older generation.
+  const kept=await rig.pending();
+  rig.as.store.closeWindow(); rig.as.store.openWindow('dot',10);
+  await refusedApproval(rig,kept,{},{code:'pairing_plan_changed'});
+  // The generation is checked on its own too, not only through the digest.
+  assert.throws(()=>rig.as.store.reserve(kept.code.replaceAll('-',''),{expected:'same',digestOf:()=>'same'}),{code:'pairing_plan_changed'});
+  assert.deepEqual(rig.granted(),NOTHING);
+  // One approval, once. A repeat returns the same connection and nothing new; other facts are refused.
+  rig.as.ops.stop(); rig.as.ops.start({worker:'dot',minutes:10});
+  const good=await rig.pending();
+  const approved=await rig.as.ops.approve({code:good.code,worker:'dot',plan_digest:good.digest});
+  const after=rig.granted();
+  const again=await rig.as.ops.approve({code:good.code,worker:'dot',plan_digest:good.digest});
+  assert.equal(again.connection_id,approved.connection_id); assert.equal(again.already_approved,true);
+  await refusedApproval(rig,good,{plan_digest:'0'.repeat(64),replace:true},{code:'pairing_plan_changed'});
+  await assert.rejects(rig.as.ops.approve({code:good.code,worker:'lark',plan_digest:good.digest}),{code:'pairing_plan_changed'});
+  assert.deepEqual(rig.granted(),after);
+  // The authorization code is used once too: a replay ends the whole connection.
+  const callback=await good.v.finish(good.flow);
+  const tokens=await good.v.exchange(callback.code,good.flow.pkce.verifier);
+  assert.equal(tokens.status,200);
+  await rig.as.verifyBearer('Bearer '+tokens.body.access_token);
+  assert.equal((await good.v.exchange(callback.code,good.flow.pkce.verifier)).status,400);
+  await assert.rejects(rig.as.verifyBearer('Bearer '+tokens.body.access_token));
+  // An earlier worker generation: a revocation makes the waiting code stale although its window is still open.
+  rig.as.ops.stop(); rig.as.ops.start({worker:'dot',minutes:10});
+  const linked=await rig.pending();
+  await rig.as.ops.approve({code:linked.code,worker:'dot',plan_digest:linked.digest,replace:true});
+  const waiting=await rig.pending();
+  rig.as.ops.revoke({worker:'dot'});
+  await refusedApproval(rig,waiting,{replace:true},{code:'pairing_plan_changed'});
+  assert.equal(rig.as.store.activeConnection('dot'),undefined);
+});
+
+test('managed pairing: one window takes five registrations and five waiting attempts',async t=>{
+  const rig=await managedAs(t);
+  rig.as.ops.start({worker:'dot',minutes:10});
+  const statuses=[];
+  for(let i=0;i<30;i++) statuses.push((await rig.vendor().register()).status);
+  assert.deepEqual([statuses.filter(s=>s===201).length,statuses.filter(s=>s===429).length],[5,25]);
+  const v=rig.vendor(); v.client_id=rig.as.ops.addClient({redirectUri:CALLBACK}).client_id;
+  const codes=[];
+  for(let i=0;i<8;i++) { const flow=await v.begin(); codes.push(flow.code??flow.res.status); }
+  assert.equal(codes.filter(code=>typeof code==='string').length,5);
+  assert.equal(codes.at(-1),503);
+  assert.equal(rig.as.ops.pending().pending.length,5);
+});
+
+// A real service process over a managed home: the install receipt and operator key decide that it is managed.
+// The preload is the repository's own test capability; it lets the fixture bridge listen on plain HTTP under a bare `node --test` too.
+class FixtureBridge extends Bridge {
+  get env() {
+    const env=super.env, preload=path.join(REPO_ROOT,'src/test-support/fixture-consumer-preload.mjs');
+    return {...env,NODE_OPTIONS:[env.NODE_OPTIONS,`--import "${preload}"`].filter(Boolean).join(' ')};
+  }
+}
+test('managed service process: a start and a restart open no window, only the owner key on the local socket opens or approves, and a waiting client reads nothing',async t=>{
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-managed-pair-')));
+  const bridge=new FixtureBridge(root,{lark:{}});
+  t.after(async()=>{await bridge.stop();fs.rmSync(root,{recursive:true,force:true});});
+  fs.mkdirSync(bridge.config,{recursive:true,mode:0o700});
+  const operator='c'.repeat(64);
+  fs.writeFileSync(path.join(bridge.config,'operator.key'),operator+'\n',{mode:0o600});
+  fs.writeFileSync(path.join(bridge.config,'service-install.json'),JSON.stringify(pinned({home:bridge.home,config:bridge.config},operator,
+    {schema_version:1,home:bridge.home,unit:'fixture'})),{mode:0o600});
+  await bridge.start();
+  assert.ok(fs.existsSync(path.join(bridge.data,'service-owner-binding')),'the process did not bind as a managed service');
+  const socket=adminSocketPath(bridge.data);
+  // The owner's local socket, with exactly the headers given.
+  const admin=(route,method,payload,key=operator)=>new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:socket,path:route,method,headers:{'content-type':'application/json',...(key===null?{}:{'x-operator-key':key})}},res=>{
+      let text=''; res.on('data',chunk=>{text+=chunk;});
+      res.on('end',()=>res.statusCode===200?resolve(JSON.parse(text)):reject(new Error(`${res.statusCode} ${text}`)));
+    });
+    req.on('error',reject); req.end(payload?JSON.stringify(payload):undefined);
+  });
+  const windowNow=async()=>(await admin('/connect/pending','GET')).window;
+  // Reading the pending list also needs the key.
+  const keyless=()=>assert.rejects(admin('/connect/pending','GET',undefined,null),/invalid operator key/);
+  const restart=async()=>{
+    await bridge.stop();
+    bridge.child=spawn(process.execPath,['src/server.mjs'],{cwd:REPO_ROOT,env:bridge.env,stdio:['ignore','pipe','pipe']});
+    bridge.child.stderr.on('data',()=>{});
+    await fixtureListening(bridge.child,{port:bridge.port,timeout:20000});
+  };
+  const vendor=new Vendor(bridge);
+  assert.equal(await windowNow(),null);
+  assert.equal((await vendor.register()).status,403);
+  await restart();
+  assert.equal(await windowNow(),null,'a restart opened a window');
+  assert.equal((await vendor.register()).status,403);
+  // The public listener has none of these routes, whatever key is sent.
+  const secretPrefix=new URL(bridge.resource).pathname.replace(/\/mcp$/,'');
+  for(const prefix of ['',secretPrefix,secretPrefix+'/oauth']) for(const route of ['/connect/start','/connect/approve','/connect/pending','/connect/allow-callback','/connect/add-client']) {
+    const res=await fetch(bridge.pub+prefix+route,{method:route==='/connect/pending'?'GET':'POST',headers:{'x-operator-key':operator,'content-type':'application/json'},
+      ...(route==='/connect/pending'?{}:{body:JSON.stringify({worker:'lark'})})});
+    assert.equal(res.status,404,prefix+route);
+  }
+  assert.equal(await windowNow(),null);
+  // The local socket alone is not enough: the owner key is required.
+  await keyless();
+  for(const key of [null,'d'.repeat(64)]) {
+    await assert.rejects(admin('/connect/start','POST',{worker:'lark'},key),/invalid operator key/);
+    await assert.rejects(admin('/connect/approve','POST',{worker:'lark',code:'A'.repeat(26),plan_digest:'0'.repeat(64)},key),/invalid operator key/);
+  }
+  assert.equal(await windowNow(),null);
+  // A job is queued for the worker before anyone is connected to it.
+  const job={schema_version:1,request_id:'req_managed_pairing_wait',brief:'private brief for the paired worker only',inputs:[],expected_output:'report',execution_scope:'read-only'};
+  const submitted=bridge.cli(['submit','--stdin','--json','--worker','lark','--consumer','owner-digest'],JSON.stringify(job));
+  assert.equal(submitted.code,0,submitted.stderr+submitted.stdout);
+  await admin('/connect/start','POST',{worker:'lark',minutes:10});
+  const deadline=(await windowNow()).expires_at;
+  assert.equal((await vendor.register()).status,201);
+  const flow=await vendor.begin();
+  assert.ok(flow.code);
+  // Waiting for approval: no callback, no token, no tool, no queue.
+  const still=await vendor.finish(flow);
+  assert.deepEqual([still.stage,still.status],['interaction',200]);
+  for(const guess of [flow.code.replaceAll('-',''),flow.uid,flow.pkce.verifier]) {
+    assert.equal((await vendor.exchange(guess,flow.pkce.verifier)).status,400);
+    for(const [method,params] of [['tools/list',{}],['tools/call',{name:'list_pending',arguments:{}}],['tools/call',{name:'claim',arguments:{request_id:job.request_id}}]]) {
+      const res=await fetch(bridge.resource,{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+guess},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+      assert.equal(res.status,401,method);
+      assert.doesNotMatch(await res.text(),/private brief|req_managed_pairing_wait/);
+    }
+  }
+  assert.equal(bridge.sql('SELECT status FROM assignments WHERE request_id=?',job.request_id)[0].status,'queued');
+  // A restart keeps the open window and its deadline; it does not extend or reopen it.
+  await restart();
+  assert.equal((await windowNow()).expires_at,deadline);
+  // After the owner approves the matching code, the same client reads the queue: the refusals above were about approval.
+  const shown=(await admin('/connect/pending','GET')).pending.find(p=>p.code===flow.code);
+  await admin('/connect/approve','POST',{worker:'lark',code:flow.code,plan_digest:shown.plan_digest});
+  const callback=await vendor.finish(flow);
+  const tokens=await vendor.exchange(callback.code,flow.pkce.verifier);
+  assert.equal(tokens.status,200,JSON.stringify(tokens.body));
+  assert.match((await bridge.tool(tokens.body.access_token,'list_pending')).text,/req_managed_pairing_wait/);
+  await admin('/connect/stop','POST',{});
+  await restart();
+  assert.equal(await windowNow(),null,'a restart reopened a closed window');
+});
+
+test('only named owner commands can open a pairing window; no service install, update or start code does',()=>{
+  const files=fs.readdirSync(path.join(REPO_ROOT,'src'),{recursive:true}).filter(f=>f.endsWith('.mjs')&&!f.endsWith('.test.mjs'));
+  const opens=/\/connect\/start|'connect',\s*'start'|ops\.start\(|openWindow\(/;
+  assert.deepEqual(files.filter(f=>opens.test(fs.readFileSync(path.join(REPO_ROOT,'src',f),'utf8'))).sort(),
+    // as/as-store/server implement it; connect-cli is `connect start`; auth-check is `doctor --auth`; try* are trials.
+    ['as-store.mjs','as.mjs','auth-check.mjs','connect-cli.mjs','server.mjs','try-hosted.mjs','try.mjs']);
 });

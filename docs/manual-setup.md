@@ -79,7 +79,7 @@ For a hosted first result instead, use `dalan try --public` (after `npm install 
 
    Before you approve, compare the code with the browser page and check the redirect. `pending` shows the MCP URL with the secret hidden as `<secret>`; check its scheme, host, port and the `/mcp` ending. Expect the scopes `dalan.read dalan.work`. The older names `dot-bridge.read dot-bridge.work` give the same access. Dalan also accepts `openid` and two optional integration scopes, `t3.read` and `t3.write`; in this version those two give no extra access, but do not approve a scope that you did not expect. The client name comes from the client and proves nothing about its identity, and `--confirm-redirect` only catches a typo.
 
-   For a native client, each attempt has its own code: approving one code approves no other. For a hosted client, only the newest attempt can be approved. When the worker is on another person's computer, they read the code from their browser page and tell you over a trusted channel.
+   Each attempt has its own code: approving one code approves no other. Approve only the code that your own browser page shows, even if it is not the newest: anyone who has the connector address can start a newer one. When the worker is on another person's computer, they read the code from their browser page and tell you over a trusted channel.
 
    **Check:** the browser returns to the client, which now lists Dalan's tools, including `list_pending` and `claim`.
 

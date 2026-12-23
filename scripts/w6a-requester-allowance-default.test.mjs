@@ -65,5 +65,5 @@ test('a real bridge with no limits entry tells its owner the default allowance',
   t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
   await bridge.start();
   assert.match(bridge.status().requester_allowance, /^1 live text job, 3 new per 10 minutes/);
-  assert.match(bridge.cli(['status']).stdout, /Requester allowance: 1 live text job, 3 new per 10 minutes/);
+  assert.match(bridge.cli(['status','--all']).stdout, /Requester allowance: 1 live text job, 3 new per 10 minutes/);
 });

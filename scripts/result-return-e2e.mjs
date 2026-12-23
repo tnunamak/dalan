@@ -113,6 +113,7 @@ try {
   assert.equal(invalid.isError,true);
   console.log('result-return-e2e: ok');
 } finally {
-  mcp?.kill(); service?.kill();
+  // The bridge still writes while it stops, so its folder is removed only after both programs are gone.
+  await Promise.all([mcp,service].filter(child=>child&&child.exitCode===null&&child.signalCode===null).map(child=>new Promise(resolve=>{child.once('exit',resolve);child.kill();})));
   await rm(home,{recursive:true,force:true});
 }

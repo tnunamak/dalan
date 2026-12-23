@@ -32,7 +32,7 @@ import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_WAITING } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
-import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
+import { formatStatusScreen, formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
@@ -1425,7 +1425,7 @@ async function main() {
         catch { result=supportStatus(undefined,{unavailable:true}); process.exitCode=1; }
         break;
       }
-      refuseUnknownOptions('status',{flags:['--json','--explain'],values:['--request']});
+      refuseUnknownOptions('status',{flags:['--json','--explain','--all'],values:['--request']});
       if(args.includes('--request')) {
         const id=option('--request');
         if(!positionalRequestId(id)||args.filter(arg=>arg!=='--json').length!==2)
@@ -1467,7 +1467,7 @@ async function main() {
         const explanation = explainStatus(result) + '\n' + (metrics ? explainMetrics(metrics) : 'metrics=unavailable');
         if (json) result = { ...result, explanation, ...(metrics ? { metrics } : {}) };
         else { result = explanation+recoveryLine; plainOutput = true; }
-      } else if (!json) { result = formatStatusSummary(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
+      } else if (!json) { result = (args.includes('--all') ? formatStatusSummary : formatStatusScreen)(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
       break;
     }
     case 'run': {

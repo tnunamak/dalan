@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.107",
+  "version": "0.9.108",
   "description": "An MCP job bridge for bounded agent work, durable progress, results, and owner review.",
   "repository": {
     "type": "git",
@@ -67,7 +67,7 @@
     "@agentclientprotocol/sdk": "1.8.0",
     "@modelcontextprotocol/server": "2.4.0",
     "@opentelemetry/api": "1.9.0",
-    "@tnunamak/gozar": "0.5.11",
+    "@tnunamak/gozar": "0.7.1",
     "oidc-provider": "9.13.0"
   },
   "devDependencies": {

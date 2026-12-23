@@ -192,7 +192,7 @@ A native client (Codex CLI, Claude Code) on another computer can use a bridge th
 
 Nothing proves who a native client is, neither its name nor its loopback host. The person at the client reads the pairing code from the browser page on their computer and tells the owner over a trusted channel. The owner compares it with `dalan connect pending` and approves that code with `--confirm-redirect` set to the exact redirect shown; the flag catches a typo only. Registration alone grants no access.
 
-Each native attempt is approved by its own code, and a later attempt cannot take the approval of an earlier one. Many attempts during an open window can fill the limit of five pending attempts; `dalan connect reset` clears them. For a hosted client, only the newest attempt can be approved. If a code matches no pending entry, run `dalan connect pending` and compare the codes before you retry.
+Each attempt has its own code: approving one code approves no other. Approve only the code that your own browser page shows, even if it is not the newest: anyone who has the connector address can start a newer one. Many attempts during an open window can fill the limit of five pending attempts; `dalan connect reset` clears them. If a code matches no pending entry, run `dalan connect pending` and compare the codes before you retry.
 
 ### Worked example: Codex CLI on another computer
 

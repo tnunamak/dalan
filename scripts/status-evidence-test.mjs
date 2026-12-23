@@ -257,7 +257,7 @@ try {
 
   const defaultMode = await runCli([]);
   assert.equal(defaultMode.code, 0, defaultMode.stderr);
-  assert.match(defaultMode.stdout, /^Bridge: running/, 'without --json, status prints the human summary');
+  assert.match(defaultMode.stdout, /^Dalan is running/, 'without --json, status prints the one screen');
   assert(!defaultMode.stdout.includes('secret-value'), 'the summary must not include raw worker text');
   store.cancel('req_denied_fixture', 'fixture closed');
   const emptyQueue = await runCli(['--explain']);

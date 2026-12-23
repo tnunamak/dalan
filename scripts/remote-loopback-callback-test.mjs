@@ -69,5 +69,12 @@ const pendingText = formatPending({ window: { worker: 'acme', expires_at: 'soon'
   resource: 'https://bridge.example/<secret>/mcp', scopes: ['dot-bridge.read'], age_seconds: 1, expires_in_seconds: 90, native: true,
 }] });
 for (const expected of [longRedirect, 'client-1', 'ABCD-EFGH', 'acme', 'dot-bridge.read', 'identity not verified', 'typo check only']) assert.ok(pendingText.includes(expected), expected);
-assert.doesNotMatch(pendingText, /--confirm-redirect/);
+// The printed command works as it stands: it carries the exact redirect, quoted for a shell.
+assert.ok(pendingText.includes(`dalan connect approve ABCD-EFGH --worker acme --confirm-redirect '${longRedirect}'`));
+// The IPv6 loopback address is printed whole too; anything a shell could read inside the quotes is not.
+const commandFor = redirect_uri => formatPending({ window: { worker: 'acme', expires_at: 'soon' }, pending: [{
+  code: 'ABCD-EFGH', worker: 'acme', client_id: 'client-1', client_name: 'Codex', redirect_uri, resource: 'https://bridge.example/<secret>/mcp', scopes: [], age_seconds: 1, expires_in_seconds: 90, native: true,
+}] }).split('\n').find(line => line.startsWith('APPROVE'));
+assert.ok(commandFor('http://[::1]:43210/callback').endsWith("--confirm-redirect 'http://[::1]:43210/callback'"));
+for (const odd of ["http://127.0.0.1/a'b", 'http://127.0.0.1/a b', 'http://127.0.0.1/$(id)', 'http://127.0.0.1/a\\b']) assert.ok(commandFor(odd).endsWith('--confirm-redirect URI'), odd);
 console.log('PASS remote loopback callback parser matrix');

@@ -164,6 +164,64 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   return [...lines, ...select, `Next: ${next}`, `Full detail: ${cli} status --json`].join('\n');
 }
 
+// Queued work that no worker has come for in this long is worth the owner's attention.
+const WAITING_TOO_LONG_MS = 15 * 60_000;
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+// `dalan status` on a terminal: one screen that answers three questions. Is it working? What is waiting? What must I do?
+// Everything else is in `dalan status --all`. Pure, and no contract for scripts.
+export function formatStatusScreen(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
+  const workers = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, w]) => {
+    const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
+    return { name: terminalSafeLine(name), queued: countOf(w.counts, 'queued'), claimed: countOf(w.counts, 'claimed'), finished: countOf(w.counts, 'finished'),
+      sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled' };
+  });
+  const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
+  const oldestMs = status?.oldest_queue_age_ms ?? null;
+  const never = workers.filter(w => w.sinceCall === null);
+  // The bridge reports one oldest queued age for all workers, so a single late worker is named only when it alone has queued work.
+  const waiting = workers.filter(w => w.queued > 0);
+  const late = oldestMs !== null && oldestMs > WAITING_TOO_LONG_MS ? waiting.filter(w => w.sinceCall === null || w.sinceCall > WAITING_TOO_LONG_MS || w.stalled) : [];
+
+  let state = 'Dalan is working.', todo = 'nothing. To send a job: ' + `${cli} submit --help`;
+  if (paused) { state = `Dalan is running but paused, so no job is handed out${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}.`; todo = `${cli} resume`; }
+  else if (holding) { state = 'Dalan is running, but new jobs wait until a backup is verified.'; todo = `${cli} backup`; }
+  else if (!workers.length) { state = 'Dalan is running, but it has no worker yet.'; todo = `${cli} worker add NAME, then ${cli} connect start --worker NAME`; }
+  else if (never.length === workers.length) { state = `Dalan is running, but no worker has connected yet.`; todo = `connect one: ${cli} connect start --worker ${never[0].name} (steps: ${CONNECT_URL})`; }
+  else if (late.length) {
+    const names = late.map(w => w.name).join(', ');
+    state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
+    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, connect one: ${cli} connect start --worker ${late[0].name}`;
+  }
+
+  // A call by `dalan doctor`, or by an agent whose access has ended, looks like a worker that was here. Only a job in its hands
+  // proves that somebody works, so a job that waits for an idle worker is never "nothing to do".
+  else if (waiting.some(w => w.claimed === 0)) {
+    const { name } = waiting.find(w => w.claimed === 0);
+    todo = `wait for ${name} to take its job. If it does not, see if an agent is connected: ${cli} connect list`;
+  }
+
+  const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};
+  // Results from before jobs named a reader have nobody to wait for, so they are not counted here.
+  const unread = Object.entries(status?.unconsumed_results ?? {}).reduce((n, [reader, kind]) => n + (reader !== 'unnamed-legacy' && Number.isFinite(kind?.count) ? kind.count : 0), 0);
+  const forYou = [
+    ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
+      ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
+    ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
+    ...(unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
+    ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' held because the asking thread stopped'] : []),
+  ];
+  if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
+
+  const width = Math.max(0, ...workers.map(w => w.name.length));
+  const lines = [state, `Address: ${url ?? 'unknown'}${/^http:\/\/127\.0\.0\.1[:/]/.test(`${url ?? ''}/`) ? ' (this computer only)' : ''}`, `Home:    ${home}${trial ? ' (trial)' : ''}`];
+  if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
+    w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
+    `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
+  lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}`, `Do now: ${todo}`);
+  if (trial && (!envHome || path.resolve(envHome) !== path.resolve(home))) lines.push(`In this shell, select this bridge home: export DALAN_HOME=${shellQuote(home)}`);
+  return [...lines, '', `More: ${cli} status --all`].join('\n');
+}
+
 // A worker counts as connected when it holds a live subscription or a signal poll, or made any call in the last 10 minutes.
 const CONNECTED_WITHIN_MS = 10 * 60_000;
 // One plain verdict for a requester agent that reads the full /status document: is the bridge healthy, which workers are

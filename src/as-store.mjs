@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomInt, randomUUID, randomBytes, createCipheriv, createDecipheriv, createHmac } from 'node:crypto';
 import path from 'node:path';
 import { errors } from 'oidc-provider';
-import { isLoopbackCallback, PAIRING_MINUTES, PAIRING_WINDOW_MAX_MINUTES, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH } from './as-files.mjs';
+import { PAIRING_MINUTES, PAIRING_WINDOW_MAX_MINUTES, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH } from './as-files.mjs';
 import { refusalText } from './requester-advice.mjs';
 
 // Storage of the built-in authorization server. One SQLite file (WAL, synchronous FULL) holds
@@ -499,10 +499,8 @@ export class AsStore {
       .filter(row => row.worker_generation === this.workerGeneration(row.worker)).map(row => this.#resource(row));
   }
   // Atomic reservation: exactly one approval wins a pending code, and it reserves only that code.
-  // A web pairing (https redirect) is refused while a newer web pairing at the same redirect origin is pending for the same worker:
-  // an app that registered again abandons its older attempts, and a re-registration reaches the same origin. Other origins never displace it.
-  // A native pairing (loopback redirect) is never refused for a newer attempt and never displaces another one: its
-  // redirect names no party, so a newer registrant must not take the owner's approval from an older teammate.
+  // An attempt never displaces another one, whatever its age or redirect. Anyone who holds the connector URL can start a newer
+  // attempt with the same name and redirect, so "newest" says nothing about whose it is; only the code in the owner's browser does.
   // `plan` is { expected, digestOf(row, window) }: the digest the owner approved, and how to recompute it from current state.
   reserve(code, plan) {
     return this.tx(() => {
@@ -511,13 +509,6 @@ export class AsStore {
       if (!row) return false;
       this.#assertPlan(row, plan);
       const privateUse=this.#privateInvite(row);
-      if (!isLoopbackCallback(new URL(row.redirect_uri))) {
-        // Only a newer web pairing at the SAME redirect origin displaces this one. A client at another origin cannot starve it.
-        const origin = new URL(row.redirect_uri).origin;
-        const newer = this.db.prepare("SELECT redirect_uri FROM pairings WHERE state='pending' AND expires_at>? AND worker=? AND rowid<>? AND (created_at>? OR (created_at=? AND rowid>?))")
-          .all(now, row.worker, row.rid, row.created_at, row.created_at, row.rid);
-        if (newer.some(p => !isLoopbackCallback(new URL(p.redirect_uri)) && new URL(p.redirect_uri).origin === origin)) return false;
-      }
       return this.db.prepare("UPDATE pairings SET state='approving',private_invite_receipt=? WHERE code=? AND state='pending'").run(privateUse?.receipt??null,code).changes === 1;
     });
   }
@@ -530,10 +521,11 @@ export class AsStore {
     const digest = plan.digestOf(this.#resource(row), window); // the digest binds the opened resource the owner was shown
     if (digest === null || digest !== plan.expected) throw changed();
   }
-  // This verifier is an installed local authority adapter, not browser data. The managed route has
-  // no private delivery adapter yet and therefore never treats a callback URL or a code as proof.
+  // Without a delivery adapter, pairing uses the window the owner opens and the code the owner approves with the operator key
+  // (target-architecture-v3.md, Amendment 4 item 3). With an adapter installed, an approval also needs its receipt; the adapter is
+  // local authority, not browser data, so a callback URL or a code is never taken as proof of delivery. Half an adapter refuses.
   #privateInvite(row) {
-    if(this.managedOwner===null)return null;
+    if(this.managedOwner===null||this.privateInviteRecipient===null&&this.verifyPrivateDelivery===null)return null;
     const refused=()=>Object.assign(new Error('New managed pairing requires verified private invitation delivery to the exact worker operator.'),{code:'private_invitation_unverified'});
     const window=this.window(), now=this.now();
     if(!window||window.worker!==row.worker||!window.generation||!(now>=window.opened_at&&now<window.expires_at&&now<row.expires_at)

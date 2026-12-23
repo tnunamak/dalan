@@ -340,7 +340,7 @@ try {
     } finally { await full.stop(); }
   });
 
-  await check('G13', 'pairing starvation: a client at another origin cannot displace a pending pairing; the same origin keeps the newest-code rule', async () => {
+  await check('G13', 'pairing starvation: a client at another origin cannot displace a pending pairing, and neither can a newer one at the same origin', async () => {
     const legit = new Vendor(bridge, 'https://legit.example/cb');
     bridge.start_window('lark');
     assert.equal((await legit.register()).status, 201);
@@ -353,13 +353,13 @@ try {
       assert.ok((await noisy.begin({})).code);
     }
     const view = bridge.pending().pending.find(p => p.code === flow.code);
-    assert.ok(view && !view.superseded, 'the older pairing at origin A is not marked superseded by origin B');
+    assert.ok(view, 'the older pairing at origin A is still shown');
     const approved = bridge.approve(flow.code, 'lark');
     assert.equal(approved.code, 0, approved.stderr + approved.stdout);
     const callback = await legit.finish(flow);
     assert.equal(callback.stage, 'callback', JSON.stringify(callback));
     assert.equal((await legit.exchange(callback.code, flow.pkce.verifier)).status, 200);
-    // Same origin: a newer pending pairing still supersedes the older one (an app that registered again).
+    // Same origin, same name: anyone with the connector URL can start this newer attempt, so the older code stays approvable.
     bridge.start_window('duet');
     const a = new Vendor(bridge, 'https://same-origin.example/cb');
     assert.equal((await a.register()).status, 201);
@@ -368,13 +368,10 @@ try {
     assert.equal((await b.register()).status, 201);
     const newer = await b.begin({});
     assert.ok(older.code && newer.code);
-    const pend = bridge.pending().pending;
-    assert.equal(pend.find(p => p.code === older.code).superseded, true, 'older same-origin pairing is superseded');
-    assert.ok(!pend.find(p => p.code === newer.code).superseded);
-    const refused = bridge.approve(older.code, 'duet');
-    assert.notEqual(refused.code, 0, 'the older same-origin code cannot be approved');
-    assert.match(refused.stderr + refused.stdout, /superseded/);
-    assert.equal(bridge.approve(newer.code, 'duet').code, 0);
+    const approvedOlder = bridge.approve(older.code, 'duet');
+    assert.equal(approvedOlder.code, 0, approvedOlder.stderr + approvedOlder.stdout);
+    assert.doesNotMatch(approvedOlder.stderr + approvedOlder.stdout, /superseded|approve the newest/i);
+    assert.equal((await a.finish(older)).stage, 'callback');
   });
 
   await check('G12', 'a legacy owner pattern still works but adds nothing: allow-callback with a wildcard keeps older registrations valid', async () => {
