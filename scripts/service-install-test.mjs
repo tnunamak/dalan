@@ -227,9 +227,9 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
     waitForSocket: async () => true,
   }), error => {
     // Gozar checks from the filesystem root down, so a host ancestor that is already group-writable is named first.
-    const named = /Run: chmod go-w (\S+)/.exec(error.message)?.[1];
-    return named !== undefined && !error.message.includes('\n') && (fs.statSync(named).mode & 0o022) !== 0
-      && path.join(wideHome, '.local').startsWith(named);
+    // Every such folder is named at once, in the command to run, followed by the command to repeat.
+    const named = /Run:\n  chmod go-w (.+)\nThen run this again:\n  .*service install/.exec(error.message)?.[1];
+    return named !== undefined && named.includes(`'${path.join(wideHome, '.local')}'`);
   });
   assert.deepEqual(wideCalls, [], 'unsafe Gozar state path refuses before any command runs');
   assert.equal(fs.existsSync(wideBridge), false, 'unsafe Gozar state path refuses before creating the bridge home');

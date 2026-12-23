@@ -108,3 +108,13 @@ test('without a terminal the terminal message comes before any Gozar resolution'
   assert.match(out, /Run `dalan setup` in a terminal/);
   assert.equal(readRouteSetting(env), null);
 });
+
+test('setup under a folder others can write says so before it looks for routes', async () => {
+  const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-shared-'));
+  try {
+    fs.mkdirSync(path.join(userHome, '.local'), { mode: 0o700 });
+    fs.chmodSync(path.join(userHome, '.local'), 0o775);
+    await assert.rejects(runSetup({ env: { HOME: userHome }, out: { write() {} }, input: new PassThrough(), interactive: true, argv: [] }),
+      error => error.message.includes(`chmod go-w `) && error.message.includes(`'${path.join(userHome, '.local')}'`) && /Then run this again:\n  .*setup$/.test(error.message));
+  } finally { fs.rmSync(userHome, { recursive: true, force: true }); }
+});
