@@ -581,3 +581,12 @@ test('a job passes to at most two further workers, also when a fourth is allowed
   assert.deepEqual(f.listed('wren'),[],'the fourth worker is never offered it');
 });
 
+test('a job stays where it is while a host check of the quiet run is not proved stopped',t=>{
+  const f=bridge(t);
+  f.submit('job_checking'); const c=f.claim('dot','job_checking');
+  f.store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES('check-1','job_checking',?,'default',?,'running',?,0)")
+    .run(c.claim_id,'0'.repeat(64),Date.now());
+  f.quiet();
+  assert.deepEqual([f.job('job_checking').target_worker,f.job('job_checking').attempts.list.length],['dot',1]);
+});
+
