@@ -584,10 +584,11 @@ const PROVIDER_LIST = 'https://github.com/tnunamak/gozar/blob/main/docs/provider
 export const noLastingRouteMessage = (worker = 'assistant', lacksOnlySetup = []) => [
   'This computer has no lasting public address yet, so nothing was installed. Choose by where your agent runs:',
   `  1. On this computer (Claude Code, Codex CLI, opencode): no public address is needed. Run: dalan service install --worker ${worker} --local`,
-  '  2. Hosted (ChatGPT, Claude, Muse), with an address from a provider: set the provider up on this computer, then run this command again.',
-  ...lacksOnlySetup.map(p => `     ${p.label}: ${p.cost}`),
-  `     What each provider needs: ${PROVIDER_LIST}`,
-  `  3. Hosted, with an HTTPS address you already run: dalan service install --worker ${worker} --public-url https://HOST --port 8789 --target 127.0.0.1:8789`,
+  '  2. Hosted (ChatGPT, Claude, Muse): you need an address that stays the same. Set up a provider on this computer, then run this command again and connect your agent again.',
+  ...lacksOnlySetup.map(p => `     ${p.label}: ${p.cost}. Next: ${p.nextStep || PROVIDER_LIST}`),
+  ...(!lacksOnlySetup.length ? [`     What each provider needs: ${PROVIDER_LIST}`] : []),
+  `  3. Already run an HTTPS address? See ${docsUrl('docs/service-setup.md', 'how-your-bridge-gets-a-public-address')} before running dalan service install --worker ${worker} --public-url https://HOST --port 8789 --target 127.0.0.1:8789`,
+  'While this computer sleeps, a hosted agent cannot reach Dalan. Waiting jobs may expire.',
   'To try a hosted agent first, without an account for the address: dalan try --public',
 ].join('\n');
 

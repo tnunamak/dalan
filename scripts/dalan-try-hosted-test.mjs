@@ -266,6 +266,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     await workJob(url, token, requestId, { claimant: 'ChatGPT', report: phrase });
     await run.until(/Hosted worker completed the demo\./);
     assert.match(run.out, new RegExp(`Report: ${phrase}`));
+    assert.match(run.out, /This address is temporary \(3 hours at most\).*dalan service install.*starts fresh.*connect your hosted agent again/);
     await run.until(/Accept this result\? \[y\/N\] /);
     run.input.write('y\n');
     await run.until(/Recorded as accepted\. The trial stays available until you press Ctrl-C\./);
