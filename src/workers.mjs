@@ -435,6 +435,15 @@ function recordCheckpoint(db,auditFile) {
   let last=null;try {last=JSON.parse(lines.at(-1)??'null')?.event_id??null;} catch {/* torn tail; the next load reports it */}
   db.prepare('INSERT OR REPLACE INTO checkpoint(id,size,sha256,last_event_id) VALUES (1,?,?,?)').run(bytes.length,sha256(bytes),last);
 }
+// One hash per history object: the bytes in memory do not change, the checkpoint is read again each time.
+const prefixHashes=new WeakMap();
+function prefixHash(history,size) {
+  const known=prefixHashes.get(history);
+  if(known?.size===size) return known.hash;
+  const hash=sha256(history.raw.subarray(0,size));
+  prefixHashes.set(history,{size,hash});
+  return hash;
+}
 // The log may be longer than the checkpoint (an append whose checkpoint did not commit), never shorter or different.
 function integrityFailure(history,checkpoint) {
   if(!checkpoint) return null;
@@ -442,12 +451,37 @@ function integrityFailure(history,checkpoint) {
   if(checkpoint.error) return checkpoint.error;
   if(!history.raw) return `${where} is missing or unreadable, but audit events were recorded`;
   if(history.raw.length<checkpoint.size) return `${where} is shorter than its recorded checkpoint (truncated)`;
-  if(sha256(history.raw.subarray(0,checkpoint.size))!==checkpoint.sha256) return `${where} does not match its recorded checkpoint (changed)`;
+  if(prefixHash(history,checkpoint.size)!==checkpoint.sha256) return `${where} does not match its recorded checkpoint (changed)`;
   return null;
+}
+// The service asks for the repository policy on nearly every call, and the log only grows. Reading it again each time
+// blocked everybody else for longer than the call itself, so an unchanged log is read once. "Unchanged" is the kernel's
+// word (inode, size and change time, which a program cannot set back), and only counts once the last change is older than
+// one step of the file system's clock could hide. A decision under the lock always reads the files.
+const SETTLED_NS=2_000_000_000n;
+let lastHistory=null;
+function fileIdentity(file) {
+  try {const s=fs.lstatSync(file,{bigint:true});return {key:[s.dev,s.ino,s.mode,s.uid,s.size,s.mtimeNs,s.ctimeNs].join(':'),changed:s.ctimeNs};}
+  catch(error) {return error.code==='ENOENT'?{key:'absent',changed:0n}:null;}
+}
+function historyIdentity(files) {
+  const ids=files.map(fileIdentity),now=BigInt(Date.now())*1_000_000n;
+  if(ids.some(id=>!id||now-id.changed<SETTLED_NS)) return null;
+  return [...files,...ids.map(id=>id.key)].join('\n');
+}
+function fullRepoHistory(auditFile,workersFile,fresh) {
+  const files=[auditFile,workerRepoMigrationFile(workersFile)],read=()=>readWorkerRepoHistory(auditFile,{workersFile,maxBytes:Infinity,keepRaw:true});
+  const before=fresh?null:historyIdentity(files);
+  if(!before) return read();
+  if(lastHistory?.identity===before) return lastHistory.history;
+  const history=read();
+  // Keep only a sound log that did not change while it was read; a failure is looked at again on the next call.
+  lastHistory=history.complete&&!history.error&&historyIdentity(files)===before?{identity:before,history}:null;
+  return history;
 }
 function auditedRepoState(workersFile,db) {
   const auditFile=auditFileOf(workersFile);
-  const history=readWorkerRepoHistory(auditFile,{workersFile,maxBytes:Infinity,keepRaw:true});
+  const history=fullRepoHistory(auditFile,workersFile,Boolean(db));
   const checkpoint=readCheckpoint(workersFile,db);
   const integrity_error=integrityFailure(history,checkpoint);
   // A pending seed is also in history.events. If its checkpoint fails, an older seed cannot prove that no later

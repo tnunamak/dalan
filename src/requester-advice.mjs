@@ -72,6 +72,7 @@ const facts = new Map(Object.entries({
   unknown_request:['response','No job with this ID exists on the bridge, so nothing was queued.','Resubmit the identical offer with the same request_id and subagent_id.'],
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
   owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then read the original request to learn whether anything was sent.'],
+  dalan_not_running:['response','Dalan is not running on this computer, so nothing was sent.','Look with `dalan service status`. Without an installed service, run `dalan service install --worker NAME`. Then try again.'],
   owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity and read its state.'],
   owner_request_refused:['response','No supported refusal detail was returned.','Run `dalan get ID` (or dalan_result) for this job to read the original outcome from the same owner context.'],
   action_required:['admission','This job does not say what its consumer will do with the result.','Add a one-line action (top-level `action` in the tool call, or --action TEXT) and submit again.'],
@@ -244,7 +245,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     return {code:error.code,cause_code:error.code,request_certainty:'not_sent',error:error.message.slice(0,400)};
   }
   if(error?.kind==='transport'&&error.request_certainty==='not_sent') {
-    return requesterTransportFields({action,mutation:mutationSent},{mayHaveReachedBridge:false});
+    return requesterTransportFields({action,mutation:mutationSent},{mayHaveReachedBridge:false,stopped:['ENOENT','ECONNREFUSED'].includes(error.code)});
   }
   if(error?.kind==='http'&&error.http_status===503&&error.code==='bridge_quiescing'&&error.request_certainty==='declined') {
     return {code:error.code,cause_code:error.code,request_certainty:'declined',
@@ -371,10 +372,11 @@ export function adminRequestContext(route,method,payload) {
   return {action, requestId:safeId(payload?.assignment?.request_id ?? payload?.id ?? payload?.request_id ?? url.searchParams.get('id')),
     mutation: !['GET','HEAD'].includes(method) && !readAdminPosts.has(url.pathname)};
 }
-export function requesterTransportFields({action,requestId,mutation}, {mayHaveReachedBridge=true}={}) {
+export function requesterTransportFields({action,requestId,mutation}, {mayHaveReachedBridge=true,stopped=false}={}) {
   const uncertain = mutation && mayHaveReachedBridge;
   const reason = uncertain ? 'owner_result_unconfirmed' : 'owner_response_unavailable';
-  const item = adviceFor(reason), id=safeId(requestId);
+  // Nothing listens on the local socket: say so, instead of blaming a reply that nobody could have given.
+  const item = adviceFor(stopped ? 'dalan_not_running' : reason), id=safeId(requestId);
   return {error:item.cause,code:reason,cause_code:reason,acceptable:acceptabilityOf(reason),request_certainty:uncertain?'unconfirmed':'not_sent',
     ...(safeId(action)?{action}:{}),...(id?{request_id:id}:{}),fix:[item.fix],requester_advice:[item]};
 }

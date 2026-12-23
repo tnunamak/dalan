@@ -2,6 +2,7 @@
 import {applySubmitAttemptFlags} from '../src/assignment-attempt-controls.mjs';
 import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
 import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
+import {submitIntent,senderIsDone,alreadySentNote} from '../src/submit-intent.mjs';
 import { ownerQuestionCommands, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} from '../src/submit-controls.mjs';
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
@@ -74,7 +75,7 @@ import { cliCommand } from '../src/cli-name.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
-import {assertPatchEvidenceBinding, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
+import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
@@ -294,7 +295,6 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
     const transportFailure=error=>{
       if(supportRead) return supportUnavailable();
       const beforeConnect=error.syscall==='connect'&&['ENOENT','ECONNREFUSED','EACCES','EPERM'].includes(error.code);
-      const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect});
       let stopped=beforeConnect&&['ENOENT','ECONNREFUSED'].includes(error.code);
       if(beforeConnect&&!stopped) {
         // Some restricted hosts deny connect before checking filesystem
@@ -302,8 +302,9 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         try { fs.lstatSync(socket); }
         catch(e) { if(e.code==='ENOENT'){stopped=true;error.code='ENOENT';} }
       }
+      const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect,stopped});
       const diagnosed=stopped?bridgeNotRunning(error):error;
-      reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?diagnosed.message:detail.error,
+      reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?`${diagnosed.message}\n${detail.error}`:detail.error,
         fix:stopped?diagnosed.fix:detail.fix,local_code:diagnosed.local_code??detail.code}));
     };
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
@@ -1069,6 +1070,15 @@ async function main() {
         {preview,route:submitOptions.has('--eligible')||submitOptions.has('--policy')?'policy':submitOptions.has('--after')?'held':'ordinary'});
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!parsedArgs.has('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
+      let repeated=false;
+      if(briefGiven&&!preview) {
+        const {request_id:freshId,...job}=body;
+        const intent=await submitIntent({dir:path.join(root,'submit-intents'),session:producerId(),freshId,
+          content:{options:[...new Set(submitOptions.controls)].filter(name=>!['--json','--wait','--timeout','--consumer-waits'].includes(name)).sort().map(name=>[name,submitOptions.values(name)]),job},
+          isDone:async earlier=>{ try { return senderIsDone(await submitBridgeRequest('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})); } catch(error) { return senderIsDone(null,error); } }});
+        body.request_id=intent.id;repeated=intent.repeated;
+      }
       body=applySubmitAttemptFlags(body,parsedOptions);
       // --base BRANCH: the branch a published patch targets, sent as the repository input's base_ref so the bridge freezes it with the
       // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
@@ -1312,6 +1322,7 @@ async function main() {
         throw error;
       }
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
+      if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
@@ -1882,7 +1893,7 @@ async function main() {
         if(!json) { result=`released the apply in progress for ${id}; it is not applied and no file was changed`; plainOutput=true; }
         break;
       }
-      assertPatchEvidenceBinding(got.report);
+      assertPatchToApply(got.report,id);
       indexArtifacts(id,got);
       const dir=path.resolve(option('--dir')??process.cwd());
       if(got.report?.workspace_evidence?.local_attachment) {

@@ -11,7 +11,7 @@ import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publi
 import { publicationBase } from '../src/publication-binding.mjs';
 import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
-import { assertPatchEvidenceBinding } from '../src/patch-evidence-binding.mjs';
+import { assertPatchToApply } from '../src/patch-evidence-binding.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 import { publisherRemote } from '../src/publisher-credential.mjs';
@@ -279,7 +279,7 @@ test('recording a decision and applying locally do not go through publication', 
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, decideWords, option,
     parsedArgs, refuseParsedUnknown, refuseUnknownOptions, indexArtifacts, download, applyPatch, resolveUploadedApplyPatch,
-    patchMatchesWorktree, worktreeRoot, listPatchFiles, materialize, readMaterializeGrant, assertPatchEvidenceBinding,
+    patchMatchesWorktree, worktreeRoot, listPatchFiles, materialize, readMaterializeGrant, assertPatchToApply,
   } = fakes;
   const json = true;
   let result, plainOutput = false;
@@ -299,7 +299,7 @@ test('recording a decision and applying locally do not go through publication', 
     process: { cwd: () => dir, stdout: { isTTY: false } },
     receipt: () => ({}), positionalRequestId: value => value === id, decideWords: 'accepted',
     option: flag => { assert.equal(flag, '--dir'); return dir; },
-    assertPatchEvidenceBinding,
+    assertPatchToApply,
     parsedArgs: { unknown: [], positionals: [id, 'accepted'], tokens: [id, 'accepted'], has: () => false },
     refuseParsedUnknown: verb => { assert.equal(verb, 'decide'); },
     refuseUnknownOptions: verb => { assert.equal(verb, 'apply'); return id; },
@@ -1045,7 +1045,7 @@ test('a resumed apply confirms an already-present patch whose artifact records n
   const AsyncFunction = (async () => {}).constructor;
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
-    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash, assertPatchEvidenceBinding,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash, assertPatchToApply,
   } = fakes;
   const json = true;
   let result, plainOutput = false;
@@ -1067,7 +1067,7 @@ test('a resumed apply confirms an already-present patch whose artifact records n
     report: { workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'artifact_fixture', size: 5 } } },
   };
   const fakes = {
-    fs, os, path, createHash, assertPatchEvidenceBinding, process: { cwd: () => checkout, stdout: { isTTY: false } },
+    fs, os, path, createHash, assertPatchToApply, process: { cwd: () => checkout, stdout: { isTTY: false } },
     receipt: () => ({}), positionalRequestId: value => value === id, option: () => checkout,
     refuseUnknownOptions: () => id, indexArtifacts: () => {},
     download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
@@ -1099,7 +1099,7 @@ test('an open apply keeps its recovery steps when the base is missing or the job
   const AsyncFunction = (async () => {}).constructor;
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
-    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash, assertPatchEvidenceBinding,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash, assertPatchToApply,
   } = fakes;
   const json = true;
   let result, plainOutput = false;
@@ -1111,7 +1111,7 @@ test('an open apply keeps its recovery steps when the base is missing or the job
   fs.mkdirSync(checkout);
   const id = 'recovery_fixture_1', missingBase = 'f'.repeat(40);
   const run = (patchHere, { revised = false, sha256, applyFails = false } = {}) => cli('apply', [id, '--dir', checkout], {
-    fs, os, path, createHash, assertPatchEvidenceBinding, process: { cwd: () => checkout, stdout: { isTTY: false } },
+    fs, os, path, createHash, assertPatchToApply, process: { cwd: () => checkout, stdout: { isTTY: false } },
     receipt: () => ({}), positionalRequestId: value => value === id, option: () => checkout,
     refuseUnknownOptions: () => id, indexArtifacts: () => {},
     download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },

@@ -11,7 +11,7 @@ import {safeRequesterAdvice} from './requester-advice.mjs';
 import {asFreshAcpIntent,ownerToken} from './owner-capability.mjs';
 import {cliError} from './mcp-stdio.mjs';
 import {requesterEvidenceOffer} from './requester-evidence-offer.mjs';
-import {patchEvidenceHttpFields} from './patch-evidence-binding.mjs';
+import {assertPatchToApply,patchEvidenceHttpFields} from './patch-evidence-binding.mjs';
 import {forgeObservationHttpErrorFields} from './forge-verification.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {INVALID_SUBMIT_CONTROLS} from './submit-controls.mjs';
@@ -192,4 +192,16 @@ test('owner-only cancellation adds attribution to the requested work after cance
   const cancel=route.indexOf('withdrawOwnerAssignment(requestId'); // the cancel runs through the keyed withdrawal path
   const attribution=route.indexOf('...store.continuingAttribution(requestId)');
   assert.ok(authority>=0&&cancel>authority&&attribution>cancel);
+});
+
+test('apply says that a finished job has no change, and still calls a wrong patch wrong',()=>{
+  const digest='a'.repeat(64),none={diff_bytes:0,diff_sha256:createHash('sha256').update('').digest('hex')};
+  assert.throws(()=>assertPatchToApply({workspace_evidence:none},'job_1'),error=>
+    error.code==='no_patch_to_apply'&&/^job_1 has no change to apply: .*dalan get job_1$/.test(error.message));
+  assert.throws(()=>assertPatchToApply({workspace_evidence:{...none,patch_artifact:{kind:'patch',size:0,sha256:null}}},'job_1'),{code:'no_patch_to_apply'});
+  // A change that exists but is not the sealed one, and a patch named at finish, keep the refusal that names the mismatch.
+  const other={artifact_id:'art_1',size:4,sha256:'b'.repeat(64)};
+  for(const evidence of [{diff_bytes:4,diff_sha256:digest},{diff_bytes:4,diff_sha256:digest,patch_artifact:other},{...none,patch_artifact:other},{...none,named_finish_patch_digests:[digest]}])
+    assert.throws(()=>assertPatchToApply({workspace_evidence:evidence},'job_1'),{code:'patch_artifact_mismatch'});
+  assert.doesNotThrow(()=>assertPatchToApply({workspace_evidence:{diff_bytes:4,diff_sha256:other.sha256,patch_artifact:other}},'job_1'));
 });

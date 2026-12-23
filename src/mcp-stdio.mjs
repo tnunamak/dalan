@@ -36,6 +36,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
+import { submitIntent, senderIsDone, alreadySentNote } from './submit-intent.mjs';
 import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
@@ -73,7 +74,7 @@ const workExecutionScopes = SUBMIT_SCOPES;
 const ASSIGNMENT_DEFAULTS = { schema_version: 1, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' };
 const submitProperties = {
   assignment: { type: 'object', description: 'The assignment. Only brief is needed for a text question. Left out, these are filled in for you: request_id (a new req_ ID; if you set one: 8-128 letters, digits, _ or -; cannot start with a dash), schema_version 1, inputs [] (no repository), expected_output "A plain-text answer.", execution_scope "read-only". Set execution_scope to "implementation" for a change. Other fields are those `dalan submit` accepts. Shortcut: pass top-level brief (or task) and worker instead of an assignment.',
-    required: [], properties: { request_id: requestId, schema_version: { type: 'integer', enum: [1, 2] }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
+    required: [], properties: { request_id: { ...requestId, description: 'A new ID that you choose for this job: 8 to 128 letters, digits, _ or -, not starting with a dash. Repeat the same ID only to send the same job again.' }, schema_version: { type: 'integer', enum: [1, 2] }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
       expected_output: { type: 'string', description: 'What the report should contain.' },
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
       attempts: assignmentAttemptsSchema,
@@ -90,9 +91,9 @@ const submitProperties = {
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch. A branch named here is also the target branch a published patch goes to.' },
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit; the default branch is never used as a target.' },
-  worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
+  worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. Only the name of a configured worker is accepted here.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
-  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Omit to use the bridge policy: a new single-repository implementation may default to host when its owner-authorized check and route are ready; otherwise the profile applies. Explicit none, worker or host wins, and retries keep their admitted mode. Worker checks are worker-attested; none requests no execution.' }
+  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Leave out. For a change to a repository Dalan then runs the change\'s tests on the owner\'s computer when that is set up. worker or none turns those tests off: worker lets only the worker run commands, so you have only its word for the result; none runs nothing. host asks for the owner\'s computer. A retry keeps the mode of the first try.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
@@ -585,6 +586,8 @@ const patchInstead = (asked, refusal) => {
     (why ? `: ${why}.` : ', because that is not possible for it here.') + ' dalan_publish cannot publish it later. Tell the user so.' } };
 };
 
+// A client that names no session of its own is one session for as long as this program runs.
+const PROCESS_SESSION = randomUUID();
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if(forecast)validateMcpSubmitControls({...rawArgs,dry_run:true});
   try { rawArgs = withResolvedConsumer(rawArgs); }
@@ -608,6 +611,18 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if (rawArgs.action !== undefined) flags.push('--action', String(rawArgs.action));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
+  // The caller gave no ID, so one was made up above. When the reply to an equal earlier send was lost, use that send's ID.
+  const generated = rawArgs.assignment?.request_id === undefined && !forecast && !args.dry_run;
+  let repeated = false;
+  if (generated) {
+    const { request_id: freshId, ...content } = assignment;
+    const intent = await submitIntent({ dir: path.join(defaultPath(serviceHomeFor(), '.local/share/dot-bridge'), 'submit-intents'),
+      session: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || PROCESS_SESSION, content: { flags, job: content }, freshId,
+      isDone: async id => { const read = await readJob(id, { peek: true }); return read.isError ? senderIsDone(null, read.value) : senderIsDone(read.value); } });
+    assignment.request_id = intent.id;
+    repeated = intent.repeated;
+    if (repeated) filled = filled.filter(line => !line.startsWith('request_id:'));
+  }
   const send = async assignment => {
     const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
     const value = run.code === null ? undefined : parseJson(run.stdout);
@@ -616,14 +631,14 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   let sent = await send(assignment), instead = {};
   const refusal = sent.value ?? sent.error.value;
   // The same call sent again finds the job as the patch it became the first time.
-  const repeated = refusal?.code === 'receipt_conflict' && ['branch', 'draft'].includes(assignment.publication);
-  if (repeated || draftNotPossible(assignment, refusal)) {
+  const sentAsPatch = refusal?.code === 'receipt_conflict' && ['branch', 'draft'].includes(assignment.publication);
+  if (sentAsPatch || draftNotPossible(assignment, refusal)) {
     const asPatch = await send({ ...assignment, publication: 'patch_only' });
-    if (!repeated || asPatch.value !== undefined) { instead = patchInstead(assignment.publication, refusal); sent = asPatch; }
+    if (!sentAsPatch || asPatch.value !== undefined) { instead = patchInstead(assignment.publication, refusal); sent = asPatch; }
   }
   const { run, value, error } = sent;
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_sent: alreadySentNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
 }
@@ -1063,7 +1078,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(offering&&a)portable(a,args);
-      if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
+      if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment.request_id must be a new ID that you choose: 8 to 128 letters, digits, _ or -, not starting with a dash. No request was submitted.');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
       if(submitsAssignment){
         if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');

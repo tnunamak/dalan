@@ -15,7 +15,7 @@ import { defaultPath } from './paths.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { PAIRING_MINUTES, writeAtomic } from './as-files.mjs';
 import { verifyPublicReady, watchPublicIdentity } from './try-exposure.mjs';
-import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, monitorRoute, waitForPublication, resolveRouteWord, buildQuery, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError, gozarHomeFor, resolveGozar, startSessionRoute } from './gozar-routes.mjs';
+import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, monitorRoute, waitForPublication, resolveRouteWord, buildQuery, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError, gozarHomeFor, resolveGozar, sharedFolderRefusal, startSessionRoute } from './gozar-routes.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
@@ -146,8 +146,9 @@ export async function closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ow
   return closed;
 }
 
-// A stable route keeps its home (and so its sign-in); a temporary route gets a new home each time.
-export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`} --home ${shellQuote(stable ? home : freshHome)}`;
+// A stable route keeps its home (and so its sign-in). A temporary route gets a new address, which needs a new home: a bare
+// command makes one, so a folder is named only when the user chose one and the next run must not reuse it.
+export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable, chosen }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`}${stable || chosen ? ` --home ${shellQuote(stable ? home : freshHome)}` : ''}`;
 
 export async function runHosted({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }) {
   const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
@@ -156,6 +157,14 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   const saved = options.route === undefined ? readRouteSetting(env) : null;
   const durable = saved !== null && saved.routeId !== null;
   const realHome = fs.realpathSync(os.homedir());
+  // Before any folder is made or anything about routes is said. A test that supplies its own Gozar has no state folder.
+  if (!deps.gozar) {
+    const again = [errorContext.cli ?? `node ${errorContext.shellCli ?? shellQuote(path.join(repo, 'bin/dalan.mjs'))}`, 'try --public',
+      ...(options.route === undefined ? [] : ['--route', shellQuote(options.route)]), ...(options.home ? ['--home', shellQuote(options.home)] : []),
+      ...(options.port ? ['--port', String(options.port)] : [])].join(' ');
+    const refusal = sharedFolderRefusal(saved?.gozarHome ?? gozarHomeFor(env), again);
+    if (refusal) throw refusal;
+  }
   let stableAddress = durable; // a session route learns its stability from Gozar once it exists
   const home = prepareHome(options.home ?? env.DALAN_HOME ?? path.join(realHome, '.local/share', durable ? 'dalan-hosted' : `dalan-hosted-${randomBytes(3).toString('hex')}`), realHome);
   errorContext.home = home;
@@ -167,7 +176,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   errorContext.shellHome = shellQuote(home); errorContext.logFile = logFile; errorContext.shellLog = shellQuote(logFile);
   errorContext.tryFlags = ` --public${options.route === undefined ? '' : ` --route ${shellQuote(options.route)}`}`;
   const freshRestartHome = path.join(realHome, '.local/share', `dalan-hosted-${randomBytes(3).toString('hex')}`);
-  const retry = (keepReference = false) => commandLine(restartCommand({ cli, home, freshHome: freshRestartHome, shellQuote, route: options.route, stable: stableAddress || keepReference }));
+  const retry = (keepReference = false) => commandLine(restartCommand({ cli, home, freshHome: freshRestartHome, shellQuote, route: options.route, stable: stableAddress || keepReference, chosen: Boolean(options.home ?? env.DALAN_HOME) }));
   errorContext.freshTrialCommand = retry().trim();
 
   // A bridge or ssh that an earlier trial left behind (its process was killed without cleanup) is ended first; only a recorded, matching process is touched.
@@ -549,7 +558,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
             break;
           }
           if (stopRequested()) { say('\nNot approved.'); break; }
-          say(`Not approved. Start sign-in again in your MCP client; approve the new matching code here to get the demo prompt.`);
+          if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
+          else say(`Not approved. Start sign-in again in your MCP client; approve the new matching code here to get the demo prompt.`);
         }
       } else if (stage !== 'claimed') { stage = 'claimed'; say(`Hosted worker claimed ${requestId}.`); }
       if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) { say(`\n${stageNote()}${trialLeft()}`); if (stage === 'approved') showPrompt(); reminded++; remindAt = clock.now() + DIAGNOSE_EVERY_MS; }
@@ -650,6 +660,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   else if (routeRef) say('Bridge stopped. The saved route operation is retained.');
   else say('No public route was started. Bridge stopped.');
   say(`Trial history kept at ${home}`);
-  say(`To run it again: ${retry(!!routeRef && !routeStopped?.removed).trim()}`);
+  const again = retry(!!routeRef && !routeStopped?.removed).trim();
+  if (again.includes(' --home ') && !again.endsWith(shellQuote(home))) say('A new link needs a new folder, so this command names one.');
+  say(`To run it again: ${again}`);
   return stopResult;
 }

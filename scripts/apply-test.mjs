@@ -639,7 +639,8 @@ try {
   assert.deepEqual(decided.at(-1), { id: RID, decision: 'useful_no_change', note: 'confirmed the design', token: 't'.repeat(32) });
   // get (human output) ends with the decide line on stderr for a completed report
   r = await run('get', RID); assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stderr.trim().split('\n').at(-1), `decide: node '${fs.realpathSync(new URL('../bin/dot-worker.mjs', import.meta.url).pathname)}' decide ${RID} accepted|applied|useful_no_change|useful_negative|not_useful`);
+  assert.match(r.stderr, new RegExp(`^Next: .* apply ${RID}$`, 'm'), 'a change that is not applied yet names the apply command first');
+  assert.equal(r.stderr.trim().split('\n').at(-1), `or decide: node '${fs.realpathSync(new URL('../bin/dot-worker.mjs', import.meta.url).pathname)}' decide ${RID} accepted|applied|useful_no_change|useful_negative|not_useful`);
   r = await run('get', RID, '--json'); assert.doesNotMatch(r.stderr, /decide:/, '--json keeps stderr clean');
   reportOutcome = 'blocked';
   r = await run('get', RID); assert.equal(r.code, 0, r.stderr);

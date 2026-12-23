@@ -168,6 +168,28 @@ async function directRun(name, { argv = [], env = {}, hosted = {} } = {}) {
   for (let i = 0; i < 400 && !URL_LINE.test(state.out); i++) await sleepMs(50);
   return { home, route, input, controller, state, finished, url: URL_LINE.exec(state.out)?.[1] };
 }
+// Linux desktops often run with umask 002, so `npm install --prefix ~/.local` leaves folders the user's group can write.
+// The route keeps its keys under ~/.local/state and refuses such a chain. A stranger has to learn that before anything else.
+test('a hosted trial under folders others can write says so before anything else, with the command to fix every one', async () => {
+  const userHome = path.join(tmp, 'shared-user');
+  const shared = ['.local', '.local/state'].map(name => path.join(userHome, name));
+  for (const folder of shared) { fs.mkdirSync(folder, { recursive: true, mode: 0o700 }); fs.chmodSync(folder, 0o775); }
+  const trialHome = path.join(userHome, 'trial');
+  let shown = '';
+  const run = () => runTry({ argv: ['--public', '--home', trialHome], env: { PATH: process.env.PATH, HOME: userHome }, out: { write: text => { shown += text; } },
+    input: new PassThrough(), errorContext: { cli: 'dalan' }, hosted: { interactive: true } });
+  const error = await run().then(() => null, caught => caught);
+  assert.equal(error?.tryKind, 'shared_folder', error?.message);
+  assert.equal(shown, '', 'nothing about routes is printed first');
+  assert.equal(fs.existsSync(trialHome), false, 'no trial home is made');
+  const [, chmod, again] = /Run:\n  (chmod go-w .+)\nThen run this again:\n  (.+)$/.exec(error.message) ?? [];
+  assert.equal(again, `dalan try --public --home '${trialHome}'`, error.message);
+  for (const folder of shared) assert.ok(chmod?.includes(`'${folder}'`), `${folder} is named: ${error.message}`);
+  // The printed command, run as written, clears the refusal.
+  assert.equal(spawnSync('sh', ['-c', chmod]).status, 0);
+  for (const folder of shared) assert.equal(fs.statSync(folder).mode & 0o022, 0);
+});
+
 test('a failed leftover scan warns once and does not stop the hosted trial', async () => {
   const run = await directRun('leftover-scan-warning', {
     hosted: { sweepChildren: async () => { throw new Error('synthetic scan unavailable'); } },
@@ -277,6 +299,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
   assert.match(run.out, /To run it again: .*try --public --home '([^']+)'\n/, 'the restart command selects a fresh home');
   const restartHome = /To run it again: .*--home '([^']+)'/.exec(run.out)?.[1];
   assert.ok(restartHome && restartHome !== run.home, 'a temporary address uses a fresh home on restart');
+  assert.match(run.out, /^A new link needs a new folder, so this command names one\.\nTo run it again: /m, 'a second folder is explained');
   // After a normal stop no credential is left in the trial home.
   assert.equal(fs.existsSync(path.join(run.home, 'resource-url')), false, 'the connector URL file is removed');
   assert.deepEqual(filesHolding(run.home, secretPath), [], 'the secret path is in no file after the stop');
@@ -451,9 +474,13 @@ test('the self-check refuses a malformed URL with a fixed message, and a failing
 
 test('the printed restart command: the same home only where the address is stable; a new home otherwise', () => {
   const base = { cli: 'dalan', home: '/h', freshHome: '/fresh-trial', shellQuote: x => x };
-  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: true }), 'dalan try --public --home /h');
-  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false }), 'dalan try --public --home /fresh-trial');
-  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, route: 'zq-invented-7' }), 'dalan try --public --route zq-invented-7 --home /fresh-trial', 'the route name is carried verbatim');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: true, chosen: true }), 'dalan try --public --home /h');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: true, chosen: false }), 'dalan try --public --home /h', 'the kept route is in that home');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: true }), 'dalan try --public --home /fresh-trial');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: true, route: 'zq-invented-7' }), 'dalan try --public --route zq-invented-7 --home /fresh-trial', 'the route name is carried verbatim');
+  // With no home of the user's own, a bare command makes a fresh one: naming a second folder only raises the question why.
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: false }), 'dalan try --public');
+  assert.equal(tryHostedInternals.restartCommand({ ...base, stable: false, chosen: false, route: 'zq-invented-7' }), 'dalan try --public --route zq-invented-7');
 });
 
 test('a route Gozar cannot start names the next step Gozar gave, and never falls back to another route', async () => {

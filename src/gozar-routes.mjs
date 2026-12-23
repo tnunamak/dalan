@@ -49,6 +49,35 @@ export async function resolveGozar({ env = process.env, home = gozarHomeFor(env)
 // Gozar's profile home for the real OS user. An explicit GOZAR_HOME selects a separate profile.
 export const gozarHomeFor = (env = process.env) => path.resolve(env.GOZAR_HOME ?? path.join(env.HOME ?? os.homedir(), '.local', 'state', 'gozar'));
 
+// The route keeps its keys under its state folder and refuses any folder above it that another account can write. Linux
+// desktops often make folders that way (umask 002). Dalan reads the same rule before it starts anything, and names every
+// such folder of this user at once. Folders it could not fix with chmod are left for the route to report.
+export function sharedStateFolders(stateHome, { uid = process.getuid?.() } = {}) {
+  let existing = path.resolve(stateHome);
+  while (!fs.existsSync(existing) && path.dirname(existing) !== existing) existing = path.dirname(existing);
+  const found = [];
+  try {
+    for (let folder = fs.realpathSync(existing); ; folder = path.dirname(folder)) {
+      const stat = fs.lstatSync(folder);
+      const rootSticky = stat.uid === 0 && (stat.mode & 0o1000);
+      if (stat.isDirectory() && stat.uid === uid && (stat.mode & 0o022) && !rootSticky) found.unshift(folder);
+      if (path.dirname(folder) === folder) break;
+    }
+  } catch { return []; }
+  return found;
+}
+
+// Null when the state folder is this user's alone. `again` is the command to repeat, as the user would type it.
+export function sharedFolderRefusal(stateHome, again) {
+  const folders = sharedStateFolders(stateHome);
+  if (!folders.length) return null;
+  const quoted = folders.map(folder => `'${folder.replaceAll("'", "'\\''")}'`);
+  const error = new Error([`Other accounts on this computer may be able to write to ${folders.join(' and ')}, and Dalan does not keep a public address's keys under a folder like that. Many Linux desktops make folders this way. Run:`,
+    `  chmod go-w ${quoted.join(' ')}`, 'Then run this again:', `  ${again}`].join('\n'));
+  error.tryKind = 'shared_folder';
+  return error;
+}
+
 // ---- requests --------------------------------------------------------------------------------------------------------------------------
 // A trial keeps one address for its lifetime and ends when that address changes. Gozar cannot prove MCP transport or sign-in for a relay session:
 // asked for them, it withdraws the route. Dalan checks both itself before it shows the URL (`verifyPublicReady`), so a session asks only for streaming.

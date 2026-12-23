@@ -69,6 +69,7 @@ function formatTryError(error, context, alternate = null) {
   const cause = safeDiagnostic(error?.message ?? String(error), 4000);
   const cli = context.cli ?? `node ${context.shellCli}`;
   const flags = context.tryFlags ?? ''; // a public trial restarts as a public trial
+  if (error?.tryKind === 'shared_folder') return cause; // it already holds the commands to run
   const newHome = label => alternate && commandBlock(label, `${cli} try${flags} --home ${shellQuote(alternate.home)}${alternate.port ? ` --port ${alternate.port}` : ''}`);
   if (error?.tryKind === 'route_lost') {
     const command = context.freshTrialCommand ?? `${cli} try${flags}`;
@@ -152,7 +153,7 @@ export function parsePending(result) {
 }
 
 // Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their browser page does.
-export const SEVERAL_SIGN_INS = 'More than one sign-in has asked for this worker. Approve only the code that your own browser page shows, even if it is not the newest. If you started only one sign-in, someone else has the connector URL: answer N and stop this trial.';
+export const SEVERAL_SIGN_INS = 'More than one sign-in has asked for this worker. Approve only the code that your own browser page shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.';
 
 // What the owner sees for one attempt. The resource is the MCP URL the app asked to use. A bridge that does not report
 // it is shown as such (not hidden), and a resource that is not this bridge's own URL blocks approval.
@@ -661,12 +662,14 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
                 else say('That attempt is no longer waiting.');
                 // Another code that nobody was asked about yet is asked next, without a wait; it is never offered in place of this one.
                 retryNow = (await pendingNow()).pending.some(p => !seen.has(p.code));
-                if (!retryNow) say('No other attempt is waiting. Start the sign-in again in your worker; its new code appears here.');
+                if (!retryNow) say('No other new attempt is waiting. Start the sign-in again in your worker; its new code appears here.');
               }
               break;
             }
             if (stopRequested()) { say('\nNot approved.'); break; }
-            say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace'))}`);
+            // Another code is asked next: how to approve the refused one would only be in the way.
+            if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
+            else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace'))}`);
           }
           if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
             remind();

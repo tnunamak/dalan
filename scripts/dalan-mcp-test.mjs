@@ -1157,6 +1157,113 @@ try {
   assert.equal(badShape.isError, true);
   assert.match(badShape.content[0].text, /request_id/);
 
+  // A sender whose first reply was lost sends the same job again. Each `as` is a new program of the named agent session,
+  // the way an agent comes back after a restart; the first one's reply is thrown away.
+  const as = (session, name, args, at = home) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, DALAN_HOME: at, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, stdio: ['pipe', 'pipe', 'ignore'] });
+    child.once('error', reject);
+    readline.createInterface({ input: child.stdout }).on('line', line => { const frame = JSON.parse(line); if (frame.id === 2) { child.stdin.end(); resolve(frame.result); } });
+    for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } },
+      { method: 'notifications/initialized' }, { id: 2, method: 'tools/call', params: { name, arguments: args } }]) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`);
+  });
+  const [mineSession, otherSession] = [randomUUID(), randomUUID()];
+  const lost = { brief: 'Lost reply fixture', worker: WORKER, execution: 'none' };
+  const rowsOf = brief => { const read = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true }); try { return read.prepare("SELECT request_id FROM assignments WHERE json_extract(payload,'$.brief')=? ORDER BY rowid").all(brief).map(row => row.request_id); } finally { read.close(); } };
+  await as(mineSession, 'dalan_submit', lost);
+  const [lostId] = rowsOf(lost.brief);
+  const found = textOf(await as(mineSession, 'dalan_submit', lost));
+  assert.equal(found.request_id, lostId, 'the second send is the same request');
+  assert.equal(found.duplicate, true);
+  assert.ok(found.already_sent.startsWith(`You sent this job before: it is ${lostId}, and no second one was made.`), found.already_sent);
+  // Two equal sends at the same moment are one request too.
+  const twin = { ...lost, brief: 'Twin fixture' };
+  const twins = await Promise.all([as(mineSession, 'dalan_submit', twin), as(mineSession, 'dalan_submit', twin)]);
+  assert.equal(new Set(twins.map(reply => textOf(reply).request_id)).size, 1);
+  assert.equal(rowsOf(twin.brief).length, 1);
+  assert.equal(rowsOf(lost.brief).length, 1);
+  // Another session, other content and an ID of the sender's own are new jobs, as before.
+  await as(otherSession, 'dalan_submit', lost);
+  await as(mineSession, 'dalan_submit', { ...lost, minutes: 3 });
+  await as(mineSession, 'dalan_submit', { ...lost, assignment: { request_id: `req_${randomUUID()}` } });
+  assert.equal(rowsOf(lost.brief).length, 4);
+  // `dalan submit --brief` makes up the ID too, and finds the earlier job the same way.
+  const typed = (session, brief, ...more) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'submit', '--brief', brief, '--worker', WORKER, '--execution', 'none', '--json', ...more],
+    { env: { ...env, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, timeout: 30_000 }, (error, stdout, stderr) => error ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))));
+  const typedFirst = await typed(mineSession, 'Typed fixture'), typedAgain = await typed(mineSession, 'Typed fixture');
+  assert.equal(typedAgain.request_id, typedFirst.request_id);
+  assert.match(typedAgain.already_sent, /no second one was made.*change its text\.$/, 'a typed job has no request_id to give');
+  // How long the sender waits says nothing about the job.
+  for (const wait of ['1', '2']) await typed(mineSession, 'Typed fixture', '--wait', '--timeout', wait).catch(() => {});
+  assert.equal(rowsOf('Typed fixture').length, 1);
+  // A terminal that names no session keeps its old behavior: nothing says that the two sends belong together.
+  assert.notEqual((await typed(null, 'Typed fixture')).request_id, (await typed(null, 'Typed fixture')).request_id);
+  assert.equal(rowsOf('Typed fixture').length, 3);
+  // dalan#512: another session of the same owner stops the job, also when a worker holds it. After that the same send is a new job.
+  const { claim_id: stoppedClaim } = await claimAsNext(lostId);
+  assert.notEqual((await as(otherSession, 'dalan_cancel', { request_id: lostId, reason: 'Stopped from another session.' })).isError, true);
+  assert.equal(textOf(await call('dalan_result', { request_id: lostId })).status, 'cancelled');
+  await assert.rejects(workerCall('finish', { request_id: lostId, claim_id: stoppedClaim, outcome: 'completed', summary: 'late', result: 'late' }));
+  // The first job is over and known to be. The same words now mean one new job, also when they arrive twice at the same moment.
+  const afterwards = await Promise.all([as(mineSession, 'dalan_submit', lost), as(mineSession, 'dalan_submit', lost)]);
+  const againIds = new Set(afterwards.map(reply => textOf(reply).request_id));
+  assert.equal(againIds.size, 1);
+  assert.ok(!againIds.has(lostId));
+  assert.equal(rowsOf(lost.brief).length, 5);
+  // A quick worker: the job is finished before its sender, who never got the first reply, sends it again. Nobody has read the
+  // result, so the sender gets that job. After it was read, the same words are a new job.
+  const [againId] = againIds;
+  const { claim_id: quickClaim } = await claimAsNext(againId);
+  await workerCall('finish', { request_id: againId, claim_id: quickClaim, outcome: 'completed', summary: 'quick', result: 'quick' });
+  assert.equal(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, againId);
+  assert.equal(textOf(await call('dalan_result', { request_id: againId })).status, 'finished');
+  assert.notEqual(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, againId);
+  assert.equal(rowsOf(lost.brief).length, 6);
+  // The notes of earlier sends stay as long as a later send uses them: 29 days on, the open job is still found, and again after that.
+  const notes = path.join(home, '.local/share/dalan/submit-intents'), age = days => { const at = new Date(Date.now() - days * 86_400_000); for (const name of fs.readdirSync(notes)) fs.utimesSync(path.join(notes, name), at, at); };
+  const openId = textOf(await as(mineSession, 'dalan_submit', lost)).request_id;
+  age(29);
+  assert.equal(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, openId);
+  assert.ok(fs.readdirSync(notes).filter(name => Date.now() - fs.statSync(path.join(notes, name)).mtimeMs < 60_000).length >= 3, 'every note on the way was used');
+  assert.equal(rowsOf(lost.brief).length, 6);
+  // A deleted job is over: the same words are a new job, by tool and by command.
+  for (const send of [() => as(mineSession, 'dalan_submit', { ...lost, brief: 'Deleted fixture' }).then(textOf), () => typed(mineSession, 'Deleted typed fixture')]) {
+    const gone = (await send()).request_id, { claim_id: goneClaim } = await claimAsNext(gone);
+    await workerCall('finish', { request_id: gone, claim_id: goneClaim, outcome: 'completed', summary: 'gone', result: 'gone' });
+    await new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'delete', gone, '--json'], { env, cwd: repo }, (error, _out, stderr) => error ? reject(new Error(stderr)) : resolve()));
+    const next = await send();
+    assert.ok(next.request_id && next.request_id !== gone, JSON.stringify(next));
+  }
+
+  // The arguments a coding agent really sent on its first try: sentences where the names of the owner's checks belong.
+  // The refusal must name that field and the repair, so that the agent's second try works.
+  const sentences = await as(mineSession, 'dalan_work_offer', { execution: 'worker', worker: WORKER, assignment: { schema_version: 1, request_id: `req_${randomUUID()}`,
+    brief: 'Show how long the rehearsal took.', inputs: [{ github_repo: 'example/fixture', base_sha: fixtureSha }], expected_output: 'A focused patch.', execution_scope: 'implementation',
+    required_acceptance_checks: ['Verify the duration is shown on success and does not alter failure behavior.', 'Run relevant project checks and report exact results.'] } });
+  assert.equal(sentences.isError, true);
+  assert.equal(sentences.structuredContent.code, 'invalid_acceptance_checks');
+  assert.equal(sentences.structuredContent.field, 'required_acceptance_checks[0]');
+  assert.equal(sentences.structuredContent.request_certainty, 'declined');
+  assert.match(sentences.structuredContent.requester_advice[0].fix, /omit the field.*Put free-text acceptance wishes in the brief/);
+
+  // The next two mistakes of the same kind of agent: an empty ID, and a word that is not a worker. Each refusal says what to send instead.
+  const offer = ({ home: at, ...more }) => as(mineSession, 'dalan_work_offer', { repo: 'example/fixture', base: fixtureSha, ...more, assignment: { schema_version: 1, request_id: `req_${randomUUID()}`,
+    brief: 'Show how long the rehearsal took.', inputs: [], expected_output: 'A focused patch.', execution_scope: 'implementation', ...more.assignment } }, at);
+  assert.match((await offer({ assignment: { request_id: '' } })).content[0].text, /must be a new ID that you choose: 8 to 128 letters/);
+  const guessed = (await offer({ worker: 'lowest-cost' })).structuredContent;
+  assert.equal(guessed.request_certainty, 'declined');
+  assert.ok(guessed.detail.includes(`configured workers: ${WORKER}`), guessed.detail);
+
+  // No service at all: the agent hears that Dalan is not running and how to look, not that a reply is missing.
+  const nobody = await offer({ home: fs.mkdtempSync(path.join(tempRoot, 'nobody-')) });
+  assert.equal(nobody.structuredContent.error, 'Dalan is not running on this computer, so nothing was sent.');
+  assert.equal(nobody.structuredContent.request_certainty, 'not_sent');
+  assert.match(nobody.structuredContent.requester_advice[0].fix, /dalan service status/);
+  for (const [tool, args] of [['dalan_submit', { brief: 'Nobody there' }], ['dalan_status', {}]]) {
+    const value = textOf(await as(mineSession, tool, args, fs.mkdtempSync(path.join(tempRoot, 'nobody-'))));
+    assert.match(value.error, /\nDalan is not running on this computer, so nothing was sent\.$/, tool);
+    assert.equal(value.requester_advice[0].code, 'dalan_not_running', tool);
+  }
+
   // Bad arguments and unknown ids are tool errors, not crashes or transport errors.
   const noId = await call('dalan_wait', {});
   assert.equal(noId.isError, true);

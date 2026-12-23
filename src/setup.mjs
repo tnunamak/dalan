@@ -1,8 +1,9 @@
 // Choose a durable public route for a subsequent bridge start, and drive any setup Gozar offers.
 import readline from 'node:readline';
 import {
-  RouteError, buildQuery, chooseRoute, dalanRequirements, describeCandidate, describeDisclosure, explainRouteError, gozarHomeFor, resolveGozar, resolveRouteWord, targetFor,
+  RouteError, buildQuery, chooseRoute, dalanRequirements, describeCandidate, describeDisclosure, explainRouteError, gozarHomeFor, resolveGozar, resolveRouteWord, sharedFolderRefusal, targetFor,
 } from './gozar-routes.mjs';
+import { cliCommand, typedCommand } from './cli-name.mjs';
 import { cancelRouteSetup, muteableTerminal, runRouteSetup, safeRouteOutput } from './route-setup.mjs';
 import { inspectRouteSetting, writeRouteSetting } from './route-setting.mjs';
 import { runClientSetup } from './requester-client-setup.mjs';
@@ -52,6 +53,8 @@ export async function runSetup({
   try {
     if (!cancel && !interactive && !answers) { say('Run `dalan setup` in a terminal to choose a public route.'); return { route: found.setting ?? null, changed: false }; }
     const home = gozarHome ?? gozarHomeFor(env);
+    const refusal = gozar ? null : sharedFolderRefusal(home, typedCommand(`${cliCommand(process.argv[1], env)} setup`, argv));
+    if (refusal) throw refusal;
     const runtime = gozar ?? await resolveGozar({ env, home });
     if (cancel) return { cancelled: await cancelRouteSetup({ gozar: runtime, home, operationId: cancel, env, say, ask }) };
     const interaction = {
