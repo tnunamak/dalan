@@ -7,6 +7,7 @@ Dalan stays quick while programs read many old results, and it no longer sends a
 ### Changes
 
 - Reading a job that has finished or was cancelled no longer looks up which checks could run for it: nobody can run one any more, and looking them up made everyone else wait when a program read hundreds of old results. In `dalan get JOB --json`, `available_checks` is empty for such a job, `host_check_availability.cause` is `job_ended` when the job had host checks, and `check_metadata` is left out. The checks that ran, their results and the worker's report are unchanged. For open jobs, and for workers, nothing changes.
+- A worker that reads a large file in parts no longer holds everyone up. Secrets in the file are masked once, not again for each part. When Dalan learns a new secret, the file is masked again.
 - A message to a T3 thread that has not been sent yet is written again when a question in it was answered in the meantime. A message that may already have arrived is still repeated with the same text.
 - `dalan questions JOB` shows, for each question you can answer, the command that answers it.
 - When a job is refused because it needs more minutes than a worker is given, only workers that can take the job now are suggested.

@@ -18,7 +18,7 @@ import { workspaceDiskFloor } from './disk-floor.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
-import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
+import { artifactSecretRuleEpoch, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
 import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, classifyNpmDependencies, preparedNodeStore } from './prepared-node-modules.mjs';
@@ -1106,6 +1106,16 @@ const noHostChecks=execution=>({execution,cause:'job_execution_mode',
   owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'});
 /** What an owner read says about the checks of a job that has ended. It reads no repository. */
 export const endedCheckAvailability=execution=>execution==='host'?{execution,cause:'job_ended'}:noHostChecks(execution);
+const maskedFiles=new Map(),MASKED_FILES_KEPT=16;
+/** A worker reads one file in many windows, and masking a large file holds up everyone, so the masked text of the last
+ * files is kept. The key is the exact content and the secret rules, so a new known secret masks the file again. */
+export function maskedFile(bytes) {
+  const key=`${artifactSecretRuleEpoch()}:${createHash('sha256').update(bytes).digest('hex')}`;
+  const masked=maskedFiles.get(key)??redactSecrets(bytes.toString('utf8'));
+  maskedFiles.delete(key);maskedFiles.set(key,masked);
+  if(maskedFiles.size>MASKED_FILES_KEPT) maskedFiles.delete(maskedFiles.keys().next().value);
+  return masked;
+}
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -1323,11 +1333,11 @@ export class Workspace {
       try {
         const st=fs.fstatSync(fd);
         if(!st.isFile()||st.size>1024*1024)throw new Error('file not readable');
-        whole=readExactAt(fd,st.size).toString('utf8');
+        whole=readExactAt(fd,st.size);
       } finally {fs.closeSync(fd);}
     } finally {fs.closeSync(rootFd);}
     // Names no longer gate code files (submission-policy codeFile), so content does: every secret value is replaced before the line window and the 32 KiB cut, so no fragment of one reaches the worker. `redacted` tells the worker a value was masked.
-    const {text:clean,redacted}=redactSecrets(whole);
+    const {text:clean,redacted}=maskedFile(whole);
     const lines=clean.split('\n'),window=lines.slice(start-1,start-1+max);
     let value=window.join('\n'),end=start+window.length-1;
     const truncated=Buffer.byteLength(value)>32768;

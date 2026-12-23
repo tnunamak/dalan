@@ -8,7 +8,7 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-read-window-'));process.env.HOME=home;process.env.DALAN_WORKSPACE_ROOT=path.join(home,'work');
-const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/workspace.mjs');
+const {Store}=await import('../src/store.mjs'),{Workspace,maskedFile}=await import('../src/workspace.mjs'),{registerSecret}=await import('../src/redaction.mjs');
 const run=(cmd,args,cwd)=>{const x=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(x.status!==0)throw new Error(x.stderr||x.stdout);return x.stdout.trim();};
 const assert=(x,m)=>{if(!x)throw new Error(m);};
 try {
@@ -50,5 +50,15 @@ try {
   const complete=readText('a'.repeat(32768-Buffer.byteLength(char))+char+'z');
   assert(complete.text.endsWith(char)&&Buffer.byteLength(complete.text)===32768&&complete.truncated,'complete UTF-8 character: '+char);
  }
+ // The next window of the same content is not masked again; other content, or a secret that became known since, is.
+ const kept=maskedFile(Buffer.from('one\nfixture-value-123\n'));
+ assert(maskedFile(Buffer.from('one\nfixture-value-123\n'))===kept,'same content is masked once');
+ assert(maskedFile(Buffer.from('two\nfixture-value-123\n')).text==='two\nfixture-value-123\n','other content is not mixed up');
+ assert(readText('one\nfixture-value-123\n').text.includes('fixture-value-123'),'not a secret yet');
+ registerSecret('fixture-value-123');
+ const masked=ws.read(rid,rc,'subject','leak.ts');
+ assert(!masked.text.includes('fixture-value-123')&&masked.redacted===1,'a secret that became known is masked in the next read of the same file');
+ for(let i=0;i<20;i++) maskedFile(Buffer.from(`file ${i}`));
+ assert(maskedFile(Buffer.from('file 19'))===maskedFile(Buffer.from('file 19')),'the last file is kept');
  console.log('PASS read_file reports end_line and truncated, keeps whole lines and whole UTF-8 characters');
 } finally { fs.rmSync(home,{recursive:true,force:true}); }
