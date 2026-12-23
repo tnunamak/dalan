@@ -233,7 +233,7 @@ On job format version 2 every job also carries an `action`: plain text, 1 to `AC
 **Passing a job to another worker.** A job does not have to die with the worker that had it. Three `limits.json` settings control this (v3 Amendment 13); older releases ignore them. Restart the bridge after editing them.
 
 - `carry_jobs` (boolean; default `true`) lets a job pass to another allowed worker. `false` keeps every job with its first worker and sends none of the messages below.
-- `claim_silence_ms` (integer milliseconds, 60000 to 86400000, or 0; default 1800000, 30 minutes) is the silence limit for every worker with no `worker_claim_silence_ms` entry. 0 turns it off. It applies also when `carry_jobs` is `false`.
+- `claim_silence_ms` (integer milliseconds, 60000 to 86400000, or 0; default 1800000, 30 minutes, while `carry_jobs` is on) is the silence limit for every worker with no `worker_claim_silence_ms` entry. 0 turns it off. With `carry_jobs: false` there is no such limit unless you set one here; a value you set applies in both cases.
 - `handback_cap` (integer 1 to 100; default 5) is how often one worker may release a job back to the queue in one attempt before Dalan acts.
 
 Name no worker unless you need that one. A job that named its worker stays with it. A job that named none goes to a worker Dalan picks among those allowed for its repository, and can move later. One attempt is one worker's turn. A job has at most 3 attempts, each by a different worker; `"same_job_attempts":{"enabled":true,"cap":2}` changes that number (1 to 10), and `"enabled":false` has the effect of `carry_jobs: false`.

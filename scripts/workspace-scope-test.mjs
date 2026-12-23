@@ -249,35 +249,35 @@ try {
  // upload or check held is carried over, also when the removal stops part way.
  {
   const {parseWorkers}=await import('../src/workers.mjs'),{copyPinnedSource,mirrorPath}=await import('../src/projects.mjs');
-  const names=['dot','muse'],conn={dot:'conn-dot',muse:'conn-muse'};
+  const names=['lark','muse'],conn={lark:'conn-lark',muse:'conn-muse'};
   const workers=parseWorkers({workers:Object.fromEntries(names.map(n=>[n,{unmediated_effects:false,repos:['example-owner/fixture'],workspaceAllowed:true}]))},{builtin:true,builtinConnectionIds:()=>Object.values(conn)});
   let now=Date.now();
   const moving=new Store(path.join(home,'move.sqlite'),{capacity:8,now:()=>now,elapsedNow:()=>now,bootId:'move-boot',workers,destinationProfile:()=>workers,
    connectionIsLive:id=>Object.values(conn).includes(id),copyRepositoryPin:copyPinnedSource});
   Object.assign(moving.limits,{carryJobs:true,claimSilenceMs:600_000,handbackCap:5});
   for(const n of names) moving.subscribe(`sub-${n}`,`https://inert-${n}.invalid/hook`,'synthetic-fixture-key',new Date(now+86_400_000).toISOString(),'subject',n,{builtin:true,issuer:'fixture',connection_id:conn[n],connection:{worker:n}});
-  prepareGithubRepo({github_repo:'example-owner/fixture',base_sha:base},{worker:'dot'});
+  prepareGithubRepo({github_repo:'example-owner/fixture',base_sha:base},{worker:'lark'});
   const space=new Workspace(moving,false);
   const bytes=Buffer.from(edit('allowed.txt','ok','from-upload')),digest=createHash('sha256').update(bytes).digest('hex');
   const movedJob=(label,crash)=>{
    const id=`req_${label}_${randomUUID().slice(0,8)}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};
-   moving.submit(assignment,{mode:'none'},null,'owner',false,null,'normal',null,assignment,null,'dot','worker','worker',null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named:false});
-   const first=moving.claim(id,'runner-dot','subject',8,null,'dot',`acq-${label}`,3_600_000,null,conn.dot).claim_id;
-   space.apply(id,first,'subject',edit('allowed.txt','ok','changed-by-dot'),'dot');
-   space.apply(id,first,'subject','diff --git a/created-by-dot.txt b/created-by-dot.txt\nnew file mode 100644\n--- /dev/null\n+++ b/created-by-dot.txt\n@@ -0,0 +1 @@\n+left behind\n','dot');
+   moving.submit(assignment,{mode:'none'},null,'owner',false,null,'normal',null,assignment,null,'lark','worker','worker',null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named:false});
+   const first=moving.claim(id,'runner-lark','subject',8,null,'lark',`acq-${label}`,3_600_000,null,conn.lark).claim_id;
+   space.apply(id,first,'subject',edit('allowed.txt','ok','changed-by-lark'),'lark');
+   space.apply(id,first,'subject','diff --git a/created-by-lark.txt b/created-by-lark.txt\nnew file mode 100644\n--- /dev/null\n+++ b/created-by-lark.txt\n@@ -0,0 +1 @@\n+left behind\n','lark');
    const upload=`art_${label}_upload1`;
-   space.chunk(id,first,'subject',upload,0,bytes.toString('base64'),true,digest,'dot');
+   space.chunk(id,first,'subject',upload,0,bytes.toString('base64'),true,digest,'lark');
    moving.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at,stop_verified) VALUES(?,?,?,'default',?,'completed',?,?,1)")
     .run(`check_${label}`,id,first,'0'.repeat(64),new Date(now).toISOString(),new Date(now).toISOString());
    const tree=path.join(home,'work/worktrees',id);
    now+=700_000;
    assert(moving.sweepStaleLeases().includes(id)&&moving.get(id).target_worker==='muse',`${label}: the job moved to muse`);
    const second=moving.claim(id,'runner-muse','subject',8,null,'muse',`acq2-${label}`,3_600_000,null,conn.muse).claim_id;
-   assert(fs.readFileSync(path.join(tree,'allowed.txt'),'utf8')==='changed-by-dot\n',`${label}: the old tree is still there until the next worker uses it`);
+   assert(fs.readFileSync(path.join(tree,'allowed.txt'),'utf8')==='changed-by-lark\n',`${label}: the old tree is still there until the next worker uses it`);
    crash?.(tree);
    const clean=()=>{
     assert(space.read(id,second,'subject','allowed.txt',1,200,'muse').text==='ok\n',`${label}: the pinned content, not the earlier worker's`);
-    assert(!fs.existsSync(path.join(tree,'created-by-dot.txt')),`${label}: a file the earlier worker created is gone`);
+    assert(!fs.existsSync(path.join(tree,'created-by-lark.txt')),`${label}: a file the earlier worker created is gone`);
     const result=space.result(id,second,'subject','muse');
     assert(result.diff_bytes===0&&result.checks.length===0&&result.artifacts.length===0,`${label}: no diff, check or upload of the earlier attempt: ${JSON.stringify([result.diff_bytes,result.checks.length,result.artifacts.length])}`);
     assert(moving.sealedUploads(id).length===0,`${label}: the finish snapshot holds no sealed upload of the earlier attempt`);
@@ -299,7 +299,7 @@ try {
    const job=movedJob('norow');
    job.clean();
    const tree=path.join(home,'work/worktrees',job.id);
-   fs.writeFileSync(path.join(tree,'created-by-dot.txt'),'left behind\n');
+   fs.writeFileSync(path.join(tree,'created-by-lark.txt'),'left behind\n');
    moving.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(job.id);
    job.clean();
   }
