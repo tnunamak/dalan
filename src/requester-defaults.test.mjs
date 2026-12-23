@@ -242,9 +242,9 @@ test('base "working-tree" sends the pushed base and the diff, for a read-only jo
 
 const NOT_LOOKED = 'Dalan did not look at changes that are not committed, because this repository changes files with its own Git filter.';
 test('with a filter of the repository: working-tree is not offered and is refused, and a send says what was not looked at', async () => {
-  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ ownFilter: true }) });
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'own_filter' }) });
   assert.ok(sent.filled.includes(`base: ${NOT_LOOKED}`), sent.filled.join('\n'));
-  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ ownFilter: true, commits: 1, branch: 'fix' }) }), error => {
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'own_filter', commits: 1, branch: 'fix' }) }), error => {
     assert.doesNotMatch(error.message, /working-tree/);
     assert.match(error.message, /push your branch, then base "fix"/);
     assert.ok(error.message.includes(NOT_LOOKED));
@@ -252,6 +252,16 @@ test('with a filter of the repository: working-tree is not offered and is refuse
   });
   await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ inspected: false, reason: 'own_filter' }) }),
     { code: 'working_tree_unavailable', message: 'Not sent. This repository changes files with its own Git filter, so Dalan cannot send your folder\'s work as it would be stored. Push a branch and send that.' });
+});
+
+test('where the settings could not be read, that is the reason given, never a filter', async () => {
+  const why = 'Dalan could not read this repository\'s Git settings, so it did not look at changes that are not committed.';
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'settings_unread' }) });
+  assert.ok(sent.filled.includes(`base: ${why}`), sent.filled.join('\n'));
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'settings_unread', commits: 1 }) }),
+    error => error.message.includes(why) && !/filter|working-tree/.test(error.message));
+  await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ inspected: false, reason: 'settings_unread' }) }),
+    { code: 'working_tree_unavailable', message: `Not sent. ${why} Push a branch and send that.` });
 });
 
 test('with no default branch named by a remote, only HEAD is offered and nobody is told to push main', async () => {

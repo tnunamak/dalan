@@ -1,6 +1,6 @@
 // What the folder a send comes from holds that the job would not include: questions asked of the requester's own checkout.
 // Everything here is read-only git, run so that the repository's own configuration starts no program (see `gitArgs`). Where
-// that configuration has a filter of its own, no command that reads a file of the folder is run at all (`hasOwnFilter`).
+// that configuration has a filter of its own, no command that reads a file of the folder is run at all (`whyNotRead`).
 // File contents are sent only by `workingTreeDiff`, which the sender asks for by name (base "working-tree"). Files git does
 // not track or ignores are never sent; only the names of new files are shown.
 // The folder is the one this process runs in. It may not be the checkout the agent works in, so every answer names it.
@@ -79,10 +79,17 @@ async function checkout(look, repo, cwd) {
 
 // `git status` and `git diff` run a file's clean or process filter, and a repository's own config can name any program as
 // one, or one that stores a file encrypted. So a folder whose own config (local or worktree scope, and what those include)
-// defines one is not looked into. Also true when the configuration cannot be read.
-async function hasOwnFilter(look, top) {
-  const out = await look.git(top, ['config', '--includes', '--show-scope', '--name-only', '-z', '--get-regexp', '^filter\\..*\\.(clean|process)$'], { absent: '' });
-  return out === null || list(out).some(field => field === 'local' || field === 'worktree');
+// defines one is not looked into, and neither is one whose settings cannot be read. Returns why not ('own_filter' or
+// 'settings_unread'), or null. The scopes are asked one by one: --show-scope needs a newer git than some systems have.
+async function whyNotRead(look, top) {
+  const own = (scope, ...question) => look.value(top, ['config', scope, '--includes', ...question]);
+  const filters = scope => own(scope, '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$');
+  const local = await filters('--local');
+  // git has a worktree scope of its own only where this is set.
+  const split = local === null ? null : await own('--local', '--bool', '--get', 'extensions.worktreeConfig');
+  const worktree = split === 'true' ? await filters('--worktree') : split === null ? null : '';
+  if (local || worktree) return 'own_filter';
+  return local === null || worktree === null ? 'settings_unread' : null;
 }
 
 const remoteRefs = remotes => remotes.map(name => `--remotes=${name}`);
@@ -112,10 +119,10 @@ async function inspect(look, repo, cwd) {
   if (!found.remotes) return { inspected: false, folder: found.folder, reason: found.reason };
   const { folder: top, remotes } = found;
   const unknown = () => ({ inspected: false, folder: top, reason: look.failed === 'too_slow' ? 'too_slow' : 'unreadable' });
-  const ownFilter = await hasOwnFilter(look, top);
+  const unread = await whyNotRead(look, top);
   // "dirty": a submodule's committed change shows; git does not start inside the submodule, whose config is its own.
-  // With a filter of its own, only what is staged is compared, which git knows without reading a file.
-  const changes = await look.git(top, ownFilter
+  // Where the files are not read, only what is staged is compared, which git knows without reading a file.
+  const changes = await look.git(top, unread
     ? ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', '--ignore-submodules=dirty', '--']
     : ['status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames', '--ignore-submodules=dirty']);
   const ahead = changes === null ? null : await look.line(top, ['rev-list', '--count', 'HEAD', '--not', ...remoteRefs(remotes)]);
@@ -131,13 +138,13 @@ async function inspect(look, repo, cwd) {
     if (sha === null) return unknown();
     pushedBranch ||= sha !== '';
   }
-  return { inspected: true, folder: top, remotes, head, ownFilter, changed: ownFilter ? list(changes) : list(changes).map(row => row.slice(3)),
+  return { inspected: true, folder: top, remotes, head, unread, changed: unread ? list(changes) : list(changes).map(row => row.slice(3)),
     commits: Number(ahead), untracked: list(untracked), submodules: list(index).filter(row => row.startsWith('160000 ')).map(row => row.slice(row.indexOf('\t') + 1)),
     branch: branch || null, pushedBranch, defaultBranch: main || null };
 }
 
 /** {inspected:false, folder, reason: 'other_folder' | 'unreadable' | 'too_slow'} or what the checkout holds: changed tracked
- *  files (only the staged ones when `ownFilter`), commits on no branch of the repository, new files (names only),
+ *  files (only the staged ones when `unread` says why the files were not read), commits on no branch of the repository, new files (names only),
  *  submodules, HEAD and the current branch.
  *  `sameTree(commit)` says whether that commit holds the files HEAD holds (false also when the commit is not here);
  *  `committed()` names the files the unpushed commits change. Both share the time limit of the look. */
@@ -167,7 +174,7 @@ export async function workingTreeDiff(repo, { cwd = process.cwd(), budgetMs = DI
   const look = reader(budgetMs);
   const work = await inspect(look, repo, cwd);
   if (!work.inspected) return work;
-  if (work.ownFilter) return { ...work, inspected: false, reason: 'own_filter' };
+  if (work.unread) return { ...work, inspected: false, reason: work.unread };
   const top = work.folder, failed = () => ({ ...work, inspected: false, reason: look.failed === 'too_slow' ? 'too_slow' : 'unreadable' });
   const base = await pushedAncestor(look, top, work.remotes);
   if (!COMMIT.test(base ?? '')) return look.failed === 'too_slow' ? failed() : { ...work, inspected: false, reason: 'nothing_pushed' };

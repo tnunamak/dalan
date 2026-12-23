@@ -36,7 +36,11 @@ const leftOut = work => [
 ];
 // The files whose content leaves this computer are all named, so the user can see what was shared.
 const sentNames = files => files.slice(0, 200).map(fileName).join(', ') + (files.length > 200 ? ` and ${files.length - 200} more` : '');
-const NOT_LOOKED = 'Dalan did not look at changes that are not committed, because this repository changes files with its own Git filter.';
+// Why the files of a folder were not read (`unread` of a look).
+const NOT_LOOKED = {
+  own_filter: 'Dalan did not look at changes that are not committed, because this repository changes files with its own Git filter.',
+  settings_unread: 'Dalan could not read this repository\'s Git settings, so it did not look at changes that are not committed.',
+};
 export const FOLDER_UNKNOWN = 'Dalan could not look at your folder, so it does not know whether something is missing';
 
 // Untracked files and folders, counted apart: git names a new folder once, whatever it holds.
@@ -56,7 +60,7 @@ async function unpublishedRefusal(repo, work, { change, say, agent, intro }) {
   const branch = work.defaultBranch && work.branch && work.branch !== without ? work.branch : null;
   const push = text => [branch ? `push your branch, then ${say(branch)}` : `push your work to a new branch, then ${say('BRANCH')}`, text];
   const tracked = work.changed.length > 0 || work.commits > 0;
-  if (tracked && (change || work.ownFilter)) choices.push(push('with your commits (commit your edits first)'));
+  if (tracked && (change || work.unread)) choices.push(push('with your commits (commit your edits first)'));
   else if (tracked) {
     const committed = await work.committed?.() ?? null;
     const files = [...new Set([...work.changed, ...(committed ?? [])])];
@@ -69,7 +73,7 @@ async function unpublishedRefusal(repo, work, { change, say, agent, intro }) {
     agent ? 'Ask your user which one they want, then send again with it:' : intro,
     ...choices.map(([word, what]) => `  ${word.padEnd(width)}  ${what}`),
     ...leftOut(work).map(text => `  ${text}`),
-    ...(work.ownFilter ? [`  ${NOT_LOOKED}`] : []),
+    ...(work.unread ? [`  ${NOT_LOOKED[work.unread]}`] : []),
     ...(work.untracked.length ? ['  To include a new file, add and commit it, or name what the job needs in the text.'] : [])].join('\n');
   return notSent('build_input_unpublished', message, { unpublished_counts: { changed: work.changed.length, commits: work.commits } });
 }
@@ -90,7 +94,7 @@ async function lookBeforeDefault(repo, context) {
     const lines = [
       ...(work.untracked.length ? [`base: the worker does not see ${names(work.untracked)} in ${shownFolder(work.folder)} (git does not track ${work.untracked.length === 1 ? 'it' : 'them'}). ` +
         'To include one, commit and push it and start the job from that branch, or put what the job needs in the text.'] : []),
-      ...(work.ownFilter ? [`base: ${NOT_LOOKED}`] : []),
+      ...(work.unread ? [`base: ${NOT_LOOKED[work.unread]}`] : []),
       ...(work.submodules?.length ? [`base: ${names(work.submodules)} (submodule): Dalan does not look inside`] : [])];
     // Nothing is claimed about GitHub from this folder's old view of it: only the commit of the job and the folder are compared.
     if (await work.sameTree(sha)) return lines;
@@ -109,7 +113,9 @@ async function workingTreeInput(repo, context, filled) {
   const diff = await context.workingTree(repo);
   if ((!diff.inspected || diff.tooLarge || diff.notText) && await context.accepted?.()) throw notSent('working_tree_unavailable',
     'Nothing new was sent: the bridge already has a job with this ID, and your folder has changed since. Read that job by its ID, or send the new work under a new ID.');
-  if (!diff.inspected) throw notSent('working_tree_unavailable', diff.reason === 'own_filter'
+  if (!diff.inspected) throw notSent('working_tree_unavailable', diff.reason === 'settings_unread'
+    ? `Not sent. ${NOT_LOOKED.settings_unread} Push a branch and send that.`
+    : diff.reason === 'own_filter'
     ? 'Not sent. This repository changes files with its own Git filter, so Dalan cannot send your folder\'s work as it would be stored. Push a branch and send that.'
     : diff.reason === 'other_folder'
     ? `Not sent. ${context.say(WORKING_TREE)} needs a checkout of ${repo}, and ${shownFolder(diff.folder)} is not one. Run it there, or name a pushed branch.`

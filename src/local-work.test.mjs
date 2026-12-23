@@ -235,7 +235,7 @@ test('a folder whose repository has a filter of its own is not looked into: stag
   git(shop, 'add', 'secrets/new.yaml');
   write(shop, 'src/login.js', 'export const login = 9;\n');
   const work = await inspectLocalWork('you/shop', { cwd: shop });
-  assert.deepEqual([work.inspected, work.ownFilter, work.changed, work.commits], [true, true, ['secrets/new.yaml'], 1]);
+  assert.deepEqual([work.inspected, work.unread, work.changed, work.commits], [true, 'own_filter', ['secrets/new.yaml'], 1]);
   const diff = await workingTreeDiff('you/shop', { cwd: shop });
   assert.deepEqual([diff.inspected, diff.reason, diff.patch], [false, 'own_filter', undefined]);
 });
@@ -249,7 +249,7 @@ test('no filter of the repository runs: any name, from an included file, and on 
     define(f.shop, filter.program);
     later(path.join(f.shop, 'src/login.js'));
     await withGit(t, 'unset GIT_CONFIG_COUNT', async () => {
-      assert.equal((await inspectLocalWork('you/shop', { cwd: f.shop })).ownFilter, true, name);
+      assert.equal((await inspectLocalWork('you/shop', { cwd: f.shop })).unread, 'own_filter', name);
       await workingTreeDiff('you/shop', { cwd: f.shop });
     });
     assert.equal(filter.ran(), false, `the filter "${name}" ran`);
@@ -263,11 +263,25 @@ test('a filter of the user alone leaves the folder as it was, and settings that 
   process.env.GIT_CONFIG_GLOBAL = config;
   t.after(() => { process.env.GIT_CONFIG_GLOBAL = '/dev/null'; });
   const work = await inspectLocalWork('you/shop', { cwd: f.shop });
-  assert.deepEqual([work.ownFilter, work.changed], [false, ['src/login.js']]);
-  await withGit(t, 'case " $* " in *" --show-scope "*) exit 128;; esac', async () => {
-    const blind = await inspectLocalWork('you/shop', { cwd: f.shop });
-    assert.deepEqual([blind.ownFilter, blind.changed], [true, []]);
+  assert.deepEqual([work.unread, work.changed], [null, ['src/login.js']]);
+  // An older git, which has no --show-scope, looks into the folder all the same.
+  await withGit(t, 'case " $* " in *" --show-scope "*) exit 129;; esac', async () => {
+    assert.deepEqual([(await inspectLocalWork('you/shop', { cwd: f.shop })).unread, (await workingTreeDiff('you/shop', { cwd: f.shop })).files], [null, ['src/login.js']]);
   });
+  await withGit(t, 'case " $* " in *" --get-regexp "*) exit 128;; esac', async () => {
+    const blind = await inspectLocalWork('you/shop', { cwd: f.shop }), diff = await workingTreeDiff('you/shop', { cwd: f.shop });
+    assert.deepEqual([blind.unread, blind.changed, diff.reason], ['settings_unread', [], 'settings_unread']);
+  });
+});
+
+test('a filter in the settings of one worktree counts where git reads them', async t => {
+  const f = fixture(t), filter = watched(f);
+  git(f.shop, 'config', 'extensions.worktreeConfig', 'true');
+  git(f.shop, 'config', '--worktree', 'filter.wt.clean', filter.program);
+  write(f.shop, '.git/info/attributes', 'src/** filter=wt\n');
+  later(path.join(f.shop, 'src/login.js'));
+  assert.equal((await inspectLocalWork('you/shop', { cwd: f.shop })).unread, 'own_filter');
+  assert.equal(filter.ran(), false);
 });
 
 test('a remote that has no address is skipped', async t => {
