@@ -1,5 +1,7 @@
-// Which session each owner receipt belongs to, kept beside the receipts folder, so a session's inbox opens only its own
+// Which session each owner receipt belongs to, kept in the receipts folder, so a session's inbox opens only its own
 // receipts instead of every receipt this computer ever wrote. It holds file names and session names, never a token.
+// Inside the folder it is written only where a receipt can be, and is copied and restored with the receipts. It has no
+// .json ending, so nothing that reads receipts takes it for one.
 // It is a cache and never decides what exists: the receipts folder is listed on every read.
 //  - A receipt the index does not name is opened, so a missing, cut-off or older index costs time and hides nothing.
 //  - Lines only ever add sessions to a name, and a named receipt is opened and checked. Order and duplicates do not matter,
@@ -8,22 +10,34 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const receiptIndexFile = receiptsDir => path.join(path.dirname(receiptsDir), 'receipt-index');
+export const receiptIndexFile = receiptsDir => path.join(receiptsDir, 'receipt-index');
 // Each record starts on a new line, so a record cut off by a crash cannot swallow the next one.
 const record = (name, producer, thread) => `\n${name}\t${JSON.stringify([producer ?? null, thread ?? null])}\t.\n`;
 const BATCH = 200;
+// Smaller for the service: with a cold disk the reads between two pauses are what a waiting request waits for.
+const BUILD_BATCH = 50;
 
-// The write of the index is allowed to fail: an unnamed receipt is simply opened again.
+// One write per batch, and a short write is never continued: the rest of the batch could land after another writer's
+// bytes and read as a line of its own. What is dropped is only unnamed, so it is opened again.
 function append(receiptsDir, records) {
-  try { fs.appendFileSync(receiptIndexFile(receiptsDir), records, {mode: 0o600}); return true; }
-  catch { return false; }
+  const bytes = Buffer.from(records);
+  let fd;
+  try {
+    fd = fs.openSync(receiptIndexFile(receiptsDir), 'a', 0o600);
+    fs.fchmodSync(fd, 0o600);
+    return fs.writeSync(fd, bytes) === bytes.length;
+  } catch { return false; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 // Called before a receipt is created. A request ID whose submit was refused can be written again by another session, so a
-// name that is already indexed must get the new session. If that cannot be recorded, drop the whole index.
+// name that is already indexed must get the new session. If that cannot be recorded, drop the whole index. Returns the
+// index file only if it could be neither written nor removed, for the caller to warn about.
 export function noteReceipt(receiptsDir, name, producer, thread) {
-  if (append(receiptsDir, record(name, producer, thread))) return;
-  try { fs.unlinkSync(receiptIndexFile(receiptsDir)); } catch {}
+  if (append(receiptsDir, record(name, producer, thread))) return null;
+  const file = receiptIndexFile(receiptsDir);
+  try { fs.unlinkSync(file); return null; }
+  catch (error) { return error.code === 'ENOENT' ? null : file; }
 }
 
 function readIndex(receiptsDir, session) {
@@ -75,9 +89,9 @@ export async function buildReceiptIndex(receiptsDir) {
   const {known} = readIndex(receiptsDir, null);
   const missing = listReceipts(receiptsDir).filter(name => !known.has(name));
   let added = 0;
-  for (let i = 0; i < missing.length; i += BATCH) {
+  for (let i = 0; i < missing.length; i += BUILD_BATCH) {
     const records = [];
-    for (const name of missing.slice(i, i + BATCH)) {
+    for (const name of missing.slice(i, i + BUILD_BATCH)) {
       const r = readReceipt(receiptsDir, name);
       if (r) records.push(record(name, r.producer, r.thread));
     }

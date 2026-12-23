@@ -40,7 +40,7 @@ This meets D16: at most one notice per finished job, several jobs in one line, n
 
 ## Expect it to work because
 
-The likeliest wrong assumption is that a new session can see a job from an earlier one. The receipt is written to the bridge home, not to the session, and `--all` reads every receipt in the home (`bin/dot-worker.mjs#function producerReceipts`). The test `scripts/result-return-e2e.mjs` proves it end to end against a real bridge: it submits under session A, finishes the job, then starts new processes as session B. The new session gets the notice once, a second session start gets none, three concurrent session starts name each job in exactly one notice, a job already read or already listed is not announced, the Claude Code hook script shows the line once, `dalan_inbox` over MCP stdio lists the job unread, `dalan_result` reads it, and after that neither the tool nor the notice lists it.
+The likeliest wrong assumption is that a new session can see a job from an earlier one. The receipt is written to the bridge home, not to the session, and `--all` reads every receipt in the home (`src/receipt-index.mjs#function producerReceipts`). The test `scripts/result-return-e2e.mjs` proves it end to end against a real bridge: it submits under session A, finishes the job, then starts new processes as session B. The new session gets the notice once, a second session start gets none, three concurrent session starts name each job in exactly one notice, a job already read or already listed is not announced, the Claude Code hook script shows the line once, `dalan_inbox` over MCP stdio lists the job unread, `dalan_result` reads it, and after that neither the tool nor the notice lists it.
 
 ## Wake on result (off by default)
 

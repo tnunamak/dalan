@@ -52,10 +52,10 @@ fs.readFileSync=function(file,...rest){ if(String(file).startsWith(${JSON.string
     });
     assert.equal(out.code, 0, out.stderr);
     let opened = [];
-    try { opened = fs.readFileSync(log, 'utf8').trim().split('\n'); } catch {}
+    try { opened = fs.readFileSync(log, 'utf8').trim().split('\n').filter(name => name.endsWith('.json')); } catch {}
     return {ids: JSON.parse(out.stdout).items.map(i => i.request_id).sort(), opened};
   };
-  return {parent, dir, receipts, file, receipt, inbox, index: path.join(dir, 'receipt-index')};
+  return {parent, dir, receipts, file, receipt, inbox, index: path.join(receipts, 'receipt-index')};
 }
 async function filled(t) {
   const h = await home(t);
@@ -109,11 +109,70 @@ test('a deleted receipt that the index still names is not listed and is not an e
   assert.deepEqual((await h.inbox()).ids, ['req_mine_two']);
 });
 
-test('a home that cannot be written still gives the whole answer', async t => {
+test('a receipts folder that cannot be written still gives the whole answer', async t => {
   const h = await filled(t);
+  fs.chmodSync(h.receipts, 0o500);
+  try {
+    for (let i = 0; i < 2; i++) assert.deepEqual((await h.inbox()).ids, mine);
+    assert.equal(fs.existsSync(h.index), false);
+  } finally { fs.chmodSync(h.receipts, 0o700); }
+});
+
+test('the index can be written exactly where a receipt can, whatever the rights of the folder above', async t => {
+  const h = await filled(t);
+  const {noteReceipt} = await indexModule();
+  await h.inbox();
   fs.chmodSync(h.dir, 0o500);
-  for (let i = 0; i < 2; i++) assert.deepEqual((await h.inbox()).ids, mine);
+  try {
+    assert.equal(noteReceipt(h.receipts, path.basename(h.file('req_other_1')), MINE, null), null);
+    fs.unlinkSync(h.file('req_other_1'));
+    h.receipt('req_other_1', MINE);
+    assert.deepEqual((await h.inbox()).ids, [...mine, 'req_other_1'].sort());
+  } finally { fs.chmodSync(h.dir, 0o700); }
+});
+
+test('a writer that stops half way does not spoil the lines after it', async t => {
+  const h = await filled(t);
+  const {noteReceipt, producerReceipts} = await indexModule();
+  const write = fs.writeSync;
+  let calls = 0;
+  const short = t.mock.method(fs, 'writeSync', (fd, bytes) => { calls++; return write(fd, bytes, 0, Math.floor(bytes.length / 2)); });
+  assert.equal(producerReceipts(h.receipts, MINE).length, 2);
+  assert.equal(calls, 1, 'the rest of a short write is dropped, not written later');
+  short.mock.restore();
+  noteReceipt(h.receipts, path.basename(h.file('req_other_1')), OTHER, null);
+  assert.deepEqual((await h.inbox()).ids, mine);
+  assert.deepEqual((await h.inbox()).opened.length, 2, 'what was dropped has been indexed again');
+});
+
+test('a short write of a session\'s own line removes the index', async t => {
+  const h = await filled(t);
+  const {noteReceipt} = await indexModule();
+  await h.inbox();
+  const write = fs.writeSync;
+  t.mock.method(fs, 'writeSync', (fd, bytes) => write(fd, bytes, 0, 10));
+  assert.equal(noteReceipt(h.receipts, path.basename(h.file('req_other_1')), MINE, null), null);
   assert.equal(fs.existsSync(h.index), false);
+});
+
+test('an index that can be neither written nor removed is reported to the sender', async t => {
+  const h = await filled(t);
+  const {noteReceipt} = await indexModule();
+  await h.inbox();
+  const full = () => { throw Object.assign(new Error('no space'), {code: 'ENOSPC'}); };
+  t.mock.method(fs, 'writeSync', full);
+  t.mock.method(fs, 'unlinkSync', full);
+  const name = path.basename(h.file('req_other_1'));
+  assert.equal(noteReceipt(h.receipts, name, MINE, null), h.index);
+});
+
+test('the index is private, also when it was restored with wider rights', async t => {
+  const h = await filled(t);
+  const {noteReceipt} = await indexModule();
+  await h.inbox();
+  fs.chmodSync(h.index, 0o644);
+  noteReceipt(h.receipts, path.basename(h.file('req_other_1')), OTHER, null);
+  assert.equal(fs.statSync(h.index).mode & 0o777, 0o600);
 });
 
 test('a request ID written again by another session reaches that session', async t => {
@@ -142,7 +201,7 @@ test('an index that cannot take a new line is removed, so it cannot keep an old 
   const h = await filled(t);
   const {noteReceipt} = await indexModule();
   await h.inbox();
-  fs.chmodSync(h.index, 0o400);
+  t.mock.method(fs, 'writeSync', () => { throw Object.assign(new Error('no space'), {code: 'ENOSPC'}); });
   noteReceipt(h.receipts, path.basename(h.file('req_other_3')), MINE, null);
   assert.equal(fs.existsSync(h.index), false);
 });
@@ -171,7 +230,7 @@ test('a receipts folder that cannot be listed is an error, not an empty inbox', 
 
 test('the service indexes the receipts it finds when it starts', async t => {
   const parent = fs.mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), 'ris-'));
-  const receipts = path.join(parent, '.local/share/dalan/receipts'), index = path.join(path.dirname(receipts), 'receipt-index');
+  const receipts = path.join(parent, '.local/share/dalan/receipts'), index = path.join(receipts, 'receipt-index');
   fs.mkdirSync(path.join(parent, '.config/dalan'), {recursive: true, mode: 0o700});
   fs.writeFileSync(path.join(parent, '.config/dalan/operator.key'), 'fixture-operator-key\n', {mode: 0o600});
   const env = {PATH: process.env.PATH, HOME: parent, DALAN_HOME: parent, DALAN_PORT: '0', DALAN_BIND_HOST: '127.0.0.1',
