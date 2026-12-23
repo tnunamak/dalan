@@ -39,7 +39,7 @@ export function admissionRefusalEvidence(route,status,value,method='POST') {
   return {};
 }
 
-export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType, acceptedRecoveryReplay } = {}) {
+export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType, acceptedRecoveryReplay, headers: more } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
@@ -64,7 +64,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
       reject(normalized);
     };
     const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}),
-      ...(acceptedRecoveryReplay ? { 'x-dalan-accepted-recovery-replay': acceptedRecoveryReplay } : {}) };
+      ...(acceptedRecoveryReplay ? { 'x-dalan-accepted-recovery-replay': acceptedRecoveryReplay } : {}), ...more };
     // A response intrinsically over the cap will be over it on every retry, so it is a
     // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
     // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
