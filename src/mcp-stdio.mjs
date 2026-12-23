@@ -1601,7 +1601,7 @@ async function* inputFrames(input, limit) {
 export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile, env = process.env } = {}) {
   const answer = shortListOn(env) ? shortListHandler(handleFrame) : handleFrame;
   const warning = toolsSettingWarning(env);
-  if (warning) process.stderr.write(warning + '\n');
+  if (warning) process.stderr.write(safeDiagnostic(warning) + '\n');
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }
