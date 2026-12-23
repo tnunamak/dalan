@@ -487,7 +487,7 @@ test('beside `dalan try --local`, one answer signs the runner in and the trial\'
   await both.says(/Your worker finished req_.*Report:\nThe trial job is done\./);
   // The trial prints the whole line for the second terminal, with its own home.
   assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- opencode run --standalone --auto$/m);
-  assert.doesNotMatch(both.runOut(), /type the first/);
+  assert.doesNotMatch(both.runOut(), /type the first|connect approve/, 'one thing to do, not two');
   assert.equal(both.out().match(/Approve this connection/g).length, 1);
 });
 
@@ -495,6 +495,7 @@ test('beside `dalan try --local`, an answer of n leaves the runner with no acces
   const both = await trial(t, { DALAN_TEST_WORKER_RUN_SIGN_IN_MS: '20000' });
   await both.says(/Approve this connection for worker "local"\?/);
   both.child.stdin.write('n\n');
+  await both.runSays(/No answer yet\..*\n {2}DALAN_HOME=.* connect approve /);
   assert.equal(await both.exited, 1);
   assert.match(both.runErr(), /^dalan: Nobody approved the sign-in in time, so this program has no access to your jobs\..*\n$/);
   assert.equal(fs.existsSync(both.signIn), false);

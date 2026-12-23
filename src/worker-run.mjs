@@ -31,7 +31,7 @@ export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet] -- 
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
 const PATCH_CHARS = 262_144; // the most apply_patch takes at once
 const OUTPUT_BYTES = 32 * 1024;
-const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, restMs: 60_000 };
+const TIMING = { pollMs: 10_000, tickMs: 5_000, beatMs: 20_000, retryMs: 5_000, graceMs: 10_000, stopMs: 5_000, fastMs: 30_000, restMs: 60_000, hintMs: 30_000 };
 const run = promisify(execFile);
 
 export function parseRunArgs(argv) {
@@ -79,6 +79,7 @@ export function commandEnv(env, secrets = []) {
 // A fault of this job that the sender can read: a blocked report's code, and why.
 const fault = (code, message) => Object.assign(new Error(message), { blocked: code });
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
+const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\s+\S*$/, '')}…`;
 
 // Makes `work` with the job's exact commit, fetched with your own git sign-in. Files that Dalan withholds are left out
 // of every commit the folder gets, so their content is not in it in any form. Returns the commit the changes are
@@ -168,7 +169,7 @@ export async function runWorker(options, deps = {}) {
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
   const quick = Number(readFixtureEnv('DALAN_TEST_WORKER_RUN_MS', env)) || 0;
-  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, restMs: quick, fastMs: quick * 30 } : {}), ...deps.timing };
+  const timing = { ...TIMING, ...(quick ? { pollMs: quick, tickMs: quick, beatMs: quick * 2, retryMs: quick, restMs: quick, fastMs: quick * 30, hintMs: quick * 100 } : {}), ...deps.timing };
   // The command's own output goes to the terminal as it comes; a line of the runner's starts on a new line.
   let midLine = false;
   const pass = (stream, chunk) => { if (!quiet) { stream.write(chunk); midLine = chunk.at(-1) !== 10; } };
@@ -264,6 +265,7 @@ export async function runWorker(options, deps = {}) {
     finally { await connect(['stop']); }
   };
   const signInThrough = async open => {
+    let hint;
     const waitMs = Number(readFixtureEnv('DALAN_TEST_WORKER_RUN_SIGN_IN_MS', env)) || (open ? Date.parse(open.expires_at) - Date.now() : undefined);
     const pairing = await beginPairing(address, { clientName: 'Dalan worker runner', signal: stop, ...(waitMs ? { timeoutMs: waitMs } : {}) });
     const request = (await pendingSignIns()).pending.find(item => item.code === pairing.code);
@@ -280,17 +282,19 @@ export async function runWorker(options, deps = {}) {
     if (!open) await connect(approve, { ...humanSeam, show: () => say([...covers, `  Check number (digest): ${request?.plan_digest_short}\n`].join('\n')) });
     else {
       const line = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan ${['connect', ...approve].map(shellWord).join(' ')}`;
-      say([...covers, '',
-        ...(fs.existsSync(path.join(home, '.dalan-trial')) ? ['Answer y in the terminal where "dalan try" runs. If it does not ask there, approve in another terminal:']
-          : ['A sign-in window for this worker is open already. Approve this program in another terminal:']),
-        `  ${line}`, `Waiting until ${clock(Date.now() + waitMs)}.`].join('\n'));
+      const until = `Waiting until ${clock(Date.now() + waitMs)}.`;
+      if (!fs.existsSync(path.join(home, '.dalan-trial'))) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
+      else {
+        say([...covers, '', 'Answer y in the terminal where "dalan try" runs.', until].join('\n'));
+        hint = setTimeout(() => say(`No answer yet. If "dalan try" does not ask, approve in another terminal:\n  ${line}`), timing.hintMs);
+      }
     }
     let tokens;
     try { tokens = await pairing.tokens(); }
     catch (error) {
       if (stop.aborted) throw error;
       throw new Error(`Nobody approved the sign-in in time, so this program has no access to your jobs. Run the same line again to sign in. (${error.message})`);
-    }
+    } finally { clearTimeout(hint); }
     keep(tokens, { client_id: pairing.clientId, token_endpoint: pairing.tokenEndpoint, resource: pairing.resource });
   };
 
@@ -373,7 +377,7 @@ export async function runWorker(options, deps = {}) {
   // One job from the claim to the hand-back.
   const work = async job => {
     const { assignment } = job, input = repositoryOf(assignment), started = Date.now();
-    report(`${terminalSafeLine(firstLine(assignment.brief)).slice(0, 60)}${input ? ` (${input.github_repo})` : ''}  started`);
+    report(`${short(terminalSafeLine(firstLine(assignment.brief)))}${input ? ` (${input.github_repo})` : ''}  started`);
     const text = jobText(assignment, job.owner_notes), bytes = Buffer.byteLength(text), limit = deps.argumentBytes ?? ARGUMENT_BYTES;
     if (bytes > limit) {
       const why = `I can't: the job's text is ${bytes} bytes and a program takes at most ${limit} in one argument`;

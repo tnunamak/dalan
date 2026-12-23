@@ -594,24 +594,28 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     } else {
       const jobId = await submit();
       say('');
-      say('Connect your worker as an HTTP MCP server with OAuth:');
+      // The short way first: a new user starts at the top.
+      say(`Job ${jobId} is queued for your worker. Let Dalan start your agent for each job. Run this in a second terminal:`);
+      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- opencode run --standalone --auto`));
+      say('The part after -- can be another agent\'s command. OpenCode 1.x does not know --standalone: leave it out there.');
+      say('');
+      say('Or connect your worker yourself, as an HTTP MCP server with OAuth:');
       say(`  MCP URL file: ${urlFile}`);
       say(`  MCP URL (secret hidden): ${shownMcpUrl}`);
       say('  Keep the URL private.');
       say(`  How to connect Claude Code, Codex or another client: ${docsUrl('README.md', 'connect-your-own-worker')}`);
       say(`  Callbacks: ${[...DEFAULT_CALLBACKS, ...options.callbacks].join(', ')}. To add one, restart with:`);
       say(commandLine(`${cli} try --home ${shellHome}${options.callbacks.map(pattern => ` --callback ${shellQuote(pattern)}`).join('')} --callback PATTERN`));
-      say(`Job ${jobId} is queued for your worker. When it is connected, send it:`);
+      say('When it is connected, send it:');
       say(`  "${workerPrompt(jobId)}"`);
-      say('Or let Dalan start your agent for each job. Run this in a second terminal:');
-      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- opencode run --standalone --auto`));
-      say('The part after -- can be another agent\'s command.');
       say('Waiting for your worker. Ctrl-C stops the bridge.');
 
       const seen = new Set();
       let approved = false, reminded = 0, retryNow = false;
       let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
-      const remind = () => {
+      const remind = current => {
+        // A job that was taken and is queued again was given back: the worker's own terminal knows why.
+        if (current.timing?.attempts?.length) return say(`\nStill waiting: a worker took ${jobId} and gave it back. If you use "dalan worker run", its terminal says why.`);
         say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ' It was approved but has not claimed the job yet. If you have not sent it the prompt above, send it now; if its sign-in failed, a new attempt appears here for approval.' : ''} Check from another terminal:`);
         for (const words of [['connect', 'pending'], ['connect', 'start', '--worker', WORKER], ['status']]) say(commandLine(ownCommand(...words)));
       };
@@ -675,7 +679,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace'))}`);
           }
           if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
-            remind();
+            remind(current);
             reminded++;
             remindAt = clock.now() + DIAGNOSE_EVERY_MS;
           }
