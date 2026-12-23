@@ -45,7 +45,7 @@ export function servicePlist({ unit, node, home, port, enableWorkspace = false, 
   assertSafe({ home, node, current });
   const { service } = launchdLabels(unit);
   const env = { HOME: home, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_GOZAR_SERVICE: gozarService ? '1' : '0', DALAN_CATALOG_PROFILE: 'stable',
-    DALAN_ENABLE_WORKSPACE: enableWorkspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: enableT3 ? '1' : '0', DALAN_PORT: String(port), ...(local ? { DALAN_LOOPBACK: '1' } : {}), PATH: agentPath(node) };
+    DALAN_ENABLE_WORKSPACE: enableWorkspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: enableT3 ? '1' : '0', DALAN_PORT: String(port), ...(local ? { DALAN_LOOPBACK: '1' } : {}), DALAN_TRIAL_WORKER: '', PATH: agentPath(node) };
   const start = `${node} ${current}/bin/dalan.mjs service recover --home ${home} --quiet; case $? in 0) exec ${node} ${current}/src/server.mjs;; ${RECOVERY_HELD_EXIT}) exit 0;; *) exit 1;; esac`;
   return plist(service, dict([
     ['Label', str(service)],

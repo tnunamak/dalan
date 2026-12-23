@@ -21,7 +21,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
-import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,patchLeftOutNote,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
@@ -9084,8 +9084,11 @@ export class Store {
       // A changed display summary replays; the first accepted summary stays. A report stored
       // before its attachment set was kept compares its stored outcome and exact result only.
       const replay=readPrivateFinishReplay(this.db,id,old.receipt_id), attachmentSet=canonicalFinishAttachments(replayArtifactIds);
-      const stored=replay===undefined?finishReplayIdentity({outcome:old.outcome,summary:old.summary,result:old.result,attachmentSet}):
-        replay?.version===1?finishReplayIdentity({outcome:replay.outcome??old.outcome,summary:old.summary,result:old.result,attachmentSet:replay.attachment_set}):null;
+      // The result that the worker sent, without the line that Dalan added to it.
+      const added=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.patch_left_out_note:null;
+      const sent=added&&old.result.endsWith(`\n\n${added}`)?old.result.slice(0,-added.length-2):old.result;
+      const stored=replay===undefined?finishReplayIdentity({outcome:old.outcome,summary:old.summary,result:sent,attachmentSet}):
+        replay?.version===1?finishReplayIdentity({outcome:replay.outcome??old.outcome,summary:old.summary,result:sent,attachmentSet:replay.attachment_set}):null;
       const submitted=finishReplayIdentity({outcome:replay===undefined?outcome:submittedOutcome,summary:replay===undefined?summary:submittedSummary,result,attachmentSet});
       if(submitted===null||stored!==submitted||old.failure_type!==label) {
         if(invalidOutcome)throw invalidFinishOutcome();
@@ -9176,6 +9179,10 @@ export class Store {
         if(JSON.stringify(this.finishAttachmentAuthority(id,claimId))!==original) throw finishAttachmentUnavailable();
       }
     }
+    // A changed file that the sealed patch leaves out is named where the sender reads the result.
+    // A protocol job's result is typed JSON and stays as sent; its evidence names the files.
+    const leftOut=this.isProtocolJob(id)?null:patchLeftOutNote(evidence);
+    if(leftOut) { result=`${result}\n\n${leftOut}`; evidence={...evidence,patch_left_out_note:leftOut}; }
     // Completion here files the already-tested bytes; it is not adoption,
     // independent verification, or acceptance. Failed worker reports stay failed.
     const replay=evidence?.checked_patch_reapplication;

@@ -5,11 +5,12 @@ import { artifactReadyEvent } from './continuing-events.mjs';
 import {attemptFloor,attemptWork} from './same-job-attempts.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
-import {gitEnv} from './git-env.mjs';
+import {binaryAttribute,gitEnv,unreadableParts} from './git-env.mjs';
 import { CREDENTIAL_ISOLATION_UNAVAILABLE } from './host-credential-isolation.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {isUtf8} from 'node:buffer';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy, withCheckOutcome, checkRunOutcome } from './lifecycle.mjs';
@@ -19,7 +20,7 @@ import { workspaceDiskFloor } from './disk-floor.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
-import { artifactSecretRuleEpoch, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
+import { artifactSecretRule, artifactSecretRuleEpoch, hasSecretContent, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
 import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, classifyNpmDependencies, preparedNodeStore } from './prepared-node-modules.mjs';
@@ -438,6 +439,8 @@ function hunkCountError(file,hunk,lines,index) {
   const right=hunk[0].replace(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/,(_,a,b)=>`@@ -${a},${old} +${b},${added} @@`);
   return coded('patch_hunk_count',`${file}: the hunk ${hunk[0]} has more lines than its header says, and git would leave them out without a message, from ${JSON.stringify(lines[index].slice(0,80))} on. Nothing was applied. Send the patch again with the header ${right}`);
 }
+// Git ends a ---/+++ line with a tab when the name has a space in it.
+const namesPath=(line,expected)=>line===expected||expected.indexOf(' ',4)>0&&line===`${expected}\t`;
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0,counted=null;
   const lines=patch.split('\n');
@@ -467,8 +470,8 @@ function patchPaths(patch) {
     if(hunk) {counted=hunk;inHeader=false;hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
     else if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
-    if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&line!==`--- a/${current}`)throw new Error('patch header path mismatch');oldHeader=true;}
-    if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&line!==`+++ b/${current}`)throw new Error('patch header path mismatch');newHeader=true;}
+    if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&!namesPath(line,`--- a/${current}`))throw new Error('patch header path mismatch');oldHeader=true;}
+    if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&!namesPath(line,`+++ b/${current}`))throw new Error('patch header path mismatch');newHeader=true;}
     if(/^(new file mode|old mode|new mode) (120000|160000)/.test(line)||/^(rename|copy) (from|to) /.test(line)) throw new Error('symlink, submodule or rename denied');
   }
   if(current&&oldHeader!==newHeader) throw new Error('incomplete patch headers');
@@ -845,6 +848,56 @@ function gitPathRead(text) {
     else bytes.push(named[next]??next.charCodeAt(0));
   }
   return Buffer.from(bytes).toString('utf8');
+}
+// A patch is kept and sent as text, which would change a file that is not UTF-8. Git writes a file as a binary patch when
+// told that it is binary. The repository's own attributes outrank all others but the ones in its git folder, so the lines
+// are written there, after a mark, and taken out again. The mirror is Dalan's, and nothing else writes that file.
+const BINARY_MARK='# dalan: only while one diff is made';
+function ownAttributes(file) {
+  let text;
+  try { text=fs.readFileSync(file,'utf8'); } catch(error) { if(error.code==='ENOENT') return {text:null,marked:false}; throw error; }
+  const at=text.indexOf(BINARY_MARK);
+  return at<0?{text,marked:false}:{text:text.slice(0,at)||null,marked:true};
+}
+function writeAttributes(file,text) { if(text===null) fs.rmSync(file,{force:true}); else fs.writeFileSync(file,text); }
+// Lines that a stop in the middle of a diff left behind are taken out before the next one.
+function clearBinaryMarks(dir) {
+  const common=savedWorkspaceMirror(dir,path.basename(dir));
+  if(!common) return;
+  const file=path.join(common,'info','attributes'),{text,marked}=ownAttributes(file);
+  if(marked) writeAttributes(file,text);
+}
+function asBinary(dir,files,run) {
+  const file=path.join(path.resolve(dir,git(['-C',dir,'rev-parse','--git-common-dir']).trim()),'info','attributes');
+  const {text}=ownAttributes(file);
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  fs.writeFileSync(file,`${text??''}${text&&!text.endsWith('\n')?'\n':''}${BINARY_MARK}\n${files.map(binaryAttribute).join('')}`);
+  try { return run(); } finally { writeAttributes(file,text); }
+}
+// Every reader of a patch looks for secrets in its text, and a binary patch hides them. So a file is looked at before it
+// is written that way. Latin-1 reads each byte as one sign, which is enough to find one. A part that the download guard
+// refuses stays text, as a UTF-8 one does: nobody gets it. Any other match leaves the file out, because a part that is
+// handed out as text would arrive with other bytes.
+const refusedOnDownload=bytes=>Boolean(artifactSecretRule(Buffer.from(bytes.toString('latin1'))));
+const holdsSecret=bytes=>refusedOnDownload(bytes)||hasSecretContent(bytes.toString('latin1'));
+// The files as they are in the commit, read with one call for the list and one for the contents, which are asked for by
+// their ids, so that no name can be misread. A name that the commit does not have is not in the answer.
+function contentsAt(dir,base,files) {
+  const wanted=new Set(files),ids=[],names=[];
+  for(const line of splitNames(git(['-C',dir,'ls-tree','-r','-z',base],{encoding:'buffer'}))) {
+    const tab=line.indexOf('\t'),name=line.slice(tab+1),[,type,id]=line.slice(0,tab).split(' ');
+    if(type==='blob'&&wanted.has(name)) { names.push(name); ids.push(id); }
+  }
+  const r=spawnSync('git',['-C',dir,'cat-file','--batch'],{input:ids.map(id=>`${id}\n`).join(''),timeout:30000,maxBuffer:256*1024*1024,env:gitEnv()});
+  if(r.error||r.status!==0) throw new Error('cannot read the files of the base commit');
+  const found=new Map();
+  let at=0;
+  for(const name of names) {
+    const end=r.stdout.indexOf(10,at),size=Number(r.stdout.subarray(at,end).toString('utf8').split(' ')[2]);
+    found.set(name,r.stdout.subarray(end+1,end+1+size));
+    at=end+1+size+1;
+  }
+  return found;
 }
 // The paths one diff section names: its ---/+++ lines, and its header when both sides spell the same path.
 function sectionPaths(lines) {
@@ -1457,14 +1510,43 @@ export class Workspace {
       for(const file of only) {try{if(fs.lstatSync(path.join(dir,file)).isSymbolicLink()) outside.push(file);}catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR') throw error;}}
       if(outside.length) throw Object.assign(new Error(`output_paths_violation: the workspace changed files outside output_paths (${[...only].join(', ')}): ${[...new Set(outside)].sort().slice(0,10).join(', ')}. A read-only job may change only its declared output files, as regular files; remove the others.`),{outputViolation:true});
     }
+    clearBinaryMarks(dir);
     base=this.deltaBase(dir,base);
-    // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
-    let patch=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--binary',base,'--']);
     const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'})));
+    const omissions=[],omit=(file,size,reason)=>{omissions.push({path:file,size,reason});changed.add(file);};
+    // Names are written as they are, so apply_patch and a publisher can read them; one that is not UTF-8 stays in git's octal form.
+    const names=[...changed].some(file=>RAW_NAME.test(file))?[]:['-c','core.quotePath=false'];
+    // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
+    const tracked=(only=[])=>git(['-C',dir,...names,'diff','--no-ext-diff','--no-textconv','--binary',base,'--',...only],{encoding:'buffer'});
+    let bytes=tracked();
+    if(!isUtf8(bytes)) {
+      const listed=[...changed];
+      // One diff answers for all files; only when its parts cannot be told apart is each file asked for.
+      const parts=unreadableParts(bytes,listed)??new Map(listed.filter(file=>!RAW_NAME.test(file))
+        .map(file=>[file,tracked([`:(literal)${file}`])]).filter(([,part])=>!isUtf8(part)));
+      const unreadable=[...parts.keys()].filter(file=>!RAW_NAME.test(file));
+      const before=contentsAt(dir,base,unreadable),binary=new Set(),left=new Set();
+      const now=file=>{const at=path.join(dir,file),entry=fs.lstatSync(at,{throwIfNoEntry:false});return entry?.isFile()?fs.readFileSync(at):Buffer.alloc(0);};
+      for(const file of unreadable) {
+        if(refusedOnDownload(parts.get(file))) continue;
+        // A secret anywhere else in the file would travel inside a binary patch.
+        if([parts.get(file),before.get(file)??Buffer.alloc(0),now(file)].some(holdsSecret)) { left.add(file); omit(file,null,'secret_in_file'); }
+        else binary.add(file);
+      }
+      const rest=()=>tracked([...left].map(file=>`:(exclude,literal)${file}`));
+      if(!binary.size) bytes=rest();
+      else asBinary(dir,[...binary],()=>{
+        bytes=rest();
+        const still=[...(unreadableParts(bytes,listed.filter(file=>!left.has(file)))?.keys()??[])].filter(file=>binary.has(file));
+        if(!still.length) return;
+        for(const file of still) { left.add(file); omit(file,null,'non_utf8_content'); }
+        bytes=rest();
+      });
+    }
+    let patch=bytes.toString('utf8');
     const others=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
     if(others.status!==0) throw new Error('cannot enumerate untracked files');
     const files=splitNames(others.stdout).filter(file=>!isGenerated(file));
-    const omissions=[],omit=(file,size,reason)=>{omissions.push({path:file,size,reason});changed.add(file);};
     for(const file of files.slice(UNTRACKED_FILE_COUNT)) omit(file,null,'too_many_untracked_files');
     for(const file of files.slice(0,UNTRACKED_FILE_COUNT)) {
       // A check runs inside this workspace and may leave or briefly create entries the worker never addresses by path: lock files
@@ -1482,10 +1564,17 @@ export class Workspace {
       if(!entry.isFile()) {omit(file,entry.size,'not_regular_file');continue;}
       if(entry.size>UNTRACKED_FILE_CAP) {omit(file,entry.size,'too_large');continue;}
       try{fs.accessSync(source,fs.constants.R_OK);}catch{omit(file,entry.size,'unreadable');continue;}
-      const result=spawnSync('git',['diff','--no-index','--no-ext-diff','--no-textconv','--binary','--','/dev/null',file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,env:gitEnv()});
+      const added=(config=[])=>spawnSync('git',['-c','core.quotePath=false',...config,'diff','--no-index','--no-ext-diff','--no-textconv','--binary','--','/dev/null',file],{cwd:dir,timeout:10000,maxBuffer:12*1024*1024,env:gitEnv()});
+      let result=added();
+      // A new file is all of its part.
+      if(result.status===1&&!result.error&&!isUtf8(result.stdout)&&!refusedOnDownload(result.stdout)) {
+        if(holdsSecret(result.stdout)) {omit(file,entry.size,'secret_in_file');continue;}
+        result=asBinary(dir,[file],added);
+        if(result.status===1&&!result.error&&!isUtf8(result.stdout)) {omit(file,entry.size,'non_utf8_content');continue;}
+      }
       if(result.error||result.status!==1) {if(!fs.existsSync(source)) continue;omit(file,entry.size,result.error?.code==='ENOBUFS'?'too_large':'diff_failed');continue;}
-      if(Buffer.byteLength(patch)+Buffer.byteLength(result.stdout)>DIFF_TOTAL_CAP) {omit(file,entry.size,'diff_total_cap');continue;}
-      patch+=result.stdout;changed.add(file);
+      if(Buffer.byteLength(patch)+result.stdout.length>DIFF_TOTAL_CAP) {omit(file,entry.size,'diff_total_cap');continue;}
+      patch+=result.stdout.toString('utf8');changed.add(file);
     }
     // Defense in depth for implementation jobs: apply_patch and the post-check restore keep the diff inside scope_paths and output_paths,
     // and this refuses a diff that still carries anything else. `changed` holds tracked changes (a tracked file under node_modules or target
@@ -2866,8 +2955,9 @@ export class Workspace {
     const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^(?:diff_sha256=[a-f0-9]{64};)?(?:check_id=[^;]*;)?/,'')).slice(0,200),at}));
     // A read-only job's excluded files stay out of the diff it is shown, as read_file keeps them out of reach.
     const shown=a.assignment.execution_scope==='implementation'?{text:diff.patch,withheld:false}:withoutExcludedSections(diff.patch,a.assignment.scope_excluded,diff.omissions,diff.paths);
-    let display=redactSecrets(shown.text).text;
-    if(/^GIT binary patch$/m.test(shown.text)) display='[binary diff withheld; owner patch required]';
+    // Only the binary parts are hidden; the rest of the change can be read.
+    const readable=shown.text.split(/^(?=diff --git )/m).map(part=>part.replace(/^GIT binary patch\n[\s\S]*$/m,'[binary diff withheld; owner patch required]\n')).join('');
+    let display=redactSecrets(readable).text;
     if(shown.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
     if(diff.patch) {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context

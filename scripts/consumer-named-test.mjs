@@ -48,6 +48,7 @@ async function standIn(home) {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/submit' || req.url === '/submit-preview') {
         const sent = JSON.parse(body); seen.push({ url: req.url, sent });
+        if (sent.assignment.brief === 'lose the reply') return req.socket.destroy();
         if (sent.assignment.brief === 'decline me') { res.statusCode = 409; return res.end(JSON.stringify({ error: 'fixture declines', code: 'fixture_declined' })); }
         return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
       }
@@ -253,6 +254,10 @@ test('the working tree is said to be carried only by a job that was taken', asyn
     const declined = await send('decline me');
     assert.equal(declined.ok, false);
     assert.doesNotMatch(declined.text, /carries your changes/);
+    // With no answer the job may be there, so the files are named as possibly sent.
+    const lost = await send('lose the reply');
+    assert.equal(lost.ok, false);
+    assert.match(lost.text, /the job MAY carry your changes to a\.js/);
   } finally { await b.close(); }
 });
 
@@ -329,6 +334,30 @@ test('a worker that may take the repository but whose relationship ended is name
     assert.match(said, /relationship .* has ended: alpha/);
     assert.match(said, /dalan connect start --worker NAME/);
     assert.doesNotMatch(said, /worker allow|No worker is allowed/);
+  } finally { await bridge.stop(); }
+});
+
+test('a worker that is not allowed and whose relationship ended is told both, and a named one to pair again', async () => {
+  const bridge = await bridgeUp('ended-named', store => {
+    store.db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,ended_at) VALUES('rel_ended','["requester"]','alpha','outbound_only','unknown','none',?,?)`).run(store.stamp(), store.stamp());
+    const dir = path.join(fresh('ended-named'), '.config/dalan');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'workers.json'), JSON.stringify({ workers: Object.fromEntries([['alpha', ['you/shop']], ['beta', []]].map(([name, repos]) => [name, { repos, connections: [{ issuer: 'https://issuer.example', subject: name, client_id: name }] }])), default_execution: 'none' }), { mode: 0o600 });
+  });
+  try {
+    const said = async (repoName, scope, extra = {}) => {
+      const id = `req_${randomUUID()}`, HANDLE = `sg_${'d'.repeat(30)}`;
+      const reply = await bridge.call('/submit', 'POST', submitBody({ ...job(id), execution_scope: scope, inputs: [{ github_repo: repoName, base_sha: 'c'.repeat(40) }] },
+        { subagent_id: HANDLE, consumer: `subagent:${HANDLE}`, continuing_worker_selection: true, command_key: id, ...extra }), { 'x-owner-capability': 'owner-x' });
+      return requesterErrorFields(Object.assign(new Error(reply.body.error), { kind: 'http', http_status: reply.status, ...reply.body, request_certainty: 'declined' }), { mutationSent: true, action: 'submit' });
+    };
+    const unnamed = await said('you/elsewhere', 'implementation');
+    assert.match(unnamed.error, /No worker is allowed for you\/elsewhere.*relationship has also ended for: alpha\./);
+    const named = await said('you/shop', 'read-only', { worker: 'alpha' });
+    assert.equal(named.error, 'The relationship with worker "alpha" has ended: pair it again.', JSON.stringify(named));
+    assert.match(JSON.stringify(named), /dalan connect start --worker alpha/);
+    const both = await said('you/elsewhere', 'read-only', { worker: 'alpha' });
+    assert.match(both.error, /has ended, and it is not allowed for you\/elsewhere/, JSON.stringify(both));
   } finally { await bridge.stop(); }
 });
 

@@ -30,7 +30,7 @@ No callback list needs editing. On the bridge host, open the pairing window **be
 dalan connect start --worker NAME
 ```
 
-When Claude registers, compare the redirect in the pending attempt with the value above. A curated Claude name and icon appear only when the redirect's exact origin is `https://claude.ai`; a lookalike host, another port or plain HTTP shows only the generic label. The label is a convenience and never replaces the code match.
+When Claude registers, compare the redirect in the pending attempt (`dalan connect pending --verbose`) with the value above. A curated Claude name and icon appear only when the redirect's exact origin is `https://claude.ai`; a lookalike host, another port or plain HTTP shows only the generic label. The label is a convenience and never replaces the code match.
 
 The current custom-connector UI distinguishes automatic registration, a published Client ID Metadata Document (CIMD), and a supplied OAuth client. Choose **Register automatically** for this Dynamic Client Registration (DCR) recipe, not the published-identity default simply because it is recommended in the UI. [Connector setup](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
 
@@ -47,7 +47,7 @@ If the screen differs, record the current labels and the role and access outcome
 In the browser flow you initiated, wait for the bridge's pairing code. On the owner host:
 
 ```sh
-dalan connect pending
+dalan connect pending --verbose
 ```
 
 Compare the browser and local codes exactly. Check the requested worker, full callback, resource, scopes and client ID. The client name and `claude.ai` hostname alone cannot identify the initiating account. Approve only the matching code within the 10-minute pairing window:

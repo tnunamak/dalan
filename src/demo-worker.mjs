@@ -17,8 +17,18 @@ const json = async (url, label, signal) => {
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+const tokenRequest = async (endpoint, fields, signal) => {
+  const res = await get(endpoint, { signal, method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(fields) });
+  if (res.status !== 200) throw Object.assign(new Error(`token request refused (HTTP ${res.status})`), { status: res.status });
+  return parseJsonBody(await res.text(), 'token response');
+};
+
+// A fresh access token for an approved client. The reply holds the next refresh token; keep that one.
+export const refreshTokens = ({ tokenEndpoint, clientId, refreshToken, resource }, { signal } = {}) =>
+  tokenRequest(tokenEndpoint, { client_id: clientId, grant_type: 'refresh_token', refresh_token: refreshToken, resource }, signal);
+
 // Start OAuth against the MCP URL. Resolves with the pairing code the owner must approve and a `complete()` that
-// waits for that approval and returns an access token.
+// waits for that approval and returns an access token; `tokens()` waits the same way and returns the whole answer.
 // `signal` aborts every request and the wait for approval.
 export async function beginPairing(mcpUrl, { redirect = DEMO_REDIRECT, clientName = 'dalan demo worker', timeoutMs = 600_000, signal } = {}) {
   const resource = new URL(mcpUrl);
@@ -63,7 +73,7 @@ export async function beginPairing(mcpUrl, { redirect = DEMO_REDIRECT, clientNam
   const code = (await (await send(here(interaction))).text()).match(/class="code">([A-Z0-9-]+)</)?.[1];
   if (!code) throw new Error('the bridge showed no pairing code');
 
-  async function complete() {
+  async function tokens() {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const done = await send(here(interaction));
@@ -71,52 +81,50 @@ export async function beginPairing(mcpUrl, { redirect = DEMO_REDIRECT, clientNam
         const resume = await send(here(done.headers.get('location')));
         const callback = new URL(resume.headers.get('location') ?? '', issuer.origin);
         if (callback.searchParams.get('state') !== state || !callback.searchParams.get('code')) throw new Error('pairing ended without an authorization code');
-        const token = await get(meta.token_endpoint, {
-          signal, method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ client_id: clientId, grant_type: 'authorization_code', code: callback.searchParams.get('code'), redirect_uri: redirect, code_verifier: verifier, resource: resource.href }),
-        });
-        if (token.status !== 200) throw new Error(`token request refused (HTTP ${token.status})`);
-        return parseJsonBody(await token.text(), 'token response').access_token;
+        return tokenRequest(meta.token_endpoint, { client_id: clientId, grant_type: 'authorization_code', code: callback.searchParams.get('code'), redirect_uri: redirect, code_verifier: verifier, resource: resource.href }, signal);
       }
       if (Date.now() > deadline) throw new Error('pairing was not approved in time');
       signal?.throwIfAborted();
       await sleep(500);
     }
   }
-  return { code, complete };
+  const complete = async () => (await tokens()).access_token;
+  return { code, complete, tokens, clientId, tokenEndpoint: meta.token_endpoint, resource: resource.href };
 }
 
 const MCP_PROTOCOL = '2025-11-25';
 
 // An MCP session as a real client opens one: `initialize`, then `notifications/initialized`, then tool calls that carry
-// the negotiated protocol version (and the session id, if the server issues one).
-export async function openSession(mcpUrl, token, { signal } = {}) {
+// the negotiated protocol version (and the session id, if the server issues one). `token` is the access token, or a
+// function that returns the current one. A tool's own "no" is an error with `refused`; an HTTP error has `status`; an
+// error with neither got no usable answer.
+export async function openSession(mcpUrl, token, { signal, timeoutMs, clientInfo = { name: 'dalan-demo', version: '1' } } = {}) {
   let nextId = 0;
   let sessionHeaders = {};
   const post = async (message, { expect = 200 } = {}) => {
     const res = await get(mcpUrl, {
-      signal, method: 'POST', body: JSON.stringify(message),
-      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}`, ...sessionHeaders },
+      signal: signal ?? (timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined), method: 'POST', body: JSON.stringify(message),
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${typeof token === 'function' ? await token() : token}`, ...sessionHeaders },
     });
     const text = await res.text();
-    if (res.status !== expect) throw new Error(`${message.method} returned HTTP ${res.status}: ${safeDiagnostic(text, 200)}`);
+    if (res.status !== expect) throw Object.assign(new Error(`${message.method} returned HTTP ${res.status}: ${safeDiagnostic(text, 200)}`), { status: res.status });
     return { res, text };
   };
   const parse = text => {
     return parseJsonBody(mcpResponseText(text) ?? 'null', 'MCP response');
   };
 
-  const init = await post({ jsonrpc: '2.0', id: ++nextId, method: 'initialize', params: { protocolVersion: MCP_PROTOCOL, capabilities: {}, clientInfo: { name: 'dalan-demo', version: '1' } } });
+  const init = await post({ jsonrpc: '2.0', id: ++nextId, method: 'initialize', params: { protocolVersion: MCP_PROTOCOL, capabilities: {}, clientInfo } });
   const negotiated = parse(init.text)?.result?.protocolVersion;
   if (typeof negotiated !== 'string') throw new Error(`initialize returned no protocol version: ${safeDiagnostic(init.text, 200)}`);
   sessionHeaders = { 'mcp-protocol-version': negotiated, ...(init.res.headers.get('mcp-session-id') ? { 'mcp-session-id': init.res.headers.get('mcp-session-id') } : {}) };
   await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, { expect: 202 });
 
   return async function call(name, args) {
-    const { text } = await post({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name, arguments: args } }).catch(error => { throw new Error(`${name} failed: ${error.message}`); });
+    const { text } = await post({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name, arguments: args } }).catch(error => { throw Object.assign(new Error(`${name} failed: ${error.message}`), { status: error.status }); });
     const result = parse(text)?.result;
     const body = result?.content?.find(c => c.type === 'text')?.text;
-    if (result?.isError || body === undefined) throw new Error(`${name} failed: ${safeDiagnostic(body ?? text, 200)}`);
+    if (result?.isError || body === undefined) throw Object.assign(new Error(`${name} failed: ${safeDiagnostic(body ?? text, 200)}`), { refused: Boolean(result) });
     return parseJsonBody(body, `${name} result`);
   };
 }

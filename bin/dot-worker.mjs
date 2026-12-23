@@ -33,7 +33,7 @@ import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_WAITING } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
-import { formatStatusScreen, formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
+import { formatStatusScreen, formatStatusSummary, ownerAttentionLine, statusVerdict, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
@@ -476,6 +476,18 @@ function ownerForge(job,headers) {
 const ordinaryVerification=row=>readJobVerificationWithRecovery(row,{grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
   readOperation:async id=>(await request('/publication/show?job='+encodeURIComponent(id),'GET',null,
     {'x-owner-capability':receipt(id).token},1500,true))?.op??null});
+// The worker of a job just sent, when it is listening now, so nobody has to tell it. The rule is the one behind how_it_starts
+// (seen polling or subscribed). That evidence outlives a worker that stopped, so it must also have called within the status
+// view's ten minutes. Any doubt, or a read that fails, is null.
+async function listeningWorker(id,submitted) {
+  if(submitted?.how_it_starts||['paused','break'].includes(submitted?.admission?.worker_state)) return null;
+  try {
+    const worker=(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})).target_worker;
+    const status=await request('/status'), view=status.by_worker?.[worker];
+    const seen=['push','poll'].includes(view?.wake_mode?.evidenced_mode)&&statusVerdict(status).workers_connected.includes(worker);
+    return seen&&!status.paused&&!view.worker_break?worker:null;
+  } catch { return null; }
+}
 async function jobVerification(job,headers,{recordForge=false}={}) {
   if(recordForge) {
     const workflow=ownerForge(job,headers);
@@ -1366,6 +1378,8 @@ async function main() {
         if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
+        // No answer came back, so the job may be there, and with it what was to be said about your files.
+        if(error.request_certainty==='unconfirmed') for(const line of shared) process.stderr.write(line.replace('carries your changes','MAY carry your changes'));
         throw error;
       }
       for(const line of shared) process.stderr.write(line);
@@ -1373,9 +1387,12 @@ async function main() {
       if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
+      // Only the human lines change, so only they ask: a worker that is listening takes the job with nothing to pass on.
+      const listening=!json&&!activeW2&&(parsedArgs.has('--wait')||briefGiven||delivery==='none')?await listeningWorker(id,result):null;
+      const handOff=listening?`${listening} is waiting for jobs and takes this job by itself.`:`Send your worker: ${workerPrompt(id)}`;
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
-      if(parsedArgs.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
+      if(parsedArgs.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\n${handOff}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
       const howItStarts=result?.how_it_starts;
       if(parsedArgs.has('--wait')&&!json&&howItStarts) process.stderr.write(`dalan: ${howItStarts}\n`);
       if(parsedArgs.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
@@ -1390,13 +1407,13 @@ async function main() {
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
-      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`send your worker the job, then run: ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
+      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\n${handOff}\n`:listening&&!earlyId?`${handOff}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`${listening?'wait for the result with:':'send your worker the job, then run:'} ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
       // A retry, or a worker seen polling or subscribed, gets no line.
       if(!json&&!activeW2&&result?.how_it_starts&&!waitOutput) endNote=`${result.how_it_starts}\n${endNote}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.
       // The receipt shows the target the job carries (M-509): the branch selected at submit, or that it has none.
-      if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
+      if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\n${handOff}`:''}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')&&!(briefGiven&&l===handOff)).join('\n'); }
       break;
     }
     case 'get': {

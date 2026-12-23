@@ -65,7 +65,8 @@ export function lintLocalAttachmentPatch(patch,{scope=['.'],policyPaths}) {
     const file=entry.includes('\t')?entry.split('\t').slice(2).join('\t'):entry;
     if(file)files.add(file);
   }
-  for(const m of text.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+)|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm))
+  // Git ends a ---/+++ line with a tab when the name has a space in it.
+  for(const m of text.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+?)\t?|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm))
     for(const file of m.slice(1).filter(Boolean))files.add(file);
   for(const file of files) {
     if(!isLiteralScopePath(file)||file.split('/').some(part=>part.toLowerCase()==='.git'))fail('attachment_patch_invalid_path');

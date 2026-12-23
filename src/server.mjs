@@ -79,6 +79,7 @@ import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
 import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
+import { approvalAccess } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -155,7 +156,7 @@ import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} fro
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
-import { logShutdownSignals } from './shutdown-signal.mjs';
+import { endWithParent, logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { checkPrivateBridgeDirectory, checkPrivateBridgeDb, readStartupCredential } from './private-startup-files.mjs';
@@ -552,7 +553,18 @@ const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionSti
   const current=store.subscriptionConnection(sub);
   return current?.builtin===true&&current.connection_id===connectionId;
 }});
-logShutdownSignals(log,{beforeExit:stopRecoveryChecks});
+// Only `dalan try` sets this. A trial's bridge ends with the process that started it, and its worker's sign-in ends when the
+// bridge starts (a killed trial may have left one) and when it stops. A variable left in somebody's environment must not do
+// that to another bridge, so it counts only in a home that `dalan try` made.
+const askedTrialWorker=builtinMode?readEnv('DALAN_TRIAL_WORKER'):undefined;
+const trialWorker=askedTrialWorker&&fs.existsSync(path.join(home,'.dalan-trial'))?askedTrialWorker:undefined;
+if(askedTrialWorker&&!trialWorker) log({kind:'trial_setting_ignored',setting:'DALAN_TRIAL_WORKER',reason:'this home is not a trial home'});
+const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return; as.ops.revoke({worker:trialWorker}); console.log(done); };
+logShutdownSignals(log,{signals:trialWorker?['SIGTERM','SIGINT','SIGHUP']:undefined,beforeExit:()=>{
+  stopRecoveryChecks();
+  if(trialWorker&&as) try { endTrialSignIn('Trial sign-in ended.'); } catch(error) { console.log(`Trial sign-in not ended: ${String(error?.message).slice(0,200)}`); }
+}});
+if(trialWorker) endWithParent();
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
 const scopedInputIdentity = row => createHash('sha256')
@@ -748,6 +760,9 @@ for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?
   const entry={kind:'repository_policy_empty',worker,queued_repo_jobs_blocked:blocked};
   log(entry);console.error(JSON.stringify(redactLogEntry(entry)));
 }
+const workerAccess=worker=>approvalAccess({worker,grants:toolRegistry.listGrants(),kindOf:name=>toolRegistry.getTool(name).handler.kind,
+  push:loadEffectiveOwnerWorkers(workersFile).workers.get(worker)?.workerSelfPush===true,
+  t3:t3ToolsEnabled&&hasCapability(workers,worker,'t3'),t3ReadTools,t3ReadToolsOff:t3ReadToolsOff(),nowMs:store.nowMs()});
 // Built-in authorization server (DALAN_AUTH_MODE=builtin): the bridge issues and checks its own opaque tokens. Without it,
 // DALAN_AUTH_MODE=oauth keeps the external-issuer path (Keycloak JWTs) exactly as it was.
 let as=null;
@@ -755,12 +770,14 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttpAllowed,loopback,workerNames:()=>[...workers.workers.keys()],
-    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
+    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
+// The old sign-in ends before a trial's Dalan listens (a saved route may already point here); a failure ends the start.
+if(trialWorker) endTrialSignIn('Trial sign-in of an earlier run ended.');
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
 const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.workers.keys()],publicUrl:as.publicUrl,log}):null;
 // The owner-issued signal identifies pickup by polling. Only the current
@@ -2648,6 +2665,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // Record the executor's own report first, so a handoff or batch offer made by this same poll sees it.
       if(a.readiness!==undefined&&executorReadiness) store.recordExecutorReadiness(worker,connectionId,a.readiness);
       const waited_ms=await waitForPending(principal,a,signal);
+      // A revoke or a replacement can land while this call waits: nothing queued since may reach the ended sign-in.
+      if(principal.builtin&&!as.store.connectionIsLive(principal.connection_id)) { principal.ended=true; throw new Error('connection inactive'); }
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const departed=!!signal?.aborted;
@@ -3355,6 +3374,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       if(res.statusCode>=200&&res.statusCode<300&&!sealing()&&!clientGone.signal.aborted)
         firstWorkerMcp.record({principal,method:rpc.method,tool:rpc.params?.name,reply:terminal,httpFinished:true,session:transportSession});
     });
+    // The sign-in ended while the call waited: the same answer as any later call with it. In the streaming form the reply has
+    // begun by then, so the waiting call gets the tool error "connection inactive", with no job; the next call gets 401.
+    if(principal.ended&&!res.headersSent) {
+      await exchange.close();
+      if(meterCall) store.finishResponseBytes(meterCall,0);
+      res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return;
+    }
     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:(bytes,sdkErrorCode)=>{
       if(!terminal&&sdkErrorCode!==undefined) {
         outcome.state.error_type='sdk_transport';
@@ -3656,11 +3682,19 @@ const adminServer=http.createServer(async(req,res)=>{
       let unavailableCandidate=false;
       // For a change that names no worker: the workers this job and repository could go to, so that no other name is offered.
       // Allowed is what the repository rule says. A relationship that ended is its own reason, never an argument to allow another.
+      const relationshipEnded=name=>Boolean(store.db.prepare('SELECT ended_at FROM relationships WHERE counterpart_ref=? ORDER BY rowid DESC LIMIT 1').get(name)?.ended_at);
+      const namedRepo=()=>payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo;
+      // A named worker whose relationship ended: said as such, together with the repository rule where that refuses it too.
+      const pinnedEnded=name=>{
+        if(!workers.workers.has(name)||!relationshipEnded(name)) return undefined;
+        try { assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); return {}; }
+        catch { return {notAllowed:namedRepo()}; }
+      };
       const unnamedChange=()=>{
         const configured=[...workers.workers.keys()], passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
         const ruled=configured.filter(passes(name=>{ assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); }));
         const allowed=ruled.filter(passes(name=>store.relationshipForSubmission(name)));
-        return {repo:payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo,configured,allowed,ended:allowed.length?[]:ruled};
+        return {repo:namedRepo(),configured,allowed,ended:allowed.length?[]:ruled,alsoEnded:ruled.length?[]:configured.filter(relationshipEnded)};
       };
       const candidate=(name,rank=false)=>{
         try{
@@ -3732,7 +3766,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
         const exceeds=[];
         const repo=payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo;
-        if(repo!==undefined&&!workers.legacy&&scopeWorker!==null&&workers.workers.has(scopeWorker)&&payload.inputs.length===1&&!repoPolicyFor(payload).allowsRepo(scopeWorker,repo)) exceeds.push('repo');
+        if(repo!==undefined&&!workers.legacy&&scopeWorker!==null&&workers.workers.has(scopeWorker)&&payload.inputs.length===1&&!repoPolicyFor(payload).allowsRepo(scopeWorker,repo)
+          // An offer to a worker whose relationship ended is not held for the repository: it is refused below with both causes.
+          &&!(continuingSelection&&relationshipEnded(scopeWorker))) exceeds.push('repo');
         if(exceeds.length) {
           const snapshot=scopePreview(payload,scopeWorker,exceeds);
           const ownerHash=createHash('sha256').update(owner).digest('hex');
@@ -3775,6 +3811,7 @@ const adminServer=http.createServer(async(req,res)=>{
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean):[],
             unavailableCandidate,
+            pinnedEnded:!routingBinding&&body.worker!==undefined?pinnedEnded(body.worker):undefined,
             unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):linkedSubmitTarget(body.worker,{follows,revises,supersedes},payload);
@@ -3791,7 +3828,7 @@ const adminServer=http.createServer(async(req,res)=>{
             pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:mode.evidenced_mode,
               message:mode.declared_mode==='manual'||mode.evidenced_mode==='manual'
                 ?`Queued for ${effectiveTarget}, which is declared manual, so nothing shows it will pick this up unattended. Start that worker, or name it explicitly if a person will run it.`
-                :`Queued for ${effectiveTarget}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`};
+                :`Queued for ${effectiveTarget}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Tell your agent: "take the next Dalan job." Or start that worker so it subscribes or pulls, or name a worker explicitly.`};
         }catch{ pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:'unknown',
               message:`Queued for ${effectiveTarget}, but pickup evidence could not be read, so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`}; }
       }

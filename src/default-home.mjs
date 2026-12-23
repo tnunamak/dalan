@@ -8,6 +8,11 @@ import { writeAtomic } from './as-files.mjs';
 export const DEFAULT_SERVICE_HOME = '.local/share/dalan-service';
 export const homePointerPath = (env = process.env) => path.join(env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(env.HOME || os.homedir(), '.config'), 'dalan', 'home');
 
+// The HOME of the Claude Code process that called us. bin/dalan.mjs swaps HOME for the bridge home and keeps the caller's in
+// DALAN_CALLER_HOME; that value counts only while HOME is the swapped one, so a stale inherited value never wins.
+export const callerHome=env=>env.DALAN_CALLER_HOME&&env.DALAN_HOME&&env.HOME&&path.resolve(env.HOME)===path.resolve(env.DALAN_HOME)?
+  env.DALAN_CALLER_HOME:env.HOME||os.homedir();
+
 // The recorded home, or null when none is recorded or the record is not a usable bridge home (absolute, a real directory with a Dalan config).
 export function readDefaultHome(env = process.env) {
   let text;

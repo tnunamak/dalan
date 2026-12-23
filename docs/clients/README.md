@@ -6,7 +6,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
 - **Dalan's local MCP tools.** Add this server to the client's MCP settings. It runs as your user on the same supported host as your Dalan bridge and uses its local admin socket, not a remote URL or token.
 
   ```json
-  { "mcpServers": { "dalan": { "command": "dalan", "args": ["mcp"] } } }
+  { "mcpServers": { "dalan": { "command": "dalan", "args": ["mcp"], "env": { "DALAN_TOOLS": "short" } } } }
   ```
 
   For Codex CLI, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, OpenCode, Windsurf and Zed, `dalan setup --client NAME` prints the right entry for that client's settings file and `--write` merges it. See [local MCP profiles](#local-mcp-profiles-what-each-client-row-says).
@@ -80,6 +80,8 @@ Ready-made setups for more clients ship in the `integrations/harnesses` folder: 
 | Note to a job, message to a worker | `dalan_note`, `dalan_tell`, `dalan_untell` | `dalan note`, `dalan tell`, `dalan untell` | [Questions and messages](../features/messaging.md) |
 | Apply or publish a patch | none yet | `dalan apply`, `dalan materialize` | [Publish a pull request](../features/publish-pr.md) |
 
+The table names the tools of the full list. With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, an agent reaches some of them through `dalan_more`, which leaves sending, cancelling and verdicts to their own tool or command.
+
 ## Windows: a Windows app with Dalan inside WSL
 
 Dalan runs inside WSL (Windows Subsystem for Linux), not natively on Windows. A client that runs on Windows itself (Claude Desktop, Cursor, VS Code) cannot start a Linux program directly. Start it through `wsl.exe`, which runs a command inside your Linux distribution.
@@ -99,7 +101,7 @@ Dalan runs inside WSL (Windows Subsystem for Linux), not natively on Windows. A 
      "mcpServers": {
        "dalan": {
          "command": "wsl.exe",
-         "args": ["-e", "/home/you/.nvm/versions/node/v24.0.0/bin/dalan", "mcp", "--client", "claude-desktop"]
+         "args": ["-e", "env", "DALAN_TOOLS=short", "/home/you/.nvm/versions/node/v24.0.0/bin/dalan", "mcp", "--client", "claude-desktop"]
        }
      }
    }
@@ -109,7 +111,7 @@ Dalan runs inside WSL (Windows Subsystem for Linux), not natively on Windows. A 
 
 `dalan setup --write` run inside WSL edits files inside WSL, not the Windows client's settings file. Paste the entry into the Windows file yourself. For Claude Desktop that file is `%APPDATA%\Claude\claude_desktop_config.json`.
 
-A bridge installed with `dalan service install` is found without extra settings. For a trial bridge, start the command with `env DALAN_HOME=/path/inside/wsl` before the `dalan` path (`"args": ["-e", "env", "DALAN_HOME=/path/inside/wsl", "/path/to/dalan", "mcp", ...]`).
+A bridge installed with `dalan service install` is found without extra settings. For a trial bridge, add `DALAN_HOME=/path/inside/wsl` after `env` (`"args": ["-e", "env", "DALAN_TOOLS=short", "DALAN_HOME=/path/inside/wsl", "/path/to/dalan", "mcp", ...]`).
 
 This follows Microsoft's documented `wsl.exe -e` behavior. Dalan's CI does not test it on Windows. The bridge stops when its WSL distribution stops; see [service setup](../service-setup.md).
 
