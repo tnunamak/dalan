@@ -94,7 +94,7 @@ const submitProperties = {
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. Only the name of a configured worker is accepted here.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
-  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Leave out. For a change to a repository Dalan then runs the change\'s tests on the owner\'s computer when that is set up. worker or none turns those tests off: worker lets only the worker run commands, so you have only its word for the result; none runs nothing. host asks for the owner\'s computer. A retry keeps the mode of the first try.' }
+  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Leave this out unless your user asked for it. For a change to a repository Dalan then runs the change\'s tests on the owner\'s computer when that is set up. worker or none turns those tests off: worker lets only the worker run commands, so you have only its word for the result; none runs nothing. host asks for the owner\'s computer. A retry keeps the mode of the first try.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
@@ -111,7 +111,7 @@ const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
-    description: 'The tool for one ordinary job: queue a bounded job for a Dalan worker (same checks as `dalan submit`). For a repository, repo and brief are enough. Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
+    description: 'The tool for one ordinary job: queue a bounded job for a Dalan worker (same checks as `dalan submit`). For a repository, repo and brief are enough for a reading job (a report, no patch); when the worker must change files, also set execution_scope to implementation. Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
     inputSchema: { type: 'object', additionalProperties: false, required: [], properties: {
       ...flatJobProperties,
       tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
@@ -598,6 +598,11 @@ const patchInstead = (asked, refusal) => {
     (why ? `: ${why}.` : ', because that is not possible for it here.') + ' dalan_publish cannot publish it later. Tell the user so.' } };
 };
 
+// A repository job that does not say read-only or implementation is read-only, and a worker then returns no patch.
+const readingJobNote = (asked, sent) => asked.execution_scope === undefined && asked.assignment?.execution_scope === undefined &&
+  sent.execution_scope === 'read-only' && sent.inputs?.some(input => input?.github_repo)
+  ? { sent_as: 'A reading job: the worker reports and returns no patch. If you wanted a change, cancel this job and send it with execution_scope "implementation".' } : {};
+
 // A client that names no session of its own is one session for as long as this program runs.
 const PROCESS_SESSION = randomUUID();
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
@@ -651,7 +656,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   }
   const { run, value, error } = sent;
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_sent: alreadySentNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_sent: alreadySentNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...(!forecast && !args.dry_run && run.code === 0 ? readingJobNote(rawArgs, assignment) : {}), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
 }

@@ -1228,6 +1228,26 @@ try {
   // A terminal that names no session keeps its old behavior: nothing says that the two sends belong together.
   assert.notEqual((await typed(null, 'Typed fixture')).request_id, (await typed(null, 'Typed fixture')).request_id);
   assert.equal(rowsOf('Typed fixture').length, 3);
+  // Only a repository and a text is a reading job, and the reply says so; a job that says what it is gets no such line.
+  const reading = { brief: 'Reading note fixture', repo: 'example/fixture', base: fixtureSha, worker: WORKER, execution: 'none' };
+  assert.match(textOf(await as(null, 'dalan_submit', reading)).sent_as, /reading job.*execution_scope "implementation"/);
+  assert.equal(textOf(await as(null, 'dalan_submit', { ...reading, brief: 'Said so fixture', execution_scope: 'read-only' })).sent_as, undefined);
+  // As an agent whose client gives no session name sends it: a placeholder for the reader, and no action.
+  const bare = async (fields, assignment) => (await as(null, 'dalan_work_offer', { ...fields, assignment: { request_id: `req_${randomUUID()}`,
+    schema_version: 2, execution_scope: 'read-only', inputs: [], brief: 'Offer fixture', expected_output: 'A plain-text answer.', ...assignment } })).structuredContent;
+  const plain = await bare({ consumer: 'current session', worker: WORKER, execution: 'none' });
+  assert.equal(plain.status, 'queued', JSON.stringify(plain));
+  const offers = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
+  try { assert.match(JSON.stringify(offers.prepare('SELECT * FROM assignments WHERE request_id=?').get(plain.request_id)), /The agent that asked takes the result in\./); }
+  finally { offers.close(); }
+  // A change that names no worker says that this is the reason, and which names there are.
+  const unnamed = await bare({}, { execution_scope: 'implementation', inputs: [{ github_repo: 'example/fixture', base_sha: fixtureSha }] });
+  assert.equal(unnamed.code, 'no_eligible_worker', JSON.stringify(unnamed));
+  assert.match(unnamed.requester_advice[0].fix, new RegExp(`Set \`worker\` \\(configured: ${WORKER}`));
+  // A repository that is not allowed yet: the same command as `dalan submit` gives.
+  const notAllowed = await bare({ worker: WORKER, execution: 'none' }, { inputs: [{ github_repo: 'example/not-allowed', base_sha: fixtureSha }] });
+  assert.equal(notAllowed.code, 'confirmation_required', JSON.stringify(notAllowed));
+  assert.match(notAllowed.requester_advice[0].fix, new RegExp(`dalan worker allow ${WORKER} example/not-allowed`));
   // dalan#512: another session of the same owner stops the job, also when a worker holds it. After that the same send is a new job.
   const { claim_id: stoppedClaim } = await claimAsNext(lostId);
   assert.notEqual((await as(otherSession, 'dalan_cancel', { request_id: lostId, reason: 'Stopped from another session.' })).isError, true);

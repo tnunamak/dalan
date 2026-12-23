@@ -14,7 +14,7 @@ const classes = {
     'context_too_large','context_not_plain_text','context_invalid_selection','context_unsupported_document','context_unsupported_file',
     'context_selection_changed','context_absolute_metadata','context_invalid_utf8','context_requires_literal_brief','context_selection_required','context_root_unavailable',
     'invalid_work_assignment','implementation_worker_required','implementation_source_required','implementation_writable_scope_required',
-    'invalid_repository_inputs','multiple_repository_inputs','invalid_repo','invalid_base','base_unresolved','request_incomplete','build_input_unpublished','working_tree_read_only','working_tree_unavailable','input_patch_too_large',
+    'invalid_repository_inputs','multiple_repository_inputs','invalid_repo','invalid_base','base_unresolved','request_incomplete','build_input_unpublished','working_tree_read_only','working_tree_unavailable','input_patch_too_large','w1_configuration_unverified',
     'invalid_publication','note_too_large','output_paths_in_review','output_paths_with_patch','output_path_taken','invalid_input_patch','symlink_in_scope','unknown_override',
     'work_offer_conflict','owner_approval_required','input_ref_required','input_unverified','immutable_input_unsupported',
     'worker_authority_revoked','confirmation_required','confirmation_stale','recipient_not_registered','settlement_capacity_full','successor_settlement_capacity_full','settlement_service_unverified','clock_unverified','settlement_version_unverified','principal_unverified',

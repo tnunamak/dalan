@@ -116,6 +116,8 @@ export function reasonsFromError(error) {
     return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
       fix:'Use named checks authorized by the repository owner verification plan, or omit the field.',
       ...(error.code==='invalid_acceptance_checks'?{acceptance_check:safeAcceptanceCheckDetail(error.acceptance_check)}:{})}];
+  if(error?.code==='w1_configuration_unverified')
+    return [{verdict:'reject',code:error.code,field:'assignment',message,fix:'ask the bridge owner to look at dalan status and restart Dalan'}];
   if(error?.code==='publication_route_unqualified')
     return [{verdict:'reject',code:error.code,field:'publication',message,fix:error.fix}];
   if(error?.code==='invalid_publication')

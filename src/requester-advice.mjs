@@ -9,16 +9,16 @@ export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, as
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
   note_too_large:['admission','The note is over its size limit.','Shorten the note and send it again.'],
-  output_paths_in_review:['admission','A review changes no files, so it takes no output_paths.','Leave out output_paths, or send the job without the review flag.'],
-  output_paths_with_patch:['admission','output_paths cannot be combined with an input patch.','Send the patch as its own job without output_paths, or push it and set head_sha.'],
-  output_path_sensitive:['admission','An output path is in a protected location.','Choose a new file in output_paths outside the protected locations.'],
-  output_path_taken:['admission','An output path already exists at the pinned revision.','Put only new files in output_paths; a file to change goes in scope_paths.'],
-  symlink_in_scope:['admission','The scope holds a symbolic link.','Name the real files in scope_paths, or exclude the link (a read-only job can use exclude_sensitive).'],
+  output_paths_in_review:['admission','A review changes no files, so it takes no output_paths.','Leave out output_paths. If your user wants new files written, ask them whether this should be a change job instead of a review.'],
+  output_paths_with_patch:['admission','output_paths cannot be combined with an input patch.','Ask your user which they want: the patch as its own job without output_paths, or their work pushed to the repository and named as head_sha.'],
+  output_path_sensitive:['admission','An output path is in a protected location.','Ask your user for another place for the new file, or ask your user whether to go without it.'],
+  output_path_taken:['admission','An output path already exists at the pinned revision.','Ask your user whether that existing file may be changed (then name it in scope_paths), or which new file name to use.'],
+  symlink_in_scope:['admission','The scope holds a symbolic link.','Ask your user whether the job may name the real files behind the link, or ask your user whether to go without it.'],
   invalid_input_patch:['admission','The input patch is incomplete.','Send a complete `git diff` as input_patch.'],
-  unknown_override:['admission','A sensitive scope override names no exception of the owner\'s submission policy.','Use an exception ID from that policy, or leave out sensitive_scope_override.'],
+  unknown_override:['admission','A sensitive scope override names no exception of the owner\'s submission policy.','Use the exception ID your user gave from that policy, or ask your user whether to go without it.'],
   context_too_large:['admission','The selected local text is too large.','Select a smaller Markdown or text file.'],
-  refused:['admission','The bridge refused the assignment as written and has no code for the reason.','No job was created. Compare each field with the tool schema, then look at `dalan status`.'],
-  invalid_named_check:['admission','A named check in the job is not written correctly.','Give each named check as the tool schema shows it, or leave the checks out.'],
+  refused:['admission','The bridge refused the assignment as written and has no code for the reason.','This send was declined. Compare each field with the tool schema, then look at `dalan status`.'],
+  invalid_named_check:['admission','A named check in the job is not written correctly.','Write each named check as the tool schema shows it. If it cannot be written that way, ask your user whether to go without it.'],
   scope_representation_limit:['admission','The repository is too large to send with its sensitive files left out.','Name the files or directories the job needs in scope_paths.'],
   invalid_submit_controls:['admission','A submit option has a value that is not accepted.','Compare execution, worker, priority_class, requirements and minutes with the tool schema.'],
   invalid_attempt_controls:['admission','assignment.attempts is not accepted.','Leave out assignment.attempts, or give only pin (a worker name) and opt_out (true or false).'],
@@ -28,18 +28,18 @@ const facts = new Map(Object.entries({
   return_mode_requires_native_tasks:['admission','That return mode needs a client with MCP Tasks.','Leave the return mode out: the result goes to your inbox.'],
   return_mode_conflict:['admission','The return mode does not agree with where the result was asked to go.','Leave the return mode out: the result goes to your inbox.'],
   worker_push_invalid:['admission','worker_push must be true or false.','Set worker_push to true or false, or leave it out.'],
-  worker_push_not_requester:['admission','Only the sender of this job may ask for worker push.','Leave out worker_push.'],
-  worker_push_not_owner:['admission','Only the owner may ask for worker push on this job.','Leave out worker_push.'],
-  worker_push_changed:['admission','This request ID was already used with another worker_push value.','Use the first value, or send the job under a new request ID.'],
-  worker_push_misplaced:['admission','worker_push is in the wrong place.','Put worker_push at the top level of the tool call, or leave it out.'],
-  worker_push_route_unsupported:['admission','Worker push is not available for this kind of job.','Leave out worker_push; you get the patch back.'],
+  worker_push_not_requester:['admission','Only the sender of this job may ask for worker push.','Only the sender of the job can ask for it. Tell your user, and ask your user whether to go without it: you then get the patch back.'],
+  worker_push_not_owner:['admission','Only the owner may ask for worker push on this job.','Only the owner of this Dalan can ask for it. Tell your user, and ask your user whether to go without it: you then get the patch back.'],
+  worker_push_changed:['admission','This request ID was already used with another worker_push value.','Use the value of the first send, or send the job under a new request_id.'],
+  worker_push_misplaced:['admission','worker_push is in the wrong place.','Put worker_push at the top level of the tool call.'],
+  worker_push_route_unsupported:['admission','Worker push is not available for this kind of job.','Ask your user whether to go without it: you then get the patch back.'],
   work_offer_conflict:['admission','A different job already has this request ID.','Recover the first job by its ID, or send this one under a new request_id.'],
   patch_artifact_mismatch:['admission','The patch that was sent does not match the named stored patch.','Read the stored patch again and send its exact ID and digest.'],
   deleted:['admission','The job with this ID was deleted.','Send the work under a new request_id.'],
   bridge_quiescing:['admission','Dalan is restarting and took no new job.','Wait a minute, then send the same job again.'],
-  confined_workspace_unavailable:['admission','The confined workspace this job needs is not available on the bridge computer.','Set execution to none, or ask the owner to set up the workspace.'],
+  confined_workspace_unavailable:['admission','The confined workspace this job needs is not available on the bridge computer.','Ask your user, who runs the bridge computer, to set up the workspace (`dalan status` shows what is missing), or ask your user whether to go without it.'],
   successor_refusal_unconfirmed:['admission','Dalan could not confirm that the linked job was refused.','Look up the original job by its ID before you do anything else.'],
-  invalid_publication:['admission','publication is not one of the accepted values.','Set publication to patch_only, branch or draft, or leave it out.'],
+  invalid_publication:['admission','publication is not one of the accepted values.','Set publication to the one your user asked for: patch_only, branch or draft.'],
   admission_deferred:['admission','The bridge deferred the offer; this attempt did not queue work.','Check worker readiness after any supplied interval before deciding whether to offer the work.'],
   implementation_untested:['admission','This job does not run bridge tests.','For a tested change, request execution host when the owner has allowed a runnable repository check, or arrange an independent owner check.'],
   t3_metadata_timeout:['admission','The destination could not be verified before the bridge queued any work.','Check that the original destination can be verified before offering the work.'],
@@ -115,7 +115,11 @@ const facts = new Map(Object.entries({
   action_changed:['admission','This request ID was already admitted with a different action.','Send changed intent under a new request ID; keep the same request ID only to repeat the same request.'],
   consumer_unreachable:['admission','The named consumer cannot receive or read this job\'s result, so it would go unread.','Submit with --wait so this caller takes the result in, or name --consumer owner-digest (in a tool call: consumer owner-digest) and read it with dalan get / dalan wait; for continuing work use dalan_work_offer.'],
   input_ref_required:['admission','The brief names an input that this job does not bind to bytes this requester owns.','Bind every [[input:ALIAS]] in input_files to the exact repository file or sealed artifact, then resubmit.'],
-  build_input_unpublished:['admission','The matching local checkout has work that the published revision may omit.','Name a published revision explicitly to omit the local work, or arrange an approved publication and name that revision.'],
+  working_tree_read_only:['admission','base \'working-tree\' is for read-only jobs.','Ask your user which they want: a read-only job over the unpushed work, or the work committed and pushed to a branch that the change starts from.'],
+  working_tree_unavailable:['admission','The unpushed work of your folder cannot be sent as a diff.','Ask your user whether to push it to a branch and start the job from that branch, or to go without it.'],
+  input_patch_too_large:['admission','The unpushed work is too large to travel with the job.','Ask your user whether to push it to a branch and start the job from that branch, or to go without it.'],
+  w1_configuration_unverified:['admission','The bridge cannot check one of its own settings, so it took no job.','Ask your user, who runs the bridge, to look at `dalan status` and restart Dalan. The job can be sent unchanged after that.'],
+  build_input_unpublished:['admission','The matching local checkout has work that the published revision may omit.','Ask your user which they want: the job from a published revision that you name, without the local work, or the local work pushed first.'],
   input_unverified:['admission','A job input does not match its declared repository pin, digest, size, generation or media type, is not a confined regular file, or is not kept until the job\'s deadline plus its readback period.','Prepare the input again (a fresh sealed upload or the exact pinned file) and resubmit with its exact fields.'],
   immutable_input_unsupported:['admission','A job input is not an immutable input this bridge supports (a full commit ID, a supported artifact kind, projection and media type).','Pin a full commit ID, or prepare the input as a supported sealed artifact with a supported media type, and resubmit.'],
   invalid_arguments:['runner','The arguments are invalid or out of bounds for this read.','Fix the arguments (entry name, offset, max_bytes) to the documented bounds and retry.'],
@@ -136,7 +140,7 @@ const facts = new Map(Object.entries({
   settlement_deadline:['activation','The job reached its settlement deadline before it finished.','Read its outcome with `dalan get ID`; submit a new job if the work is still needed.'],
   capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
   stale_question:['activation','This question is no longer open for answers.','Read current questions and answer the active question, if one is open.'],
-  confirmation_required:['admission','This job is outside the worker relationship\'s standing scope, so the owner must confirm the exact preview before it is admitted.','Show the preview to the owner. They confirm with `dalan approve ID --revision DIGEST`; then submit the same request again. No job exists until then.'],
+  confirmation_required:['admission','The repository is not allowed for this worker yet, so no job was made.','Ask your user to run `dalan worker allow WORKER OWNER/REPO` (`dalan status` names the workers), then send the same request. For this one job only they can instead confirm the preview with `dalan approve ID --revision DIGEST`.'],
   confirmation_stale:['admission','The confirmation is no longer current.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],
   confirmation_declined:['admission','The owner declined this exact job, so no job was created.','Change the job, or ask the owner; the owner is not asked about this exact job a second time.'],
   relationship_not_found:['admission','No relationship with that ID exists.','Run `dalan relationships` to see the current ones; `dalan worker allow` or `dalan connect start --worker NAME` creates one.'],
@@ -159,6 +163,11 @@ export function refusalText(code,detail='') {
   return a?`${code}: ${detail||a.cause} ${a.fix}`:code;
 }
 
+// The same cause and the same command as `dalan submit` gives for a repository that is not allowed yet.
+function heldRepositoryAdvice({worker,repo}) {
+  return {...adviceFor('confirmation_required'),cause:`repository ${repo} is not allowed for worker "${worker}".`,
+    fix:`Ask your user to run \`dalan worker allow ${worker} ${repo}\`, then send the same request. For this one job only they can instead confirm the preview with \`dalan approve ID --revision DIGEST\`.`};
+}
 const verdicts=new Set(['clarify','reject','defer']);
 export function adviceFor(code) {
   const fact=typeof code==='string'?facts.get(code):undefined;
@@ -281,8 +290,11 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
     const names=error.code==='no_eligible_worker'?/^unknown worker "[^"]*"; configured workers: ([A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*(?:, [A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*)*)(?=[.] |$)/.exec(error.detail??'')?.[1]:undefined;
-    const advised=names?{...item,fix:`Leave out \`worker\`, or use one of: ${names}.`}:item;
-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
+    const unnamed=error.code==='no_eligible_worker'?/^this change names no worker, and the owner lets Dalan choose none for changes; configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??'')?.[1]:undefined;
+    const advised=unnamed?{...item,cause:'A change sent with dalan_work_offer has to name its worker: the owner lets Dalan choose none for changes.',
+      fix:`Set \`worker\` (configured: ${unnamed}; ask your user which if there are several), or send one ordinary job with dalan_submit.`}
+      :names?{...item,fix:`Leave out \`worker\`, or use one of these: ${names}. If your user named this worker, ask your user which one to use.`}:item;
+    return {code:error.code,request_certainty:'declined',selected_worker:null,error:unnamed?advised.cause:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[advised]};
   }
 
@@ -321,7 +333,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   }
   if(error?.kind==='http'&&['stale_question','confirmation_required','confirmation_stale','confirmation_declined'].includes(error.code)
       &&ownerActionProblem(error.code,{status:error.http_status})) {
-    const item=adviceFor(error.code);
+    const item=error.code==='confirmation_required'&&error.held_repository?heldRepositoryAdvice(error.held_repository):adviceFor(error.code);
     if(error.request_certainty==='declined') return {code:item.code,cause_code:item.code,request_certainty:'declined',
       error:item.cause,requester_advice:[item]};
     if(mutationSent) {
@@ -394,7 +406,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     // A code with no text here is still named, so that it can be looked up. Nothing else of the reply is copied.
     const unknown=sent.find(code=>typeof code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(code)&&code!=='owner_request_refused');
     const item=action==='submit'?{...generic,cause:unknown?`The bridge declined this offer with the code ${unknown}, which this Dalan has no text for.`:'The bridge declined this offer without a supported reason.',
-      fix:'No job was created. Check the offer against the tool schema or ask the bridge operator for the refusal detail.'}:generic;
+      fix:'This send was declined. Check the offer against the tool schema or ask the bridge operator for the refusal detail.'}:generic;
     return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   const code=mutationSent||error?.kind!=='http'?'owner_result_unconfirmed':'owner_request_refused';

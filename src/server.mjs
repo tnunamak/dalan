@@ -165,7 +165,7 @@ import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import {createRegistryArchiveRead, createToolRegistry, createT3PostHandler, RegistryError, registryMcpErrorResult, projectToolGrants} from './tool-registry.mjs';
 import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import {SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion, workContractDiscovery} from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision, CONSUMER_CONTRACT_VERSION, OFFER_ACTION } from './consumer.mjs';
 import { w1LegacyAdmissionClosed, w1Live } from './w1-chooser.mjs';
 import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
@@ -3559,7 +3559,9 @@ const adminServer=http.createServer(async(req,res)=>{
         assertReachable(consumer,body,delivery,selectReachabilityDisposition(heldAdmission?'held':'direct',selectedMode));
       }
       // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
-      const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
+      // A continuing offer is read by the agent that makes it, so an offer that names no action says just that.
+      const offered=body.subagent_id!==undefined&&body.assignment.schema_version>=CONSUMER_CONTRACT_VERSION?OFFER_ACTION:undefined;
+      const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action??offered,body.assignment.schema_version);
       // v3 Amendment 10: a linked follow-up carries its predecessor's result whatever route sent it, decided here once.
       // After the offer fingerprint, which binds the wire offer as sent; a retry keeps what its first admission sealed.
       let priorResultCarried=false;
@@ -3665,7 +3667,7 @@ const adminServer=http.createServer(async(req,res)=>{
           const snapshot=scopePreview(payload,scopeWorker,exceeds);
           const ownerHash=createHash('sha256').update(owner).digest('hex');
           const held=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash,nowMs:store.nowMs(),stamp:store.stamp}));
-          if(!held.admitted) throw held.error;
+          if(!held.admitted) throw Object.assign(held.error,{heldRepository:{worker:scopeWorker,repo}});
           scopeApproval={snapshot,binding:held.binding,ownerHash};
         }
       }
@@ -3683,7 +3685,8 @@ const adminServer=http.createServer(async(req,res)=>{
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
-            unavailableCandidate})
+            unavailableCandidate,
+            unnamed:autoImplementation&&!autoCandidates().length?[...workers.workers.keys()]:undefined})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
       // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
@@ -4854,6 +4857,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const detail=ownerActionPath==='/protocol/wait'?`${ownerAction.code}: ${ownerAction.detail}`:ownerAction.detail;
       return json(res,ownerAction.status,{code:ownerAction.code,error:detail,fix:[ownerAction.fix],
         ...(advice?{requester_advice:[advice]}:{}),
+        ...(e.heldRepository?{held_repository:e.heldRepository}:{}),
         // Existing authenticated confirmation previews remain available to legacy callers only.
         ...(ownerAction.code.startsWith('confirmation_')&&e.confirmation!==undefined?{confirmation:e.confirmation}:{}),
         request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});

@@ -152,8 +152,11 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             admissionRefusal,
+            // A send held because its repository is not allowed yet: the two names that the command to allow it needs.
+            /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(value.held_repository?.worker)&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(value.held_repository?.repo)
+              ?{held_repository:{worker:value.held_repository.worker,repo:value.held_repository.repo}}:{},
             // The code of a refused send, kept apart so that only the refusal text reads it.
-            (url.pathname==='/submit'||url.pathname==='/submit-preview')&&certainty==='declined'&&typeof value.code==='string'?{refusal_code:value.code.slice(0,64)}:{},
+            (url.pathname==='/submit'||url.pathname==='/submit-preview')&&certainty==='declined'&&typeof value.code==='string'?{refusal_code:value.code}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);
