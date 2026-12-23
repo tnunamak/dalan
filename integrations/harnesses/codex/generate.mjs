@@ -13,7 +13,8 @@ export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared'
   const json=x=>JSON.stringify(x,null,2)+'\n';
   const budget=Math.min(toolTimeoutSec<=335?300:requesterWaitMaxSec,toolTimeoutSec-requesterWaitHostMarginSec);
   const server={command:'dalan',args:['mcp'],tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
-  const settings=`[mcp_servers.dalan]
+  const settings=`# Set DALAN_TOOLS to full in the env of this entry, because this agent calls tools that the short list hides.
+[mcp_servers.dalan]
 command = "dalan"
 args = ["mcp"]
 tool_timeout_sec = ${toolTimeoutSec}

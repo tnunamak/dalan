@@ -174,8 +174,10 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
   }
   const same = Object.hasOwn(holder, 'dalan') && matches(holder.dalan);
   const action = same && dropStale ? 'removed-stale' : Object.hasOwn(holder, 'dalan') ? 'replaced' : 'added';
+  // 'added' from the old place is the entry that was there: moved as it was, or replaced by today's.
+  const from = dropStale && action === 'added' ? { from: moved ? 'moved' : 'replaced' } : {};
   if (!(same && dropStale)) holder.dalan = moved ?? entry;
-  return { text: `${JSON.stringify(document, null, 2)}\n`, action };
+  return { text: `${JSON.stringify(document, null, 2)}\n`, action, ...from };
 }
 
 // Snapshot the file setup is about to merge, resolving a symlink to its target so the link itself
@@ -252,7 +254,8 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   const detected = options.home === undefined && !env.DALAN_HOME ? detectBridgeHome(env) : null;
   let entry = serverEntry(profile, { env, command: options.command, home: options.home ?? detected?.home });
   const agent = profile.agentFile?.({ env });
-  if (agent && fs.existsSync(agent)) {
+  const needsFull = Boolean(agent) && fs.existsSync(agent);
+  if (needsFull) {
     entry = withoutToolsChoice(entry);
     // Printing, standard output is the fragment and nothing else.
     (options.write ? say : warn)(`${agent} uses tools that the short list hides, so this entry needs the full list: ${TOOLS_ENV} left out or set to full.`);
@@ -270,16 +273,24 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   const snapshot = snapshotConfigFile(file);
   const merged = mergeClientConfig(snapshot.text, profile, entry, file, options);
   if (merged.action === 'conflict') {
-    throw new Error(`The existing dalan entry in ${file} differs. Nothing was written. To preview the proposed entry, rerun with the same client, home and command but without --write or --path. To replace it, add --replace-existing to your original command; the new entry also asks for the short tool list.`);
+    throw new Error(`The existing dalan entry in ${file} differs. Nothing was written. To preview the proposed entry, rerun with the same client, home and command but without --write or --path. To replace it, add --replace-existing to your original command${needsFull ? '' : '; the new entry also asks for the short tool list'}.`);
   }
+  // An entry that is kept as it is may still ask for the short list, which would hide the agent file's tools.
+  const kept = profile.config.key.reduce((at, key) => at?.[key], JSON.parse(merged.text))?.dalan;
+  const hidden = needsFull && (kept?.env ?? kept?.environment)?.[TOOLS_ENV] === 'short'
+    ? `The dalan entry in ${file} sets ${TOOLS_ENV} to short, and ${agent} uses tools that the short list hides. Remove ${TOOLS_ENV} from the entry, or run this command again with --replace-existing.`
+    : null;
   if (merged.action === 'unchanged') {
-    say(`Already up to date: ${file}. Nothing was written.`);
+    say(hidden ? `Nothing was written. ${hidden}` : `Already up to date: ${file}. Nothing was written.`);
     return { client: profile.id, changed: false, action: merged.action, written: file };
   }
   writeAtomically(file, merged.text, snapshot);
-  const verb = merged.action === 'added' ? 'Added the dalan entry to'
+  const verb = merged.from === 'moved' ? 'Moved your dalan entry, as it was, to its new place in'
+    : merged.from === 'replaced' ? 'Replaced your old dalan entry, now in its new place, in'
+    : merged.action === 'added' ? 'Added the dalan entry to'
     : merged.action === 'removed-stale' ? 'Removed the old entry from' : 'Replaced the dalan entry in';
-  const shortened = merged.action === 'replaced' && (entry.env ?? entry.environment)?.[TOOLS_ENV] === 'short' ? ' It asks for the short tool list.' : '';
+  const shortened = (merged.action === 'replaced' || merged.from === 'replaced') && (entry.env ?? entry.environment)?.[TOOLS_ENV] === 'short' ? ' It asks for the short tool list.' : '';
   say(`${verb} ${file}.${shortened} Your other servers and settings are unchanged. Restart ${profile.name} to load it.`);
+  if (hidden) say(hidden);
   return { client: profile.id, changed: true, action: merged.action, written: file };
 }

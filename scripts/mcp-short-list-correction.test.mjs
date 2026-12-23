@@ -1,5 +1,5 @@
-// The command dalan_more gives for correcting a job, typed as given against a private bridge: for a job that changes
-// files, the new job carries the repository and is a change again, so it brings a patch, and it starts where the first did.
+// The words dalan_more gives for correcting a job, typed as given against a private bridge: a job that had a repository
+// keeps it and its start, a change is a change again, and setup of the same bridge reads them back with `get`.
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -15,7 +15,7 @@ import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
-test('the correction command, followed word for word, keeps the repository and asks for a change', async t => {
+test('the correction command, followed word for word, keeps the repository, the start and the change', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-correct-'));
   let server;
   t.after(async () => {
@@ -59,25 +59,28 @@ test('the correction command, followed word for word, keeps the repository and a
     });
   } });
 
-  const first = JSON.parse(await must(['submit', '--brief', 'Change the readme.', '--repo', 'example/fixture', '--base', 'feature', '--change', '--json'])).request_id;
   const handle = shortListHandler(handleFrame);
   const reply = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dalan_more', arguments: { tool: 'dalan_correct' } } });
   const next = reply.result.structuredContent.next;
-  const command = /^Run: dalan (submit --revises REQUEST_ID --brief TEXT) \(for a job that changed files, add (--repo OWNER\/REPO --change),/.exec(next);
-  assert.ok(command, next);
-  const start = /also add (--base BRANCH-OR-COMMIT),/.exec(next);
-  assert.ok(start, next);
-  const words = `${command[1]} ${command[2]} ${start[1]}`.split(' ')
-    .map(word => ({ REQUEST_ID: first, TEXT: 'Change only the first line.', 'OWNER/REPO': 'example/fixture', 'BRANCH-OR-COMMIT': 'feature' })[word] ?? word);
-  const second = JSON.parse(await must([...words, '--json'])).request_id;
+  const said = pattern => { const found = pattern.exec(next); assert.ok(found, `${pattern}: ${next}`); return found[1]; };
+  const command = said(/^Run: dalan (submit --revises REQUEST_ID --brief TEXT) \(/);
+  const repository = said(/if the job had a repository, add (--repo OWNER\/REPO --base BASE_SHA),/);
+  const look = said(/the base_sha that dalan (get REQUEST_ID --peek) shows/);
+  const change = said(/and (--change) if it changed files/);
+  const fill = (words, values) => words.split(' ').map(word => values[word] ?? word);
 
-  const database = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
-  const stored = id => JSON.parse(database.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
-  const [original, corrected] = [stored(first), stored(second)];
-  database.close();
-  assert.equal(corrected.execution_scope, 'implementation');
-  assert.equal(corrected.inputs[0].github_repo, 'example/fixture');
-  assert.equal(corrected.inputs[0].base_sha, original.inputs[0].base_sha);
-  assert.equal(corrected.inputs[0].base_ref, 'feature');
-  assert.match((await must(['get', first, '--peek'])), /"base_ref": "feature"/);
+  const database = () => new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
+  const stored = id => { const open = database(); const row = open.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id); open.close(); return JSON.parse(row.payload); };
+  // Both jobs start from a branch that is not the default one; one changes files, one only reads.
+  for (const changes of [true, false]) {
+    const first = JSON.parse(await must(['submit', '--brief', `Look at the readme (${changes}).`, '--repo', 'example/fixture', '--base', 'feature', ...(changes ? ['--change'] : []), '--json'])).request_id;
+    const values = { REQUEST_ID: first, TEXT: `Only the first line (${changes}).`, 'OWNER/REPO': 'example/fixture' };
+    values.BASE_SHA = /"base_sha": "([0-9a-f]{40})"/.exec(await must(fill(look, values)))[1];
+    const words = fill([command, repository, ...(changes ? [change] : [])].join(' '), values);
+    const second = JSON.parse(await must([...words, '--json'])).request_id;
+    const [original, corrected] = [stored(first), stored(second)];
+    assert.equal(corrected.execution_scope, changes ? 'implementation' : 'read-only');
+    assert.equal(corrected.inputs[0].github_repo, 'example/fixture');
+    assert.equal(corrected.inputs[0].base_sha, original.inputs[0].base_sha);
+  }
 });
