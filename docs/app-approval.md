@@ -178,6 +178,14 @@ A refusal is an OAuth error (`error`, `error_description`). Two refusals also ca
 
 A pass lasts 10 minutes and opens the jobs sent to that one worker name, and nothing else. Status 401 means: get a new pass. If a new pass is refused too, the approval has ended.
 
+### When the borrower stops a job
+
+A lender holds one job at a time, unless `limits.json` on this computer allows more.
+
+When the borrower stops a job that the lender has taken (`dalan cancel`, or the tool that cancels), the lender's place is free at once. The next job can go to the same lender, and the app does nothing for that. The lender's computer may still be working for a moment. Its next progress note or result for the stopped job is refused, and nothing that it sends afterwards for that job counts.
+
+This always holds for a lender as a click makes it. It does not hold when the owner of this computer has since given that lender, or that job, a tool that changes something or runs a command, or when the job asked the lender to push to a repository (which the owner must allow first). A job stopped then keeps the lender's place, because its run may still be acting, and the next job waits. Waiting does not free the place, and neither does taking the tool back or a new click for the same worker name. The owner frees it with `dalan retire`, which is off until the owner turns it on (`dalan retire --help`).
+
 ## What the app must guarantee
 
 Dalan cannot see these.

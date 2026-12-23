@@ -3,6 +3,8 @@
 // and an end, and the line that closes. Against real Dalan processes, except where only the order inside Dalan can show it.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
 import { serveAppLine } from '../src/app-approval.mjs';
 import { claimQueued } from '../src/demo-worker.mjs';
@@ -150,6 +152,57 @@ describe('the app ends an approval', () => {
     assert.deepEqual(answer.standing, [who.one.click]);
     assert.deepEqual(answer.unknown, [strange]);
     assert.equal((await ask(world, who)).status, 200);
+  });
+});
+
+describe('the borrower stops a job', () => {
+  let world, app;
+  before(async () => { ({ world, app } = await inWorld()); });
+  after(cleanUp);
+  // Two jobs for one lender, the first one taken. No settings file: a worker then holds one job at a time.
+  async function holding(who) {
+    const first = submitJob(world, who.one.worker), second = submitJob(world, who.one.worker);
+    const token = await pass(world, who.approval, who.one);
+    const call = await session(world, who.approval, token);
+    const { claim_id } = await claimQueued(call, first, 'lender');
+    await call('progress', { request_id: first, claim_id, note: 'started' });
+    await assert.rejects(call('claim', { request_id: second, claimant: 'lender' }), 'the lender\'s one place is taken');
+    assert.equal(job(world, second).status, 'queued');
+    return { first, second, call, claim_id };
+  }
+
+  test('the lender\'s place is free at once, and a late finish of the stopped job changes nothing', async () => {
+    const who = await approved(app);
+    const { first, second, call, claim_id } = await holding(who);
+    world.must('cancel', first, '--reason', 'the borrower stopped it');
+    // At once, with no confirmation and nothing from the app.
+    const next = await claimQueued(call, second, 'lender');
+    const before = job(world, first);
+    assert.equal(before.status, 'cancelled');
+    await assert.rejects(call('progress', { request_id: first, claim_id, note: 'still going' }), /cancelled/);
+    await assert.rejects(call('finish', { request_id: first, claim_id, outcome: 'completed', summary: 'Late.', result: 'Late.' }), /cancelled/);
+    const after_ = job(world, first);
+    assert.deepEqual([after_.status, after_.report, after_.cancelled_at], ['cancelled', null, before.cancelled_at]);
+    await call('finish', { request_id: second, claim_id: next.claim_id, outcome: 'completed', summary: 'Green.', result: 'Green.' });
+    assert.equal(job(world, second).status, 'finished');
+  });
+
+  test('the place stays taken after a stop when the owner gave the lender a tool that changes something', async () => {
+    const who = await approved(app, lender('lender-t1'));
+    const file = path.join(world.home, 'posts-a-message.json');
+    fs.writeFileSync(file, JSON.stringify({ name: 'post_message', description: 'Post a message to a thread.', class: 'write',
+      inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['question'] }, text: { type: 'string', maxLength: 200 } }, required: ['kind', 'text'] }, handler: { kind: 't3_post', thread_id: 'thread-fixed' } }));
+    world.must('tool', 'add', '--file', file);
+    world.must('tool', 'grant', 'post_message', who.one.worker);
+    const { first, second, call } = await holding(who);
+    world.must('cancel', first, '--reason', 'the borrower stopped it');
+    await assert.rejects(call('claim', { request_id: second, claimant: 'lender' }));
+    // Neither taking the tool back nor a new click frees it.
+    world.must('tool', 'revoke', 'post_message', who.one.worker);
+    const again = await approved(app, lender(who.one.worker));
+    const next = await session(world, again.approval, await pass(world, again.approval, again.one));
+    await assert.rejects(next('claim', { request_id: second, claimant: 'lender' }));
+    assert.equal(job(world, second).status, 'queued');
   });
 });
 
