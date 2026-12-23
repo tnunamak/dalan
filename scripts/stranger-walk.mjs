@@ -9,7 +9,7 @@
 // The `service` step installs a real service, which the system's service manager only reads from the account's own home,
 // so it needs --throwaway-account and an account that has no Dalan data.
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,8 +59,12 @@ export function firstLinePatch(file, text) {
 }
 
 // The path of a connector URL is its password. Any long hex run is hidden too: a secret can be printed without its URL.
-export function hideSecrets(text) {
-  return String(text)
+export function hideSecrets(text, known = []) {
+  let shown = String(text);
+  // The values the walk has seen itself, a pairing code also without its dash.
+  const values = [...known].flatMap(value => [value, value.replaceAll('-', '')]).filter(value => value.length >= 4);
+  for (const value of values.sort((a, b) => b.length - a.length)) shown = shown.replaceAll(value, '<secret>');
+  return shown
     .replace(/(https?:\/\/[^\s/"']+\/)(?!<secret>)[^\s/"'<>]+(?=\/mcp\b)/g, '$1<secret>')
     .replace(/[0-9a-f]{64}/g, '<secret>');
 }
@@ -153,8 +157,15 @@ export function start(argv, { env, cwd, terminal = false }) {
 
 // Processes that still name a path of this run. A command line is no proof of who started a process: these are reported,
 // never stopped.
-const leftIn = marks => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n')
-  .filter(line => marks.some(mark => line.includes(mark))).map(line => Number.parseInt(line, 10)).filter(pid => pid > 0 && pid !== process.pid);
+const leftIn = marks => {
+  const listed = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL' });
+  if (listed.error || listed.status !== 0) throw new Error(`ps did not answer: ${listed.error?.message ?? `exit ${listed.status}`}`);
+  return listed.stdout.split('\n').filter(line => marks.some(mark => line.includes(mark))).map(line => Number.parseInt(line, 10)).filter(pid => pid > 0 && pid !== process.pid);
+};
+
+// The units an install of one service folder makes, by the name Dalan gives them.
+export const unitOf = folder => `dalan-${createHash('sha256').update(folder).digest('hex').slice(0, 10)}`;
+export const ownsUnit = (file, unit) => new RegExp(`^(org\\.dalan\\.)?${unit}(-target|-update|-steward)?\\.(service|timer|socket|plist)$`).test(file);
 
 // What an earlier Dalan left in an account. The walk neither counts such an account as new nor touches it.
 export function dalanTraces(home) {
@@ -179,7 +190,7 @@ function walker({ spec, home, commands, markdown, account }) {
     HOME: home, TERM: 'xterm', WALK_PACKAGE: spec,
   };
   // The terminal output a failure is explained with.
-  const walk = { output: '', stopping: false, problems: [] };
+  const walk = { output: '', stopping: false, problems: [], secrets: new Set() };
   const sessions = [];
   const run = (argv, options) => {
     const session = start(argv, { env, cwd: home, ...options });
@@ -208,6 +219,7 @@ function walker({ spec, home, commands, markdown, account }) {
       expect(await finish(version, 30_000) === 0, 'dalan --version failed');
       const installed = JSON.parse(fs.readFileSync(path.join(home, '.local/lib/node_modules', PACKAGE, 'package.json'), 'utf8')).version;
       expect(version.text.trim().split(/\s+/).includes(installed), `dalan --version did not print the installed version ${installed}`);
+      walk.version = installed;
       if (/^\d/.test(spec.slice(PACKAGE.length + 1))) expect(spec === `${PACKAGE}@${installed}`, `asked for ${spec} and got ${installed}`);
       const status = dalan('dalan status');
       const code = await finish(status, 60_000);
@@ -229,9 +241,12 @@ function walker({ spec, home, commands, markdown, account }) {
       const [, urlFile] = await run.until(/MCP URL file: (.+)$/m, 120_000);
       const [, jobId] = await run.until(/Job (req_[-\w]+) is queued/, 30_000);
       await run.until(/Waiting for your worker/, 30_000);
+      // From here on this screen is a sign-in: it is never printed.
+      run.private = true;
       const url = fs.readFileSync(urlFile.trim(), 'utf8').trim();
       const signal = AbortSignal.timeout(120_000);
       const pairing = await beginPairing(url, { redirect: 'http://localhost:43112/callback', clientName: 'stranger walk', signal });
+      walk.secrets.add(pairing.code);
       // The code on the sign-in page must be the code the terminal asks about.
       await run.until(new RegExp(`code\\s+${pairing.code}\\b[\\s\\S]*\\[y/N\\] `), 60_000);
       run.type('y\r');
@@ -253,31 +268,40 @@ function walker({ spec, home, commands, markdown, account }) {
       const asks = markdown.includes('answer `y` to go on');
       const installing = readme('dalan service install --worker assistant --local');
       const install = dalan(asks ? installing : `${installing} --accept-same-uid`, { terminal: true });
-      walk.installed = true;
+      // What this run installs, written down before anything else can go wrong: the only thing its cleanup stops.
+      const folder = path.join(home, '.local/share/dalan-service');
+      walk.installed = { folder, unit: unitOf(folder) };
       if (asks) {
         await install.until(/Accept this and install\? \[y\/N\]/, 60_000);
         install.type('y\r');
       }
       expect(await finish(install, 180_000) === 0, 'the service install failed');
       const open = dalan(readme('dalan connect start --worker assistant'), { terminal: true });
+      open.private = true;
       expect(await finish(open, 60_000) === 0, 'dalan connect start failed: no worker can be connected to this install');
 
       const signal = AbortSignal.timeout(180_000);
       const read = dalan(readme('cat ~/.local/share/dalan-service/resource-url'));
       expect(await finish(read, 30_000) === 0, 'the connector URL file is not where the README says');
       const url = read.text.trim();
+      walk.secrets.add(url);
       const pairing = await beginPairing(url, { clientName: 'stranger walk', signal });
+      walk.secrets.add(pairing.code);
       const pending = dalan(readme('dalan connect pending'));
+      pending.private = true;
       expect(await finish(pending, 60_000) === 0, 'dalan connect pending failed');
       // For a worker on this computer the README says to use the command after APPROVE, exactly as printed.
       const command = /^APPROVE\s+(dalan connect approve (\S+) --worker assistant --confirm-redirect '[^'\n]+')/m.exec(pending.text);
-      expect(command?.[2] === pairing.code, `dalan connect pending shows no APPROVE command for the code ${pairing.code}`);
+      expect(command?.[2] === pairing.code, 'dalan connect pending shows no APPROVE command for the code of this sign-in');
       const approve = dalan(command[1], { terminal: true });
+      approve.private = true;
       // The person at the terminal reads the digest and types its first characters.
       const [, digest] = await approve.until(/type the first 6 characters of the digest shown above \(([0-9a-f]{6})\): /, 60_000);
+      walk.secrets.add(digest);
       approve.type(`${digest}\r`);
       expect(await finish(approve, 60_000) === 0, 'dalan connect approve failed');
       const token = await pairing.complete();
+      walk.secrets.add(token);
       walk.worker = { url, token };
 
       const submit = dalan(readmeCommandStarting(commands, 'dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief '), { terminal: true });
@@ -314,8 +338,7 @@ function walker({ spec, home, commands, markdown, account }) {
       // The page gives the command for the commit from 0.9.109 on. An older page does not, and the walk says what it ran.
       const how = 'git fetch && git rev-parse origin/HEAD';
       const told = markdown.includes(how);
-      const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-      expect(told || version.localeCompare('0.9.109', 'en', { numeric: true }) < 0, `README.md no longer has the command that prints the commit: ${how}`);
+      expect(told || walk.version.localeCompare('0.9.109', 'en', { numeric: true }) < 0, `README.md no longer has the command that prints the commit: ${how}`);
       const work = fs.mkdtempSync(path.join(home, 'walk-change-'));
       const clone = path.join(work, 'clone');
       try {
@@ -390,23 +413,29 @@ function walker({ spec, home, commands, markdown, account }) {
     finally { await session.close(5_000); }
   };
 
-  // The service outlives its step. The product's own command removes it. What that leaves is stopped by its unit name:
-  // the account had no Dalan unit before this run, so a unit that names this home is this run's.
-  const removeService = async required => {
+  // One part of the cleanup. A fault is written down, and the next part still runs.
+  const part = async (what, action) => {
+    try { await action(); }
+    catch (error) { walk.problems.push(`${what}: ${error.message}`); }
+  };
+
+  // The service outlives its step. The product's own command removes it. What that leaves of this run's own units is
+  // stopped by name. Any other Dalan unit is reported and left alone.
+  const removeService = async ({ unit }, required) => {
     let why;
     try { why = await attempt(['sh', '-c', `${pathLine()}\nexec dalan service uninstall --revoke workers --revoke requesters`], { terminal: true, limit: 60_000 }); }
     catch (error) { why = error.message; }
-    const units = dalanTraces(home).filter(name => /\.(service|timer|socket|path|plist)$/.test(name));
+    let units = [];
+    await part('looking for units', () => { units = dalanTraces(home).filter(name => /\.(service|timer|socket|path|plist)$/.test(name)); });
     if (why && (required || units.length)) walk.problems.push(`dalan service uninstall failed: ${why}`);
     for (const file of units) {
-      const unit = path.basename(file), label = unit.replace(/\.plist$/, '');
-      // A timer or socket names no home: it belongs to the service of the same name.
-      const names = name => { try { return fs.readFileSync(path.join(home, name), 'utf8').includes(`${home}/`); } catch { return false; } };
-      const ours = names(file) || names(file.replace(/\.(timer|socket|path)$/, '.service'));
-      if (!ours) { walk.problems.push(`left ${unit} alone: the walk cannot tell that this run made it`); continue; }
-      const stop = process.platform === 'darwin' ? ['launchctl', 'bootout', `user/${process.getuid()}/${label}`] : ['systemctl', '--user', 'disable', '--now', unit];
-      const failed = await attempt(stop);
-      walk.problems.push(failed ? `could not stop ${unit}: ${failed}` : `stopped ${unit} by its name`);
+      const name = path.basename(file);
+      if (!ownsUnit(name, unit)) { walk.problems.push(`left ${name} alone: this run did not install it`); continue; }
+      await part(`stopping ${name}`, async () => {
+        const stop = process.platform === 'darwin' ? ['launchctl', 'bootout', `user/${process.getuid()}/${name.replace(/\.plist$/, '')}`] : ['systemctl', '--user', 'disable', '--now', name];
+        const failed = await attempt(stop);
+        walk.problems.push(failed ? `could not stop ${name}: ${failed}` : `stopped ${name} by its name`);
+      });
     }
   };
 
@@ -414,16 +443,17 @@ function walker({ spec, home, commands, markdown, account }) {
   // one after another, and a second one finds nothing left to do.
   let cleaning = Promise.resolve();
   walk.cleanup = ({ keepService = false, passed = false } = {}) => cleaning = cleaning.then(async () => {
-    for (const session of sessions.splice(0)) if (!await session.close()) walk.problems.push(`a command did not stop: PID ${session.pid}`);
+    for (const session of sessions.splice(0)) await part(`closing PID ${session.pid}`, async () => expect(await session.close(), 'it did not stop'));
     if (keepService) return;
-    if (walk.installed) {
-      walk.installed = false;
-      // A refused install leaves nothing to remove, so only a step that passed requires the removal to work.
-      await removeService(passed);
-    }
-    const left = leftIn(marks).filter(pid => !walk.reported.has(pid));
-    for (const pid of left) walk.reported.add(pid);
-    if (left.length) walk.problems.push(`left running, not stopped because the walk cannot be sure it started them: PID ${left.join(', ')}`);
+    const installed = walk.installed;
+    walk.installed = undefined;
+    // A refused install leaves nothing to remove, so only a step that passed requires the removal to work.
+    if (installed) await part('removing the service', () => removeService(installed, passed));
+    await part('looking for processes', () => {
+      const left = leftIn(marks).filter(pid => !walk.reported.has(pid));
+      for (const pid of left) walk.reported.add(pid);
+      expect(!left.length, `left running, not stopped because the walk cannot be sure it started them: PID ${left.join(', ')}`);
+    });
   });
   walk.reported = new Set();
 
@@ -436,7 +466,8 @@ function walker({ spec, home, commands, markdown, account }) {
     catch (error) { failure = error; }
     finally {
       // What the step showed, before the walk's own Ctrl-C adds to it.
-      walk.output = sessions.at(-1)?.text ?? '';
+      const last = sessions.at(-1);
+      walk.output = last?.private ? '(the sign-in screen is not shown)' : last?.text ?? '';
       await walk.cleanup({ keepService: keep && !failure, passed: !failure });
     }
     const problems = walk.problems.splice(before);
@@ -466,6 +497,8 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
     return 2;
   }
   const walk = walker({ spec, home, commands, markdown, account });
+  // Every line of the walk leaves through here.
+  const print = line => say(hideSecrets(line, walk.secrets));
   // An account's home is never removed; the temporary one always is.
   const discard = () => { if (!account) fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }); };
   // A signal ends the step that runs; the finally below then cleans up. A second signal does not cut the cleanup short.
@@ -475,7 +508,7 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
       if (signalled) return;
       signalled = signal;
       walk.stopping = true;
-      say(`${signal}: stopping what this walk started`);
+      print(`${signal}: stopping what this walk started`);
       reject(new Error(`interrupted by ${signal}`));
     };
   });
@@ -492,23 +525,25 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
       const seconds = () => `${((performance.now() - started) / 1000).toFixed(1)} s`;
       try {
         const proof = await Promise.race([walk.run(name, { keep: name === 'service' && planned.includes('change') }), stopped]);
-        say(`PASS ${name} ${seconds()}${proof ? `: ${proof}` : ''}`);
+        print(`PASS ${name} ${seconds()}${proof ? `: ${proof}` : ''}`);
       } catch (error) {
         failed++;
-        say(`FAIL ${name} ${seconds()}: ${hideSecrets(error.message)}`);
-        for (const line of lastLines(walk.output)) say(`  | ${line}`);
+        print(`FAIL ${name} ${seconds()}: ${error.message}`);
+        for (const line of lastLines(walk.output)) print(`  | ${line}`);
         if (name === 'install' || signalled) break;
       }
     }
   } finally {
     await walk.cleanup();
-    for (const problem of walk.problems) say(`  cleanup: ${hideSecrets(problem)}`);
-    discard();
+    try { discard(); }
+    catch (error) { walk.problems.push(`could not remove the temporary home: ${error.message}`); }
+    if (walk.problems.length) failed++;
+    for (const problem of walk.problems) print(`FAIL cleanup: ${problem}`);
     process.off('SIGINT', interrupted).off('SIGTERM', interrupted);
   }
   // The step that was cut short may still wait for something, so end here.
   if (signalled) process.exit(130);
-  say(`${failed ? 'FAILED' : 'PASSED'} the walk in ${((performance.now() - began) / 1000).toFixed(0)} s`);
+  print(`${failed ? 'FAILED' : 'PASSED'} the walk in ${((performance.now() - began) / 1000).toFixed(0)} s`);
   return failed ? 1 : 0;
 }
 

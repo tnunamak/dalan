@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { dalanTraces, firstLinePatch, readmeJson, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands } from './stranger-walk.mjs';
+import { dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
 const heading = '## Give your connected agent a job';
@@ -92,6 +92,57 @@ test('the release walk hides a connector secret in what it prints', () => {
   const shown = hideSecrets(`URL https://demo.example.test/${secret}/mcp and https://demo.example.test/short-password/mcp\nalone ${secret}\nhttp://127.0.0.1:8799/<secret>/mcp`);
   assert.equal(shown, 'URL https://demo.example.test/<secret>/mcp and https://demo.example.test/<secret>/mcp\nalone <secret>\nhttp://127.0.0.1:8799/<secret>/mcp');
   assert.deepEqual(lastLines(Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n') + '\n\n'), Array.from({ length: 20 }, (_, i) => `line ${i + 10}`));
+});
+
+// A made-up Dalan that shows a made-up pairing code on its terminal, serves the sign-in page with it, and then fails.
+const CODE = 'ZZQX-7Q4K';
+const FAKE = `#!/usr/bin/env node
+const fs = require('node:fs'), http = require('node:http');
+const [command] = process.argv.slice(2);
+if (command === '--version') console.log('9.9.9');
+else if (command === 'status') { console.log('cannot reach the bridge\\nNo worker is configured in this bridge home'); process.exit(1); }
+else {
+  const server = http.createServer((request, response) => {
+    const origin = 'http://127.0.0.1:' + server.address().port, url = request.url;
+    const json = (status, body) => response.writeHead(status).end(JSON.stringify(body));
+    if (url.startsWith('/.well-known/oauth-protected')) json(200, { authorization_servers: [origin + '/as'] });
+    else if (url.startsWith('/.well-known/')) json(200, { registration_endpoint: origin + '/register', authorization_endpoint: origin + '/authorize' });
+    else if (url === '/register') json(201, { client_id: 'made-up' });
+    else if (url.startsWith('/authorize')) response.writeHead(303, { location: '/page' }).end();
+    else {
+      response.end('<b class="code">${CODE}</b>');
+      console.log('code        ${CODE}\\nAPPROVE     dalan connect approve ${CODE.replace('-', '')}');
+      setTimeout(() => process.exit(1), 200);
+    }
+  }).listen(0, '127.0.0.1', () => {
+    const file = process.env.HOME + '/url';
+    fs.writeFileSync(file, 'http://127.0.0.1:' + server.address().port + '/made-up-password/mcp');
+    console.log('MCP URL file: ' + file + '\\nJob req_made-up is queued\\nWaiting for your worker');
+  });
+}
+`;
+
+test('a walk that fails during a sign-in prints neither the pairing code nor the screen', { skip: spawnSync('python3', ['--version']).status !== 0 && 'python3 not installed' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-code-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '9.9.9', bin: { dalan: 'dalan.js' } }));
+    fs.writeFileSync(path.join(dir, 'dalan.js'), FAKE, { mode: 0o755 });
+    const packed = spawnSync('npm', ['pack', '--silent'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(packed.status, 0, packed.stderr);
+    const lines = [];
+    const exit = await main(['--package', path.join(dir, packed.stdout.trim()), '--steps', 'agent'], line => lines.push(line));
+    const shown = lines.join('\n');
+    assert.equal(exit, 1, shown);
+    assert.match(shown, /FAIL agent .*the command ended \(1\) before .*<secret>[\s\S]*\(the sign-in screen is not shown\)/);
+    assert.doesNotMatch(shown, /ZZQX|7Q4K|APPROVE|made-up-password/);
+    assert.equal(hideSecrets(`${CODE} ${CODE.replace('-', '')}`, [CODE]), '<secret> <secret>');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the release walk stops only the units of the service folder it installed', () => {
+  const unit = unitOf('/home/x/.local/share/dalan-service');
+  for (const file of [`${unit}.service`, `${unit}-update.timer`, `${unit}-target.socket`, `org.dalan.${unit}.plist`]) assert.ok(ownsUnit(file, unit), file);
+  for (const file of ['dalan-0000000000.service', `${unit}x.service`, `${unit}-other.service`, 'dalan-one.service']) assert.ok(!ownsUnit(file, unit), file);
 });
 
 test('the release walk refuses an account that has had Dalan', () => {

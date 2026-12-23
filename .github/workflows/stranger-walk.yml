@@ -22,6 +22,7 @@ on:
       - src/gozar-routes.mjs
       - package.json
       - scripts/stranger-walk.mjs
+      - scripts/readme-first-job-snippet-test.mjs
       - .github/workflows/stranger-walk.yml
 
 permissions:
