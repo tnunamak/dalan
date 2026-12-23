@@ -759,7 +759,7 @@ async function inbox() {
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
-  const due=buildInbox(read.states,all?'all':producer).items.filter(i=>i.group!=='question'&&i.group!=='undecided'&&Date.parse(i.updated_at)<beforeCutoff);
+  const due=buildInbox(read.states,all?'all':producer).items.filter(i=>!['question','undecided','running'].includes(i.group)&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
 }

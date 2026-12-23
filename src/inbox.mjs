@@ -10,7 +10,7 @@ import { isSessionNoticeConsumer } from './consumer.mjs';
 export const UNKNOWN_IDS_SHOWN=5;
 export const OLDER_UNREAD_CONTINUATION=Object.freeze({checked:false,next:'dalan inbox --all --since all',
     note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'});
-export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall'];
+export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall','running'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
 
@@ -70,6 +70,9 @@ function ownerItem(state,v) {
     const {at,alternate_offer,continuity}=v.dot_pickup_stall;
     return {group:'dot_pickup_stall',...base,status:state.status,updated_at:at,alternate_offer,continuity,next:[get]};
   }
+  // Nothing to do, but the job has gone round several times and the sender should be able to see that.
+  if(!['finished','cancelled','checking'].includes(state.status)&&v.attempts_so_far>=3)
+    return {group:'running',...base,status:state.status,attempts_so_far:v.attempts_so_far,updated_at:v.created_at,next:[get]};
   return null;
 }
 
@@ -82,7 +85,7 @@ export function parseWhen(text,now=Date.now()) {
   if(Number.isNaN(ms)) throw new Error(`invalid time '${text}': use Nh, Nd, an RFC3339 time (--since also takes all)`);
   return ms;
 }
-const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&Date.parse(item.updated_at)<cutoff;
+const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&item.group!=='running'&&Date.parse(item.updated_at)<cutoff;
 
 // Old receipt-only results are counted, not listed, when they were fetched. Stream rows and unanswered questions are
 // not age-filtered. A windowed read may never fetch an older receipt-only result at all (the recent-window route
@@ -226,7 +229,8 @@ export function formatInbox(inbox) {
     const verification=i.verification_evidence?` [${verificationSummary(i.verification_evidence)}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+delivered+superseded+held+verification;
-    lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
+    const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
+    lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');
