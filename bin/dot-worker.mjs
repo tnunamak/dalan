@@ -2,6 +2,7 @@
 import {applySubmitAttemptFlags} from '../src/assignment-attempt-controls.mjs';
 import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
 import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
+import {submitIntent,alreadyOpenNote} from '../src/submit-intent.mjs';
 import { ownerQuestionCommands, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} from '../src/submit-controls.mjs';
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
@@ -1056,6 +1057,15 @@ async function main() {
       if(!body||typeof body!=='object'||Array.isArray(body)) throw jobFix(`${source} is not a job: it must be a JSON object`, `a valid example: ${JOB_EXAMPLE_URL}`);
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       const preview=submitOptions.has('--dry-run');
+      // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
+      let repeated=false;
+      if(briefGiven&&!preview) {
+        const {request_id:freshId,...job}=body;
+        const intent=await submitIntent({dir:path.join(root,'submit-intents'),session:producerId(),freshId,
+          content:{options:[...new Set(submitOptions.controls)].filter(name=>!['--json','--wait'].includes(name)).sort().map(name=>[name,submitOptions.values(name)]),job},
+          stateOf:async earlier=>{ try { return ['finished','cancelled'].includes((await submitBridgeRequest('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})).status)?'ended':'open_or_unknown'; } catch { return 'open_or_unknown'; } }});
+        body.request_id=intent.id;repeated=intent.repeated;
+      }
       // How long the sender judges the job to be: used once, to choose a worker. A repeated option is two answers to one question.
       if(submitOptions.values('--minutes').length>1) throw jobFix('--minutes was given more than once','keep one --minutes N, then run the same command again');
       const minutes=submitOptions.has('--minutes')?Number(submitOptions.value('--minutes')??NaN):undefined;
@@ -1312,6 +1322,7 @@ async function main() {
         throw error;
       }
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
+      if(repeated&&result?.duplicate===true) { if(json) result={...result,already_open:alreadyOpenNote(id)}; else console.error(`dalan: ${alreadyOpenNote(id)}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).

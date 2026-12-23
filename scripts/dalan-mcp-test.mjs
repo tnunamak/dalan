@@ -1157,6 +1157,52 @@ try {
   assert.equal(badShape.isError, true);
   assert.match(badShape.content[0].text, /request_id/);
 
+  // A sender whose first reply was lost sends the same job again. Each `as` is a new program of the named agent session,
+  // the way an agent comes back after a restart; the first one's reply is thrown away.
+  const as = (session, name, args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, stdio: ['pipe', 'pipe', 'ignore'] });
+    child.once('error', reject);
+    readline.createInterface({ input: child.stdout }).on('line', line => { const frame = JSON.parse(line); if (frame.id === 2) { child.stdin.end(); resolve(frame.result); } });
+    for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } },
+      { method: 'notifications/initialized' }, { id: 2, method: 'tools/call', params: { name, arguments: args } }]) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`);
+  });
+  const [mineSession, otherSession] = [randomUUID(), randomUUID()];
+  const lost = { brief: 'Lost reply fixture', worker: WORKER, execution: 'none' };
+  const rowsOf = brief => { const read = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true }); try { return read.prepare("SELECT request_id FROM assignments WHERE json_extract(payload,'$.brief')=? ORDER BY rowid").all(brief).map(row => row.request_id); } finally { read.close(); } };
+  await as(mineSession, 'dalan_submit', lost);
+  const [lostId] = rowsOf(lost.brief);
+  const found = textOf(await as(mineSession, 'dalan_submit', lost));
+  assert.equal(found.request_id, lostId, 'the second send is the same request');
+  assert.equal(found.duplicate, true);
+  assert.equal(found.already_open, `This job is already open as ${lostId}; nothing new was sent. To send a second one on purpose, give it its own request_id.`);
+  // Two equal sends at the same moment are one request too.
+  const twin = { ...lost, brief: 'Twin fixture' };
+  const twins = await Promise.all([as(mineSession, 'dalan_submit', twin), as(mineSession, 'dalan_submit', twin)]);
+  assert.equal(new Set(twins.map(reply => textOf(reply).request_id)).size, 1);
+  assert.equal(rowsOf(twin.brief).length, 1);
+  assert.equal(rowsOf(lost.brief).length, 1);
+  // Another session, other content and an ID of the sender's own are new jobs, as before.
+  await as(otherSession, 'dalan_submit', lost);
+  await as(mineSession, 'dalan_submit', { ...lost, minutes: 3 });
+  await as(mineSession, 'dalan_submit', { ...lost, assignment: { request_id: `req_${randomUUID()}` } });
+  assert.equal(rowsOf(lost.brief).length, 4);
+  // `dalan submit --brief` makes up the ID too, and finds the earlier job the same way.
+  const typed = (session, brief) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'submit', '--brief', brief, '--worker', WORKER, '--execution', 'none', '--json'],
+    { env: { ...env, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, timeout: 30_000 }, (error, stdout, stderr) => error ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))));
+  const typedFirst = await typed(mineSession, 'Typed fixture'), typedAgain = await typed(mineSession, 'Typed fixture');
+  assert.equal(typedAgain.request_id, typedFirst.request_id);
+  assert.match(typedAgain.already_open, /nothing new was sent/);
+  // A terminal that names no session keeps its old behavior: nothing says that the two sends belong together.
+  assert.notEqual((await typed(null, 'Typed fixture')).request_id, (await typed(null, 'Typed fixture')).request_id);
+  assert.equal(rowsOf('Typed fixture').length, 3);
+  // dalan#512: another session of the same owner stops the job, also when a worker holds it. After that the same send is a new job.
+  const { claim_id: stoppedClaim } = await claimAsNext(lostId);
+  assert.notEqual((await as(otherSession, 'dalan_cancel', { request_id: lostId, reason: 'Stopped from another session.' })).isError, true);
+  assert.equal(textOf(await call('dalan_result', { request_id: lostId })).status, 'cancelled');
+  await assert.rejects(workerCall('finish', { request_id: lostId, claim_id: stoppedClaim, outcome: 'completed', summary: 'late', result: 'late' }));
+  assert.notEqual(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, lostId);
+  assert.equal(rowsOf(lost.brief).length, 5);
+
   // Bad arguments and unknown ids are tool errors, not crashes or transport errors.
   const noId = await call('dalan_wait', {});
   assert.equal(noId.isError, true);

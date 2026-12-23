@@ -36,6 +36,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
+import { submitIntent, alreadyOpenNote } from './submit-intent.mjs';
 import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
@@ -585,6 +586,8 @@ const patchInstead = (asked, refusal) => {
     (why ? `: ${why}.` : ', because that is not possible for it here.') + ' dalan_publish cannot publish it later. Tell the user so.' } };
 };
 
+// A client that names no session of its own is one session for as long as this program runs.
+const PROCESS_SESSION = randomUUID();
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if(forecast)validateMcpSubmitControls({...rawArgs,dry_run:true});
   try { rawArgs = withResolvedConsumer(rawArgs); }
@@ -608,6 +611,18 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   if (rawArgs.action !== undefined) flags.push('--action', String(rawArgs.action));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
+  // The caller gave no ID, so one was made up above. When the reply to an equal earlier send was lost, use that send's ID.
+  const generated = rawArgs.assignment?.request_id === undefined && !forecast && !args.dry_run;
+  let repeated = false;
+  if (generated) {
+    const { request_id: freshId, ...content } = assignment;
+    const intent = await submitIntent({ dir: path.join(defaultPath(serviceHomeFor(), '.local/share/dot-bridge'), 'submit-intents'),
+      session: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || PROCESS_SESSION, content: { flags, job: content }, freshId,
+      stateOf: async id => { const { value } = await readJob(id, { peek: true }); return ['finished', 'cancelled'].includes(value?.status) ? 'ended' : 'open_or_unknown'; } });
+    assignment.request_id = intent.id;
+    repeated = intent.repeated;
+    if (repeated) filled = filled.filter(line => !line.startsWith('request_id:'));
+  }
   const send = async assignment => {
     const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
     const value = run.code === null ? undefined : parseJson(run.stdout);
@@ -616,14 +631,14 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   let sent = await send(assignment), instead = {};
   const refusal = sent.value ?? sent.error.value;
   // The same call sent again finds the job as the patch it became the first time.
-  const repeated = refusal?.code === 'receipt_conflict' && ['branch', 'draft'].includes(assignment.publication);
-  if (repeated || draftNotPossible(assignment, refusal)) {
+  const sentAsPatch = refusal?.code === 'receipt_conflict' && ['branch', 'draft'].includes(assignment.publication);
+  if (sentAsPatch || draftNotPossible(assignment, refusal)) {
     const asPatch = await send({ ...assignment, publication: 'patch_only' });
-    if (!repeated || asPatch.value !== undefined) { instead = patchInstead(assignment.publication, refusal); sent = asPatch; }
+    if (!sentAsPatch || asPatch.value !== undefined) { instead = patchInstead(assignment.publication, refusal); sent = asPatch; }
   }
   const { run, value, error } = sent;
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_open: alreadyOpenNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
 }
