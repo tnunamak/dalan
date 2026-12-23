@@ -79,7 +79,7 @@ import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
-import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices} from './workers.mjs';
+import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
@@ -2234,6 +2234,23 @@ const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWo
 // stated-minutes.mjs: the workers this job could go to instead are named, so the sender can choose at once. A job already stored is never judged again.
 const knownRequest=id=>typeof id==='string'&&(store.hasAssignment(id)||hasHeldFollowup(store.db,id)||!!store.pullQueue.row(id));
 const namedWorker=name=>{try{return name===undefined?submitTarget(workers)??'dot':submitFreshExplicitTarget(workers,name);}catch{return null;}}; // no or an unknown name gets its own refusal later
+// A follow-up, correction or replacement goes to a worker the sender names. When the sender named none and holds the
+// earlier job's token, the refusal says which worker had that job, so the flag can be copied. Never picks it for them.
+function linkedSubmitTarget(requested,{follows,revises,supersedes},payload) {
+  try { return submitTarget(workers,requested); }
+  catch(error) {
+    const link=follows??revises??supersedes;
+    if(requested!==undefined||link===null) throw error;
+    const id=link.prior_id??link.target_id;
+    let name;
+    try {
+      store.owner(id,link.prior_token??link.target_token);
+      name=store.get(id).target_worker;
+      assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); assertRepoAllowed(name,payload);
+    } catch { throw error; }
+    throw earlierWorkerRefusal(workers,name,id);
+  }
+}
 function refuseStatedMinutes(worker,minutes,payload) {
   const longest=redeliveryLimits.workerLongestStatedMinutes;
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
@@ -3715,7 +3732,7 @@ const adminServer=http.createServer(async(req,res)=>{
               autoAllowed?preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean):[],
             unavailableCandidate})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
-        : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
+        : freshExplicit?submitFreshExplicitTarget(workers,body.worker):linkedSubmitTarget(body.worker,{follows,revises,supersedes},payload);
       // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
       // (a fresh install's worker has not pulled yet), but the reply says so, so the wait is never silent. Pinned offers are unchanged.
       let pickupWarning=null;

@@ -907,6 +907,9 @@ export function submitTarget(profile,requested,command='submit') {
   throw new Error(`${command} needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
 }
 
+// The refusal of a follow-up, correction or replacement that named no worker, when the earlier job's worker is known.
+export const earlierWorkerRefusal=(profile,name,id,command='submit')=>new Error(
+  `${command} needs a target worker: add --worker ${name}, which had the earlier job ${id}; configured: ${[...profile.workers.keys()].join(', ')}`);
 
 /** A fresh explicit job selector is a label, not an authenticated worker identity. */
 export function submitFreshExplicitTarget(profile,requested) {

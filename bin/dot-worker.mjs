@@ -78,7 +78,7 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, admissionConsumer, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -1229,6 +1229,13 @@ async function main() {
         // With no worker named, the bridge picks one the owner allowed: here it is enough that one of them is.
         const unnamed=(worker===null||worker===undefined)&&!routing&&!revisesGiven&&!followsGiven&&!policy.legacy&&policy.workers.size>1;
         const repoAsked=Array.isArray(body.inputs)?body.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo:undefined;
+        // A follow-up or correction without a worker is refused here; say which worker had the earlier job, if the bridge tells.
+        const earlier=revisesGiven??followsGiven;
+        if((worker===null||worker===undefined)&&earlier&&!routing&&!policy.legacy&&policy.workers.size>1) {
+          let had;
+          try { had=(await request('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})).target_worker; } catch {}
+          if(policy.workers.has(had)&&(repoAsked===undefined||policy.allowsRepo(had,repoAsked))) throw earlierWorkerRefusal(policy,had,earlier);
+        }
         const targets=routing?.allowed_workers??(unnamed
           ?(repoAsked===undefined?[...policy.workers.keys()]:[...policy.workers.keys()].filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
           :[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;

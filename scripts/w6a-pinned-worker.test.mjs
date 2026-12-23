@@ -100,6 +100,17 @@ test('with two workers a job with no named worker is queued for one of them; wit
   assert.notEqual(r.code, 0, r.stdout);
   assert.match(r.stderr + r.stdout, /needs a target worker: use --worker NAME/);
   assert.deepEqual(rows(bridge), [], 'no default is guessed');
+  // A correction or follow-up is refused the same way, and the refusal names the worker that had the earlier job.
+  const first = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest', '--worker', 'beta'], job('req_pin_earlier'));
+  assert.equal(first.code, 0, first.stderr + first.stdout);
+  const corrected = bridge.cli(['submit', '--revises', 'req_pin_earlier', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_again'));
+  assert.notEqual(corrected.code, 0, corrected.stdout);
+  assert.match(corrected.stderr + corrected.stdout, /add --worker beta, which had the earlier job req_pin_earlier; configured: alpha, beta/);
+  // A preview is checked by the bridge itself, which says the same.
+  const previewed = bridge.cli(['submit', '--dry-run', '--revises', 'req_pin_earlier', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_again'));
+  assert.notEqual(previewed.code, 0, previewed.stdout);
+  assert.match(previewed.stderr + previewed.stdout, /add --worker beta, which had the earlier job req_pin_earlier; configured: alpha, beta/);
+  assert.deepEqual(rows(bridge).map(x => x.request_id), ['req_pin_earlier'], 'the refusal admits nothing');
 });
 
 test('after three jobs come back blocked, the next submit says so and an unnamed job goes to the other worker', async t => {
