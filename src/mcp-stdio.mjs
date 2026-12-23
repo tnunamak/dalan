@@ -100,6 +100,12 @@ const submitProperties = {
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
 const jobProperties = { brief: { type: 'string', description: 'Shorthand for a plain-text job (the same as `dalan submit --brief`): the job text, read-only, no repository. Same as task. Add worker if the profile has several.' }, ...submitProperties };
 
+// Only ordinary submit/forecast accept these flat aliases. Continuing and
+// worker tools keep their own unchanged contracts.
+const flatAssignmentFields = ['request_id', 'execution_scope', 'publication', 'expected_output', 'schema_version'];
+const flatJobProperties = { ...jobProperties, ...Object.fromEntries(flatAssignmentFields.map(field =>
+  [field, jobProperties.assignment.properties[field]])) };
+
 // Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
 const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
@@ -107,9 +113,9 @@ export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
     description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
     inputSchema: { type: 'object', additionalProperties: false, required: [], properties: {
-      ...jobProperties,
+      ...flatJobProperties,
       tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
-      follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Records the link only; use after with pass_result to also pass its result.' },
+      follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Its result is added to a plain-text brief when available and there is room; otherwise only the link is recorded.' },
       after: { ...existingRequestId, description: 'Hold this job until this job (one this bridge home owns) ends, then submit it. Workers do not see it while it is held; the reply has status held. Not combinable with follows.' },
       pass_result: { type: 'boolean', description: 'With after: add the earlier job\'s summary and result to this job\'s brief as prior-result.md (up to 64 KiB, truncated with a marker). Only with a plain literal brief (top-level brief/task or assignment.brief) and no assignment.objective/stop_rule: a structured objective is refused before anything is sent, so put the objective and stop rule into the brief text, or omit pass_result.' },
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
@@ -120,7 +126,7 @@ export const TOOLS = [
     annotations: { title: 'Submit a job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_forecast', title: 'Forecast a job',
     description: 'Check a bounded job and estimate its admission without submitting it or reserving capacity. Returns the same verdict as a submit dry run, plus available queue and worker estimates.',
-    inputSchema: { type: 'object', additionalProperties: false, required: [], properties: jobProperties },
+    inputSchema: { type: 'object', additionalProperties: false, required: [], properties: flatJobProperties },
     annotations: { title: 'Forecast a job', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_jobs', title: 'Find your recent jobs',
     description: 'Read recent jobs with verified owner receipts in this local bridge home, newest first. Returns only IDs, state, worker, creation time and a redacted preview; a partial scan adds partial:true and a warning. Does not cancel or mark jobs read.',
@@ -1372,8 +1378,34 @@ const tasks = createTaskRoute({
   withdraw: requestId => cliMutation('cancel-if-queued', [requestId, '--command-key', 'mcp-tasks-cancel'], requestId), asResult,
 });
 
+// Fold the allowed scalar aliases once, before the ordinary validation and
+// admission pipeline. Validate the alias value itself before removing it;
+// reject conflicts instead of silently choosing a value.
+export function normalizeFlatSubmitArgs(args) {
+  if (!isRecord(args)) return args;
+  const fields = flatAssignmentFields.filter(field => Object.hasOwn(args, field));
+  if (!fields.length) return args;
+  if (Object.hasOwn(args, 'assignment') && !isRecord(args.assignment)) throw fail('argument "assignment" must be an object');
+  if (!Object.hasOwn(args, 'assignment') && args.brief === undefined && args.task === undefined)
+    throw fail('supply the job text: top-level brief or task, or an assignment object');
+  const assignment = { ...args.assignment }, rest = { ...args };
+  for (const field of fields) {
+    const value = rest[field], spec = flatJobProperties[field];
+    if (spec.type === 'integer' ? !Number.isInteger(value) : typeof value !== spec.type)
+      throw fail(`argument "${field}" must be a ${spec.type}`);
+    if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${field}" must be one of ${spec.enum.join(', ')}`);
+    if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${field}" is not a valid request id`);
+    if (Object.hasOwn(assignment, field) && assignment[field] !== value)
+      throw fail(`${field} is given twice with different values; give only one: top-level ${field} or assignment.${field}`);
+    assignment[field] = value;
+    delete rest[field];
+  }
+  return { ...rest, assignment };
+}
+
 async function invokeTool(tool, rawArgs, call) {
   try {
+    if (tool.name === 'dalan_submit' || tool.name === 'dalan_forecast') rawArgs = normalizeFlatSubmitArgs(rawArgs);
     // Active corrections still take instructions only inside assignment. Give a
     // duplicate top-level task the same refusal without making it a valid input.
     if(tool.name==='dalan_work_correct'&&typeof rawArgs?.task==='string') {

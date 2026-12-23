@@ -21,10 +21,30 @@ import { workOfferFingerprint } from '../src/owner-capability.mjs';
 import { recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
 import { completeRequest } from '../src/requester-defaults.mjs';
 
-import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
+import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS, normalizeFlatSubmitArgs } from '../src/mcp-stdio.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
+
+// Pure, synthetic parity and conflict checks; no job is sent by this block.
+{
+  const values = { request_id: 'req_fixture_flat', execution_scope: 'read-only', publication: 'patch_only', expected_output: 'Text report.', schema_version: 1 };
+  const nested = { brief: 'Read the fixture.', assignment: values };
+  assert.deepEqual(normalizeFlatSubmitArgs({ brief: nested.brief, ...values }), nested);
+  assert.deepEqual(normalizeFlatSubmitArgs({ ...nested, ...values }), nested);
+  assert.deepEqual(normalizeFlatSubmitArgs(nested), nested);
+  assert.deepEqual(normalizeFlatSubmitArgs({ brief: nested.brief }), { brief: nested.brief });
+  for (const [field, different] of Object.entries({ request_id: 'req_fixture_other', execution_scope: 'implementation', publication: 'draft', expected_output: 'Other report.', schema_version: 2 }))
+    assert.throws(() => normalizeFlatSubmitArgs({ ...nested, [field]: different }), /given twice with different values/);
+  for (const [field, invalid] of Object.entries({ request_id: '-invalid', execution_scope: '', publication: true, expected_output: 5, schema_version: '1' }))
+    assert.throws(() => normalizeFlatSubmitArgs({ brief: nested.brief, [field]: invalid }));
+  assert.throws(() => normalizeFlatSubmitArgs({ brief: nested.brief, assignment: null, request_id: values.request_id }), /must be an object/);
+  assert.throws(() => normalizeFlatSubmitArgs({ request_id: values.request_id }), /supply the job text/);
+  for (const name of ['dalan_submit', 'dalan_forecast']) {
+    const properties = TOOLS.find(tool => tool.name === name).inputSchema.properties;
+    for (const field of Object.keys(values)) assert.deepEqual(properties[field], properties.assignment.properties[field]);
+  }
+}
 process.env.DALAN_TEST_NO_GITHUB = '1';
 
 
