@@ -330,7 +330,7 @@ export const canSee=(profile,worker,target)=>profile.workers.has(worker)&&worker
 export const hasCapability=(profile,worker,capability)=>profile.workers.get(worker)?.capabilities.has(capability)===true;
 export function assertTarget(profile,worker) {
   if(worker==='pool') throw new Error('worker "pool" is not supported');
-  if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+  if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${[...profile.workers.keys()].join(', ')}. Leave out the worker, or name one of these.`);
   return worker;
 }
 // What a new entry declares until the owner says otherwise: treat the worker as able to act outside Dalan with its own

@@ -152,6 +152,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             admissionRefusal,
+            // The code of a refused send, kept apart so that only the refusal text reads it.
+            (url.pathname==='/submit'||url.pathname==='/submit-preview')&&certainty==='declined'&&typeof value.code==='string'?{refusal_code:value.code.slice(0,64)}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);
