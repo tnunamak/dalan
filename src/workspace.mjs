@@ -878,6 +878,7 @@ function asBinary(dir,files,run) {
 // refuses stays text, as a UTF-8 one does: nobody gets it. Any other match leaves the file out, because a part that is
 // handed out as text would arrive with other bytes.
 const refusedOnDownload=bytes=>Boolean(artifactSecretRule(Buffer.from(bytes.toString('latin1'))));
+const BINARY_PART='\nGIT binary patch\n';
 const holdsSecret=bytes=>refusedOnDownload(bytes)||hasSecretContent(bytes.toString('latin1'));
 // The files as they are in the commit, read with one call for the list and one for the contents, which are asked for by
 // their ids, so that no name can be misread. A name that the commit does not have is not in the answer.
@@ -1449,14 +1450,18 @@ export class Workspace {
     // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
     const tracked=(only=[])=>git(['-C',dir,...names,'diff','--no-ext-diff','--no-textconv','--binary',base,'--',...only],{encoding:'buffer'});
     let bytes=tracked();
-    if(!isUtf8(bytes)) {
+    // A file that git itself calls binary: its part shows nothing of what the file holds.
+    const hidden=bytes.includes(BINARY_PART)?splitNames(git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--no-renames','--numstat','-z',base,'--'],{encoding:'buffer'}))
+      .filter(line=>line.startsWith('-\t-\t')).map(line=>line.slice(4)).filter(file=>!RAW_NAME.test(file)):[];
+    if(hidden.length||!isUtf8(bytes)) {
       const listed=[...changed];
       // One diff answers for all files; only when its parts cannot be told apart is each file asked for.
       const parts=unreadableParts(bytes,listed)??new Map(listed.filter(file=>!RAW_NAME.test(file))
         .map(file=>[file,tracked([`:(literal)${file}`])]).filter(([,part])=>!isUtf8(part)));
       const unreadable=[...parts.keys()].filter(file=>!RAW_NAME.test(file));
-      const before=contentsAt(dir,base,unreadable),binary=new Set(),left=new Set();
+      const before=contentsAt(dir,base,[...unreadable,...hidden]),binary=new Set(),left=new Set();
       const now=file=>{const at=path.join(dir,file),entry=fs.lstatSync(at,{throwIfNoEntry:false});return entry?.isFile()?fs.readFileSync(at):Buffer.alloc(0);};
+      for(const file of hidden) if([before.get(file)??Buffer.alloc(0),now(file)].some(refusedOnDownload)) { left.add(file); omit(file,null,'secret_in_file'); }
       for(const file of unreadable) {
         if(refusedOnDownload(parts.get(file))) continue;
         // A secret anywhere else in the file would travel inside a binary patch.
@@ -1464,7 +1469,7 @@ export class Workspace {
         else binary.add(file);
       }
       const rest=()=>tracked([...left].map(file=>`:(exclude,literal)${file}`));
-      if(!binary.size) bytes=rest();
+      if(!binary.size) { if(left.size) bytes=rest(); }
       else asBinary(dir,[...binary],()=>{
         bytes=rest();
         const still=[...(unreadableParts(bytes,listed.filter(file=>!left.has(file)))?.keys()??[])].filter(file=>binary.has(file));
@@ -1502,6 +1507,7 @@ export class Workspace {
         result=asBinary(dir,[file],added);
         if(result.status===1&&!result.error&&!isUtf8(result.stdout)) {omit(file,entry.size,'non_utf8_content');continue;}
       }
+      else if(result.status===1&&!result.error&&result.stdout.includes(BINARY_PART)&&refusedOnDownload(fs.readFileSync(source))) {omit(file,entry.size,'secret_in_file');continue;}
       if(result.error||result.status!==1) {if(!fs.existsSync(source)) continue;omit(file,entry.size,result.error?.code==='ENOBUFS'?'too_large':'diff_failed');continue;}
       if(Buffer.byteLength(patch)+result.stdout.length>DIFF_TOTAL_CAP) {omit(file,entry.size,'diff_total_cap');continue;}
       patch+=result.stdout.toString('utf8');changed.add(file);

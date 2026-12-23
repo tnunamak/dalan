@@ -23,6 +23,7 @@ import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
+import { signInEnding } from './client-approval.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
@@ -217,6 +218,9 @@ export async function runWorker(options, deps = {}) {
     const pairing = await beginPairing(address, { clientName: 'Dalan worker runner', signal: stop, ...(waitMs ? { timeoutMs: waitMs } : {}) });
     const request = (await pendingSignIns()).pending.find(item => item.code === pairing.code);
     const facts = request?.plan_facts;
+    const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan`;
+    // A trial says in its own terminal how long the sign-in lasts.
+    const trial = fs.existsSync(path.join(home, '.dalan-trial')), lasts = request?.approval?.sign_in_seconds;
     const covers = [
       `\nYou are letting this program work as "${name}":`,
       `  It takes the jobs sent to "${name}", also those already waiting, and reports on them.`,
@@ -224,16 +228,17 @@ export async function runWorker(options, deps = {}) {
       ...(facts?.replaces_connection ? [`  The sign-in that "${name}" has now ends. Whatever used it can no longer take its jobs.`] : []),
       `  "${command.join(' ')}" then runs on this computer with your own rights, without a sandbox.`,
       '  The text of a job can come from outside, for example from a GitHub issue that your agent read.',
+      ...(lasts && !trial ? signInEnding(name, lasts, dalan).map(line => `  ${line}`) : []),
     ];
     const approve = ['approve', pairing.code, '--worker', name, '--confirm-redirect', DEMO_REDIRECT, '--replace'];
     if (!open) await connect(approve, { ...humanSeam, show: () => say([...covers, `  Check number (digest): ${request?.plan_digest_short}\n`].join('\n')) });
     else {
-      const line = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan ${['connect', ...approve].map(shellWord).join(' ')}`;
+      const line = `${dalan} ${['connect', ...approve].map(shellWord).join(' ')}`;
       const until = `Waiting until ${clock(Date.now() + waitMs)}.`;
-      if (!fs.existsSync(path.join(home, '.dalan-trial'))) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
+      if (!trial) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
       else {
         // The code of this program's own request, as Dalan answered it: what the person compares with the other terminal.
-    say([...covers, '', `Code ${pairing.code}. Answer y in the terminal where "dalan try" runs, if it shows this code.`, until].join('\n'));
+        say([...covers, '', `Code ${pairing.code}. Answer y in the terminal where "dalan try" runs, if it shows this code.`, until].join('\n'));
         hint = setTimeout(() => say(`No answer yet. If "dalan try" does not ask, approve in another terminal:\n  ${line}`), timing.hintMs);
       }
     }

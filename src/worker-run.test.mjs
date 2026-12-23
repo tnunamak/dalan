@@ -116,7 +116,7 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   const w = await world(), id = await w.send(t, 'edit'), run = runner(t, w);
   await run.says(/done: 1 file changed, not tested/);
   assert.match(run.out(), /You are letting this program work as "w1"/);
-  assert.match(run.out(), /with your own rights, without a sandbox\.\n.*can come from outside/);
+  assert.match(run.out(), /with your own rights, without a sandbox\.\n.*can come from outside.*\n {2}Its sign-in lasts at most 90 days, and at most 30 days without use\.\n {2}Undo: .*dalan connect revoke w1\n/);
   assert.match(run.out(), /^I added a line\.$/m, 'the command speaks on the terminal');
   assert.equal(JSON.parse(await w.cli('connect', 'pending', '--json')).window, null, 'the window it opened is closed again');
   const job = await w.job(id);

@@ -171,11 +171,13 @@ export async function folderLeft(folder, start, have, env) {
   if (tree !== atStart && tree !== have) kept.push(`changed files: ${few(await list(['diff', '--name-only', '--no-renames', '-z', have ?? atStart, tree, '--']))}`);
 
   // Commits that the patch stands for are those the folder is on, and only when what they give is what Dalan has, and
-  // differs from the start: a commit whose content was changed again since is not in the patch.
+  // differs from the start: a commit whose content was changed again since is not in the patch. When one of them puts a
+  // file back as it was at the start, the work of an earlier one is gone from the patch: it then stands for the last only.
   const covered = have !== null && have !== atStart && await text(['rev-parse', 'HEAD^{tree}']) === have;
+  const last = covered && await tookBack() ? await text(['rev-parse', 'HEAD']) : null;
   const stashed = await text(['rev-parse', '-q', '--verify', 'refs/stash'])
     .then(async () => (await text(['rev-list', '-g', 'refs/stash'])).split('\n'), error => { if (error.code !== 1) throw error; return []; });
-  const made = (await text(['rev-list', '--all', '--reflog', 'HEAD', '--not', ...start.commits, ...stashed, ...(covered ? ['HEAD'] : [])])).split('\n').filter(Boolean);
+  const made = (await text(['rev-list', '--all', '--reflog', 'HEAD', '--not', ...start.commits, ...stashed, ...(covered && !last ? ['HEAD'] : [])])).split('\n').filter(commit => commit && commit !== last);
   if (made.length) {
     const tips = (await text(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads', 'refs/tags'])).split('\n')
       .map(line => line.split(' ')).filter(([commit, name]) => made.includes(commit) && !/^dalan-(base|head)$/.test(name)).map(([, name]) => name);
@@ -197,6 +199,17 @@ export async function folderLeft(folder, start, have, env) {
   const ignored = [...new Set((await list(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory', '-z']))
     .map(name => name.includes('/') ? `${name.slice(0, name.indexOf('/'))}/` : name))];
   return { kept, ignored: ignored.length ? few(ignored) : '' };
+
+  async function tookBack() {
+    const first = new Map((await list(['ls-tree', '-r', '-z', start.base])).map(line => [line.slice(line.indexOf('\t') + 1), line.slice(0, line.indexOf('\t')).replace(/ \w+ /, ' ')]));
+    const steps = await list(['log', '--raw', '--no-abbrev', '--no-renames', '-m', '-z', '--format=', 'HEAD', '--not', ...start.commits]);
+    // Two entries for each file of each commit: what it became, and its name.
+    for (let at = 0; at < steps.length; at += 2) {
+      const [, mode, , id] = steps[at].trim().split(' '), name = steps[at + 1];
+      if (mode === '000000' ? !first.has(name) : first.get(name) === `${mode} ${id}`) return true;
+    }
+    return false;
+  }
 }
 
 // Whole files per piece; one file's part is never cut.

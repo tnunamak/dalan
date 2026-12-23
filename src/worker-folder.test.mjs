@@ -43,6 +43,10 @@ const KINDS = {
   'commits that undo each other': { script: `${commit}; ${me} revert --no-edit HEAD >/dev/null`, lost: /^2 commits$/ },
   'a commit on a branch': { script: `git checkout -qb feature; ${commit}; git checkout -q --detach dalan-base`, lost: /^1 commit \(feature\)$/ },
   'a commit that was taken back, then another change': { script: `${commit}; git checkout -q HEAD~1 -- README.md; echo K > new.txt`, sent: true, lost: /^1 commit$/ },
+  'a commit that was reverted, then another commit': { script: `echo K > notes.md; git add notes.md; ${me} commit -qm notes; ${me} revert --no-edit HEAD >/dev/null; echo K > new.txt; git add new.txt; ${me} commit -qm two`, sent: true, lost: /^2 commits$/ },
+  'a file that a later commit removed': { script: `echo K > notes.md; git add notes.md; ${me} commit -qm notes; git rm -q notes.md; echo K > new.txt; git add new.txt; ${me} commit -qm two`, sent: true, lost: /^1 commit$/ },
+  'several commits on the same work': { script: `${commit}; echo K > new.txt; git add new.txt; ${me} commit -qm two; echo L >> new.txt; ${me} commit -qam three`, sent: true },
+  'a branch that was merged': { script: `git checkout -qb feature; echo K > new.txt; git add new.txt; ${me} commit -qm two; git checkout -q --detach dalan-base; ${commit}; ${me} merge -q --no-edit feature`, sent: true },
   'a change of permissions that the repository says to ignore': { script: 'git config core.fileMode false; chmod +x README.md', sent: true },
   'a file beside the folder with the name of one of Dalan\'s': { script: 'echo K > ../changes.patch', lost: /^files beside the working folder: changes\.patch$/ },
   'a commit that was dropped again': { script: `${commit}; git reset -q --hard HEAD~1`, lost: /^1 commit$/ },
@@ -334,6 +338,34 @@ test('a file that is not UTF-8 is guarded for secrets as any file, and a file le
   assert.match(job.report.result, /\n\nNot in the patch, left out by Dalan: old\.ini \(secret_in_file\)\.$/);
   assert.doesNotMatch(JSON.stringify(job), /a1B2a1B2/);
   assert.doesNotMatch(run.out().slice(from), /Dalan refused|different accepted/);
+  await stopRunner(run);
+});
+
+// Two at a time: after three failed jobs in a row the runner stops.
+for (const [kind, files] of Object.entries({
+  'a new file': {
+    'new.bin': `printf 'caf\\351\\000 key=%s\\n' "${SPELL}" > new.bin`,
+    'utf8.bin': `printf 'e\\000 key=%s\\n' "${SPELL}" > utf8.bin`,
+  },
+  'a marked and an old file': {
+    'marked.txt': `echo 'marked.txt binary' > .gitattributes; echo "key=${SPELL}" > marked.txt`,
+    'old.bin': 'echo more >> old.bin',
+  },
+})) test(`a secret in a file that git calls binary is not handed out, and the folder stays: ${kind}`, async t => {
+  // Git shows nothing of such a file, so the secret is in no line of the change. An image without one still arrives.
+  const w = await build({}, { 'old.bin': Buffer.from(`\0 key=${TOKEN}\n`, 'latin1') });
+  const run = runner(t, w);
+  for (const [name, command] of Object.entries(files)) {
+    const before = foldersOf(w), from = run.out().length;
+    const id = await w.send(t, script(`${command}; printf 'P\\000\\001' > image.png; echo finished`));
+    await reported(w, id, run.out);
+    const { result } = (await w.job(id)).report;
+    assert.ok(result.includes(`Not in the patch, left out by Dalan: ${name} (secret_in_file).`), result);
+    const patch = await w.patch(id);
+    assert.ok(patch.includes('b/image.png') && !patch.includes(`b/${name}`), name);
+    await until(() => run.out().slice(from).includes('The work is kept in '), childOutput(run.child), { timeoutMs: 60_000, label: name });
+    assert.equal(newFolders(w, before).length, 1, name);
+  }
   await stopRunner(run);
 });
 
