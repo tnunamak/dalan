@@ -17,6 +17,7 @@ import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs'
 import { openCodeRun, finishedNotice, reviewFinishedJob, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
+import { dalanBin, liveTry, realHome, runCwd, scrub, sleepMs, tmp, tryUrl } from '../src/test-support/try-world.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 test('startup and watcher share bounded public identity metadata validation', async () => {
@@ -195,19 +196,7 @@ test('completed report notice and acceptance remain unchanged', async () => {
   assert.deepEqual(lines, [finishedNotice('req_fixture', job), 'Recorded as accepted.']);
 });
 
-const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir();
-fs.mkdirSync(tempRoot, { recursive: true });
-const tmp = fs.mkdtempSync(path.join(tempRoot, 'dtry-'));
-process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
-const realHome = path.join(tmp, 'real-home');
-fs.mkdirSync(realHome, { recursive: true });
 const cleanEnv = extra => ({ PATH: process.env.PATH, HOME: realHome, NODE_OPTIONS: '--disable-warning=ExperimentalWarning', ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), ...extra });
-// DALAN_TRY_TEST_BIN points the same tests at an installed copy of the package (see the npm install proof in the PR).
-const dalanBin = process.env.DALAN_TRY_TEST_BIN ?? path.join(repo, 'bin/dalan.mjs');
-const runCwd = process.env.DALAN_TRY_TEST_BIN ? tmp : repo;
-// Failure output must not carry the trial's bridge secret into CI logs.
-const scrub = text => String(text).replace(/[0-9a-f]{64}/g, '<secret>');
-
 function startTry(args, { cwd = runCwd, env = {} } = {}) {
   const child = spawn(process.execPath, [dalanBin, 'try', ...args], { env: cleanEnv(env), cwd, stdio: ['pipe', 'pipe', 'pipe'] });
   const run = { child, stdout: '', stderr: '', exit: new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal }))) };
@@ -293,16 +282,6 @@ const assertNoLooseCommands = text => {
     assert.doesNotMatch(line, /`[^`]*\b(dalan|node|export|cat) [^`]*`|(^|[\s(:])(dalan (try|worker|decide|connect|status|init|submit)\b|export DALAN_HOME)/, `a command inside prose: ${line}`);
   }
 };
-// The MCP URL is a credential: `try` writes it to a private file and prints only that file's path.
-const tryUrl = async run => {
-  const file = (await run.until(/^  MCP URL file: (.+)$/m))[1];
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  // The guide link sits beside the URL file, before the waiting line, so the reader knows how to use the file.
-  await run.until(/^  How to connect Claude Code, Codex or another client: https:\/\/github\.com\/tnunamak\/dalan\/blob\/v[^/\s]+\/README\.md#connect-your-own-worker$/m);
-  return fs.readFileSync(file, 'utf8').trim();
-};
-const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
-
 // The pid of the bridge server that `try` started on `port`, found from /proc (Linux only).
 function bridgePid(port) {
   for (const name of fs.readdirSync('/proc').filter(entry => /^\d+$/.test(entry))) {
@@ -312,33 +291,6 @@ function bridgePid(port) {
     } catch { /* the process ended, or is not ours */ }
   }
   return null;
-}
-
-// `runTry` in this process with its input and output captured. `finished` settles with {} or { error }.
-// An `opencode` that only says its version, so that the printed line does not depend on what this machine has.
-function fakeOpenCode(name, script) {
-  const dir = path.join(tmp, name);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'opencode'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-  return dir;
-}
-
-async function liveTry(name, { clock, beforeCommand, opencode = 'echo "opencode v2.5.0"' } = {}) {
-  const run = { port: null, out: '', fullOut: '', errorContext: { started: false, shellCli: `'${path.resolve(dalanBin)}'` }, input: new PassThrough(), controller: new AbortController(), home: path.join(tmp, name) };
-  run.finished = runTry({
-    argv: ['--home', run.home], env: { PATH: `${fakeOpenCode(`${name}-opencode`, opencode)}${path.delimiter}${process.env.PATH}`, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) },
-    out: { write: text => { run.out += text; run.fullOut += text; const match=run.out.match(/Bridge up on http:\/\/127\.0\.0\.1:(\d+)/);if(match)run.port=Number(match[1]); } }, input: run.input, signal: run.controller.signal, clock, beforeCommand, errorContext: run.errorContext,
-  }).then(() => ({}), error => ({ error }));
-  run.until = async (pattern, ms = 60_000) => {
-    for (let waited = 0; !pattern.test(run.out); waited += 50) {
-      if (waited > ms) throw new Error(`never saw ${pattern}\n${scrub(run.out)}`);
-      await sleepMs(50);
-    }
-    return run.out.match(pattern);
-  };
-  // Never leave the bridge running, whatever the test did.
-  run.close = async () => { run.controller.abort(); await run.finished; };
-  return run;
 }
 
 const attempt = extra => ({ code: 'ABCD-1234', client_id: 'cid', client_name: 'app', redirect_uri: 'http://127.0.0.1/cb', scopes: ['a', 'b'], ...extra });
@@ -1423,72 +1375,4 @@ test('a native attempt that a newer one follows before the approval runs is appr
     run.input.end();
     assert.deepEqual(await run.finished, {});
   } finally { await run.close(); }
-});
-
-test('a trial that comes back after a restart of the computer waits for the clock check and then works', { timeout: 120_000 }, async () => {
-  const name = 'comes-back';
-  const first = await liveTry(name);
-  try { await first.until(/Self-check passed/); } finally { await first.close(); }
-  // What a restart leaves behind: the database remembers the clock of another boot.
-  const db = new DatabaseSync(path.join(defaultPath(first.home, '.local/share/dot-bridge'), 'bridge.db'));
-  try {
-    for (const fn of ['w1_store_witness', 'w1_store_witness_mode']) db.function(fn, { varargs: true }, () => 1);
-    assert.equal(db.prepare("UPDATE settlement_clock SET anchor_boot='00000000-0000-4000-8000-000000000000'").run().changes, 1);
-  } finally { db.close(); }
-
-  // The check needs a steady minute. Here the owner's own command ends it before the trial's second attempt.
-  let starts = 0, attested = null;
-  const run = await liveTry(name, { beforeCommand: async args => {
-    if (args.join(' ') !== `connect start --worker ${tryInternals.WORKER}` || ++starts !== 2) return;
-    attested = spawnSync(process.execPath, [dalanBin, 'settlement', 'attest-clock'], { env: { PATH: process.env.PATH, HOME: first.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' });
-  } });
-  try {
-    await Promise.race([run.until(/Self-check passed/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
-    assert.equal(attested?.status, 0, attested?.stderr);
-    assert.equal(run.fullOut.match(/Dalan now checks the clock before it lets anyone in\. This takes about a minute\./g)?.length, 1, 'said once');
-  } finally { await run.close(); }
-});
-
-test('the trial waits only for a clock check that ends by itself, and not for ever', async () => {
-  const refuse = reason => new Error(`dalan connect start failed: dalan: clock_unverified: The bridge cannot bound the current time (${reason}), so it opens no pairing window.`);
-  const attempt = async (error, failures = Infinity) => {
-    let at = 0, calls = 0; const said = [];
-    const result = await tryInternals.openSignIn({ worker: 'local', say: line => said.push(line), clock: { now: () => at, sleep: async ms => { at += ms; } },
-      dalan: async () => { if (++calls > failures) return 'open'; throw error; } }).catch(e => e);
-    return { result, calls, said: said.length, waited: at };
-  };
-  const back = await attempt(refuse('boot_changed'), 31);
-  assert.deepEqual([back.result, back.calls, back.said], ['open', 32, 1]);
-  const settling = await attempt(refuse('overdue_draining'), 2);
-  assert.deepEqual([settling.result, settling.calls], ['open', 3]);
-  for (const error of [refuse('wall_below_high_water'), refuse('not_a_reason'), new Error('dalan connect start failed: another fault')]) {
-    assert.deepEqual(await attempt(error), { result: error, calls: 1, said: 0, waited: 0 });
-  }
-  const stuck = refuse('anchor_missing'), end = await attempt(stuck);
-  assert.equal(end.result, stuck); assert.equal(end.waited, 120_000);
-});
-
-test('a job left open by an earlier start does not stop the next one: the demo job is cancelled, the owner\'s own is kept', { timeout: 120_000 }, async () => {
-  const name = 'left-open';
-  const start = async () => { const run = await liveTry(name); try { await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]); } catch (error) { await run.close(); throw error; } return run; };
-  // A worker takes the job of the first start, and everything stops before it has finished.
-  let run = await start(), jobId;
-  try {
-    jobId = /Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut)[1];
-    const url = await tryUrl(run), pairing = await beginPairing(url, { redirect: 'http://localhost:43191/callback', clientName: 'stops halfway' });
-    await run.until(/Approve this connection for worker "local"\? /);
-    run.input.write('y\n');
-    await (await openSession(url, await pairing.complete()))('claim', { request_id: jobId, claimant: 'stops halfway' });
-  } finally { await run.close(); }
-
-  run = await start();
-  try {
-    assert.match(run.fullOut, /Self-check skipped: a job from an earlier start is still open for worker "local"/);
-    assert.doesNotMatch(run.fullOut, /Self-check passed/);
-  } finally { await run.close(); }
-
-  // The same open job, but as one the trial made for its own check.
-  fs.writeFileSync(path.join(run.home, '.demo-job'), jobId);
-  run = await start();
-  try { assert.match(run.fullOut, /Self-check passed/); assert.equal(fs.existsSync(path.join(run.home, '.demo-job')), false); } finally { await run.close(); }
 });

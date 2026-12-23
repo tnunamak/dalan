@@ -47,7 +47,7 @@
   "scripts/dalan-mixed-roots-test.mjs": [1,25],
   "scripts/dalan-storage-root-test.mjs": [1,25],
   "scripts/dalan-try-hosted-test.mjs": [11,385],
-  "scripts/dalan-try-test.mjs": [8,750],
+  "scripts/dalan-try-test.mjs": [7,700],
   "scripts/dalan-upgrade-repos-test.mjs": [2,30],
   "scripts/deadman-publication-crash-test.mjs": [1,10],
   "scripts/deadman-transport-test.mjs": [1,500],
@@ -191,5 +191,6 @@
   "src/lent-tools.test.mjs": [1,100],
   "src/mcp-sdk-binding.test.mjs": [5,480],
   "src/route-publication.test.mjs": [4,940],
+  "src/test-support/try-world.mjs": [1,50],
   "src/w1-holds-clock.test.mjs": [1,25]
 }

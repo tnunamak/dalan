@@ -153,7 +153,9 @@ test('each agent works in the job\'s folder, however it finds its folder, and th
   const bytes = () => fs.readdirSync(yours, { recursive: true }).sort().map(name => path.join(yours, name)).filter(name => fs.statSync(name).isFile()).map(name => [name, fs.readFileSync(name, 'base64')]);
   const before = bytes();
   // Your shell, npm and a Git hook leave these behind; each names the folder the runner is started in.
-  const env = { PWD: yours, OLDPWD: yours, INIT_CWD: yours, npm_config_local_prefix: yours, GIT_DIR: path.join(yours, '.git'), GIT_WORK_TREE: yours };
+  const env = { PWD: yours, OLDPWD: yours, INIT_CWD: yours, npm_config_local_prefix: yours, GIT_DIR: path.join(yours, '.git'), GIT_WORK_TREE: yours,
+    // Settings of a parent `git -c`: this one would turn Dalan's own fetch of the job, and the agent's, to your repository.
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${yours}/.git.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/ex/repo' };
   const run = runner(t, w, { cwd: yours, env });
   let done = 0;
   // Claude Code and OpenCode 2 ask the system, OpenCode 1 reads PWD; tools started by npm or Git read the others.
@@ -433,6 +435,8 @@ test('the command line is read as written, and the command gets your environment
   assert.match(resolveHelp(['worker', 'run', '--help']).text, /run NAME/);
   assert.deepEqual(commandEnv({ A: '1', DALAN_HOME: 'h', BRIDGE_PATH_SECRET: 's', URL: 'http://x/s3cret/mcp' }, ['s3cret']), { A: '1' });
   assert.deepEqual(commandEnv({ A: '1', PWD: '/mine', GIT_DIR: '/mine/.git', GIT_AUTHOR_NAME: 'me' }, [], '/job'), { A: '1', GIT_AUTHOR_NAME: 'me', PWD: '/job' });
+  const signIn = { GIT_SSH_COMMAND: 'ssh -i key', GIT_ASKPASS: '/ask', GIT_CONFIG_GLOBAL: '/me/.gitconfig', GIT_SSL_CAINFO: '/ca' };
+  assert.deepEqual(commandEnv({ ...signIn, GIT_CONFIG_PARAMETERS: "'core.hooksPath'='/mine'", GIT_EXEC_PATH: '/mine', GIT_TRACE: '/mine/log' }), signIn);
   assert.ok(jobText({ brief: '--rm', execution_scope: 'read-only' }).startsWith('A job from Dalan.'));
   assert.deepEqual(patchPieces('diff --git a/x b/x\n1\ndiff --git a/y b/y\n2\n', 30).length, 2);
   assert.throws(() => patchPieces('diff --git a/x b/x\n123456789\n', 10), /too large/);
