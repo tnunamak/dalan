@@ -10,7 +10,7 @@ import {INVALID_SUBMIT_CONTROLS,validateSubmitControls,validateSubmitWaiting} fr
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
-import {checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
+import {blockedReportReason,checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {pendingRequesterGet,requesterWaitDisposition} from './requester-result-view.mjs';
 import { createOwnerWaitResponses } from './owner-wait-response.mjs';
 import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
@@ -109,7 +109,7 @@ import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detache
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
-import {movedFinishReplay,lateRefusalReply,allowedNow,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
+import {movedFinishReplay,lateRefusalReply,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -133,7 +133,8 @@ import { buildTestSummary } from './build-test-summary.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun, settleOverdueVerifications, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { admittedW5, checkPreparation, readW5Admission } from './w5-admission-contribution.mjs';
-import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv, copyPinnedSource } from './projects.mjs';
+import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
+import { createPinCopier } from './pin-copy.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
@@ -365,7 +366,7 @@ const store = new Store(bridgeDb,{
   ...(readEnv('DALAN_WORKSPACE_RECLAIM')==='1'?{workspaceReclaimGate:{enabled:true}}:{}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
-  copyRepositoryPin:copyPinnedSource,
+  copyRepositoryPin:createPinCopier({ready:pinOffers.ready}),
   readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),
   publicationBar:(repo,effect)=>{try{return publicationBar({grant:readMaterializeGrant(path.join(configDir,'materialize.json')),repo,effect,standing:true});}catch(error){return {code:error.local_code,message:error.message};}},
   upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true}),managedUpdate:pendingUpdate(home)?.phase==='switched',backupMigration:pendingBackupMigration(home)},
@@ -2825,6 +2826,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'release': {
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      // As for a finish: the copy the move needs is made while the server answers other calls.
+      if(a.end_context?.detail!=='refused') await store.readyMove(requestId,claimId,worker);
       const receipt=store.releaseWorkerClaim(requestId,claimId,a.epoch,a.note,{subject,worker,connectionId,endContext:a.end_context});
       // The release may carry the worker's own question, or be the point where Dalan has something to say or ends the job.
       if(!receipt.duplicate) notifyAttachedWaiter(requestId);
@@ -2847,6 +2850,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         workspaceFence();
         const finishFence=()=>store.assertFinishConnection(requestId,claimId,subject,worker,connectionId,{finishing:true});
         finishFence();
+        // A finish that may pass the job on waits for the next worker's copy of the repository here, not inside the write.
+        if(finishEnds(store.db,requestId,{outcome:a.outcome,reason:blockedReportReason(a.summary),failureType:a.failure_type,patched:false})) {
+          await store.readyMove(requestId,claimId,worker);
+          finishFence();
+        }
         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
         const existing=findExisting();
         // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.

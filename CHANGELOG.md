@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+When the worker that has a job disappears, Dalan can give the job to another worker you allowed. When a worker refuses a job, the decision is yours.
+
+### Changes
+
+- **A job no longer waits for a worker that is gone.** A job that names no worker can pass to another worker you allowed for its repository: after 30 minutes without a sign of work, when its worker says it cannot do it, or after it handed the job back 5 times. It stays at most 3 workers' turns, and never goes to a worker that may publish or push more than the first. `"carry_jobs": false` in `limits.json` turns this off; `"claim_silence_ms"` and `"handback_cap"` change the limits.
+- **You can leave the worker name out when several workers are set up.** Dalan picks one that you allowed for the repository. Name a worker when the job must stay with it.
+- **A refusal for safety ends the job.** Dalan offers it to no other worker. You get the worker's reason at once, and no command for sending the job elsewhere. A refusal that arrives after the job passed on counts too.
+- **An ending with no clear reason also stops the job,** and you read the worker's own words.
+- **A worker that has used up its allowance hands the job back to you,** and the message names the other workers that are free.
+- **You hear once about a job that is stuck,** with why it stays and what you can do.
+- **Dalan keeps answering while it copies a repository for the next worker.**
+
 ## 0.9.110
 
 A change that comes back is now tested on your Linux computer once you allowed the repository's tests, and Dalan says why when that cannot work. A worker's change no longer loses its last lines without a word.

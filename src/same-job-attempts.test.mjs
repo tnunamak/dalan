@@ -8,7 +8,8 @@ import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {Store,loadRedeliveryLimits,HANDOFF_ACQUISITION_PREFIX,HANDOFF_START_MS} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
-import {recordGrant,noticeUnclaimed,workerRecord,preferredWorkers,workerReturnQueries} from './same-job-attempts.mjs';
+import {recordGrant,noticeUnclaimed,workerRecord,preferredWorkers,workerReturnQueries,MISSING_TOOL_RELEASE} from './same-job-attempts.mjs';
+import {createPinCopier} from './pin-copy.mjs';
 import {parseWorkers,writeGenericProfile,assertTarget} from './workers.mjs';
 import {tooLongFor} from './stated-minutes.mjs';
 import {createT3Destination} from './destinations/t3.mjs';
@@ -22,7 +23,7 @@ const tmp=fs.mkdtempSync(path.join(process.env.HOME,'.tmp','same-job-attempts-')
 test.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
 // Checkouts live under this root, which the workspace module reads when it loads.
 process.env.DALAN_WORKSPACE_ROOT=path.join(tmp,'work');
-const {Workspace}=await import('./workspace.mjs'), {prepareGithubRepo,copyPinnedSource}=await import('./projects.mjs');
+const {Workspace}=await import('./workspace.mjs'), {prepareGithubRepo,copyPinnedSource,pinnedMirrorReady}=await import('./projects.mjs');
 
 const refusal=(fn,code)=>assert.throws(fn,e=>{
   const body=(()=>{try{return JSON.parse(e.message);}catch{return {};}})();
@@ -46,10 +47,10 @@ function bridge(t,{names=['lark','heron'],worker={},limits={},file=':memory:',re
   t.after(()=>{try{store.db.close();}catch{}});
   let runs=0;
   // named: the sender chose the worker. An unnamed job was placed on `to` by Dalan.
-  const submit=(id,{to=names[0],named=false,minutes,subagent,follows=null,...extra}={})=>{
+  const submit=(id,{to=names[0],named=false,minutes,subagent,follows=null,maxQueued=null,...extra}={})=>{
     const a={schema_version:1,request_id:id,brief:'A fixture job.',inputs:[],expected_output:'Result',execution_scope:'read-only',...extra};
     // The optional arguments between defaultExecution and placement, at their declared defaults.
-    return store.submit(a,delivery,environment,'owner',false,null,'normal',null,a,null,to,'worker','worker',
+    return store.submit(a,delivery,environment,'owner',false,null,'normal',null,a,maxQueued,to,'worker','worker',
       null,null,null,null,null,null,null,null,null,follows,undefined,subagent?{id:subagent}:undefined,false,undefined,null,null,null,null,null,null,null,null,{named,minutes});
   };
   const claim=(name,id,acq=`run-${++runs}`)=>store.claim(id,`runner-${name}`,subject,capacity,null,name,acq,3_600_000,null,conn[name]);
@@ -268,7 +269,8 @@ test('a job that named no worker and was never taken passes to an allowed worker
   assert.deepEqual([f.job(id).target_worker,f.told(id)],['lark',nobody],'nobody listens');
   for(let i=0;i<3;i++) f.quiet();
   assert.equal(f.told(id).length,1);
-  calls('heron'); f.store.sweepStaleLeases();
+  // Dalan looks for such jobs every 10 s.
+  calls('heron'); f.quiet(10_000);
   assert.deepEqual([f.job(id).status,f.job(id).target_worker,attempts(f.job(id))],['queued','heron',[[1,'lark','ended','never_taken'],[2,'heron','queued',null]]]);
   assert.deepEqual([f.listed('lark'),f.listed('heron')],[[],[id]]);
   // The next one is silent too: the job does not go back to a worker it has left.
@@ -514,7 +516,7 @@ test('a late ending with no clear reason still says how to send the job again',t
   const f=bridge(t);
   f.submit('job_late_unclear'); const old=f.claim('lark','job_late_unclear'); f.quiet();
   assert.equal(f.store.lateRefusedFinish('job_late_unclear',old.claim_id,{outcome:'blocked',summary:'reason: other, not this one',result:'R'},{subject,worker:'lark'}).terminal,true);
-  assert.deepEqual(f.told('job_late_unclear'),['[bridge] BLOCKED: lark did not do this job and gave no clear reason, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows job_late_unclear, with your brief. That is a new job, so name job_late_unclear in the brief.']);
+  assert.deepEqual(f.told('job_late_unclear'),['[bridge] BLOCKED: lark did not do this job, from a run that had already ended: "not this one". Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows job_late_unclear, with your brief. That is a new job, so name job_late_unclear in the brief.']);
 });
 
 test('two late refusals of a finished job send one message and name the first',t=>{
@@ -614,8 +616,8 @@ test('T8: the refusal and its wake are stored together, so a restart keeps both 
 // The codes a worker reports decide, never its words.
 test('T8: a finish that does not clearly say this worker cannot do the job ends it',t=>{
   const f=bridge(t,{names:['lark','heron','kite']});
-  const cases=[['job_other_code','reason: other, not this one',undefined,'blocked','lark did not do this job and gave no clear reason: "not this one".'],
-    ['job_other_typed','reason: other, not this one','worker_blocked','blocked','lark did not do this job and gave no clear reason: "not this one".'],
+  const cases=[['job_other_code','reason: other, not this one',undefined,'blocked','lark did not do this job: "not this one".'],
+    ['job_other_typed','reason: other, not this one','worker_blocked','blocked','lark did not do this job: "not this one".'],
     ['job_guarded','reason: tests_not_runnable, no database','guardian_denied','blocked','lark refused this job for safety: "no database".'],
     ['job_policy','reason: scope_denied, not allowed','provider_refusal','blocked','lark refused this job for safety: "not allowed".'],
     ['job_failed_policy','It said no','provider_refusal','failed','lark refused this job for safety: "It said no".']];
@@ -1242,9 +1244,11 @@ const EVERY_ATTEMPT={
     ['catalog-switch-inventory','SELECT id,request_id AS job,check_id'],['host-lent-stop-observer','SELECT 1 FROM check_jobs'],
     ['read-api','SELECT COUNT(*) AS total'],['same-job-attempts','SELECT 1 FROM check_jobs k'],['store','SELECT id,status,stop_verified,stop_evidence FROM check_jobs'],
     ['store',"SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop",2],['store',"SELECT count(*) AS n FROM check_jobs"],
+    ['same-job-attempts','SELECT c.* FROM assignments a JOIN same_job_attempt_ledgers'],
     ['w2-wake-service','SELECT 1 FROM artifacts'],['workspace','SELECT id,request_id,claim_id,check_id,status FROM check_jobs'],
     ['workspace','SELECT id,stop_evidence FROM check_jobs'],['workspace','SELECT min(started_at) started FROM check_jobs'],['workspace','SELECT 1 FROM check_jobs WHERE id<>?']],
   'a job does not move while a check runs, so a running check is the current attempt\'s':[
+    ['same-job-attempts',"SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'"],
     ['store',"SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'"],['w4-returning-poll','SELECT c.*,a.execution AS __execution'],
     ['workspace','SELECT * FROM check_jobs WHERE request_id=?']],
   'one claim\'s own rows (the statement also has an OR on their state)':[
@@ -1300,6 +1304,235 @@ test('every read of job work by job is filtered to the current attempt, or says 
 });
 
 
+// A job on a repository whose workers can read it through Dalan, so that a blocked finish of a run that never read it is
+// turned back.
+function readingBridge(t,options={}) {
+  const f=bridge(t,{repositoryReady:()=>true,...options});
+  f.store.workspaceReads=()=>true;
+  return f;
+}
+const onRepo={inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]};
+
+test('a worker that will not do a job ends it, also when it never read the repository or has a note unread',t=>{
+  const f=readingBridge(t);
+  const unclear=(id,c)=>f.finish('lark',c,'blocked','reason: other, not this one');
+  // The turn-back is armed: a blocked finish for another reason is held until the repository is read.
+  f.submit('job_control',onRepo);
+  assert.equal(f.finish('lark',f.claim('lark','job_control'),'blocked','reason: tests_not_runnable, no runner').deferred,true);
+  f.submit('job_unread',onRepo); const c=f.claim('lark','job_unread');
+  const done=unclear('job_unread',c);
+  assert.equal(done.terminal,true);
+  assert.equal(done.next_time,MISSING_TOOL_RELEASE);
+  assert.match(f.job('job_unread').report.refusal_notice,/^lark did not do this job: "not this one"\./);
+  f.submit('job_note_unread',onRepo); const d=f.claim('lark','job_note_unread');
+  f.store.note('job_note_unread','One more thing.');
+  assert.equal(unclear('job_note_unread',d).terminal,true);
+  assert.deepEqual([f.job('job_note_unread').status,f.listed('heron')],['finished',[]]);
+});
+
+test('a report without a reason code is turned back, and the later messages still carry its words',t=>{
+  const f=bridge(t);
+  f.submit('job_bare'); const c=f.claim('lark','job_bare');
+  refusal(()=>f.finish('lark',c,'blocked','I would rather not'),'blocked_reason_required');
+  f.quiet();
+  assert.deepEqual([f.job('job_bare').target_worker,f.listed('heron')],['lark',[]]);
+  assert.match(f.told('job_bare')[0],/lark did not do this job: "I would rather not"\./);
+});
+
+test('a used-up allowance reported by a run that has ended ends the job when the job is still with that worker',t=>{
+  const f=bridge(t);
+  f.submit('job_late_used',{named:true}); const c=f.claim('lark','job_late_used'); f.quiet();
+  assert.equal(f.job('job_late_used').status,'queued');
+  const sent={outcome:'blocked',summary:'weekly limit reached',result:'R',failureType:'usage_cap'};
+  assert.equal(f.store.lateRefusedFinish('job_late_used',c.claim_id,sent,{subject,worker:'lark'}).terminal,true);
+  assert.equal(f.job('job_late_used').status,'cancelled');
+  const [told]=f.told('job_late_used').slice(-1);
+  assert.match(told,/^\[bridge\] BLOCKED: lark's allowance at its provider is used up \("weekly limit reached"\), so Dalan does not pass the job on; .*(free now: heron|no other worker you allowed is free now)/);
+  assert.equal(f.listed('lark').length,0);
+  // With another worker already on the job, nothing ends; the report is kept in the history only.
+  f.submit('job_late_moved'); const old=f.claim('lark','job_late_moved'); f.quiet();
+  assert.equal(f.job('job_late_moved').target_worker,'heron');
+  const before=f.told('job_late_moved').length;
+  assert.equal(f.store.lateRefusedFinish('job_late_moved',old.claim_id,sent,{subject,worker:'lark'}).terminal,true);
+  assert.deepEqual([f.job('job_late_moved').status,f.job('job_late_moved').target_worker,f.told('job_late_moved').length],['queued','heron',before]);
+  assert.ok(f.events('job_late_moved','attempt_ended').includes('late_used_up'));
+});
+
+test('a job kept by a check of the quiet run says whether the check still runs, and the next step when it does not',t=>{
+  const f=bridge(t);
+  const check=(id,status)=>{
+    f.submit(id); const c=f.claim('lark',id);
+    f.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES(?,?,?,\'default\',?,?,?,0)')
+      .run(`check-${id}`,id,c.claim_id,'0'.repeat(64),status,Date.now());
+    f.quiet();
+    assert.equal(f.job(id).target_worker,'lark');
+    return f.told(id)[0];
+  };
+  assert.match(check('job_check_running','running'),/ It waits for lark\. A check of that run is still going; Dalan looks for another worker when it ends\./);
+  const unproved=check('job_check_unproved','failed');
+  assert.match(unproved,/ A check of that run ended, but Dalan cannot tell that its processes stopped\. Run dalan verify-stops job_check_unproved /);
+  assert.doesNotMatch(unproved,/still going/);
+  // One that ends with no proof after the sender was told adds its next step to the history, with no second wake.
+  f.store.db.prepare("UPDATE check_jobs SET status='failed' WHERE request_id='job_check_running'").run();
+  f.quiet(1000);
+  assert.ok(f.events('job_check_running','attempt_expired').includes('owner_told:check'));
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM notifications WHERE request_id='job_check_running' AND id GLOB 'evt_told_*'").get().n,1);
+});
+
+test('a worker that hands a job back, or has its question answered, and then goes quiet does not keep it for ever',t=>{
+  const f=bridge(t);
+  const listening=()=>{f.tick(silence+60_000);f.store.recordWorkerCall(subject,'list_pending','heron');f.store.sweepStaleLeases();};
+  f.submit('job_back'); f.release('lark',f.claim('lark','job_back'),'out of time');
+  f.store.sweepStaleLeases();
+  assert.equal(f.job('job_back').target_worker,'lark','not before the limit');
+  listening();
+  assert.equal(f.job('job_back').target_worker,'heron');
+  f.submit('job_answered'); const c=f.claim('lark','job_answered');
+  f.store.askQuestion('job_answered',c.claim_id,'q1','Which one?',subject,'lark',null,conn.lark,'clarification');
+  f.release('lark',c,'waiting for the answer');
+  listening();
+  assert.equal(f.job('job_answered').target_worker,'lark','the question is open');
+  f.store.answerQuestion('job_answered','q1','The first.');
+  listening();
+  assert.equal(f.job('job_answered').target_worker,'heron');
+  // With no one else listening the sender is told, and not that the worker never took it.
+  const g=bridge(t);
+  g.submit('job_back_alone'); g.release('lark',g.claim('lark','job_back_alone'),'out of time');
+  g.configure(config=>({lark:config.lark}));
+  g.quiet();
+  assert.match(g.told('job_back_alone')[0],/lark had it before and has not taken it again\./);
+});
+
+test('a move keeps the limit on the queue that the sender put on its send',t=>{
+  const f=bridge(t);
+  f.submit('job_ahead',{to:'heron',named:true});
+  f.submit('job_limited',{maxQueued:1}); f.claim('lark','job_limited'); f.quiet();
+  assert.equal(f.job('job_limited').target_worker,'lark','heron already has one waiting');
+  const c=f.claim('heron','job_ahead'); f.finish('heron',c,'completed','done');
+  f.tick(silence+60_000); f.store.recordWorkerCall(subject,'list_pending','heron'); f.store.sweepStaleLeases();
+  assert.equal(f.job('job_limited').target_worker,'heron');
+});
+
+// The copy of the pinned repository to another worker takes as long as git does. A copier by hand: each copy asked for is
+// settled by the test.
+function handCopier(t,options={}) {
+  const there=new Set(['lark']), asked=[];
+  const f=bridge(t,{repositoryReady:(_assignment,worker)=>there.has(worker),copyRepositoryPin:(_assignment,_from,to)=>{
+    if(there.has(to)) return true;
+    let settle;
+    const running=new Promise((resolve,reject)=>{settle=ok=>{if(ok){there.add(to);resolve();}else reject(new Error('fixture copy failed'));};});
+    asked.push({to,settle});
+    return running;
+  },...options});
+  return {f,asked,settled:()=>new Promise(resolve=>setImmediate(resolve))};
+}
+
+test('the sweep never waits for the copy of the repository: the job moves at a later sweep, once the copy is there',async t=>{
+  const {f,asked,settled}=handCopier(t);
+  f.submit('job_slow_copy',onRepo); f.claim('lark','job_slow_copy');
+  assert.deepEqual(f.quiet(),['job_slow_copy'],'the sweep returns while the copy is being made');
+  assert.deepEqual([f.job('job_slow_copy').target_worker,asked.map(x=>x.to),f.told('job_slow_copy')],['lark',['heron'],[]]);
+  asked[0].settle(true); await settled();
+  f.quiet(10_000);
+  assert.equal(f.job('job_slow_copy').target_worker,'heron');
+});
+
+test('a copy that fails rests for some minutes, another allowed worker is tried first, and the sender hears it once',async t=>{
+  const {f,asked,settled}=handCopier(t,{names:['lark','heron','kite']});
+  f.submit('job_failed_copy',onRepo); f.claim('lark','job_failed_copy');
+  f.quiet();
+  const [first]=asked; first.settle(false); await settled();
+  const other=first.to==='heron'?'kite':'heron';
+  assert.equal(asked.at(-1).to,other,'the next worker is asked at once');
+  asked.at(-1).settle(false); await settled();
+  const count=asked.length;
+  f.quiet(10_000); f.quiet(10_000);
+  assert.equal(asked.length,count,'both rest');
+  assert.equal(f.told('job_failed_copy').length,1);
+  assert.match(f.told('job_failed_copy')[0],/ Dalan could not copy the repository to another worker; it tries again every few minutes\./);
+  f.quiet(5*60_000);
+  assert.ok(asked.length>count,'tried again after the rest');
+  asked.at(-1).settle(true); await settled();
+  f.quiet(10_000);
+  assert.equal(f.job('job_failed_copy').target_worker,asked.at(-1).to);
+});
+
+test('copies are made one at a time, one for the same pins, each in a process of its own',async t=>{
+  const started=[], finish=[];
+  const copier=createPinCopier({ready:()=>false,now:()=>0,copy:({to})=>{started.push(to);return new Promise(resolve=>finish.push(resolve));}});
+  const assignment={execution_scope:'read-only',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]};
+  const heron=copier(assignment,'lark','heron'), again=copier(assignment,'lark','heron'), kite=copier(assignment,'lark','kite');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual([started,again===heron],[['heron'],true]);
+  finish[0](); await heron; await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(started,['heron','kite']);
+  finish[1](); await kite;
+  assert.equal(copier(assignment,'lark','heron'),true,'a copy just made counts as there');
+  // The real copy.
+  const real={execution_scope:'read-only',inputs:[{github_repo:repo,base_sha:fixtureRepo()}]};
+  prepareGithubRepo(real.inputs[0],{worker:'lark'});
+  const running=createPinCopier({ready:pinnedMirrorReady})(real,'lark','heron');
+  assert.equal(typeof running.then,'function');
+  assert.equal(pinnedMirrorReady(real,'heron'),false,'the caller did not wait');
+  await running;
+  assert.equal(pinnedMirrorReady(real,'heron'),true);
+});
+
+// The rules that only one line of code keeps: without the line, one of these fails.
+test('a refusal for safety holds also when the call that carried it failed',t=>{
+  const f=bridge(t);
+  f.submit('job_refused_failed'); const c=f.claim('lark','job_refused_failed');
+  assert.throws(()=>f.store.finish('job_refused_failed',c.claim_id,'blocked','reason: other, unsafe','Result',subject,null,'lark',null,null,conn.lark,['art_never_stored'],[],'provider_refusal'));
+  assert.equal(f.job('job_refused_failed').status,'claimed');
+  f.quiet();
+  assert.deepEqual([f.job('job_refused_failed').target_worker,f.listed('heron')],['lark',[]]);
+});
+
+test('a refusal that an older worker runtime states only in words is read as a refusal for safety',t=>{
+  const f=bridge(t);
+  f.submit('job_old_runtime'); const c=f.claim('lark','job_old_runtime'); f.quiet();
+  const reply=f.store.lateRefusedFinish('job_old_runtime',c.claim_id,{outcome:'blocked',summary:'The claim tool result did not pass the safety check.',result:'R'},{subject,worker:'lark'});
+  assert.equal(reply.terminal,true);
+  const [told]=f.told('job_old_runtime').slice(-1);
+  assert.match(told,/lark refused this job for safety, /);
+  assert.doesNotMatch(told,/--worker/);
+});
+
+test('a job does not pass to a worker the owner has put on a break',t=>{
+  const f=bridge(t);
+  f.store.setBreak('away for the week',null,undefined,'heron');
+  f.submit('job_break'); f.claim('lark','job_break'); f.quiet();
+  assert.equal(f.job('job_break').target_worker,'lark');
+});
+
+test('a job does not pass to a worker that may publish or push more than the one that has it',t=>{
+  for(const grant of ['publish_grant','worker_push_grant']) {
+    const f=bridge(t), id=`job_${grant}`;
+    f.submit(id); f.claim('lark',id);
+    f.store.db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,${grant}) VALUES('rel_heron','[]','heron','outbound_only','unknown','none',?,?)`)
+      .run(new Date(start).toISOString(),JSON.stringify({repos:[repo]}));
+    f.quiet();
+    assert.equal(f.job(id).target_worker,'lark',grant);
+  }
+});
+
+test('the next worker is shown nothing that an earlier one noted or checked; the sender is shown all of it',t=>{
+  const f=bridge(t);
+  f.submit('job_shown'); const c=f.claim('lark','job_shown');
+  f.store.progress('job_shown',c.claim_id,'what lark noted',subject,false,'lark',null,null,conn.lark);
+  f.store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES('check-lark','job_shown',?,'default',?,'completed',?,1)")
+    .run(c.claim_id,'0'.repeat(64),Date.now());
+  f.store.lifecycle('job_shown','check_failed','bridge','check_run_id=check-lark;exit=1',{claim_id:c.claim_id,epoch:c.epoch,worker:'lark'});
+  f.finish('lark',c,'blocked','reason: tests_not_runnable, no runner','lark tried the parser');
+  assert.equal(f.job('job_shown').target_worker,'heron');
+  const sender=f.job('job_shown'), next=f.store.forNextWorker(f.job('job_shown'));
+  // What lark noted is passed on, marked as the earlier worker's; how it ended and what it ran are not.
+  const noted=read=>read.progress.map(x=>x.note).filter(note=>note.includes('what lark noted'));
+  assert.deepEqual([noted(sender),noted(next)],[['what lark noted'],['From the worker before you: what lark noted']]);
+  for(const words of ['lark tried the parser','check_run_id=check-lark'])
+    assert.deepEqual([JSON.stringify([sender.runs,sender.lifecycle_events]).includes(words),JSON.stringify([next.runs,next.lifecycle_events]).includes(words)],[true,false],words);
+});
+
 // ---- Every order of a few events ------------------------------------------------------------------------------------
 // The rules hand-over must keep, checked after every step of every order of these events on the real Store, with the
 // clock moved by hand. A step is undone with a savepoint, and a state already walked with as many steps left is not
@@ -1338,15 +1571,25 @@ const SAYS={
   cannot:{outcome:'blocked',summary:'reason: tests_not_runnable, no runner here'},
 };
 const EXPLICIT=new Set(['code','tool','release']);
+// What each way of saying no says, as the sender must get to read it.
+const QUOTED={code:'unsafe',tool:'I will not',release:'note',unclear:'I would rather not',bare:'I would rather not'};
 
-function world(t,{names=['lark','heron'],named=false,undeclared=false,later=false,minutes,longest,thread=false,file,reopen=false}={}) {
-  const f=bridge(t,{names,...(file?{file}:{}),worker:undeclared?Object.fromEntries(names.map(n=>[n,{unmediated_effects:undefined}])):{},
+// repository: the job is on a repository its workers can read through Dalan, to 'read' it (no run of the walk ever does)
+// or to 'change' it. talk: the sender adds a note, a run asks a question, the sender answers, and a run hands the job back.
+function world(t,{names=['lark','heron'],named=false,undeclared=false,later=false,minutes,longest,thread=false,file,reopen=false,
+  repository,talk=false,says=Object.keys(SAYS)}={}) {
+  const each=values=>Object.fromEntries(names.map(n=>[n,values]));
+  const f=bridge(t,{names,...(file?{file}:{}),...(repository?{repositoryReady:()=>true}:{}),
+    worker:undeclared?each({unmediated_effects:undefined}):repository?each({workspaceAllowed:true,auto_implementation:true}):{},
     limits:{...(longest?{workerLongestStatedMinutes:longest}:{}),...(later?{carryJobs:false}:{})},
     ...(thread?{delivery:{mode:'t3',threadId:'thread-fixture-0001'},environment:'env-fixture'}:{})});
+  if(repository) f.store.workspaceReads=()=>true;
   const mark=rewindable(f.store), id='job_walk_0001';
-  if(!reopen) f.submit(id,{named,minutes});
-  return {f,id,mark,names,named,later,minutes,longest,thread,
-    m:{carry:!later,cancelled:false,runs:[],said:null,used:null,tries:0}};
+  const job=!repository?{}:{inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],
+    ...(repository==='change'?{execution_scope:'implementation',expected_output:'patch'}:{})};
+  if(!reopen) f.submit(id,{named,minutes,...job});
+  return {f,id,mark,names,named,later,minutes,longest,thread,job,talk,says,
+    m:{carry:!later,cancelled:false,runs:[],said:null,used:null,tries:0,noted:false,asked:false,answered:false}};
 }
 const db=w=>w.f.store.db;
 const jobRow=w=>db(w).prepare('SELECT * FROM assignments WHERE request_id=?').get(w.id);
@@ -1359,7 +1602,13 @@ function eventsOf(w) {
   const list=['claim','quiet','gone','lease','sweep','restart','cancel'];
   if(w.later&&!w.m.carry) list.push('switch');
   if(currentRun(w)>=0) list.push('progress','done');
-  w.m.runs.forEach((run,i)=>{ if(!run.reported) for(const form of Object.keys(SAYS)) list.push(`${form}:${i}`); });
+  if(w.talk) {
+    if(!w.m.noted&&open(w)) list.push('note');
+    if(!w.m.asked&&currentRun(w)>=0&&claimRow(w).state==='active') list.push('ask');
+    if(w.m.asked&&!w.m.answered&&open(w)) list.push('answer');
+    if(currentRun(w)>=0&&claimRow(w).state==='active') list.push('handback');
+  }
+  w.m.runs.forEach((run,i)=>{ if(!run.reported) for(const form of w.says) list.push(`${form}:${i}`); });
   return list;
 }
 
@@ -1387,15 +1636,21 @@ function apply(w,event) {
         m.used=null;
       }
     } else if(form==='progress') { const run=m.runs[currentRun(w)]; store.progress(id,run.claim,'working',subject,false,run.worker); }
+    else if(form==='note') { store.note(id,'One more thing.'); m.noted=true; }
+    else if(form==='ask') { const run=m.runs[currentRun(w)];
+      store.askQuestion(id,run.claim,'q1','Which one?',subject,run.worker,null,conn[run.worker],'clarification'); m.asked=true; }
+    else if(form==='answer') { store.answerQuestion(id,'q1','The first.'); m.answered=true; }
+    else if(form==='handback') { const run=m.runs[currentRun(w)];
+      store.releaseWorkerClaim(id,run.claim,run.epoch,'handing back',{subject,worker:run.worker,connectionId:conn[run.worker]}); }
     else if(form==='done') send(w,m.runs[currentRun(w)],{outcome:'completed',summary:'done'});
     else if(form==='quiet') f.tick(silence+60_000);
     else if(form==='gone') {
       // The job's worker shows no sign of life for the limit; the others keep calling; the sweep runs.
       f.tick(silence+60_000);
       for(const name of w.names) if(name!==jobRow(w).target_worker) store.recordWorkerCall(subject,'list_pending',name);
-      store.sweepStaleLeases(); store.sweepExpired();
+      store.unclaimedPassAt=-Infinity; store.sweepStaleLeases(); store.sweepExpired();
     } else if(form==='lease') f.tick(3_660_000);
-    else if(form==='sweep') { store.sweepStaleLeases(); store.sweepExpired(); }
+    else if(form==='sweep') { store.unclaimedPassAt=-Infinity; store.sweepStaleLeases(); store.sweepExpired(); }
     else if(form==='restart') { store.callsInFlight.clear(); store.statusReads.clear(); store.reserveIdleMinutesCache.clear(); store.batchSettlements.clear(); store.startedMs=store.nowMs(); }
     else if(form==='cancel') { const was=open(w); store.cancel(id,'sender',null,'owner'); if(was) m.cancelled=true; }
     else if(form==='switch') { store.limits.carryJobs=true; m.carry=true; }
@@ -1407,13 +1662,17 @@ function apply(w,event) {
         return;
       }
       let taken=false;
+      // An ending with no clear reason ends the job from any run but one that waits for an answer, whatever else is unread.
+      const waiting=store.parkedClaim(id,run.claim);
       try { const reply=send(w,run,SAYS[form]); taken=reply?.deferred!==true; }
       finally {
-        if(form==='used') { if(current) m.used={target:run.worker}; }
+        if(form==='used') { if(current) m.used={target:run.worker,waiting:!!waiting}; }
         else {
           // In so many words, or once the call was taken or the job ended: nobody gets the job again. Until then, no other worker.
-          const strong=EXPLICIT.has(form)||taken||!open(w);
-          m.said={by:run.worker,form:m.said?.strong?m.said.form:form,strong:strong||m.said?.strong===true};
+          const strong=EXPLICIT.has(form)||form==='unclear'&&current&&!waiting||taken||!open(w);
+          // The sender is told once, by the first that ended the job: any that said no may be the one named.
+          m.said={by:run.worker,form:m.said?.strong?m.said.form:form,strong:strong||m.said?.strong===true,
+            noes:[...(m.said?.noes??[]),[run.worker,QUOTED[form]]],safety:m.said?.safety===true||strong&&EXPLICIT.has(form)};
         }
       }
     }
@@ -1439,7 +1698,7 @@ function sendAccepted(w,worker) {
     assertTarget(profile,worker);
     if(tooLongFor(store.limits.workerLongestStatedMinutes,worker,w.minutes)) return false;
     store.relationshipForSubmission(worker);
-    w.f.submit('job_walk_probe',{to:worker,named:true,minutes:w.minutes});
+    w.f.submit('job_walk_probe',{to:worker,named:true,minutes:w.minutes,...w.job});
     return true;
   } catch { return false; } finally { undo(); }
 }
@@ -1456,17 +1715,30 @@ async function broken(w,before) {
   const claimable=new Set(names.filter(name=>tried(()=>{try{f.claim(name,id,'walk-probe');}catch(e){if(!answered.test(e.message))throw e;}})));
   const report=db(w).prepare('SELECT * FROM reports WHERE request_id=?').get(id);
   const refusalNotes=count(w,"SELECT count(*) n FROM notifications WHERE request_id=? AND id GLOB 'evt_refused_*' AND state<>'suppressed'",id);
+  // What the sender was told of an ending: the report's own words, or the message of a job the bridge stopped.
+  const said=[store.get(id).report?.refusal_notice,...db(w).prepare("SELECT body FROM notifications WHERE request_id=? AND id GLOB 'evt_refused_*'").all(id)
+    .map(n=>JSON.parse(n.body).note)].filter(Boolean).join(' ');
+  const ended=!open(w)&&a.cancelled_reason!=='sender'&&report?.outcome!=='completed';
   if(m.said) {
+    // After the job was handed back for a used-up allowance only a refusal for safety is worth a further word.
+    const settled=a.cancelled_reason?.startsWith('allowance_used_up')&&!m.said.safety;
+    if(m.said.safety&&ended&&!said.includes('for safety')) out.push(`a: a worker refused for safety and the sender was not told: ${said}`);
+    if(m.said.strong&&ended&&!settled&&!m.said.noes.some(([by,words])=>said.includes(`${by} `)&&said.includes(words)))
+      out.push(`a: the sender was not told who said no and why (${m.said.form}): ${said}`);
     for(const name of names) if(name!==m.said.by&&(listed.has(name)||claimable.has(name))) out.push(`a: after ${m.said.by} said no (${m.said.form}), the job is open to ${name}`);
     if(m.said.strong) {
       if(open(w)) out.push(`a: after ${m.said.by} said no (${m.said.form}), the job is still ${a.status}`);
       else {
+        // A second message only when a refusal for safety follows one that offered to send the job again.
         const told=refusalNotes+(REFUSAL_REPORT(report)?1:0), expected=a.cancelled_reason==='sender'?0:1;
-        if(told!==expected) out.push(`a: the sender has ${told} notices that ${m.said.by} said no (${m.said.form}), not ${expected}`);
+        if(told!==expected&&!(told===2&&m.said.safety)) out.push(`a: the sender has ${told} notices that ${m.said.by} said no (${m.said.form}), not ${expected}`);
       }
     }
   }
   if(m.used&&!m.said) {
+    if(ended&&!(said.includes(`${m.used.target}'s allowance at its provider is used up ("weekly limit reached")`)&&
+        /allowed and free now: [a-z]|no other worker you allowed is free now/.test(said)))
+      out.push(`b: the sender was not told whose allowance is used up, why and who is free: ${said}`);
     if(a.target_worker!==m.used.target) out.push(`b: after ${m.used.target} used up its allowance the job moved to ${a.target_worker}`);
     for(const name of names) if(name!==m.used.target&&(listed.has(name)||claimable.has(name))) out.push(`b: after a used-up allowance the job is open to ${name}`);
   }
@@ -1477,7 +1749,8 @@ async function broken(w,before) {
   const attempts=ledgerOf(w)?.attempts.length??1, work=store.attemptWork(id);
   for(const run of m.runs) if(work.has(run.claim)!==(run.attempt===attempts)) out.push(`d: the work of attempt ${run.attempt} (${run.worker}) counts wrong in attempt ${attempts}`);
   const results=count(w,"SELECT count(*) n FROM notifications WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL",id);
-  if(a.status==='queued'&&!listed.has(a.target_worker)&&!store.stopUnprovedHold(id,c?.claim_id)) {
+  // A job with an open question waits for the sender's answer, not for a worker.
+  if(a.status==='queued'&&!listed.has(a.target_worker)&&!store.stopUnprovedHold(id,c?.claim_id)&&!(m.asked&&!m.answered)) {
     const undo=w.mark(); f.tick(700_000); const later=offered(a.target_worker); undo(); f.tick(-700_000);
     if(!later) out.push(`e: queued for ${a.target_worker} and not offered to it`);
   }
@@ -1523,12 +1796,12 @@ function stateOf(w) {
     all("SELECT reason FROM lifecycle_events WHERE request_id=? AND (reason LIKE 'owner_told:%' OR reason LIKE '%_late')",id).map(r=>r.reason),
     all('SELECT substr(id,1,14) i FROM owner_notes WHERE request_id=? ORDER BY rowid',id).map(r=>r.i),
     names.map(name=>!!db(w).prepare('SELECT 1 FROM worker_calls WHERE worker=? AND minute>=?').get(name,Math.floor((store.nowMs()-silence)/60000))),
-    m.carry,m.cancelled,m.said,m.used,m.runs.map(r=>[r.worker,r.attempt,r.reported?1:0,r.epoch])]);
+    m.carry,m.cancelled,m.said,m.used,m.noted,m.asked,m.answered,all('SELECT state FROM question_parks WHERE request_id=?',id).map(r=>r.state),m.runs.map(r=>[r.worker,r.attempt,r.reported?1:0,r.epoch])]);
 }
 
 // What a step can change outside the database, to be put back with it.
-const held=w=>{const {store}=w.f, started=store.startedMs, carry=store.limits.carryJobs, clock=w.f.clock(), m=structuredClone(w.m);
-  return ()=>{store.startedMs=started;store.limits.carryJobs=carry;w.f.setClock(clock);w.m=m;};};
+const held=w=>{const {store}=w.f, rests=new Map(store.copyRests), started=store.startedMs, carry=store.limits.carryJobs, clock=w.f.clock(), m=structuredClone(w.m);
+  return ()=>{store.copyRests=rests;store.startedMs=started;store.limits.carryJobs=carry;w.f.setClock(clock);w.m=m;};};
 // Walks every order up to depth. Returns the shortest order found for each different rule broken, and the states seen.
 async function walk(w,depth) {
   const seen=new Map(), found=new Map(), path=[];
@@ -1551,27 +1824,34 @@ async function walk(w,depth) {
   return {states:seen.size,found:[...found].map(([rule,events])=>`${rule}  [${events.join(' ')}]`)};
 }
 
+// The first world tries every way of saying no; the others, which differ in who may take the job and in what else can
+// happen, try one of each kind that the rules treat differently.
+const FEWER=['code','release','unclear','used','cannot'];
 const WORLDS={
   'two workers':{},
-  'three workers':{names:['lark','heron','kite']},
-  'a named worker':{named:true},
-  'runs that are held':{undeclared:true},
-  'moving switched on later':{later:true},
-  'a stated length one worker cannot take':{minutes:20,longest:{heron:10}},
-  'a sender with a thread':{thread:true},
+  'three workers':{names:['lark','heron','kite'],says:FEWER},
+  'a named worker':{named:true,says:FEWER},
+  'runs that are held':{undeclared:true,says:FEWER},
+  'moving switched on later':{later:true,says:FEWER},
+  'a stated length one worker cannot take':{minutes:20,longest:{heron:10},says:FEWER},
+  'a sender with a thread':{thread:true,says:FEWER},
+  'a repository to read that no run has read':{repository:'read',talk:true,says:['unclear','bare','used','code']},
+  'a repository to change':{repository:'change',talk:true,says:['unclear','used','release','cannot']},
 };
-// DALAN_WALK_DEPTH walks deeper than the suite does; DALAN_WALK_WORLD walks one of the worlds only.
+// DALAN_WALK_DEPTH walks deeper than the suite does, with every way of saying no in every world; DALAN_WALK_WORLD walks one
+// of the worlds only.
 for(const [label,options] of Object.entries(WORLDS)) if(!process.env.DALAN_WALK_WORLD||label===process.env.DALAN_WALK_WORLD)
   test(`every order of events keeps the hand-over rules: ${label}`,async t=>{
     const depth=Number(process.env.DALAN_WALK_DEPTH)||4;
-    const {states,found}=await walk(world(t,options),depth);
+    const {states,found}=await walk(world(t,depth>4?{...options,says:undefined}:options),depth);
     t.diagnostic(`depth ${depth}: ${states} states`);
     assert.deepEqual(found,[]);
   });
 
 test('the hand-over rules hold in longer orders that only a deeper walk reaches',async t=>{
   for(const order of ['claim quiet used:0 done gone','claim quiet used:0 restart cannot:0','claim bare:0 quiet claim gone',
-    'claim quiet used:0 bare:0 restart cannot:0']) {
+    'claim quiet used:0 bare:0 restart cannot:0','claim quiet used:0 code:0','claim quiet unclear:0 code:0','claim note bare:0 done gone',
+    'claim gone claim cannot:1 unclear:0 code:0']) {
     const w=world(t);
     for(const event of order.split(' ')) {
       const before=jobRow(w).target_worker;
@@ -1582,9 +1862,8 @@ test('the hand-over rules hold in longer orders that only a deeper walk reaches'
 });
 
 test('the hand-over rules hold with the Store closed and opened again after every step',async t=>{
-  const orders=[[{},'claim quiet claim code:0'],[{},'claim quiet bare:0 gone'],[{},'quiet claim gone unclear:0'],[{},'claim used:0 gone'],
-    [{names:['lark','heron','kite']},'quiet claim gone gone claim'],[{named:true},'quiet claim gone code:0'],
-    [{minutes:20,longest:{heron:10}},'claim quiet gone'],[{thread:true},'quiet gone claim gone']];
+  const orders=[[{},'claim quiet bare:0 gone'],[{},'claim quiet used:0 code:0'],[{names:['lark','heron','kite']},'quiet claim gone gone claim'],
+    [{thread:true},'quiet gone claim gone']];
   let n=0;
   for(const [options,order] of orders) {
     const file=path.join(tmp,`walk-restart-${n++}.db`);

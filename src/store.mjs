@@ -286,6 +286,10 @@ class FacadeFinishCutoff extends Error {
 class SealedPatchTurnBack extends Error {
   constructor() { super('sealed patch finished blocked'); }
 }
+// And for unread owner notes on a report that turns out to carry a patch: it is not a refusal, so the notes come first.
+class NotesTurnBack extends Error {
+  constructor(reply) { super('owner notes unread'); this.reply=reply; }
+}
 // Thrown for the same reason: the capture rolls back, then the job passes to another worker instead of ending.
 class FinishMovesJob extends Error {
   constructor(how,summary,result,digest) {
@@ -770,6 +774,8 @@ export class Store {
     this.repositoryReady=options.repositoryReady??(()=>true);
     this.repositoryOfferReady=options.repositoryOfferReady??this.repositoryReady;
     this.copyRepositoryPin=options.copyRepositoryPin??null;
+    this.unclaimedPassAt=-Infinity;
+    this.copyRests=new Map();
     this.batchWorkerWakes=options.batchWorkerWakes===true;
     this.stamp=()=>new Date(this.nowMs()).toISOString();
     this.startedMs=this.nowMs();
@@ -3357,7 +3363,7 @@ export class Store {
       }
     }
     if(status==='queued') {
-      if(placement&&!inheritedOwnerHash) sameJobAttempts.openAtAdmission(this,id,placement);
+      if(placement&&!inheritedOwnerHash) sameJobAttempts.openAtAdmission(this,id,maxQueued===null?placement:{...placement,maxQueued});
       if(callerWaiting===true&&priority==='normal'&&!protocol&&!inheritedOwnerHash) this.reserveAdmissionLane(id,targetWorker??'dot');
       for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
     }
@@ -8125,26 +8131,36 @@ export class Store {
   // What the report says about passing the job on is written first, whether the run is live or not.
   lateSafetyRefusal(id,claimId,actor,why='safety',{release=false,words}={}) {
     return this.transaction(()=>{
-      sameJobAttempts.noteReport(this,id,claimId,why,actor);
+      sameJobAttempts.noteReport(this,id,claimId,why,actor,words);
       return sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor,why,{release,words});
     });
   }
   // Whether this claim's own finish or release is still handled the ordinary way: it is live, or the call is a release and
-  // the run is held, when that release is its stop proof. A run waiting for an answer has not ended either, except that a
-  // refusal for safety is taken from it as from one that has.
+  // the run is held, when that release is its stop proof. A run waiting for an answer has not ended either for an ending that
+  // does not clearly say the worker cannot; a refusal for safety or a used-up allowance is taken as from a run that has.
   takesOrdinaryCall(claim,{release=false,why='safety'}={}) {
-    if(why!=='safety'&&this.parkedClaim(claim.request_id,claim.claim_id)) return true;
+    if((why==='unclear'||why==='denied')&&this.parkedClaim(claim.request_id,claim.claim_id)) return true;
     const hold=this.stopUnprovedHold(claim.request_id,claim.claim_id);
     return hold?release&&!hold.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`):!this.leaseExpired(claim);
+  }
+  // For a request that may move the job: resolves when the next worker's copy of the repository is made or has failed, so
+  // that the server can answer other calls meanwhile.
+  readyMove(id,claimId,worker) {
+    const held=this.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND claim_id=? AND worker=? AND state='active'").get(id,claimId,worker);
+    return Promise.resolve(held?sameJobAttempts.copyForMove(this,id):undefined);
   }
   // Read before every finish, by the codes it reports and by the text older worker runtimes send. A reply means the run had
   // ended and the report ended the job; null leaves the call to finish.
   lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},actor) {
     if(this.isProtocolJob(id)) return null;
     const why=sameJobAttempts.keepsJob({outcome,summary,failureType},!!reportedRefusalKind(summary,result));
-    if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why,{words:summary})?sameJobAttempts.lateRefusalReply(id,claimId):null;
-    this.transaction(()=>sameJobAttempts.noteReport(this,id,claimId,why,actor));
-    return null;
+    if(why&&why!=='used_up') return this.lateSafetyRefusal(id,claimId,actor,why,{words:summary})?sameJobAttempts.lateRefusalReply(id,claimId,why):null;
+    const late=this.transaction(()=>{
+      // With no reason to keep the job, only a clear 'cannot' says anything: an ending as done or failed lifts nothing.
+      if(why||outcome==='blocked') sameJobAttempts.noteReport(this,id,claimId,why,actor);
+      return why&&sameJobAttempts.lateUsedUp(this,id,claimId,actor,{words:summary,failureType});
+    });
+    return late?sameJobAttempts.lateUsedUpReply(id,claimId,late.ends):null;
   }
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
     const disposition=normalizeReleaseEndContext(endContext);
@@ -8153,7 +8169,7 @@ export class Store {
     const continuity=note===undefined?undefined:Store.clipBytes(redactOutput(note),4096);
     const actor='worker:'+subject;
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
-    sameJobAttempts.copyForMove(this,id);
+    if(disposition?.detail!=='refused') sameJobAttempts.copyForMove(this,id);
     if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true,words:note}))
       return {request_id:id,claim_id:claimId,epoch,released:true,end_context:disposition,...sameJobAttempts.lateRefusalReply(id,claimId)};
     return this.transaction(()=>{
@@ -8924,6 +8940,7 @@ export class Store {
       }
       if(error instanceof DecisionQuestionTurnBack) return this.transaction(()=>this.turnBackDecision(id,claimId,subject,worker,connectionId));
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
+      if(error instanceof NotesTurnBack) return this.transaction(()=>{this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);return error.reply;});
       if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
         const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
         const note=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
@@ -9104,6 +9121,10 @@ export class Store {
     // A safety refusal or a used-up allowance ends the job at once. Asking this worker to finish again could end in silence,
     // and the job would move.
     const refused=sameJobAttempts.safetyRefusal(outcome,failureType)||sameJobAttempts.usedUp(failureType)&&outcome!=='completed';
+    // A blocked ending that does not clearly say the worker cannot ends the job as a refusal does (Amendment 13), so it is not
+    // held back either. With a patch it is an ordinary report, which shows only once the patch is sealed.
+    const unclear=outcome==='blocked'&&!this.isProtocolJob(id)&&sameJobAttempts.keepsJob({outcome,summary,failureType})==='unclear';
+    let heldForNotes=null;
     if(!refused&&!this.isProtocolJob(id)) {
       let unseenNotes=this.db.prepare("SELECT id,at,text FROM owner_notes WHERE request_id=? AND sequence>? AND id NOT GLOB 'note_bridge_*' ORDER BY sequence")
         .all(id,claim.last_seen_note_seq??0);
@@ -9117,10 +9138,14 @@ export class Store {
         });
       }
       // Leave the note watermark alone until the authenticated holder reads the job.
-      if(unseenNotes.length) return {request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
-        guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
+      if(unseenNotes.length) {
+        const reply={request_id:id,status:'claimed',terminal:false,deferred:true,owner_notes:unseenNotes,
+          guidance:'New owner notes arrived. Call get with this exact claim_id if your get tool lists that field; otherwise call get for the assignment. This records the current note carrier and supplies revision_seq and kind. Consider the notes, send note_acks if your finish tool lists that field, and finish again.'};
+        if(!unclear) return reply;
+        if(a.execution_scope==='implementation') heldForNotes=reply;
+      }
     }
-    const unread=refused?null:this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
+    const unread=refused||unclear?null:this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
     if(!refused) checkBlockedReportReason(outcome,summary);
     // The caller's earlier validation is advisory. The exact attachment must still bind this fresh finish
@@ -9177,6 +9202,7 @@ export class Store {
       evidence.local_attachment=this.localAttachmentResults.finish({work:id,claim_id:claim.claim_id,epoch:claim.epoch,
         recipient:this.localAttachmentResults.recipientFor({work:id,claim_id:claim.claim_id,epoch:claim.epoch})},envelope);
     }
+    if(heldForNotes&&hasSealedWorkspacePatch(evidence)) throw new NotesTurnBack(heldForNotes);
     // Once per claim, a decision only the owner can make is a question, not a blocked ending. It comes before the patch check so a patch plus a decision is asked about.
     if(!refused&&outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_decision_${claim.claim_id}`)) throw new DecisionQuestionTurnBack();
@@ -9230,7 +9256,8 @@ export class Store {
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.updatePickupClock(claim.worker);
     this.laneFreed();
-    return {...(ackResults?{ack_results:ackResults}:{}),...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{generation:claimGeneration(claim)})};
+    return {...(ackResults?{ack_results:ackResults}:{}),...(completionWarning?{completion_warning:completionWarning}:{}),
+      ...(unclear&&!hasSealedWorkspacePatch(evidence)?{next_time:sameJobAttempts.MISSING_TOOL_RELEASE}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{generation:claimGeneration(claim)})};
   }
   armFacadeWithdrawal(id, intent) {
     return this.transaction(() => {

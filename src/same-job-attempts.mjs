@@ -134,7 +134,7 @@ export function allowedNow(store,worker,payload,{requestId=payload.request_id??n
 }
 
 // Called inside the transaction that admits a job. named: the sender chose the worker, so the job never moves.
-export function openAtAdmission(store,id,{named=true,minutes}={}) {
+export function openAtAdmission(store,id,{named=true,minutes,maxQueued}={}) {
   if(!carrying(store)) return;
   const db=store.db; need(db);
   const a=assignmentRow(db,id);
@@ -151,7 +151,7 @@ export function openAtAdmission(store,id,{named=true,minutes}={}) {
     routes:[worker,...others].map(name=>routeFor(a,payload,name)),firstRoute:routeFor(a,payload,worker),
     writesFenced:true,ownerConsent:true,externalActions:false,attachments:false,pinned,handOver:policy.opt_out!==true&&!pinned});
   db.prepare('INSERT INTO same_job_attempt_ledgers(job,revision,body) VALUES(?,?,?)')
-    .run(id,ledger.revision,JSON.stringify({...ledger,...(minutes===undefined?{}:{minutes})}));
+    .run(id,ledger.revision,JSON.stringify({...ledger,...(minutes===undefined?{}:{minutes}),...(maxQueued===undefined?{}:{maxQueued})}));
   store.lifecycle(id,'attempt_opened','system',`attempt 1 worker=${worker} cap=${ledger.cap}`,{claim_id:null,epoch:null,worker});
 }
 
@@ -270,10 +270,11 @@ export function keepsJob({outcome,summary,failureType},refusalText=false) {
   const reason=blockedReportReason(summary);
   return reason==='scope_denied'?'denied':!reason||reason==='other'?'unclear':null;
 }
-const SAID={safety:'refused this job for safety',denied:'was denied a permission this job needs',
-  unclear:'did not do this job and gave no clear reason'};
-// Why the job stays with a worker whose run is still on record, for the message that says the job waits for it.
-const STAYS={used_up:'said its allowance is used up',denied:SAID.denied,unclear:SAID.unclear};
+const SAID={safety:'refused this job for safety',denied:'was denied a permission this job needs',unclear:'did not do this job'};
+// A reason that was given is quoted, never called unclear: only a worker that gave none is said to have given none.
+const unclearly=words=>words?`did not do this job: "${words}"`:'did not do this job and gave no clear reason';
+// Why the job stays with a worker whose run is still on record, for the messages that say the job waits for it.
+const keptText=(ledger,why)=>why==='used_up'?'said its allowance is used up':why==='denied'?SAID.denied:unclearly(ledger.stays?.words);
 
 const claimedBy=(db,id,claimId,{subject,worker})=>db.prepare("SELECT epoch FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' AND actor=? AND COALESCE(worker,?)=?")
   .get(id,claimId,`worker:${subject}`,worker,worker);
@@ -283,7 +284,7 @@ const lateOnes=(db,id)=>db.prepare("SELECT claim_id,worker,reason FROM lifecycle
 // fails. A refusal in so many words holds for good. An unclear one or a denied permission (stays) holds until the worker, on
 // a run that still takes calls, says clearly that it cannot. A used-up allowance (spent) holds until the worker takes the job
 // up again: nothing the same run says takes it back.
-export function noteReport(store,id,claimId,why,actor) {
+export function noteReport(store,id,claimId,why,actor,words) {
   const db=store.db; need(db);
   const held=readRow(db,id);
   if(!held||held.ledger.terminal||!claimedBy(db,id,claimId,actor)) return;
@@ -291,7 +292,11 @@ export function noteReport(store,id,claimId,why,actor) {
   if(why==='safety') { if(ledger.handOver===false) return; ledger.handOver=false; }
   else if(ledger.attempts.at(-1).grant?.claim!==claimId) return;
   else if(why==='used_up') { if(ledger.spent===claimId) return; ledger.spent=claimId; }
-  else if(why) { if(ledger.stays?.claim===claimId&&ledger.stays.why===why) return; ledger.stays={claim:claimId,why}; }
+  else if(why) {
+    if(ledger.stays?.claim===claimId&&ledger.stays.why===why) return;
+    const said=theirWords(words);
+    ledger.stays={claim:claimId,why,...(said?{words:said}:{})};
+  }
   else {
     // A call from a run that has ended can keep the job where it is, never let it pass on.
     const claim=db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
@@ -311,6 +316,16 @@ const theirReason=words=>words?`"${words}".`:'the worker gave no reason.';
 // next worker gets the job with nobody deciding that it should.
 const ASK_THE_USER="Show your user this reason. Whether to change the task, do it another way or drop it is your user's decision; do not send it to another worker without them.";
 
+// Whether what the sender was told of the job's end offers to send it again: it was handed back for a used-up allowance, or
+// ended on a reason that was not a refusal for safety.
+function invitesAgain(db,id,a) {
+  if(a.status==='cancelled') return /^(allowance_used_up|refusal):/.test(a.cancelled_reason??'');
+  const report=a.status==='finished'&&db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
+  return !!report&&report.outcome!=='completed'&&!safetyRefusal(report.outcome,report.failure_type)&&
+    (USED_UP.has(report.failure_type)||!!refusalNotice(id,{...report,blocked_reason:blockedReportReason(report.summary),
+      workspace_evidence:JSON.parse(report.workspace_evidence??'null')}));
+}
+
 // A refusal counts from every run this worker really held, also one that has already ended (the job moved on, or the run
 // expired or is held). It is not work of that run: of what the late call carries only this worker's reason is kept, quoted
 // in the message to the sender. A job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to the
@@ -320,43 +335,87 @@ export function lateSafetyRefusal(store,id,claimId,actor,why='safety',{release=f
   const a=assignmentRow(db,id);
   if(!ordinary(store,a)) return false;
   const earlier=lateOnes(db,id), mine=earlier.find(row=>row.claim_id===claimId);
-  if(mine) return mine.worker===actor.worker;
   const claim=db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
-  if(claim&&store.takesOrdinaryCall(claim,{release,why})) return false;
+  const ordinaryCall=!!claim&&store.takesOrdinaryCall(claim,{release,why});
+  // A refusal for safety is still told to a sender who so far read something weaker: a message that offers to send the job
+  // again, or a late note on a finished job that was no refusal for safety.
+  const again=why==='safety'&&!earlier.some(row=>row.reason==='late_safety')&&(invitesAgain(db,id,a)||a.status==='finished'&&earlier.length>0);
+  // The release of a held run is still its proof that it stopped: it is told and then handled the ordinary way.
+  const taken=!(again&&release&&ordinaryCall);
+  // A run heard before has said its piece, unless it now refuses for safety and the sender is still invited to send again.
+  if(mine&&!again) return mine.worker===actor.worker;
+  if(ordinaryCall&&!again) return false;
   if(db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)
     ||db.prepare("SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND json_extract(end_context_json,'$.detail')='refused'").get(id,claimId)) return false;
   const run=claimedBy(db,id,claimId,actor);
-  if(!run||a.status==='cancelled') return false;
-  const {worker}=actor, at=store.stamp(), said=`${worker} ${SAID[why]}`;
+  if(!run||a.status==='cancelled'&&!again) return false;
+  const {worker}=actor, at=store.stamp(), reason=theirWords(words), safety=why==='safety';
+  if(!run||a.status==='cancelled'&&!usedUp) return false;
+  const said=`${worker} ${SAID[why]}`, told=why==='unclear'&&!reason?`${said} and gave no clear reason`:said;
   store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,`late_${why}`,{claim_id:claimId,epoch:run.epoch,worker});
-  const safety=why==='safety';
-  const from=`from a run that had already ended${safety?`: ${theirReason(theirWords(words))}`:'.'}`;
+  const from=`from a run that had already ended${reason?`: "${reason}".`:safety?`: ${theirReason(reason)}`:'.'}`;
   let note;
   if(a.status==='finished') {
     // One message per job, and none when the job's own result already is a refusal.
     const report=db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
-    if(earlier.length||report&&refusalNotice(id,{...report,blocked_reason:blockedReportReason(report.summary),
-      workspace_evidence:JSON.parse(report.workspace_evidence??'null')})) return true;
-    note=`[bridge] ${said}, ${from} The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get ${id}.${safety?` ${ASK_THE_USER}`:''}`;
+    if(!again&&(earlier.length||report&&refusalNotice(id,{...report,blocked_reason:blockedReportReason(report.summary),
+      workspace_evidence:JSON.parse(report.workspace_evidence??'null')}))) return true;
+    note=`[bridge] ${told}, ${from} The job had already finished: its result stands, and Dalan passes the job to no other worker. Read it with dalan get ${id}.${safety?` ${ASK_THE_USER}`:''}`;
+  } else if(again) {
+    note=`[bridge] BLOCKED: ${told}, ${from} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
   } else {
     // A message still being sent or waited for does not hold this stop back, as it would a sender's own cancel.
     store.cancelInTransaction(id,`${safety?'safety_refusal':'refusal'}: ${said}`,'system',{evenWhileSending:true});
-    note=`[bridge] BLOCKED: ${said}, ${from} Dalan stopped the job and passes it to no other worker. ${safety?ASK_THE_USER
+    note=`[bridge] BLOCKED: ${told}, ${from} Dalan stopped the job and passes it to no other worker. ${safety?ASK_THE_USER
       :`Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`}`;
   }
   db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
-  // After the cancel, which withholds what was still waiting to be sent.
-  db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
-    .run(`evt_refused_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
-  return true;
+  // After the cancel, which withholds what was still waiting to be sent. A message not yet sent is replaced by this one.
+  if(!again||!db.prepare("UPDATE notifications SET body=? WHERE id=? AND state='pending'").run(JSON.stringify({note}),`evt_refused_${id}`).changes) {
+    const taken=db.prepare('SELECT 1 FROM notifications WHERE id=?').get(`evt_refused_${id}`);
+    db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
+      .run(`evt_refused_${id}${taken?'_safety':''}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
+  }
+  return taken;
 }
 // What a finished job's result says when a worker refused it after its run had ended.
 export function lateRefusalNotice(db,id) {
   const [first]=lateOnes(db,id);
   return first?`${first.worker} ${SAID[first.reason.slice('late_'.length)]}, from a run that had already ended. The result above is another run's.`:null;
 }
-export const lateRefusalReply=(id,claimId)=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
-  guidance:'Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.'});
+// How to hand back a job that a missing tool stops, for the worker whose ending did not say that: the next one may have it.
+export const MISSING_TOOL_RELEASE="If a tool this job needs is missing here, do not finish it as blocked: next time call release with end_context {end_kind:'tool_unavailable', detail:'required_tool_missing'}, so that the job can pass to another worker.";
+export const lateRefusalReply=(id,claimId,why='safety')=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
+  guidance:`Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.${why==='unclear'?` ${MISSING_TOOL_RELEASE}`:''}`});
+
+// A used-up allowance reported by a run that takes no more calls. The job it still has goes back to the sender, as when a
+// live run reports it; one that has passed on or ended keeps only the fact, in its history. Null leaves the call to finish.
+export function lateUsedUp(store,id,claimId,actor,{words,failureType}) {
+  const db=store.db; need(db);
+  const a=assignmentRow(db,id);
+  if(!ordinary(store,a)) return null;
+  const seen=db.prepare("SELECT worker,reason FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND reason IN ('late_used_up','late_used_up_ends')").get(id,claimId);
+  if(seen) return seen.worker===actor.worker?{ends:seen.reason==='late_used_up_ends'}:null;
+  const claim=db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+  if(claim&&store.takesOrdinaryCall(claim,{why:'used_up'})) return null;
+  if(db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)) return null;
+  const run=claimedBy(db,id,claimId,actor);
+  if(!run) return null;
+  const {worker}=actor, ledger=readRow(db,id)?.ledger;
+  const has=ledger?ledger.attempts.at(-1).grant?.claim===claimId
+    :db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id===claimId;
+  const ends=has&&['queued','claimed'].includes(a.status);
+  store.lifecycle(id,'attempt_ended',`worker:${actor.subject}`,ends?'late_used_up_ends':'late_used_up',{claim_id:claimId,epoch:run.epoch,worker});
+  if(!ends) return {ends};
+  const note=`[bridge] BLOCKED: ${usedUpNotice(store,id,{outcome:'blocked',summary:words,worker,failure_type:failureType})}`, at=store.stamp();
+  store.cancelInTransaction(id,`allowance_used_up: ${worker} said its allowance is used up`,'system',{evenWhileSending:true});
+  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
+  db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
+    .run(`evt_refused_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
+  return {ends};
+}
+export const lateUsedUpReply=(id,claimId,ends)=>ends?lateRefusalReply(id,claimId):{request_id:id,claim_id:claimId,terminal:true,result_authority:false,
+  guidance:'Your report was recorded. This job is no longer yours. Nothing more is needed from you for it; call list_pending for your next job.'};
 // The bridge's own messages to a sender, which carry no claim generation: 'refused' still counts after the job was stopped
 // or finished, 'told' while the job is open.
 export const bridgeNotice=id=>/^evt_(refused|told)_/.exec(String(id))?.[1]??null;
@@ -449,16 +508,34 @@ function movePlan(store,old,how) {
 }
 export const mayMove=(store,claim,how)=>movePlan(store,claim,how)!==null;
 
+// The limit on the queue that the sender put on its send holds for a move too.
+const queueFull=(store,ledger,a,to)=>ledger.maxQueued!==undefined&&
+  store.admissionQueueCounts(to,a.priority,a.caller_waiting===1,a.request_id).queued_same_priority>=ledger.maxQueued;
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
   const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
-  return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker))
+  return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker)&&
+      !queueFull(store,ledger,a,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));
 }
 
+// A job and a worker whose copy of the repository failed rest before it is tried again.
+const COPY_REST_MS=5*60_000;
+const copyRests=(store,id,worker)=>(store.copyRests.get(`${id} ${worker}`)??0)>store.nowMs();
+// Asks for the next worker's copy of the pinned commits. true: it is there. A promise: it is being made in its own process,
+// and settles to whether it was. false: it failed at once.
+function askCopy(store,id,payload,from,to) {
+  const rest=()=>{ store.copyRests.set(`${id} ${to}`,store.nowMs()+COPY_REST_MS); return false; };
+  try {
+    const running=store.copyRepositoryPin(payload,from,to);
+    return typeof running?.then==='function'?running.then(()=>true,rest):true;
+  } catch { return rest(); }
+}
+
 // Each worker has its own copy of the pinned repository, and the next one gets the admitted commits before it can be offered
-// the job. Called before the transaction that may move the job: a large copy must not hold the database. It stops at the first
-// copy that works, in the order the move uses; a worker whose copy failed is left out of that move.
+// the job. Called before the transaction that may move the job: a copy must not hold the database. It stops at the first
+// copy that works, in the order the move uses; a worker whose copy failed rests, and the next one is tried. A promise while
+// a copy is being made: a request may wait for it, and the sweep does not.
 export function copyForMove(store,id) {
   if(!carrying(store)||!store.copyRepositoryPin||store.db.isTransaction) return;
   const ledger=readRow(store.db,id)?.ledger;
@@ -468,7 +545,11 @@ export function copyForMove(store,id) {
   const payload=JSON.parse(a.payload);
   if(!usesRepo(payload)) return;
   for(const {worker} of nextRoutes(store,ledger,a,payload,a.target_worker)) {
-    try { store.copyRepositoryPin(payload,a.target_worker,worker); return; } catch { /* the next worker's copy is tried */ }
+    if(copyRests(store,id,worker)) continue;
+    const copied=askCopy(store,id,payload,a.target_worker,worker);
+    if(copied===true) return;
+    // The store may have closed by the time a copy ends.
+    if(copied) return copied.then(made=>made?undefined:copyForMove(store,id)).catch(()=>{});
   }
 }
 
@@ -505,7 +586,9 @@ export function tryMove(store,old,how,{said,partial,finish}={}) {
   if(!plan||!db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='queued'").get(old.request_id)) return null;
   const id=old.request_id, {held,cur,basis,payload}=plan;
   for(const route of plan.routes) {
-    // copyForMove fetched the admitted commits before this transaction.
+    // copyForMove asked for the admitted commits before this transaction. A move after a quiet run comes from the sweep, which
+    // waits for no git: it takes the answer of the background check and leaves a copy still being made to a later pass.
+    if(how==='worker_dark'&&!store.repositoryOfferReady(payload,route.worker)) continue;
     try { store.requireRepositoryReady(payload,route.worker); }
     catch { continue; }
     const now=store.nowMs(), generation=`boot:${store.leaseBootId??store.startedMs}`;
@@ -583,6 +666,9 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
       return null;
     }
   }
+  const ledger=readRow(db,id)?.ledger;
+  if(mine<cap&&ledger?.handOver===true&&keptBy(ledger,old.claim_id))
+    tellOnce(store,old,'kept',`${old.worker} gave this job back${noOther(store,old)}. It waits for ${old.worker}.`);
   if(mine<cap) return null;
   const since=db.prepare("SELECT min(at) at FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
   const often=`${old.worker} handed this job back ${mine} times in ${minutesBetween(since,store.stamp())} min without finishing it`;
@@ -624,8 +710,9 @@ export function afterExpiry(store,old) {
   if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return null;
   const moved=tryMove(store,old,'worker_dark');
   if(moved) return {moved};
-  const later=awaitCheck(store,old);
-  tellOnce(store,old,'wait',`${old.worker} went quiet on this job${later?'':noOther(store,old)}. It waits for ${old.worker}.${later?' A check of that run is still going; Dalan looks for another worker when it ends.':''}`);
+  const later=awaitCheck(store,old), copy=later?null:awaitCopy(store,old);
+  if(copy==='making') return null;
+  tellOnce(store,old,'wait',`${old.worker} went quiet on this job${later||copy?'':noOther(store,old)}. It waits for ${old.worker}.${later==='running'?CHECK.running:later?CHECK.unproved(old.request_id):copy?COPY_FAILED:''}`);
   return null;
 }
 
@@ -637,7 +724,7 @@ function noOther(store,claim) {
   if(ledger) {
     if(ledger.handOver!==true) return '';
     const kept=keptBy(ledger,claim.claim_id);
-    if(kept) return `, and Dalan does not pass it on: ${claim.worker} ${STAYS[kept]}`;
+    if(kept) return `, and Dalan does not pass it on: ${claim.worker} ${keptText(ledger,kept)}`;
     // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
     const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
     return because?`, and Dalan cannot pass it on: ${because}`:said;
@@ -649,21 +736,46 @@ function noOther(store,claim) {
 // stand in the way of a move, so the ledger notes the run, and the sweep looks again when the check is over.
 function awaitCheck(store,old) {
   const db=store.db, held=readRow(db,old.request_id);
-  if(!held||held.ledger.terminal||held.ledger.handOver!==true||!checkPending(db,old.request_id)) return false;
+  if(!held||held.ledger.terminal||held.ledger.handOver!==true||!checkPending(db,old.request_id)) return null;
   writeLedger(db,held.revision,{...held.ledger,revision:held.revision+1,waiting:{claim:old.claim_id,epoch:old.epoch}});
-  return true;
+  return checkRuns(db,old.request_id)?'running':'unproved';
 }
+// Whether the copy of the repository is all that stands in the way of a move: 'making' while it may still come, 'failed'
+// when every worker's copy rests. Noted in the ledger like a check, so that a later sweep moves the job.
+function awaitCopy(store,old) {
+  const db=store.db, plan=store.copyRepositoryPin&&movePlan(store,old,'worker_dark');
+  if(!plan||!usesRepo(plan.payload)) return null;
+  const {ledger,revision}=plan.held;
+  if(ledger.waiting?.claim!==old.claim_id||ledger.waiting.epoch!==old.epoch)
+    writeLedger(db,revision,{...ledger,revision:revision+1,waiting:{claim:old.claim_id,epoch:old.epoch}});
+  return plan.routes.every(route=>copyRests(store,old.request_id,route.worker))?'failed':'making';
+}
+const COPY_FAILED=' Dalan could not copy the repository to another worker; it tries again every few minutes.';
+const checkRuns=(db,id)=>!!db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(id);
+const CHECK={running:' A check of that run is still going; Dalan looks for another worker when it ends.',
+  unproved:id=>` A check of that run ended, but Dalan cannot tell that its processes stopped. Run dalan verify-stops ${id} (if it still cannot tell, end them or restart this computer first): once it can, Dalan looks for another worker.`};
 
 export function retryAfterChecks(store,limit=20) {
   if(!carrying(store)) return;
+  // A check that was running when the sender was told and has ended with no proof: its next step goes into the history.
+  for(const claim of store.db.prepare(`SELECT c.* FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+    JOIN claims c ON c.request_id=a.request_id
+    WHERE a.status='queued' AND c.state='abandoned' AND json_extract(l.body,'$.waiting.claim')=c.claim_id
+      AND EXISTS(${PENDING_CHECK.replace('?','a.request_id')}) AND NOT EXISTS(SELECT 1 FROM check_jobs k WHERE k.request_id=a.request_id AND k.status='running')
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:check') LIMIT ?`).all(limit))
+    store.inTransaction(()=>tellOnce(store,claim,'check',`${claim.worker} went quiet on this job. It waits for ${claim.worker}.${CHECK.unproved(claim.request_id)}`));
   const rows=store.db.prepare(`SELECT c.* FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
     JOIN claims c ON c.request_id=a.request_id
     WHERE a.status='queued' AND c.state='abandoned' AND json_extract(l.body,'$.waiting.claim')=c.claim_id
       AND json_extract(l.body,'$.waiting.epoch')=c.epoch AND NOT EXISTS(${PENDING_CHECK.replace('?','a.request_id')}) LIMIT ?`).all(limit);
   for(const claim of rows) copyForMove(store,claim.request_id);
   for(const claim of rows) store.inTransaction(()=>{
-    tryMove(store,claim,'worker_dark');
-    // Looked at once: a job that still cannot move stays with its worker.
+    if(!tryMove(store,claim,'worker_dark')) {
+      // A job that waits only for a copy is looked at again; one that cannot move for any other reason stays with its worker.
+      const copy=awaitCopy(store,claim);
+      if(copy==='failed') tellOnce(store,claim,'wait',`${claim.worker} went quiet on this job. It waits for ${claim.worker}.${COPY_FAILED}`);
+      if(copy) return;
+    }
     const held=readRow(store.db,claim.request_id), {waiting,...ledger}=held.ledger;
     writeLedger(store.db,held.revision,{...ledger,revision:held.revision+1});
   });
@@ -686,7 +798,13 @@ function passUnclaimed(store,id,since,ms) {
   try { validateAssignmentAttemptControls(payload); } catch { return false; }
   for(const route of nextRoutes(store,ledger,a,payload,from)) {
     if(!called(store,route.worker,ms)) continue;
-    if(usesRepo(payload)&&store.copyRepositoryPin) try { store.copyRepositoryPin(payload,from,route.worker); } catch { continue; }
+    if(usesRepo(payload)&&store.copyRepositoryPin) {
+      if(copyRests(store,id,route.worker)) continue;
+      const copied=askCopy(store,id,payload,from,route.worker);
+      if(copied===false) continue;
+      if(copied!==true) { copied.catch(()=>{}); return false; }
+      if(!store.repositoryOfferReady(payload,route.worker)) return false;
+    }
     return store.inTransaction(()=>{
       const fresh=readRow(db,id);
       if(fresh.revision!==held.revision||assignmentRow(db,id).status!=='queued') return false;
@@ -703,9 +821,34 @@ function passUnclaimed(store,id,since,ms) {
   return false;
 }
 
+// A job its worker had and gave up (handed back, or left to wait for an answer) that nobody has taken since. A worker that
+// shows no sign of listening for the silence limit has vanished, and the job may pass as from a run that went quiet.
+function passAbandoned(store,before,ms,limit) {
+  const rows=store.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
+    JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+    WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=? AND c.worker=a.target_worker AND json_extract(l.body,'$.handOver')=1
+      AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=a.request_id AND p.state='parked')
+      AND NOT EXISTS(SELECT 1 FROM job_questions q WHERE q.request_id=a.request_id AND q.answered_at>?)`).iterate(before,before);
+  const quiet=[];
+  for(const claim of rows) {
+    if(!called(store,claim.worker,ms)&&mayMove(store,claim,'worker_dark')) quiet.push(claim);
+    if(quiet.length>=limit) break;
+  }
+  for(const claim of quiet) {
+    // A copy still being made is not waited for: a later pass moves the job.
+    copyForMove(store,claim.request_id);
+    store.inTransaction(()=>tryMove(store,claim,'worker_dark'));
+  }
+}
+
+// How often the queued jobs nobody took are looked at.
+const UNCLAIMED_PASS_MS=10_000;
 export function noticeUnclaimed(store,limit=20) {
   const ms=store.limits?.claimSilenceMs;
   if(!carrying(store)||!(ms>0)) return;
+  const now=store.nowMs();
+  if(now>=store.unclaimedPassAt&&now-store.unclaimedPassAt<UNCLAIMED_PASS_MS) return;
+  store.unclaimedPassAt=now;
   const before=new Date(store.nowMs()-ms).toISOString();
   // Only queued jobs that may still pass on: few, and looked at whether or not their sender has been told.
   let passed=0;
@@ -715,6 +858,7 @@ export function noticeUnclaimed(store,limit=20) {
     if(passed>=limit) break;
     if(passUnclaimed(store,row.request_id,row.since,ms)) passed++;
   }
+  passAbandoned(store,before,ms,limit);
   const query=store.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
     WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=?
     AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed'))
@@ -741,8 +885,13 @@ export function noticeUnclaimed(store,limit=20) {
   }
   if(!rows.length) return;
   store.inTransaction(()=>{
-    for(const claim of rows)
-      tellOnce(store,claim,'unclaimed',`this job has waited ${Math.round(ms/60000)} min for ${claim.worker} and ${claim.worker} has not taken it.`);
+    for(const claim of rows) {
+      const {worker}=claim, ledger=readRow(store.db,claim.request_id)?.ledger;
+      // A worker that had the job and gave it up has taken it: say that it has not taken it again.
+      const had=claim.claim_id&&store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='claimed' AND worker=? LIMIT 1").get(claim.request_id,worker);
+      const kept=had&&ledger?.handOver===true&&keptBy(ledger,claim.claim_id);
+      tellOnce(store,claim,'unclaimed',`this job has waited ${Math.round(ms/60000)} min for ${worker}${had?`: ${worker} had it before and has not taken it again`:` and ${worker} has not taken it`}.${kept?` Dalan does not pass it on: ${worker} ${keptText(ledger,kept)}.`:''}`);
+    }
   });
 }
 
@@ -821,11 +970,10 @@ export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_re
   const safety=safetyRefusal(outcome,failure_type);
   if(!safety&&!(outcome==='blocked'&&blocked_reason==='other'&&!CANNOT_FAILURES.has(failure_type)&&!USED_UP.has(failure_type)
     &&!hasSealedWorkspacePatch(workspace_evidence))) return null;
-  const who=worker??'The worker', why=theirReason(theirWords(summary));
-  const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`
-    :safety?`${who} refused this job for safety`:`${who} did not do this job and gave no clear reason`;
-  if(safety) return `${what}: ${why} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
-  return `${what}: ${why} Dalan does not pass it on. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  const who=worker??'The worker', words=theirWords(summary);
+  const what=executionRisk?`${who}'s execution-risk check stopped it from working on this repository`:`${who} refused this job for safety`;
+  if(safety) return `${what}: ${theirReason(words)} Dalan passes the job to no other worker. ${ASK_THE_USER}`;
+  return `${who} ${unclearly(words)}. Dalan does not pass it on. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
 }
 // What a worker's report said, kept for the sender when the job passes on.
 export function partialReport(summary,result) {
