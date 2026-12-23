@@ -102,6 +102,31 @@ test('with two workers a job with no named worker is queued for one of them; wit
   assert.deepEqual(rows(bridge), [], 'no default is guessed');
 });
 
+test('after three jobs come back blocked, the next submit says so and an unnamed job goes to the other worker', async t => {
+  const { bridge, alpha } = await setup(t);
+  const submit = (id, ...flags) => {
+    const r = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest', ...flags], job(id));
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    return { reply: JSON.parse(r.stdout), stderr: r.stderr };
+  };
+  for (const n of [1, 2, 3]) {
+    const id = `req_back_${n}`;
+    assert.equal(submit(id, '--worker', 'alpha').reply.worker_record, undefined, 'two are not a pattern');
+    const claim = JSON.parse((await bridge.tool(alpha.access, 'claim', { request_id: id, claimant: 'run', acquisition_id: `acq-back-${n}` })).text);
+    const done = await bridge.tool(alpha.access, 'finish', { request_id: id, claim_id: claim.claim_id, outcome: 'blocked', result: 'Not done.', summary: 'reason: other, bounded review only' });
+    assert.equal(JSON.parse(done.text).moved, undefined, 'a named job stays with its worker');
+  }
+  const named = submit('req_back_named', '--worker', 'alpha');
+  assert.deepEqual([named.reply.worker_record.without_result, named.reply.worker_record.of, named.reply.worker_record.also_allowed], [3, 3, ['beta']]);
+  assert.match(named.stderr, /dalan: alpha returned 3 of your last 3 read-only jobs without doing them \(last: 'bounded review only'\)\. beta is also allowed for this repository\. Leave the worker out to let Dalan pick\./);
+  assert.equal(rows(bridge).find(x => x.request_id === 'req_back_named').target_worker, 'alpha', 'information only');
+  for (const n of [1, 2]) {
+    const unnamed = submit(`req_back_unnamed_${n}`);
+    assert.equal(unnamed.reply.worker_record, undefined);
+    assert.equal(rows(bridge).find(x => x.request_id === `req_back_unnamed_${n}`).target_worker, 'beta');
+  }
+});
+
 test('a job pinned to one worker is never offered to or claimed by another, and ends with its typed deadline reason', async t => {
   const { bridge, alpha, beta } = await setup(t);
   const deadline = new Date(bridge.nowMs + 20 * MIN).toISOString();

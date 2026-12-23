@@ -1329,6 +1329,7 @@ async function main() {
         throw error;
       }
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
+      if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.

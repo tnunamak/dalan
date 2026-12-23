@@ -15,6 +15,8 @@ import {hasLocalAttachment} from './local-attachment-result.mjs';
 import {readOnlyWorkerMode} from './worker-mode.mjs';
 import {w1IsLegacyRow} from './w1-chooser.mjs';
 import {redactOutput} from './redaction.mjs';
+import {blockedReportReason} from './finish-result.mjs';
+import {terminalSafeLine} from './terminal-safe.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
 const workerName=/^[a-z][a-z0-9_-]{0,31}$/;
@@ -418,6 +420,52 @@ export function noticeUnclaimed(store,limit=20) {
     for(const claim of rows) if(ordinary(store,assignmentRow(store.db,claim.request_id)))
       tellOnce(store,claim,'unclaimed',`this job has waited ${Math.round(ms/60000)} min for ${claim.worker} and ${claim.worker} has not taken it.`);
   });
+}
+
+// What a worker gave back to one sender in the last day without doing it. Both reads go through an index, never a scan of all
+// finished jobs: the sender's own jobs by (status, consumer, created_at), and moved declines by (type, at).
+const RETURN_HOURS=24, RETURN_THRESHOLD=3;
+export function workerReturnQueries(store,{worker,consumer,scope}) {
+  const since=new Date(store.nowMs()-RETURN_HOURS*3_600_000).toISOString(), admitted=new Date(store.nowMs()-7*86_400_000).toISOString();
+  return [
+    [`SELECT r.outcome,r.summary,r.created_at at FROM assignments a JOIN reports r USING(request_id)
+      WHERE a.status='finished' AND a.consumer=? AND a.created_at>=? AND a.cancelled_at IS NULL
+      AND r.created_at>=? AND r.worker=? AND json_extract(a.payload,'$.execution_scope')=?`,consumer,admitted,since,worker,scope],
+    [`SELECT e.request_id,e.claim_id,e.at FROM lifecycle_events e JOIN assignments a ON a.request_id=e.request_id
+      WHERE e.type='attempt_ended' AND e.at>=? AND e.worker=? AND e.reason LIKE 'attempt %: declined%'
+      AND a.consumer=? AND json_extract(a.payload,'$.execution_scope')=?`,since,worker,consumer,scope]];
+}
+function workerReturns(store,who) {
+  if(!who.consumer||!who.worker) return null;
+  const [reports,moved]=workerReturnQueries(store,who).map(([sql,...args])=>store.db.prepare(sql).all(...args));
+  const blocked=reports.filter(r=>r.outcome==='blocked'&&!JOB_FAULTS.has(blockedReportReason(r.summary))),
+    without=blocked.length+moved.length;
+  if(without<RETURN_THRESHOLD) return null;
+  const last=[...blocked.map(r=>({at:r.at,said:()=>r.summary})),
+    ...moved.map(r=>({at:r.at,said:()=>readRow(store.db,r.request_id)?.ledger.attempts.find(a=>a.grant?.claim===r.claim_id)?.said}))]
+    .sort((a,b)=>a.at<b.at?1:-1)[0].said();
+  return {without,of:reports.length+moved.length,
+    // The worker's own words, carried as quoted data.
+    reason:terminalSafeLine(sentence(String(last??'').replace(/^reason: [a-z_]+,? */,''))).slice(0,80)};
+}
+export const carriesReturns=(store,who)=>carrying(store)&&workerReturns(store,who)!==null;
+// Among candidates, those without such a run for this sender; all of them when every one has it.
+export function preferredWorkers(store,names,{consumer,scope}) {
+  if(!carrying(store)) return names;
+  const clean=names.filter(worker=>!workerReturns(store,{worker,consumer,scope}));
+  return clean.length?clean:names;
+}
+// One line for the sender about the worker their job is going to, and the same facts as fields. Information only.
+export function workerRecord(store,{worker,consumer,named,payload,execution,requiredCapabilities=null}) {
+  const scope=payload.execution_scope;
+  if(!carrying(store)) return null;
+  const found=workerReturns(store,{worker,consumer,scope});
+  if(!found) return null;
+  const others=[...store.workers.workers.keys()].filter(name=>name!==worker&&allowedNow(store,name,payload,{execution,requiredCapabilities})
+    &&!workerReturns(store,{worker:name,consumer,scope}));
+  const also=others.length?` ${others.join(', ')} ${others.length===1?'is':'are'} also allowed for this repository.${named?' Leave the worker out to let Dalan pick.':''}`:'';
+  return {worker,without_result:found.without,of:found.of,execution_scope:scope,window_hours:RETURN_HOURS,last_reason:found.reason,also_allowed:others,
+    note:`${worker} returned ${found.without} of your last ${found.of} ${scope} jobs without doing them (last: '${found.reason}').${also}`};
 }
 
 // The way a finish ends an attempt instead of the job: a safety refusal, or a blocked report with no patch, no open question
