@@ -19,9 +19,9 @@ const submitForm = {
   description: 'Give one job to a Dalan worker. With repo and brief it is a reading job (a report, no patch); if files must change, set execution_scope to implementation. Returns the request_id for dalan_wait. A refusal gives the reasons: change the job and send again.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
     brief: text('The job, in plain words, used exactly as written.'),
-    repo: text('GitHub owner/repo, when the job is about a repository.'),
+    repo: text('GitHub owner/repo, if the job is about one.'),
     base: text('Commit SHA, branch or #N to start at; needs repo. Left out: the default branch; the send stops with choices if your checkout has changes or commits it lacks. "working-tree" (read-only) sends your tracked changes and unpushed commits; use it only when your user asked for that work to be sent. Not where the repo has its own Git filter.'),
-    execution_scope: { type: 'string', enum: ['read-only', 'implementation'], description: 'implementation when the worker must change files. Left out: read-only.' },
+    execution_scope: { type: 'string', enum: ['read-only', 'implementation'], description: 'Left out: read-only.' },
     publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'Set draft, with base_ref, when the user asks for a pull request; dalan_publish opens it later. Left out: nothing is published.' },
     base_ref: text('The target branch of the pull request, such as main. Needs repo.'),
     worker: text('Leave out unless the job needs one certain worker.'),
@@ -35,7 +35,7 @@ const submitForm = {
 
 const MORE_TOOL = Object.freeze({
   name: 'dalan_more', title: 'Other Dalan tools',
-  description: 'Other Dalan tools: message a running worker, add a note to a job, read a file a job returned. No arguments: the names. tool: how to use it. tool and arguments ({} if none): run it. It never sends, cancels, publishes or removes a job, or records a verdict.',
+  description: 'Message a running worker, add a note to a job, read a file a job returned. No arguments: the names. tool: how to use it. tool and arguments ({} if none): run it. It never sends, cancels, publishes or removes a job, or records a verdict.',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
     tool: text('A name from the list this tool gives.'),
     arguments: { type: 'object', description: 'The arguments of that tool.' },
