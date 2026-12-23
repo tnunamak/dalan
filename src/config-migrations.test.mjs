@@ -238,7 +238,7 @@ test('the actual 0.9.90 to 0.9.91 crossing repairs both missing fields without r
 });
 
 test('the update to 0.9.111 declares every undeclared worker as able to act outside Dalan, keeps owner values and a backup', () => {
-  const workers = { default_execution: 'none', workers: { lark: { repos: [] }, muse: { repos: ['octo/cli'], unmediated_effects: false }, kite: { repos: [], unmediated_effects: true } } };
+  const workers = { default_execution: 'none', workers: { lark: { repos: [] }, heron: { repos: ['octo/cli'], unmediated_effects: false }, kite: { repos: [], unmediated_effects: true } } };
   const h = home({ 'workers.json': workers });
   const args = { home: h.dir, fromVersion: '0.9.110', toVersion: '0.9.111' };
   const before = fs.readFileSync(h.file('workers.json'), 'utf8');

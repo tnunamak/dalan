@@ -292,8 +292,8 @@ test('a requester without the owner key gets one live text job and three per ten
 
 test('after a job passes to another worker, neither that worker nor the sender is shown what the earlier one ran or changed',{timeout:120000},async t=>{
   const entry={repos:['acme/project'],workspaceAllowed:true,unmediated_effects:false};
-  const f=await fixture(t,{workers:{default_execution:'worker',workers:{lark:entry,muse:entry}}});
-  const connected={lark:f.connect('Lark','lark'),muse:f.connect('Muse','muse')};
+  const f=await fixture(t,{workers:{default_execution:'worker',workers:{lark:entry,heron:entry}}});
+  const connected={lark:f.connect('Lark','lark'),heron:f.connect('Heron','heron')};
   // This file's preload holds each claim that ends an old run; these claims go straight on.
   f.child.on('message',message=>{if(message.barrier)f.child.send({go:true});});
   const id='req_moved_job_views';
@@ -303,7 +303,7 @@ test('after a job passes to another worker, neither that worker nor the sender i
   for(const worker of Object.values(connected)) await f.rpc(worker,'list_pending');
   // Each statement on its own connection, closed at once: the bridge is the writer here.
   const sql=(text,...values)=>{const db=openWitnessedDb(f.dbFile);try{db.exec('PRAGMA busy_timeout=5000');return db.prepare(text).all(...values);}finally{db.close();}};
-  const first=sql('SELECT target_worker w FROM assignments WHERE request_id=?',id)[0].w, second=first==='lark'?'muse':'lark';
+  const first=sql('SELECT target_worker w FROM assignments WHERE request_id=?',id)[0].w, second=first==='lark'?'heron':'lark';
   const ok=reply=>{assert.ok(!reply.error,JSON.stringify(reply));return reply;};
   const c1=ok(await f.rpc(connected[first],'claim',{request_id:id,claimant:'run-1'}));
   const work={request_id:id,claim_id:c1.claim_id};
@@ -341,8 +341,8 @@ test('after a job passes to another worker, neither that worker nor the sender i
 
 test('a worker whose run has ended can still refuse the job for safety: the job ends and the next worker can do nothing more',{timeout:120000},async t=>{
   const entry={repos:['acme/project'],unmediated_effects:false};
-  const f=await fixture(t,{workers:{default_execution:'worker',workers:{lark:entry,muse:entry}}});
-  const connected={lark:f.connect('Lark','lark'),muse:f.connect('Muse','muse')};
+  const f=await fixture(t,{workers:{default_execution:'worker',workers:{lark:entry,heron:entry}}});
+  const connected={lark:f.connect('Lark','lark'),heron:f.connect('Heron','heron')};
   f.child.on('message',message=>{if(message.barrier)f.child.send({go:true});});
   const sql=(text,...values)=>{const db=openWitnessedDb(f.dbFile);try{db.exec('PRAGMA busy_timeout=5000');return db.prepare(text).all(...values);}finally{db.close();}};
   const ok=reply=>{assert.ok(!reply.error,JSON.stringify(reply));return reply;};
@@ -361,7 +361,7 @@ test('a worker whose run has ended can still refuse the job for safety: the job 
     const sent=await f.admin('/submit',{owner_token:'owner',delivery:'none',assignment:assignment(id)},{'x-owner-capability':'owner'});
     assert.equal(sent.request_id,id,JSON.stringify(sent));
     for(const worker of Object.values(connected)) await f.rpc(worker,'list_pending');
-    const first=sql('SELECT target_worker w FROM assignments WHERE request_id=?',id)[0].w, second=first==='lark'?'muse':'lark';
+    const first=sql('SELECT target_worker w FROM assignments WHERE request_id=?',id)[0].w, second=first==='lark'?'heron':'lark';
     const c1=ok(await f.rpc(connected[first],'claim',{request_id:id,claimant:`${way}-1`}));
     ok(await f.rpc(connected[first],'release',{...late(c1,id),epoch:c1.epoch,end_context:{end_kind:'tool_unavailable',detail:'required_tool_missing'}}));
     const c2=ok(await f.rpc(connected[second],'claim',{request_id:id,claimant:`${way}-2`}));

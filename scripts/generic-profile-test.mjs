@@ -130,7 +130,7 @@ try {
   const undeclared = await host('undeclared', 'builtin');
   await check('a worker that says nothing about acting outside Dalan: start and status give the edit, and Dalan changes nothing', async () => {
     assert.equal(undeclared.cli(['init', '--worker', 'lark', '--public-url', undeclared.pub, '--json']).code, 0);
-    const write = lark => fs.writeFileSync(undeclared.workersFile, JSON.stringify({ workers: { lark, muse: { unmediated_effects: false } }, default_execution: 'none' }), { mode: 0o600 });
+    const write = lark => fs.writeFileSync(undeclared.workersFile, JSON.stringify({ workers: { lark, heron: { unmediated_effects: false } }, default_execution: 'none' }), { mode: 0o600 });
     write({});
     const before = fs.readFileSync(undeclared.workersFile, 'utf8');
     await undeclared.start();
@@ -140,7 +140,7 @@ try {
       const r = undeclared.cli(args);
       assert.equal(r.code, 0, r.stderr);
       assert.ok(r.stdout.includes(edit), r.stdout);
-      assert.doesNotMatch(r.stdout, /Worker muse does not say/);
+      assert.doesNotMatch(r.stdout, /Worker heron does not say/);
     }
     assert.equal(fs.readFileSync(undeclared.workersFile, 'utf8'), before);
     await undeclared.stop();

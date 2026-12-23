@@ -249,7 +249,7 @@ try {
  // upload or check held is carried over, also when the removal stops part way.
  {
   const {parseWorkers}=await import('../src/workers.mjs'),{copyPinnedSource,mirrorPath}=await import('../src/projects.mjs');
-  const names=['lark','muse'],conn={lark:'conn-lark',muse:'conn-muse'};
+  const names=['lark','heron'],conn={lark:'conn-lark',heron:'conn-heron'};
   const workers=parseWorkers({workers:Object.fromEntries(names.map(n=>[n,{unmediated_effects:false,repos:['example-owner/fixture'],workspaceAllowed:true}]))},{builtin:true,builtinConnectionIds:()=>Object.values(conn)});
   let now=Date.now();
   const moving=new Store(path.join(home,'move.sqlite'),{capacity:8,now:()=>now,elapsedNow:()=>now,bootId:'move-boot',workers,destinationProfile:()=>workers,
@@ -274,18 +274,18 @@ try {
    now+=700_000;
    const removeAtMove=moving.onAttemptEnded;
    if(missed) moving.onAttemptEnded=null;
-   assert(moving.sweepStaleLeases().includes(id)&&moving.get(id).target_worker==='muse',`${label}: the job moved to muse`);
+   assert(moving.sweepStaleLeases().includes(id)&&moving.get(id).target_worker==='heron',`${label}: the job moved to heron`);
    moving.onAttemptEnded=removeAtMove;
-   const second=moving.claim(id,'runner-muse','subject',8,null,'muse',`acq2-${label}`,3_600_000,null,conn.muse).claim_id;
+   const second=moving.claim(id,'runner-heron','subject',8,null,'heron',`acq2-${label}`,3_600_000,null,conn.heron).claim_id;
    if(missed) assert(fs.readFileSync(path.join(tree,'allowed.txt'),'utf8')==='changed-by-lark\n',`${label}: the old tree is still there`);
    else assert(!fs.existsSync(tree),`${label}: the move removes the earlier worker's checkout`);
    const clean=()=>{
-    assert(space.read(id,second,'subject','allowed.txt',1,200,'muse').text==='ok\n',`${label}: the pinned content, not the earlier worker's`);
+    assert(space.read(id,second,'subject','allowed.txt',1,200,'heron').text==='ok\n',`${label}: the pinned content, not the earlier worker's`);
     assert(!fs.existsSync(path.join(tree,'created-by-lark.txt')),`${label}: a file the earlier worker created is gone`);
-    const result=space.result(id,second,'subject','muse');
+    const result=space.result(id,second,'subject','heron');
     assert(result.diff_bytes===0&&result.checks.length===0&&result.artifacts.length===0,`${label}: no diff, check or upload of the earlier attempt: ${JSON.stringify([result.diff_bytes,result.checks.length,result.artifacts.length])}`);
     assert(moving.sealedUploads(id).length===0,`${label}: the finish snapshot holds no sealed upload of the earlier attempt`);
-    assert(fs.realpathSync(fs.readFileSync(path.join(tree,'.git'),'utf8').slice(8).trim()).startsWith(fs.realpathSync(mirrorPath('example-owner/fixture',{worker:'muse'}))),`${label}: the checkout belongs to the next worker's own copy`);
+    assert(fs.realpathSync(fs.readFileSync(path.join(tree,'.git'),'utf8').slice(8).trim()).startsWith(fs.realpathSync(mirrorPath('example-owner/fixture',{worker:'heron'}))),`${label}: the checkout belongs to the next worker's own copy`);
    };
    return {id,second,clean};
   };
@@ -294,7 +294,7 @@ try {
   {
    const job=movedJob('rowkept',{missed:true}),forget=space.forgetCheckout.bind(space);
    space.forgetCheckout=()=>{space.forgetCheckout=forget;throw new Error('stopped before the row was deleted');};
-   let stopped='';try{space.read(job.id,job.second,'subject','allowed.txt',1,200,'muse');}catch(e){stopped=e.message;}
+   let stopped='';try{space.read(job.id,job.second,'subject','allowed.txt',1,200,'heron');}catch(e){stopped=e.message;}
    assert(/stopped before the row/.test(stopped),'injected stop: '+stopped);
    job.clean();
   }
@@ -302,7 +302,7 @@ try {
   {
    const job=movedJob('saved',{missed:true}),discard=space.discardCheckout.bind(space);
    space.discardCheckout=()=>{space.discardCheckout=discard;fs.rmSync(path.join(home,'work/worktrees',job.id,'allowed.txt'));throw new Error('stopped before the tree was removed');};
-   let stopped='';try{space.read(job.id,job.second,'subject','allowed.txt',1,200,'muse');}catch(e){stopped=e.message;}
+   let stopped='';try{space.read(job.id,job.second,'subject','allowed.txt',1,200,'heron');}catch(e){stopped=e.message;}
    assert(/stopped before the tree/.test(stopped),'injected stop: '+stopped);
    job.clean();
    const count=sql=>moving.db.prepare(sql).get(job.id).n;

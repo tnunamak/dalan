@@ -8,6 +8,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {runInNewContext} from 'node:vm';
 import {Workspace} from './workspace.mjs';
 import {Store} from './store.mjs';
+import {attemptWork,migrateSameJobAttempts} from './same-job-attempts.mjs';
 import {freezeRequirements,isCheckStillPermitted} from './delegated-frozen-requirements.mjs';
 import {companionDigest,planDigest} from './check-companions.mjs';
 const {publicOwnerCheckReceipt}=await import('./check-companions.mjs');
@@ -91,13 +92,14 @@ test('requester wait and independent verification expose the same five exact com
   t.after(()=>db.close());
   db.exec(`CREATE TABLE check_jobs (id TEXT,request_id TEXT,check_id TEXT,claim_id TEXT,status TEXT,started_at INTEGER);
       CREATE TABLE check_runs (id TEXT,phase TEXT,exit_code INTEGER,timed_out INTEGER,duration_ms INTEGER,diff_sha256 TEXT,evidence TEXT);`);
+  migrateSameJobAttempts(db);
   const diff='d'.repeat(64),report={claim_id:'fixture-claim',workspace_evidence:{base_sha:f.base,diff_sha256:diff,patch_artifact:{kind:'patch',sha256:diff}}};
   db.prepare('INSERT INTO check_jobs VALUES (?,?,?,?,?,?)').run('check_fixture',id,check,report.claim_id,'completed',1);
   db.prepare('INSERT INTO check_runs VALUES (?,?,?,?,?,?,?)').run('check_fixture','check',0,0,1,diff,
     JSON.stringify({input_phase:'check',input_diff_sha256:diff,owner_check:expected}));
   const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
   const project=()=>JSON.parse(JSON.stringify(runInNewContext(source.slice(source.indexOf('function hostCheckSummary('),source.indexOf('function waitSummary('))+
-    '\nhostCheckSummary(id,report)',{id,report,store:{db},describeHostCheckObservations,publicOwnerCheckReceipt})));
+    '\nhostCheckSummary(id,report)',{id,report,store:{db,attemptWork:job=>attemptWork(db,job)},describeHostCheckObservations,publicOwnerCheckReceipt})));
   assert.deepEqual(project().checks[0].owner_check,expected);
   const candidate={request_id:id,report_id:'report_fixture',base_sha:f.base,patch_sha256:diff,tree_digest:'a'.repeat(40),
     execution_input_sha256:'d'.repeat(64),materialized_path:f.dir};
