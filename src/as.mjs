@@ -211,6 +211,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       if (claims.aud !== app.audience) throw new errors.InvalidClientAuth('audience (aud) must be exactly the value of this installation');
       if (claims.exp - Math.floor(Date.now() / 1000) > STATEMENT_MAX_SECONDS) throw new errors.InvalidClientAuth('the statement ends too far ahead');
       if (!app.open) throw new errors.InvalidClientAuth('no list of standing approvals yet');
+      // What a pass may do and where comes from the approval. A request that names either is refused, not quietly narrowed.
+      if (ctx.oidc.body.scope !== undefined || ctx.oidc.body.resource !== undefined) throw new errors.InvalidRequest('a lender sends no scope and no resource');
     };
   }
 
