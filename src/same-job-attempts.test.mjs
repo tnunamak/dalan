@@ -271,7 +271,7 @@ test('with no other worker the sender is told once at the cap and the job ends a
   assert.deepEqual([f.job('job_alone').status,f.job('job_alone').report.outcome],['finished','failed']);
 });
 
-test('a release that says the worker cannot do it moves the job, or ends it when nobody else can take it',t=>{
+test('a release that says the worker cannot do it moves the job, or keeps it queued when nobody else can take it',t=>{
   const cannot={end_kind:'tool_unavailable',detail:'required_tool_missing'};
   const f=bridge(t);
   f.submit('job_cannot'); f.release('lark',f.claim('lark','job_cannot'),'no compiler here',cannot);
@@ -280,9 +280,21 @@ test('a release that says the worker cannot do it moves the job, or ends it when
   assert.equal(words(f.job('job_cannot'))[0],'lark: said it cannot: "no compiler here"');
   const alone=bridge(t,{names:['lark']});
   alone.submit('job_cannot_alone'); alone.release('lark',alone.claim('lark','job_cannot_alone'),'no compiler here',cannot);
+  assert.deepEqual([alone.job('job_cannot_alone').status,alone.job('job_cannot_alone').report],['queued',null]);
+  assert.deepEqual(alone.told('job_cannot_alone'),['[bridge] BLOCKED: lark said it cannot do this job: "no compiler here", and no other worker can take it. It waits for lark; Dalan stops after 6 hand-backs. You can run it yourself instead: dalan cancel job_cannot_alone, then do the task.']);
+  // Only the hand-back limit ends it, and the sender hears of the refusal to do it once.
+  for(let i=2;i<=6;i++) alone.release('lark',alone.claim('lark','job_cannot_alone'),'still no compiler',cannot);
   assert.deepEqual([alone.job('job_cannot_alone').status,alone.job('job_cannot_alone').report.outcome],['finished','failed']);
-  assert.match(alone.job('job_cannot_alone').report.summary,/^declined: lark said it cannot do this job: "no compiler here"/);
+  assert.match(alone.job('job_cannot_alone').report.summary,/^attempts_exhausted:/);
+  assert.equal(alone.told('job_cannot_alone').filter(x=>x.includes('cannot do this job')).length,1);
+  // The same with hand-over off, and for a job that named its worker: it waits, as before.
+  for(const [id,options] of [['job_cannot_off',{limits:{carryJobs:false}}],['job_cannot_named',{named:true}]]) {
+    const g=bridge(t,options);
+    g.submit(id,{named:!!options.named}); g.release('lark',g.claim('lark',id),'no',cannot);
+    assert.deepEqual([g.job(id).status,g.job(id).target_worker],['queued','lark'],id);
+  }
 });
+
 
 const refused={end_kind:'handed_back',detail:'refused'};
 const endedFor=(f,id,worker,message)=>{
@@ -409,13 +421,14 @@ test('T8: each way of saying "I cannot" still passes the job on',t=>{
     assert.equal(f.store.finish(id,c.claim_id,'blocked',`reason: ${code}, not here`,'Result',subject,null,'lark',null,null,conn.lark,[],[],type).moved,true,`${code} ${type}`);
     moved(id,`${code} ${type}`);
   }
-  const releases=[{end_kind:'handed_back',detail:'no_worker_started'},
-    ...['workspace_unavailable','required_tool_missing','unspecified'].map(detail=>({end_kind:'tool_unavailable',detail}))];
+  const releases=['workspace_unavailable','required_tool_missing','unspecified'].map(detail=>({end_kind:'tool_unavailable',detail}));
   for(const end of releases) {
     const id=`job_cannot_${n++}`;
     f.submit(id); f.release('lark',f.claim('lark',id),'not here',end);
     moved(id,end.detail);
   }
+  f.submit('job_not_started'); f.release('lark',f.claim('lark','job_not_started'),'my helper did not start',{end_kind:'handed_back',detail:'no_worker_started'});
+  assert.deepEqual([f.job('job_not_started').target_worker,f.job('job_not_started').status],['lark','queued']);
 });
 
 test('a blocked finish that says this worker could not do it moves the job; an exact retry gets the same answer',t=>{
@@ -481,15 +494,14 @@ test('a blocked finish does not move a job with an open question or past its val
   assert.equal(f.job('job_late').report.outcome,'blocked');
 });
 
-test('a second release that says it cannot ends the job: a decline moves it once',t=>{
+test('a decline moves a job once: the second worker that cannot do it keeps it in the queue',t=>{
   const cannot={end_kind:'tool_unavailable',detail:'required_tool_missing'};
   const f=bridge(t,{names:['lark','muse','kite']});
   f.submit('job_twice');
   f.release('lark',f.claim('lark','job_twice'),'no compiler here',cannot);
   f.release('muse',f.claim('muse','job_twice'),'none here either',cannot);
-  const done=f.job('job_twice');
-  assert.deepEqual([done.status,done.report.outcome],['finished','failed']);
-  assert.equal(done.report.summary,'declined: lark said it cannot do this job: "no compiler here"; muse said it cannot do this job: "none here either"');
+  assert.deepEqual([f.job('job_twice').status,f.job('job_twice').target_worker,f.job('job_twice').report],['queued','muse',null]);
+  assert.match(f.told('job_twice')[0],/^\[bridge\] BLOCKED: muse said it cannot do this job: "none here either"/);
 });
 
 test('a sender is told when the chosen worker has been giving their jobs back, counted through indexes',t=>{
