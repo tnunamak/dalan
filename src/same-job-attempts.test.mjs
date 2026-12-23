@@ -126,7 +126,7 @@ test('T2: a job whose sender named its worker stays with it when that worker goe
   f.submit('job_named_quiet',{named:true}); f.claim('lark','job_named_quiet');
   assert.deepEqual(f.quiet(),['job_named_quiet']);
   assert.deepEqual([f.job('job_named_quiet').target_worker,f.job('job_named_quiet').status],['lark','queued']);
-  assert.deepEqual(f.told('job_named_quiet'),['[bridge] BLOCKED: lark went quiet on this job and no other worker can take it. It waits for lark. You can run it yourself instead: dalan cancel job_named_quiet, then do the task.']);
+  assert.deepEqual(f.told('job_named_quiet'),['[bridge] BLOCKED: lark went quiet on this job. It waits for lark. You can run it yourself instead: dalan cancel job_named_quiet, then do the task.']);
   f.claim('lark','job_named_quiet'); f.quiet();
   assert.equal(f.told('job_named_quiet').length,1,'told once');
 });
@@ -837,6 +837,18 @@ test('a job stays where it is while a host check of the quiet run is not proved 
     .run(c.claim_id,'0'.repeat(64),Date.now());
   f.quiet();
   assert.deepEqual([f.job('job_checking').target_worker,f.job('job_checking').attempts.list.length],['lark',1]);
+  f.quiet(1000);
+  assert.equal(f.job('job_checking').target_worker,'lark','the check is still going');
+  f.store.db.prepare("UPDATE check_jobs SET status='completed',stop_verified=1").run();
+  f.quiet(1000);
+  assert.deepEqual([f.job('job_checking').target_worker,f.job('job_checking').status],['muse','queued']);
+});
+
+test('a job that can never move is not described as one no other worker can take',t=>{
+  const f=bridge(t,{limits:{handbackCap:2}});
+  f.submit('job_mine',{named:true,minutes:5});
+  f.release('lark',f.claim('lark','job_mine'),'no compiler',{end_kind:'tool_unavailable',detail:'required_tool_missing'});
+  assert.match(f.told('job_mine')[0],/^\[bridge\] BLOCKED: lark said it cannot do this job: "no compiler"\. It waits for lark; Dalan stops after 4 hand-backs\./);
 });
 
 

@@ -177,8 +177,8 @@ export function recordGrant(store,id,{claim_id,epoch,worker}) {
   const {ledger}=held, cur=ledger.attempts.at(-1);
   if(ledger.terminal) throw fail('stale_attempt_authority','this job already ended; no attempt can take a grant');
   if(cur.route.worker!==worker) throw fail('attempt_worker_mismatch',`attempt ${cur.number} is bound to ${cur.route.worker}; ${worker} cannot take its grant`);
-  const {expired,expirySignal,...rest}=cur;
-  writeLedger(db,held.revision,{...ledger,revision:ledger.revision+1,
+  const {expired,expirySignal,...rest}=cur, {waiting,...kept}=ledger;
+  writeLedger(db,held.revision,{...kept,revision:ledger.revision+1,
     attempts:[...ledger.attempts.slice(0,-1),{...rest,stage:'claimed',disclosed:true,grant:{claim:claim_id,epoch,worker}}]});
 }
 
@@ -278,6 +278,9 @@ function mayReceive(store,a,payload,from,to) {
   } catch { return false; }
 }
 
+const PENDING_CHECK="SELECT 1 FROM check_jobs k WHERE k.request_id=? AND (k.status='running' OR k.stop_verified IS NOT 1) LIMIT 1";
+const checkPending=(db,id)=>!!db.prepare(PENDING_CHECK).get(id);
+
 // Whether this exact, still-current grant may end and the job pass on, and to whom. Read-only.
 function movePlan(store,old,how) {
   if(!carrying(store)) return null;
@@ -288,7 +291,7 @@ function movePlan(store,old,how) {
   // A decline moves a job once.
   if(ledger.attempts.length>=ledger.cap||how==='declined'&&ledger.attempts.some(x=>x.endReason===how)) return null;
   // A host check of the ending attempt must be over, so none of its output can appear as the next worker's evidence.
-  if(db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id)) return null;
+  if(checkPending(db,id)) return null;
   const stopProved=!!db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(id,old.claim_id);
   const basis=stopProved?'verified_stop':store.fenceReleases(old)?'qualified_no_outside_effect':null;
   if(basis===null||store.workerPushAsk(id)) return null;
@@ -397,7 +400,7 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
     const moved=tryMove(store,old,how,{said:words});
     if(moved) return {moved};
     if(mine<cap) {
-      tellOnce(store,old,'cannot',`${old.worker} said it cannot do this job${words?`: "${words}"`:''}, and no other worker can take it. It waits for ${old.worker}; Dalan stops after ${floor>0?cap:2*cap} hand-backs.`);
+      tellOnce(store,old,'cannot',`${old.worker} said it cannot do this job${words?`: "${words}"`:''}${noOther(store,old)}. It waits for ${old.worker}; Dalan stops after ${floor>0?cap:2*cap} hand-backs.`);
       return null;
     }
   }
@@ -413,7 +416,7 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
     const runs=runsView(store,id), workers=new Set(runs.map(r=>r.worker)).size;
     return endJob(store,old,'failed',`attempts_exhausted: Dalan stopped after ${runs.length} attempts by ${workers} worker${workers===1?'':'s'}; none finished.`,'attempts_exhausted');
   }
-  tellOnce(store,old,'cap',`${often}, and no other worker can take it. Dalan stops after ${2*cap}.`);
+  tellOnce(store,old,'cap',`${often}${noOther(store,old)}. Dalan stops after ${2*cap}.`);
   return null;
 }
 
@@ -422,8 +425,41 @@ export function afterExpiry(store,old) {
   if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return null;
   const moved=tryMove(store,old,'worker_dark');
   if(moved) return {moved};
-  tellOnce(store,old,'wait',`${old.worker} went quiet on this job and no other worker can take it. It waits for ${old.worker}.`);
+  const later=awaitCheck(store,old);
+  tellOnce(store,old,'wait',`${old.worker} went quiet on this job${later?'':noOther(store,old)}. It waits for ${old.worker}.${later?' A check of that run is still going; Dalan looks for another worker when it ends.':''}`);
   return null;
+}
+
+// "No other worker can take it" is said only where that is why the job stays: not of a job whose sender named its worker, or
+// pinned one, or opted out.
+function noOther(store,claim) {
+  const ledger=readRow(store.db,claim.request_id)?.ledger, a=assignmentRow(store.db,claim.request_id), payload=JSON.parse(a.payload);
+  const said=', and no other worker can take it';
+  if(ledger) return ledger.handOver===true?said:'';
+  return [...store.workers.workers.keys()].some(name=>name!==claim.worker&&allowedNow(store,name,payload,claimContext(a)))?'':said;
+}
+
+// Only a lease can end while a host check of the run is still going (a release is refused). That check is then all that may
+// stand in the way of a move, so the ledger notes the run, and the sweep looks again when the check is over.
+function awaitCheck(store,old) {
+  const db=store.db, held=readRow(db,old.request_id);
+  if(!held||held.ledger.terminal||held.ledger.handOver!==true||!checkPending(db,old.request_id)) return false;
+  writeLedger(db,held.revision,{...held.ledger,revision:held.revision+1,waiting:{claim:old.claim_id,epoch:old.epoch}});
+  return true;
+}
+
+export function retryAfterChecks(store,limit=20) {
+  if(!carrying(store)) return;
+  const rows=store.db.prepare(`SELECT c.* FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+    JOIN claims c ON c.request_id=a.request_id
+    WHERE a.status='queued' AND c.state='abandoned' AND json_extract(l.body,'$.waiting.claim')=c.claim_id
+      AND json_extract(l.body,'$.waiting.epoch')=c.epoch AND NOT EXISTS(${PENDING_CHECK.replace('?','a.request_id')}) LIMIT ?`).all(limit);
+  for(const claim of rows) store.inTransaction(()=>{
+    tryMove(store,claim,'worker_dark');
+    // Looked at once: a job that still cannot move stays with its worker.
+    const held=readRow(store.db,claim.request_id), {waiting,...ledger}=held.ledger;
+    writeLedger(store.db,held.revision,{...ledger,revision:held.revision+1});
+  });
 }
 
 // A moved or requeued job nobody has picked up for the silence limit: the sender is told once.
