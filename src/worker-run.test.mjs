@@ -145,6 +145,21 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.deepEqual(jobFolders(w), []);
 });
 
+test('an agent that takes its folder from its environment works in the job\'s folder, not where the runner was started', async t => {
+  const w = await world(), yours = scratchDir('wr-yours-');
+  execFileSync('git', ['init', '-q', yours]);
+  fs.writeFileSync(path.join(yours, 'README.md'), '# Mine\n');
+  // Your shell, npm and a git hook leave these behind; each names the folder the runner is started in.
+  const env = { PWD: yours, OLDPWD: yours, INIT_CWD: yours, npm_config_local_prefix: yours, GIT_DIR: path.join(yours, '.git'), GIT_WORK_TREE: yours };
+  const id = await w.send(t, 'place'), run = runner(t, w, { cwd: yours, env });
+  await run.says(/done: 1 file changed/);
+  assert.match(await w.patch(id), new RegExp(`\\+${PATCHED}`));
+  assert.equal(fs.readFileSync(path.join(yours, 'README.md'), 'utf8'), '# Mine\n', 'your own file is as it was');
+  const place = JSON.parse(fs.readFileSync(path.join(w.seen, 'place.json'), 'utf8'));
+  assert.equal(place.repository, path.join(place.folder, '.git'), 'git works on the job\'s repository');
+  assert.equal(place.start, null);
+});
+
 test('the command gets no secret of Dalan and no withheld file, cannot send jobs, and its words are only its words', async t => {
   const w = await world(), id = await w.send(t, 'look'), run = runner(t, w, { env: { COPIED_ADDRESS: `http://x/${(await world()).secret()}/mcp` } });
   await run.says(/done: 1 file changed, the worker says: tests passed/);
@@ -411,6 +426,7 @@ test('the command line is read as written, and the command gets your environment
   assert.equal(resolveHelp(['worker', 'run', 'a', '--', 'x', '--help']), null);
   assert.match(resolveHelp(['worker', 'run', '--help']).text, /run NAME/);
   assert.deepEqual(commandEnv({ A: '1', DALAN_HOME: 'h', BRIDGE_PATH_SECRET: 's', URL: 'http://x/s3cret/mcp' }, ['s3cret']), { A: '1' });
+  assert.deepEqual(commandEnv({ A: '1', PWD: '/mine', GIT_DIR: '/mine/.git', GIT_AUTHOR_NAME: 'me' }, [], '/job'), { A: '1', GIT_AUTHOR_NAME: 'me', PWD: '/job' });
   assert.ok(jobText({ brief: '--rm', execution_scope: 'read-only' }).startsWith('A job from Dalan.'));
   assert.deepEqual(patchPieces('diff --git a/x b/x\n1\ndiff --git a/y b/y\n2\n', 30).length, 2);
   assert.throws(() => patchPieces('diff --git a/x b/x\n123456789\n', 10), /too large/);

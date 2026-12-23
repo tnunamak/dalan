@@ -71,10 +71,15 @@ export function jobText(assignment, notes = []) {
   return text.includes('\0') ? `${text.replaceAll('\0', '')}\n\n${NUL_REMOVED}` : text;
 }
 
-// The command gets your environment without Dalan's settings and without any value that holds one of Dalan's secrets.
-export function commandEnv(env, secrets = []) {
-  return Object.fromEntries(Object.entries(env).filter(([key, value]) =>
-    !/^(?:DALAN_|DOT_BRIDGE_|DOT_ACP_|BRIDGE_PATH_SECRET$)/.test(key) && !secrets.some(secret => secret && value.includes(secret))));
+// Variables that name the folder or the repository the runner was started in. An agent that believes them works there,
+// on the owner's own files, and not in the job's folder (OpenCode 1 takes its folder from PWD).
+const PLACE = /^(?:PWD|OLDPWD|INIT_CWD|PROJECT_CWD|npm_config_local_prefix|npm_package_json|GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX|NAMESPACE))$/;
+// The command gets your environment without Dalan's settings, without any value that holds one of Dalan's secrets, and
+// with `folder` as the only place it is told of.
+export function commandEnv(env, secrets = [], folder = null) {
+  const kept = Object.fromEntries(Object.entries(env).filter(([key, value]) =>
+    !/^(?:DALAN_|DOT_BRIDGE_|DOT_ACP_|BRIDGE_PATH_SECRET$)/.test(key) && !PLACE.test(key) && !secrets.some(secret => secret && value.includes(secret))));
+  return folder ? { ...kept, PWD: folder } : kept;
 }
 
 // What a sender reads about a note that came too late for the command.
@@ -406,7 +411,7 @@ export async function runWorker(options, deps = {}) {
       const stdout = capture(), stderr = capture(), began = Date.now();
       if (!cause) {
         save({ start });
-        try { running = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets()), marker: randomUUID(), note: command_ => save({ command: command_ }) }); }
+        try { running = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets(), path.join(folder, 'work')), marker: randomUUID(), note: command_ => save({ command: command_ }) }); }
         catch (error) {
           // Nothing was started, so nothing is left to look for.
           save({ command: undefined });
