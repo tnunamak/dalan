@@ -230,7 +230,7 @@ On job format version 2 every job also carries an `action`: plain text, 1 to `AC
 
 - `carry_jobs` (boolean; default `true`) lets a job pass to another allowed worker. `false` keeps every job with its first worker and sends none of the messages below.
 - `claim_silence_ms` (integer milliseconds, 60000 to 86400000, or 0; default 1800000, 30 minutes, while `carry_jobs` is on) is the silence limit for every worker with no `worker_claim_silence_ms` entry. The default applies only to a job another worker could take at that moment: with one worker, or none that can take it, a quiet job waits for its lease as before. A value you set applies to every job. 0 turns it off. With `carry_jobs: false` there is no such limit unless you set one here; a value you set applies in both cases.
-- `handback_cap` (integer 1 to 100; default 5) is how often one worker may release a job back to the queue in one attempt before Dalan acts.
+- `handback_cap` (integer 1 to 100; default 5) is how often one worker may release a job back to the queue in one attempt before Dalan acts. A release that saved progress (`checkpoint_partial`) is not counted.
 
 Name no worker unless you need that one. A job that named its worker stays with it. A job that named none goes to a worker Dalan picks among those allowed for its repository, and can move later. One attempt is one worker's turn. A job has at most 3 attempts, each by a different worker; `"same_job_attempts":{"enabled":true,"cap":2}` changes that number (1 to 10), and `"enabled":false` has the effect of `carry_jobs: false`.
 
@@ -253,7 +253,8 @@ An attempt ends in one of three ways, and the job then moves in the same transac
 | `blocked` with `reason: pin_unavailable`, `scope_denied` or `tests_not_runnable`, or any of them or `other` with `failure_type` `usage_break`, `usage_cap`, `transport_error` or `adapter_error` | can pass on |
 | `blocked` with `reason: brief_unclear`, `patch_does_not_apply` or `needs_decision` | the job itself is at fault: this is its report |
 | `failed`, `completed`, or any finish with a patch | this is the job's report |
-| a release with `run_ending`, `no_worker_started`, `checkpoint_partial`, `unspecified` or no `end_context` | handed back, not a refusal |
+| a release with `run_ending`, `no_worker_started`, `unspecified` or no `end_context` | handed back, not a refusal |
+| a release with `checkpoint_partial` | the run saved its progress: the job waits for the same worker and this does not count as a hand-back |
 
 
 The partial report of a worker that declined stays with the job: `get` shows it under that attempt, marked as not the result, and the next worker does not see it.
