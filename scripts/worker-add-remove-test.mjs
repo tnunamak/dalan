@@ -23,7 +23,7 @@ try {
 
   // add: the entry `service install --worker` writes, mode 0600, a backup of the old file, one audit line.
   assert.equal(addWorker(file, 'muse'), true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { workers: { dot: { repos: ['octo/cli'] }, muse: { repos: [] } }, default_execution: 'none' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { workers: { dot: { repos: ['octo/cli'] }, muse: { repos: [], unmediated_effects: true } }, default_execution: 'none' });
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(fs.statSync(`${file}.bak`).mode & 0o777, 0o600);
   assert.equal(fs.readFileSync(`${file}.bak`, 'utf8'), before, 'the backup is the file as it was before the change');

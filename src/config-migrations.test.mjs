@@ -237,6 +237,27 @@ test('the actual 0.9.90 to 0.9.91 crossing repairs both missing fields without r
   assert.deepEqual(applyConfigMigrations(args).map(r=>r.status),['unchanged','unchanged']);
 });
 
+test('the update to 0.9.108 declares every undeclared worker as able to act outside Dalan, keeps owner values and a backup', () => {
+  const workers = { default_execution: 'none', workers: { dot: { repos: [] }, muse: { repos: ['octo/cli'], unmediated_effects: false }, kite: { repos: [], unmediated_effects: true } } };
+  const h = home({ 'workers.json': workers });
+  const args = { home: h.dir, fromVersion: '0.9.107', toVersion: '0.9.108' };
+  const before = fs.readFileSync(h.file('workers.json'), 'utf8');
+  assert.deepEqual(planConfigMigrations(args).map(m => [m.status, m.changes]), [['planned', ['declare that worker dot may act outside Dalan (unmediated_effects true)']]]);
+  assert.equal(fs.readFileSync(h.file('workers.json'), 'utf8'), before);
+  const [applied] = applyConfigMigrations(args);
+  assert.equal(applied.status, 'applied');
+  assert.equal(fs.readFileSync(applied.backup, 'utf8'), before);
+  assert.deepEqual(h.read('workers.json').workers, { ...workers.workers, dot: { repos: [], unmediated_effects: true } });
+  assert.equal(applyConfigMigrations(args)[0].status, 'unchanged');
+  assert.deepEqual(migrationsBetween('0.9.108', '0.9.109'), []);
+
+  // A workers.json the update cannot rewrite safely is skipped; it does not stop the update.
+  const linked = home({ 'real.json': workers });
+  fs.symlinkSync(linked.file('real.json'), linked.file('workers.json'));
+  assert.deepEqual(applyConfigMigrations({ ...args, home: linked.dir }).map(m => m.status), ['skipped']);
+  assert.deepEqual(linked.read('real.json'), workers);
+});
+
 test('an explicit different publisher namespace is not replaced and neither file is touched',()=>{
   const own={...publisher,reserved_namespace:'refs/heads/owner-set/'};
   const h=home({'publisher.json':own,'limits.json':legacyLimits});

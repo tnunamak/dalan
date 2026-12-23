@@ -333,11 +333,14 @@ export function assertTarget(profile,worker) {
   if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
   return worker;
 }
+// What a new entry declares until the owner says otherwise: treat the worker as able to act outside Dalan with its own
+// credentials. Its quiet jobs can then be released and passed on, and the job says that it may have acted.
+export const NEW_WORKER=Object.freeze({unmediated_effects:true});
 // One source of truth for a fresh generic host: one named worker, no t3 capability, no host execution. Never overwrites.
 export function writeGenericProfile(file,name,{workspaceAllowed=false}={}) {
   parseWorkers({workers:{[name]:{}}},{builtin:true});
   fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
-  try { fs.writeFileSync(file,`${JSON.stringify({workers:{[name]:{repos:[],...(workspaceAllowed?{workspaceAllowed:true}:{})}},default_execution:'none'},null,2)}\n`,{mode:0o600,flag:'wx'}); }
+  try { fs.writeFileSync(file,`${JSON.stringify({workers:{[name]:{repos:[],...NEW_WORKER,...(workspaceAllowed?{workspaceAllowed:true}:{})}},default_execution:'none'},null,2)}\n`,{mode:0o600,flag:'wx'}); }
   catch(error) { if(error.code==='EEXIST') throw new Error(`${file} already exists; init does not overwrite a worker profile`); throw error; }
   fs.chmodSync(file,0o600);
   return file;
@@ -676,7 +679,7 @@ function writeWorkersWithBackup(file,raw) {
     syncAndRenameWorkerPolicy(temp,file);
   } finally { fs.rmSync(temp,{force:true}); }
 }
-// Add `name` with the entry `dalan service install --worker` writes ({repos:[]}: no repository is granted). Returns false
+// Add `name` with the entry `dalan service install --worker` writes (no repository is granted). Returns false
 // when the name already exists. The audit line has equal before/after grants and source 'worker-add'.
 export function addWorker(file,name) {
   if(!validWorkerName(name)) fail('invalid worker name');
@@ -684,7 +687,7 @@ export function addWorker(file,name) {
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
     if(profile.workers.has(name)) return false;
-    raw.workers[name]={repos:[]};
+    raw.workers[name]={repos:[],...NEW_WORKER};
     parseOwnerWorkers(raw);
     writeWorkersWithBackup(file,raw);
     const empty={mode:'exact',repos:[]};
