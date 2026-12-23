@@ -104,7 +104,7 @@ async function prepareFolder(assignment, folder, env) {
   }
   if (failure) throw fault('pin_unavailable', `your git sign-in could not fetch ${input.github_repo} at ${input.base_sha.slice(0, 12)}: ${failure}`);
   const policy = sensitivePolicyPaths();
-  if (policy.error) throw fault('other', 'the list of files to withhold cannot be read');
+  if (policy.error) throw fault('other', `the list of files to withhold cannot be read: ${policy.error}`);
   const excluded = (assignment.scope_excluded ?? []).map(entry => entry.path);
   const withheld = file => excluded.some(path_ => file === path_ || file.startsWith(`${path_}/`)) || withheldRepoPath(file, policy.paths);
   const files = async commit => (await raw(source, ['ls-tree', '-r', '-z', '--name-only', commit])).split('\0').filter(Boolean);
@@ -192,6 +192,10 @@ export async function runWorker(options, deps = {}) {
     throw new Error(`No Dalan service is set up in ${home}. Set one up first: dalan service install --worker ${name}`);
   }
   if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: dalan worker add ${name}`);
+  // Dalan's side reads the Dalan home, like every `dalan` command. Your command and your git get your own HOME back.
+  const yours = env.DALAN_CALLER_HOME ? { ...env, HOME: env.DALAN_CALLER_HOME } : env;
+  const policy = sensitivePolicyPaths();
+  if (policy.error) throw new Error(`Dalan cannot read which files to withhold, so it takes no job: ${policy.error}`);
   const program = command[0].includes('/') ? path.resolve(command[0]) : command[0];
   const found = (program.includes('/') ? [''] : (env.PATH ?? '').split(path.delimiter)).some(dir => {
     try { const file = dir ? path.join(dir, program) : program; fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
@@ -385,12 +389,12 @@ export async function runWorker(options, deps = {}) {
     let keepFolder = false;
     try {
       let tree, cause, exit = null, output = '', errors = '', elapsed = 0;
-      try { tree = await prepareFolder(assignment, folder, commandEnv(env, secrets())); }
+      try { tree = await prepareFolder(assignment, folder, commandEnv(yours, secrets())); }
       catch (error) { cause = blocked(error.blocked ?? 'other', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`); }
       if (stop.aborted) { await stopping(); return; }
       if (!cause) {
         const stdout = tail(), stderr = tail(), marker = randomUUID(), began = Date.now();
-        const { child, record } = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(env, secrets()), marker, note: command_ => save({ command: command_ }) });
+        const { child, record } = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets()), marker, note: command_ => save({ command: command_ }) });
         child.stdout.on('data', chunk => { stdout.add(chunk); pass(out, chunk); });
         child.stderr.on('data', chunk => { stderr.add(chunk); pass(err, chunk); });
         const ended = new AbortController();

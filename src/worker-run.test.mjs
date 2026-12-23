@@ -214,6 +214,9 @@ async function build() {
   cleanups.push(() => stopChild(server, { graceMs: 5000 }));
   bridgePort = await fixtureListening(server, { timeout: 60_000 });
   await cli('worker', 'allow', 'w1', 'ex/repo');
+  // Settings that another setup left in the person's own home. They are not this bridge's and must not matter.
+  fs.mkdirSync(path.join(user, '.config', 'dot-bridge'), { recursive: true });
+  fs.writeFileSync(path.join(user, '.config', 'dot-bridge', 'submission-policy.json'), '{}');
   const agent = path.join(user, 'agent.mjs');
   fs.writeFileSync(agent, AGENT);
 
@@ -295,6 +298,7 @@ test('the command gets no secret of Dalan and no withheld file, cannot send jobs
   const everything = JSON.stringify([look.env, look.files, look.objects]);
   for (const secret of [w.secret(), signIn.access_token, signIn.refresh_token, operator]) assert.ok(!everything.includes(secret));
   assert.deepEqual(Object.keys(look.env).filter(key => /^DALAN_(?!TEST_)|BRIDGE/.test(key)), ['DALAN_WORKER_RUN']);
+  assert.equal(look.env.HOME, w.user, 'your command keeps your own HOME');
   assert.ok(!look.listed.includes('.env'));
   assert.ok(!look.objects.includes('do-not-copy-me'));
   assert.match(look.plugin, /worker_run_cannot_send/);
@@ -481,6 +485,8 @@ test('beside `dalan try --local`, one answer signs the runner in and the trial\'
   both.child.stdin.write('y\n');
   await both.runSays(/done: answer sent, not tested/);
   await both.says(/Your worker finished req_.*Report:\nThe trial job is done\./);
+  // The trial prints the whole line for the second terminal, with its own home.
+  assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- opencode run --standalone --auto$/m);
   assert.doesNotMatch(both.runOut(), /type the first/);
   assert.equal(both.out().match(/Approve this connection/g).length, 1);
 });

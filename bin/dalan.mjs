@@ -123,9 +123,7 @@ if (help) {
   }
   // Keep the caller's own HOME: a Claude Code session started without CLAUDE_CONFIG_DIR keeps its transcripts under it,
   // and the session record must name that folder, not the bridge home.
-  // `worker run` starts your own command with your own login, so it keeps your HOME.
-  const runner = command === 'worker' && process.argv[3] === 'run';
-  if (process.env.DALAN_HOME && !runner) { if (process.env.HOME) process.env.DALAN_CALLER_HOME ??= process.env.HOME; process.env.HOME = path.resolve(process.env.DALAN_HOME); }
+  if (process.env.DALAN_HOME) { if (process.env.HOME) process.env.DALAN_CALLER_HOME ??= process.env.HOME; process.env.HOME = path.resolve(process.env.DALAN_HOME); }
   if (command === 'forecast') {
     process.argv.splice(2, 1, 'submit', '--dry-run');
   } else if (command === 'correct') {
@@ -137,7 +135,7 @@ if (help) {
     }
     process.argv.splice(2, 2, 'submit', '--revises', id);
   }
-  if (runner) {
+  if (command === 'worker' && process.argv[3] === 'run') {
     await (await import('../src/worker-run.mjs')).main(process.argv.slice(4));
   } else if (command === 'offer' || command === 'follow' || command === 'correct-active') {
     await (await import('../src/requester-evidence-offer.mjs')).requesterEvidenceOfferMain(process.argv.slice(3), {follow:command==='follow',correct:command==='correct-active'});
