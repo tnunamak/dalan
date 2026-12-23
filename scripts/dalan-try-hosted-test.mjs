@@ -510,9 +510,9 @@ test('a public address that never answers as this bridge stops the trial before 
   const clock = virtualClock();
   const run = await hostedRun('notready', { clock, fetchImpl: async () => { throw new Error('fetch failed'); } });
   const result = await run.finished;
-  assert.match(result.error?.message ?? '', /did not confirm the link \(.+\), so no link was handed out/);
+  assert.match(result.error?.message ?? '', /The public route is not ready \(.*\); the trial is stopping\./);
   assert.doesNotMatch(run.out, /Connector name:/);
-  assert.equal(run.route.stopped, 2, 'the first route and the one of the second try are closed');
+  assert.equal(run.route.stopped, 1);
 });
 
 // Startup readiness is held open while the route watcher either records a local handoff failure or does not, then readiness is released.
@@ -559,10 +559,10 @@ for (const release of ['false', 'reject']) {
 
   test(`without a local handoff failure a ${release === 'false' ? 'false' : 'rejected'} startup readiness result keeps the route error`, async () => {
     const { run, result } = await heldReadiness(`held-route-${release}`, { localFailure: false, release });
-    if (release === 'false') { assert.equal(result.error?.tryKind, 'route'); assert.match(result.error.message, /did not confirm the link \(.+\)/); }
+    if (release === 'false') { assert.equal(result.error?.tryKind, 'route'); assert.match(result.error.message, /The public route is not ready/); }
     else assert.equal(result.error?.message, 'synthetic readiness failure');
     assert.notEqual(result.error?.tryKind, 'handoff');
-    assert.equal(run.route.stopped, release === 'false' ? 2 : 1);
+    assert.equal(run.route.stopped, 1);
   });
 }
 

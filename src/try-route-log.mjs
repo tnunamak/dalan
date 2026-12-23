@@ -9,7 +9,11 @@ const reason = error => safeDiagnostic(error?.cause?.code ?? error?.message ?? S
 
 export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup, intervalMs = 5000, now = () => performance.now() }) {
   const started = now();
-  const note = text => write(`route check +${((now() - started) / 1000).toFixed(1)}s ${new Date().toISOString()}: ${text}\n`);
+  // One line, whatever the text holds. A log that cannot be written must not decide anything about the route.
+  const note = text => {
+    const line = safeDiagnostic(String(text).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' '), 500);
+    try { write(`route check +${((now() - started) / 1000).toFixed(1)}s ${new Date().toISOString()}: ${line}\n`); } catch { /* the trial goes on */ }
+  };
   let timer = null, confirmed = false, last = null, probing = false;
   const timed = async run => {
     const from = now();

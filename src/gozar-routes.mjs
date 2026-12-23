@@ -208,6 +208,12 @@ export async function startSessionRoute({ gozar, query, consent, signal, wait = 
 export const isPublished = view => view?.state === 'usable' && typeof view.published === 'string' &&
   view.origin === view.published && view.verification?.status === 'verified';
 
+// The one state a second route may follow: this route is alive at this address, nothing about its consent changed, nothing
+// of it waits for cleanup, and Gozar has simply not confirmed it. Every field must say so; anything else, known or not, is not it.
+export const onlyUnconfirmed = (view, handle, origin) => Boolean(view) && sameRouteHandle(view.handle, handle) && view.origin === origin &&
+  view.state === 'unverified' && view.routeState === 'detected' && view.published === null && view.verification?.status === 'unverified' &&
+  !view.consentChange && view.cleanup?.state === 'none';
+
 export function routeFailure(view, message) {
   return new RouteError('verification_failed', message, { nextAction: view?.binding?.remedy ?? null });
 }

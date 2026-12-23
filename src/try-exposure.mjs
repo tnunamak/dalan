@@ -75,7 +75,7 @@ export async function verifyPublicReady({ origin, secret, fetchImpl = fetch, clo
   }
 }
 
-const identityMatches = (actual, expected) => actual.resource === expected.resource &&
+export const identityMatches = (actual, expected) => actual.resource === expected.resource &&
   JSON.stringify(actual.authorizationServers) === JSON.stringify(expected.authorizationServers) &&
   actual.issuer === expected.issuer &&
   ['issuer', 'authorization_endpoint', 'token_endpoint', 'registration_endpoint'].every(key => actual.authorizationServer[key] === expected.authorizationServer[key]);
