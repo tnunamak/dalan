@@ -20,7 +20,7 @@ const submitForm = {
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
     brief: text('The job, in plain words, used exactly as written.'),
     repo: text('GitHub owner/repo, when the job is about a repository.'),
-    base: text('Where the work starts: a commit SHA, a branch or #N. Needs repo. Left out: the default branch. "working-tree" (read-only jobs) takes your tracked changes and unpushed commits along; use it only when your user asked for that work to be sent.'),
+    base: text('Commit SHA, branch or #N to start at; needs repo. Left out: the default branch; the send stops with choices if your checkout has changes or commits it lacks. "working-tree" (read-only) sends your tracked changes and unpushed commits; use it only when your user asked for that work to be sent. Not where the repo has its own Git filter.'),
     execution_scope: { type: 'string', enum: ['read-only', 'implementation'], description: 'implementation when the worker must change files. Left out: read-only.' },
     publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'Set draft, with base_ref, when the user asks for a pull request; dalan_publish opens it later. Left out: nothing is published.' },
     base_ref: text('The target branch of the pull request, such as main. Needs repo.'),
@@ -54,7 +54,7 @@ export const MORE_RUNS = Object.freeze(['dalan_forecast', 'dalan_tell', 'dalan_n
 // `listed` ones are shown by dalan_more; the rest are not, because a model that sees them tries them first.
 const askUser = command => `Ask your user to run: ${command}; do not run it for them.`;
 const VERDICT = 'A verdict on a result is recorded as your user\'s';
-const CORRECT = 'Run: dalan submit --revises REQUEST_ID --brief TEXT (for a job that changed files, add --repo OWNER/REPO --change, or the new job has no repository and brings no patch)';
+const CORRECT = 'Run: dalan submit --revises REQUEST_ID --brief TEXT (for a job that changed files, add --repo OWNER/REPO --change, or the new job has no repository and brings no patch; if the first job did not start from the default branch, also add --base BRANCH-OR-COMMIT, or the new job starts from the default branch without saying so: dalan get REQUEST_ID --peek shows base_ref and base_sha of the first)';
 const REFUSED = new Map([
   ['dalan_accept', { listed: true, why: VERDICT, next: askUser('dalan accept REQUEST_ID (or: dalan reject REQUEST_ID)') }],
   ['dalan_untell', { listed: true, why: 'It removes a message', next: 'Run: dalan untell MESSAGE_ID' }],

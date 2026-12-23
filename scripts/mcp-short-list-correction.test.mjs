@@ -1,5 +1,5 @@
 // The command dalan_more gives for correcting a job, typed as given against a private bridge: for a job that changes
-// files, the new job carries the repository and is a change again, so it brings a patch.
+// files, the new job carries the repository and is a change again, so it brings a patch, and it starts where the first did.
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -29,6 +29,10 @@ test('the correction command, followed word for word, keeps the repository and a
   fs.writeFileSync(path.join(fixture, 'README.md'), 'Pinned fixture.\n');
   git('add', 'README.md');
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
+  // The first job starts from a branch that is not the default one.
+  git('checkout', '-qb', 'feature');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Feature', '--allow-empty');
+  git('checkout', '-q', '-');
   // Which commit the default branch is at, the one question a real `gh` would answer.
   const tools = path.join(home, 'tools');
   fs.mkdirSync(tools);
@@ -55,14 +59,16 @@ test('the correction command, followed word for word, keeps the repository and a
     });
   } });
 
-  const first = JSON.parse(await must(['submit', '--brief', 'Change the readme.', '--repo', 'example/fixture', '--change', '--json'])).request_id;
+  const first = JSON.parse(await must(['submit', '--brief', 'Change the readme.', '--repo', 'example/fixture', '--base', 'feature', '--change', '--json'])).request_id;
   const handle = shortListHandler(handleFrame);
   const reply = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dalan_more', arguments: { tool: 'dalan_correct' } } });
   const next = reply.result.structuredContent.next;
   const command = /^Run: dalan (submit --revises REQUEST_ID --brief TEXT) \(for a job that changed files, add (--repo OWNER\/REPO --change),/.exec(next);
   assert.ok(command, next);
-  const words = `${command[1]} ${command[2]}`.split(' ')
-    .map(word => ({ REQUEST_ID: first, TEXT: 'Change only the first line.', 'OWNER/REPO': 'example/fixture' })[word] ?? word);
+  const start = /also add (--base BRANCH-OR-COMMIT),/.exec(next);
+  assert.ok(start, next);
+  const words = `${command[1]} ${command[2]} ${start[1]}`.split(' ')
+    .map(word => ({ REQUEST_ID: first, TEXT: 'Change only the first line.', 'OWNER/REPO': 'example/fixture', 'BRANCH-OR-COMMIT': 'feature' })[word] ?? word);
   const second = JSON.parse(await must([...words, '--json'])).request_id;
 
   const database = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'), { readOnly: true });
@@ -72,4 +78,6 @@ test('the correction command, followed word for word, keeps the repository and a
   assert.equal(corrected.execution_scope, 'implementation');
   assert.equal(corrected.inputs[0].github_repo, 'example/fixture');
   assert.equal(corrected.inputs[0].base_sha, original.inputs[0].base_sha);
+  assert.equal(corrected.inputs[0].base_ref, 'feature');
+  assert.match((await must(['get', first, '--peek'])), /"base_ref": "feature"/);
 });
