@@ -3594,11 +3594,19 @@ const adminServer=http.createServer(async(req,res)=>{
       let unavailableCandidate=false;
       // For a change that names no worker: the workers this job and repository could go to, so that no other name is offered.
       // Allowed is what the repository rule says. A relationship that ended is its own reason, never an argument to allow another.
+      const relationshipEnded=name=>Boolean(store.db.prepare('SELECT ended_at FROM relationships WHERE counterpart_ref=? ORDER BY rowid DESC LIMIT 1').get(name)?.ended_at);
+      const namedRepo=()=>payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo;
+      // A named worker whose relationship ended: said as such, together with the repository rule where that refuses it too.
+      const pinnedEnded=name=>{
+        if(!workers.workers.has(name)||!relationshipEnded(name)) return undefined;
+        try { assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); return {}; }
+        catch { return {notAllowed:namedRepo()}; }
+      };
       const unnamedChange=()=>{
         const configured=[...workers.workers.keys()], passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
         const ruled=configured.filter(passes(name=>{ assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); }));
         const allowed=ruled.filter(passes(name=>store.relationshipForSubmission(name)));
-        return {repo:payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo,configured,allowed,ended:allowed.length?[]:ruled};
+        return {repo:namedRepo(),configured,allowed,ended:allowed.length?[]:ruled,alsoEnded:ruled.length?[]:configured.filter(relationshipEnded)};
       };
       const candidate=(name,rank=false)=>{
         try{
@@ -3670,7 +3678,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
         const exceeds=[];
         const repo=payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo;
-        if(repo!==undefined&&!workers.legacy&&scopeWorker!==null&&workers.workers.has(scopeWorker)&&payload.inputs.length===1&&!repoPolicyFor(payload).allowsRepo(scopeWorker,repo)) exceeds.push('repo');
+        if(repo!==undefined&&!workers.legacy&&scopeWorker!==null&&workers.workers.has(scopeWorker)&&payload.inputs.length===1&&!repoPolicyFor(payload).allowsRepo(scopeWorker,repo)
+          // An offer to a worker whose relationship ended is not held for the repository: it is refused below with both causes.
+          &&!(continuingSelection&&relationshipEnded(scopeWorker))) exceeds.push('repo');
         if(exceeds.length) {
           const snapshot=scopePreview(payload,scopeWorker,exceeds);
           const ownerHash=createHash('sha256').update(owner).digest('hex');
@@ -3694,6 +3704,7 @@ const adminServer=http.createServer(async(req,res)=>{
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
             unavailableCandidate,
+            pinnedEnded:!routingBinding&&body.worker!==undefined?pinnedEnded(body.worker):undefined,
             unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);

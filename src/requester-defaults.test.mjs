@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';
 import { runInNewContext } from 'node:vm';
-import { completeRequest, pinRepositoryInputs } from './requester-defaults.mjs';
+import { completeRequest, pinRepositoryInputs, resolveGithubCommit } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
 import { createRequesterWorkRoute, handleFrame, workOfferRepositoryRefusal } from './mcp-stdio.mjs';
 import { isCommitSha } from './assignment-input.mjs';
@@ -240,7 +240,7 @@ test('base "working-tree" sends the pushed base and the diff, for a read-only jo
   await assert.rejects(completeRequest({ assignment: { inputs: [{ github_repo: 'o/r', base_sha: 'working-tree', input_patch: 'x' }] } }, { resolve }), { code: 'working_tree_unavailable' });
 });
 
-const NOT_LOOKED = 'Dalan did not look at changes that are not committed, because this repository changes files with its own Git filter.';
+const NOT_LOOKED = 'Dalan did not look at changes that are not committed, because this repository has its own Git filter setting.';
 test('with a filter of the repository: working-tree is not offered and is refused, and a send says what was not looked at', async () => {
   const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'own_filter' }) });
   assert.ok(sent.filled.includes(`base: ${NOT_LOOKED}`), sent.filled.join('\n'));
@@ -251,7 +251,7 @@ test('with a filter of the repository: working-tree is not offered and is refuse
     return true;
   });
   await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ inspected: false, reason: 'own_filter' }) }),
-    { code: 'working_tree_unavailable', message: 'Not sent. This repository changes files with its own Git filter, so Dalan cannot send your folder\'s work as it would be stored. Push a branch and send that.' });
+    { code: 'working_tree_unavailable', message: 'Not sent. This repository has its own Git filter setting, so Dalan cannot send your folder\'s work as it would be stored. Push a branch and send that.' });
 });
 
 test('where the settings could not be read, that is the reason given, never a filter', async () => {
@@ -262,6 +262,45 @@ test('where the settings could not be read, that is the reason given, never a fi
     error => error.message.includes(why) && !/filter|working-tree/.test(error.message));
   await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ inspected: false, reason: 'settings_unread' }) }),
     { code: 'working_tree_unavailable', message: `Not sent. ${why} Push a branch and send that.` });
+});
+
+test('with something staged in a filtered repository, what was not looked at is what is not staged', async () => {
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'own_filter', changed: ['a'] }) }),
+    { message: /look at changes that are not staged, because this repository has its own Git filter setting\./ });
+});
+
+test('a refused working-tree is answered in the words of the caller', async () => {
+  const refusals = [{ tooLarge: true, bytes: 999999 }, { notText: true }, { inspected: false, reason: 'other_folder' },
+    { inspected: false, reason: 'nothing_pushed' }, { inspected: false, reason: 'unreadable' }];
+  for (const extra of refusals) for (const [say, words] of [[undefined, /base "(?:BRANCH|working-tree)"/], [value => `--base ${value}`, /--base (?:BRANCH|working-tree)/]])
+    await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, say, workingTree: diffOf(extra) }), error => {
+      assert.match(error.message, words, JSON.stringify(extra));
+      assert.doesNotMatch(error.message, /assignment\.inputs|base_sha/);
+      return true;
+    });
+});
+
+test('a branch is offered only under a name that a send accepts', async () => {
+  const offline = process.env.DALAN_TEST_NO_GITHUB;
+  process.env.DALAN_TEST_NO_GITHUB = '1';
+  try {
+    for (const name of ['fix+1', 'user@fix', '_wip', 'a#1'])
+      await assert.rejects(resolveGithubCommit('o/r', name), { code: 'base_unresolved' }, name);
+  } finally { if (offline === undefined) delete process.env.DALAN_TEST_NO_GITHUB; else process.env.DALAN_TEST_NO_GITHUB = offline; }
+  await assert.rejects(completeRequest({ repo: 'o/r', assignment: { inputs: [], execution_scope: 'implementation' } }, { resolve, localWork: holding({ commits: 1, branch: 'né' }) }), error => {
+    assert.doesNotMatch(error.message, /"né"|push your branch/);
+    assert.match(error.message, /push your work to a new branch, then base "BRANCH"/);
+    return true;
+  });
+});
+
+test('a job with two repositories is not offered working-tree', async () => {
+  const inputs = [{ github_repo: 'o/r' }, { github_repo: 'o/r', base_sha: SHA }];
+  await assert.rejects(completeRequest({ assignment: { inputs, execution_scope: 'read-only' } }, { resolve, localWork: holding({ changed: ['a'] }) }), error => {
+    assert.doesNotMatch(error.message, /working-tree/);
+    assert.match(error.message, /push your work to a new branch/);
+    return true;
+  });
 });
 
 test('with no default branch named by a remote, only HEAD is offered and nobody is told to push main', async () => {

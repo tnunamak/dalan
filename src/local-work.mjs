@@ -78,15 +78,16 @@ async function checkout(look, repo, cwd) {
 }
 
 // `git status` and `git diff` run a file's clean or process filter, and a repository's own config can name any program as
-// one, or one that stores a file encrypted. So a folder whose own config (local or worktree scope, and what those include)
+// one, or one that stores a file encrypted; an `lfs.extension` program runs from inside the user's Git LFS filter. So a folder whose own config (local or worktree scope, and what those include)
 // defines one is not looked into, and neither is one whose settings cannot be read. Returns why not ('own_filter' or
 // 'settings_unread'), or null. The scopes are asked one by one: --show-scope needs a newer git than some systems have.
 async function whyNotRead(look, top) {
   const own = (scope, ...question) => look.value(top, ['config', scope, '--includes', ...question]);
-  const filters = scope => own(scope, '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process)$');
+  const filters = scope => own(scope, '--name-only', '--get-regexp', '^(filter|lfs\\.extension)\\..*\\.(clean|process)$');
   const local = await filters('--local');
   // git has a worktree scope of its own only where this is set.
-  const split = local === null ? null : await own('--local', '--bool', '--get', 'extensions.worktreeConfig');
+  // git takes this switch from the repository's own file alone, so an included file cannot turn it off.
+  const split = local === null ? null : await look.value(top, ['config', '--local', '--bool', '--get', 'extensions.worktreeConfig']);
   const worktree = split === 'true' ? await filters('--worktree') : split === null ? null : '';
   if (local || worktree) return 'own_filter';
   return local === null || worktree === null ? 'settings_unread' : null;
@@ -178,7 +179,7 @@ export async function workingTreeDiff(repo, { cwd = process.cwd(), budgetMs = DI
   const top = work.folder, failed = () => ({ ...work, inspected: false, reason: look.failed === 'too_slow' ? 'too_slow' : 'unreadable' });
   const base = await pushedAncestor(look, top, work.remotes);
   if (!COMMIT.test(base ?? '')) return look.failed === 'too_slow' ? failed() : { ...work, inspected: false, reason: 'nothing_pushed' };
-  const shape = ['--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--no-relative'];
+  const shape = ['--no-ext-diff', '--no-textconv', '--no-renames', '--no-color'];
   const numstat = await look.git(top, ['diff', ...shape, '--ignore-submodules=all', '--numstat', '-z', base, '--']);
   const names = numstat === null ? null : await look.git(top, ['diff', ...shape, '--ignore-submodules=all', '--name-only', '-z', base, '--']);
   const gitlinks = names === null ? null : await look.git(top, ['diff', ...shape, '--ignore-submodules=dirty', '--raw', '-z', base, '--']);
