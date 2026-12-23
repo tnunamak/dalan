@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isArtifactStagingName } from './artifact-durable-write.mjs';
+import { descriptorPath, holdsDirectories } from './confined-descriptor.mjs';
 import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 
 // v3 Amendment 5 item 2 (W2a-61): owner deletion immediately revokes access regardless of retention or W2 promises.
@@ -109,11 +110,11 @@ function lookup(io,file) {
 }
 function withArtifactRoot(io,root,use) {
   // Node lacks a portable unlinkat; do not fall back to deleting a pathname
-  // when a descriptor-relative name cannot be verified.
-  if(process.platform!=='linux'||io.realpathSync(root)!==root) throw held();
+  // when a name inside the held directory cannot be verified.
+  if(!holdsDirectories()||io.realpathSync(root)!==root) throw held();
   const fd=io.openSync(root,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
   try {
-    const anchor=`/proc/self/fd/${fd}`;
+    const anchor=descriptorPath(fd,'',{io});
     const st=io.fstatSync(fd,{bigint:true}), identity=objectIdentity(st);
     if(!st.isDirectory()||st.uid!==BigInt(process.getuid())||(st.mode&0o077n)!==0n) throw held();
     const check=()=>{

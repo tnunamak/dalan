@@ -1142,6 +1142,38 @@ test('retained route stays recorded when removal still shows a published address
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), ref);
 });
 
+test('the next trial closes the route of a killed trial, and only that one', async () => {
+  const shareDir = path.join(tmp, 'abandoned-share'), gozarHome = path.join(tmp, 'abandoned-gozar');
+  const trial = (name, ref) => {
+    const home = path.join(shareDir, name); fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, '.route-reference.json'), typeof ref === 'string' ? ref : JSON.stringify(ref));
+    return path.join(home, '.route-reference.json');
+  };
+  const handle = id => ({ kind: 'session', id, generation: 1 });
+  const ref = (id, home = gozarHome) => ({ home, operationId: `op-${id}`, handle: handle(id), port: 8799 });
+  const files = {
+    killed: trial('dalan-hosted-killed', ref('killed')), released: trial('dalan-hosted-released', ref('released')),
+    stuck: trial('dalan-hosted-stuck', ref('stuck')), running: trial('dalan-hosted-running', ref('running')),
+    foreign: trial('dalan-hosted-foreign', ref('foreign', '/another/gozar')), damaged: trial('dalan-hosted-damaged', '{'),
+    own: trial('dalan-hosted-own', ref('own')), other: trial('dalan-service', ref('other')),
+  };
+  // A trial that was killed leaves its lock file with a process that no longer exists.
+  fs.writeFileSync(path.join(path.dirname(files.killed), '.hosted-lock'), '2147483646 stale');
+  const release = acquireHomeLock(path.dirname(files.running));
+  const gone = id => ({ operationId: `op-${id}`, handle: handle(id), state: 'released', published: null, cleanup: { state: 'confirmed' } });
+  const closed = [];
+  const gozar = {
+    routeStatus: async ({ handle: h }) => h.id === 'released' ? gone(h.id) : { ...gone(h.id), state: 'usable', published: `https://${h.id}.invalid`, cleanup: { state: 'none' } },
+    closeRoute: async ({ handle: h }) => { closed.push(h.id); return h.id === 'stuck' ? { ...gone(h.id), cleanup: { state: 'pending' } } : gone(h.id); },
+  };
+  try {
+    assert.equal(await tryHostedInternals.closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ownHome: path.dirname(files.own) }), 1);
+  } finally { release(); }
+  assert.deepEqual(closed.sort(), ['killed', 'stuck'], 'no route of a running trial, another Gozar home or this trial is touched');
+  assert.deepEqual(Object.keys(files).filter(name => !fs.existsSync(files[name])), ['killed', 'released'], 'only a settled record is forgotten');
+  assert.equal(await tryHostedInternals.closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir: path.join(tmp, 'no-such-share'), ownHome: '/x' }), 0);
+});
+
 test('hosted elapsed time ignores wall-clock changes', async t => {
   let wallTime = 1800000000000, elapsedTime = 800;
   t.mock.method(Date, 'now', () => wallTime);

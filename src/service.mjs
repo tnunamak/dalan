@@ -47,6 +47,10 @@ function parseOrigin(value) {
   return url.origin;
 }
 
+// A local-only service answers on this computer's own loopback address. It has no route and no public name.
+export const localOrigin = port => `http://127.0.0.1:${port}`;
+export const isLocalOrigin = origin => /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin ?? '');
+
 function parseTarget(value) {
   const match = /^((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$/.exec(value ?? '');
   if (!match || isIP(match[1]) !== 4 || match[1].split('.').some(part => Number(part) > 255)) {
@@ -71,7 +75,7 @@ function validateTopology({ port, target, lanPort = null, verifyCmd }) {
 function parseOptions(argv, env) {
   const parsed = parseArgs(argv, {
     values: ['--home', '--public-url', '--port', '--target', '--worker', '--verify-cmd', '--route', '--lan-port'],
-    flags: ['--write-units-only', '--enable-workspace', '--enable-t3', '--gozar', '--accept-same-uid', '--auto-update', '--no-auto-update', '--json', '--help'],
+    flags: ['--local', '--write-units-only', '--enable-workspace', '--enable-t3', '--gozar', '--accept-same-uid', '--auto-update', '--no-auto-update', '--json', '--help'],
   });
   if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
   if (parsed['--help']) return { help: true };
@@ -79,14 +83,19 @@ function parseOptions(argv, env) {
   const home = path.resolve(parsed['--home'] ?? serviceHomeFor(env));
   if (!SAFE_PATH.test(home)) fail('--home contains characters that cannot be written safely in a service definition');
   // `--route NAME` alone is the one-command install: Gozar supplies the public address and Dalan picks a loopback port.
-  const auto = parsed['--public-url'] === undefined && parsed['--port'] === undefined && parsed['--target'] === undefined;
+  const local = parsed['--local'] === true;
+  for (const flag of ['--public-url', '--target', '--lan-port', '--verify-cmd', '--route', '--gozar']) {
+    if (local && parsed[flag] !== undefined && parsed[flag] !== false) fail(`--local keeps the bridge on this computer; it cannot be combined with ${flag}`);
+  }
+  const auto = !local && parsed['--public-url'] === undefined && parsed['--port'] === undefined && parsed['--target'] === undefined;
   if (auto && (parsed['--lan-port'] !== undefined || parsed['--verify-cmd'] !== undefined)) fail('--lan-port and --verify-cmd belong with an explicit --public-url, --port and --target');
-  const origin = auto ? null : parseOrigin(parsed['--public-url']);
-  const port = auto ? null : Number(parsed['--port']);
-  if (!auto && (!Number.isInteger(port) || port < 1024 || port > 65535)) fail('--port must be a fixed port from 1024 through 65535');
-  const target = auto ? null : parseTarget(parsed['--target']);
+  const origin = auto || local ? null : parseOrigin(parsed['--public-url']);
+  // --local without --port picks a free port at install time, as the one-command install does.
+  const port = auto || local && parsed['--port'] === undefined ? null : Number(parsed['--port']);
+  if (port !== null && (!Number.isInteger(port) || port < 1024 || port > 65535)) fail('--port must be a fixed port from 1024 through 65535');
+  const target = auto || local ? null : parseTarget(parsed['--target']);
   const lanPort = parsed['--lan-port'] === undefined ? null : Number(parsed['--lan-port']);
-  if (!auto) validateTopology({ port, target, lanPort, verifyCmd: parsed['--verify-cmd'] });
+  if (!auto && !local) validateTopology({ port, target, lanPort, verifyCmd: parsed['--verify-cmd'] });
   const workers = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--worker') workers.push(argv[++i]);
@@ -99,7 +108,7 @@ function parseOptions(argv, env) {
   if (parsed['--verify-cmd']?.length > 4096) fail('--verify-cmd is too long');
   const route = parsed['--route'];
   if (route !== undefined && (!route || route.startsWith('-'))) fail('--route must name a Gozar route');
-  return { home, auto, homeExplicit: parsed['--home'] !== undefined, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, gozar: parsed['--gozar'] === true, sameUidAccepted: parsed['--accept-same-uid'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
+  return { home, auto, local, homeExplicit: parsed['--home'] !== undefined, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, gozar: parsed['--gozar'] === true, sameUidAccepted: parsed['--accept-same-uid'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
     route, autoUpdate: parsed['--auto-update'] ? true : parsed['--no-auto-update'] ? false : undefined,
     writeUnitsOnly: parsed['--write-units-only'] === true, json: parsed['--json'] === true };
 }
@@ -210,7 +219,8 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
       'Environment=DALAN_BIND_HOST=127.0.0.1', `Environment=DALAN_GOZAR_SERVICE=${o.useGozar === false ? '0' : '1'}`, 'Environment=DALAN_CATALOG_PROFILE=stable',
       `Environment=DALAN_ENABLE_WORKSPACE=${o.enableWorkspace ? '1' : '0'}`, `Environment=DALAN_ENABLE_T3_TOOLS=${o.enableT3 ? '1' : '0'}`,
       `Environment=DALAN_PORT=${o.port}`, `Environment=PATH=${[path.dirname(node), '/usr/local/bin', '/usr/bin', '/bin'].join(':')}`,
-      'UnsetEnvironment=OPENAI_API_KEY ANTHROPIC_API_KEY DALAN_LOOPBACK DOT_BRIDGE_LOOPBACK DALAN_WORKERS_FILE DOT_BRIDGE_WORKERS_FILE', 'Restart=on-failure', 'RestartSec=3', 'UMask=0077', '',
+      ...(o.local ? ['Environment=DALAN_LOOPBACK=1'] : []),
+      `UnsetEnvironment=OPENAI_API_KEY ANTHROPIC_API_KEY ${o.local ? '' : 'DALAN_LOOPBACK '}DOT_BRIDGE_LOOPBACK DALAN_WORKERS_FILE DOT_BRIDGE_WORKERS_FILE`, 'Restart=on-failure', 'RestartSec=3', 'UMask=0077', '',
       '[Install]', 'WantedBy=default.target', '',
     ].join('\n'),
   };
@@ -272,7 +282,7 @@ const WORKSPACE_RUNTIME_FILES = new Map([['github-askpass', 0o700]]);
 
 function installReceipt(home, configDir, o, workers, previous = null) {
   // An install from before the opt-in keeps its original plan digest; a fresh install records the opt-in, and a re-run keeps the recorded answer.
-  const trust = previous && previous.isolation === undefined ? {} : installTrust({ ownerManagedOrigin: !o.auto, optIn: previous ? previous.opt_in : o.sameUidOptIn });
+  const trust = previous && previous.isolation === undefined ? {} : installTrust({ local: o.local, ownerManagedOrigin: !o.auto, optIn: previous ? previous.opt_in : o.sameUidOptIn });
   return { schema_version: 1, install_phase: 'prepared', home, origin: o.origin, port: o.port, target: o.target.value, enable_workspace: !!o.enableWorkspace, enable_t3: !!o.enableT3,
     unit: unitName(home), workers: [...workers].sort(), ...trust, created_at: new Date().toISOString() };
 }
@@ -411,7 +421,7 @@ function prepareHome(o, profile) {
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
   if (!profile.existing) writePrivate(profile.file, `${JSON.stringify(profile.value, null, 2)}\n`);
   for (const name of profile.added ?? []) addWorker(profile.file, name);
-  initAsFiles(config, { publicUrl: o.origin });
+  initAsFiles(config, { publicUrl: o.origin, loopback: o.local === true });
   const envFile = path.join(config, 'env');
   if (!fs.existsSync(envFile)) writePrivate(envFile, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`);
   const envInfo = fs.lstatSync(envFile);
@@ -566,6 +576,26 @@ export function serviceUsesRouteProvider({external,gozar,previous,pending}) {
   return false;
 }
 
+const PROVIDER_LIST = 'https://github.com/tnunamak/gozar/blob/main/docs/providers.md';
+export const noLastingRouteMessage = (worker = 'assistant', lacksOnlySetup = []) => [
+  'This computer has no lasting public address yet, so nothing was installed. Choose by where your agent runs:',
+  `  1. On this computer (Claude Code, Codex CLI, opencode): no public address is needed. Run: dalan service install --worker ${worker} --local`,
+  '  2. Hosted (ChatGPT, Claude, Muse), with an address from a provider: set the provider up on this computer, then run this command again.',
+  ...lacksOnlySetup.map(p => `     ${p.label}: ${p.cost}`),
+  `     What each provider needs: ${PROVIDER_LIST}`,
+  `  3. Hosted, with an HTTPS address you already run: dalan service install --worker ${worker} --public-url https://HOST --port 8789 --target 127.0.0.1:8789`,
+  'To try a hosted agent first, without an account for the address: dalan try --public',
+].join('\n');
+
+// The agent and the bridge share this computer, so the owner runs both halves of the sign-in here.
+export const localConnectLines = ({ worker, urlFile }) => [
+  'Then add the bridge to the agent on this computer and start its sign-in:',
+  `  Claude Code: claude mcp add --transport http dalan-worker "$(cat ${urlFile})", then /mcp in Claude Code`,
+  `  Codex CLI:   codex mcp add dalan-worker --url "$(cat ${urlFile})"`,
+  '  opencode:    opencode mcp add, choose Remote, and paste the connector URL',
+  `Approve it: dalan connect pending, then dalan connect approve CODE --worker ${worker} --confirm-redirect URI (the redirect that pending shows)`,
+];
+
 async function installServiceLocked(o, seams) {
   const env = seams.env ?? process.env;
   const platform = seams.platform ?? process.platform;
@@ -579,6 +609,17 @@ async function installServiceLocked(o, seams) {
   if (storageRefusal) fail(storageRefusal);
   const storageFields = { storage_class: storage.supported === true ? 'local-unsynced' : 'unobserved', storage_observation: storageObservationRecord(storage) };
   // A public route is allocated after the preflight checks pass. Later writes or startup can still fail.
+  // A home installed with --local stays local: a rerun without the flag keeps it, and a public address needs its own install.
+  const recorded = readReceipt(o.home);
+  if (!o.local && isLocalOrigin(recorded?.origin)) {
+    if (!o.auto || o.route !== undefined || o.gozar) fail(`${o.home} is a local-only service. For a hosted agent, install a second service with --home DIR, or run dalan service uninstall first`);
+    o = { ...o, auto: false, local: true };
+  }
+  if (o.local) {
+    if (recorded?.origin && !isLocalOrigin(recorded.origin)) fail(`${o.home} is a service with the public address ${recorded.origin}. For a local-only service, install a second one with --home DIR`);
+    const port = o.port ?? recorded?.port ?? (o.writeUnitsOnly ? DEFAULT_INSTALL_PORT : await (seams.freePort ?? firstFreePort)(DEFAULT_INSTALL_PORT));
+    o = { ...o, origin: localOrigin(port), port, target: parseTarget(`127.0.0.1:${port}`) };
+  }
   const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSetting(env) : null;
   const external = !o.auto;
   const pendingPath = o.writeUnitsOnly ? null : pendingInstallPath(env, o.home);
@@ -628,7 +669,7 @@ async function installServiceLocked(o, seams) {
   if (hasCurrent && !fs.lstatSync(current).isSymbolicLink()) fail(`${current} must be the service package symlink`);
   const name = unitName(o.home), labels = launchdLabels(name);
   let files, enable = [];
-  if (mac) files = { [`${labels.service}.plist`]: servicePlist({ unit: name, node, home: o.home, port: o.port, enableWorkspace: o.enableWorkspace, enableT3: o.enableT3, gozarService: o.useGozar !== false }) };
+  if (mac) files = { [`${labels.service}.plist`]: servicePlist({ unit: name, node, home: o.home, port: o.port, enableWorkspace: o.enableWorkspace, enableT3: o.enableT3, gozarService: o.useGozar !== false, local: o.local === true }) };
   else {
     ({ files, enable } = unitFiles(o, { home: o.home, repo: current, node, proxy }));
     Object.assign(files, autoUpdateUnits({ home: o.home, unit: name, node }).files);
@@ -725,7 +766,9 @@ async function installServiceLocked(o, seams) {
     const wanted = buildQuery({ home: routeHome, target: o.target.value, usage: { kind: 'durable', routeId: saved?.routeId ?? 'dalan-main' },
       route: o.route ?? saved?.routeName ?? undefined, origin, address: 'stable' });
     const { query, pick } = await resolveRouteWord({ gozar, query: wanted });
-    return ensureDurableRoute({ gozar, query, pick, consent, setup, remember, recovery: pending, external });
+    try { return await ensureDurableRoute({ gozar, query, pick, consent, setup, remember, recovery: pending, external }); }
+    // A computer behind a home router usually has no lasting public route yet. Say what the choices are, not which route failed.
+    catch (error) { if (error?.noRoute && !external && !wanted.route) fail(noLastingRouteMessage(o.workers?.[0] ?? profile.workers[0], error.lacksOnlySetup)); throw error; }
   };
   if (allocate) {
     const view = await allocateRoute(saved?.origin ?? undefined);
@@ -872,7 +915,7 @@ async function installServiceLocked(o, seams) {
   }
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
-    target: o.target.value, started: true, managed_readiness: 'unqualified', worker_mcp: 'not_checked', requester_mcp: 'not_checked', route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
+    target: o.target.value, ...(o.local ? { local: true } : {}), started: true, managed_readiness: 'unqualified', worker_mcp: 'not_checked', requester_mcp: 'not_checked', route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
     ...(warnings.length ? { warnings } : {}) };
 }
 
@@ -1175,15 +1218,16 @@ export async function serviceMain(argv, seams = {}) {
       out('No service was started. No public route or connector URL was created.');
       return result;
     }
-    out(`Public address: ${result.origin ?? o.origin ?? result.public_url}`);
+    out(result.local ? `Address: ${result.origin} (this computer only)` : `Public address: ${result.origin ?? o.origin ?? result.public_url}`);
     out(`Connector URL (keep private): in ${result.resource_url_file ?? path.join(result.home, 'resource-url')}`);
     if (result.route) out(`Route: ${result.route.verification?.status ?? 'unknown'}`);
-    else if (result.route_checked === false) out(`Route: not checked. Dalan did not contact a route service for your own address. Make sure ${result.origin} reaches 127.0.0.1:${result.port}.`);
+    else if (result.route_checked === false && !result.local) out(`Route: not checked. Dalan did not contact a route service for your own address. Make sure ${result.origin} reaches 127.0.0.1:${result.port}.`);
     for (const warning of result.warnings ?? []) out(`Warning: ${warning}`);
     if (result.started) {
       out(`Updates: ${result.auto_update ? 'automatic, once a day' : 'off; run dalan service update'}`);
       const worker = result.workers?.[0] ?? 'WORKER';
       out(`Next: dalan connect start --worker ${worker}`);
+      if (result.local) for (const line of localConnectLines({ worker, urlFile: result.resource_url_file ?? path.join(result.home, 'resource-url') })) out(line);
       out('Check: dalan doctor --auth');
     }
   }

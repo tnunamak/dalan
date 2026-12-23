@@ -419,19 +419,14 @@ test('try rejects an unrecognizable pending list or incomplete attempt', async (
   assert.deepEqual(parsePending({ window: null, pending: [] }), { window: null, pending: [] });
 });
 
-test('try suggests only the newest live native attempt without hiding browser attempts', async () => {
+test('try offers every waiting attempt in its order and marks none as replaced', async () => {
   const { parsePending } = await import('./try.mjs');
-  const attempt = (code, native, superseded = false) => ({
-    code, native, superseded, client_id: 'fixture-app', redirect_uri: 'https://client.invalid/return',
-    scopes: ['read'], expires_in_seconds: 45,
+  const attempt = (code, native) => ({
+    code, native, client_id: 'fixture-app', redirect_uri: 'https://client.invalid/return', scopes: ['read'], expires_in_seconds: 45,
   });
-  const entries = [
-    attempt('prior', true), attempt('browser', false), attempt('current', true), attempt('closed', true, true),
-  ];
-  const parsed = parsePending({ window: { worker: 'fixture' }, pending: entries });
-  assert.deepEqual(parsed.pending.map(({ code, superseded }) => [code, superseded]),
-    [['prior', true], ['browser', false], ['current', false], ['closed', true]]);
-  assert.equal(entries[0].superseded, false, 'input is not rewritten');
+  const parsed = parsePending({ window: { worker: 'fixture' }, pending: [attempt('prior', true), attempt('browser', false), attempt('current', true)] });
+  assert.deepEqual(parsed.pending.map(p => p.code), ['prior', 'browser', 'current']);
+  assert.ok(parsed.pending.every(p => !('superseded' in p)));
   assert.equal(parsed.pending[2].expires_in_seconds, 45);
 });
 

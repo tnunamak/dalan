@@ -50,12 +50,15 @@ export async function resolveGozar({ env = process.env, home = gozarHomeFor(env)
 export const gozarHomeFor = (env = process.env) => path.resolve(env.GOZAR_HOME ?? path.join(env.HOME ?? os.homedir(), '.local', 'state', 'gozar'));
 
 // ---- requests --------------------------------------------------------------------------------------------------------------------------
-export const dalanRequirements = ({ address = 'any' } = {}) => ({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address, setup: 'allow', protocols: ['sse', 'streamable-http', 'oauth-dcr'] });
+// A trial keeps one address for its lifetime and ends when that address changes. Gozar cannot prove MCP transport or sign-in for a relay session:
+// asked for them, it withdraws the route. Dalan checks both itself before it shows the URL (`verifyPublicReady`), so a session asks only for streaming.
+export const dalanRequirements = ({ address = 'any', session = false } = {}) => ({ reach: 'internet', transport: 'https', payloadAccess: 'allow-provider', address, setup: 'allow',
+  protocols: session ? ['sse'] : ['sse', 'streamable-http', 'oauth-dcr'] });
 
 // `route` is the owner's name for a Gozar route, passed through exactly. An empty or non-string value is refused only because it is no name at all.
 export function buildQuery({ home, target, usage, route, origin, intent, migrationRef, address = 'any', requirements }) {
   if (route !== undefined && (typeof route !== 'string' || route.length === 0)) throw new RouteError('invalid_input', '--route needs a name');
-  const query = { schemaVersion: SCHEMA_VERSION, owner: OWNER, target, usage, requirements: requirements ?? dalanRequirements({ address }), home };
+  const query = { schemaVersion: SCHEMA_VERSION, owner: OWNER, target, usage, requirements: requirements ?? dalanRequirements({ address, session: usage?.kind === 'session' }), home };
   if (route !== undefined) query.route = route;
   if (origin !== undefined) query.origin = origin;
   if (intent !== undefined) query.intent = intent;
@@ -370,10 +373,14 @@ export async function chooseRoute({ gozar, query, pick = pickCandidate, setup, m
 }
 
 function noCandidateError(catalog) {
-  const needsSetup = catalog.candidates.find(c => c.setup.state === 'action-required');
+  // Only a route that can meet the request is worth a setup step. A setup step of any other route leads nowhere.
+  const needsSetup = catalog.candidates.find(c => c.eligible && c.setup.state === 'action-required');
   if (needsSetup) return new RouteError('setup_required', 'A route needs one setup step before it can start.', { nextAction: needsSetup.setup.actions[0] ?? null });
-  if (catalog.candidates.length && catalog.candidates.every(c => c.setup.state === 'unsupported')) return new RouteError('unsupported', 'No route is supported on this computer yet.');
-  return new RouteError('requirements_unsatisfied', 'No route satisfies what Dalan needs.');
+  if (catalog.candidates.length && catalog.candidates.every(c => c.setup.state === 'unsupported')) return Object.assign(new RouteError('unsupported', 'No route is supported on this computer yet.'), { noRoute: true });
+  // A provider that meets the request except for its own setup on this computer: worth naming to the owner, in Gozar's words.
+  const lacksOnlySetup = catalog.candidates.filter(c => c.unmet.length > 0 && c.unmet.every(u => u.requirement === 'setup'))
+    .map(c => ({ label: c.display.label, cost: c.properties.cost.summary }));
+  return Object.assign(new RouteError('requirements_unsatisfied', 'No route satisfies what Dalan needs.'), { noRoute: true, lacksOnlySetup });
 }
 
 // ---- durable routes and external services ----------------------------------------------------------------------------------------------

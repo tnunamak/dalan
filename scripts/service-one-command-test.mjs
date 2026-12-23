@@ -216,6 +216,60 @@ try {
     assert.equal(callsFrom(before).some(enabling),false,'opt-out persists without an enabling flag');
   }
 
+  // ---- an agent on this computer: no route, no public address, on both systems ----------------------------------------------------------
+  for (const platform of ['linux', 'darwin']) {
+    const box = seamsFor(`${platform}-local`, platform);
+    const lines = [], routeCalls = [];
+    const gozar = new Proxy(box.gozar, { get: (target, name) => { routeCalls.push(name); return target[name]; } });
+    const install = (...flags) => serviceMain(['install', '--accept-same-uid', '--worker', 'assistant', ...flags], { ...box.seams, gozar, out: line => lines.push(line) });
+    const receiptAt = home => JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
+    for (const [flag, ...value] of [['--route', 'work'], ['--gozar'], ['--public-url', 'https://own.example.test'], ['--target', '127.0.0.1:8789']]) {
+      await assert.rejects(install('--local', flag, ...value), new RegExp(`cannot be combined with ${flag}`));
+    }
+    const local = await install('--local');
+    assert.equal(local.origin, 'http://127.0.0.1:8789');
+    assert.equal(local.local, true); assert.equal(local.route, null); assert.equal(local.route_checked, false);
+    assert.deepEqual(routeCalls, [], 'a local-only service asks for no route');
+    assert.ok(fs.readFileSync(local.resource_url_file, 'utf8').startsWith('http://127.0.0.1:8789/'));
+    const receipt = receiptAt(local.home);
+    assert.equal(receipt.origin_assurance, 'loopback'); assert.equal(receipt.route_handle, undefined);
+    const unit = fs.readFileSync(path.join(receipt.unit_dir, platform === 'linux' ? `${receipt.unit}.service` : `${launchdLabels(receipt.unit).service}.plist`), 'utf8');
+    if (platform === 'linux') {
+      assert.match(unit, /^Environment=DALAN_LOOPBACK=1$/m);
+      assert.doesNotMatch(unit, /^UnsetEnvironment=.*\bDALAN_LOOPBACK\b/m, 'the unit must not drop the setting it needs');
+    } else assert.match(unit, /<key>DALAN_LOOPBACK<\/key>\s*<string>1<\/string>/);
+    const text = lines.join('\n');
+    assert.match(text, /Address: http:\/\/127\.0\.0\.1:8789 \(this computer only\)/);
+    assert.doesNotMatch(text, /Public address|route service/);
+    assert.match(text, /claude mcp add --transport http/);
+    assert.match(text, /connect approve CODE --worker assistant --confirm-redirect URI/);
+    // A rerun without the flag keeps the service local; a public address never replaces it silently.
+    assert.equal((await install()).already_installed, true);
+    assert.equal(receiptAt(local.home).origin, 'http://127.0.0.1:8789');
+    await assert.rejects(install('--route', 'work'), /is a local-only service/);
+    assert.equal(fs.readFileSync(path.join(receipt.unit_dir, platform === 'linux' ? `${receipt.unit}.service` : `${launchdLabels(receipt.unit).service}.plist`), 'utf8'), unit);
+
+    const hosted = seamsFor(`${platform}-public`, platform);
+    await serviceMain(['install', '--accept-same-uid', '--worker', 'assistant', '--route', 'work'], { ...hosted.seams, out() {} });
+    await assert.rejects(serviceMain(['install', '--accept-same-uid', '--worker', 'assistant', '--local'], { ...hosted.seams, out() {} }), /has the public address|with the public address/);
+
+    // A laptop behind a home router: every lasting route is out of reach, and the only setup step belongs to a route that cannot serve.
+    const router = seamsFor(`${platform}-router`, platform);
+    const catalogRoutes = router.gozar.catalogRoutes;
+    let label; // what Gozar calls the provider
+    router.gozar.catalogRoutes = async query => { const list = await catalogRoutes(query); label = list.candidates[0].display.label; return { ...list, candidates: list.candidates.map(c => ({ ...c, eligible: false, candidateToken: null, setup: { ...c.setup, state: 'unknown' },
+      unmet: [{ requirement: 'setup', actual: { known: false, reason: 'provider_unavailable' }, reasonCode: 'unknown' }] })) }; };
+    router.gozar.ensureRoute = async () => { throw Object.assign(new Error('fixture has no route'), { code: 'setup_required' }); };
+    await assert.rejects(serviceMain(['install', '--accept-same-uid', '--worker', 'assistant'], { ...router.seams, out() {} }), error => {
+      assert.match(error.message, /nothing was installed/);
+      assert.match(error.message, /dalan service install --worker assistant --local/);
+      assert.ok(error.message.includes(label), 'the provider that lacks only its setup is named in Gozar\'s words');
+      assert.match(error.message, /--public-url https:\/\/HOST/);
+      return true;
+    });
+    assert.equal(fs.existsSync(path.join(router.userHome, '.local/share/dalan-service', '.config')), false, 'nothing was installed');
+  }
+
   // ---- macOS: one command, then nothing to change on the second run -----------------------------------------------------------------
   const mac = seamsFor('mac', 'darwin');
   const first = await serviceMain(['install', '--accept-same-uid', '--worker', 'muse', '--route', 'work', '--auto-update'], { ...mac.seams, out: () => {} });

@@ -14,6 +14,8 @@ Before you begin, [install the CLI and check its version](../README.md#install-t
 
 This example names your worker `assistant`. Choose another lowercase name if you prefer, and use it in every command.
 
+For an agent on this computer (Claude Code, Codex CLI, opencode), add `--local` to the install command. The bridge then answers only on this computer: no route, no public address, no account. The install prints the command that adds it to each of these agents. A hosted agent cannot reach a local-only service; give it a second one with its own `--home DIR`.
+
 ```sh
 dalan service install --worker assistant
 dalan connect start --worker assistant
@@ -41,13 +43,15 @@ Next, [send your first job](../README.md#give-your-connected-agent-a-job), using
 
 ### How your bridge gets a public address
 
-A hosted worker (ChatGPT, Claude, Muse and so on) cannot reach a computer behind a home router. It needs a public HTTPS address that leads to your bridge. Dalan does not build that address itself. It uses Gozar, a library that ships inside the Dalan package (version 0.5.11 in Dalan 0.9.76). Dalan tells Gozar what it needs: an HTTPS address, reachable from the internet, that keeps working for an OAuth sign-in and streaming. Gozar lists the routes that fit, with what each needs and who can read your traffic. The install shows that list and asks you to approve one route in a terminal. It never opens a route without that approval. Gozar adds no sign-in of its own; Dalan's secret connector path and pairing code protect the bridge.
+A hosted worker (ChatGPT, Claude, Muse and so on) cannot reach a computer behind a home router. It needs a public HTTPS address that leads to your bridge. Dalan does not build that address itself. It uses Gozar, a library that ships inside the Dalan package. Dalan tells Gozar what it needs: an HTTPS address, reachable from the internet, that keeps working for an OAuth sign-in and streaming. Gozar lists the routes that fit, with what each needs and who can read your traffic. The install shows that list and asks you to approve one route in a terminal. It never opens a route without that approval. Gozar adds no sign-in of its own; Dalan's secret connector path and pairing code protect the bridge.
 
 Gozar supports Linux and macOS. On Windows (outside WSL) every route is refused.
 
 Which routes you see depends on what Dalan asks for and on what is set up on your computer. A service install asks for a stable address, so Gozar offers only routes that keep the same address across restarts. A trial (`dalan try --public`) accepts a temporary address, so its list can differ. Each offer says whether it needs an account, whether a relay can read your traffic, and what must be installed or signed in on this computer. Read that text before you approve. Routes that stop when the starting program stops, that use plain HTTP, or that only your private network can reach are not offered, because a hosted worker could not use them. Gozar's own documentation lists the providers it supports, with the setup and limits of each.
 
-Pass `--route NAME` to `dalan service install` or `dalan try --public` to choose an offered route by the name Gozar shows. If you already run an HTTPS address and a reverse proxy, you need no third-party route and no account: pass `--public-url https://HOST`, as described in [An existing reverse proxy](#an-existing-reverse-proxy).
+Pass `--route NAME` to `dalan service install` or `dalan try --public` to choose an offered route by the name Gozar shows. A computer behind a home router usually has no lasting address yet. The install then stops, changes nothing and prints the three choices: `--local`, a provider that lacks only its setup on this computer, or an HTTPS address you already run.
+
+If you already run an HTTPS address and a reverse proxy, you need no third-party route and no account: pass `--public-url https://HOST`, as described in [An existing reverse proxy](#an-existing-reverse-proxy).
 
 ### Optional checks
 

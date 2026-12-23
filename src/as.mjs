@@ -457,18 +457,6 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   }
 
   // ---- owner operations (called from the owner Unix socket only) -------------------------------------------------
-  // Some web apps register multiple clients during one connection flow, so an older pending web code for the same worker
-  // may no longer finish its token exchange. Those older codes stay visible, marked superseded by the newest web one at the same redirect origin.
-  // Native (loopback) pairings are never superseded: each is approved by its own code only.
-  const supersede = views => {
-    const newestByOrigin = new Map();
-    for (const view of views) if (!view.native) newestByOrigin.set(new URL(view.redirect_uri).origin, view);
-    return views.map(view => {
-      const newest = view.native ? null : newestByOrigin.get(new URL(view.redirect_uri).origin);
-      return !newest || view === newest ? view : { ...view, superseded: true, superseded_by: newest.code };
-    });
-  };
-
   // The owner CLI never prints the bridge path secret (approve output checks this), so show the resource's origin and shape only.
   const shownResource = resource => `${new URL(resource).origin}/<secret>/mcp`;
   const shownIssuer = `${publicUrl.origin}/<secret>/oauth`; // the issuer carries the secret path prefix too
@@ -525,7 +513,6 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       return receipt;
     },
     start({ worker, minutes = 10 }) {
-      if(managedOwner!==null)throw Object.assign(new Error('New pairing is disabled on this managed service until a verified private invitation delivery adapter is installed. Keep using existing connections and ask the service installer for a supported enrollment path.'),{code:'private_invitation_unverified'});
       if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}; configured workers: ${workerNames().join(', ')}`);
       if (!Number.isInteger(minutes) || minutes < 1) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
@@ -539,7 +526,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     stop() { return { closed: store.closeWindow() }; },
     pending() {
       const window = store.window();
-      return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, pending: window ? supersede(store.pendingPairings().filter(p => p.worker === window.worker).map(p => ({ ...pendingView(p), ...planView(p, window) }))) : [] };
+      return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, pending: window ? store.pendingPairings().filter(p => p.worker === window.worker).map(p => ({ ...pendingView(p), ...planView(p, window) })) : [] };
     },
     // Read-only: the connection an earlier approval of this code made, so a repeated approval after a lost reply can be answered.
     approvedPairing({ code }) {
@@ -586,7 +573,6 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       if (!store.reserve(pairing.code, plan)) {
         const raced = repeated(store.pairingByCode(pairing.code)); // the first approval committed while this one waited
         if (raced) return raced;
-        if (store.pairingByCode(pairing.code)?.state === 'pending') throw new Error('pairing code was superseded by a newer attempt for this worker; approve the newest code (dalan connect pending)');
         throw new Error('pairing code is being approved or already used');
       }
       let grantId, committed;

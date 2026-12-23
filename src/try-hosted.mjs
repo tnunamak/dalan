@@ -118,11 +118,39 @@ export async function chooseMode({ input, out, signal }) {
   } finally { lines.close(); }
 }
 
+// A trial that was killed (a crash, a closed laptop, a power cut) leaves its route recorded in its own home, and Gozar then refuses a
+// new session for the same local port. Each trial has a new home, so nobody would come back to that record: the next trial closes it.
+// Only homes named like a trial's, that no running trial holds, and that used this Gozar home. A record that cannot be settled stays.
+export async function closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ownHome }) {
+  let names = [], closed = 0;
+  try { names = fs.readdirSync(shareDir).filter(name => /^dalan-hosted-[A-Za-z0-9-]+$/.test(name)); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  for (const name of names) {
+    const home = path.join(shareDir, name), file = path.join(home, '.route-reference.json');
+    if (home === ownHome || !fs.lstatSync(home, { throwIfNoEntry: false })?.isDirectory() || !fs.existsSync(file)) continue;
+    let release;
+    try { release = acquireHomeLock(home); } catch { continue; } // a running trial owns this home
+    try {
+      const ref = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (ref?.home !== gozarHome || typeof ref.operationId !== 'string') continue;
+      const observed = await observeRetainedRoute(gozar, ref);
+      if (observed.state === 'unobserved') continue;
+      const view = observed.view;
+      const gone = !view || view.state === 'released' && view.published === null && view.cleanup.state === 'confirmed';
+      if (!gone && !(await closeExactRoute(gozar, { ...ref, handle: view.handle })).removed) continue;
+      fs.rmSync(file);
+      if (!gone) closed++;
+    } catch { /* the record stays for `dalan try --home` or `gozar route list` */ }
+    finally { release(); }
+  }
+  return closed;
+}
+
 // A stable route keeps its home (and so its sign-in); a temporary route gets a new home each time.
 export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`} --home ${shellQuote(stable ? home : freshHome)}`;
 
 export async function runHosted({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }) {
-  const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, describeAttempt, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
+  const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -278,6 +306,10 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       } else if (durable || (options.port && routeRef.port && options.port !== routeRef.port)) {
         throw new RouteError('route_conflict', 'Resume the saved trial operation with its original route mode and port.');
       }
+    }
+    if (!durable) {
+      const closed = await closeAbandonedTrialRoutes({ gozar, gozarHome: routeHome, shareDir: path.join(realHome, '.local/share'), ownHome: home });
+      if (closed) say(`Closed ${closed} public route${closed === 1 ? '' : 's'} left by an earlier trial.`);
     }
     bindPort = await (deps.pickPort ?? choosePort)({ requested: options.port, stored: routeRef?.port ?? (durable ? 8789 : null), skip: new Set() });
     errorContext.bindPort = bindPort;
@@ -448,7 +480,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       approved: 'Approval succeeded, but the client has not claimed the job. Finish sign-in and send this prompt in a chat with the connector enabled.',
       claimed: 'The demo is claimed. Check the chat for a tool approval or a stopped response.',
     }[stage]);
-    const stillCurrent = async attempt => (await pendingNow()).pending.some(p => p.code === attempt.code && !p.superseded);
+    const stillCurrent = async attempt => (await pendingNow()).pending.some(p => p.code === attempt.code);
     const approve = async attempt => {
       if (!sdkPublished || routeDied || !await stillCurrent(attempt) || !sdkPublished || routeDied) return false;
       try { return JSON.parse(await dalan(['connect', 'approve', attempt.code, '--worker', HOSTED_WORKER, '--replace', '--json'])).result ?? true; }
@@ -489,12 +521,13 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         let view = await pendingNow();
         if (!view.window) { await dalan(['connect', 'start', '--worker', HOSTED_WORKER]); view = await pendingNow(); }
         for (const attempt of view.pending) {
-          if (seen.has(attempt.code) || attempt.superseded) continue;
+          if (seen.has(attempt.code)) continue;
           seen.add(attempt.code);
           const { text, blocked } = describeAttempt(attempt, shownResource);
           say(`\nConnection waiting for your approval\n${text}\naccess      the trial worker's demo queue`);
           if (blocked) { say('Not approving: this attempt names a different resource than this trial.'); continue; }
           if (attempt.native) { say('Not approving: this is a local program, not a hosted client.'); continue; }
+          if (seen.size > 1 || view.pending.length > 1) say(SEVERAL_SIGN_INS);
           say('Check that the code matches the Dalan sign-in page you opened.');
           const answer = await askOnce('Approve this connection? [y/N] ');
           remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
@@ -511,7 +544,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
             if (result) { approvedConnection = result.connection_id ?? (await dalan(['connect', 'list', '--json']).then(t => JSON.parse(t).connections.find(c => c.worker === HOSTED_WORKER && c.revoked_at === null)?.connection_id ?? null)); stage = 'approved'; say('Connection approved.'); showPrompt(); }
             else {
               say(`That attempt is no longer current or expired (attempts last ${PAIRING_MINUTES} minutes). Start the sign-in again in your MCP client; its new code appears here.`);
-              retryNow = (await pendingNow()).pending.some(p => !p.superseded && !seen.has(p.code));
+              retryNow = (await pendingNow()).pending.some(p => !seen.has(p.code));
             }
             break;
           }

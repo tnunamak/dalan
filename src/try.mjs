@@ -144,16 +144,15 @@ export function parsePending(result) {
     if (p.scopes.some(scope => typeof scope !== 'string' || scope.length === 0)) throw bad('attempt with invalid scopes');
     return {
       code: p.code, worker: typeof p.worker === 'string' ? p.worker : '', client_id: p.client_id, client_name: typeof p.client_name === 'string' ? p.client_name : '', redirect_uri: p.redirect_uri,
-      resource: typeof p.resource === 'string' ? p.resource : '', scopes: [...p.scopes], superseded: p.superseded === true, native: p.native === true,
+      resource: typeof p.resource === 'string' ? p.resource : '', scopes: [...p.scopes], native: p.native === true,
       expires_in_seconds: Number.isFinite(p.expires_in_seconds) ? p.expires_in_seconds : null,
     };
   });
-  // The trial bridge listens on loopback only and its one owner is the one person starting the client, so a client that
-  // starts again abandons its older attempt: only the newest native attempt is put to the owner. The bridge itself never
-  // supersedes a native attempt, so this is a choice of what `try` asks, not a rule it enforces.
-  const newestNative = pending.filter(p => p.native && !p.superseded).at(-1);
-  return { window: result.window, pending: pending.map(p => p.native && !p.superseded && p !== newestNative ? { ...p, superseded: true } : p) };
+  return { window: result.window, pending };
 }
+
+// Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their browser page does.
+export const SEVERAL_SIGN_INS = 'More than one sign-in has asked for this worker. Approve only the code that your own browser page shows, even if it is not the newest. If you started only one sign-in, someone else has the connector URL: answer N and stop this trial.';
 
 // What the owner sees for one attempt. The resource is the MCP URL the app asked to use. A bridge that does not report
 // it is shown as such (not hidden), and a resource that is not this bridge's own URL blocks approval.
@@ -613,10 +612,10 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         for (const words of [['connect', 'pending'], ['connect', 'start', '--worker', WORKER], ['status']]) say(commandLine(ownCommand(...words)));
       };
       // The owner can answer after the client has started a newer attempt or the bridge dropped this one. An answer to such an
-      // attempt is a refresh, not a failure: approve only an attempt that is still pending and newest, and if the bridge
+      // attempt is a refresh, not a failure: approve only an attempt that is still pending, by its own code, and if the bridge
       // refuses an approval, look again before treating it as an error.
       const deadlines = new Map();
-      const stillCurrent = async attempt => (await pendingNow()).pending.some(p => p.code === attempt.code && !p.superseded);
+      const stillCurrent = async attempt => (await pendingNow()).pending.some(p => p.code === attempt.code);
       const approveIfCurrent = async attempt => {
         if (!await stillCurrent(attempt)) return false;
         try {
@@ -642,14 +641,15 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         if (current.status === 'queued') {
           let view = await pendingNow();
           if (!view.window) { await dalan(['connect', 'start', '--worker', WORKER]); view = await pendingNow(); }
-          // A client can retry, so ask about each new code, newest last; superseded ones cannot finish.
+          // A client can retry, so ask about each code, oldest first. A newer code never replaces an older one.
           for (const attempt of view.pending) {
-            if (seen.has(attempt.code) || attempt.superseded) continue;
+            if (seen.has(attempt.code)) continue;
             seen.add(attempt.code);
             if (attempt.expires_in_seconds !== null) deadlines.set(attempt.code, clock.now() + attempt.expires_in_seconds * 1000);
             const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl);
             say(`\n${text}`);
             if (blocked) { say('Not approving: this attempt names a different MCP URL than this bridge.'); continue; }
+            if (seen.size > 1 || view.pending.length > 1) say(SEVERAL_SIGN_INS);
             const note = resourceReported ? '' : ' The resource is not reported, so check that the redirect host is your client\'s.';
             const answer = await ask(`Approve this connection for worker "${WORKER}"?${note} [y/N] `);
             remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
@@ -658,12 +658,10 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
               if (await approveIfCurrent(attempt)) { approved = true; say('Approved. Waiting for the worker to finish the job.'); }
               else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
-                else say('That attempt is no longer current.');
-                // Show the newest attempt at once; the next pass of the loop asks about it without waiting.
-                const newest = (await pendingNow()).pending.filter(p => !p.superseded).at(-1);
-                if (!newest) say('No newer attempt is waiting. Start the sign-in again in your worker; its new code appears here.');
-                else if (seen.has(newest.code)) say(`The current code is ${newest.code}. Approve it with:\n${commandLine(ownCommand('connect', 'approve', newest.code, '--worker', WORKER, ...(newest.native ? ['--confirm-redirect', newest.redirect_uri] : []), '--replace'))}`);
-                else retryNow = true;
+                else say('That attempt is no longer waiting.');
+                // Another code that nobody was asked about yet is asked next, without a wait; it is never offered in place of this one.
+                retryNow = (await pendingNow()).pending.some(p => !seen.has(p.code));
+                if (!retryNow) say('No other attempt is waiting. Start the sign-in again in your worker; its new code appears here.');
               }
               break;
             }
@@ -710,7 +708,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, describeAttempt, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
 
 export async function main() {
   const controller = new AbortController();

@@ -332,28 +332,27 @@ await check('R5', 'worker check: a code pending for lark cannot be approved as d
   assert.equal(as.store.pairingByCode(flow.code).state, 'pending');
 });
 
-await check('R6', 'a code that a newer attempt superseded while its approval was running is refused, and the newer one can be approved', async () => {
+await check('R6', 'a newer attempt with the same name and redirect never displaces the one the owner approves', async () => {
   as.ops.stop(); as.ops.start({ worker: 'lark', minutes: 5 });
-  const older = await begin(await register());
-  const connectionsBefore = as.store.db.prepare('SELECT count(*) n FROM connections').get().n;
+  const mine = await begin(await register());
   const original = as.provider.Client.find.bind(as.provider.Client);
   let reached, release; const held = new Promise(resolve => { reached = resolve; }), gate = new Promise(resolve => { release = resolve; });
-  // The approval has passed every read-only check when it stops here; the newer attempt then registers before it writes.
+  // The approval has passed every read-only check when it stops here; somebody with the connector URL then starts a newer attempt.
   as.provider.Client.find = async (...args) => { const client = await original(...args); reached(); await gate; return client; };
-  let newer;
+  let other;
   try {
-    const approving = as.ops.approve({ code: older.code, worker: 'lark', replace: true, plan_digest: planOf(as, older.code) });
-    const outcome = approving.then(() => 'approved', error => error.message);
+    const approving = as.ops.approve({ code: mine.code, worker: 'lark', replace: true, plan_digest: planOf(as, mine.code) });
     await held;
     as.provider.Client.find = original;
-    newer = await begin(await register());
-    assert.equal(as.ops.pending().pending.find(p => p.code === older.code).superseded, true, 'the older attempt is superseded before it writes');
+    other = await begin(await register());
+    const shown = as.ops.pending().pending;
+    assert.deepEqual([mine.code, other.code].map(code => shown.some(p => p.code === code)), [true, true], 'the owner sees both codes');
+    assert.ok(shown.every(p => p.superseded === undefined && p.superseded_by === undefined), 'nothing points at the newest one');
     release();
-    assert.match(await outcome, /superseded by a newer attempt/);
+    assert.equal((await approving).approved, true);
   } finally { as.provider.Client.find = original; release(); }
-  assert.equal(as.store.pairingByCode(older.code).state, 'pending', 'the refused attempt was not consumed');
-  assert.equal(as.store.db.prepare('SELECT count(*) n FROM connections').get().n, connectionsBefore, 'no connection was made for the superseded code');
-  assert.equal((await as.ops.approve({ code: newer.code, worker: 'lark', replace: true, plan_digest: planOf(as, newer.code) })).approved, true);
+  assert.ok(['approved', 'done'].includes(as.store.pairingByCode(mine.code).state));
+  assert.notEqual(as.store.pairingByCode(other.code)?.state, 'approved', 'the other attempt got nothing');
 });
 
 server.close(); as.close();

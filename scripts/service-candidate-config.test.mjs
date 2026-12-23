@@ -52,3 +52,17 @@ test('the candidate self-check runs with the owner limits, so a non-default clai
   const tool = name => probe.catalogs.codex.find(entry => entry.name === name);
   assert.equal(tool('claim').inputSchema.properties.lease_ms.maximum, leaseMs, 'claim advertises the owner lease, as the live service does');
 });
+
+// A local-only service answers at http://127.0.0.1:PORT. Its update must pass the same self-check as a service with a public address.
+test('the candidate self-check passes for a local-only service', async t => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'candidate-local-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = path.join(home, '.config', 'dot-bridge');
+  fs.mkdirSync(config, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { assistant: { repos: [] } } }), { mode: 0o600 });
+  initAsFiles(config, { publicUrl: 'http://127.0.0.1:8789', loopback: true });
+  const probe = await probeCandidate(home, { node: process.execPath, enable_workspace: false, enable_t3: false }, fileURLToPath(new URL('..', import.meta.url)), {
+    scratchBase: path.join(home, 'scratch'),
+  });
+  assert.ok(probe.catalogs.assistant.some(entry => entry.name === 'claim'));
+});

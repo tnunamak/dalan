@@ -16,6 +16,9 @@ const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] 
 // Terminal-safe text: vendor-supplied strings never reach the terminal as raw bytes.
 const q = value => JSON.stringify(String(value ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim());
 
+// Two sign-ins wait at once when an app tried again, or when somebody else has the connector URL. Names, hosts and age cannot tell which.
+const SEVERAL_WAITING = 'More than one sign-in is waiting. Approve only the code that your own browser page shows, even if it is not the newest. If you started only one sign-in, someone else has the connector URL: approve none and run dalan connect stop.';
+
 export function formatPending(result) {
   if (!result.window) return 'No pairing window is open. Run: dalan connect start --worker NAME';
   const lines = [`Pairing window open for worker ${result.window.worker} until ${result.window.expires_at}`];
@@ -24,9 +27,9 @@ export function formatPending(result) {
     lines.push('', `code        ${p.code}`, `worker      ${p.worker}`, `client_id   ${q(p.client_id)}`, `client_name [untrusted, set by the app] ${q(p.client_name)}`,
       `redirect    ${q(p.redirect_uri)}`, ...(p.redirect_host ? [`host        ${q(p.redirect_host)} (the redirect host; the app name above proves nothing)`] : []), ...(p.known_client ? [`known       ${q(p.known_client)} (label from the redirect origin only; it proves nothing)`] : []), ...(p.redirect_punycode ? ['WARNING     the host contains punycode (xn--); it may look like another name when decoded'] : []), `resource    ${q(p.resource)}`, `scopes      ${p.scopes.map(q).join(' ')}`, `age         ${p.age_seconds}s (expires in ${p.expires_in_seconds}s)`,
       ...(p.plan_digest_short ? [`plan        ${p.plan_digest_short} (digest of the facts below; approval is refused if any of them change)`, `plan facts  worker ${q(p.plan_facts.worker)}, client_id ${q(p.plan_facts.client_id)}, redirect origin ${q(p.plan_facts.redirect_origin)}, scopes ${q(p.plan_facts.scopes)}`, `            window ${q(p.plan_facts.window_id)} until ${p.plan_facts.window_expires_at}, worker generation ${p.plan_facts.worker_generation}, repositories ${p.plan_facts.repos.length ? p.plan_facts.repos.map(q).join(' ') : '(none)'}`, ...(p.plan_facts.replaces_connection ? [`REPLACES    connection ${q(p.plan_facts.replaces_connection)} of worker ${p.worker}: approving (with --replace) ends it and moves its queued and future jobs to this client`] : [])] : []),
-      ...(p.superseded ? [`SUPERSEDED  by the newer attempt ${p.superseded_by}; an app that registered again cannot finish this one, so approve the newest code`] : []),
-      ...(p.native ? ['WARNING     native client, identity not verified: host and name prove nothing; teammate must read this code from the browser page on their own machine and compare it over a trusted channel', '            redirect confirmation is a typo check only; it is not identity proof', `APPROVE     dalan connect approve ${p.code} --worker ${p.worker}   (approves this code only; other pending codes are unaffected. A native client also needs the exact redirect shown above.)`] : []));
+      ...(p.native ? ['WARNING     native client, identity not verified: host and name prove nothing; teammate must read this code from the browser page on their own machine and compare it over a trusted channel', '            redirect confirmation is a typo check only; it is not identity proof', `APPROVE     dalan connect approve ${p.code} --worker ${p.worker} --confirm-redirect ${/^[A-Za-z0-9:/._~%?&=+[\]-]+$/.test(p.redirect_uri) ? `'${p.redirect_uri}'` : 'URI'}`, '            approves this code only; other pending codes are unaffected'] : []));
   }
+  if (result.pending.length > 1) lines.push('', SEVERAL_WAITING);
   if (result.pending.length) lines.push('', 'Compare the code the teammate reads from their browser page over a trusted channel. Approve only that matching transaction. The code of a native client is approved by that code only; confirm the exact redirect shown above as a typo check.');
   return lines.join('\n');
 }
@@ -205,7 +208,6 @@ const pairingPreviewMessages = {
   first_link: 'First link: no connection history was listed for this worker. A new client can receive work already queued for this worker.',
   replacement: 'Replacement: this worker has an active connection. Approving with --replace would end that link and let the new client see already queued briefs and receive future jobs for this worker.',
   relink: 'Link again: this worker has previous connections, but none is active. A new client can receive work already queued for this worker.',
-  superseded: 'This pairing was superseded. Compare the current code before approving.',
   no_match_or_expired: 'No current matching pairing was found for this worker, or the pairing is expiring. Compare the code or start sign-in again.',
   unknown: 'Dalan could not verify the pairing or connection state from the current reads. Do not assume this is a first link.',
 };
@@ -228,8 +230,7 @@ async function pairingPreview(code, worker, request, headers, found = {}) {
     const pairing = matches[0];
     if (!pairing || pairing.worker !== worker) return 'no_match_or_expired';
     found.pairing = pairing;
-    if (pairing.superseded === true) return 'superseded';
-    if (pairing.superseded !== undefined && pairing.superseded !== false) return 'unknown';
+    found.several = view.pending.length > 1;
     const seconds = pairing.expires_in_seconds;
     if (!Number.isSafeInteger(seconds) || seconds < 0) return 'unknown';
     // The server rounds this field to seconds. Leave half a second for rounding and include the read time.
@@ -340,7 +341,7 @@ export async function connectCommand(args, { request, operator, option, json, si
         if (args.filter(arg => arg === '--preview').length !== 1) throw new Error(USAGE);
         const found = {};
         const status = await pairingPreview(positional[0], worker, request, headers, found);
-        const message = pairingPreviewMessages[status] + ' Nothing was approved. This preview does not verify client identity.';
+        const message = pairingPreviewMessages[status] + (found.several ? ' ' + SEVERAL_WAITING : '') + ' Nothing was approved. This preview does not verify client identity.';
         const plan = found.pairing?.plan_digest ? formatPending({ window: { worker, expires_at: found.pairing.plan_facts.window_expires_at }, pending: [found.pairing] }) : null;
         const hint = plan ? `\n\n${plan}\n\nTo approve exactly this plan: dalan connect approve CODE --worker ${worker} --plan-digest ${found.pairing.plan_digest_short}` : '';
         return json ? { result: { status, read_only: true, message, ...(plan ? { plan_digest: found.pairing.plan_digest, plan_digest_short: found.pairing.plan_digest_short, plan_facts: found.pairing.plan_facts } : {}) } } : { result: message + hint, plain: true };
@@ -371,7 +372,9 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (!digest) throw new Error('The bridge could not compute the plan digest for this pairing, so nothing was approved. Check the worker repository policy, then run dalan connect pending.');
       const wantedHex = wanted?.replaceAll('-', '').toLowerCase();
       if (wanted !== null && !(/^[0-9a-f]{12,64}$/.test(wantedHex) && digest.startsWith(wantedHex))) throw new Error(`${refusalText('pairing_plan_changed', `The plan digest ${q(wanted)} does not match this pairing (now ${pairing.plan_digest_short}).`)} Nothing was approved.\n\n${formatPending({ ...view, pending: [pairing] })}`);
-      await requireHuman({ digest, what: `approve worker ${q(pairing.worker)}`, preview: formatPending({ ...view, pending: [pairing] }), human });
+      await requireHuman({ digest, what: `approve worker ${q(pairing.worker)}`, human,
+        preview: [formatPending({ ...view, pending: [pairing] }), ...(view.pending.length > 1 ? [SEVERAL_WAITING] : []),
+          `After you approve, this client can read every job that is queued for worker ${q(pairing.worker)}.`].join('\n\n') });
       let approval;
       try { approval = await request('/connect/approve', 'POST', { code: positional[0], worker, replace: args.includes('--replace'), plan_digest: digest, ...(confirmRedirect !== null ? { confirm_redirect: confirmRedirect } : {}) }, headers()); }
       catch (error) {
