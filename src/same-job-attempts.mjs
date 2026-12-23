@@ -388,6 +388,30 @@ export function copyForMove(store,id) {
   }
 }
 
+// The queued job changes worker: its relationship, its continuing handle and the one row that offers it. claimId: the ended
+// claim, or nothing when the worker never took the job.
+function repoint(store,id,from,route,claimId) {
+  const db=store.db;
+  const moved=readRow(db,id), relationship=store.relationshipForSubmission(route.worker)?.relationship_id??null;
+  writeLedger(db,moved.revision,{...moved.ledger,revision:moved.revision+1,relationship});
+  // The next request on the job's continuing handle goes where the job went, not to the worker that left it.
+  db.prepare(`UPDATE continuing_subagents SET target_worker=?,relationship_id=? WHERE target_worker=?
+    AND subagent_id IN (SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?)`).run(route.worker,relationship,from,id);
+  openWorkerGate(store,id,route.worker);
+  const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
+    passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,from);
+  // The ended claim row carries the next worker too, so a version without the ledger lets that worker claim the job.
+  if(claimId) db.prepare('UPDATE claims SET worker=? WHERE request_id=? AND claim_id=?').run(route.worker,id,claimId);
+  closeWorkerGate(store,id);
+  if(changes!==1) throw fail('attempt_revision_changed');
+  db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
+  store.deadlines.closePickup(id,'re_placed',store.stamp());
+}
+function handedOver(store,id,to) {
+  store.lifecycle(id,'queued','system',`handed_over to ${to}`,null);
+  store.afterCommit(()=>store.onAttemptEnded?.(id));
+}
+
 // The one move. The Store has just requeued this abandoned claim in this transaction. The attempt ends with its reason and a new
 // one opens for the next worker, with the job's target worker changed in the same transaction. Returns {from,to}, or null when
 // the job stays with its worker. finish: the digest of the report that asked for the move, so a retry gets the same answer.
@@ -405,23 +429,9 @@ export function tryMove(store,old,how,{said,partial,finish}={}) {
     moveAttemptInTransaction(db,{job:id,expectedRevision:held.revision,readFacts:()=>({now,consent:true,route,available:true,generation,
       observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
       retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:how,said,partial,unfenced}})});
-    const moved=readRow(db,id), relationship=store.relationshipForSubmission(route.worker)?.relationship_id??null;
-    writeLedger(db,moved.revision,{...moved.ledger,revision:moved.revision+1,relationship});
-    // The next request on the job's continuing handle goes where the job went, not to the worker that left it.
-    db.prepare(`UPDATE continuing_subagents SET target_worker=?,relationship_id=? WHERE target_worker=?
-      AND subagent_id IN (SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?)`).run(route.worker,relationship,old.worker,id);
-    openWorkerGate(store,id,route.worker);
-    const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
-      passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,old.worker);
-    // The ended claim row carries the next worker too, so a version without the ledger lets that worker claim the job.
-    db.prepare('UPDATE claims SET worker=? WHERE request_id=? AND claim_id=?').run(route.worker,id,old.claim_id);
-    closeWorkerGate(store,id);
-    if(changes!==1) throw fail('attempt_revision_changed');
-    db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
-    store.deadlines.closePickup(id,'re_placed',store.stamp());
+    repoint(store,id,old.worker,route,old.claim_id);
     store.lifecycle(id,'attempt_ended',finish?`worker:${old.subject}`:'system',`attempt ${cur.number}: ${how}${finish?` finish=${finish}`:''}`,old);
-    store.lifecycle(id,'queued','system',`handed_over to ${route.worker}`,null);
-    store.afterCommit(()=>store.onAttemptEnded?.(id));
+    handedOver(store,id,route.worker);
     return {from:old.worker,to:route.worker};
   }
   return null;
@@ -562,9 +572,50 @@ export function retryAfterChecks(store,limit=20) {
 }
 
 // A moved or requeued job nobody has picked up for the silence limit: the sender is told once.
+// Whether this worker has called Dalan within this long: the sign that it is there to take work.
+const called=(store,worker,ms)=>!!store.db.prepare('SELECT 1 FROM worker_calls WHERE worker=? AND minute>=? LIMIT 1')
+  .get(worker,Math.floor((store.nowMs()-ms)/60000));
+// A queued job its worker never took. When the sender named no worker and the chosen one shows no sign of listening, it
+// passes to an allowed worker that does. Nothing ran, so there is nothing to stop or set aside.
+function passUnclaimed(store,id,since,ms) {
+  const db=store.db, held=readRow(db,id), a=assignmentRow(db,id);
+  if(!held||held.ledger.terminal||held.ledger.handOver!==true||a.status!=='queued'||!ordinary(store,a)) return false;
+  const {ledger}=held, cur=ledger.attempts.at(-1), from=a.target_worker;
+  if(cur.grant||cur.route.worker!==from||ledger.attempts.length>=ledger.cap||called(store,from,ms)) return false;
+  if(since>new Date(store.nowMs()-ms).toISOString()||a.valid_until&&a.valid_until_source!=='queue_p90'&&a.valid_until<=store.stamp()) return false;
+  if(db.prepare("SELECT 1 FROM question_parks WHERE request_id=? AND state='parked'").get(id)) return false;
+  const payload=JSON.parse(a.payload);
+  try { validateAssignmentAttemptControls(payload); } catch { return false; }
+  for(const route of nextRoutes(store,ledger,a,payload,from)) {
+    if(!called(store,route.worker,ms)) continue;
+    if(usesRepo(payload)&&store.copyRepositoryPin) try { store.copyRepositoryPin(payload,from,route.worker); } catch { continue; }
+    return store.inTransaction(()=>{
+      const fresh=readRow(db,id);
+      if(fresh.revision!==held.revision||assignmentRow(db,id).status!=='queued') return false;
+      try { store.requireRepositoryReady(payload,route.worker); } catch { return false; }
+      writeLedger(db,fresh.revision,{...fresh.ledger,revision:fresh.revision+1,
+        attempts:[...fresh.ledger.attempts.slice(0,-1),{...cur,stage:'ended',endReason:'never_taken'},{number:cur.number+1,route,stage:'queued'}]});
+      repoint(store,id,from,route);
+      store.lifecycle(id,'attempt_ended','system',`attempt ${cur.number}: never_taken`,{request_id:id,worker:from});
+      handedOver(store,id,route.worker);
+      return true;
+    });
+  }
+  return false;
+}
+
 export function noticeUnclaimed(store,limit=20) {
   const ms=store.limits?.claimSilenceMs;
   if(!carrying(store)||!(ms>0)) return;
+  const before=new Date(store.nowMs()-ms).toISOString();
+  // Only queued jobs that may still pass on: few, and looked at whether or not their sender has been told.
+  let passed=0;
+  for(const row of store.db.prepare(`SELECT a.request_id,COALESCE(c.abandoned_at,a.created_at) since FROM assignments a
+    JOIN same_job_attempt_ledgers l ON l.job=a.request_id LEFT JOIN claims c ON c.request_id=a.request_id
+    WHERE a.status='queued' AND a.created_at<=? AND json_extract(l.body,'$.handOver')=1`).all(before)) {
+    if(passed>=limit) break;
+    if(passUnclaimed(store,row.request_id,row.since,ms)) passed++;
+  }
   const query=store.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
     WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=?
     AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed'))
@@ -574,9 +625,20 @@ export function noticeUnclaimed(store,limit=20) {
     ORDER BY c.abandoned_at`);
   // Counted after the rows that are never told, so old ones of those cannot take up every place.
   const rows=[];
-  for(const claim of query.iterate(new Date(store.nowMs()-ms).toISOString())) {
+  for(const claim of query.iterate(before)) {
     if(ordinary(store,assignmentRow(store.db,claim.request_id))) rows.push(claim);
     if(rows.length>=limit) break;
+  }
+  // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody.
+  const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker FROM assignments a
+    WHERE a.status='queued' AND a.created_at<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
+    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:unclaimed')
+    AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
+    AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
+    ORDER BY a.created_at`);
+  for(const job of untaken.iterate(before)) {
+    if(rows.length>=limit) break;
+    if(ordinary(store,assignmentRow(store.db,job.request_id))&&!called(store,job.worker,ms)) rows.push(job);
   }
   if(!rows.length) return;
   store.inTransaction(()=>{

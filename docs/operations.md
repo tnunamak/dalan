@@ -274,6 +274,8 @@ When the worker a job goes to gave back 3 or more of this sender's jobs of the s
 
 `dalan get ID` lists the attempts when there are two or more, and `dalan inbox` lists an open job from the third on. The sender is also told once when a moved or requeued job has waited the silence limit for its worker.
 
+A job no worker ever took is looked at after the same limit. A worker shows that it is listening by calling Dalan within that time. If the chosen worker has not, and the sender named no worker, the job passes to an allowed worker that has. If none has, the sender is told once; a job that named its worker never moves. A chosen worker that is calling Dalan, only busy, keeps the job and nobody is woken. A worker that is only woken by a callback and has had nothing to do makes no calls, so a job does not pass to it.
+
 **A completed result that is not complete.** When a `completed` report's own summary begins with "Partial", `dalan get`, the MCP result, the inbox line and the wake message quote it as the worker's word. They show it apart from what Dalan's own checks saw of the tests (passed, failed, none ran, or unconfirmed). The outcome stays as the worker filed it.
 
 An example that enables all three for one worker: `{"worker_claim_silence_ms":{"helper":540000},"max_claim_expiries_per_job":2,"fair_requeue":true}`.

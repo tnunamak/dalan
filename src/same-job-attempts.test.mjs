@@ -253,6 +253,38 @@ test('a sender is woken once for a job besides its result; what comes later is i
   assert.ok(history(g,'job_cap_then_held').some(n=>/^\[bridge\] muse went quiet/.test(n)),JSON.stringify(history(g,'job_cap_then_held')));
 });
 
+test('a job that named no worker and was never taken passes to an allowed worker that is listening, else its sender is told once',t=>{
+  const f=bridge(t), id='job_untaken';
+  const calls=worker=>f.store.recordWorkerCall(subject,'list_pending',worker);
+  const nobody=[`[bridge] BLOCKED: this job has waited ${Math.round(silence/60000)} min for lark and lark has not taken it. You can run it yourself instead: dalan cancel ${id}, then do the task.`];
+  f.submit(id);
+  f.quiet(silence-60_000);
+  assert.deepEqual([f.job(id).target_worker,f.told(id)],['lark',[]],'not before the limit');
+  f.quiet(120_000);
+  assert.deepEqual([f.job(id).target_worker,f.told(id)],['lark',nobody],'nobody listens');
+  for(let i=0;i<3;i++) f.quiet();
+  assert.equal(f.told(id).length,1);
+  calls('muse'); f.store.sweepStaleLeases();
+  assert.deepEqual([f.job(id).status,f.job(id).target_worker,attempts(f.job(id))],['queued','muse',[[1,'lark','ended','never_taken'],[2,'muse','queued',null]]]);
+  assert.deepEqual([f.listed('lark'),f.listed('muse')],[[],[id]]);
+  // The next one is silent too: the job does not go back to a worker it has left.
+  f.quiet(); calls('lark'); f.store.sweepStaleLeases();
+  assert.equal(f.job(id).target_worker,'muse');
+  assert.equal(f.told(id).length,1);
+  const taken=f.claim('muse',id);
+  f.finish('muse',taken,'completed','done');
+  assert.deepEqual([f.job(id).status,f.job(id).report.worker],['finished','muse']);
+  // The chosen worker is listening and only busy: it keeps the job and nobody is woken.
+  f.submit('job_busy'); calls('muse');
+  f.tick(silence+60_000); calls('lark'); f.store.sweepStaleLeases();
+  assert.deepEqual([f.job('job_busy').target_worker,f.told('job_busy')],['lark',[]]);
+  // A named job never moves; it only gets the message.
+  f.submit('job_named_untaken',{named:true});
+  f.tick(silence+60_000); calls('muse'); f.store.sweepStaleLeases();
+  assert.equal(f.job('job_named_untaken').target_worker,'lark');
+  assert.equal(f.told('job_named_untaken').length,1);
+});
+
 test('T7: the hand-back cap moves a job once, and the next worker cap ends it with a report that says what to do',t=>{
   const f=bridge(t);
   f.submit('job_back');
