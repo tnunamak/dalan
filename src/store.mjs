@@ -2589,6 +2589,8 @@ export class Store {
     return homeOwnerTokens(secret, id, handle).some(candidate => candidate.length === token.length &&
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
+  // The claims whose work is still the job's; null while every claim counts.
+  currentAttemptClaims(id) { return sameJobAttempts.currentAttemptClaims(this.db,id); }
   requesterRelationshipEnded(id) {
     return !!this.db.prepare(`SELECT 1 FROM assignments a JOIN relationships r USING(relationship_id)
       WHERE a.request_id=? AND r.ended_at IS NOT NULL`).get(id);

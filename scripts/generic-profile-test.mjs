@@ -110,13 +110,12 @@ try {
     await fresh.stop();
   });
   const multi = await host('multi', 'builtin');
-  await check('profile with two workers: submit without --worker is refused with one line listing them', async () => {
+  await check('profile with two workers: submit without --worker is accepted, and Dalan picks one of them', async () => {
     assert.equal(multi.cli(['init', '--worker', 'a', '--public-url', multi.pub, '--json']).code, 0);
     fs.writeFileSync(multi.workersFile, JSON.stringify({ workers: { a: {}, b: {} }, default_execution: 'none' }), { mode: 0o600 });
     await multi.start();
-    const r = multi.submit('req_gp_multi_001');
-    assert.notEqual(r.code, 0);
-    assert.match(r.stderr, /use --worker NAME; configured: a, b/);
+    const r = multi.submit('req_gp_multi_000');
+    assert.equal(r.code, 0, r.stderr);
     assert.ok(!/unknown worker "dot"/.test(r.stderr), r.stderr);
     assert.equal(multi.submit('req_gp_multi_001', 'b').code, 0, 'explicit --worker still works');
     const folded = multi.submit('req_gp_multi_002', 'B');

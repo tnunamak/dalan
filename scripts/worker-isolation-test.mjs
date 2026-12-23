@@ -1019,9 +1019,9 @@ try {
     const retry = server.submit(ids.a, null); assert.equal(retry.code, 0, retry.stderr); assert.equal(JSON.parse(retry.stdout).duplicate, true);
   });
   for (const [id, worker] of [[ids.a2, 'dot'], [ids.b, 'lark'], [ids.b2, 'lark']]) server.submit(id, worker);
-  // Profile mode no longer falls back to dot: a submit that names no worker is refused (the id then goes to worker explicitly).
-  const unnamed = server.submit(ids.none, null); assert.notEqual(unnamed.code, 0); assert.match(unnamed.stderr, /use --worker NAME; configured: /);
-  server.submit(ids.none, 'dot');
+  // A submit that names no worker gets one the owner allows; here that is dot, and naming dot afterwards is the same job.
+  const unnamed = server.submit(ids.none, null); assert.equal(unnamed.code, 0, unnamed.stderr);
+  assert.equal(JSON.parse(server.submit(ids.none, 'dot').stdout).duplicate, true);
 
   await check('the target is stored in a column and shown by the owner get next to the finishing worker', async () => {
     const rows = Object.fromEntries(dbRead(server, 'SELECT request_id,target_worker FROM assignments').map(r => [r.request_id, r.target_worker]));

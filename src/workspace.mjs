@@ -2,7 +2,7 @@ import {descriptorPath,openAnchoredDirectory,openAnchoredChild,openAnchoredEntry
 import {patchEvidenceMismatch} from './patch-evidence-binding.mjs';
 import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
-import {attemptFloor,currentAttemptClaims} from './same-job-attempts.mjs';
+import {attemptFloor} from './same-job-attempts.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import {gitEnv} from './git-env.mjs';
@@ -2811,7 +2811,7 @@ export class Workspace {
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a,dir));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
     // A check of an ended attempt ran on another worker's tree: it is not this job's evidence.
-    const attemptClaims=currentAttemptClaims(this.store.db,requestId);
+    const attemptClaims=this.store.currentAttemptClaims?.(requestId);
     const checks=this.store.db.prepare('SELECT j.claim_id job_claim,j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).filter(c=>!attemptClaims||attemptClaims.has(c.job_claim)).map(({job_claim,...c})=>c).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
       // The diff the check started from is the diff_sha256 column, the one finish's covered() reads. A check with an install or build
       // phase has no input_diff_sha256 in its evidence (its check phase began on the private copy), so the evidence only vetoes a match.
