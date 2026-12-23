@@ -77,51 +77,64 @@ To remove the registration later, run `claude mcp remove --scope user WORKER`.
 
 ## CLI worker: opencode
 
-This recipe describes opencode 2.2. Install and sign in to opencode, run `opencode --version`, and use a model that supports tool calls. If your version has different MCP or permission settings, check its documentation before using the commands below.
+This recipe was tried with opencode 1.19.6, the version `npm install -g opencode-ai` gave on 2026-12-23. opencode's own free models work, so it needs no account. If `opencode --version` shows another version, check its documentation for the settings below.
 
-Work in a project directory whose `opencode.json` already configures your model provider. Deny these tools there:
-
-```json
-"permission": { "bash": "deny", "edit": "deny", "webfetch": "deny", "websearch": "deny", "execute": "deny" }
-```
-
-`execute` is opencode's code tool. It runs JavaScript that can fetch any URL, so denying `bash` and `webfetch` alone does not stop the worker from reaching the network. The worker can still read files in that directory and below it, so keep secrets out of it.
-
-opencode's own prompt still suggests `execute`, and a model that follows it writes the call as text and stops. Dalan writes guidance for the model to `worker-instructions.md` in the bridge home, next to `resource-url`: `dalan try` writes it to the trial home, and the service setup writes it to the bridge home that it creates. Load it with the `instructions` list in the same `opencode.json`; the file stays in the bridge home, not in your project:
-
-```json
-"instructions": ["~/.local/share/dalan-trial/worker-instructions.md"]
-```
-
-If you passed `--home DIR` to `try`, use `DIR/worker-instructions.md`. For a service bridge, use `BRIDGE_HOME/worker-instructions.md`.
-
-Register the bridge from `dalan try`. If you used `--home DIR`, replace `~/.local/share/dalan-trial` below with `DIR`, as you did for `worker-instructions.md`:
+Give the worker a folder of its own. Settings in that folder apply only to runs started there, so your other opencode sessions do not get the worker's tools. opencode can read files in the folder, so keep secrets out of it.
 
 ```sh
-opencode mcp add local --url "$(cat ~/.local/share/dalan-trial/resource-url)"
+mkdir -p ~/dalan-worker && cd ~/dalan-worker
 ```
 
-This writes a `local` entry under `mcp.servers` in `opencode.json`. Add `"codemode": false` to that entry:
+Write `opencode.json` there, with the bridge as its only extra server. `URL` is the worker connector URL: for `dalan try`, the text in `~/.local/share/dalan-trial/resource-url` (with `--home DIR`, `DIR/resource-url`); for a service, the text in the file whose path `dalan service install` printed (`~/.local/share/dalan-service/resource-url` by default).
 
 ```json
-"local": { "type": "remote", "url": "…", "codemode": false }
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": { "local": { "type": "remote", "url": "URL" }, "dalan": { "enabled": false } },
+  "permission": { "bash": "deny", "edit": "deny", "webfetch": "deny", "websearch": "deny", "execute": "deny", "external_directory": "deny" }
+}
 ```
 
-By default opencode calls MCP tools through `execute`, which is denied above. With `codemode` off, the Dalan tools are direct tools named `local_claim`, `local_finish` and so on, and the worker can use them.
+Keep the `dalan` line. `dalan setup --client opencode` puts the tools for *sending* jobs, under the name `dalan`, in your user-wide settings, and a worker that sees them calls them and does not take its own job. The line switches them off in this folder only. Do not use `opencode mcp add` for the worker: it writes to your user-wide settings.
 
-Sign in. Approve the attempt by answering `y` in the `try` terminal:
+For `dalan try`, also load the guidance it writes for the model, by adding `"instructions": ["~/.local/share/dalan-trial/worker-instructions.md"]` to the same file.
+
+Sign in from the worker folder, and approve the attempt: answer `y` in the `try` terminal, or run the `dalan connect approve` command that `dalan connect pending` shows. Wait for opencode to finish; running another `opencode mcp` command while it waits can break the sign-in.
 
 ```sh
-opencode mcp auth local --standalone
+opencode mcp auth local
 ```
 
-Give it the job that `try` printed. Replace `PROVIDER/MODEL` with your model, and `PROMPT` with the prompt:
+Give it a job. Replace `PROMPT` with the prompt that `try` printed, or with the output of `dalan worker prompt NAME`:
 
 ```sh
-opencode run --standalone --auto -m PROVIDER/MODEL "PROMPT"
+opencode run --auto "PROMPT"
 ```
 
-`--auto` approves every tool call that `opencode.json` does not deny, including the Dalan tools. With this configuration the worker cannot fetch a page, run a command or edit a file. An opencode release that adds a tool can change this; check your configuration again after an upgrade. opencode 2.2 has no `mcp remove` command; to remove the registration, delete the `local` entry from `opencode.json`.
+`--auto` approves every tool call that `opencode.json` does not deny, including the Dalan tools. With this configuration the worker cannot fetch a page, run a command or edit a file on its own computer. An opencode release that adds a tool can change this; check your configuration again after an upgrade. Add `-m PROVIDER/MODEL` to choose a model.
+
+### Start a run when there is work
+
+opencode does not start by itself. On the bridge computer, run these once. The first prints the path of a file that holds the worker's private signal URL:
+
+```sh
+dalan connect signal-token --worker NAME
+dalan worker prompt NAME > ~/dalan-worker/standing-prompt.txt
+```
+
+Then leave this loop running in a terminal, with `SIGNAL_FILE` replaced by the printed path. It asks once a minute whether work waits, and starts one run only when it does:
+
+```sh
+cd ~/dalan-worker
+while true; do
+  curl -fsS "$(cat SIGNAL_FILE)" | grep -q '"work":true' && opencode run --auto "$(cat standing-prompt.txt)"
+  sleep 60
+done
+```
+
+For a `dalan try` bridge, set `export DALAN_HOME="$HOME/.local/share/dalan-trial"` before the two `dalan` commands. When the worker runs on another computer, copy the signal file there and keep it mode 0600. See [waking a worker](pull-workers.md).
+
+To remove the worker, run `opencode mcp logout local` in its folder, then delete the folder.
 
 ## Native CLI worker: Codex CLI
 
