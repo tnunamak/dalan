@@ -343,7 +343,7 @@ if (hostPositive) {
     const run = spawnSync(process.execPath, ['bin/dalan.mjs', 'checks', 'enable', 'test/fixture', '--dir', fixture, '--yes', ...extra], { cwd: repo, env, encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr + run.stdout);
   };
-  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, oauth, ownerSetup: enable() }, async ({ submit, task, row, work }) => {
+  await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, oauth, ownerSetup: enable() }, async ({ submit, task, row, work, home }) => {
     // A job that names only some paths cannot run a check that reads all of them; it says so.
     const narrow = await submit(task());
     assert.equal(narrow.body.execution, 'none');
@@ -355,6 +355,11 @@ if (hostPositive) {
     assert.equal(checked.status, 'completed', JSON.stringify(checked));
     assert.equal(checked.exit_code, 0, JSON.stringify(checked));
     assert.match(checked.output_preview, /pass 1/);
+    // The worker changes a file and finishes: the owner sees the tests of the finished patch, not "not_run".
+    await work('apply_patch', { request_id: job.request_id, claim_id: claim, patch: 'diff --git a/src/b.js b/src/b.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/b.js\n@@ -0,0 +1 @@\n+export const b = 2;\n' });
+    await work('finish', { request_id: job.request_id, claim_id: claim, outcome: 'completed', summary: 'done', result: 'done' });
+    const inbox = () => spawnSync(process.execPath, ['bin/dalan.mjs', 'inbox', '--all'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' }).stdout;
+    await until(() => /bridge_verified passed/.test(inbox()), directoryChanges(path.join(home, '.local/share/dot-bridge')), { timeoutMs: 60_000, label: 'the finished patch is checked' });
   });
   console.log('PASS an enabled check runs for a job that names no execution');
   // A check with a setup step (Python, Rust and the like) counts too: the owner saw and approved the setup command.

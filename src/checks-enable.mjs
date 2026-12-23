@@ -15,6 +15,9 @@ import { sandboxRefusal } from './host-sandbox-probe.mjs';
 import { validRepo } from './assignment-input.mjs';
 import { unitName, SAFE_PATH } from './service.mjs';
 import { gitEnv } from './git-env.mjs';
+import { serviceHomeFor } from './default-home.mjs';
+import { untrustedFolders } from './delegated-materialized-candidate.mjs';
+import { shellQuote } from './prepared-node-modules.mjs';
 import { workspaceRoot } from './paths.mjs';
 
 export const DEFAULT_HOST_BUDGET = Object.freeze({ cpu_ms: 900000, wall_ms: 1200000, memory_bytes: 6442450944, processes: 512, disk_write_bytes: 2147483648, output_bytes: 262144 });
@@ -207,6 +210,13 @@ export function applyDisable({ repo, checkId }, files) {
   if (dropped.length) backupThenWrite(files.checks, json(next));
   if (removed.length) writeAllowlist(files.allowlist, kept);
   return { repo, removed_pairs: removed.map(p => p.check_id), removed_entries: dropped };
+}
+
+// Finished patches are copied and checked below the bridge home; a folder above it that others can write stops that.
+export function folderWarning(root = path.join(workspaceRoot(serviceHomeFor()), 'materialized-candidates')) {
+  const writable = untrustedFolders(root);
+  if (!writable.length) return null;
+  return `finished patches cannot be checked while other users can write ${writable.join(' and ')}. To repair:\n  chmod go-w ${writable.map(dir => /^[\w./-]+$/.test(dir) ? dir : shellQuote(dir)).join(' ')}`;
 }
 
 // ---- host checks switch ---------------------------------------------------------------------------------------------

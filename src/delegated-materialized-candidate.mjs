@@ -28,19 +28,27 @@ function runGit(cwd, args, input) {
   return result.status===0&&!result.error ? result.stdout.trim() : null;
 }
 
+// Every folder above `root` that another user can change, so that what is below it cannot be trusted. `root` need not exist yet.
+export function untrustedFolders(root) {
+  let existing=path.resolve(root);
+  while(!fs.existsSync(existing)) existing=path.dirname(existing);
+  const target=path.join(fs.realpathSync(existing),path.relative(existing,path.resolve(root)));
+  const found=[];
+  for(let folder=path.dirname(target);;folder=path.dirname(folder)) {
+    const stat=fs.lstatSync(folder,{throwIfNoEntry:false});
+    if(stat&&(!stat.isDirectory() ||
+      (process.getuid && stat.uid!==0 && stat.uid!==process.getuid()) ||
+      ((stat.mode&0o022)!==0 && !(stat.uid===0 && (stat.mode&0o1000)!==0)))) found.push(folder);
+    if(folder===path.dirname(folder)) return found;
+  }
+}
+
 function privateRoot(root) {
   const st=fs.lstatSync(root);
   if(!st.isDirectory() || (process.getuid && st.uid!==process.getuid()) || (st.mode&0o077)!==0)
     throw new Error('candidate_root_not_private');
   const canonical=fs.realpathSync(root);
-  for(let parent=path.dirname(canonical);;parent=path.dirname(parent)) {
-    const ancestor=fs.lstatSync(parent);
-    if(!ancestor.isDirectory() ||
-      (process.getuid && ancestor.uid!==0 && ancestor.uid!==process.getuid()) ||
-      ((ancestor.mode&0o022)!==0 && !(ancestor.uid===0 && (ancestor.mode&0o1000)!==0)))
-      throw new Error('candidate_root_ancestor_untrusted');
-    if(parent===path.dirname(parent)) break;
-  }
+  if(untrustedFolders(canonical).length) throw new Error('candidate_root_ancestor_untrusted');
   return canonical;
 }
 
@@ -297,8 +305,8 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
     return {candidate:Object.freeze({request_id,report_id,base_sha,patch_sha256,tree_digest,git_tree,
       execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at,
       ...(changes?{changed_path_receipt:{request_id,report_id,base:base_sha,tree:git_tree,tree_digest,patch_sha256,complete:true,planRevision:areaCoverageRevision,changes}}:{})}),reason:null};
-  } catch {
-    return fail('candidate_materialization_failed');
+  } catch(error) {
+    return fail(error?.message==='candidate_root_ancestor_untrusted'?error.message:'candidate_materialization_failed');
   }
 }
 
@@ -388,7 +396,7 @@ if(!isMainThread&&workerData?.operation==='materialize-delegated-candidate') {
 export const FINISH_MATERIALIZATION = Symbol('finish-materialization');
 const failureCodes = new Set(['sealed_patch_invalid','candidate_root_not_private',
   'candidate_checkout_unavailable','candidate_base_unavailable','patch_does_not_apply',
-  'candidate_tree_unavailable','candidate_materialization_failed']);
+  'candidate_tree_unavailable','candidate_materialization_failed','candidate_root_ancestor_untrusted']);
 
 export function bindFinishMaterialization(prepared, {requestId, claimId, epoch, sealedPatch, baseSha}) {
   if(!prepared || prepared.request_id!==requestId || prepared.claim_id!==claimId || prepared.epoch!==epoch ||

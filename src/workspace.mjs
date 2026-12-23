@@ -3026,7 +3026,8 @@ export class Workspace {
       }
     }).then(candidate=>{
       this.finishVerificationNotRun(requestId,reportId,candidate===NO_CHANGE_TO_CHECK?'no_change_to_check':
-        candidate?.state==='materialized'?'verification_not_settled':'verification_materialization_unavailable');
+        candidate?.state==='materialized'?'verification_not_settled':
+          candidate?.reason==='candidate_root_ancestor_untrusted'?candidate.reason:'verification_materialization_unavailable');
       if(candidate===NO_CHANGE_TO_CHECK) return null;
       return candidate;
     }).catch(error=>{
