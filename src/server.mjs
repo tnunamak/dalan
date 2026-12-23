@@ -441,7 +441,7 @@ const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>store.alertsStartHere(bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId)));
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
-  statusRead:(key,compute)=>store.cachedStatusRead(key,compute),
+  statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
   available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved

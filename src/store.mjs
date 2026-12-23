@@ -9799,11 +9799,12 @@ export class Store {
   // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh. Nothing else is answered while a
   // count runs, so an expensive one is kept longer, in proportion: 500 times what it took, at most 15 minutes. A count of
   // 1.2 s over 49,000 finished jobs then stops the service every 10 minutes and not every minute; up to 120 ms nothing changes.
-  cachedStatusRead(key,compute) {
+  // `history:false` is for counts that a person acts on: they are never kept longer than the window.
+  cachedStatusRead(key,compute,{history=true}={}) {
     const at=this.nowMs(),kept=this.statusReads.get(key);
     if(kept&&at>=kept.at&&at-kept.at<kept.keepMs) return kept;
     const started=this.elapsedMs(),value=compute(at),cost=this.elapsedMs()-started;
-    const keepMs=this.statusCacheMs>0?Math.max(this.statusCacheMs,Math.min(cost*500,15*60000)):0;
+    const keepMs=this.statusCacheMs>0?Math.max(this.statusCacheMs,history?Math.min(cost*500,15*60000):0):0;
     const read={at,keepMs,value,computed_at:new Date(at).toISOString()};
     this.statusReads.set(key,read);
     return read;

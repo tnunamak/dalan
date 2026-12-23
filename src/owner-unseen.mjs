@@ -18,7 +18,7 @@ const SLOW_KINDS=Object.freeze(['blocked_results']), FRESH_KINDS=Object.freeze([
 /** The counts for /status, read through the kept window; computed_at is the time of the oldest part. */
 export function statusUnseenCounts(db,statusRead,now=Date.now()) {
   const kept=OWNER_UNSEEN_KINDS.filter(kind=>!SLOW_KINDS.includes(kind)&&!FRESH_KINDS.includes(kind));
-  const reads=[statusRead(OWNER_UNSEEN_CACHE_KEY,at=>unseenCounts(db,at,kept)),
+  const reads=[statusRead(OWNER_UNSEEN_CACHE_KEY,at=>unseenCounts(db,at,kept),{history:false}),
     statusRead(`${OWNER_UNSEEN_CACHE_KEY}_slow`,at=>unseenCounts(db,at,SLOW_KINDS))];
   const parts=[...reads.map(read=>read.value),unseenCounts(db,now,FRESH_KINDS)];
   const unknown=parts.flatMap(part=>part.unknown??[]);

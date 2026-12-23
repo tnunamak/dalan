@@ -75,7 +75,7 @@ try {
 
   // Counting blocked results is slow with a long history. A question that a worker asks meanwhile must show at once, and what else a
   // person decides within the window of a minute.
-  const slowRead=(key,compute)=>s.cachedStatusRead(key,at=>{ if(key.endsWith('_slow')) elapsed+=1200; return compute(at); });
+  const slowRead=(key,compute,options)=>s.cachedStatusRead(key,at=>{ elapsed+=1200; return compute(at); },options);
   const unseen=()=>attentionStatus(s.db,null,true,null,slowRead).unseen, counted=new Date(now).toISOString();
   assert.equal(unseen().counts.open_questions,0);
   const asked='req_cache_question';
@@ -83,7 +83,11 @@ try {
   const grant=s.claim(asked,'dot','subject_a',6); s.askQuestion(asked,grant.claim_id,'Q1','Which one?','subject_a');
   assert.equal(unseen().counts.open_questions,1,'an open question shows on the next status');
   assert.equal(unseen().total,1);
-  now+=5*MIN;
+  // A blocked note is no old result either: it shows within the window of a minute, also when its count is slow.
+  s.db.prepare('INSERT INTO progress(request_id,worker,note,created_at) VALUES(?,?,?,?)').run(asked,'dot','BLOCKED: no access',new Date(now).toISOString());
+  now+=MIN;
+  assert.equal(unseen().counts.blocked_notes,1,'a blocked note shows after a minute at the latest');
+  now+=4*MIN;
   assert.equal(unseen().computed_at,counted,'the time shown is that of the oldest part');
   now+=5*MIN;
   assert.equal(unseen().computed_at,new Date(now).toISOString());
