@@ -45,6 +45,7 @@ A job is `blocked` when its command stopped with an error after 30 s or more, re
 - commits on another branch, commits that the changes do not hold, and a stash;
 - files that the repository ignores, such as `node_modules/` or a report written to an ignored folder;
 - files that the command wrote beside the working folder;
+- a change that Dalan does not hand out, because it holds something that looks like a password or token;
 - anything, when the folder can no longer be read with git.
 
 The job's result, or its progress when the job went back to the queue, says the same. After a job that did deliver its result, a folder that holds nothing but ignored files stays only until a later job leaves such files, so that they cannot fill the disk. The other kept folders stay until you delete them; they are under `worker-run/NAME/jobs` in Dalan's data folder.

@@ -23,7 +23,7 @@ import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
-import { anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
+import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
 export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet] -- COMMAND...';
@@ -451,7 +451,7 @@ export async function runWorker(options, deps = {}) {
         else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
       }
-      let files = [], have = null, unsent = false;
+      let files = [], have = null, unsent = false, withheld = false;
       if (running && input && changesCode(assignment)) {
         try {
           const made = await folderPatch(folder, start, yours);
@@ -462,7 +462,9 @@ export async function runWorker(options, deps = {}) {
             const missing = view.diff_unavailable ?? (view.diff_omissions_total ? view.diff_omissions.map(entry => `${entry.path} (${entry.reason})`).join(', ') : null);
             if (missing) throw fault('patch_does_not_apply', `Dalan does not keep all of it: ${missing}`);
           }
-          have = made.tree;
+          // Dalan keeps a change that its download refuses, so the sender does not have it.
+          withheld = made.withheld;
+          if (!withheld) have = made.tree;
         } catch (error) {
           if (error.fatal || stop.aborted && !error.refused || !(error.refused || error.blocked || error.code || error.stderr)) throw error;
           unsent = true;
@@ -482,20 +484,19 @@ export async function runWorker(options, deps = {}) {
       if (!cause && !files.length && !output) cause = undone('ended without saying anything', output, errors);
       let args = cause ?? { outcome: 'completed', summary: output.split('\n').filter(line => line.trim()).at(-1)?.slice(0, 500) ?? `${files.length} files changed`, result: output || `${files.length} files changed.` };
       // Ignored files of a job whose result is delivered stay only until a later such job (see `settle`).
-      const passing = !left.kept.length && !unsent && (!cause || files.length > 0) && !noChange;
-      if (anything(left) && !noChange) {
-        const note = passing
-          ? `Not sent, because the repository ignores them: ${left.ignored}. They are in ${folder} on the worker's computer until a later job leaves such files.`
-          : `Not sent, and kept in ${folder} on the worker's computer: ${some(left)}`;
-        args = { ...args, result: `${middleCut(args.result, RESULT_BYTES - Buffer.byteLength(note) - 200)}\n\n${note}` };
-      }
-      save({ sent: have, passing });
+      const passing = !withheld && !left.kept.length && !unsent && (!cause || files.length > 0) && !noChange;
+      const note = withheld ? `${NOT_HANDED_OUT} The work is still on the worker's computer.`
+        : !anything(left) || noChange ? null
+          : passing ? `Not sent, because the repository ignores them: ${left.ignored}. They are in ${folder} on the worker's computer until a later job leaves such files.`
+            : `Not sent, and kept in ${folder} on the worker's computer: ${some(left)}`;
+      if (note) args = { ...args, result: `${middleCut(args.result, RESULT_BYTES - Buffer.byteLength(note) - 200)}\n\n${note}` };
+      save({ sent: have, passing, withheld });
       let reply;
-      fate = { unconfirmed: true };
+      fate = { unconfirmed: true, withheld };
       try { reply = await finish(job, job.unread ? withUnreadNote(args) : args); }
       catch (error) {
         if (!error.refused) throw error;
-        fate = {};
+        fate = { withheld };
         const status = await jobStatus(job);
         if (status) { fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
         // Taking the same job again would run the command again for a result that may be refused again.
@@ -507,7 +508,7 @@ export async function runWorker(options, deps = {}) {
         return;
       }
       if (reply.cancelled) { fate = { cancelled: true }; over('cancelled', false); return; }
-      fate = { have, delivered: passing };
+      fate = { have, delivered: passing, withheld };
       // Dalan may hand the next job over with the answer.
       for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
       const test = parseTestSummary(output).test_count;
@@ -548,7 +549,7 @@ export async function runWorker(options, deps = {}) {
         // The answer to taking a job was lost. Asking again gives the same job, never a second one.
         try { granted.push(await answered('claim', left.claim)); } catch (error) { if (!error.refused) throw error; }
       }
-      await settle(left, sent ? { have: left.sent, delivered: left.passing, cancelled } : { cancelled });
+      await settle(left, { ...(sent ? { have: left.sent, delivered: left.passing } : {}), cancelled, withheld: left.withheld });
       forget();
     }
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);

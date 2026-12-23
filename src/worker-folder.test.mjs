@@ -337,6 +337,55 @@ test('a file that is not UTF-8 is guarded for secrets as any file, and a file le
   await stopRunner(run);
 });
 
+const WITHHELD = 'Dalan does not hand out this change, because it holds something that looks like a password or token.';
+const writeToken = (name, byte) => script(`printf 'caf${byte} %s=%s\\n' token "${SPELL}" > ${name}.ini; echo finished`);
+const toldSince = (run, from) => until(() => run.out().slice(from).includes(`${WITHHELD} The work is kept in `), childOutput(run.child), { timeoutMs: 60_000, label: 'the line about the kept folder' })
+  .catch(error => { throw new Error(`${error.message}\n${run.out()}${run.err()}`); });
+async function keptAndTold(w, id, before, name) {
+  const made = newFolders(w, before);
+  assert.equal(made.length, 1, `${made}`);
+  assert.ok(fs.existsSync(path.join(w.runnerFiles, 'jobs', made[0], 'work', `${name}.ini`)), name);
+  await assert.rejects(w.patch(id), /artifact_secret_content/);
+  const { result } = (await w.job(id)).report;
+  assert.ok(result.endsWith(`\n\n${WITHHELD} The work is still on the worker's computer.`), result);
+  assert.doesNotMatch(result, /a1B2a1B2|jobs\//);
+}
+
+test('a change that Dalan does not hand out stays with the worker, and both sides are told', async t => {
+  const w = await world(), run = runner(t, w);
+  for (const [name, byte] of [['utf8', 'e'], ['latin1', '\\351']]) {
+    const before = foldersOf(w), from = run.out().length;
+    const id = await w.send(t, writeToken(name, byte));
+    await toldSince(run, from);
+    await keptAndTold(w, id, before, name);
+  }
+  assert.doesNotMatch(run.out(), /a1B2a1B2/);
+  // A change without one is delivered, and its folder goes.
+  const before = foldersOf(w), from = run.out().length;
+  await w.send(t, 'edit');
+  await until(() => /done: 1 file changed/.test(run.out().slice(from)), childOutput(run.child), { timeoutMs: 60_000, label: 'the clean job' });
+  await stopRunner(run);
+  assert.deepEqual(newFolders(w, before), [], run.out());
+  assert.ok(!run.out().slice(from).includes(WITHHELD), run.out());
+});
+
+test('after a restart, a change that Dalan does not hand out still stays', async t => {
+  const w = await world(), before = foldersOf(w);
+  t.after(() => w.answers.clear());
+  w.answers.set('finish', { status: 503 });
+  const id = await w.send(t, writeToken('later', '\\351'));
+  const killed = runner(t, w);
+  await killed.says(/Dalan does not answer\. Trying again\./);
+  killed.child.kill('SIGKILL');
+  await killed.exited;
+  w.answers.clear();
+  const next = runner(t, w);
+  await next.says(/Waiting for jobs/);
+  await toldSince(next, 0);
+  await keptAndTold(w, id, before, 'later');
+  await stopRunner(next);
+});
+
 test('what the repository says about its files does not change what arrives', async t => {
   const w = await world(), run = runner(t, w);
   const id = await w.send(t, script(`echo '*.md diff=markdown' > .gitattributes; printf 'caf\\351\\n' >> README.md; cp README.md "$SEEN/readme"; echo finished`));
