@@ -430,9 +430,17 @@ export function guardedFiles(dir,start='',max=2000,scope=null,after='',heldRoot=
     } finally {if(first!==root)fs.closeSync(first);}
   } finally {if(heldRoot===null)fs.closeSync(root);}
 }
+// A worker that counts the lines of a hunk wrong gets the right header back, so its next try works.
+function hunkCountError(file,hunk,lines,index) {
+  let old=hunk[1]===undefined?1:Number(hunk[1]),added=hunk[2]===undefined?1:Number(hunk[2]);
+  for(let i=index;i<lines.length&&/^[-+ ]/.test(lines[i]);i++) {if(lines[i][0]!=='+')old++;if(lines[i][0]!=='-')added++;}
+  const right=hunk[0].replace(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/,(_,a,b)=>`@@ -${a},${old} +${b},${added} @@`);
+  return coded('patch_hunk_count',`${file}: the hunk ${hunk[0]} has more lines than its header says, and git would leave them out without a message, from ${JSON.stringify(lines[index].slice(0,80))} on. Nothing was applied. Send the patch again with the header ${right}`);
+}
 function patchPaths(patch) {
-  const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0;
-  for(const line of patch.split('\n')) {
+  const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0,counted=null;
+  const lines=patch.split('\n');
+  for(const [index,line] of lines.entries()) {
     // Inside a hunk, ---/+++ are body lines (a removed '-- comment', an added '++ x'), not headers:
     // count body lines from the @@ header and treat them as headers only once the hunk is exhausted.
     if(hunkOld>0||hunkNew>0) {
@@ -445,12 +453,14 @@ function patchPaths(patch) {
       if(current&&oldHeader!==newHeader) throw new Error('incomplete patch headers');
       const match=/^diff --git a\/(.+) b\/(.+)$/.exec(line);
       if(!match||match[1]!==match[2]||match[1].includes('"')||/[\x00-\x1f]/.test(match[1])) throw new Error('renames or quoted paths unsupported');
-      current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;hunkOld=0;hunkNew=0;
+      current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;hunkOld=0;hunkNew=0;counted=null;
       continue;
     }
     if(!current) {if(line.trim()) throw new Error('patch must start with diff --git');continue;}
     const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
-    if(hunk) {inHeader=false;hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
+    // git leaves out body lines beyond the counts of the header, and says nothing. A mail signature ('-- ') is no body line.
+    if(!hunk&&counted&&/^[-+ ]/.test(line)&&line.trim()&&!/^(?:-- ?$|--- |\+\+\+ )/.test(line)) throw hunkCountError(current,counted,lines,index);
+    if(hunk) {counted=hunk;inHeader=false;hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
     else if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
     if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&line!==`--- a/${current}`)throw new Error('patch header path mismatch');oldHeader=true;}
