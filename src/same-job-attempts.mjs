@@ -249,8 +249,13 @@ export function attemptsView(db,id) {
     ...(ledger.terminal?{closed:true}:{}),...(ledger.outcome?{outcome:ledger.outcome,verified_workers:ledger.verifiedWorkers}:{}),list};
 }
 
-// Jobs that were handed to this worker. The assignment keeps the relationship it was admitted under, so ending the worker's own
-// relationship must reach these too.
+// The assignment keeps the relationship it was admitted under: settlement and the frozen publication are sealed to it. After a
+// move, access, revocation and grants follow the relationship of the worker that has the job, recorded in the ledger by tryMove.
+// SQL for that relationship: l is the joined ledger row, admitted the column that holds the admitted relationship.
+export const governing=(l,admitted)=>`CASE WHEN json_type(${l}.body,'$.relationship') IS NULL THEN ${admitted} ELSE json_extract(${l}.body,'$.relationship') END`;
+const governingId=(db,a)=>{ const ledger=readRow(db,a.request_id)?.ledger; return ledger&&Object.hasOwn(ledger,'relationship')?ledger.relationship:a.relationship_id; };
+
+// Jobs that were handed to this worker, also when it had no relationship of its own at the move.
 export const movedTo=(db,worker)=>db.prepare(`SELECT a.request_id FROM same_job_attempt_ledgers l JOIN assignments a ON a.request_id=l.job
   WHERE a.target_worker=? AND a.status IN ('queued','claimed') AND json_array_length(l.body,'$.attempts')>1`).all(worker).map(r=>r.request_id);
 
@@ -265,9 +270,9 @@ function mayReceive(store,a,payload,from,to) {
       const reads=worker=>profileOf(store).workers.get(worker)?.workspaceAllowed===true;
       if((payload.execution_scope==='implementation'||reads(from))&&!reads(to)) return false;
     }
-    // The job keeps its admitted relationship; the new worker's own must be live and must allow exactly as much.
-    const next=store.relationshipForSubmission(to);
-    const was=a.relationship_id&&store.db.prepare('SELECT publish_grant,worker_push_grant FROM relationships WHERE relationship_id=?').get(a.relationship_id);
+    // The new worker's own relationship must be live and must allow exactly as much as the one that governs the job now.
+    const next=store.relationshipForSubmission(to), now=governingId(store.db,a);
+    const was=now&&store.db.prepare('SELECT publish_grant,worker_push_grant FROM relationships WHERE relationship_id=?').get(now);
     return (was?.publish_grant??null)===(next?.publish_grant??null)&&(was?.worker_push_grant??null)===(next?.worker_push_grant??null);
   } catch { return false; }
 }
@@ -315,6 +320,8 @@ export function tryMove(store,old,how,{said,partial,finish}={}) {
     moveAttemptInTransaction(db,{job:id,expectedRevision:held.revision,readFacts:()=>({now,consent:true,route,available:true,generation,
       observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
       retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:how,said,partial,unfenced}})});
+    const moved=readRow(db,id);
+    writeLedger(db,moved.revision,{...moved.ledger,revision:moved.revision+1,relationship:store.relationshipForSubmission(route.worker)?.relationship_id??null});
     openWorkerGate(store,id,route.worker);
     const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
       passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,old.worker);

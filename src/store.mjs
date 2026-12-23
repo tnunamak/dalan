@@ -2590,7 +2590,8 @@ export class Store {
   // The claims whose work is still the job's; null while every claim counts.
   currentAttemptClaims(id) { return sameJobAttempts.currentAttemptClaims(this.db,id); }
   requesterRelationshipEnded(id) {
-    return !!this.db.prepare(`SELECT 1 FROM assignments a JOIN relationships r USING(relationship_id)
+    return !!this.db.prepare(`SELECT 1 FROM assignments a LEFT JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+      JOIN relationships r ON r.relationship_id=${sameJobAttempts.governing('l','a.relationship_id')}
       WHERE a.request_id=? AND r.ended_at IS NOT NULL`).get(id);
   }
   owner(id, token, {deleted=false,w2Readback=false}={}) {
@@ -3078,7 +3079,8 @@ export class Store {
     if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>30)
       throw new Error('invalid_subagent_page');
     const rows=this.db.prepare(`SELECT j.seq,j.request_id FROM continuing_subagent_jobs j JOIN assignments a USING(request_id)
-      LEFT JOIN relationships r USING(relationship_id)
+      LEFT JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+      LEFT JOIN relationships r ON r.relationship_id=${sameJobAttempts.governing('l','a.relationship_id')}
       WHERE j.subagent_id=? AND j.seq>? AND r.ended_at IS NULL ORDER BY j.seq LIMIT ?`)
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
@@ -3636,7 +3638,8 @@ export class Store {
     return receipt;
   }
   mayAct(worker,id) {
-    const row=this.db.prepare(`SELECT a.target_worker FROM assignments a LEFT JOIN relationships r USING(relationship_id)
+    const row=this.db.prepare(`SELECT a.target_worker FROM assignments a LEFT JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+      LEFT JOIN relationships r ON r.relationship_id=${sameJobAttempts.governing('l','a.relationship_id')}
       LEFT JOIN worker_authority_fences f USING(request_id) WHERE a.request_id=? AND f.request_id IS NULL
         AND (r.ended_at IS NULL OR a.status IN ('finished','cancelled'))
       UNION ALL SELECT target_worker FROM messages WHERE message_id=?`).get(id,id);
@@ -5613,8 +5616,12 @@ export class Store {
   publicationAuthority(id) {
     const restriction=localAttachmentPublicationRestriction(this.db,id);
     if(restriction) return {publish_restriction:restriction};
-    const row=this.db.prepare('SELECT r.relationship_id,r.ended_at,r.publish_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
-    return row?{relationship_id:row.relationship_id,ended:row.ended_at!==null,publish_grant:row.publish_grant===null?null:JSON.parse(row.publish_grant)}:null;
+    // relationship_id is the admitted one, which the frozen publication names. Ended and grant are those of the worker that has
+    // the job; a worker with no relationship of its own has neither.
+    const row=this.db.prepare(`SELECT a.relationship_id,r.ended_at,r.publish_grant FROM assignments a
+      JOIN relationships was ON was.relationship_id=a.relationship_id LEFT JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+      LEFT JOIN relationships r ON r.relationship_id=${sameJobAttempts.governing('l','a.relationship_id')} WHERE a.request_id=?`).get(id);
+    return row?{relationship_id:row.relationship_id,ended:row.ended_at!=null,publish_grant:row.publish_grant==null?null:JSON.parse(row.publish_grant)}:null;
   }
   // W6.1 revocation: ending a requester relationship first ends it, in its own transaction, so revoking the requester never
   // depends on settling its work. Then each queued job is cancelled and each claimed job fenced, one transaction per job, all
@@ -5623,18 +5630,21 @@ export class Store {
   // protocol job that needs its keyed cancel) is left as it is and returned in `held` with the reason, for the owner to act
   // on; ending again retries them. Finished results are untouched and stay owner-readable.
   endRelationship(relationshipId) {
+    // A job that was handed to another worker is under that worker's relationship now, not the one it was admitted under.
+    const governed=`SELECT a.request_id FROM assignments a LEFT JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+      WHERE ${sameJobAttempts.governing('l','a.relationship_id')}=?`;
     const relationship=this.transaction(()=>{
       const row=this.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get(relationshipId);
       if(!row) throw new Error(refusalText('relationship_not_found'));
       if(row.ended_at===null) this.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(new Date(this.nowMs()).toISOString(),relationshipId);
       this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='requester_authority_revoked'
-        WHERE request_id IN (SELECT request_id FROM assignments WHERE relationship_id=?)
+        WHERE request_id IN (${governed})
           AND kind IN ('t3','blocker','wait','watch','break') AND state IN ('pending','failed','waiting','quiet')`).run(relationshipId);
       return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
     });
     const reason='requester_authority_revoked';
     let cancelled=0,fenced=0;const held=[];
-    const own=this.db.prepare("SELECT request_id FROM assignments WHERE relationship_id=? AND status IN ('queued','claimed') ORDER BY created_at,rowid").all(relationshipId);
+    const own=this.db.prepare(`${governed} AND a.status IN ('queued','claimed') ORDER BY a.created_at,a.rowid`).all(relationshipId);
     const handed=sameJobAttempts.movedTo(this.db,relationship.counterpart_ref).filter(id=>!own.some(row=>row.request_id===id));
     for(const {request_id} of [...own,...handed.map(request_id=>({request_id}))]) {
       try {
