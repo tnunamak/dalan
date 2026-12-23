@@ -80,7 +80,7 @@ import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorker
 import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
-import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderNames } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -159,6 +159,7 @@ import { createLoopbackProbe } from './loopback-probe.mjs';
 import { endWithParent, logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
+import { takeAppLine, appLineHello, writeAppLine } from './app-approval.mjs';
 import { checkPrivateBridgeDirectory, checkPrivateBridgeDb, readStartupCredential } from './private-startup-files.mjs';
 import { inspectManagedServiceStartup, repairInterruptedManagedOwnerPublish, bindManagedServiceOwner, managedServiceDataPath, readServiceOperatorKey, pinManagedServiceOwnerOnStart } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
@@ -187,6 +188,8 @@ import { workContinuity } from './work-recovery.mjs';
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
 process.umask(0o077);
+// First, before anything can start a child process: the line that an app left for approvals (docs/app-approval.md), or null.
+const appLine=takeAppLine();
 const home = os.homedir();
 // New admission only: refuse a consumer with no way to take the result in (src/consumer.mjs READER_REACHABILITY), for each
 // kind REACHABILITY_ENFORCED turns on (steward, session, subagent and T3). Steward state is stewardHealth(), the
@@ -279,11 +282,22 @@ if(managedInstall) {
   operatorKey=readStartupCredential(operatorFile,256,()=>randomBytes(32).toString('hex')+'\n').trim();
   if(!operatorKey)throw new Error('operator key is empty');
 }
+// The first message on the line says whether this Dalan can take approvals at all. A "no" ends the start.
+const lineRefusal=cannot=>{
+  writeAppLine(appLine,appLineHello(JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version,cannot));
+  if(!cannot) return false;
+  console.error(`dalan: startup: ${cannot.message}`); appLine.ref(); appLine.end(()=>appLine.destroy()); asOwner?.release(); process.exitCode=1;
+  return true;
+};
+// Said before the worker file is read: without built-in sign-in, a file from `init` does not load.
+if(appLine&&!builtinMode) { lineRefusal({code:'built_in_sign_in_required',message:'Approvals from an app need DALAN_AUTH_MODE=builtin.'}); return; }
 // The path secret and operator key are credentials this process holds: every sink masks them by value.
 registerSecret(secret);registerSecret(operatorKey);
 const externalOauth=builtinMode?null:authConfig();
 const workersFile=readEnv('DALAN_WORKERS_FILE')||path.join(configDir,'workers.json');
 const workers=loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true}),legacyProfile=workers.legacy===true;
+// Before any data is opened.
+if(appLine&&lineRefusal(legacyProfile?{code:'worker_file_required',message:'Approvals from an app need a home with a worker file: set it up with dalan init --worker NAME.'}:null)) return;
 const redeliveryLimits=loadRedeliveryLimits();
 const asConfig=builtinMode?loadAsConfig(configDir,{loopback,allowHttp:testHttpAllowed}):null;
 if(builtinMode) loadKeys(configDir);
@@ -770,16 +784,18 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttpAllowed,loopback,workerNames:()=>[...workers.workers.keys()],
-    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,
+    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,appLine,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
+// Workers made for lenders. A job that names no worker never goes to one, also in a run without the line.
+if(as) workers.lenders=lenderNames(configDir);
 // The old sign-in ends before a trial's Dalan listens (a saved route may already point here); a failure ends the start.
 if(trialWorker) endTrialSignIn('Trial sign-in of an earlier run ended.');
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
-const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.workers.keys()],publicUrl:as.publicUrl,log}):null;
+const signal=as?createSignal({dir:configDir,store,workerNames:()=>ownWorkers(workers),publicUrl:as.publicUrl,log}):null;
 // The owner-issued signal identifies pickup by polling. Only the current
 // authenticated work connection can supply the subject for claim capacity.
 if(signal)store.signalPollSubject=worker=>{
@@ -1231,11 +1247,16 @@ const scopedInputRegistration={
   class:'read',handler:{kind:'scoped_input_artifact'},
   inputSchema:schema({request_id:string,claim_id:string,offset:{type:'integer',minimum:0,maximum:SCOPED_SOURCE_MAX_BYTES},sha256:hashField},['request_id','claim_id']),
 };
-if(toolNames.has('list_tools')) {
+// The registry tools that each worker holds, at the start and for a worker made while running (app-approval.mjs).
+const registerWorkerTools=names=>{
+  if(!toolNames.has('list_tools')) return;
   const specs=[...registryWorkerDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
-  for(const name of [...toolRegistry.initializeWorkerTools([...specs,archiveReadRegistration],workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
+  for(const name of [...toolRegistry.initializeWorkerTools([...specs,archiveReadRegistration],names),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
     log({kind:'worker_tool_registration_conflict',tool:name});
-}
+};
+// Takes back from one worker name every tool but those that registerWorkerTools gives to each worker.
+const takeBackGivenTools=name=>toolRegistry.takeBack(name,[...registryWorkerDefinitions,refusalRegistration,archiveReadRegistration].map(tool=>tool.name));
+registerWorkerTools(workers.workers.keys());
 function assignmentRegistryRefusal(error) {
   if(isCrash(error)) return error;
   return new RegistryError('assignment_refused',publicErrorText(error,'worker assignment'));
@@ -1841,6 +1862,10 @@ const nap=(ms,signal)=>new Promise(resolve=>{
   const timer=setTimeout(done,ms);
   signal?.addEventListener('abort',done,{once:true});
 });
+// A lender's request (a connection made by a click in an app, app-approval.mjs) can wait: for its body, which arrives as
+// slowly as its sender likes, for work, or for a program that it started. The app can end the approval meanwhile. Every
+// other connection is handled as it always was.
+const lenderStands=principal=>!principal.lender||as.stillStands(principal);
 // One handoff per finished claim at a time: a retried finish that arrives while the first is still waiting or
 // claiming queues behind it, then finds the first one's grant instead of taking a second job.
 const handoffsInFlight=new Map();
@@ -2009,7 +2034,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal)).free_lanes,
       store.ordinaryUnstartedClaimRoom(subject,worker)??Infinity);
     for(;;) {
-      if(signal?.aborted||store.paused()||verifiedExchange&&!store.w1Exchanges.mayGrant(store.w1Exchanges.get(exchange.finish_key))||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
+      if(signal?.aborted||store.paused()||!lenderStands(principal)||verifiedExchange&&!store.w1Exchanges.mayGrant(store.w1Exchanges.get(exchange.finish_key))||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
       const free_lanes=freshRoom();
       if(free_lanes<=0) return jobs.length?{jobs}:{};
       if(store.hasQueuedFor([worker])||store.idleClaims(worker).length>0) {
@@ -2024,7 +2049,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
             const prior=replay(stuck);
             return {jobs,...(prior?{replays:[prior]}:{})};
           }
-          if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))||!store.routeReservationAllows(widthTicket,jobs.length,worker,subject,connectionId)) return jobs.length?{jobs}:{};
+          if(signal?.aborted||!lenderStands(principal)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))||!store.routeReservationAllows(widthTicket,jobs.length,worker,subject,connectionId)) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot,jobs.length);
           if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
@@ -2669,7 +2694,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(a.readiness!==undefined&&executorReadiness) store.recordExecutorReadiness(worker,connectionId,a.readiness);
       const waited_ms=await waitForPending(principal,a,signal);
       // A revoke or a replacement can land while this call waits: nothing queued since may reach the ended sign-in.
-      if(principal.builtin&&!as.store.connectionIsLive(principal.connection_id)) { principal.ended=true; throw new Error('connection inactive'); }
+      if(principal.builtin&&!as.store.connectionIsLive(principal.connection_id)||!lenderStands(principal)) { principal.ended=true; throw new Error('connection inactive'); }
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const departed=!!signal?.aborted;
@@ -3117,7 +3142,7 @@ function releaseTargets(){
 async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
   const p=message.params??{};
   switch(message.method) {
-    case 'server/discover': return sdkDiscovery({identity:serverInfo,capabilities:{tools:oauth&&!principal.local&&principal.scopes.has('dalan.read')?{listChanged:true}:{},events:{}},params:p});
+    case 'server/discover': return sdkDiscovery({identity:serverInfo,capabilities:{tools:oauth&&!principal.local&&!principal.lender&&principal.scopes.has('dalan.read')?{listChanged:true}:{},events:{}},params:p});
     case 'initialize': return {protocolVersion:['2025-11-25','2025-06-18','2025-03-26','2024-11-05'].includes(p.protocolVersion)?p.protocolVersion:'2025-11-25',capabilities:{tools:{},events:{}},serverInfo};
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
@@ -3193,7 +3218,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
       }
     }
     case 'events/list': return {events:[event]};
-    case 'events/subscribe': if(sealing()) throw new Error(restartQuiesceText); if(oauth)needScope(principal,'dalan.read');return trackRestartEffect(()=>subscribe(p,principal));
+    // A lender's pass opens its jobs and nothing else: no address of its choosing that Dalan would then call (docs/app-approval.md).
+    case 'events/subscribe': if(principal.lender) throw Object.assign(new Error('Events are not available to this sign-in.'),{code:-32601}); if(sealing()) throw new Error(restartQuiesceText); if(oauth)needScope(principal,'dalan.read');return trackRestartEffect(()=>subscribe(p,principal));
     case 'events/unsubscribe': { if(sealing()) throw new Error(restartQuiesceText); if(oauth)needScope(principal,'dalan.read');if(!validEventParams(p)) throw new Error('invalid subscription'); store.unsubscribe(subId(p.delivery.url,principal.subject,principal.worker)); return {}; }
     default: throw Object.assign(new Error('method not found'),{code:-32601});
   }
@@ -3281,6 +3307,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
     const bytes=await readBodyBytes(req,outcome.state);
+    // The check above can be old by now for a lender, so it is made again before anything is read or done.
+    if(principal.lender) { try { await as.verifyBearer(req.headers.authorization,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return; } }
     // MCP 2025-11-25 Session Management: a client ends its session with DELETE. Only a session this bridge issued to this
     // principal can end; claims granted on it keep their state. Without the header DELETE stays unsupported, as before.
     if(req.method==='DELETE'&&ISSUE_TRANSPORT_SESSIONS&&req.headers['mcp-session-id']) {
@@ -3320,7 +3348,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     outcome.state.phase='dispatch';
     if(rpc.method==='subscriptions/listen'){
       if(sealing())return json(res,503,quiesceProblem());
-      if(!oauth||principal.local||!principal.scopes.has('dalan.read'))return json(res,403,rpcError(rpc.id,-32602,'Listener authority unavailable'));
+      if(!oauth||principal.local||principal.lender||!principal.scopes.has('dalan.read'))return json(res,403,rpcError(rpc.id,-32602,'Listener authority unavailable'));
       if(!isWorkerListen(rpc,req.headers))return json(res,400,rpcError(rpc.id,-32022,'Unsupported listener protocol version'));
       const listenerGone=new AbortController();
       res.once('close',()=>listenerGone.abort());
@@ -3354,6 +3382,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Before every claim: only the named jobs' rows (primary-key reads). The lane/queue scan runs only after a -32603.
     const claimBefore=tracksClaim?snapshotClaimQueue({store,principal,args:claimArgs}):null;
     const claimTraceFrame=(message,error)=>claimInternalErrorFrame(message.id,recordClaimInternalError({log,principal,args:claimArgs,before:claimBefore,after:snapshotClaimQueue({store,principal,args:claimArgs,room:()=>batchRoom(principal)}),error,transport:'http'}));
+    // Whatever a lender's call waited for, nothing that it found goes out once its approval has ended. Checked where the call's
+    // reply is made, so that it holds for a streamed reply too.
+    const unlessEnded=frame=>{
+      if(lenderStands(principal)) return frame;
+      principal.ended=true;
+      return rpcError(frame.id,-32602,'connection inactive');
+    };
     const exchange=await sdkHttpExchange({rpc,headers:req.headers,session:transportSession,stream,signal:clientGone.signal,
       onFrame:frame=>{terminal=frame;},
       internalErrorFrame:tracksClaim?claimTraceFrame:undefined,
@@ -3370,8 +3405,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
           const result=await grantTransportSession.run(transportSession,()=>grantCredential.run(principal.builtin?null:pollGeneration(principal),()=>dispatch(message,principal,requestSignal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}))));
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
-          return frame;
-        } catch(error) { if(tracksClaim&&error.code===-32603){try{return claimTraceFrame(message,error);}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
+          return unlessEnded(frame);
+        } catch(error) { if(tracksClaim&&error.code===-32603){try{return unlessEnded(claimTraceFrame(message,error));}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return unlessEnded({...frame,error:redactOutput(frame.error)}); }
       }});
     if(as&&principal.builtin===true)res.once('finish',()=>{
       if(res.statusCode>=200&&res.statusCode<300&&!sealing()&&!clientGone.signal.aborted)
@@ -3677,7 +3712,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // Implementation work that names no worker goes only to workers the owner marked auto_implementation.
       const autoImplementation=quietOffer&&payload.execution_scope==='implementation';
       const autoAllowed=quietOffer&&(payload.execution_scope==='read-only'&&jobExecution==='none'||autoImplementation);
-      const autoCandidates=()=>[...workers.workers.keys()].filter(w=>!autoImplementation||workers.workers.get(w)?.autoImplementation===true);
+      const autoCandidates=()=>ownWorkers(workers).filter(w=>!autoImplementation||workers.workers.get(w)?.autoImplementation===true);
       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
       const priority=body.background===true?'background':'normal';
       const refusals=new Map();
@@ -3722,7 +3757,7 @@ const adminServer=http.createServer(async(req,res)=>{
             ? releaseTargets().filter(x=>x.worker===name&&canonicalScopes(as.store.activeConnection(name)?.scopes?.split(/\s+/)??[]).has('dalan.work'))
             : store.activeSubscriptions().filter(x=>x.worker===name).map(x=>({subject:x.principal}));
           // A no-OAuth single local worker needs no remote OAuth registration.
-          if(!principals.length&&!oauth&&workers.workers.size===1)principals.push({subject:'local-principal'});
+          if(!principals.length&&!oauth&&ownWorkers(workers).length===1)principals.push({subject:'local-principal'});
           if(!principals.length) {
             refusals.set(name,'No active worker connection is available.');
             unavailableCandidate=true;
@@ -3766,7 +3801,7 @@ const adminServer=http.createServer(async(req,res)=>{
         return scopeSnapshot({payload,worker,delivery:body.delivery??'none',disclosure,execution:jobExecution,exceeds,relationship,admission});
       };
       if(requesterScope) {
-        const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
+        const scopeWorker=body.worker??(ownWorkers(workers).length===1?ownWorkers(workers)[0]:null);
         const exceeds=[];
         const repo=payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo;
         if(repo!==undefined&&!workers.legacy&&scopeWorker!==null&&workers.workers.has(scopeWorker)&&payload.inputs.length===1&&!repoPolicyFor(payload).allowsRepo(scopeWorker,repo)
@@ -3794,7 +3829,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A follow-up, correction or replacement keeps the rule that the sender names it.
       const unnamed=!continuingSelection&&redeliveryLimits.carryJobs&&body.worker===undefined&&body.relationship_id===undefined&&
         body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
-        !Object.hasOwn(payload,'protocol')&&!workers.legacy&&workers.workers.size>1;
+        !Object.hasOwn(payload,'protocol')&&!workers.legacy&&ownWorkers(workers).length>1;
       const pickWorker=()=>{
         const names=choosableWorkers(workers,payload.execution_scope);
         const who={consumer:consumer??null,scope:payload.execution_scope};
@@ -4423,7 +4458,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),...(workerSettingNotices.length?{worker_setting_notices:workerSettingNotices}:{}),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),...(workerSettingNotices.length?{worker_setting_notices:workerSettingNotices}:{}),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -5372,7 +5407,13 @@ setInterval(()=>{
   } catch(error) { log({kind:'claim_offer_alert_error',error_class:'attention_unconfirmed'}); }
 },60000).unref();
 }
-const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };
+const serveApprovals=()=>as.app.serve({log,
+  workers:{file:workersFile,profile:workers,db:store.db,addWorker,
+    readEntry:(file,name)=>JSON.parse(fs.readFileSync(file,'utf8')).workers[name],
+    loadEntry:(file,name)=>loadWorkers(file,{builtin:true,auditGrants:true}).workers.get(name),
+    activeConnection:name=>as.store.activeConnection(name),
+    startRelationship:startWorkerRelationshipAfterApproval,registerTools:name=>registerWorkerTools([name]),takeBackTools:takeBackGivenTools}});
+const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else { startBackground(); if(appLine) void publicListening.then(serveApprovals); } };
 startWhenWindowCloses();
 void recoveryPoint.attempt();
 

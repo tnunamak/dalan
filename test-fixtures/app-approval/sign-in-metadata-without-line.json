@@ -1,0 +1,22 @@
+{
+  "authorization_server": {
+    "status": 200,
+    "type": "application/json; charset=utf-8",
+    "body": "{\"authorization_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/auth\",\"claims_parameter_supported\":false,\"claims_supported\":[\"sub\",\"sid\",\"auth_time\",\"iss\"],\"code_challenge_methods_supported\":[\"S256\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"issuer\":\"http://127.0.0.1:{port}/{secret}/oauth\",\"jwks_uri\":\"http://127.0.0.1:{port}/{secret}/oauth/jwks\",\"registration_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/reg\",\"authorization_response_iss_parameter_supported\":true,\"response_modes_supported\":[\"query\"],\"response_types_supported\":[\"code\"],\"scopes_supported\":[\"dalan.read\",\"dalan.work\",\"dot-bridge.read\",\"dot-bridge.work\",\"openid\"],\"subject_types_supported\":[\"public\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"token_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/token\",\"id_token_signing_alg_values_supported\":[\"ES256\"],\"request_uri_parameter_supported\":false,\"revocation_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/token/revocation\",\"claim_types_supported\":[\"normal\"]}"
+  },
+  "openid": {
+    "status": 200,
+    "type": "application/json; charset=utf-8",
+    "body": "{\"authorization_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/auth\",\"claims_parameter_supported\":false,\"claims_supported\":[\"sub\",\"sid\",\"auth_time\",\"iss\"],\"code_challenge_methods_supported\":[\"S256\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"issuer\":\"http://127.0.0.1:{port}/{secret}/oauth\",\"jwks_uri\":\"http://127.0.0.1:{port}/{secret}/oauth/jwks\",\"registration_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/reg\",\"authorization_response_iss_parameter_supported\":true,\"response_modes_supported\":[\"query\"],\"response_types_supported\":[\"code\"],\"scopes_supported\":[\"dalan.read\",\"dalan.work\",\"dot-bridge.read\",\"dot-bridge.work\",\"openid\"],\"subject_types_supported\":[\"public\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"token_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/token\",\"id_token_signing_alg_values_supported\":[\"ES256\"],\"request_uri_parameter_supported\":false,\"revocation_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/token/revocation\",\"claim_types_supported\":[\"normal\"]}"
+  },
+  "issuer_openid": {
+    "status": 200,
+    "type": "application/json; charset=utf-8",
+    "body": "{\"authorization_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/auth\",\"claims_parameter_supported\":false,\"claims_supported\":[\"sub\",\"sid\",\"auth_time\",\"iss\"],\"code_challenge_methods_supported\":[\"S256\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"issuer\":\"http://127.0.0.1:{port}/{secret}/oauth\",\"jwks_uri\":\"http://127.0.0.1:{port}/{secret}/oauth/jwks\",\"registration_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/reg\",\"authorization_response_iss_parameter_supported\":true,\"response_modes_supported\":[\"query\"],\"response_types_supported\":[\"code\"],\"scopes_supported\":[\"dalan.read\",\"dalan.work\",\"dot-bridge.read\",\"dot-bridge.work\",\"openid\"],\"subject_types_supported\":[\"public\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"token_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/token\",\"id_token_signing_alg_values_supported\":[\"ES256\"],\"request_uri_parameter_supported\":false,\"revocation_endpoint\":\"http://127.0.0.1:{port}/{secret}/oauth/token/revocation\",\"claim_types_supported\":[\"normal\"]}"
+  },
+  "protected_resource": {
+    "status": 200,
+    "type": "application/json",
+    "body": "{\"resource\":\"http://127.0.0.1:{port}/{secret}/mcp\",\"authorization_servers\":[\"http://127.0.0.1:{port}/{secret}/oauth\"],\"scopes_supported\":[\"dalan.read\",\"dalan.work\"],\"bearer_methods_supported\":[\"header\"]}"
+  }
+}

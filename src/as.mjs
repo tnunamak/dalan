@@ -12,6 +12,7 @@ import { approvalFacts, approvalRecord, approvalWho, describeClient } from './cl
 import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import { pairingPlanDigest } from './service-plan-binding.mjs';
 import { refusalText } from './requester-advice.mjs';
+import { appApprovals, PASS_SECONDS, STATEMENT_MAX_SECONDS } from './app-approval.mjs';
 
 // The built-in authorization server. The protocol (registration, PKCE, codes, tokens, rotation, revocation) is the maintained
 // oidc-provider library. This file holds only configuration, the owner-approval policy around it, and the lookup that turns a
@@ -55,7 +56,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }), appLine = null }, owner) {
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
@@ -81,6 +82,11 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   const keys = loadKeys(dir); // missing, damaged or non-working keys stop the start
   const files = asFiles(dir);
   const store = new AsStore(files.db, { now, limits: config.limits, managedOwner, assertClock });
+  // Only a Dalan that was started with a line to an app has lenders (app-approval.mjs, docs/app-approval.md). Without it
+  // nothing below changes: no other grant type, client method or record.
+  const approvals = appLine ? appApprovals(store, appLine) : null;
+  const app = approvals?.view ?? null; // reads only
+  if (app) store.appClient = app.client;
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
   const issuer = builtinIssuer(publicUrl,resourceUrl);
@@ -96,6 +102,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   const registeredRedirectAllowed = (client, redirect) => matchRegisteredRedirect(client?.redirectUris, redirect);
 
   const policy = (ctx, metadata) => {
+    // A registration is never a lender: lenders come from the app's line alone.
+    if (app && (metadata.token_endpoint_auth_method ?? 'none') !== 'none') throw new errors.InvalidClientMetadata('token_endpoint_auth_method must be none');
     if (Buffer.byteLength(JSON.stringify(metadata)) > 4096 || (metadata.client_name?.length ?? 0) > 128 || (metadata.redirect_uris?.length ?? 0) > 8 || metadata.redirect_uris?.some(uri => uri.length > 512)) throw new errors.InvalidClientMetadata('client metadata exceeds the size limit');
     if (!metadata.redirect_uris?.length) throw new errors.InvalidClientMetadata('redirect_uris is required');
     for (const uri of metadata.redirect_uris) {
@@ -179,7 +187,8 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       revocation: { enabled: true },
       resourceIndicators: {
         enabled: true,
-        defaultResource: async () => undefined,
+        // A lender names no address: it must not depend on the port.
+        defaultResource: async (ctx, client) => app?.byClient(client?.clientId) ? resource : undefined,
         useGrantedResource: async () => true,
         getResourceServerInfo: async (ctx, indicator) => {
           if (indicator !== resource) throw new errors.InvalidTarget();
@@ -190,6 +199,23 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       },
     },
   };
+
+  if (app) {
+    // The lender proves its key: OAuth client credentials with private_key_jwt (RFC 7523). The library checks the signature, the
+    // end time, the audience and one use.
+    configuration.features.clientCredentials = { enabled: true };
+    configuration.clientAuthMethods = ['none', 'private_key_jwt'];
+    configuration.enabledJWA.clientAuthSigningAlgValues = ['Ed25519', 'EdDSA'];
+    configuration.ttl.ClientCredentials = PASS_SECONDS;
+    // Runs after the library's own checks, so it can only refuse.
+    configuration.assertJwtClientAuthClaimsAndHeader = async (ctx, claims) => {
+      if (claims.aud !== app.audience) throw new errors.InvalidClientAuth('audience (aud) must be exactly the value of this installation');
+      if (claims.exp - Math.floor(Date.now() / 1000) > STATEMENT_MAX_SECONDS) throw new errors.InvalidClientAuth('the statement ends too far ahead');
+      if (!app.open) throw new errors.InvalidClientAuth('no list of standing approvals yet');
+      // What a pass may do and where comes from the approval. A request that names either is refused, not quietly narrowed.
+      if (ctx.oidc.body.scope !== undefined || ctx.oidc.body.resource !== undefined) throw new errors.InvalidRequest('a lender sends no scope and no resource');
+    };
+  }
 
   // Serialize refresh exchanges so a duplicate cannot enter the provider before its receipt is committed.
   let refreshTail = Promise.resolve();
@@ -258,6 +284,30 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   }
   const provider = new BridgeProvider(issuer, configuration);
   provider.proxy = true; // Protocol and host come from the headers that this file writes, never from the client's
+  if (app) {
+    // oidc-provider 9.13.0 accepts as `aud` only its issuer and its token address (lib/helpers/oidc_context.js:133, used only by
+    // lib/shared/jwt_client_auth.js:12), and both hold the port. A lender's statement is for this installation instead. This
+    // method is not a documented setting: scripts/app-approval-sign-in-test.mjs fails if an upgrade drops it, and the check above
+    // refuses every other value, so a dropped method lets nobody in.
+    const context = provider.OIDCContext.prototype, own = context.clientJwtAuthExpectedAudience;
+    context.clientJwtAuthExpectedAudience = function () { return app.byClient(this.client?.clientId) ? new Set([app.audience]) : own.call(this); };
+  }
+  // The two refusals that a lender can act on get a fixed word. Only for a statement that names a standing approval.
+  const explainToLender = ctx => {
+    let claims;
+    try { claims = JSON.parse(Buffer.from(ctx.oidc.body.client_assertion.split('.')[1], 'base64url').toString('utf8')); } catch { return; }
+    if (!app.stands(app.byClient(claims?.sub))) return;
+    if (!app.open) {
+      ctx.status = 503;
+      ctx.body = { error: 'temporarily_unavailable', error_description: 'Dalan has no list of the standing approvals yet. Try again in a few seconds.', dalan_error: 'list_not_sent' };
+      return;
+    }
+    if (typeof claims.exp !== 'number') return; // the lender wrote it: it may be anything, and only a number is a time
+    const ends = Math.floor(claims.exp - Date.now() / 1000);
+    if (ctx.status !== 401 || !Number.isFinite(ends) || (ends > 0 && ends <= STATEMENT_MAX_SECONDS)) return;
+    ctx.body = { error: 'invalid_client', dalan_error: 'clock_off', statement_ends_in_seconds: ends,
+      error_description: `The clocks of the two computers differ too much: by this computer's clock the statement ${ends > 0 ? `ends in ${ends} seconds` : `ended ${-ends} seconds ago`}, and it must end within the next ${STATEMENT_MAX_SECONDS} seconds.` };
+  };
   provider.use(async (ctx, next) => {
     // The router ignores case and a trailing slash, so compare the normalised path. The store refuses to persist an interaction
     // outside an open window as well (as-store.mjs), so no spelling of the route can create one.
@@ -279,6 +329,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     }
     if (route === '/token' && ctx.method === 'POST') {
       await next();
+      if (app && ctx.status !== 200) explainToLender(ctx);
       // Names and shapes only, never a value of a secret: what a client sent and what it was given back.
       // Names come from fixed lists: a caller chooses the text of grant_type and the names of its parameters, so neither is logged as sent.
       const sent = ctx.oidc?.body ?? {}, given = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
@@ -611,7 +662,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     list() {
       const window = store.window();
       return { window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, callbacks: patterns.map(p => p.pattern),
-        connections: store.connections().map(c => ({ connection_id: c.connection_id, worker: c.worker, client_id: c.client_id, redirect_uri: c.redirect_uri, redirect_origin: validateRedirectUri(c.redirect_uri).origin ?? null, scopes: c.scopes.split(' '), created_at: new Date(c.created_at).toISOString(), revoked_at: c.revoked_at === null ? null : new Date(c.revoked_at).toISOString(), revoked_reason: c.revoked_reason, signed_in: c.revoked_at === null && store.signedIn(c.grant_id) })) };
+        connections: store.connections().map(c => ({ connection_id: c.connection_id, worker: c.worker, client_id: c.client_id, redirect_uri: c.redirect_uri, redirect_origin: validateRedirectUri(c.redirect_uri).origin ?? null, scopes: c.scopes.split(' '), created_at: new Date(c.created_at).toISOString(), revoked_at: c.revoked_at === null ? null : new Date(c.revoked_at).toISOString(), revoked_reason: c.revoked_reason, signed_in: c.revoked_at === null && store.signedIn(c) })) };
     },
     revoke({ worker, expectedClientId }) {
       if (!known(worker)) throw new Error('unknown worker');
@@ -645,24 +696,42 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       const value = header.slice(7);
       reason = 'invalid_token';
       if (!/^[A-Za-z0-9_-]{20,128}$/.test(value)) throw new Error('invalid bearer token');
-      const token = await provider.AccessToken.find(value);
-      if (!token || token.kind !== 'AccessToken' || token.accountId !== ACCOUNT || token.aud !== resource || !token.grantId || token.isExpired) throw new Error('invalid bearer token');
+      let token = await provider.AccessToken.find(value);
+      // A lender's pass is a client-credentials token: it names no account and no grant. Both come from the approval.
+      const lender = !token && !!app;
+      if (lender) token = await provider.ClientCredentials.find(value);
+      if (!token || token.kind !== (lender ? 'ClientCredentials' : 'AccessToken') || token.aud !== resource || token.isExpired) throw new Error('invalid bearer token');
+      if (!lender && (token.accountId !== ACCOUNT || !token.grantId)) throw new Error('invalid bearer token');
       reason = 'connection_inactive';
-      const connection = store.connectionByGrant(token.grantId);
+      const approval = lender ? app.byClient(token.clientId) : null;
+      if (lender && !(app.open && app.stands(approval))) throw new Error('approval not standing');
+      const grantId = lender ? approval.grant_id : token.grantId;
+      const connection = store.connectionByGrant(grantId);
       if (!connection || connection.revoked_at !== null || connection.client_id !== token.clientId || connection.resource !== resource) throw new Error('connection inactive');
-      const grant = await provider.Grant.find(token.grantId);
+      if (lender && (connection.connection_id !== approval.connection_id || connection.worker !== approval.worker)) throw new Error('connection inactive');
+      const grant = await provider.Grant.find(grantId);
       if (!grant || grant.accountId !== ACCOUNT || grant.clientId !== token.clientId) throw new Error('grant inactive');
       reason = 'invalid_scope';
       const granted = canonicalScopes(connection.scopes.split(' '));
-      const scopes = canonicalScopes(String(token.scope ?? '').split(' '));
+      // What a pass may do comes from the approval, never from what the lender asked for.
+      const scopes = lender ? granted : canonicalScopes(String(token.scope ?? '').split(' '));
       if (!scopes.size || [...scopes].some(s => !granted.has(s))) throw new Error('invalid bearer scope');
       trace.auth_outcome = 'success'; trace.auth_reason = 'verified';
-      return { subject: ACCOUNT, scopes, issuer, client_id: token.clientId, connection_id: connection.connection_id, builtin: true, connection: { worker: connection.worker } };
+      return { subject: ACCOUNT, scopes, issuer, client_id: token.clientId, connection_id: connection.connection_id, builtin: true, connection: { worker: connection.worker }, ...(lender ? { lender: true } : {}) };
     } catch (error) {
       trace.auth_outcome = 'failure'; trace.auth_reason = reason;
       throw error;
     } finally { trace.auth_duration_ms = Math.max(0, Math.round(performance.now() - start)); }
   }
 
-  return { provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, hostOk, handle, ops, verifyBearer, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
+  // False once the app or `dalan connect revoke` has ended the sign-in that verifyBearer accepted: for a request that has
+  // waited since. It does not ask whether the token has run out meanwhile; verifyBearer does.
+  const stillStands = principal => store.connectionIsLive(principal.connection_id) &&
+    (!principal.lender || !!(app?.open && app.stands(app.byClient(principal.client_id))));
+
+  const served = approvals && Object.freeze({
+    view: app,
+    serve: deps => approvals.serve({ ...deps, signIn: { provider, account: ACCOUNT, resource, issuerPath: PREFIX, assertClock } }),
+  });
+  return { app: served, provider, store, issuer, resource, publicUrl, config: { ...config, issuer }, hostOk, handle, ops, verifyBearer, stillStands, close() { clearInterval(purgeTimer); store.close(); owner.release(); } };
 }

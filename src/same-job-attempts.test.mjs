@@ -1770,6 +1770,41 @@ test('every refusal that keeps the job says that nobody else gets it and to ask 
   assert.match(f.job('job_says_named').dalan_notice??'',/lark did not do this job.*Show your user this reason\./);
 });
 
+// A computer approved from an app is a lender: `lenders` of the workers, as app-approval.mjs keeps it.
+test('a job never passes to a computer approved from an app',t=>{
+  const f=bridge(t,{names:['lark','heron','kite']});
+  // kite is in this job's routes: its name became a lender's after the job was sent.
+  f.submit('job_round',{to:'lark'});
+  f.store.workers.lenders=new Set(['kite']);
+  f.claim('lark','job_round'); f.quiet();
+  assert.equal(f.job('job_round').target_worker,'heron');
+  f.claim('heron','job_round'); f.quiet();
+  assert.equal(f.job('job_round').target_worker,'heron');
+  assert.match(f.told('job_round').at(-1),/heron went quiet on this job.* It waits for heron\./);
+  // A job sent from now on has no route to one, also where nobody else is left.
+  f.store.workers.lenders=new Set(['heron','kite']);
+  f.submit('job_alone',{to:'lark'});
+  assert.equal(f.ledger('job_alone'),undefined);
+});
+
+test('a job sent to a computer approved from an app stays with it, also after the approval ends',t=>{
+  const f=bridge(t,{names:['lark','heron','kite']});
+  f.store.workers.lenders=new Set(['heron','kite']);
+  f.submit('job_named',{to:'kite',named:true,minutes:20});
+  // No path of Dalan sends a lender a job that names none; such a job stays too.
+  f.submit('job_round',{to:'heron'});
+  f.claim('kite','job_named'); f.claim('heron','job_round');
+  // What an end of the approval does in the store: the connection is no longer live, and its listeners go.
+  f.store.connectionIsLive=id=>id!==conn.kite&&Object.values(conn).includes(id);
+  f.store.retireConnectionSubscriptions(conn.kite,'connection revoked');
+  f.quiet(3_700_000);
+  for(const [id,worker] of [['job_named','kite'],['job_round','heron']]) {
+    assert.equal(f.job(id).target_worker,worker);
+    assert.equal(f.job(id).attempts?.list.length??1,1);
+    assert.match(f.told(id).join('\n'),new RegExp(`It waits for ${worker}\\.`));
+  }
+});
+
 test('a first worker that is gone, or that says nothing of what it can reach, never passes a job to one that may do more',t=>{
   for(const [id,lark] of [['job_gone_first',null],['job_silent_first',{unmediated_effects:undefined}]]) {
     const f=bridge(t,{worker:{heron:{unmediated_effects:true},...(lark?{lark}:{})}});

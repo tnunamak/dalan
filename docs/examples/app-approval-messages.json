@@ -1,0 +1,446 @@
+{
+ "about": "Example messages of the app line (docs/app-approval.md). Every key and ID here is made up and is not for use. The keys spell MADE-UP-EXAMPLE-KEY-NOT-REAL.",
+ "version": 1,
+ "setup": "Send the steps in order to a Dalan that has just started and has one worker named \"local\". \"<any>\" in an answer stands for a value that differs on each installation.",
+ "from_dalan_first": [
+  {
+   "name": "hello: good",
+   "message": {
+    "type": "hello",
+    "version": 1,
+    "dalan": "<any>",
+    "can_approve": true
+   }
+  },
+  {
+   "name": "hello: this Dalan cannot do it",
+   "message": {
+    "type": "hello",
+    "version": 1,
+    "dalan": "<any>",
+    "can_approve": false,
+    "error": "built_in_sign_in_required",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "ready",
+   "message": {
+    "type": "ready",
+    "version": 1
+   }
+  }
+ ],
+ "steps": [
+  {
+   "name": "approve before the list is refused",
+   "send": {
+    "id": "m1",
+    "type": "approve",
+    "click": "example-click-000000000001",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDE",
+    "worker": "lender-a1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m1",
+    "ok": false,
+    "error": "list_not_sent",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "standing: a list that is not a list",
+   "send": {
+    "id": "m2",
+    "type": "standing",
+    "clicks": "none"
+   },
+   "answer": {
+    "id": "m2",
+    "ok": false,
+    "error": "bad_message",
+    "message": "<any>",
+    "lenders_refused": true
+   }
+  },
+  {
+   "name": "standing: the good list after a start",
+   "send": {
+    "id": "m3",
+    "type": "standing",
+    "clicks": []
+   },
+   "answer": {
+    "id": "m3",
+    "ok": true,
+    "standing": [],
+    "ended": [],
+    "unknown": []
+   }
+  },
+  {
+   "name": "approve: good",
+   "send": {
+    "id": "m4",
+    "type": "approve",
+    "click": "example-click-000000000001",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDE",
+    "worker": "lender-a1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m4",
+    "ok": true,
+    "click": "example-click-000000000001",
+    "worker": "lender-a1",
+    "circle": "circle-1",
+    "client_id": "<any>",
+    "audience": "<any>",
+    "token_path": "<any>",
+    "work_path": "<any>",
+    "alg": "EdDSA",
+    "statement_seconds": 300,
+    "statement_max_seconds": 900,
+    "pass_seconds": 600
+   }
+  },
+  {
+   "name": "approve: the same click again gives the same answer",
+   "send": {
+    "id": "m5",
+    "type": "approve",
+    "click": "example-click-000000000001",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDE",
+    "worker": "lender-a1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m5",
+    "ok": true,
+    "click": "example-click-000000000001",
+    "worker": "lender-a1",
+    "circle": "circle-1",
+    "client_id": "<any>",
+    "audience": "<any>",
+    "token_path": "<any>",
+    "work_path": "<any>",
+    "alg": "EdDSA",
+    "statement_seconds": 300,
+    "statement_max_seconds": 900,
+    "pass_seconds": 600
+   }
+  },
+  {
+   "name": "approve: the same click with another key",
+   "send": {
+    "id": "m6",
+    "type": "approve",
+    "click": "example-click-000000000001",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDI",
+    "worker": "lender-a1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m6",
+    "ok": false,
+    "error": "other_key",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "approve: the same click with another worker",
+   "send": {
+    "id": "m7",
+    "type": "approve",
+    "click": "example-click-000000000001",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDE",
+    "worker": "lender-b1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m7",
+    "ok": false,
+    "error": "click_reused",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "approve: a key that is too short",
+   "send": {
+    "id": "m8",
+    "type": "approve",
+    "click": "example-click-000000000002",
+    "key": "c2hvcnQ",
+    "worker": "lender-b1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m8",
+    "ok": false,
+    "error": "bad_key",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "approve: a worker name with a capital letter",
+   "send": {
+    "id": "m9",
+    "type": "approve",
+    "click": "example-click-000000000002",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDI",
+    "worker": "Lender",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m9",
+    "ok": false,
+    "error": "bad_worker_name",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "approve: the name of a worker that exists",
+   "send": {
+    "id": "m10",
+    "type": "approve",
+    "click": "example-click-000000000002",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDI",
+    "worker": "local",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m10",
+    "ok": false,
+    "error": "name_in_use",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "approve: a field too many",
+   "send": {
+    "id": "m11",
+    "type": "approve",
+    "click": "example-click-000000000002",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDI",
+    "worker": "lender-b1",
+    "circle": "circle-1",
+    "scope": "all"
+   },
+   "answer": {
+    "id": "m11",
+    "ok": false,
+    "error": "bad_message",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "end: good",
+   "send": {
+    "id": "m12",
+    "type": "end",
+    "click": "example-click-000000000001"
+   },
+   "answer": {
+    "id": "m12",
+    "ok": true,
+    "ended": [
+     "example-click-000000000001"
+    ]
+   }
+  },
+  {
+   "name": "end: the same again is safe",
+   "send": {
+    "id": "m13",
+    "type": "end",
+    "click": "example-click-000000000001"
+   },
+   "answer": {
+    "id": "m13",
+    "ok": true,
+    "ended": []
+   }
+  },
+  {
+   "name": "approve: an ended click stays ended",
+   "send": {
+    "id": "m14",
+    "type": "approve",
+    "click": "example-click-000000000001",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDE",
+    "worker": "lender-a1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m14",
+    "ok": false,
+    "error": "ended_click",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "end before the click has arrived",
+   "send": {
+    "id": "m15",
+    "type": "end",
+    "click": "example-click-000000000003"
+   },
+   "answer": {
+    "id": "m15",
+    "ok": true,
+    "ended": []
+   }
+  },
+  {
+   "name": "approve: the click that was ended before it arrived",
+   "send": {
+    "id": "m16",
+    "type": "approve",
+    "click": "example-click-000000000003",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDE",
+    "worker": "lender-a1",
+    "circle": "circle-1"
+   },
+   "answer": {
+    "id": "m16",
+    "ok": false,
+    "error": "ended_click",
+    "message": "<any>"
+   }
+  },
+  {
+   "name": "end: a click ID that is too short closes",
+   "send": {
+    "id": "m17",
+    "type": "end",
+    "click": "short"
+   },
+   "answer": {
+    "id": "m17",
+    "ok": false,
+    "error": "bad_message",
+    "message": "<any>",
+    "lenders_refused": true
+   }
+  },
+  {
+   "name": "standing: opens again",
+   "send": {
+    "id": "m18",
+    "type": "standing",
+    "clicks": []
+   },
+   "answer": {
+    "id": "m18",
+    "ok": true,
+    "standing": [],
+    "ended": [],
+    "unknown": []
+   }
+  },
+  {
+   "name": "approve: a new click",
+   "send": {
+    "id": "m19",
+    "type": "approve",
+    "click": "example-click-000000000002",
+    "key": "TUFERS1VUC1FWEFNUExFLUtFWS1OT1QtUkVBTC0wMDI",
+    "worker": "lender-b1",
+    "circle": "circle-2"
+   },
+   "answer": {
+    "id": "m19",
+    "ok": true,
+    "click": "example-click-000000000002",
+    "worker": "lender-b1",
+    "circle": "circle-2",
+    "client_id": "<any>",
+    "audience": "<any>",
+    "token_path": "<any>",
+    "work_path": "<any>",
+    "alg": "EdDSA",
+    "statement_seconds": 300,
+    "statement_max_seconds": 900,
+    "pass_seconds": 600
+   }
+  },
+  {
+   "name": "end_circle: a circle ID with a space closes",
+   "send": {
+    "id": "m20",
+    "type": "end_circle",
+    "circle": "circle 2"
+   },
+   "answer": {
+    "id": "m20",
+    "ok": false,
+    "error": "bad_message",
+    "message": "<any>",
+    "lenders_refused": true
+   }
+  },
+  {
+   "name": "standing: a click that stands and one that does not",
+   "send": {
+    "id": "m21",
+    "type": "standing",
+    "clicks": [
+     "example-click-000000000002",
+     "example-click-000000000004"
+    ]
+   },
+   "answer": {
+    "id": "m21",
+    "ok": true,
+    "standing": [
+     "example-click-000000000002"
+    ],
+    "ended": [],
+    "unknown": [
+     "example-click-000000000004"
+    ]
+   }
+  },
+  {
+   "name": "end_circle: good",
+   "send": {
+    "id": "m22",
+    "type": "end_circle",
+    "circle": "circle-2"
+   },
+   "answer": {
+    "id": "m22",
+    "ok": true,
+    "ended": [
+     "example-click-000000000002"
+    ]
+   }
+  },
+  {
+   "name": "a line that is not JSON",
+   "send": "end everything",
+   "answer": {
+    "id": null,
+    "ok": false,
+    "error": "bad_message",
+    "message": "<any>",
+    "lenders_refused": true
+   }
+  },
+  {
+   "name": "an unknown type",
+   "send": {
+    "id": "m23",
+    "type": "approve_all"
+   },
+   "answer": {
+    "id": "m23",
+    "ok": false,
+    "error": "bad_message",
+    "message": "<any>",
+    "lenders_refused": true
+   }
+  }
+ ]
+}

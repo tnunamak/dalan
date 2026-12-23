@@ -9,7 +9,7 @@
 import {createHash} from 'node:crypto';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction} from './same-job-attempt-core.mjs';
-import {canSee,choosableWorkers} from './workers.mjs';
+import {canSee,choosableWorkers,ownWorkers} from './workers.mjs';
 import {repoConfirmed} from './scope-confirmation.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
 import {readOnlyWorkerMode} from './worker-mode.mjs';
@@ -20,6 +20,8 @@ import {hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 import {terminalSafeLine} from './terminal-safe.mjs';
 import {tooLongFor} from './stated-minutes.mjs';
 import {REPORT_NOTICE} from './owner-report-return.mjs';
+// Every word of a worker or its command that Dalan repeats: quoted, and marked as data wherever an agent may read it.
+const quoted=words=>`"${words}" (${REPORT_NOTICE})`;
 import {COMMAND_SAID} from './release-end-context.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
@@ -281,8 +283,6 @@ export function keepsJob({outcome,summary,failureType},refusalText=false) {
   const reason=blockedReportReason(summary);
   return reason==='scope_denied'?'denied':!reason||reason==='other'?'unclear':null;
 }
-// Every word of a worker or its command that Dalan repeats: quoted, and marked as data wherever an agent may read it.
-const quoted=words=>`"${words}" (${REPORT_NOTICE})`;
 const SAID={safety:'refused this job for safety',denied:'was denied a permission this job needs',unclear:'did not do this job'};
 // A reason that was given is quoted, never called unclear: only a worker that gave none is said to have given none.
 const unclearly=words=>words?`did not do this job: ${quoted(words)}`:'did not do this job and gave no clear reason';
@@ -576,7 +576,8 @@ const queueFull=(store,ledger,a,to)=>ledger.maxQueued!==undefined&&
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
   const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
-  if(refusedOf(store.db,a.request_id)) return [];
+  // A job sent to a computer approved from an app stays with it, as no job passes to one (choosableWorkers).
+  if(refusedOf(store.db,a.request_id)||store.workers.lenders?.has(from)) return [];
   return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker)&&
       !queueFull(store,ledger,a,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));
@@ -821,7 +822,7 @@ function noOther(store,claim) {
       .map(route=>whyNot(store,a,payload,claim.worker,route.worker)).find(Boolean);
     return barred?`, and Dalan gives it to no other worker: ${barred}`:said;
   }
-  return [...store.workers.workers.keys()].some(name=>name!==claim.worker&&allowedNow(store,name,payload,claimContext(a)))?'':said;
+  return ownWorkers(store.workers).some(name=>name!==claim.worker&&allowedNow(store,name,payload,claimContext(a)))?'':said;
 }
 
 // Only a lease can end while a host check of the run is still going (a release is refused). That check is then all that may
@@ -1029,7 +1030,7 @@ export function workerRecord(store,{worker,consumer,named,payload,execution,requ
   if(!carrying(store)) return null;
   const found=workerReturns(store,{worker,consumer,scope});
   if(!found) return null;
-  const others=[...store.workers.workers.keys()].filter(name=>name!==worker&&allowedNow(store,name,payload,{execution,requiredCapabilities})
+  const others=ownWorkers(store.workers).filter(name=>name!==worker&&allowedNow(store,name,payload,{execution,requiredCapabilities})
     &&!workerReturns(store,{worker:name,consumer,scope}));
   const also=others.length?` ${others.join(', ')} ${others.length===1?'is':'are'} also allowed for this repository.${named?' Leave the worker out to let Dalan pick.':''}`:'';
   return {worker,without_result:found.without,of:found.of,execution_scope:scope,window_hours:RETURN_HOURS,last_reason:found.reason,also_allowed:others,
