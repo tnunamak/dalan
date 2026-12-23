@@ -996,5 +996,6 @@
   "node --test scripts/mcp-short-list-correction.test.mjs",
   "node --test scripts/app-line-messages-test.mjs",
   "node --test scripts/app-approval-test.mjs",
-  "node --test scripts/app-approval-sign-in-test.mjs"
+  "node --test scripts/app-approval-sign-in-test.mjs",
+  "node --test scripts/app-approval-end-test.mjs"
 ]
