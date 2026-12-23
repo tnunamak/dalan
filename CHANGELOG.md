@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **`dalan try` works again after a restart of the computer.** A trial that you had used before stopped with `clock_unverified` when you started it after a restart or a long break. Now it says that it checks the clock, waits about a minute and goes on.
+- **A trial that you stopped in its first seconds starts again.** Its own unfinished demo job no longer keeps the only place for an hour. If a job of yours is still open from an earlier start, the trial skips its self-check, says so and starts.
+
 ## 0.9.111
 
 One command makes the coding agent you already have a Dalan worker, the first job you send goes through, and the approval screen says in plain words who gets your code.
