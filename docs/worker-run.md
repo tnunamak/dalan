@@ -39,7 +39,8 @@ The result line says `done` or `blocked`. A job that should change code and chan
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
 - **`--max 60m`** is the longest one job may take; `90s` and `2h` work too. The job is then `blocked`.
 - **`--quiet`** keeps the command's output off the terminal.
-- **A command that ends at once with an error** (a used-up quota, a missing sign-in) gives the job back. The runner waits a minute and tries again, and stops after three times with the command's last words.
+- **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again.
+- **Three jobs in a row that fail within 30 s** also stop the runner.
 - **A runner that was killed** stops what its command left running when you start it again, then puts that job back. If it cannot prove that the command has stopped, it says so and takes no job.
 
 ## Not covered

@@ -371,13 +371,24 @@ test('a time limit stops the command; a late error and a code job without a chan
   for (const id of [slow, broken, empty]) assert.equal((await w.job(id)).report.outcome, 'blocked');
 });
 
-test('a command that ends at once with an error gives the job back, and after three times the runner stops', async t => {
-  const w = await world(), id = await w.send(t, 'fail'), run = runner(t, w);
+test('a command that ends at once with an error gives the job back, and no job is taken again by itself', async t => {
+  const w = await world(), id = await w.send(t, 'fail'), other = await w.send(t, 'edit'), run = runner(t, w);
   assert.equal(await run.exited, 1);
-  assert.equal(run.out().match(/ended at once with an error, so the job is back in the queue: You have used up your free quota\./g).length, 3);
-  assert.match(run.out(), /Stopped: three times in a row.*\n {2}You have used up your free quota\./);
+  assert.match(run.out(), /ended at once with an error\. The job is back in the queue.*until you start the runner again\. The command said:\n {2}You have used up your free quota\./);
   assert.match(run.err(), /You have used up your free quota\./);
-  assert.equal((await w.job(id)).status, 'queued');
+  assert.equal(run.out().match(/ {2}started$/gm).length, 1);
+  for (const job of [await w.job(id), await w.job(other)]) assert.equal(job.status, 'queued');
+  assert.equal((await w.job(id)).timing.attempts.length, 1);
+});
+
+test('three jobs in a row that fail at once, without an error, stop the runner, which shows the last words', async t => {
+  const w = await world(), ids = [];
+  for (let i = 0; i < 4; i++) ids.push(await w.send(t, 'nothing'));
+  const run = runner(t, w);
+  assert.equal(await run.exited, 1);
+  assert.equal(run.out().match(/blocked: the command ended without changing any file/g).length, 3);
+  assert.match(run.out(), /Stopped: three jobs in a row failed.*\n {2}I looked and did nothing\./);
+  assert.equal((await w.job(ids[3])).status, 'queued');
 });
 
 test('a repository that your git sign-in cannot fetch makes the job blocked, and nothing is asked on the terminal', async t => {
