@@ -67,7 +67,7 @@
     "@agentclientprotocol/sdk": "1.8.0",
     "@modelcontextprotocol/server": "2.4.0",
     "@opentelemetry/api": "1.9.0",
-    "@tnunamak/gozar": "0.7.0",
+    "@tnunamak/gozar": "https://raw.githubusercontent.com/tnunamak/dalan/one-dalan/mac-probe/gozar.tgz",
     "oidc-provider": "9.13.0"
   },
   "devDependencies": {

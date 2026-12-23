@@ -1,0 +1,40 @@
+name: Mac probe
+on: {push: {branches: [one-dalan/mac-probe]}}
+permissions: {contents: read}
+concurrency: {group: mac-probe, cancel-in-progress: true}
+jobs:
+  walk:
+    name: ${{ matrix.name }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest]
+        name: [Local steps, Public trial]
+        include:
+          - {name: Local steps, steps: 'install,local,agent,service', account: --throwaway-account}
+          - {name: Public trial, steps: 'install,public'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - name: Start the user service manager
+        if: runner.os == 'Linux' && matrix.account
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Follow the README
+        run: node scripts/stranger-walk.mjs --package "$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")" --steps "${{ matrix.steps }}" ${{ matrix.account }}
+  files:
+    name: Confined files (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: npm install --ignore-scripts --no-audit --no-fund --silent --no-package-lock
+      - run: for f in scripts/confined-workspace.test.mjs scripts/workspace-list-cursor-test.mjs scripts/scope-exclude-test.mjs scripts/job-delete-test.mjs; do echo "== $f"; DALAN_CONSUMER=owner-digest NODE_OPTIONS="--import=$PWD/src/test-support/fixture-consumer-preload.mjs" node $f 2>&1 | tail -40 || true; done
