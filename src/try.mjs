@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { cliCommand } from './cli-name.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
+import { pendingSummary } from './client-approval.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { workerPrompt } from './worker-prompt.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
@@ -147,6 +148,7 @@ export function parsePending(result) {
       code: p.code, worker: typeof p.worker === 'string' ? p.worker : '', client_id: p.client_id, client_name: typeof p.client_name === 'string' ? p.client_name : '', redirect_uri: p.redirect_uri,
       resource: typeof p.resource === 'string' ? p.resource : '', scopes: [...p.scopes], native: p.native === true,
       expires_in_seconds: Number.isFinite(p.expires_in_seconds) ? p.expires_in_seconds : null,
+      ...(p.approval ? { approval: p.approval } : {}),
     };
   });
   return { window: result.window, pending };
@@ -155,14 +157,21 @@ export function parsePending(result) {
 // Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their browser page does.
 export const SEVERAL_SIGN_INS = 'More than one sign-in has asked for this worker. Approve only the code that your own browser page shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.';
 
-// What the owner sees for one attempt. The resource is the MCP URL the app asked to use. A bridge that does not report
+// A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
+export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
+// The grants an answer was given to. A trial reads them again after the answer and asks once more when they differ.
+export const sameApproval = (a, b) => JSON.stringify(a.approval) === JSON.stringify(b.approval);
+export const APPROVAL_CHANGED = 'What this worker may do changed while you were reading. Nothing is approved yet: read it again.';
+
+// What the owner sees for one attempt: first what approval means, then the IDs. The resource is the MCP URL the app asked to use. A bridge that does not report
 // it is shown as such (not hidden), and a resource that is not this bridge's own URL blocks approval.
-export function describeAttempt(attempt, expectedResource) {
+export function describeAttempt(attempt, expectedResource, ending = trialEnding()) {
   const q = value => JSON.stringify(untrusted(value, 200));
   const resourceMatches = attempt.resource === '' ? null : attempt.resource === expectedResource;
   const resourceLine = resourceMatches === null ? 'resource    (not reported: this bridge did not say which resource the app asked for)'
     : resourceMatches ? `resource    ${q(attempt.resource)}` : `resource    ${q(attempt.resource)}  <-- NOT this bridge's MCP URL`;
   const text = [
+    ...(attempt.approval ? [...pendingSummary(attempt, { ending }), ''] : []),
     `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(attempt.client_name)}`,
     `redirect    ${JSON.stringify(String(attempt.redirect_uri ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim())}`, resourceLine, `scopes      ${attempt.scopes.map(q).join(' ')}`,
     ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel.'] : []),
@@ -542,7 +551,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       return requestId;
     };
     const job = async requestId => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
-    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
+    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json', '--verbose'])));
 
     // 1. The built-in demo worker: real pairing, a real MCP session, real job tools. Ctrl-C stops every step.
     const demoId = await submit();
@@ -656,6 +665,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
             if (exited && !stopRequested()) break;
             if (answer?.trim().toLowerCase() === 'y') {
+              const now = (await pendingNow()).pending.find(p => p.code === attempt.code);
+              if (now && !sameApproval(now, attempt)) { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
               if (await approveIfCurrent(attempt)) { approved = true; say('Approved. Waiting for the worker to finish the job.'); }
               else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
@@ -711,7 +722,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
 
 export async function main() {
   const controller = new AbortController();

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { approvalAccess, approvalSummary, describeClient } from './client-approval.mjs';
-import { formatPending } from './connect-cli.mjs';
+import { connectCommand, formatPending } from './connect-cli.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
 import { reservedPort } from './test-support/port.mjs';
 
@@ -96,13 +96,34 @@ test('access comes from the grants that are live now', () => {
 
 test('the pending screen puts those lines first and the IDs behind --verbose', () => {
   const pairing = { code: 'K7TQ-94AB', worker: 'assistant', client_id: 'client-1', client_name: 'Some App', redirect_uri: HOSTED, resource: 'https://bridge.example/<secret>/mcp',
-    scopes: ['dalan.read'], age_seconds: 1, expires_in_seconds: 90, native: false, summary: summary().split('\n'), plan_digest_short: '9f3a-11c0-7b2e', plan_facts: { repos: [] } };
+    scopes: ['dalan.read'], age_seconds: 1, expires_in_seconds: 90, native: false, approval: { repos: [], access: NOTHING, replaces: false, sign_in_seconds: signInSeconds }, plan_digest_short: '9f3a-11c0-7b2e', plan_facts: { repos: [] } };
   const result = { window: { worker: 'assistant', expires_at: 'soon' }, pending: [pairing] };
   const short = formatPending(result);
-  assert.equal(short, [...pairing.summary, 'Code K7TQ-94AB. Approve only if the browser page that asked shows this code.',
+  assert.equal(short, [...summary().split('\n'), 'Code K7TQ-94AB. Approve only if the browser page that asked shows this code.',
     'Plan digest 9f3a-11c0-7b2e. Approval is refused if the facts behind it change.',
     'APPROVE     dalan connect approve K7TQ-94AB --worker assistant', '', 'Pairing window open for worker assistant until soon (--verbose: all IDs)'].join('\n'));
   assert.match(formatPending(result, { verbose: true }), /client_id {3}"client-1"/);
+});
+
+test('a grant added between reading and typing shows the new screen and asks again', async () => {
+  let push = false;
+  const pairing = () => ({ code: 'K7TQ-94AB', worker: 'assistant', client_id: 'client-1', client_name: 'Some App', redirect_uri: HOSTED, resource: '', scopes: ['dalan.read', 'dalan.work'],
+    native: false, plan_digest: 'a'.repeat(64), plan_digest_short: 'aaaa-aaaa-aaaa', plan_facts: { repos: [] },
+    approval: { repos: [], access: { ...NOTHING, push }, replaces: false, sign_in_seconds: signInSeconds } });
+  const screens = [], sent = [];
+  const request = async route => {
+    if (route === '/connect/pending') return { window: { worker: 'assistant', expires_at: 'soon' }, pending: [pairing()] };
+    sent.push({ route, screens: screens.length });
+    return { approved: true };
+  };
+  await connectCommand(['approve', 'K7TQ-94AB', '--worker', 'assistant'], { request, operator: () => 'key', json: false,
+    option: flag => flag === '--worker' ? 'assistant' : null,
+    human: { interactive: () => true, show: text => screens.push(text), typed: async (_prompt, expected) => { push = true; return expected; } } });
+  assert.equal(screens.length, 2);
+  assert.match(screens[0], NO_TOOL);
+  assert.match(screens[1], /^What this worker may do changed while you were reading\. Nothing is approved yet: read it again\.\n[\s\S]*may also push its own branch/);
+  assert.doesNotMatch(screens[1], NO_TOOL);
+  assert.deepEqual(sent, [{ route: '/connect/approve', screens: 2 }]);
 });
 
 // One real bridge: the lines come from the settings as they are when the owner looks, on the terminal and the browser page.
@@ -163,6 +184,8 @@ test('a running bridge shows the live grants, and `connect pending --json` carri
   assert.match(page, /\(now: 1\)[\s\S]*may also push its own branch[\s\S]*tools you granted it: 1\./);
   assert.doesNotMatch(page, /me\/private|tell_me|no tool to send/);
   const json = JSON.parse(dalan('connect', 'pending', '--json'));
+  const facts = JSON.parse(dalan('connect', 'pending', '--json', '--verbose')).pending[0].approval;
+  assert.deepEqual([facts.repos, facts.access.push, facts.access.postTools], [['me/private'], true, ['tell_me']]);
   assert.deepEqual(Object.keys(json.pending[0]), ['code', 'worker', 'client_id', 'client_name', 'client_name_untrusted', 'native', 'redirect_uri', 'redirect_host', 'redirect_origin',
     'redirect_punycode', 'known_client', 'resource', 'scopes', 'age_seconds', 'expires_in_seconds', 'plan_digest', 'plan_digest_short', 'plan_facts']);
 });

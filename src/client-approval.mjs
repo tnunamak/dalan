@@ -72,7 +72,7 @@ export function approvalAccess({ worker, grants, kindOf, push, t3, t3ReadTools, 
 // The first lines of an approval: who asks, what it can read from now on, what it cannot do, how long that lasts and how to
 // undo it. `access` is what this worker holds now beyond its jobs; null means it could not be read. `names: false` gives
 // counts in place of repository and tool names, for the browser page, which anyone with the connector URL can open.
-export function approvalSummary({ view, worker, scopes, repos, access, signInSeconds, replaces = false, names = true }) {
+export function approvalSummary({ view, worker, scopes, repos, access, signInSeconds, replaces = false, names = true, ending = null }) {
   const held = canonicalScopes(scopes), work = held.has('dalan.work'), read = work || held.has('dalan.read');
   const said = JSON.stringify(view.client_name), native = view.redirect_kind === 'loopback';
   const who = view.known_client
@@ -99,9 +99,16 @@ export function approvalSummary({ view, worker, scopes, repos, access, signInSec
     ...(send ? ['It also has your approval to send one exact message to one of your T3 threads.'] : []),
     ...(access ? [] : ['Dalan could not read what else this worker was granted. Check dalan tool list before you approve.']),
     ...(replaces ? [`It replaces the current connection of ${worker}, and gets its queued and future jobs.`] : []),
-    `It must sign in again after ${days(signInSeconds.grant)}, or after ${days(signInSeconds.refresh)} without use.`,
-    `Undo: dalan connect revoke ${worker}`,
+    ...(ending ?? [`It must sign in again after ${days(signInSeconds.grant)}, or after ${days(signInSeconds.refresh)} without use.`, `Undo: dalan connect revoke ${worker}`]),
   ];
+}
+
+// The same lines for one waiting sign-in as the bridge reports it: `approval` holds the live facts. A trial passes its own
+// `ending` (how long it lasts and how to undo it).
+export function pendingSummary(pairing, { ending = null } = {}) {
+  const view = describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: '', resource: '', scopes: [] });
+  const { repos, access, replaces, sign_in_seconds: signInSeconds } = pairing.approval;
+  return approvalSummary({ view, worker: pairing.worker, scopes: pairing.scopes, repos, access, replaces, signInSeconds, ending });
 }
 
 // The record of one approval. The origin groups review and revocation only; it grants nothing to another client, path or port.

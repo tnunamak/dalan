@@ -151,7 +151,7 @@ export async function closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ow
 export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable, chosen }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`}${stable || chosen ? ` --home ${shellQuote(stable ? home : freshHome)}` : ''}`;
 
 export async function runHosted({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }) {
-  const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
+  const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -451,7 +451,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     fs.writeFileSync(requestFile, JSON.stringify({ schema_version: 1, request_id: requestId, brief: `Report the exact phrase: ${phrase}. Do not read files, run commands or call external services.`, inputs: [], expected_output: `Text report containing: ${phrase}.`, execution_scope: 'read-only' }), { mode: 0o600 });
     await dalan(['submit', '--worker', HOSTED_WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', requestFile, '--json']);
     const job = async () => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
-    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
+    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json', '--verbose'])));
 
     const trialOver = () => expired || (trialEndsAt !== null && clock.now() >= trialEndsAt);
     if (trialMs !== null) {
@@ -532,8 +532,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         for (const attempt of view.pending) {
           if (seen.has(attempt.code)) continue;
           seen.add(attempt.code);
-          const { text, blocked } = describeAttempt(attempt, shownResource);
-          say(`\nConnection waiting for your approval\n${text}\naccess      the trial worker's demo queue`);
+          const { text, blocked } = describeAttempt(attempt, shownResource, trialEnding(trialEndsAt === null ? '' : `, ${timeLeft(trialEndsAt - clock.now())} more at most`));
+          say(`\nConnection waiting for your approval\n${text}`);
           if (blocked) { say('Not approving: this attempt names a different resource than this trial.'); continue; }
           if (attempt.native) { say('Not approving: this is a local program, not a hosted client.'); continue; }
           if (seen.size > 1 || view.pending.length > 1) say(SEVERAL_SIGN_INS);
@@ -541,6 +541,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
           const answer = await askOnce('Approve this connection? [y/N] ');
           remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
           if (answer?.trim().toLowerCase() === 'y' && !routeDied) {
+            const now = (await pendingNow()).pending.find(p => p.code === attempt.code);
+            if (now && !sameApproval(now, attempt)) { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
             if (!sdkPublished) {
               seen.delete(attempt.code);
               say('The route is waiting for proof. Approval was not recorded.');

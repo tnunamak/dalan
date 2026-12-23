@@ -412,13 +412,16 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       return { plan_digest: digest, plan_digest_short: shortDigest(digest), plan_facts: { ...facts, resource: shownResource(facts.resource), pairing_expires_at: new Date(facts.pairing_expires_at).toISOString(), window_expires_at: new Date(facts.window_expires_at).toISOString() } };
     } catch { return { plan_digest: null, plan_digest_short: null, plan_facts: null }; }
   };
-  // The first lines of an approval, from the settings as they are now. A setting that cannot be read is said to be unread.
-  const summaryOf = (pairing, names) => {
-    const live = read => { try { return read(pairing.worker); } catch { return null; } };
-    return approvalSummary({
-      view: describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: '', scopes: [] }),
-      worker: pairing.worker, scopes: pairing.scopes.split(' '), repos: live(workerRepos), access: live(workerAccess), signInSeconds: SIGN_IN_SECONDS,
-      replaces: !!store.activeConnection(pairing.worker), names });
+  // What the approval screen states, from the settings as they are now. A setting that cannot be read is null, never empty.
+  const approvalFactsNow = pairing => {
+    const live = read => { try { return read(pairing.worker) ?? null; } catch { return null; } };
+    return { repos: live(workerRepos), access: live(workerAccess), replaces: !!store.activeConnection(pairing.worker), sign_in_seconds: SIGN_IN_SECONDS };
+  };
+  // The browser page gives counts for repository and tool names: anyone with the connector URL can open it.
+  const pendingSummaryOf = pairing => {
+    const { sign_in_seconds: signInSeconds, ...facts } = approvalFactsNow(pairing);
+    return approvalSummary({ view: describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: '', scopes: [] }),
+      worker: pairing.worker, scopes: pairing.scopes.split(' '), ...facts, signInSeconds, names: false });
   };
   async function interactionPage(req, res, uid) {
     if (req.method !== 'GET') { res.writeHead(405, { allow: 'GET' }); res.end(); return; }
@@ -449,7 +452,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     const native = isLoopbackCallback(new URL(pairing.redirect_uri));
     const facts = approvalFacts(describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), code }));
     const planShort = planView(pairing, window).plan_digest_short;
-    const summary = summaryOf(pairing, false).map(line => `<p>${html(line)}</p>`).join('');
+    const summary = pendingSummaryOf(pairing).map(line => `<p>${html(line)}</p>`).join('');
     const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
     page(res, 200, 'Connect to Dalan', `<p>Pairing code</p><p class="code">${html(code)}</p>${summary}${factList}<p>Run approval on the bridge computer:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>${native ? '<p>Native client, identity not verified: host and name prove nothing. The owner approves only the code that the person at this browser reads from this page. The redirect confirmation is only a typo check, not proof of identity.</p>' : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>'}<p>This page waits. It checks again every few seconds.</p>`, { refresh: 3 });
   }
@@ -479,7 +482,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       native: isLoopbackCallback(new URL(pairing.redirect_uri)),
       interaction_fingerprint: fingerprint(pairing.uid),
       redirect_uri: pairing.redirect_uri, redirect_host: shown.redirect_host, redirect_origin: shown.redirect_origin, redirect_punycode: shown.redirect_punycode, known_client: shown.known_client,
-      resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), summary: summaryOf(pairing, true), age_seconds: Math.max(0, Math.round((now() - pairing.created_at) / 1000)),
+      resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), approval: approvalFactsNow(pairing), age_seconds: Math.max(0, Math.round((now() - pairing.created_at) / 1000)),
       expires_in_seconds: Math.max(0, Math.round((pairing.expires_at - now()) / 1000)),
     };
   };

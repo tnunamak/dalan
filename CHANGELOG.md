@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The approval screen says who gets your code.** When an app asks to connect, the first lines say who is asking, what it can read from then on, what it cannot do, how long that lasts and how to undo it. Worker push, tools you granted and your T3 threads each add a line. `dalan try` shows the same lines. If what the worker may do changes while you are reading, you are asked again. The IDs are still there with `dalan connect pending --verbose`.
+
 ## 0.9.110
 
 A change that comes back is now tested on your Linux computer once you allowed the repository's tests, and Dalan says why when that cannot work. A worker's change no longer loses its last lines without a word.

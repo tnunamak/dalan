@@ -7,6 +7,7 @@ import { assertPrivateDir, isLoopbackCallback, untrusted, writeAtomic } from './
 import { normalizeCode, PAIRING_MINUTES, PAIRING_CODE_LENGTH } from './as-files.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { humanSeam, requireHuman } from './human-confirmation.mjs';
+import { pendingSummary } from './client-approval.mjs';
 const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
@@ -19,24 +20,24 @@ const q = value => JSON.stringify(String(value ?? '').replace(/[\p{C}\p{Z}]+/gu,
 // Two sign-ins wait at once when an app tried again, or when somebody else has the connector URL. Names, hosts and age cannot tell which.
 const SEVERAL_WAITING = 'More than one sign-in is waiting. Approve only the code that your own browser page shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, approve none and run dalan connect stop.';
 
-// Each waiting sign-in starts with what approval means (the bridge's `summary`). The IDs follow with --verbose, and always
-// for a bridge that sends no summary.
+// Each waiting sign-in starts with what approval means (from the bridge's `approval` facts). The IDs follow with --verbose,
+// and always for a bridge that sends no facts.
 export function formatPending(result, { verbose = false } = {}) {
   if (!result.window) return 'No pairing window is open. Run: dalan connect start --worker NAME';
   const open = `Pairing window open for worker ${result.window.worker} until ${result.window.expires_at}`;
   if (!result.pending.length) return `${open}\nNo pending connections.`;
   const lines = [];
   for (const p of result.pending) {
-    const full = verbose || !p.summary;
+    const full = verbose || !p.approval;
     if (lines.length) lines.push('');
-    if (p.summary) lines.push(...p.summary, `Code ${p.code}. Approve only if the browser page that asked shows this code.`);
+    if (p.approval) lines.push(...pendingSummary(p), `Code ${p.code}. Approve only if the browser page that asked shows this code.`);
     // The typed confirmation asks for the start of this digest, so it stays on the short screen.
     if (!full && p.plan_digest_short) lines.push(`Plan digest ${p.plan_digest_short}. Approval is refused if the facts behind it change.`);
     if (full) lines.push(`code        ${p.code}`, `worker      ${p.worker}`, `client_id   ${q(p.client_id)}`, `client_name [untrusted, set by the app] ${q(p.client_name)}`,
       `redirect    ${q(p.redirect_uri)}`, ...(p.redirect_host ? [`host        ${q(p.redirect_host)} (the redirect host; the app name above proves nothing)`] : []), ...(p.known_client ? [`known       ${q(p.known_client)} (label from the redirect origin only; it proves nothing)`] : []), ...(p.redirect_punycode ? ['WARNING     the host contains punycode (xn--); it may look like another name when decoded'] : []), `resource    ${q(p.resource)}`, `scopes      ${p.scopes.map(q).join(' ')}`, `age         ${p.age_seconds}s (expires in ${p.expires_in_seconds}s)`,
       ...(p.plan_digest_short ? [`plan        ${p.plan_digest_short} (digest of the facts below; approval is refused if any of them change)`, `plan facts  worker ${q(p.plan_facts.worker)}, client_id ${q(p.plan_facts.client_id)}, redirect origin ${q(p.plan_facts.redirect_origin)}, scopes ${q(p.plan_facts.scopes)}`, `            window ${q(p.plan_facts.window_id)} until ${p.plan_facts.window_expires_at}, worker generation ${p.plan_facts.worker_generation}, repositories ${p.plan_facts.repos.length ? p.plan_facts.repos.map(q).join(' ') : '(none)'}`, ...(p.plan_facts.replaces_connection ? [`REPLACES    connection ${q(p.plan_facts.replaces_connection)} of worker ${p.worker}: approving (with --replace) ends it and moves its queued and future jobs to this client`] : [])] : []));
     if (p.native) lines.push('WARNING     native client, identity not verified: host and name prove nothing. The person at that browser reads this code from their own page and you compare it over a trusted channel', '            redirect confirmation is a typo check only; it is not identity proof', `APPROVE     dalan connect approve ${p.code} --worker ${p.worker} --confirm-redirect ${/^[A-Za-z0-9:/._~%?&=+[\]-]+$/.test(p.redirect_uri) ? `'${p.redirect_uri}'` : 'URI'}`, '            approves this code only; other pending codes are unaffected');
-    else if (p.summary) lines.push(`APPROVE     dalan connect approve ${p.code} --worker ${p.worker}${p.plan_facts?.replaces_connection ? ' --replace' : ''}`);
+    else if (p.approval) lines.push(`APPROVE     dalan connect approve ${p.code} --worker ${p.worker}${p.plan_facts?.replaces_connection ? ' --replace' : ''}`);
   }
   if (result.pending.length > 1) lines.push('', SEVERAL_WAITING);
   lines.push('', verbose ? open : `${open} (--verbose: all IDs)`);
@@ -139,6 +140,18 @@ function sendLocalCallback(url, signal) {
   });
 }
 
+// The typed characters are bound to the plan digest, which covers no grant. So after the answer the stated facts are read
+// again; when they differ, the new screen is shown and asked. A changed plan is left to the bridge, which refuses it.
+async function confirmAsShown(view, pairing, read, ask) {
+  for (let changed = false; ; changed = true) {
+    await ask(view, pairing, changed ? ['What this worker may do changed while you were reading. Nothing is approved yet: read it again.'] : []);
+    const again = await read();
+    const now = again.pending.find(item => item.code === pairing.code);
+    if (!now || now.plan_digest !== pairing.plan_digest || JSON.stringify(now.approval) === JSON.stringify(pairing.approval)) return { view, pairing };
+    view = again; pairing = now;
+  }
+}
+
 async function completeLocalConnection(input, worker, replace, request, headers, outerSignal, human = humanSeam, verbose = false) {
   let auth;
   try { auth = new URL(input); } catch { throw new Error('Use this bridge’s exact authorization endpoint URL.'); }
@@ -171,12 +184,13 @@ async function completeLocalConnection(input, worker, replace, request, headers,
   if (current.window?.worker !== worker) throw new Error('No pairing window is open for that worker.');
   const uid = interaction.pathname.slice(interactionPrefix.length);
   const matches = current.pending.filter(p => p.interaction_fingerprint === fingerprint(uid));
-  const pairing = matches[0];
+  let pairing = matches[0];
   if (matches.length !== 1 || pairing.worker !== worker || !pairing.native || pairing.redirect_uri !== redirects[0]) {
     throw new Error('Could not verify the exact loopback pairing for this authorization request.');
   }
   if (!pairing.plan_digest) throw new Error('The bridge could not compute the plan digest for this pairing, so nothing was approved. Check the worker repository policy, then run dalan connect pending.');
-  await requireHuman({ digest: pairing.plan_digest, what: `approve the local sign-in for worker ${worker}`, preview: formatPending({ window: current.window, pending: [pairing] }, { verbose }), human });
+  ({ pairing } = await confirmAsShown(current, pairing, pending, (view, item, notes) => requireHuman({ digest: item.plan_digest, what: `approve the local sign-in for worker ${worker}`,
+    preview: [...notes, formatPending({ window: view.window, pending: [item] }, { verbose })].join('\n\n'), human })));
   const result = await owner('/connect/approve', 'POST', { worker, replace, code: pairing.code, confirm_redirect: pairing.redirect_uri, plan_digest: pairing.plan_digest });
   // Approval committed. Reuse the same interaction and cookies, with a new bounded
   // callback phase. Do not retry the approval if local notification fails.
@@ -335,7 +349,7 @@ export async function connectCommand(args, { request, operator, option, json, si
     case 'pending': {
       if (positional.length) throw new Error(USAGE);
       const result = await request('/connect/pending', 'GET', null, headers());
-      const publicView = { window: result.window, pending: result.pending.map(({ interaction_fingerprint, summary, ...item }) => item) };
+      const publicView = { window: result.window, pending: result.pending.map(({ interaction_fingerprint, approval, ...item }) => verbose ? { ...item, ...(approval ? { approval } : {}) } : item) };
       return json ? { result: publicView } : { result: shown(result), plain: true };
     }
     case 'complete': {
@@ -357,7 +371,7 @@ export async function connectCommand(args, { request, operator, option, json, si
         const hint = plan ? `\n\n${plan}\n\nTo approve exactly this plan: dalan connect approve CODE --worker ${worker} --plan-digest ${found.pairing.plan_digest_short}` : '';
         return json ? { result: { status, read_only: true, message, ...(plan ? { plan_digest: found.pairing.plan_digest, plan_digest_short: found.pairing.plan_digest_short, plan_facts: found.pairing.plan_facts } : {}) } } : { result: message + hint, plain: true };
       }
-      const view = await request('/connect/pending', 'GET', null, headers());
+      let view = await request('/connect/pending', 'GET', null, headers());
       const matches = view.pending.filter(item => normalizeCode(item.code) === normalizeCode(positional[0]));
       if (matches.length === 0) {
         // A lost reply: the first approval committed, so the same approval repeated returns that connection and commits nothing new.
@@ -371,7 +385,7 @@ export async function connectCommand(args, { request, operator, option, json, si
         throw new Error(matches.length ? `${reason}\n\n${shown({ ...view, pending: matches })}`
           : `${reason}${view.window ? ` ${view.pending.length} other attempt${view.pending.length === 1 ? ' is' : 's are'} pending for worker ${q(view.window.worker)}.` : ''}`);
       }
-      const pairing = matches[0];
+      let pairing = matches[0];
       const confirmRedirect = option('--confirm-redirect');
       if (pairing.native) {
         const review = shown({ ...view, pending: [pairing] });
@@ -383,8 +397,9 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (!digest) throw new Error('The bridge could not compute the plan digest for this pairing, so nothing was approved. Check the worker repository policy, then run dalan connect pending.');
       const wantedHex = wanted?.replaceAll('-', '').toLowerCase();
       if (wanted !== null && !(/^[0-9a-f]{12,64}$/.test(wantedHex) && digest.startsWith(wantedHex))) throw new Error(`${refusalText('pairing_plan_changed', `The plan digest ${q(wanted)} does not match this pairing (now ${pairing.plan_digest_short}).`)} Nothing was approved.\n\n${shown({ ...view, pending: [pairing] })}`);
-      await requireHuman({ digest, what: `approve worker ${q(pairing.worker)}`, human,
-        preview: [shown({ ...view, pending: [pairing] }), ...(view.pending.length > 1 ? [SEVERAL_WAITING] : [])].join('\n\n') });
+      ({ view, pairing } = await confirmAsShown(view, pairing, () => request('/connect/pending', 'GET', null, headers()), (seen, item, notes) =>
+        requireHuman({ digest, what: `approve worker ${q(item.worker)}`, human,
+          preview: [...notes, shown({ ...seen, pending: [item] }), ...(seen.pending.length > 1 ? [SEVERAL_WAITING] : [])].join('\n\n') })));
       let approval;
       try { approval = await request('/connect/approve', 'POST', { code: positional[0], worker, replace: args.includes('--replace'), plan_digest: digest, ...(confirmRedirect !== null ? { confirm_redirect: confirmRedirect } : {}) }, headers()); }
       catch (error) {

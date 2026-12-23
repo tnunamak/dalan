@@ -234,6 +234,28 @@ async function liveSelfCheck(wrapFetch) {
   } finally { run.controller.abort(); await run.finished; }
 }
 
+test('the public trial screen says what approval means, and a grant added at the question is shown and asked again', async () => {
+  const run = await hostedRun('changed');
+  try {
+    const { url } = await run.handoff();
+    const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
+    await run.until(/Approve this connection\? \[y\/N\] /);
+    const shown = run.out.slice(run.out.indexOf('ChatGPT (chatgpt.com'));
+    assert.ok(shown.startsWith('ChatGPT (chatgpt.com, checked by its address) wants to be your worker "hosted".\n'), shown);
+    assert.match(shown, /no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs, (3 h 00|2 h 59) min more at most\.\nUndo: stop the trial \(Ctrl-C\)\.\n\ncode /);
+    run.out = '';
+    const push = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'worker', 'push', 'hosted', 'on'],
+      { env: { PATH: process.env.PATH, HOME: run.home, DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.errorContext.bindPort) }, encoding: 'utf8' });
+    assert.equal(push.status, 0, push.stderr);
+    run.input.write('y\n');
+    await run.until(/What this worker may do changed while you were reading[\s\S]*may also push its own branch[\s\S]*Approve this connection\? \[y\/N\] /);
+    assert.doesNotMatch(run.out, /Connection approved|no tool to send/);
+    run.input.write('y\n');
+    await pairing.complete();
+    await run.until(/Connection approved\./);
+  } finally { await run.close(); }
+});
+
 test('a bare `try --public`: end to end with a stand-in hosted client through a session route', async () => {
   const run = await hostedRun('e2e');
   try {

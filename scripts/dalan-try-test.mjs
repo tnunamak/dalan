@@ -917,6 +917,16 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     // The resource line is shown whatever the bridge reports: either the bridge's own URL or a plain "not reported".
     assert.match(run.stdout, /^resource +(\(not reported: |"http:\/\/127\.0\.0\.1:\d+\/<secret>\/mcp")/m);
     assert.doesNotMatch(run.stdout, /NOT this bridge's MCP URL/);
+    // The screen starts with what approval means. A grant added at the question is shown and asked again, so that yes approves nothing.
+    const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) };
+    const dalan = (...args) => { const out = spawnSync(process.execPath, [dalanBin, ...args], { env, cwd: runCwd, encoding: 'utf8' }); assert.equal(out.status, 0, out.stderr); return out.stdout; };
+    assert.match(run.stdout, /The person at that browser wants to be your worker "local"\.[\s\S]*no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs\.\nUndo: stop the trial \(Ctrl-C\)\.\n\ncode /);
+    dalan('worker', 'push', 'local', 'on');
+    const asked = run.stdout.length;
+    run.child.stdin.write('y\n');
+    await run.until(/What this worker may do changed while you were reading[\s\S]*may also push its own branch[\s\S]*\[y\/N\] /);
+    assert.doesNotMatch(run.stdout.slice(asked), /no tool to send/);
+    assert.deepEqual(JSON.parse(dalan('connect', 'list')).connections.filter(c => c.revoked_at === null), [], 'the first answer approved nothing');
     const stale = await beginPairing(url, { redirect: 'http://localhost:43115/callback', clientName: 'middle', timeoutMs: 500 });
     const newest = await beginPairing(url, { redirect: 'http://localhost:43116/callback', clientName: 'newest', timeoutMs: 500 });
     run.child.stdin.write('n\n');
