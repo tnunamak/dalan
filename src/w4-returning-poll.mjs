@@ -19,6 +19,7 @@
 import { performance } from 'node:perf_hooks';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { refusalText } from './requester-advice.mjs';
+import { governing } from './same-job-attempts.mjs';
 
 // v3 W4.2 illustrative values (R=16, K=4, P=2s), unmeasured: "to be measured with drain reservation".
 export const RETURNING_POLL_LIMITS = Object.freeze({ tuplesPerPoll: 4, membersPerTuple: 16, scanBudgetMs: 2_000, candidatesPerPoll: 128 });
@@ -141,7 +142,10 @@ export function createReturningPoll(store, options = {}) {
   const cfg = { ...RETURNING_POLL_LIMITS, ...options };
   const elapsed = options.elapsed ?? (() => performance.now());
   const db = store.db;
-  const envelopeOf = id => db.prepare("SELECT seq,relationship,due_ms FROM settlement_envelopes WHERE kind='job' AND request_id=? AND state='open'").get(id);
+  // The relationship the claim is under: after a hand-over, the one of the worker that has the job.
+  const relationshipNow = `COALESCE(${governing('l','e.relationship')},'${UNBOUND_RELATIONSHIP}')`;
+  const envelopeOf = id => db.prepare(`SELECT e.seq,${relationshipNow} AS relationship,e.due_ms FROM settlement_envelopes e
+    LEFT JOIN same_job_attempt_ledgers l ON l.job=e.request_id WHERE e.kind='job' AND e.request_id=? AND e.state='open'`).get(id);
   const classOf = id => db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(id)?.execution ?? null;
   const currentRelationship = worker => db.prepare('SELECT relationship_id FROM relationships WHERE counterpart_ref=? AND ended_at IS NULL ORDER BY rowid DESC LIMIT 1').get(worker)?.relationship_id ?? null;
   // A job bound to a relationship stays with that relationship; an unbound job, or a worker with no relationship, has none to change.
@@ -166,9 +170,10 @@ export function createReturningPoll(store, options = {}) {
     WHERE worker=? AND builtin=? AND generation=? AND (has_due,due,settlement_seq,request_id)>(?,?,?,?)
     ORDER BY has_due,due,settlement_seq,request_id LIMIT ?`);
   const candidate = db.prepare(`SELECT c.*,a.execution AS __execution,e.seq AS __seq,
-      e.relationship AS __relationship,e.due_ms AS __due_ms
+      ${relationshipNow} AS __relationship,e.due_ms AS __due_ms
     FROM claims c LEFT JOIN assignments a ON a.request_id=c.request_id
       LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=c.request_id AND e.state='open' AND a.request_id IS NOT NULL
+      LEFT JOIN same_job_attempt_ledgers l ON l.job=c.request_id
     WHERE c.request_id=? AND c.worker=? AND c.state='active'
       AND (a.request_id IS NULL OR (a.status='claimed' AND a.cancelled_at IS NULL
         AND NOT (a.valid_until IS NOT NULL AND a.valid_until<=? AND COALESCE(a.valid_until_source,'')<>'queue_p90')))

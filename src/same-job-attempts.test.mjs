@@ -572,6 +572,33 @@ test('ending the relationship of the worker a job was handed to reaches that job
   assert.equal(f.job('job_rel').status,'cancelled');
 });
 
+test('after a hand-over, ending the relationship of the worker that disappeared leaves the job with its new worker',t=>{
+  for(const paired of [true,false]) {
+    const f=bridge(t);
+    for(const name of paired?['lark','muse']:['lark'])
+      f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'[]',?,'outbound_only','unknown','none',?)").run(`rel_${name}`,name,new Date(start).toISOString());
+    f.submit('job_old_rel'); f.claim('lark','job_old_rel'); f.quiet();
+    const b=f.claim('muse','job_old_rel');
+    // The new worker can take its own idle claim up again: its relationship is the one that counts now.
+    const claim=f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get('job_old_rel');
+    assert.equal(f.store.returningPoll.continuesTuple(claim,{worker:'muse',subject,connectionId:conn.muse}),true);
+    assert.deepEqual(f.store.endRelationship('rel_lark').cancelled,0);
+    assert.equal(f.job('job_old_rel').status,'claimed');
+    assert.equal(f.store.requesterRelationshipEnded('job_old_rel'),false);
+    f.store.owner('job_old_rel','owner');
+    assert.equal(f.store.publicationAuthority('job_old_rel').ended,false);
+    f.finish('muse',b,'completed','Done by the second worker');
+    assert.equal(f.job('job_old_rel').status,'finished');
+    f.store.owner('job_old_rel','owner');
+    if(!paired) continue;
+    // Ending the relationship of the worker that did the job revokes it, as for any other job.
+    f.store.endRelationship('rel_muse');
+    assert.equal(f.store.requesterRelationshipEnded('job_old_rel'),true);
+    assert.equal(f.store.publicationAuthority('job_old_rel').ended,true);
+    assert.throws(()=>f.store.owner('job_old_rel','owner'),/assignment not found/);
+  }
+});
+
 test('expiry fences the exact epoch: a late report is refused, the lane stays charged, and nothing is proved stopped',t=>{
   const f=bridge(t); f.store.workerUnmediatedEffects=()=>undefined;
   f.submit('job_e'); const c=f.claim('lark','job_e');
