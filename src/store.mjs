@@ -8094,6 +8094,7 @@ export class Store {
     const continuity=note===undefined?undefined:Store.clipBytes(redactOutput(note),4096);
     const actor='worker:'+subject;
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
+    sameJobAttempts.copyForMove(this,id);
     return this.transaction(()=>{
       const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
@@ -8825,6 +8826,7 @@ export class Store {
       for(const cleanup of rollback)cleanup();
       if(error instanceof FinishMovesJob) {
         let moved=null;
+        sameJobAttempts.copyForMove(this,id);
         try { moved=this.transaction(()=>this.moveOnFinishInTransaction(id,claimId,subject,worker,connectionId,error)); }
         catch(failed) { if(!(failed instanceof MoveUnavailable)) throw failed; }
         if(moved) return moved;
@@ -9459,6 +9461,7 @@ export class Store {
     for(const c of stale) {
       const {request_id}=c;
       try {
+        sameJobAttempts.copyForMove(this,request_id);
         const result=this.abandon(request_id,leaseExpiry(c));
         if(result?.stop_unproved) done.held.push(request_id);
         else if(result) done.push(request_id);
