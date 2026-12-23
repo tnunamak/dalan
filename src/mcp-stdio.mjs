@@ -48,7 +48,7 @@ import { returnThread } from './requester-thread.mjs';
 import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
-import { shortListHandler, shortListOn } from './mcp-short-list.mjs';
+import { shortListHandler, shortListOn, toolsSettingWarning } from './mcp-short-list.mjs';
 
 const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
@@ -1592,6 +1592,8 @@ async function* inputFrames(input, limit) {
 
 export async function main({ input = process.stdin, output = process.stdout, maxFrameBytes = MAX_INPUT_FRAME_BYTES, requesterWork = localRequesterWork, clientProfile, env = process.env } = {}) {
   const answer = shortListOn(env) ? shortListHandler(handleFrame) : handleFrame;
+  const warning = toolsSettingWarning(env);
+  if (warning) process.stderr.write(warning + '\n');
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0 || maxFrameBytes > MAX_INPUT_FRAME_BYTES) {
     throw new RangeError('invalid stdio frame limit');
   }

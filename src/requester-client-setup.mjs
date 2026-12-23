@@ -164,6 +164,8 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
   const dropStale = profile.config.staleKey && isRecord(stale) && stale !== holder && Object.hasOwn(stale, 'dalan');
   // A stale entry that differs from ours may hold the user's own edits: same rule as a differing current entry.
   if (dropStale && !matches(stale.dalan) && !replaceExisting) return { action: 'conflict' };
+  // An entry that moves from the old place is the person's own entry: it moves as it is, unless they asked to replace it.
+  const moved = dropStale && !replaceExisting && !Object.hasOwn(holder, 'dalan') ? stale.dalan : undefined;
   if (dropStale) delete stale.dalan;
   if (Object.hasOwn(holder, 'dalan')) {
     const same = matches(holder.dalan);
@@ -172,7 +174,7 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
   }
   const same = Object.hasOwn(holder, 'dalan') && matches(holder.dalan);
   const action = same && dropStale ? 'removed-stale' : Object.hasOwn(holder, 'dalan') ? 'replaced' : 'added';
-  if (!(same && dropStale)) holder.dalan = entry;
+  if (!(same && dropStale)) holder.dalan = moved ?? entry;
   return { text: `${JSON.stringify(document, null, 2)}\n`, action };
 }
 
@@ -240,7 +242,7 @@ export function detectBridgeHome(env = process.env) {
 
 // Print the fragment for one client, or with --write merge it into the client's own file. Neither path reads a route,
 // contacts Gozar or needs a running bridge. `say` receives status lines; the fragment goes to `out`.
-export function runClientSetup({ argv, env = process.env, platform = process.platform, out, say }) {
+export function runClientSetup({ argv, env = process.env, platform = process.platform, out, say, warn = line => process.stderr.write(line + '\n') }) {
   const options = parseClientSetupArgs(argv);
   if (options.client === undefined) throw new Error(`--client needs a name; ${CLIENT_SETUP_USAGE}`);
   const profile = requesterClientProfile(options.client);
@@ -248,7 +250,13 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
     if (value !== undefined && !literalAbsolutePath(value)) throw new Error(`${name} needs a literal absolute path; ${CLIENT_SETUP_USAGE}`);
   }
   const detected = options.home === undefined && !env.DALAN_HOME ? detectBridgeHome(env) : null;
-  const entry = serverEntry(profile, { env, command: options.command, home: options.home ?? detected?.home });
+  let entry = serverEntry(profile, { env, command: options.command, home: options.home ?? detected?.home });
+  const agent = profile.agentFile?.({ env });
+  if (agent && fs.existsSync(agent)) {
+    entry = withoutToolsChoice(entry);
+    // Printing, standard output is the fragment and nothing else.
+    (options.write ? say : warn)(`${agent} uses tools that the short list hides, so this entry needs the full list: ${TOOLS_ENV} left out or set to full.`);
+  }
   if (detected && options.write) say(`This entry uses your ${detected.kind} bridge home ${detected.home}. Pass --home ABSOLUTE_BRIDGE_HOME to use another.`);
   if (!options.write) {
     if (options.path !== undefined) throw new Error(`--path only applies with --write; ${CLIENT_SETUP_USAGE}`);
@@ -262,7 +270,7 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   const snapshot = snapshotConfigFile(file);
   const merged = mergeClientConfig(snapshot.text, profile, entry, file, options);
   if (merged.action === 'conflict') {
-    throw new Error(`The existing dalan entry in ${file} differs. Nothing was written. To preview the proposed entry, rerun with the same client, home and command but without --write or --path. To replace it, add --replace-existing to your original command.`);
+    throw new Error(`The existing dalan entry in ${file} differs. Nothing was written. To preview the proposed entry, rerun with the same client, home and command but without --write or --path. To replace it, add --replace-existing to your original command; the new entry also asks for the short tool list.`);
   }
   if (merged.action === 'unchanged') {
     say(`Already up to date: ${file}. Nothing was written.`);
@@ -271,6 +279,7 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   writeAtomically(file, merged.text, snapshot);
   const verb = merged.action === 'added' ? 'Added the dalan entry to'
     : merged.action === 'removed-stale' ? 'Removed the old entry from' : 'Replaced the dalan entry in';
-  say(`${verb} ${file}. Your other servers and settings are unchanged. Restart ${profile.name} to load it.`);
+  const shortened = merged.action === 'replaced' && (entry.env ?? entry.environment)?.[TOOLS_ENV] === 'short' ? ' It asks for the short tool list.' : '';
+  say(`${verb} ${file}.${shortened} Your other servers and settings are unchanged. Restart ${profile.name} to load it.`);
   return { client: profile.id, changed: true, action: merged.action, written: file };
 }

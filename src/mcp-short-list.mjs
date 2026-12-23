@@ -5,6 +5,8 @@
 
 export const TOOLS_ENV = 'DALAN_TOOLS';
 export const shortListOn = env => env?.[TOOLS_ENV] === 'short';
+export const toolsSettingWarning = env => (['short', 'full', '', undefined].includes(env?.[TOOLS_ENV]) ? null
+  : `dalan mcp: ${TOOLS_ENV}=${JSON.stringify(String(env[TOOLS_ENV]).slice(0, 40))} is not known (short or full); showing the full list`);
 
 export const SHORT_LIST = Object.freeze(['dalan_submit', 'dalan_wait', 'dalan_result', 'dalan_questions',
   'dalan_answer', 'dalan_inbox', 'dalan_jobs', 'dalan_cancel', 'dalan_publish', 'dalan_status', 'dalan_more']);
@@ -14,7 +16,7 @@ export const SHORT_INSTRUCTIONS = 'Local requester tools for a Dalan bridge. To 
 // One flat form. Each name is a top-level argument that the full dalan_submit accepts; the server checks the values.
 const text = description => ({ type: 'string', description });
 const submitForm = {
-  description: 'Give one job to a Dalan worker. Only brief is required. With repo and brief it is a reading job (a report, no patch); when the worker must change files, also set execution_scope to implementation. Returns the request_id to pass to dalan_wait. A refused job comes back with the reasons: change it and send again.',
+  description: 'Give one job to a Dalan worker. With repo and brief it is a reading job (a report, no patch); if files must change, set execution_scope to implementation. Returns the request_id for dalan_wait. A refusal gives the reasons: change the job and send again.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
     brief: text('The job, in plain words, used exactly as written.'),
     repo: text('GitHub owner/repo, when the job is about a repository.'),
@@ -25,13 +27,15 @@ const submitForm = {
     worker: text('Leave out unless the job needs one certain worker.'),
     follows: text('The request_id of a finished job that this one continues.'),
     after: text('The request_id of a job that must end before this one is sent.'),
-    request_id: text('Leave out. To send the very same job again, repeat the ID you chose the first time (8 to 128 letters, digits, _ or -).'),
+    consumer: text('Who takes the result in. Leave out for your session; else a real name (t3 thread, steward, owner-digest or session id), no placeholder.'),
+    tools: { type: 'array', items: { type: 'string' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. See dalan_tools.' },
+    request_id: text('Leave out. To resend the same job, repeat your first ID.'),
   } },
 };
 
 const MORE_TOOL = Object.freeze({
   name: 'dalan_more', title: 'Other Dalan tools',
-  description: 'The other Dalan tools, such as messaging a running worker, adding a note to a job, or reading an exact file a job returned. No arguments: the names. tool: how to use it. tool and arguments ({} when it takes none): run it. It does not send, cancel, publish or remove a job, or record a verdict.',
+  description: 'Other Dalan tools: message a running worker, add a note to a job, read a file a job returned. No arguments: the names. tool: how to use it. tool and arguments ({} if none): run it. It never sends, cancels, publishes or removes a job, or records a verdict.',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
     tool: text('A name from the list this tool gives.'),
     arguments: { type: 'object', description: 'The arguments of that tool.' },
@@ -40,34 +44,42 @@ const MORE_TOOL = Object.freeze({
 });
 
 // dalan_more runs these and no other, so a tool added to the full list stays shut until it is named here. A person who
-// lets their agent call dalan_more without asking has allowed no more than this: reading, checking a job without
-// sending it, and writing to a worker that already has one.
+// lets their agent call dalan_more without asking has allowed no more than this: it reads, checks a job without sending
+// it, or adds a note or a message to a job (and a message only with the job's request_id).
 export const MORE_RUNS = Object.freeze(['dalan_forecast', 'dalan_tell', 'dalan_note', 'dalan_artifact', 'dalan_tools',
-  'dalan_work_recover', 'dalan_work_artifact', 'dalan_work_questions', 'dalan_work_answer']);
+  'dalan_work_recover', 'dalan_work_artifact', 'dalan_work_questions']);
 
-// What to do instead of the others: each starts a job (which spends a worker's time and quota), ends or removes
-// something, or records a verdict for the user. `listed` ones are shown by dalan_more; the rest are not, because a
-// model that sees them tries them first.
+// The others are refused before their arguments are looked at, with what to do instead. A verdict is recorded as the
+// person's, so the agent is told to ask them; the rest it may do itself, by a tool of the short list where one fits.
+// `listed` ones are shown by dalan_more; the rest are not, because a model that sees them tries them first.
+const askUser = command => `Ask your user to run: ${command}; do not run it for them.`;
+const VERDICT = 'A verdict on a result is recorded as your user\'s';
+const CORRECT = 'Run: dalan submit --revises REQUEST_ID --brief TEXT (for a job that changed files, add --repo OWNER/REPO --change, or the new job has no repository and brings no patch)';
 const REFUSED = new Map([
-  ['dalan_accept', { listed: true, why: 'A verdict on a result is yours to record', run: 'dalan accept REQUEST_ID (or: dalan reject REQUEST_ID)' }],
-  ['dalan_untell', { listed: true, why: 'It removes a message', run: 'dalan untell MESSAGE_ID' }],
-  ['dalan_correct', { listed: true, why: 'It sends a new job and closes the earlier result to acceptance', run: 'dalan submit --revises REQUEST_ID --brief TEXT' }],
-  ['dalan_delegate', { why: 'It sends a job', run: 'dalan submit --brief TEXT', instead: 'dalan_submit' }],
-  ['dalan_work_offer', { why: 'It sends a job', run: 'dalan submit --brief TEXT', instead: 'dalan_submit' }],
-  ['dalan_work_follow', { why: 'It sends a job', run: 'dalan submit --follows REQUEST_ID --brief TEXT', instead: 'dalan_submit with follows' }],
-  ['dalan_work_correct', { why: 'It cancels a job and sends another', run: 'dalan submit --revises REQUEST_ID --brief TEXT' }],
-  ['dalan_work_withdraw', { why: 'It cancels a job', run: 'dalan cancel-if-queued REQUEST_ID', instead: 'dalan_cancel' }],
-  ['dalan_work_use', { why: 'A verdict on a result is yours to record', run: 'dalan decide REQUEST_ID WORD' }],
+  ['dalan_accept', { listed: true, why: VERDICT, next: askUser('dalan accept REQUEST_ID (or: dalan reject REQUEST_ID)') }],
+  ['dalan_untell', { listed: true, why: 'It removes a message', next: 'Run: dalan untell MESSAGE_ID' }],
+  ['dalan_correct', { listed: true, why: 'It sends a new job and closes the earlier result to acceptance', next: CORRECT }],
+  ['dalan_delegate', { why: 'It sends a job', next: 'Call dalan_submit.' }],
+  ['dalan_work_offer', { why: 'It sends a job', next: 'Call dalan_submit.' }],
+  ['dalan_work_follow', { why: 'It sends a job', next: 'Call dalan_submit with follows.' }],
+  ['dalan_work_correct', { why: 'It cancels a job and sends another', next: CORRECT }],
+  ['dalan_work_answer', { why: 'One tool of the short list answers questions', next: 'Call dalan_answer with id (the request_id), question_id and text.' }],
+  ['dalan_work_withdraw', { why: 'It cancels a job', next: 'To withdraw a job that is still queued and nothing else, run: dalan cancel-if-queued REQUEST_ID. dalan_cancel also stops a job that is already running.' }],
+  ['dalan_work_use', { why: VERDICT, next: askUser('dalan decide REQUEST_ID WORD') }],
 ]);
-const UNDECIDED = { why: 'It is not one of the tools dalan_more may run', run: 'dalan help --all' };
+const UNDECIDED = { why: 'It is not one of the tools dalan_more may run', next: 'Run: dalan help --all' };
+const NO_JOB = { why: 'Without a request_id the message goes to a worker outside any job, as a new instruction', next: 'Add request_id: the job the message is about.' };
 
 const toolResult = (value, isError = false) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
   ...(typeof value === 'string' ? {} : { structuredContent: value }), ...(isError ? { isError: true } : {}) });
 const badRequest = error => toolResult({ error, request_certainty: 'not_sent' }, true);
-const refusal = (name, { why, run, instead }) => toolResult({ code: 'not_run_by_dalan_more',
-  error: `${why}, so dalan_more does not run ${name}. Nothing was done.`,
-  ...(instead ? { use: `Call ${instead}.` } : {}), run_yourself: run, request_certainty: 'not_sent' }, true);
+const refusal = (name, { why, next }) => toolResult({ code: 'not_run_by_dalan_more',
+  error: `${why}, so dalan_more does not run ${name}. Nothing was done.`, next, request_certainty: 'not_sent' }, true);
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Through dalan_more a message names its job, and the tool's own description says so.
+const behindDoor = tool => (tool.name !== 'dalan_tell' ? tool : { ...tool,
+  inputSchema: { ...tool.inputSchema, required: [...tool.inputSchema.required, 'request_id'] } });
 
 // dalan_publish names the field where the full form of a job has it; the flat form has it at the top.
 const shortForm = tool => (tool.name === 'dalan_submit' ? { ...tool, ...submitForm }
@@ -90,7 +102,7 @@ export function shortListHandler(inner) {
     const full = await fullList(message, options);
     if (name === undefined) {
       const run = full.filter(tool => MORE_RUNS.includes(tool.name)).map(tool => `${tool.name}: ${tool.title}`);
-      const yours = full.filter(tool => REFUSED.get(tool.name)?.listed).map(tool => `${tool.name}: ${tool.title}. You run it: ${REFUSED.get(tool.name).run}`);
+      const yours = full.filter(tool => REFUSED.get(tool.name)?.listed).map(tool => `${tool.name}: ${tool.title}. ${REFUSED.get(tool.name).next}`);
       return { result: toolResult([...run, '', 'Not run by dalan_more:', ...yours].join('\n')) };
     }
     if (name === 'dalan_more') return { result: badRequest('dalan_more does not run itself') };
@@ -98,18 +110,13 @@ export function shortListHandler(inner) {
     const tool = full.find(row => row.name === name);
     const refused = MORE_RUNS.includes(name) ? undefined : REFUSED.get(name) ?? (tool ? UNDECIDED : undefined);
     if (!tool && !refused) return { result: badRequest('unknown tool; call dalan_more with no arguments for the names') };
+    if (refused) return { result: refusal(name, refused) };
     if (args === undefined) {
-      if (refused) return { result: refusal(name, refused) };
-      return { result: toolResult({ name, description: tool.description, inputSchema: tool.inputSchema }) };
+      const { description, inputSchema } = behindDoor(tool);
+      return { result: toolResult({ name, description, inputSchema }) };
     }
-    const call = { ...message, params: { ...rest, name, arguments: args } };
-    if (refused) {
-      // Continuing tools: let the handler make its own checks (contract version, Tasks, arguments) and refuse in place
-      // of the work itself. A Tasks request without the feature gets the handler's own refusal, which does nothing.
-      if (name.startsWith('dalan_work_')) return { frame: await inner(call, { ...options, requesterWork: async () => refusal(name, refused) }) };
-      if (name !== 'dalan_delegate' || tool) return { result: refusal(name, refused) };
-    }
-    return { frame: await inner(call, options) };
+    if (name === 'dalan_tell' && isRecord(args) && !args.request_id) return { result: refusal(name, NO_JOB) };
+    return { frame: await inner({ ...message, params: { ...rest, name, arguments: args } }, options) };
   }
 
   return async function handle(message, options = {}) {

@@ -16,6 +16,8 @@ The `claude-desktop` row in `src/requester-client-profile.mjs` sets the local st
 | Subagents / chaining | no | one conversation delegates one job at a time; a follow-up is a new job |
 | Agent-to-agent messaging | no | there is no agent inbox; `dalan_note`, `dalan_tell` and `dalan_untell` still send a note to a job or a message to a worker |
 
+With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
+
 ## Which platforms this covers
 
 The profile lists possible client settings locations. They are separate from

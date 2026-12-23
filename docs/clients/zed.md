@@ -15,6 +15,8 @@ Zed gets the plain-tool path: it has no native MCP Tasks and no push, so Dalan o
 | Notes and worker messages | Yes | `dalan_note`, `dalan_tell`, `dalan_untell` |
 | Host tools, apply, publish | Via Zed's terminal tool | The agent runs `dalan submit --tool FILE`, `dalan apply`, `dalan materialize` in its shell |
 
+With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
+
 Source note: Zed configures MCP servers under `context_servers` in its settings file (`~/.config/zed/settings.json` on Linux and macOS, `%APPDATA%\Zed\settings.json` on Windows). A local server is a `command` with `args` and an optional `env` object. Per the Zed documentation, Zed currently supports MCP's Tools and Prompts features and welcomes contributions toward Discovery, Sampling and Elicitation; it handles `notifications/tools/list_changed`. MCP Tasks are not part of its client support. See [zed.dev/docs/ai/mcp](https://zed.dev/docs/ai/mcp).
 
 ## From nothing to a delegated job

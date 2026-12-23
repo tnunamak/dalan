@@ -4,7 +4,7 @@
 
 ### Changes
 
-- **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list.
+- **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list. The tools not shown can be reached to read, or to add a note to a job; your agent asks you before a verdict is recorded.
 
 ## 0.9.110
 

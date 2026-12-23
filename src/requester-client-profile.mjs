@@ -73,6 +73,8 @@ export const REQUESTER_CLIENTS = Object.freeze([
   }),
   row({
     id: 'vscode-copilot', name: 'VS Code with GitHub Copilot', tasks: 'off', doc: 'vscode-copilot.md',
+    // The packaged `@dalan` agent in the user's agents folder (integrations/harnesses/copilot).
+    agentFile: ({ env }) => path.join((typeof env.COPILOT_HOME === 'string' && env.COPILOT_HOME.trim()) || path.join(homeDir(env), '.copilot'), 'agents', 'dalan.agent.md'),
     // VS Code documents 128 tools per chat request; the active harness and tool configuration decide availability.
     toolLimit: { max: 128, scope: 'per chat request' },
     config: {
@@ -126,6 +128,8 @@ export const REQUESTER_CLIENTS = Object.freeze([
   }),
   row({
     id: 'opencode', name: 'OpenCode', tasks: 'off', doc: 'opencode.md',
+    // The packaged `@dalan` agent (integrations/harnesses/opencode).
+    agentFile: ({ env }) => path.join(xdgConfig(env), 'opencode', 'agents', 'dalan.md'),
     toolTimeoutSec: WAIT_SECONDS + 5,
     config: {
       // v2.5 reads servers from mcp.servers.<name>; the schema marks the older direct mcp.<name> shape deprecated

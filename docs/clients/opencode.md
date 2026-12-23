@@ -15,6 +15,8 @@ OpenCode has no native MCP Tasks and no push channel, and it does not surface MC
 | Note to a job, message to a worker | `dalan_note`, `dalan_tell`, `dalan_untell` |
 | Host tools, chaining, apply or publish a patch | the `dalan` command in OpenCode's shell |
 
+With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
+
 Limits: no background push, so a finished job waits until the agent calls `dalan_wait` or `dalan_result`; no `dalan_delegate` (that tool needs MCP Tasks, which OpenCode does not declare, so the `opencode` profile leaves it out); each `dalan_wait` call holds at most 295 seconds (the 305-second client timeout less a 10-second margin; longer requests are lowered to it); human-only questions still need the bridge operator.
 
 ## Setup
@@ -47,7 +49,7 @@ Limits: no background push, so a finished job waits until the agent calls `dalan
    If OpenCode cannot start `dalan` from its `PATH`, add `--command "$(command -v dalan)"`. For a trial or a hand-started bridge, add `--home /absolute/path/to/the-running-bridge-home` (or run setup with `DALAN_HOME` set); the entry's `environment` then also carries `"DALAN_HOME": "..."`. A service made by `dalan service install` needs no `DALAN_HOME`. A project `opencode.json` works too: `--write --path ./opencode.json`.
 3. Check the registration with `opencode mcp list`; the Dalan tools appear with a `dalan_` prefix such as `dalan_dalan_submit`. Ask OpenCode to call `dalan_status` and confirm the bridge shown is the one you meant.
 
-Optionally copy the ready-made pieces from [integrations/harnesses/opencode](../../integrations/harnesses/opencode/README.md): the `@dalan` subagent (`dalan.md`) and the shared Dalan skill. They scope permissions so mutations still ask you first.
+Optionally copy the ready-made pieces from [integrations/harnesses/opencode](../../integrations/harnesses/opencode/README.md): the `@dalan` subagent (`dalan.md`) and the shared Dalan skill. They scope permissions so mutations still ask you first. When you copy `dalan.md`, set `DALAN_TOOLS` to `full` in the entry's `environment`, because that agent calls tools that the short list hides.
 
 ## Delegate one job and read its result
 

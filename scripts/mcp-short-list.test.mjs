@@ -61,7 +61,7 @@ test('the short list is eleven tools under 10,000 bytes, with one way to send, f
     assert.doesNotMatch(instructions, /dalan_work_|dalan_delegate/);
     const submit = tools[0].inputSchema;
     assert.deepEqual(submit.required, ['brief']);
-    assert.deepEqual(Object.keys(submit.properties), ['brief', 'repo', 'base', 'execution_scope', 'publication', 'base_ref', 'worker', 'follows', 'after', 'request_id']);
+    assert.deepEqual(Object.keys(submit.properties), ['brief', 'repo', 'base', 'execution_scope', 'publication', 'base_ref', 'worker', 'follows', 'after', 'consumer', 'tools', 'request_id']);
     assert.equal(tools.at(-1).annotations.destructiveHint, true);
   }
 });
@@ -141,23 +141,26 @@ const SHUT = {
   dalan_work_correct: { assignment: work, subagent_id: HANDLE, prior_request_id: ID },
   dalan_work_withdraw: { subagent_id: HANDLE, request_id: ID, command_key: 'k' },
   dalan_work_use: { subagent_id: HANDLE, request_id: ID, use: 'accepted' },
+  dalan_work_answer: { subagent_id: HANDLE, request_id: ID, question_id: 'q1', text: 'a' },
 };
+const VERDICTS = ['dalan_accept', 'dalan_work_use'];
 
 test('every name is in the short list, run by dalan_more, or refused by it', () => {
   const sorted = names => [...names].sort();
   assert.deepEqual(sorted(advertisedToolNames()), sorted([...SHORT_LIST.filter(name => name !== 'dalan_more'), ...MORE_RUNS, ...Object.keys(SHUT)]));
 });
 
-test('dalan_more sends, cancels, removes and records nothing, and names what to do instead', async () => {
+test('dalan_more sends, cancels, removes and records nothing, before it looks at the arguments', async () => {
   const meta = modern(TASKS);
   const ran = await recording(async options => {
     for (const [name, args] of Object.entries(SHUT)) {
-      for (const given of [args, undefined]) {
-        const reply = await more(name, given, { ...options, meta });
-        assert.equal(reply.result.isError, true, `${name} ${textOf(reply)}`);
-        assert.equal(reply.result.structuredContent.code, 'not_run_by_dalan_more', `${name} ${textOf(reply)}`);
-        assert.match(reply.result.structuredContent.run_yourself, /^dalan /, name);
-        assert.equal(reply.result.resultType, 'complete');
+      for (const given of [args, undefined, {}, { bogus: 1 }, { require_native_tasks: true }]) {
+        for (const request of [meta, modern({})]) {
+          const reply = await more(name, given, { ...options, meta: request });
+          assert.equal(reply.result.isError, true, `${name} ${textOf(reply)}`);
+          assert.equal(reply.result.structuredContent.code, 'not_run_by_dalan_more', `${name} ${textOf(reply)}`);
+          assert.equal(reply.result.resultType, 'complete');
+        }
       }
     }
     for (const name of SHORT_LIST.filter(name => name !== 'dalan_more')) {
@@ -165,24 +168,37 @@ test('dalan_more sends, cancels, removes and records nothing, and names what to 
       assert.equal(reply.result.isError, true, name);
       assert.ok(textOf(reply).includes(`call ${name} by its own name`), `${name} ${textOf(reply)}`);
     }
+    const tell = await more('dalan_tell', { text: 'Start something else.', worker: 'alpha' }, options);
+    assert.equal(tell.result.structuredContent.code, 'not_run_by_dalan_more');
+    assert.match(textOf(tell), /outside any job.*request_id/);
   });
   assert.deepEqual(ran, { spawned: [], worked: [] });
+});
+
+test('a verdict is left to the user by name; other refusals name the short-list tool or the command', async () => {
+  const next = async name => (await more(name, SHUT[name])).result.structuredContent.next;
+  for (const name of VERDICTS) assert.match(await next(name), /^Ask your user to run: dalan .*; do not run it for them\.$/, name);
+  for (const name of Object.keys(SHUT).filter(name => !VERDICTS.includes(name))) assert.doesNotMatch(await next(name), /your user/, name);
+  assert.match(await next('dalan_work_answer'), /^Call dalan_answer/);
+  assert.match(await next('dalan_work_offer'), /^Call dalan_submit/);
+  assert.match(await next('dalan_work_withdraw'), /dalan cancel-if-queued REQUEST_ID.*dalan_cancel also stops a job that is already running/);
+  const listed = textOf(await more());
+  assert.match(listed, /^dalan_accept: .*Ask your user to run: dalan accept REQUEST_ID .*; do not run it for them\.$/m);
+  assert.doesNotMatch(listed, /You run it/);
 });
 
 test('dalan_more lists the names, says how to use one, and runs it as a direct call would', async () => {
   const listed = textOf(await more());
   for (const name of MORE_RUNS) assert.match(listed, new RegExp(`^${name}: `, 'm'));
   for (const name of ['dalan_work_use', 'dalan_work_offer', 'dalan_submit', 'dalan_cancel']) assert.doesNotMatch(listed, new RegExp(`^${name}:`, 'm'));
-  assert.match(listed, /^dalan_accept: .*dalan accept REQUEST_ID/m);
-
   for (const [tool, args] of [['', {}], ['', undefined], [undefined, {}]]) assert.equal(textOf(await more(tool, args)), listed, JSON.stringify([tool, args]));
 
   const how = (await more('dalan_tell')).result.structuredContent;
-  assert.deepEqual(how.inputSchema.required, ['text']);
+  assert.deepEqual(how.inputSchema.required, ['text', 'request_id']);
 
   const ran = await recording(async options => {
-    await more('dalan_tell', { text: 'Keep Node 20.' }, options);
-    await call('dalan_tell', { text: 'Keep Node 20.' }, { handler: handleFrame, ...options });
+    await more('dalan_tell', { text: 'Keep Node 20.', request_id: ID }, options);
+    await call('dalan_tell', { text: 'Keep Node 20.', request_id: ID }, { handler: handleFrame, ...options });
     await more('dalan_work_recover', { request_id: ID, contract_version: 1 }, options);
   });
   assert.deepEqual(ran.spawned[0].command, ran.spawned[1].command);
@@ -194,19 +210,15 @@ test('dalan_more lists the names, says how to use one, and runs it as a direct c
   }
 });
 
-test('a wrong contract version, a missing Tasks feature and an artifact limit are refused as in a direct call', async () => {
-  const same = async (name, args, meta) => {
-    const direct = await call(name, args, { handler: handleFrame, meta });
-    const behind = await more(name, args, { meta });
-    assert.deepEqual(behind, direct, name);
+test('a wrong contract version and an artifact limit are refused as in a direct call', async () => {
+  const same = async (name, args) => {
+    const direct = await call(name, args, { handler: handleFrame });
+    assert.deepEqual(await more(name, args), direct, name);
     return direct;
   };
   const version = await same('dalan_work_recover', { request_id: ID, contract_version: 99 });
   assert.equal(version.result.isError, true);
   assert.match(textOf(version), /contract/i);
-  // Without the feature these two get the handler's refusal, not dalan_more's.
-  assert.equal((await same('dalan_work_offer', { require_native_tasks: true }, modern({}))).error.code, -32021);
-  assert.equal((await same('dalan_delegate', { brief: 'Read.' }, modern({}))).error.code, -32021);
 
   const big = { id: 'art_' + 'a'.repeat(12), sha256: 'a'.repeat(64), size: 600 * 1024 };
   const ran = await recording(async () => {
@@ -256,6 +268,61 @@ test('a new entry asks for the short list, and an entry made before is left as i
       // Any other difference is still a conflict.
       assert.equal(mergeClientConfig(file({ ...old, [key]: { DALAN_HOME: '/another' } }), profile, entry).action, 'conflict', row.id);
     }
+  }
+});
+
+test('consumer and tools given to the short dalan_submit reach the job as from the full one', async () => {
+  const ran = await recording(async () => {
+    for (const handler of [short, handleFrame]) await call('dalan_submit', { brief: 'Read.', worker: 'alpha', request_id: ID, consumer: 'owner-digest', tools: ['unit'] }, { handler });
+  }, () => ({ request_id: ID, status: 'queued' }));
+  const sent = ran.spawned.filter(run => run.command[0] === 'submit');
+  assert.equal(sent.length, 2);
+  assert.ok(sent[0].command.includes('owner-digest') && sent[0].command.includes('unit'), sent[0].command.join(' '));
+  assert.deepEqual(sent[0], sent[1]);
+});
+
+test('an unknown value of the setting is named once on stderr, and the full list is shown', () => {
+  for (const [value, warned] of [['Short', true], ['compact', true], ['full', false], ['short', false], ['', false]]) {
+    const run = spawnSync(process.execPath, [bin, 'mcp'], { env: { ...env, DALAN_TOOLS: value }, encoding: 'utf8', timeout: 20_000, input: JSON.stringify(request(1, 'tools/list')) + '\n' });
+    assert.equal(run.stderr.split('\n').filter(line => line.includes('DALAN_TOOLS')).length, warned ? 1 : 0, `${value}: ${run.stderr}`);
+    assert.equal(JSON.parse(run.stdout).result.tools.length, value === 'short' ? 11 : 27, value);
+  }
+});
+
+test('an entry in the client\'s old place moves as it is', () => {
+  const rows = REQUESTER_CLIENTS.filter(row => row.config.staleKey);
+  assert.ok(rows.length);
+  for (const row of rows) {
+    const profile = requesterClientProfile(row.id);
+    const entry = serverEntry(profile, { env: {} });
+    const nest = (keys, value) => keys.reduceRight((inner, part) => ({ [part]: inner }), value);
+    const old = { type: 'local', command: ['dalan', 'mcp', '--client', row.id], enabled: true, timeout: 305000 };
+    for (const own of [old, { ...old, environment: { DALAN_TOOLS: 'full' } }]) {
+      const merged = mergeClientConfig(JSON.stringify(nest(row.config.staleKey, { dalan: own })), profile, entry, 'f');
+      let holder = JSON.parse(merged.text);
+      for (const part of row.config.key) holder = holder[part];
+      assert.deepEqual(holder.dalan, own, row.id);
+      const asked = JSON.parse(mergeClientConfig(JSON.stringify(nest(row.config.staleKey, { dalan: own })), profile, entry, 'f', { replaceExisting: true }).text);
+      assert.deepEqual(row.config.key.reduce((holder, part) => holder[part], asked).dalan, entry, row.id);
+    }
+  }
+});
+
+test('setup leaves the full list where the packaged @dalan agent is installed', () => {
+  const rows = REQUESTER_CLIENTS.filter(row => row.agentFile);
+  assert.deepEqual(rows.map(row => row.id).sort(), ['opencode', 'vscode-copilot']);
+  for (const row of rows) {
+    const agentHome = fs.mkdtempSync(path.join(home, 'agent-'));
+    const at = { ...env, HOME: agentHome };
+    const setup = () => spawnSync(process.execPath, [bin, 'setup', '--client', row.id], { env: at, encoding: 'utf8', timeout: 20_000 });
+    assert.match(setup().stdout, /DALAN_TOOLS/, row.id);
+    const file = row.agentFile({ env: at });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'agent');
+    const run = setup();
+    assert.equal(run.status, 0, run.stderr);
+    assert.doesNotMatch(run.stdout, /DALAN_TOOLS/, row.id);
+    assert.match(run.stderr, /needs the full list/, row.id);
   }
 });
 

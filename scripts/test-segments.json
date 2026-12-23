@@ -989,5 +989,6 @@
   "node scripts/finish-check-folder-test.mjs",
   "node --test src/local-work.test.mjs",
   "node --test src/requester-advice-submit-codes.test.mjs",
-  "node --test scripts/mcp-short-list.test.mjs"
+  "node --test scripts/mcp-short-list.test.mjs",
+  "node --test scripts/mcp-short-list-correction.test.mjs"
 ]

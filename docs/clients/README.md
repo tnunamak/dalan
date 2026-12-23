@@ -80,6 +80,8 @@ Ready-made setups for more clients ship in the `integrations/harnesses` folder: 
 | Note to a job, message to a worker | `dalan_note`, `dalan_tell`, `dalan_untell` | `dalan note`, `dalan tell`, `dalan untell` | [Questions and messages](../features/messaging.md) |
 | Apply or publish a patch | none yet | `dalan apply`, `dalan materialize` | [Publish a pull request](../features/publish-pr.md) |
 
+The table names the tools of the full list. With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, an agent reaches some of them through `dalan_more`, which leaves sending, cancelling and verdicts to their own tool or command.
+
 ## Windows: a Windows app with Dalan inside WSL
 
 Dalan runs inside WSL (Windows Subsystem for Linux), not natively on Windows. A client that runs on Windows itself (Claude Desktop, Cursor, VS Code) cannot start a Linux program directly. Start it through `wsl.exe`, which runs a command inside your Linux distribution.
