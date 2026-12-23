@@ -82,21 +82,21 @@ test('the Dalan tools fit every documented tool-count limit', () => {
 
 test('server entries carry the client launch shape and only an explicit home', () => {
   const entry = id => serverEntry(requesterClientProfile(id), { env: { DALAN_HOME: '' } });
-  assert.deepEqual(entry('cursor'), { command: 'dalan', args: ['mcp', '--client', 'cursor'] });
-  assert.deepEqual(entry('vscode-copilot'), { type: 'stdio', command: 'dalan', args: ['mcp', '--client', 'vscode-copilot'], tools: ['*'] });
-  assert.deepEqual(entry('opencode'), { type: 'local', command: ['dalan', 'mcp', '--client', 'opencode'], enabled: true, timeout: 305000 });
-  assert.deepEqual(entry('codex-cli'), { command: 'dalan', args: ['mcp', '--client', 'codex-cli'], tool_timeout_sec: 340 });
+  assert.deepEqual(entry('cursor'), { command: 'dalan', args: ['mcp', '--client', 'cursor'], env: { DALAN_TOOLS: 'short' } });
+  assert.deepEqual(entry('vscode-copilot'), { type: 'stdio', command: 'dalan', args: ['mcp', '--client', 'vscode-copilot'], env: { DALAN_TOOLS: 'short' }, tools: ['*'] });
+  assert.deepEqual(entry('opencode'), { type: 'local', command: ['dalan', 'mcp', '--client', 'opencode'], enabled: true, timeout: 305000, environment: { DALAN_TOOLS: 'short' } });
+  assert.deepEqual(entry('codex-cli'), { command: 'dalan', args: ['mcp', '--client', 'codex-cli'], tool_timeout_sec: 340, env: { DALAN_TOOLS: 'short' } });
   const homed = serverEntry(requesterClientProfile('opencode'), { env: {}, home: '/b/home', command: '/usr/bin/dalan' });
   assert.deepEqual(homed.command, ['/usr/bin/dalan', 'mcp', '--client', 'opencode']);
-  assert.deepEqual(homed.environment, { DALAN_HOME: '/b/home' });
+  assert.deepEqual(homed.environment, { DALAN_TOOLS: 'short', DALAN_HOME: '/b/home' });
   assert.deepEqual(serverEntry(requesterClientProfile('zed'), { env: { DALAN_HOME: '/e/home' }, command: '/usr/bin/dalan' }),
-    { command: '/usr/bin/dalan', args: ['mcp', '--client', 'zed'], env: { DALAN_HOME: '/e/home' } });
+    { command: '/usr/bin/dalan', args: ['mcp', '--client', 'zed'], env: { DALAN_TOOLS: 'short', DALAN_HOME: '/e/home' } });
   // DALAN_HOME gets the same literal-path check as --home: clients such as VS Code expand ${...}.
   assert.throws(() => serverEntry(requesterClientProfile('vscode-copilot'), { env: { DALAN_HOME: '/x/${HOME}' } }), /DALAN_HOME ".*" needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home/);
   assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: '/x/\u0007' } }), /DALAN_HOME ".*" needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home/);
   // R-147: a home that did not come from DALAN_HOME (a detected one) is checked the same way, and the message names it.
   assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: {}, home: '/srv/${HOME}/dalan' }), /--home "\/srv\/\$\{HOME\}\/dalan" needs a literal absolute path; set DALAN_HOME/);
-  assert.deepEqual(serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: 'relative-home' } }).env, { DALAN_HOME: path.resolve('relative-home') });
+  assert.deepEqual(serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: 'relative-home' } }).env, { DALAN_TOOLS: 'short', DALAN_HOME: path.resolve('relative-home') });
   // Apps that start servers without a shell or a PATH lookup get this Node and this launcher by absolute path.
   for (const id of ['zed', 'claude-desktop']) {
     const absolute = serverEntry(requesterClientProfile(id), { env: {} });
@@ -136,11 +136,11 @@ test('print mode takes the bridge home and executable from flags or the environm
   const bridge = path.join(home, 'bridge home');
   const flagged = JSON.parse(cli(home, ['setup', '--client', 'vscode-copilot', '--command', bin, '--home', bridge]).stdout);
   assert.deepEqual(flagged.mcpServers.dalan, {
-    type: 'stdio', command: bin, args: ['mcp', '--client', 'vscode-copilot'], env: { DALAN_HOME: bridge }, tools: ['*'],
+    type: 'stdio', command: bin, args: ['mcp', '--client', 'vscode-copilot'], env: { DALAN_TOOLS: 'short', DALAN_HOME: bridge }, tools: ['*'],
   });
   assert.equal(fs.existsSync(bridge), false, 'printing must not initialize a bridge');
   const fromEnv = JSON.parse(cli(home, ['setup', '--client', 'cursor'], { DALAN_HOME: bridge }).stdout);
-  assert.deepEqual(fromEnv.mcpServers.dalan.env, { DALAN_HOME: bridge });
+  assert.deepEqual(fromEnv.mcpServers.dalan.env, { DALAN_TOOLS: 'short', DALAN_HOME: bridge });
   const toml = cli(home, ['setup', '--client', 'codex-cli', '--home', bridge]).stdout;
   assert.match(toml, /^\[mcp_servers\.dalan\.env\]$/m);
   assert.match(toml, new RegExp(`^DALAN_HOME = ${JSON.stringify(bridge).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
@@ -241,7 +241,7 @@ test('--write creates the file for a fresh home and honors --path', () => {
   const created = cli(home, ['setup', '--client', 'windsurf', '--write'], fixtureEnv(home));
   assert.equal(created.status, 0, created.stderr);
   const file = path.join(home, '.codeium', 'windsurf', 'mcp_config.json');
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { mcpServers: { dalan: { command: 'dalan', args: ['mcp', '--client', 'windsurf'] } } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { mcpServers: { dalan: { command: 'dalan', args: ['mcp', '--client', 'windsurf'], env: { DALAN_TOOLS: 'short' } } } });
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const elsewhere = path.join(home, 'custom', 'mcp.json');
   assert.equal(cli(home, ['setup', '--client', 'opencode', '--write', '--path', elsewhere], fixtureEnv(home)).status, 0);
@@ -474,9 +474,9 @@ test('setup writes the bridge home it finds: a trial home or a recorded service 
   const gemini = cli(home, ['setup', '--client', 'gemini-cli', '--write'], env);
   assert.equal(gemini.status, 0, gemini.stderr);
   assert.match(gemini.stdout, /your trial bridge home /);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8')).mcpServers.dalan.env, { DALAN_HOME: trial });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8')).mcpServers.dalan.env, { DALAN_TOOLS: 'short', DALAN_HOME: trial });
   assert.equal(cli(home, ['setup', '--client', 'opencode', '--write'], env).status, 0);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp.servers.dalan.environment, { DALAN_HOME: trial });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp.servers.dalan.environment, { DALAN_TOOLS: 'short', DALAN_HOME: trial });
   const toml = cli(home, ['setup', '--client', 'codex-cli'], env).stdout;
   assert.match(toml, new RegExp(`^DALAN_HOME = ${JSON.stringify(trial).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
   // A home recorded by `dalan service install` is preferred over the trial home; --home beats both.
@@ -486,7 +486,7 @@ test('setup writes the bridge home it finds: a trial home or a recorded service 
   fs.writeFileSync(path.join(home, '.config', 'dalan', 'home'), `${service}\n`);
   assert.equal(JSON.parse(cli(home, ['setup', '--client', 'cursor'], env).stdout).mcpServers.dalan.env.DALAN_HOME, service);
   assert.equal(JSON.parse(cli(home, ['setup', '--client', 'cursor', '--home', '/b/home'], env).stdout).mcpServers.dalan.env.DALAN_HOME, '/b/home');
-  // With no bridge home anywhere the entry stays as it was.
+  // With no bridge home anywhere the entry names none.
   const bare = scratch();
-  assert.equal(JSON.parse(cli(bare, ['setup', '--client', 'cursor'], fixtureEnv(bare)).stdout).mcpServers.dalan.env, undefined);
+  assert.deepEqual(JSON.parse(cli(bare, ['setup', '--client', 'cursor'], fixtureEnv(bare)).stdout).mcpServers.dalan.env, { DALAN_TOOLS: 'short' });
 });

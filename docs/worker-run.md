@@ -1,0 +1,81 @@
+# Let Dalan start your agent for each job
+
+`dalan worker run` waits for jobs, and starts a command of yours for each one. You leave a terminal open. You do not type anything into the second agent, and it needs no connection to Dalan.
+
+```sh
+dalan worker run NAME -- COMMAND...
+```
+
+`NAME` is a worker of your Dalan, and the command runs on the same computer as the Dalan service. It has been run with these two:
+
+```sh
+dalan worker run NAME -- claude -p --permission-mode acceptEdits
+dalan worker run NAME -- opencode run --standalone --auto
+```
+
+OpenCode 1.x does not know `--standalone`; leave it out there. `dalan try --local` prints the line that fits the OpenCode it finds. On OpenCode 2 keep it: without it the work runs in OpenCode's background program, which the runner cannot stop.
+
+Read this before you start it: **the command runs with your own rights, without a sandbox.** The text of a job can come from outside, for example from a GitHub issue that your agent read. `opencode run --auto` approves every tool call that your OpenCode settings do not deny.
+
+## First start
+
+The first start for a worker asks you to type six characters, as every sign-in of a worker does. It is not asked again while the sign-in lasts.
+
+Beside `dalan try --local`, the trial prints the whole line for a second terminal, with its `DALAN_HOME`. Answer `y` in the trial's terminal if it shows the code that the runner printed. With a service of your own, no `DALAN_HOME` is needed.
+
+A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`. To change code, the worker also needs repository tools: `dalan service workspace on`. A trial has them. Run it again after you add a worker. Without them the runner says so and does not start your command for a job that changes code.
+
+## What happens for each job
+
+1. Dalan makes a new folder with the exact commit of the job. It fetches with your own Git sign-in, so a private repository works when `git fetch` works for you. Files that Dalan withholds are not in the folder.
+2. It starts the command in that folder, with the job as its last argument. You see what the command says while it runs.
+3. It sends back the changes and what the command said, removes the folder when nothing in it would be lost, and waits for the next job. A very long answer keeps its start and its end, and says that the middle was cut.
+
+The result line says `done` or `blocked`. `not tested` means that the command reported no test run; `the worker says: tests passed` is what the command printed, not a check by Dalan.
+
+## When the command does not deliver
+
+A job is `blocked` when its command stopped with an error after 30 s or more, reached the time limit, ended without saying anything, or changed no file for a job that should change code. The report names the worker, says which of these happened and gives the command's last lines. A program cannot tell a used-up allowance from another error, so **Dalan does not give such a job to another worker by itself**. Send it again, to the same worker or to another allowed one, if you want that.
+
+## When the folder stays
+
+**A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** There are two exceptions: a job that you cancelled, and a folder that holds nothing but ignored files after its result arrived (see below). In every other case (a finished job, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
+
+- changed or new files that could not be sent, for example a symbolic link, a file that is too large, more than 200 new files, or a repository inside the repository;
+- commits on another branch, commits before one that put a file back as it was at the start, and a stash. Of several commits on the same file you get the last state; the steps before it do not keep the folder;
+- files that the repository ignores, such as `node_modules/` or a report written to an ignored folder;
+- files that the command wrote beside the working folder;
+- a change that Dalan does not hand out, because it holds something that looks like a password or token;
+- anything, when the folder can no longer be read with git.
+
+The job's result, or its progress when the job went back to the queue, says the same. After a job that did deliver its result, a folder that holds nothing but ignored files stays only until a later job leaves such files, so that they cannot fill the disk. The other kept folders stay until you delete them; they are under `worker-run/NAME/jobs` in Dalan's data folder.
+
+After a result that Dalan would not take, the runner also stops. While Dalan does not answer, the runner tries again, and after a minute it says what it waits for.
+
+## Inside a job
+
+The agent that the command starts is the worker, so it cannot hand the work on. Its Dalan plugin refuses to send jobs, and the `dalan` command only reads: `submit`, `correct`, `cancel`, `materialize` (publishing), `worker allow` and `deny`, `checks enable`, `connect` and every other command that sends work or changes a setting answer `You are the worker; do this work yourself.`
+
+This stops mistakes, not a hostile agent. The command runs with your own rights, so a program that means to can get around it.
+
+## Stop, limits and failures
+
+- **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command. When Dalan does not answer, the runner says that Dalan still holds the job; start it again to settle that.
+- **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
+- **`--max 60m`** is the longest one job may take; `90s` and `2h` work too.
+- **`--quiet`** keeps the command's output off the terminal.
+- **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again.
+- **Three jobs in a row that fail within 30 s** also stop the runner.
+- **A runner that was killed** stops what its command left running when you start it again, then puts that job back. If it cannot prove that the command has stopped, it says so and takes no job.
+
+## Not covered
+
+- One job at a time for each worker name.
+- Changes go back as one patch: no symbolic links, no new submodules, and no file whose own part of the patch is over 256 KB.
+- A command cannot ask you a question while it works, and reads no notes: a note you send then is not given to it, and the job's result says so.
+- The runner does not start by itself after a restart of the computer.
+- On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, a later start cannot prove that a command has stopped when its first process has ended, and a process that leaves the command's process group is not found.
+- On Linux, a process that leaves the group and also clears its environment is not found.
+- A job that should only answer is reported `done` when its command exits successfully, also when what it printed is a message that a usage limit was reached. Read the answer.
+
+A worker on another computer cannot use `worker run`. [Waking a worker](pull-workers.md) shows the other ways.

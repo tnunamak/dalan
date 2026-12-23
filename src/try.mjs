@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { cliCommand } from './cli-name.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
+import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { workerPrompt } from './worker-prompt.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
@@ -147,25 +148,33 @@ export function parsePending(result) {
       code: p.code, worker: typeof p.worker === 'string' ? p.worker : '', client_id: p.client_id, client_name: typeof p.client_name === 'string' ? p.client_name : '', redirect_uri: p.redirect_uri,
       resource: typeof p.resource === 'string' ? p.resource : '', scopes: [...p.scopes], native: p.native === true,
       expires_in_seconds: Number.isFinite(p.expires_in_seconds) ? p.expires_in_seconds : null,
+      ...(p.approval ? { approval: p.approval } : {}),
     };
   });
   return { window: result.window, pending };
 }
 
-// Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their browser page does.
-export const SEVERAL_SIGN_INS = 'More than one sign-in has asked for this worker. Approve only the code that your own browser page shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.';
+// Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their own page or terminal does.
+export const SEVERAL_SIGN_INS = "More than one sign-in has asked for this worker. Approve only the code that your own browser page or \"dalan worker run\" terminal, or your teammate's, shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.";
 
-// What the owner sees for one attempt. The resource is the MCP URL the app asked to use. A bridge that does not report
+// A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
+export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
+// The grants an answer was given to. A trial reads them again after the answer and asks once more when they differ.
+export const sameApproval = (a, b) => JSON.stringify(a.approval) === JSON.stringify(b.approval);
+export const APPROVAL_CHANGED = 'What this worker may do changed while you were reading. Nothing is approved yet: read it again.';
+
+// What the owner sees for one attempt: first what approval means, then the IDs. The resource is the MCP URL the app asked to use. A bridge that does not report
 // it is shown as such (not hidden), and a resource that is not this bridge's own URL blocks approval.
-export function describeAttempt(attempt, expectedResource) {
+export function describeAttempt(attempt, expectedResource, ending = trialEnding(), command = 'dalan') {
   const q = value => JSON.stringify(untrusted(value, 200));
   const resourceMatches = attempt.resource === '' ? null : attempt.resource === expectedResource;
   const resourceLine = resourceMatches === null ? 'resource    (not reported: this bridge did not say which resource the app asked for)'
     : resourceMatches ? `resource    ${q(attempt.resource)}` : `resource    ${q(attempt.resource)}  <-- NOT this bridge's MCP URL`;
   const text = [
-    `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(attempt.client_name)}`,
+    ...pendingSummary(attempt, { ending, command }), approveIfShown(attempt.code), '',
+    `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(shownName(attempt.client_name))}`,
     `redirect    ${JSON.stringify(String(attempt.redirect_uri ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim())}`, resourceLine, `scopes      ${attempt.scopes.map(q).join(' ')}`,
-    ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel.'] : []),
+    ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened or your "dalan worker run" terminal, or the code the person at the worker read to you over a trusted channel.'] : []),
   ].join('\n');
   return { text, blocked: resourceMatches === false, resourceReported: resourceMatches !== null };
 }
@@ -319,6 +328,18 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
+// The line that starts the user's agent for each job. OpenCode 2 runs `run` in a background program unless it is told
+// `--standalone`, and OpenCode 1 does not know that flag. When the version cannot be read, the form for 1.x is given:
+// that is what `npm install -g opencode-ai` installs today.
+export async function openCodeRun(env) {
+  const major = await new Promise(resolve => {
+    const child = execFile('opencode', ['--version'], { env: { PATH: env.PATH, HOME: env.DALAN_CALLER_HOME ?? env.HOME }, timeout: 10_000 },
+      (error, stdout) => resolve(error ? null : Number(/(\d+)\.\d+\.\d+/.exec(stdout)?.[1]) || null));
+    child.stdin?.end();
+  });
+  return { words: major >= 2 ? 'opencode run --standalone --auto' : 'opencode run --auto', known: major !== null };
+}
+
 export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
   // The mode is asked only on a terminal. A pipe, CI or `< /dev/null` never opens a public route: it runs the local self-check.
@@ -446,14 +467,15 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   errorContext.logFile = logFile;
   errorContext.shellLog = shellQuote(logFile);
   let server = null, exited = true, stopped = Promise.resolve();
-  let listening = false, addressInUse = false;
+  let listening = false, addressInUse = false, killed = false;
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600);
     try { fs.fchmodSync(log, 0o600); } finally { fs.closeSync(log); }
     listening = false;
     addressInUse = false;
+    killed = false;
     // Server output is sanitized line by line before it is persisted; a partial line is held until it completes.
-    server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port), DALAN_TRIAL_WORKER: WORKER }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
     exited = false;
     const child = server;
     const sinks = [child.stdout, child.stderr].map(stream => {
@@ -462,6 +484,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         // The masker emits complete lines even when the child splits a marker across chunks.
         listening ||= /^MCP listening(?:[ \t]|$)/m.test(text);
         addressInUse ||= /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(text);
+        signInEnded ||= /^Trial sign-in ended\./m.test(text);
+        signInNotEnded ??= /^Trial sign-in not ended: (.*)/m.exec(text)?.[1] ?? null;
       });
       stream.setEncoding('utf8').on('data', chunk => persist(chunk));
       return persist;
@@ -475,7 +499,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     if (exited) return;
     server.kill('SIGTERM');
     await Promise.race([stopped, sleep(5000)]);
-    if (!exited) { server.kill('SIGKILL'); await stopped; }
+    if (!exited) { killed = true; server.kill('SIGKILL'); await stopped; }
   };
   const waitForListening = async () => {
     for (let waited = 0; !listening; waited += 100) {
@@ -487,6 +511,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   };
 
   let cleanupOnExit = false, failure;
+  // What the bridge says about the sign-in it ends as it stops.
+  let signInEnded = false, signInNotEnded = null;
   try {
     if (!await cleanupTrial()) {
       throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
@@ -542,7 +568,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       return requestId;
     };
     const job = async requestId => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
-    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
+    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json', '--verbose'])));
 
     // 1. The built-in demo worker: real pairing, a real MCP session, real job tools. Ctrl-C stops every step.
     const demoId = await submit();
@@ -594,21 +620,29 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     } else {
       const jobId = await submit();
       say('');
-      say('Connect your worker as an HTTP MCP server with OAuth:');
+      // The short way first: a new user starts at the top.
+      say(`Job ${jobId} is queued for your worker. Let Dalan start your agent for each job. Run this in a second terminal:`);
+      const agent = await openCodeRun(env);
+      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${agent.words}`));
+      say(`The part after -- can be another agent's command.${agent.known ? '' : ' With OpenCode 2, add --standalone after run.'}`);
+      say('');
+      say('Or connect your worker yourself, as an HTTP MCP server with OAuth:');
       say(`  MCP URL file: ${urlFile}`);
       say(`  MCP URL (secret hidden): ${shownMcpUrl}`);
       say('  Keep the URL private.');
       say(`  How to connect Claude Code, Codex or another client: ${docsUrl('README.md', 'connect-your-own-worker')}`);
       say(`  Callbacks: ${[...DEFAULT_CALLBACKS, ...options.callbacks].join(', ')}. To add one, restart with:`);
       say(commandLine(`${cli} try --home ${shellHome}${options.callbacks.map(pattern => ` --callback ${shellQuote(pattern)}`).join('')} --callback PATTERN`));
-      say(`Job ${jobId} is queued for your worker. When it is connected, send it:`);
+      say('When it is connected, send it:');
       say(`  "${workerPrompt(jobId)}"`);
       say('Waiting for your worker. Ctrl-C stops the bridge.');
 
       const seen = new Set();
       let approved = false, reminded = 0, retryNow = false;
       let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
-      const remind = () => {
+      const remind = current => {
+        // A job that was taken and is queued again was given back: the worker's own terminal knows why.
+        if (current.timing?.attempts?.length) return say(`\nStill waiting: a worker took ${jobId} and gave it back. If you use "dalan worker run", its terminal says why.`);
         say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ' It was approved but has not claimed the job yet. If you have not sent it the prompt above, send it now; if its sign-in failed, a new attempt appears here for approval.' : ''} Check from another terminal:`);
         for (const words of [['connect', 'pending'], ['connect', 'start', '--worker', WORKER], ['status']]) say(commandLine(ownCommand(...words)));
       };
@@ -647,7 +681,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             if (seen.has(attempt.code)) continue;
             seen.add(attempt.code);
             if (attempt.expires_in_seconds !== null) deadlines.set(attempt.code, clock.now() + attempt.expires_in_seconds * 1000);
-            const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl);
+            const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl, trialEnding(), ownCommand().trimEnd());
             say(`\n${text}`);
             if (blocked) { say('Not approving: this attempt names a different MCP URL than this bridge.'); continue; }
             if (seen.size > 1 || view.pending.length > 1) say(SEVERAL_SIGN_INS);
@@ -656,6 +690,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
             if (exited && !stopRequested()) break;
             if (answer?.trim().toLowerCase() === 'y') {
+              const now = (await pendingNow()).pending.find(p => p.code === attempt.code);
+              if (now && !sameApproval(now, attempt)) { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
               if (await approveIfCurrent(attempt)) { approved = true; say('Approved. Waiting for the worker to finish the job.'); }
               else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
@@ -669,10 +705,10 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             if (stopRequested()) { say('\nNot approved.'); break; }
             // Another code is asked next: how to approve the refused one would only be in the way.
             if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
-            else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace'))}`);
+            else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : [])))}${attempt.approval?.replaces ? '\nadd --replace to end the current sign-in' : ''}`);
           }
           if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
-            remind();
+            remind(current);
             reminded++;
             remindAt = clock.now() + DIAGNOSE_EVERY_MS;
           }
@@ -703,15 +739,17 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     }
     if (cleanupOnExit && stoppedCleanly && !await cleanupTrial()) failure ??= new Error('the trial could not be fully cleaned up');
   }
+  if (signInNotEnded) say(`Could not end your worker's sign-in (${safeDiagnostic(signInNotEnded, 300)}). The next start of this trial ends it.`);
+  if (killed) say("The trial's Dalan did not stop in time and was killed. Its sign-in is still recorded; nothing can use it now, and the next start of this trial ends it.");
   if (failure) throw failure;
-  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.`);
+  say(`Stopped. Trial home kept at ${home}; delete it to start over.${killed ? '' : ' The demo grant and files are removed.'}${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
 }
 
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
 
 export async function main() {
   const controller = new AbortController();

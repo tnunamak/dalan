@@ -291,16 +291,19 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     const item=adviceFor(error.code);
     const names=error.code==='no_eligible_worker'?/^unknown worker "[^"]*"; configured workers: ([A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*(?:, [A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*)*)(?=[.] |$)/.exec(error.detail??'')?.[1]:undefined;
     const unnamed=error.code==='no_eligible_worker'?/^this change names no worker, and the owner lets Dalan choose none for changes; configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??'')?.[1]:undefined;
-    const closed=error.code==='no_eligible_worker'?/^this change names no worker, and no worker is allowed for ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}); configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??''):null;
+    const closed=error.code==='no_eligible_worker'?/^this change names no worker, and no worker is allowed for ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}); configured workers: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)(?:; the relationship has ended for: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*))?$/.exec(error.detail??''):null;
+    const pinned=error.code==='no_eligible_worker'?/^the relationship with worker "([A-Za-z0-9_.-]+)" has ended(?:, and it is not allowed for ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}))?$/.exec(error.detail??''):null;
     const ended=error.code==='no_eligible_worker'?/^this change names no worker, and the relationship has ended for each worker that may take it: ([A-Za-z0-9_-]+(?:, [A-Za-z0-9_-]+)*)$/.exec(error.detail??'')?.[1]:undefined;
-    const advised=ended?{...item,cause:`The relationship of each worker that may take this change has ended: ${ended}.`,
+    const advised=pinned?{...item,cause:`The relationship with worker "${pinned[1]}" has ended${pinned[2]?`, and it is not allowed for ${pinned[2]}`:''}: pair it again${pinned[2]?' and allow the repository':''}.`,
+      fix:`Ask your user to run \`dalan connect start --worker ${pinned[1]}\` and to approve the pairing${pinned[2]?`, and to run \`dalan worker allow ${pinned[1]} ${pinned[2]}\``:''}, then send it again.`}
+      :ended?{...item,cause:`The relationship of each worker that may take this change has ended: ${ended}.`,
       fix:`Ask your user to run \`dalan connect start --worker NAME\` for one of them and to approve the pairing, then send it with that \`worker\`.`}
-      :closed?{...item,cause:`No worker is allowed for ${closed[1]} yet, so this change has none to go to.`,
-      fix:`Ask your user to run \`dalan worker allow WORKER ${closed[1]}\` (configured: ${closed[2]}), then send it with that \`worker\`.`}
+      :closed?{...item,cause:`No worker is allowed for ${closed[1]} yet, so this change has none to go to.${closed[3]?` The relationship has also ended for: ${closed[3]}.`:''}`,
+      fix:`Ask your user to run \`dalan worker allow WORKER ${closed[1]}\` (configured: ${closed[2]})${closed[3]?`; one whose relationship ended also needs \`dalan connect start --worker WORKER\``:''}, then send it with that \`worker\`.`}
       :unnamed?{...item,cause:'A change sent with dalan_work_offer has to name its worker: the owner lets Dalan choose none for changes.',
       fix:`Set \`worker\` (configured: ${unnamed}; ask your user which if there are several), or send one ordinary job with dalan_submit.`}
       :names?{...item,fix:`Leave out \`worker\`, or use one of these: ${names}. If your user named this worker, ask your user which one to use.`}:item;
-    return {code:error.code,request_certainty:'declined',selected_worker:null,error:unnamed||closed||ended?advised.cause:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
+    return {code:error.code,request_certainty:'declined',selected_worker:null,error:unnamed||closed||ended||pinned?advised.cause:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
       ...((action==='submit'||error.action==='submit')?{action:'submit'}:{}),requester_advice:[advised]};
   }
 

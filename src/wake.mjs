@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { callerHome } from './default-home.mjs';
 import { parseResumeAddress, resumeRouteOf, validResumeSession } from './destinations/index.mjs';
 
 const claudeSession=id=>validResumeSession('claude',id);
@@ -60,12 +61,10 @@ function recordedProcessState(pid,start) {
 // Session routing below requires positive proof of the recorded identity.
 export function processAlive(pid,start) { return recordedProcessState(pid,start)!=='stopped'; }
 
+export { callerHome };
+
 // --- session records -------------------------------------------------------------------------------------------------
-// The HOME of the Claude Code process that called us. bin/dalan.mjs swaps HOME for the bridge home and keeps the caller's in
-// DALAN_CALLER_HOME; that value counts only while HOME is the swapped one, so a stale inherited value never wins.
-export const callerHome=env=>env.DALAN_CALLER_HOME&&env.DALAN_HOME&&env.HOME&&path.resolve(env.HOME)===path.resolve(env.DALAN_HOME)?
-  env.DALAN_CALLER_HOME:env.HOME||os.homedir();
-// Its config folder. A session started without CLAUDE_CONFIG_DIR keeps its transcripts under the caller's ~/.claude.
+// The caller's Claude Code config folder. A session started without CLAUDE_CONFIG_DIR keeps its transcripts under the caller's ~/.claude.
 const claudeHome=env=>env.CLAUDE_CONFIG_DIR||path.join(callerHome(env),'.claude');
 /** Find the transcript of a session under a Claude Code config folder. Returns {file,compressed} or null. */
 export function locateTranscript(configDir,sessionId) {

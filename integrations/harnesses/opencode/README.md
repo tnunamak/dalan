@@ -12,6 +12,8 @@ binary path if needed. The installed CLI must already use the intended bridge.
 
 Copy `dalan.md` to `~/.config/opencode/agents/dalan.md`, and copy the canonical
 `../shared/SKILL.md` unchanged to `~/.config/opencode/skills/dalan/SKILL.md`.
+Set `DALAN_TOOLS` to `full` in the `environment` of the `dalan` entry, because this
+agent calls tools that the short list hides.
 Use `opencode mcp list` and inspect the Dalan entry; use `@dalan` to select this
 child. Mutations still require OpenCode policy approval. Continue in the same
 child if the host can reopen it; otherwise recover using the saved Dalan

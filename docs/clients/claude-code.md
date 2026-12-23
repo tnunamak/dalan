@@ -55,6 +55,8 @@ The resumed turn runs without a terminal, so your settings must already allow th
 
 Wake counts only settings you own. Enable the Dalan plugin, or add the Dalan server, at user scope (`~/.claude/settings.json`, `claude mcp add --scope user`), and put the allow rule there too. Turning Dalan on or granting the tool only in a project's `.claude/settings.json`, `.claude/settings.local.json` or `.mcp.json` does not count, and the wake refuses with `resume_tools_not_permitted`. A project server whose name matches or looks like the Dalan server refuses with `resume_tool_server_unknown`.
 
+Do not add `DALAN_TOOLS=short` to this entry if you use wake: the resumed turn calls `dalan_work_recover`, which [the short list](../local-agent-mcp.md#the-short-list) does not show.
+
 Notes and worker messages are MCP tools too: `dalan_note`, `dalan_tell`, `dalan_untell` ([messages](../features/messaging.md)).
 
 ## The rest, through the CLI

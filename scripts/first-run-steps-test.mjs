@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultPath } from '../src/paths.mjs';
 import { installService, serviceMain } from '../src/service.mjs';
 import { setWorkspace } from '../src/service-workspace.mjs';
+import { addWorker, removeWorker } from '../src/workers.mjs';
 import { serviceInstallPlanDigest, installPlanBindingMatches } from '../src/service-plan-binding.mjs';
 import { servicePlist, launchdLabels } from '../src/service-launchd.mjs';
 
@@ -105,6 +106,13 @@ test('repository tools turn on after install and keep the home', async () => {
 
   assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, false, 'running it twice changes nothing');
   assert.equal(control.length, 3, 'a repeat does not restart the service');
+
+  // A worker added while the tools are on gets them by the same command, and the service starts again to see it.
+  addWorker(workersFile, 'second');
+  assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, true);
+  assert.equal(JSON.parse(fs.readFileSync(workersFile, 'utf8')).workers.second.workspaceAllowed, true);
+  assert.equal(control.length, 6, 'the service started again');
+  removeWorker(workersFile, 'second');
 
   // An owner who set a worker to false keeps that choice; turning off flips only the host setting.
   const raw = JSON.parse(fs.readFileSync(workersFile, 'utf8'));

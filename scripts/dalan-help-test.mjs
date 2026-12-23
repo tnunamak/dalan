@@ -273,14 +273,14 @@ test('Gemini CLI setup prints only a mergeable stdio server and never edits the 
   const run = (args, bridgeHome='') => spawnSync(process.execPath, ['--import', guard, 'bin/dalan.mjs', 'setup', ...args], {
     env: { ...process.env, HOME: cliHome, DALAN_HOME: bridgeHome }, encoding: 'utf8', timeout: 10_000,
   });
-  const expected = { command: 'dalan', args: ['mcp','--client','gemini-cli'] };
+  const expected = { command: 'dalan', args: ['mcp','--client','gemini-cli'], env: { DALAN_TOOLS: 'short' } };
   const printed = run(['--client','gemini-cli']);
   assert.equal(printed.status, 0, printed.stderr);
   assert.equal(printed.stderr, '');
   assert.deepEqual(JSON.parse(printed.stdout), { mcpServers: { dalan: expected } });
   const selected = path.join(cliHome, 'bridge home');
   assert.deepEqual(JSON.parse(run(['--client','gemini-cli'], selected).stdout),
-    { mcpServers: { dalan: { ...expected, env: { DALAN_HOME: selected } } } });
+    { mcpServers: { dalan: { ...expected, env: { DALAN_TOOLS: 'short', DALAN_HOME: selected } } } });
   for (const denied of [['--client','gemini-cli','--route','fixture'], ['--client','gemini-cli','--cancel','fixture'],
     ['--client','gemini-cli','--client','gemini-cli'], ['--client','unknown']]) {
     const failure = run(denied);

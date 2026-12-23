@@ -16,6 +16,8 @@ The `claude-desktop` row in `src/requester-client-profile.mjs` sets the local st
 | Subagents / chaining | no | one conversation delegates one job at a time; a follow-up is a new job |
 | Agent-to-agent messaging | no | there is no agent inbox; `dalan_note`, `dalan_tell` and `dalan_untell` still send a note to a job or a message to a worker |
 
+With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
+
 ## Which platforms this covers
 
 The profile lists possible client settings locations. They are separate from
@@ -50,13 +52,14 @@ without MCP Tasks.
   "mcpServers": {
     "dalan": {
       "command": "/absolute/path/to/node",
-      "args": ["/absolute/path/to/dalan/bin/dalan.mjs", "mcp", "--client", "claude-desktop"]
+      "args": ["/absolute/path/to/dalan/bin/dalan.mjs", "mcp", "--client", "claude-desktop"],
+      "env": { "DALAN_TOOLS": "short" }
     }
   }
 }
 ```
 
-On the supported bridge host, a bridge made by `dalan service install` normally needs no `env` line: `dalan mcp` finds the remembered service home. For a `dalan try` bridge or one you started by hand, add `"env": { "DALAN_HOME": "/absolute/path/to/the-trial-home" }` with the exact home the running bridge printed (`--home` does this for you). `dalan mcp` needs Node 24 or newer (`node --version`).
+On the supported bridge host, a bridge made by `dalan service install` needs no `DALAN_HOME`: `dalan mcp` finds the remembered service home. For a `dalan try` bridge or one you started by hand, add `"DALAN_HOME": "/absolute/path/to/the-trial-home"` to `env` with the exact home the running bridge printed (`--home` does this for you). `dalan mcp` needs Node 24 or newer (`node --version`).
 
 ### Find the executable without changing anything
 

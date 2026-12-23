@@ -31,13 +31,13 @@ For a trial, add `--home /absolute/trial/home` (the **Home** path the trial prin
     "dalan": {
       "command": "/absolute/path/to/dalan",
       "args": ["mcp", "--client", "cursor"],
-      "env": { "DALAN_HOME": "/absolute/path/to/your/trial-home" }
+      "env": { "DALAN_TOOLS": "short", "DALAN_HOME": "/absolute/path/to/your/trial-home" }
     }
   }
 }
 ~~~
 
-For a remembered service home, omit `env` unless you need to select a different home. Reload or re-enable the server in Cursor and start a new Agent chat if it doesn't appear. Ask Cursor to call `dalan_status`. Confirm it reports the bridge you just started and the worker you intend to use before submitting. The subprocess has the same local Dalan access as the user who launches it, so only enable it in Cursor environments you trust. Do not add a password, key, or private worker URL to this local entry.
+For a remembered service home, omit `DALAN_HOME` unless you need to select a different home. Reload or re-enable the server in Cursor and start a new Agent chat if it doesn't appear. Ask Cursor to call `dalan_status`. Confirm it reports the bridge you just started and the worker you intend to use before submitting. The subprocess has the same local Dalan access as the user who launches it, so only enable it in Cursor environments you trust. Do not add a password, key, or private worker URL to this local entry.
 
 ## 3. Send one small job and read it back
 
@@ -73,5 +73,7 @@ A question can stop a wait before the report is ready. Call `dalan_questions` wi
 | Resources and sampling | Cursor has documented MCP Resources; this connector does not expose resources or request sampling. |
 | Chaining and host calls | Ordinary tools can link a follow-up to an owned predecessor. The same bridge rules govern worker permissions and host execution; selecting this profile neither enables host checks nor exposes the owner's shell to Cursor. |
 | Tool count and schemas | Cursor documents loading MCP descriptions on demand. No current numeric tool-count or schema-size limit was verified for this profile. If a tool is missing, check whether the server is enabled and use the Dalan CLI as a fallback instead of assuming the job failed. |
+
+With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
 
 [Cursor's MCP guide](https://cursor.com/guides/coding-agent-mcp) documents project and user `mcp.json` files, local stdio with `command` and `args` (optional `env`), and remote HTTP/SSE with `url` (OAuth or server-specific headers). This guide uses only local stdio and the bridge's existing owner socket; remote workers have a [separate OAuth flow](../worker-clients.md). See Cursor's [release notes for elicitation and Resources](https://cursor.com/changelog/page/15), and its [description of dynamic MCP tool discovery](https://cursor.com/blog/dynamic-context-discovery). These are client documentation, not a live Cursor test or a guarantee for every edition.

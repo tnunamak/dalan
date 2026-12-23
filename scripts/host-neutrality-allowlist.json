@@ -63,6 +63,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/approval-screen.test.mjs": {
+    "imports": [],
+    "tokens": 13
+  },
   "src/artifact-journal.mjs": {
     "imports": [],
     "tokens": 0
@@ -133,7 +137,7 @@
   },
   "src/client-approval.mjs": {
     "imports": [],
-    "tokens": 0
+    "tokens": 3
   },
   "src/client-convenience.mjs": {
     "imports": [],
@@ -562,7 +566,7 @@
   },
   "src/server.mjs": {
     "imports": [],
-    "tokens": 50
+    "tokens": 51
   },
   "src/service-auto-update.mjs": {
     "imports": [],

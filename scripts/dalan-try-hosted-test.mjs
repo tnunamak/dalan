@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { ownerCheck } from '../src/projects.mjs';
 import { randomBytes } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -124,7 +124,7 @@ async function withTrialPort(home, start) {
 }
 
 // ---- a hosted run ------------------------------------------------------------------------------------------------------
-async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess } = {}) {
+async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess, spawnServer } = {}) {
   const home = path.join(tmp, name);
   const route = fakeRoute();
   if (savedRoute) writeRouteSetting(savedRoute, { XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`) });
@@ -136,7 +136,7 @@ async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, r
   run.finished = withTrialPort(home, port => runTry({
     argv: ['--public', ...(noHome ? [] : ['--home', home]), '--port', String(port), ...argv], env: { PATH: process.env.PATH, XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`), XDG_STATE_HOME: path.join(tmp, `state-${name}`) },
     out, input: run.input, signal: run.controller.signal, errorContext: run.errorContext, clock,
-    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(trialMs ? { trialMs } : {}) },
+    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(spawnServer ? { spawnServer } : {}), ...(trialMs ? { trialMs } : {}) },
   })).then(() => ({}), error => ({ error })).finally(() => route.closeAll());
   run.gozar = route.gozar;
   run.until = async (pattern, ms = 60_000) => {
@@ -233,6 +233,31 @@ async function liveSelfCheck(wrapFetch) {
     return { result: await checking, lines, sent, url: run.url };
   } finally { run.controller.abort(); await run.finished; }
 }
+
+test('the public trial screen says what approval means, and a grant added at the question is shown and asked again', async () => {
+  let bridge;
+  const run = await hostedRun('changed', { spawnServer: (bin, args, options) => { bridge = { env: options.env, stdio: options.stdio }; return spawn(bin, args, options); } });
+  try {
+    const { url } = await run.handoff();
+    const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
+    await run.until(/Approve this connection\? \[y\/N\] /);
+    const shown = run.out.slice(run.out.indexOf('ChatGPT (chatgpt.com'));
+    assert.ok(shown.startsWith('ChatGPT (chatgpt.com, checked by its address, not whose account it is) wants to be your worker "hosted".\n'), shown);
+    assert.match(shown, /no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs, (3 h 00|2 h 59) min more at most\.\nUndo: stop the trial \(Ctrl-C\)\.\nCode [-A-Z0-9]+\. Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you\.\n\ncode /);
+    run.out = '';
+    const push = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'worker', 'push', 'hosted', 'on'],
+      { env: { PATH: process.env.PATH, HOME: run.home, DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.errorContext.bindPort) }, encoding: 'utf8' });
+    assert.equal(push.status, 0, push.stderr);
+    run.input.write('y\n');
+    await run.until(/What this worker may do changed while you were reading[\s\S]*may also push its own branch[\s\S]*Approve this connection\? \[y\/N\] /);
+    assert.doesNotMatch(run.out, /Connection approved|no tool to send/);
+    run.input.write('y\n');
+    await pairing.complete();
+    await run.until(/Connection approved\./);
+    // The hosted trial's bridge is a trial's: it ends with `try`, and its worker's sign-in with it.
+    assert.deepEqual([bridge.env.DALAN_TRIAL_WORKER, bridge.stdio[0]], ['hosted', 'pipe']);
+  } finally { await run.close(); }
+});
 
 test('a bare `try --public`: end to end with a stand-in hosted client through a session route', async () => {
   const run = await hostedRun('e2e');
@@ -720,7 +745,7 @@ test('a trial states its local shutdown limit and attempts route cleanup when th
 
 const savedSetting = name => ({ version: 2, requirements: {}, gozarHome: path.join(tmp, `gozar-${name}`), routeName: null, routeId: 'dalan-main', origin: 'https://fake-90.route.invalid', bridgeHome: null });
 
-test('a saved durable route reuses one home, so its address and sign-in survive a restart; a session trial gets a new home each run', async () => {
+test('a saved durable route reuses one home, so its address survives a restart (its sign-in does not); a session trial gets a new home each run', async () => {
   const oldHome = process.env.HOME;
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dfh-')); // short: the admin socket path has a length limit
   process.env.HOME = fakeHome;

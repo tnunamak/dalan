@@ -65,6 +65,8 @@ await check('W1', 'v3 628: an approval carrying the previewed digest connects, a
   assert.deepEqual(Object.keys(view.plan_facts).sort(), ['client_id', 'pairing_expires_at', 'pairing_ref', 'redirect_origin', 'redirect_uri', 'replaces_connection', 'repos', 'resource', 'scopes', 'window_expires_at', 'window_id', 'worker', 'worker_generation']);
   assert.equal(view.plan_facts.redirect_origin, new URL(CALLBACK).origin); assert.deepEqual(view.plan_facts.repos, ['org/alpha']);
   assert.ok(flow.page.includes(view.plan_digest_short), 'the approval page does not show the short digest');
+  // An AS that was not told what a worker holds says it does not know, never that it holds nothing.
+  assert.equal(view.approval.access, null);
   // The shown facts redact the resource's path secret; the digest still binds the raw resource.
   assert.equal(view.plan_facts.resource, `${pub}/<secret>/mcp`);
   assert.ok(!JSON.stringify(as.ops.pending()).includes('/secret/'), 'pending discloses the resource path secret');

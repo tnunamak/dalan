@@ -1,0 +1,570 @@
+// A job's folder of `dalan worker run`: it is deleted only when Dalan has everything in it that differs from the start,
+// or nothing differs. Real folders, made from a local repository, one for each kind of difference.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { scratchDir } from './test-support/scratch.mjs';
+import { childOutput, every, until } from './test-support/until.mjs';
+import { build, jobFolders, pidOfCommand, runner, world } from './test-support/worker-run-world.mjs';
+import { folderKeeper, folderPatch, patchPieces, prepareFolder } from './worker-folder.mjs';
+import { validateIntegrationPatch } from './workspace.mjs';
+import { endCommand } from './worker-command.mjs';
+import { lintLocalAttachmentPatch } from './local-attachment-route.mjs';
+import { runWorker } from './worker-run.mjs';
+
+const user = scratchDir('wf-user-'), host = scratchDir('wf-host-');
+const source = path.join(host, 'source');
+const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { encoding: 'utf8' }).trim();
+execFileSync('git', ['init', '-q', '-b', 'main', source]);
+fs.writeFileSync(path.join(source, 'README.md'), '# Hello\n');
+fs.writeFileSync(path.join(source, '.gitignore'), 'out/\n*.log\n');
+git(source, 'add', '-A'); git(source, 'commit', '-qm', 'one');
+const sha = git(source, 'rev-parse', 'HEAD');
+execFileSync('git', ['clone', '-q', '--bare', source, path.join(host, 'ex', 'repo')]);
+git(path.join(host, 'ex', 'repo'), 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+const config = path.join(user, '.gitconfig');
+fs.writeFileSync(config, `[url "file://${host}/"]\n\tinsteadOf = https://github.com/\n`);
+const env = { PATH: process.env.PATH, HOME: user, GIT_CONFIG_GLOBAL: config };
+const assignment = { inputs: [{ github_repo: 'ex/repo', base_sha: sha }], execution_scope: 'implementation' };
+
+const me = 'git -c user.name=a -c user.email=a@localhost';
+const commit = `echo K >> README.md; ${me} commit -qam c`;
+// What a command does in its folder. `sent`: it gives a patch. `lost`: what is not in that patch, as it is said.
+// `refused`: git writes a patch and Dalan does not take it, as with a repository inside the repository.
+const KINDS = {
+  nothing: { script: 'true' },
+  'a changed file': { script: 'echo K >> README.md', sent: true },
+  'a new file': { script: 'echo K > new.txt', sent: true },
+  'a name with a space': { script: 'echo K > "my notes.md"', sent: true },
+  'a file that is not UTF-8': { script: "printf 'caf\\351\\n' > latin.txt", sent: true },
+  'a commit': { script: commit, sent: true },
+  'commits that undo each other': { script: `${commit}; ${me} revert --no-edit HEAD >/dev/null`, lost: /^2 commits$/ },
+  'a commit on a branch': { script: `git checkout -qb feature; ${commit}; git checkout -q --detach dalan-base`, lost: /^1 commit \(feature\)$/ },
+  'a commit that was taken back, then another change': { script: `${commit}; git checkout -q HEAD~1 -- README.md; echo K > new.txt`, sent: true, lost: /^1 commit$/ },
+  'a commit that was reverted, then another commit': { script: `echo K > notes.md; git add notes.md; ${me} commit -qm notes; ${me} revert --no-edit HEAD >/dev/null; echo K > new.txt; git add new.txt; ${me} commit -qm two`, sent: true, lost: /^2 commits$/ },
+  'a file that a later commit removed': { script: `echo K > notes.md; git add notes.md; ${me} commit -qm notes; git rm -q notes.md; echo K > new.txt; git add new.txt; ${me} commit -qm two`, sent: true, lost: /^1 commit$/ },
+  'several commits on the same work': { script: `${commit}; echo K > new.txt; git add new.txt; ${me} commit -qm two; echo L >> new.txt; ${me} commit -qam three`, sent: true },
+  'a branch that was merged': { script: `git checkout -qb feature; echo K > new.txt; git add new.txt; ${me} commit -qm two; git checkout -q --detach dalan-base; ${commit}; ${me} merge -q --no-edit feature`, sent: true },
+  'a change of permissions that the repository says to ignore': { script: 'git config core.fileMode false; chmod +x README.md', sent: true },
+  'a file beside the folder with the name of one of Dalan\'s': { script: 'echo K > ../changes.patch', lost: /^files beside the working folder: changes\.patch$/ },
+  'a commit that was dropped again': { script: `${commit}; git reset -q --hard HEAD~1`, lost: /^1 commit$/ },
+  'a stash': { script: `echo K >> README.md; ${me} stash -q`, lost: /^a stash$/ },
+  'an ignored file': { script: 'mkdir out; echo K > out/report.md', ignored: 'out/' },
+  'a changed and an ignored file': { script: 'mkdir out; echo K > out/report.md; echo K >> README.md', sent: true, ignored: 'out/' },
+  'many ignored files': { script: 'for i in 1 2 3 4 5 6 7; do echo K > $i.log; done', ignored: '1.log, 2.log, 3.log, 4.log, 5.log and 2 more' },
+  'an ignored file that was added by force': { script: 'echo K > a.log; git add -f a.log', ignored: 'a.log' },
+  'a file beside the working folder': { script: 'echo K > ../report.md', lost: /^files beside the working folder: report\.md$/ },
+  'a repository of its own without a commit': { script: 'git init -q sub; echo K > sub/f', lost: /^what Dalan cannot read in it / },
+  'a repository of its own with a commit': { script: `git init -q sub; echo K > sub/f; git -C sub add f; ${me.replace('git', 'git -C sub')} commit -qm c`, lost: /^changed files: sub$/, refused: true },
+  'no git folder any more': { script: 'echo K >> README.md; rm -rf .git', lost: /^what Dalan cannot read in it / },
+};
+
+let number = 0;
+// One job's folder after `script`, the folders' keeper, and what the keeper says.
+async function job(script, mine) {
+  const folder = path.join(mine, 'jobs', `job-${number++}`), said = [];
+  const start = await prepareFolder(assignment, folder, env);
+  execFileSync('sh', ['-c', script], { cwd: path.join(folder, 'work'), env, stdio: ['ignore', 'ignore', 'pipe'] });
+  return { record: { folder, start }, said, ...folderKeeper({ mine, env, report: line => said.push(line) }) };
+}
+const patchOf = async record => folderPatch(record.folder, record.start, env).catch(() => null);
+
+for (const [kind, { script, sent, lost, ignored, refused }] of Object.entries(KINDS)) {
+  test(`${kind}: the folder stays unless Dalan has all of it, or nothing differs`, async () => {
+    const differs = Boolean(sent || lost || ignored);
+    // The ways a job ends without Dalan getting anything: an error at once, Ctrl-C, a killed runner, a refused result,
+    // changes that could not be sent, a job that Dalan ended.
+    const nothingSent = await job(script, scratchDir('wf-mine-'));
+    await nothingSent.settle(nothingSent.record);
+    assert.equal(fs.existsSync(nothingSent.record.folder), differs, `not sent: ${nothingSent.said}`);
+    if (differs) assert.ok(nothingSent.said.join('\n').startsWith(`The work is kept in ${nothingSent.record.folder}\n`), nothingSent.said.join('\n'));
+    else assert.deepEqual(nothingSent.said, []);
+
+    // The result was delivered, with the patch where there is one.
+    const done = await job(script, scratchDir('wf-mine-'));
+    const made = refused ? null : await patchOf(done.record);
+    if (!lost) assert.equal(Boolean(made?.patch), Boolean(sent), 'a patch only where there is something to send');
+    const left = await done.inspect(done.record, made?.tree ?? null);
+    if (lost) assert.ok(left.kept.some(phrase => lost.test(phrase)), `${left.kept}`);
+    else assert.deepEqual(left.kept, []);
+    assert.equal(left.ignored, ignored ?? '');
+    const delivered = !left.kept.length && Boolean(made?.patch);
+    await done.settle(done.record, { have: made?.tree ?? null, delivered });
+    assert.equal(fs.existsSync(done.record.folder), Boolean(lost || ignored), `${done.said}`);
+    if (ignored) assert.ok(done.said.join('\n').includes(ignored), done.said.join('\n'));
+    if (sent) assert.ok(made.patch, 'the patch is there');
+
+    // The sender cancelled: the one exception.
+    const cancelled = await job(script, scratchDir('wf-mine-'));
+    await cancelled.settle(cancelled.record, { cancelled: true });
+    assert.equal(fs.existsSync(cancelled.record.folder), false);
+  });
+}
+
+test('of the jobs whose only leftover is ignored files, one folder stays: the last', async () => {
+  const mine = scratchDir('wf-mine-');
+  const folders = [];
+  for (let i = 0; i < 3; i++) {
+    const each = await job(KINDS['a changed and an ignored file'].script, mine);
+    const made = await patchOf(each.record);
+    await each.settle(each.record, { have: made.tree, delivered: true });
+    folders.push(each.record.folder);
+  }
+  assert.deepEqual(folders.map(folder => fs.existsSync(folder)), [false, false, true]);
+  // A folder with anything else in it is not one of them.
+  const other = await job(`${KINDS['a stash'].script}; mkdir out; echo K > out/x`, mine);
+  await other.settle(other.record);
+  assert.equal(fs.existsSync(folders[2]), true);
+  assert.equal(fs.existsSync(other.record.folder), true);
+});
+
+test('a file that is not UTF-8 arrives byte for byte, also with signs in its name', async () => {
+  const names = ['latin.txt', 'a b [1]*?.txt', 'q"uote.txt'];
+  const each = await job(`for n in latin.txt 'a b [1]*?.txt' 'q"uote.txt'; do printf 'caf\\351\\nnoch\\351\\n' > "$n"; done; echo K >> README.md`, scratchDir('wf-mine-'));
+  const made = await folderPatch(each.record.folder, each.record.start, env);
+  const copy = path.join(scratchDir('wf-copy-'), 'repo'), file = path.join(copy, '..', 'patch');
+  execFileSync('git', ['clone', '-q', source, copy]);
+  fs.writeFileSync(file, made.patch);
+  git(copy, 'apply', '--index', file);
+  for (const name of names) assert.deepEqual(fs.readFileSync(path.join(copy, name)), Buffer.from('caf\xe9\nnoch\xe9\n', 'latin1'), name);
+});
+
+test('more than 200 new files are refused before anything is sent, and the folder stays', async () => {
+  const each = await job('for i in $(seq 201); do echo K > f$i.txt; done', scratchDir('wf-mine-'));
+  await assert.rejects(folderPatch(each.record.folder, each.record.start, env), /at most 200 new files of one job, and the command made 201/);
+  await each.settle(each.record);
+  assert.equal(fs.existsSync(each.record.folder), true);
+});
+
+test('a new folder that cannot be read keeps the job\'s folder, whatever was delivered', async t => {
+  const each = await job('echo K >> README.md; mkdir locked; echo K > locked/x; chmod 000 locked', scratchDir('wf-mine-'));
+  const locked = path.join(each.record.folder, 'work', 'locked');
+  t.after(() => fs.chmodSync(locked, 0o700));
+  await assert.rejects(folderPatch(each.record.folder, each.record.start, env), error => /could not open directory/.test(error.stderr));
+  await each.settle(each.record, { delivered: true });
+  assert.equal(fs.existsSync(each.record.folder), true);
+  assert.match(each.said.join('\n'), /what Dalan cannot read in it/);
+});
+
+test('a result that got no answer is not called unsent', async () => {
+  const each = await job('echo K >> README.md', scratchDir('wf-mine-'));
+  await each.settle(each.record, { unconfirmed: true });
+  assert.match(each.said.join('\n'), /\n {7}Delivery not confirmed: changed files: README\.md$/);
+});
+
+test('a process that has the number of an old command now is never signalled', async t => {
+  const other = spawn(process.execPath, ['-e', 'setInterval(String,1000)'], { detached: true, stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  // The record of a command that started at another time.
+  const record = { pid: other.pid, start: 'another time', marker: 'an old command' };
+  assert.deepEqual(await endCommand(record, { own: true, graceMs: 200, killMs: 200 }), { ended: true });
+  const each = await job('true', scratchDir('wf-mine-'));
+  await each.settle({ ...each.record, command: record });
+  assert.equal(fs.existsSync(each.record.folder), false);
+  assert.equal(other.kill(0), true);
+  assert.equal(other.signalCode, null);
+});
+
+test('pieces of a patch are counted in bytes', () => {
+  const file = name => `diff --git a/${name} b/${name}\n+${'中'.repeat(40_000)}\n`;
+  assert.equal(patchPieces(file('a') + file('b') + file('c')).length, 2);
+  for (const piece of patchPieces(file('a') + file('b') + file('c'))) assert.ok(Buffer.byteLength(piece) <= 262_144);
+  assert.throws(() => patchPieces(file('a').repeat(1) + '中'.repeat(90_000)), /too large/);
+  // Dalan takes at most 200 files in one piece.
+  const small = Array.from({ length: 401 }, (_, i) => `diff --git a/${i} b/${i}\n+x\n`).join('');
+  assert.deepEqual(patchPieces(small).map(piece => piece.split('diff --git ').length - 1), [200, 200, 1]);
+});
+
+test('SSH asks nothing: a command of your own for SSH is left as it is', async () => {
+  const bin = scratchDir('wf-bin-'), seen = path.join(bin, 'seen'), home = scratchDir('wf-ssh-');
+  fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/sh\necho "$@" >> "${seen}"\nexit 1\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(home, '.gitconfig'), `[url "file://${home}/nowhere/"]\n\tinsteadOf = https://github.com/\n`);
+  const mine = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: home, GIT_CONFIG_GLOBAL: path.join(home, '.gitconfig') };
+  const fetch = extra => assert.rejects(prepareFolder(assignment, path.join(scratchDir('wf-job-'), 'job'), { ...mine, ...extra }), /could not fetch/);
+  await fetch({});
+  assert.match(fs.readFileSync(seen, 'utf8'), /^-o BatchMode=yes /m);
+  fs.rmSync(seen);
+  await fetch({ GIT_SSH_COMMAND: 'ssh -o Mine=1' });
+  assert.match(fs.readFileSync(seen, 'utf8'), /^-o Mine=1 /m);
+  assert.doesNotMatch(fs.readFileSync(seen, 'utf8'), /BatchMode/);
+});
+
+// The same rule through the real runner: every way a job can end, with nothing changed, with a change that a patch
+// holds, and with work that no patch holds (a commit on a branch, and an ignored file).
+// Waits for the job's report: each look is one `dalan get`.
+async function reported(w, id, said) {
+  const deadline = Date.now() + 60_000;
+  while ((await w.job(id)).status !== 'finished') {
+    assert.ok(Date.now() < deadline, `no report: ${said()}`);
+  }
+}
+const WAYS = {
+  'the command ends': { after: 'echo finished', sends: true },
+  'the command fails after a while': { after: 'exec node -e "setTimeout(process.exit,3500,3)"', sends: true },
+  'the time limit': { after: 'exec node -e "setInterval(String,1000)"', sends: true, options: ['--max', '4s'] },
+  'the command fails at once': { after: 'exit 3', exits: 1 },
+  'Ctrl-C': { after: 'echo $$ > "$SEEN/pid"; exec node -e "setInterval(String,1000)"', stop: 'SIGINT' },
+  'the runner is killed': { after: 'echo $$ > "$SEEN/pid"; exec node -e "setInterval(String,1000)"', stop: 'SIGKILL' },
+  'Dalan refuses the result': { after: 'echo finished', exits: 1, refuses: 'finish' },
+  'Dalan ends the job': { after: 'echo $$ > "$SEEN/pid"; exec node -e "setInterval(String,1000)"', ends: true },
+  'the sender cancels': { after: 'echo $$ > "$SEEN/pid"; exec node -e "setInterval(String,1000)"', cancels: true },
+};
+const DONE = {
+  'nothing changed': { script: 'true' },
+  'a changed file': { script: 'echo K >> README.md', differs: true },
+  'a commit on a branch and an ignored file': { differs: true, unsendable: true,
+    script: `echo out/ >> .git/info/exclude; git checkout -qb feature; ${commit}; git checkout -q --detach dalan-base; mkdir out; echo K > out/report.md` },
+};
+
+for (const [wayName, way] of Object.entries(WAYS)) {
+  test(`${wayName}: nothing that Dalan did not get is deleted, and what is said is true`, async t => {
+    const w = await world();
+    let run = null;
+    const start = () => run = runner(t, w, { options: way.options ?? [] });
+    for (const [kindName, kind] of Object.entries(DONE)) {
+      const cell = `${wayName}, ${kindName}`, marker = `cell-${number++}`;
+      const folders = () => { try { return jobFolders(w); } catch { return []; } };
+      const before = folders();
+      // The second run of the same job (after a killed runner) does nothing.
+      const id = await w.send(t, `script\nBEGIN\n[ -e "$SEEN/${marker}" ] && exit 0\ntouch "$SEEN/${marker}"\n${kind.script}\n${way.after}\nEND`);
+      if (way.refuses) w.refuse.add(way.refuses);
+      if (!run || run.child.exitCode !== null || run.child.signalCode !== null) start();
+      const mark = run.out().length, saidSince = () => run.out().slice(mark);
+      const says = pattern => until(() => pattern.test(saidSince()), childOutput(run.child), { timeoutMs: 60_000, label: `${cell}: ${pattern}` })
+        .catch(error => { throw new Error(`${error.message}\n${run.out()}${run.err()}`); });
+      let said = '';
+      if (way.stop) {
+        await pidOfCommand(w);
+        run.child.kill(way.stop);
+        await run.exited;
+        said = saidSince();
+        if (way.stop === 'SIGKILL') {
+          start();
+          await run.says(/Waiting for jobs/);
+          await reported(w, id, () => `${cell}: ${run.out()}`);
+          said = run.out();
+          run.child.kill('SIGINT');
+          await run.exited;
+        }
+      } else if (way.ends || way.cancels) {
+        await pidOfCommand(w);
+        if (way.ends) w.answers.set('get', { result: { status: 'queued' } });
+        else await w.cli('cancel', id);
+        await says(/the command is stopped\n(.*\n)*/);
+        w.answers.delete('get');
+      } else if (way.exits) await run.exited;
+      else await says(/(done|blocked): .*\n/);
+      w.refuse.clear();
+      // The line about a kept folder follows the line about the job; a stopped runner has said all of it.
+      const kept = Boolean(!way.cancels && (way.sends ? kind.unsendable : kind.differs));
+      const made = () => folders().filter(name => !before.includes(name));
+      await until(() => made().length === (kept ? 1 : 0), every(50), { timeoutMs: 30_000, label: `${cell}: ${kept ? 'one folder' : 'no folder'}, has ${made()}\n${run.out()}` });
+      said ||= saidSince();
+      const job = await w.job(id);
+      if (kept) {
+        const folder = path.join(w.runnerFiles, 'jobs', made()[0]), work = path.join(folder, 'work');
+        // All that the command made is still there.
+        assert.match(fs.readFileSync(path.join(work, kind.unsendable ? 'out/report.md' : 'README.md'), 'utf8'), /K/, cell);
+        if (kind.unsendable) assert.equal(git(work, 'show', 'feature:README.md'), '# Hello\nK', cell);
+        await until(() => run.out().includes(`The work is kept in ${folder}`) || said.includes(`The work is kept in ${folder}`), every(50), { timeoutMs: 10_000, label: `${cell}: the folder named\n${said}` });
+        // The sender can find it: in the result, or in the job's progress when the job went back.
+        if (!way.ends) assert.ok(JSON.stringify(job).includes(folder), `${cell}: ${JSON.stringify(job)}`);
+      } else assert.doesNotMatch(said, /The work is kept/, cell);
+      if (way.sends) {
+        const report = `${job.report.summary}\n${job.report.result}`;
+        if (kind.differs && !kind.unsendable) {
+          assert.match(await w.patch(id), /^\+K$/m, cell);
+          assert.doesNotMatch(report, /Not sent|without changing/, cell);
+        }
+        if (kind.unsendable) {
+          assert.doesNotMatch(report, /ended without changing any file/, cell);
+          assert.match(report, /1 commit \(feature\).*files that the repository ignores: out\//, cell);
+        }
+        if (!kind.differs) assert.doesNotMatch(report, /Not sent|kept/, cell);
+      }
+      // Whatever is left in the queue or claimed must not reach the next cell.
+      await w.cli('cancel', id).catch(() => {});
+    }
+  });
+}
+
+// Around the hand-in: what arrives, what a refusal or a silence does, and what is said.
+const ANSWER = { inputs: [], execution_scope: 'read-only' };
+const script = body => `script\nBEGIN\n${body}\nEND`;
+const stopRunner = async run => { run.child.kill('SIGINT'); return run.exited; };
+const newFolders = (w, before) => jobFolders(w).filter(name => !before.includes(name));
+const foldersOf = w => { try { return jobFolders(w); } catch { return []; } };
+
+test('what is sent arrives byte for byte, whatever the name or the encoding', async t => {
+  const w = await world();
+  const id = await w.send(t, script(`echo K >> README.md; printf 'caf\\351\\n' >> README.md; printf 'na\\357ve\\n' > 'my notes.md'; echo hi > 'café.md'; printf '\\357\\273\\277a\\r\\nb\\r\\n' > win.txt; cp -R . "$SEEN/copy"; echo finished`));
+  const run = runner(t, w);
+  await run.says(/done: 4 files changed/);
+  await stopRunner(run);
+  const clone = path.join(scratchDir('wf-arrived-'), 'repo'), patch = path.join(w.seen, 'arrived.patch');
+  execFileSync('git', ['clone', '-q', source, clone]);
+  fs.writeFileSync(patch, await w.patch(id));
+  git(clone, 'apply', '--index', '--whitespace=nowarn', patch);
+  // The harness's repository has the same first line as this file's.
+  for (const name of ['README.md', 'my notes.md', 'café.md', 'win.txt']) assert.deepEqual(fs.readFileSync(path.join(clone, name)), fs.readFileSync(path.join(w.seen, 'copy', name)), name);
+});
+
+// A token that no file of this repository spells out.
+const TOKEN = `ghp_${'a1B2'.repeat(9)}`;
+const SPELL = "$(printf 'gh%s_' p)$(printf 'a1B2%.0s' 1 2 3 4 5 6 7 8 9)";
+
+test('a file that is not UTF-8 is guarded for secrets as any file, and a file left out of a patch is named', async t => {
+  // The token is far from the line that the job changes, so no changed line shows it.
+  const w = await build({}, { 'old.ini': Buffer.from(`  token=${TOKEN}\n${'\n'.repeat(10)}# caf\xe9\n`, 'latin1') });
+  const run = runner(t, w);
+  const refused = async (id, what) => assert.rejects(w.patch(id), /artifact_secret_content/, what);
+  for (const [name, byte] of [['utf8', 'e'], ['latin1', '\\351']]) {
+    const id = await w.send(t, script(`printf 'caf${byte} %s=%s\\n' token "${SPELL}" > ${name}.ini; echo finished`));
+    await reported(w, id, run.out);
+    await refused(id, `a new file, ${name}`);
+    const changed = await w.send(t, script(`printf 'caf${byte} %s=%s\\n' token "${SPELL}" >> README.md; echo finished`));
+    await reported(w, changed, run.out);
+    await refused(changed, `a changed file, ${name}`);
+  }
+  // Dalan leaves this file out and says so. A repeated finish is still the same finish.
+  const from = run.out().length;
+  w.lose.add('finish');
+  const id = await w.send(t, script(`echo more >> old.ini; echo finished`));
+  await run.says(/[\s\S]*blocked: .*does not keep all of it: old\.ini \(secret_in_file\)/);
+  await reported(w, id, run.out);
+  const job = await w.job(id);
+  assert.match(job.report.result, /\n\nNot in the patch, left out by Dalan: old\.ini \(secret_in_file\)\.$/);
+  assert.doesNotMatch(JSON.stringify(job), /a1B2a1B2/);
+  assert.doesNotMatch(run.out().slice(from), /Dalan refused|different accepted/);
+  await stopRunner(run);
+});
+
+// Two at a time: after three failed jobs in a row the runner stops.
+for (const [kind, files] of Object.entries({
+  'a new file': {
+    'new.bin': `printf 'caf\\351\\000 key=%s\\n' "${SPELL}" > new.bin`,
+    'utf8.bin': `printf 'e\\000 key=%s\\n' "${SPELL}" > utf8.bin`,
+  },
+  'a marked and an old file': {
+    'marked.txt': `echo 'marked.txt binary' > .gitattributes; echo "key=${SPELL}" > marked.txt`,
+    'old.bin': 'echo more >> old.bin',
+  },
+})) test(`a secret in a file that git calls binary is not handed out, and the folder stays: ${kind}`, async t => {
+  // Git shows nothing of such a file, so the secret is in no line of the change. An image without one still arrives.
+  const w = await build({}, { 'old.bin': Buffer.from(`\0 key=${TOKEN}\n`, 'latin1') });
+  const run = runner(t, w);
+  for (const [name, command] of Object.entries(files)) {
+    const before = foldersOf(w), from = run.out().length;
+    const id = await w.send(t, script(`${command}; printf 'P\\000\\001' > image.png; echo finished`));
+    await reported(w, id, run.out);
+    const { result } = (await w.job(id)).report;
+    assert.ok(result.includes(`Not in the patch, left out by Dalan: ${name} (secret_in_file).`), result);
+    const patch = await w.patch(id);
+    assert.ok(patch.includes('b/image.png') && !patch.includes(`b/${name}`), name);
+    await until(() => run.out().slice(from).includes('The work is kept in '), childOutput(run.child), { timeoutMs: 60_000, label: name });
+    assert.equal(newFolders(w, before).length, 1, name);
+  }
+  await stopRunner(run);
+});
+
+const WITHHELD = 'Dalan does not hand out this change, because it holds something that looks like a password or token.';
+const writeToken = (name, byte) => script(`printf 'caf${byte} %s=%s\\n' token "${SPELL}" > ${name}.ini; echo finished`);
+const toldSince = (run, from) => until(() => run.out().slice(from).includes(`${WITHHELD} The work is kept in `), childOutput(run.child), { timeoutMs: 60_000, label: 'the line about the kept folder' })
+  .catch(error => { throw new Error(`${error.message}\n${run.out()}${run.err()}`); });
+async function keptAndTold(w, id, before, name) {
+  const made = newFolders(w, before);
+  assert.equal(made.length, 1, `${made}`);
+  assert.ok(fs.existsSync(path.join(w.runnerFiles, 'jobs', made[0], 'work', `${name}.ini`)), name);
+  await assert.rejects(w.patch(id), /artifact_secret_content/);
+  const { result } = (await w.job(id)).report;
+  assert.ok(result.endsWith(`\n\n${WITHHELD} The work is still on the worker's computer.`), result);
+  assert.doesNotMatch(result, /a1B2a1B2|jobs\//);
+}
+
+test('a change that Dalan does not hand out stays with the worker, and both sides are told', async t => {
+  const w = await world(), run = runner(t, w);
+  for (const [name, byte] of [['utf8', 'e'], ['latin1', '\\351']]) {
+    const before = foldersOf(w), from = run.out().length;
+    const id = await w.send(t, writeToken(name, byte));
+    await toldSince(run, from);
+    await keptAndTold(w, id, before, name);
+  }
+  assert.doesNotMatch(run.out(), /a1B2a1B2/);
+  // A change without one is delivered, and its folder goes.
+  const before = foldersOf(w), from = run.out().length;
+  await w.send(t, 'edit');
+  await until(() => /done: 1 file changed/.test(run.out().slice(from)), childOutput(run.child), { timeoutMs: 60_000, label: 'the clean job' });
+  await stopRunner(run);
+  assert.deepEqual(newFolders(w, before), [], run.out());
+  assert.ok(!run.out().slice(from).includes(WITHHELD), run.out());
+});
+
+test('after a restart, a change that Dalan does not hand out still stays', async t => {
+  const w = await world(), before = foldersOf(w);
+  t.after(() => w.answers.clear());
+  w.answers.set('finish', { status: 503 });
+  const id = await w.send(t, writeToken('later', '\\351'));
+  const killed = runner(t, w);
+  await killed.says(/Dalan does not answer\. Trying again\./);
+  killed.child.kill('SIGKILL');
+  await killed.exited;
+  w.answers.clear();
+  const next = runner(t, w);
+  await next.says(/Waiting for jobs/);
+  await toldSince(next, 0);
+  await keptAndTold(w, id, before, 'later');
+  await stopRunner(next);
+});
+
+test('what the repository says about its files does not change what arrives', async t => {
+  const w = await world(), run = runner(t, w);
+  const id = await w.send(t, script(`echo '*.md diff=markdown' > .gitattributes; printf 'caf\\351\\n' >> README.md; cp README.md "$SEEN/readme"; echo finished`));
+  await run.says(/done: 2 files changed/);
+  await stopRunner(run);
+  const job = await w.job(id);
+  assert.doesNotMatch(job.report.result, /Not in the patch/);
+  // The preview hides the binary part only.
+  assert.match(job.report.workspace_evidence.diff_preview, /\*\.md diff=markdown[\s\S]*binary diff withheld|binary diff withheld[\s\S]*\*\.md diff=markdown/);
+  assert.doesNotMatch(job.report.workspace_evidence.diff_preview, /GIT binary patch/);
+  const clone = path.join(scratchDir('wf-attr-'), 'repo'), patch = path.join(w.seen, 'attr.patch');
+  execFileSync('git', ['clone', '-q', source, clone]);
+  fs.writeFileSync(patch, await w.patch(id));
+  git(clone, 'apply', '--index', patch);
+  assert.deepEqual(fs.readFileSync(path.join(clone, 'README.md')), fs.readFileSync(path.join(w.seen, 'readme')));
+});
+
+test('a header line that ends in a tab names a file only when its name has a space', () => {
+  const dir = scratchDir('wf-names-');
+  execFileSync('git', ['init', '-q', dir]);
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'one');
+  const patch = (name, old, tab) => `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${old}${tab}\n@@ -0,0 +1 @@\n+x\n`;
+  const check = text => validateIntegrationPatch(dir, text, { execution_scope: 'implementation', scope_paths: ['.'] });
+  assert.deepEqual(check(patch('my notes.md', 'my notes.md', '\t')), ['my notes.md']);
+  assert.throws(() => check(patch('my notes.md', 'other notes.md', '\t')), /header path mismatch/);
+  assert.throws(() => check(patch('my notes.md', 'my notes.md', '\t\t')), /header path mismatch/);
+  assert.throws(() => check(patch('notes.md', 'notes.md', '\t')), /header path mismatch/);
+  assert.deepEqual(lintLocalAttachmentPatch(Buffer.from(patch('my notes.md', 'my notes.md', '\t')), { policyPaths: [] }), ['my notes.md']);
+});
+
+test('a NUL in the job\'s text is removed and said, and a command that cannot be started is said', async t => {
+  const w = await world();
+  const id = await w.send(t, 'echo', { ...ANSWER, brief: 'mode:echo a\u0000b' });
+  const run = runner(t, w);
+  await run.says(/done: answer sent/);
+  assert.match(run.out(), /NUL characters were removed from the text of this job\./);
+  assert.match((await w.job(id)).report.result, /mode:echo ab\n[\s\S]*\(NUL characters were removed from this text: no program can take them\.\)/);
+  await stopRunner(run);
+
+  // One argument that is longer than the system takes: the start itself fails.
+  const other = await w.send(t, 'answer', ANSWER);
+  const stop = new AbortController(), said = [], sink = { write: text => said.push(String(text)) };
+  const ended = runWorker({ name: 'w1', command: [process.execPath, 'x'.repeat(200_000)], quiet: true, max: '60m', maxMs: 3_600_000 },
+    { env: { ...w.env, GIT_CONFIG_GLOBAL: w.env.USER_GIT_CONFIG }, out: sink, err: sink, stop: stop.signal });
+  await reported(w, other, () => said.join(''));
+  stop.abort();
+  assert.equal(await ended, 0, said.join(''));
+  assert.match((await w.job(other)).report.summary, /^reason: needs_decision, the command could not be started \(E2BIG\)/);
+});
+
+test('a long answer keeps its start and its end and says that the middle was cut', async t => {
+  const w = await world(), id = await w.send(t, script('echo THE-FIRST-LINE; seq 1 90000; echo THE-LAST-LINE'), ANSWER);
+  const run = runner(t, w, { options: ['--quiet'] });
+  await run.says(/done: answer sent, not tested/);
+  await stopRunner(run);
+  const { result } = (await w.job(id)).report;
+  assert.match(result, /^THE-FIRST-LINE\n1\n2\n[\s\S]*\[The middle was cut here: \d+ bytes\.\][\s\S]*\n90000\nTHE-LAST-LINE$/);
+  assert.ok(Buffer.byteLength(result) <= 262_144 && Buffer.byteLength(result) > 200_000, String(Buffer.byteLength(result)));
+});
+
+test('"tests passed" is said only when a test passed', async t => {
+  const w = await world();
+  await w.send(t, script('echo "# tests 3"; echo "# pass 0"; echo "# fail 0"; echo "# skipped 3"'), ANSWER);
+  const run = runner(t, w);
+  await run.says(/done: answer sent, not tested/);
+  await stopRunner(run);
+});
+
+test('a 4xx on a hand-in is a no; anything else is waited for, and after a while that is said', async t => {
+  const w = await world();
+  t.after(() => w.answers.clear());
+  for (const tool of ['apply_patch', 'finish']) {
+    const before = foldersOf(w), id = await w.send(t, 'edit');
+    w.answers.set(tool, { status: 400 });
+    const run = runner(t, w);
+    await run.says(tool === 'finish' ? /Dalan would not take the result:[\s\S]*The work is kept in / : /blocked: the changes could not be sent back:[\s\S]*The work is kept in /);
+    w.answers.delete(tool);
+    if (tool === 'finish') assert.equal(await run.exited, 1);
+    else await stopRunner(run);
+    assert.equal(newFolders(w, before).length, 1, tool);
+    await w.cli('cancel', id).catch(() => {});
+  }
+  const id = await w.send(t, 'edit');
+  w.answers.set('finish', { status: 503 });
+  const run = runner(t, w);
+  await run.says(/Still waiting after \d+ seconds for Dalan to answer "finish"\. The last try: finish failed: tools\/call returned HTTP 503/);
+  w.answers.delete('finish');
+  await run.says(/Dalan answers again\.\n[\s\S]*done: 1 file changed/);
+  assert.equal((await w.job(id)).status, 'finished');
+  await stopRunner(run);
+});
+
+test('Ctrl-C while Dalan does not answer says that Dalan still holds the job', async t => {
+  const w = await world(), id = await w.send(t, 'wait');
+  t.after(() => w.silent.clear());
+  const run = runner(t, w);
+  const pid = await pidOfCommand(w);
+  w.silent.add('release');
+  assert.equal(await stopRunner(run), 0, run.out() + run.err());
+  assert.match(run.out(), /Stopped before Dalan took the result or the job back: Dalan still holds the job for "w1"\./);
+  assert.doesNotMatch(run.out(), /back in the queue/);
+  assert.throws(() => process.kill(pid, 0), 'the command is stopped');
+  w.silent.clear();
+  await w.cli('cancel', id).catch(() => {});
+});
+
+test('after a cancel, nothing is said to be sent or stopped that was not', async t => {
+  const w = await world();
+  t.after(() => w.answers.clear());
+  // The sender cancels while the report is on its way.
+  w.answers.set('finish', { result: { cancelled: true } });
+  const first = await w.send(t, 'edit'), run = runner(t, w);
+  await run.says(/cancelled by the sender; nothing is sent\n/);
+  assert.doesNotMatch(run.out(), /the command is stopped|done:/);
+  await stopRunner(run);
+  w.answers.clear();
+  await w.cli('cancel', first).catch(() => {});
+
+  // And cancels a job whose report an earlier run could not hand in.
+  const before = foldersOf(w), id = await w.send(t, 'edit');
+  w.answers.set('finish', { status: 503 });
+  const killed = runner(t, w);
+  await killed.says(/Dalan does not answer\. Trying again\./);
+  killed.child.kill('SIGKILL');
+  await killed.exited;
+  await w.cli('cancel', id);
+  w.answers.clear();
+  const next = runner(t, w);
+  await next.says(/Waiting for jobs/);
+  assert.doesNotMatch(next.out(), /result of an earlier job was sent/);
+  assert.deepEqual(newFolders(w, before), [], next.out());
+  await stopRunner(next);
+});
+
+test('a lost answer to taking a job, and then a killed runner: the job is done once, by the next run', async t => {
+  const w = await world(), id = await w.send(t, 'edit');
+  w.silent.add('claim');
+  t.after(() => w.silent.clear());
+  const run = runner(t, w);
+  await run.says(/Dalan does not answer\. Trying again\./);
+  run.child.kill('SIGKILL');
+  await run.exited;
+  w.silent.clear();
+  const next = runner(t, w);
+  await next.says(/done: 1 file changed/);
+  await stopRunner(next);
+  const job = await w.job(id);
+  assert.equal(job.status, 'finished');
+  assert.equal(job.timing.attempts.length, 1);
+});

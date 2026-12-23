@@ -26,7 +26,7 @@ Use Copilot Chat as the **requester** and a separate Dalan worker to do the job.
       "type": "stdio",
       "command": "/absolute/path/to/dalan",
       "args": ["mcp", "--client", "vscode-copilot"],
-      "env": { "DALAN_HOME": "/absolute/path/from-the-bridge-Home-line" }
+      "env": { "DALAN_TOOLS": "short", "DALAN_HOME": "/absolute/path/from-the-bridge-Home-line" }
     }
   }
 }
@@ -57,7 +57,7 @@ Ask Copilot to call `dalan_submit` using parameters like these. Replace `WORKER`
 
 Save the returned `request_id`. Queuing doesn't launch a worker: if the worker isn't polling, tell it to claim this exact ID, follow the brief and finish. In Copilot, call `dalan_wait` with that ID and a short `timeout_seconds` (for example 15). A timeout does not mean the job stopped; call `dalan_result` to check and wait again if needed. When finished, expand the result and read the report. If the Copilot session closes, the bridge can finish the job; reopen with the same bridge home and call `dalan_result` with the saved ID.
 
-If the worker asks a question, call `dalan_questions`, show the question to the person, then use `dalan_answer` with their answer and the unchanged IDs. Human-only questions require the operator's action. Read the [continuing requester guide](../local-agent-requester.md#work-with-a-continuing-subagent) for chaining work by handle; freeform job notes go through `dalan_note` (or `dalan note REQUEST_ID "text"` on the owner machine). Neither starts a new Copilot turn.
+If the worker asks a question, call `dalan_questions`, show the question to the person, then use `dalan_answer` with their answer and the unchanged IDs. Human-only questions require the operator's action. Read the [continuing requester guide](../local-agent-requester.md#work-with-a-continuing-subagent) for chaining work by handle; freeform job notes go through `dalan_note`, which the short list reaches through `dalan_more` (or `dalan note REQUEST_ID "text"` on the owner machine). Neither starts a new Copilot turn.
 
 ## What the profile uses
 

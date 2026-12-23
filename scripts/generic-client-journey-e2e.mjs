@@ -283,7 +283,7 @@ try {
     const pending = bridge.pending().pending.find(p => p.code === flow.code);
     assert.equal(pending.client_name_untrusted, true); assert.equal(pending.redirect_host, 'attacker.example'); assert.equal(pending.redirect_origin, 'https://attacker.example');
     const text = bridge.cli(['connect', 'pending']).stdout;
-    assert.match(text, /untrusted/); assert.match(text, /attacker\.example/);
+    assert.match(text, /Not checked: the app calls itself "Claude" at attacker\.example\./); assert.doesNotMatch(text, /checked by its address/);
     // The same name with another redirect is a different, separately approved transaction.
     const victim = new Vendor(bridge, 'https://claude.ai/api/mcp/auth_callback');
     assert.equal((await victim.register({ client_name: 'Claude' })).status, 201);
