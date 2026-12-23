@@ -202,6 +202,19 @@ test('T9: a job that can have effects outside Dalan by a granted write tool or a
   assert.equal(g.job('job_push').target_worker,'lark');
 });
 
+test('a job lent an outside tool stays with its worker also after its runs are proved stopped',t=>{
+  for(const [id,lend] of [['job_tool_stopped',store=>{store.outsideEffectTools=claim=>claim.worker==='lark'?['deploy']:[];}],
+    ['job_tool_used',store=>{store.exposureMark=()=>({at:'2026-12-12T22:00:00Z',basis:{edge:'call_tool_write',tools:['deploy'],kinds:{}}});}]]) {
+    const f=bridge(t);
+    f.submit(id); const c=f.claim('lark',id);
+    lend(f.store);
+    f.quiet();
+    f.store.transaction(()=>f.store.resolveStopUnprovedInTransaction(id,c.claim_id,'stop_proved','observer:host-lent: run_1'));
+    f.tick(60_000); f.store.sweepStaleLeases();
+    assert.deepEqual([f.job(id).target_worker,f.job(id).attempts.list.length],['lark',1],id);
+  }
+});
+
 test('T7: the hand-back cap moves a job once, and the next worker cap ends it with a report that says what to do',t=>{
   const f=bridge(t);
   f.submit('job_back');

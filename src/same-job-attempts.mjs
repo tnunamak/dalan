@@ -313,6 +313,8 @@ function movePlan(store,old,how) {
   if(cur.grant?.claim!==old.claim_id||cur.grant.epoch!==old.epoch||cur.route.worker!==old.worker) return null;
   // A decline moves a job once.
   if(ledger.attempts.length>=ledger.cap||how==='declined'&&ledger.attempts.some(x=>x.endReason===how)) return null;
+  // A worker lent a tool that acts outside Dalan may have used it, and no proof that its runs stopped says what they did.
+  if(store.outsideEffectTools(old).length||store.exposureMark(old)) return null;
   // A host check of the ending attempt must be over, so none of its output can appear as the next worker's evidence.
   if(checkPending(db,id)) return null;
   const stopProved=!!db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(id,old.claim_id);
