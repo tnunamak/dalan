@@ -613,6 +613,8 @@ export class AsStore {
       .map(row=>row.connection_id).filter(id=>this.connectionIsLive(id));
   }
   connections() { return this.db.prepare('SELECT * FROM connections ORDER BY created_at').all().map(row => this.#resource(row)); }
+  // Whether this grant still holds a token that can be used or renewed. A connection stays unrevoked after its sign-in expired.
+  signedIn(grantId) { return this.db.prepare("SELECT 1 FROM oidc WHERE grant_id=? AND model IN ('AccessToken','RefreshToken') AND (expires_at IS NULL OR expires_at>?) LIMIT 1").get(grantId, this.now()) !== undefined; }
 }
 
 export { showCode };

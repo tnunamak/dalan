@@ -167,9 +167,11 @@ try {
   assert.equal(jobTiming.timing.ended_at,jobPeek.lifecycle_events.find(event=>event.type==='completed').at);
   assert.equal(consumed(),0,'inbox and status must not consume the result');
   // 2. A get consumes: the item leaves the inbox, the others stay.
-  assert.equal((await cli('get',a.request_id,'--json')).code,0);
+  // These reads speak as a name that is not the job's reader, so each result still asks for a decision (section 10).
+  const otherReader=id=>run([process.execPath,'bin/dalan.mjs','get',id,'--json'],undefined,{DALAN_CONSUMER:'t3:another-reader'});
+  assert.equal((await otherReader(a.request_id)).code,0);
   box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[b.request_id]); assert.equal(consumed(),1);
-  await cli('get',b.request_id,'--json'); await cli('get',foreign.request_id,'--json');
+  await otherReader(b.request_id); await otherReader(foreign.request_id);
   assert.equal((await inbox('--all')).total,0,'only undecided items remain');
   // 2b. The bridge, not a receipt file, stores the owner's inbox position; the stream route needs the operator key.
   { const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
@@ -301,6 +303,11 @@ try {
   assert.equal((await cli('decide',fresh2.request_id,'useful_negative')).code,0); assert.equal(consumed(),before2+1);
   const tab=writeDb(db=>db.prepare('SELECT decision,actor,via FROM decisions WHERE request_id=? ORDER BY id').all(a.request_id).map(x=>({...x})));
   assert.deepEqual(tab,[{decision:'useful_no_change',actor:'owner',via:'cli'}]);
+  // A terminal with no session name reads as owner-digest. That is this job's reader, so a completed read-only answer is
+  // accepted by rule and the inbox does not ask about it.
+  const owned=await claim(await submit()); await finish(owned);
+  assert.equal((await cli('get',owned.request_id,'--json')).code,0);
+  box=await rawInbox('--all','--since','all'); assert.ok(!box.items.some(i=>i.request_id===owned.request_id),'a result its reader received is not asked about');
   // Synthetic receipts expose only recovery labels, never capability or body.
   const bodySecret='SYNTHETIC_BODY_SECRET_RECOVERY_1026', tokenSecret='SYNTHETIC_TOKEN_SECRET_RECOVERY_1026';
   const noLeak=r=>{ for(const secret of [bodySecret,tokenSecret]) assert(!(r.stdout+r.stderr).includes(secret),'submit leaked a synthetic secret'); };

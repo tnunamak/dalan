@@ -21,19 +21,21 @@ function fallbackFixture(gitRows, ghReply = null) {
   const shaImport = "import { isCommitSha } from './assignment-input.mjs';";
   const baseImport = "import { validPrBase } from './publication-binding.mjs';";
   const policyImport = "import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';";
+  const localImport = "import { completeShortCommit, inspectLocalWork, shownFolder, workingTreeDiff, INPUT_PATCH_MAX_BYTES } from './local-work.mjs';";
   assert.equal(source.split(importLine).length, 2);
   assert.equal(source.split(shaImport).length, 2);
   assert.equal(source.split(baseImport).length, 2);
+  assert.equal(source.split(localImport).length, 2);
   const calls = [];
   const execFile = (file, args, _options, callback) => {
     calls.push([file, ...args]);
     assert.ok(file === 'gh' || file === 'git');
-    const reply = file === 'gh' ? ghReply : gitRows;
+    const reply = file === 'gh' ? ghReply : typeof gitRows === 'function' ? gitRows(args, _options) : gitRows;
     callback(reply === null ? new Error('fixture command unavailable') : null, reply);
   };
-  const resolve = runInNewContext(
-    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
-    { execFile, isCommitSha, validPrBase, process: { env: {} } },
+  const { resolve } = runInNewContext(
+    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(localImport, '').replace(/^export /gm, '') + '\n({ resolve: resolveGithubCommit });',
+    { execFile, isCommitSha, validPrBase, completeShortCommit: async () => null, process: { env: {} } },
   );
   return { calls, resolve };
 }
@@ -125,11 +127,197 @@ test('GitHub full-SHA response remains authoritative and invalid input starts ne
 
 
 test('a plain repository request gets a full commit, the whole repository without choosing host execution', async () => {
-  const { args, filled } = await completeRequest({ repo: 'o/r', assignment: { request_id: 'plain_request_01', inputs: [], execution_scope: 'implementation' } }, { resolve });
+  const { args, filled } = await completeRequest({ repo: 'o/r', assignment: { request_id: 'plain_request_01', inputs: [], execution_scope: 'implementation' } }, { resolve, localWork: async () => ({ inspected: false, reason: 'other_folder', folder: '/x' }) });
   assert.equal(args.base, SHA);
   assert.deepEqual(args.assignment.scope_paths, ['.']);
   assert.equal(args.execution, undefined);
   assert.equal(filled.length, 2);
+});
+
+const HEAD = 'd'.repeat(40);
+const holding = (extra, same = true) => async () => ({ inspected: true, folder: '/work/r', head: HEAD, changed: [], commits: 0, untracked: [], submodules: [],
+  branch: 'main', pushedBranch: true, defaultBranch: 'main', sameTree: async () => same, committed: async () => ['src/b.js'], ...extra });
+const diffOf = extra => async () => ({ inspected: true, folder: '/work/r', base: SHA, files: ['src/a.js'], binary: [], submodules: [], untracked: ['notes.txt'], patch: 'diff --git a/src/a.js b/src/a.js\n', bytes: 40, ...extra });
+
+test('a send with no revision that would leave work out is not sent: the reply names the folder, the work and the choices', async () => {
+  const localWork = holding({ changed: ['src/a.js'], commits: 2, untracked: ['notes.txt'], branch: 'fix', pushedBranch: true });
+  const top = value => `base "${value}"`, entry = key => value => `"${key}": "${value}" in assignment.inputs`;
+  for (const [input, choice] of [
+    [{ repo: 'o/r', assignment: { inputs: [], execution_scope: 'read-only' } }, top],
+    [{ assignment: { inputs: [{ github_repo: 'o/r' }], execution_scope: 'read-only' } }, entry('base_sha')],
+    [{ assignment: { inputs: [{ kind: 'repo', repo: 'o/r' }], execution_scope: 'read-only' } }, entry('ref')],
+  ]) {
+    const width = choice('working-tree').length + 2, line = (value, words) => `  ${choice(value).padEnd(width)}${words}`;
+    await assert.rejects(completeRequest(input, { resolve: async () => assert.fail('nothing is resolved'), localWork,
+      workingTree: async () => assert.fail('no diff is read to say what the choices are') }), error => {
+      assert.equal(error.code, 'build_input_unpublished');
+      assert.equal(error.request_certainty, 'not_sent');
+      assert.equal(error.message, [
+        'Not sent. Your folder /work/r has work that the job would not include: 2 commits, 1 file with uncommitted changes, 1 new file.',
+        'Ask your user which one they want, then send again with it:',
+        line('main', 'without that work'),
+        line('fix', 'what GitHub has on your branch fix'),
+        line('working-tree', 'with it: src/a.js, src/b.js'),
+        '  Not included: notes.txt (new; git does not track it, so it is never sent)',
+        '  To include a new file, add and commit it, or name what the job needs in the text.',
+      ].join('\n'));
+      return true;
+    });
+  }
+  // A person at a command line is not told to ask a user.
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork, say: value => `--base ${value}` }),
+    error => /Send again with one of these:\n  --base main /.test(error.message) && !/Ask your user/.test(error.message));
+  // A code change cannot carry a diff, so the second choice is to push.
+  await assert.rejects(completeRequest({ repo: 'o/r', assignment: { inputs: [], execution_scope: 'implementation' } },
+    { resolve, localWork, workingTree: async () => assert.fail('no diff is read for a change') }), /push your branch, then base "fix"  with your commits/);
+});
+
+test('a send from a folder with no work of its own says only what differs, and another folder says nothing', async () => {
+  const input = { repo: 'o/r' };
+  const base = async localWork => {
+    const sent = await completeRequest(input, { resolve, localWork });
+    assert.equal(sent.args.base, SHA);
+    return sent.filled.filter(line => line.startsWith('base:') && !line.startsWith('base: default branch'));
+  };
+  assert.deepEqual(await base(holding()), [], 'the same files: nothing to say');
+  assert.deepEqual(await base(holding({}, false)), [`base: The job uses main at ${SHA.slice(0, 7)}; your folder is at ddddddd`]);
+  assert.deepEqual(await base(holding({ branch: 'fix' }, false)), [`base: The job uses main at ${SHA.slice(0, 7)}; your folder is at ddddddd; base "fix" uses your branch`]);
+  assert.deepEqual(await base(async () => ({ inspected: false, folder: '/elsewhere', reason: 'other_folder' })), []);
+  for (const [reason, why] of [['too_slow', 'it took too long'], ['unreadable', 'git could not read it']])
+    assert.deepEqual(await base(async () => ({ inspected: false, folder: '/work/r', reason })),
+      [`base: Dalan could not look at your folder, so it does not know whether something is missing (${why})`]);
+  assert.match((await base(holding({ submodules: ['vendor/lib'] })))[0], /vendor\/lib \(submodule\): Dalan does not look inside/);
+});
+
+test('untracked files alone do not stop a send: they are named as files the worker does not see', async () => {
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ untracked: ['notes.txt', 'scratch/'] }) });
+  assert.equal(sent.args.base, SHA);
+  assert.ok(sent.filled.includes('base: the worker does not see notes.txt, scratch/ in /work/r (git does not track them). ' +
+    'To include one, commit and push it and start the job from that branch, or put what the job needs in the text.'), sent.filled.join('\n'));
+  // A new folder is counted as a folder.
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ changed: ['a'], untracked: ['notes.txt', 'scratch/'] }) }),
+    { message: /1 file with uncommitted changes, 1 new file, 1 new folder\./ });
+});
+
+test('a repeat of a job the bridge has is not stopped by what the folder holds now', async () => {
+  const localWork = holding({ changed: ['src/a.js'] });
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork, accepted: async () => true });
+  assert.equal(sent.args.base, SHA);
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork, accepted: async () => false }), { code: 'build_input_unpublished' });
+  // A diff that can no longer be built for it says that the job exists, not only that nothing was sent.
+  await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ tooLarge: true }), accepted: async () => true }),
+    { message: /already has a job with this ID/ });
+});
+
+test('a send in a preview, or with only changes that are not text, claims nothing it did not do', async () => {
+  const lines = async (extra, local = {}) => (await completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf(extra), ...local })).filled.join('\n');
+  assert.match(await lines({}, { preview: true }), /the job would carry your changes to src\/a\.js/);
+  assert.doesNotMatch(await lines({}, { preview: true }), /\bsent your/);
+  const binary = await lines({ files: [], binary: ['logo.bin'], patch: '', bytes: 0 });
+  assert.match(binary, /no change that can travel as text/);
+  assert.doesNotMatch(binary, /nothing tracked differs/);
+});
+
+test('base "working-tree" sends the pushed base and the diff, for a read-only job only', async () => {
+  for (const input of [
+    { repo: 'o/r', base: 'working-tree', assignment: { inputs: [], execution_scope: 'read-only' } },
+    { assignment: { inputs: [{ github_repo: 'o/r', base_sha: 'working-tree' }], execution_scope: 'read-only' } },
+    { assignment: { inputs: [{ repo: 'o/r', ref: 'working-tree' }], execution_scope: 'read-only' } },
+  ]) {
+    const { args, filled, excludeSensitive } = await completeRequest(input, { resolve: async () => assert.fail('the base is already a commit'), workingTree: diffOf() });
+    assert.deepEqual(args.assignment.inputs, [{ github_repo: 'o/r', base_sha: SHA, head_sha: SHA, input_patch: 'diff --git a/src/a.js b/src/a.js\n' }]);
+    assert.deepEqual(args.assignment.scope_paths, ['.']);
+    assert.equal(args.repo, undefined);
+    assert.equal(excludeSensitive, true);
+    assert.ok(filled.some(line => line.startsWith('base: working-tree of /work/r ->')), filled.join('\n'));
+    assert.ok(filled.includes('Not included: notes.txt (new; git does not track it, so it is never sent)'));
+    assert.ok(filled.some(line => line.endsWith('; the job carries your changes to src/a.js (1 KB)')), filled.join('\n'));
+  }
+  const ask = (extra, assignment = { inputs: [], execution_scope: 'read-only' }) => completeRequest({ repo: 'o/r', base: 'working-tree', assignment }, { resolve, workingTree: diffOf(extra) });
+  await assert.rejects(ask({}, { inputs: [], execution_scope: 'implementation' }), { code: 'working_tree_read_only' });
+  await assert.rejects(ask({ tooLarge: true, bytes: 300000 }), { code: 'input_patch_too_large', message: /293 KB; a job carries at most 256 KB\. Push a branch instead/ });
+  await assert.rejects(ask({ inspected: false, reason: 'other_folder' }), { code: 'working_tree_unavailable' });
+  await assert.rejects(completeRequest({ assignment: { inputs: [{ github_repo: 'o/r', base_sha: 'working-tree', input_patch: 'x' }] } }, { resolve }), { code: 'working_tree_unavailable' });
+});
+
+const NOT_LOOKED = 'Dalan did not look at changes that are not committed, because this repository changes files with its own Git filter.';
+test('with a filter of the repository: working-tree is not offered and is refused, and a send says what was not looked at', async () => {
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'own_filter' }) });
+  assert.ok(sent.filled.includes(`base: ${NOT_LOOKED}`), sent.filled.join('\n'));
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'own_filter', commits: 1, branch: 'fix' }) }), error => {
+    assert.doesNotMatch(error.message, /working-tree/);
+    assert.match(error.message, /push your branch, then base "fix"/);
+    assert.ok(error.message.includes(NOT_LOOKED));
+    return true;
+  });
+  await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ inspected: false, reason: 'own_filter' }) }),
+    { code: 'working_tree_unavailable', message: 'Not sent. This repository changes files with its own Git filter, so Dalan cannot send your folder\'s work as it would be stored. Push a branch and send that.' });
+});
+
+test('where the settings could not be read, that is the reason given, never a filter', async () => {
+  const why = 'Dalan could not read this repository\'s Git settings, so it did not look at changes that are not committed.';
+  const sent = await completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'settings_unread' }) });
+  assert.ok(sent.filled.includes(`base: ${why}`), sent.filled.join('\n'));
+  await assert.rejects(completeRequest({ repo: 'o/r' }, { resolve, localWork: holding({ unread: 'settings_unread', commits: 1 }) }),
+    error => error.message.includes(why) && !/filter|working-tree/.test(error.message));
+  await assert.rejects(completeRequest({ repo: 'o/r', base: 'working-tree' }, { resolve, workingTree: diffOf({ inspected: false, reason: 'settings_unread' }) }),
+    { code: 'working_tree_unavailable', message: `Not sent. ${why} Push a branch and send that.` });
+});
+
+test('with no default branch named by a remote, only HEAD is offered and nobody is told to push main', async () => {
+  await assert.rejects(completeRequest({ repo: 'o/r', assignment: { inputs: [], execution_scope: 'implementation' } },
+    { resolve, localWork: holding({ commits: 1, defaultBranch: null }) }), error => {
+    assert.match(error.message, /base "HEAD"/);
+    assert.doesNotMatch(error.message, /"main"|push your branch/);
+    assert.match(error.message, /push your work to a new branch, then base "BRANCH"/);
+    return true;
+  });
+});
+
+// Each way a job can name its repository, how the words of a refusal are put into it, and how it is sent.
+const CHOSEN = /^  (?:push your (?:branch|work to a new branch), then )?(?:base "([^"]+)"|--base (\S+)|"(base_sha|ref)": "([^"]+)"( in assignment\.inputs)?)(?=\s{2,}|$)/;
+const tool = input => completeRequest(input, { resolve, localWork: holding({ changed: ['src/a.js'], commits: 1, branch: 'fix' }), workingTree: diffOf() });
+const file = input => pinRepositoryInputs(input.assignment.inputs, { resolve, jobFile: true, localWork: holding({ changed: ['src/a.js'], commits: 1, branch: 'fix' }), workingTree: diffOf() });
+const flags = input => completeRequest(input, { resolve, say: value => `--base ${value}`, localWork: holding({ changed: ['src/a.js'], commits: 1, branch: 'fix' }), workingTree: diffOf() });
+const FORMS = {
+  'tool with repo': [{ repo: 'o/r' }, tool],
+  'tool with assignment.inputs': [{ assignment: { inputs: [{ github_repo: 'o/r' }] } }, tool],
+  'tool with the older entry': [{ assignment: { inputs: [{ kind: 'repo', repo: 'o/r' }] } }, tool],
+  'job file': [{ assignment: { inputs: [{ github_repo: 'o/r' }] } }, file],
+  'job file, older form': [{ assignment: { inputs: [{ kind: 'repo', repo: 'o/r' }] } }, file],
+  'terminal flags': [{ repo: 'o/r' }, flags],
+};
+test('every choice a refusal offers, followed word for word, is accepted', async () => {
+  for (const [form, [input, send]] of Object.entries(FORMS)) {
+    const refused = await send(structuredClone(input)).then(() => assert.fail(`${form}: not refused`), error => error.message);
+    const lines = refused.split('\n').map(line => CHOSEN.exec(line)).filter(Boolean);
+    assert.ok(lines.length >= 3, `${form}: ${refused}`);
+    for (const [line, base, flag, key, value, inInputs] of lines) {
+      const next = structuredClone(input), word = (base ?? flag ?? value).replace('BRANCH', 'fix');
+      if (base !== undefined || flag !== undefined) { assert.ok(next.repo, `${form}: "${line.trim()}" does not fit this form`); next.base = word; }
+      else {
+        assert.ok(next.assignment?.inputs?.[0], `${form}: "${line.trim()}" does not fit this form`);
+        assert.equal(Boolean(inInputs), send === tool, `${form}: ${line}`);
+        next.assignment.inputs[0][key] = word;
+      }
+      const sent = await send(next).catch(error => assert.fail(`${form}: after "${line.trim()}": ${error.message}`));
+      const inputs = sent.inputs ?? sent.args.assignment?.inputs;
+      // Sent means the repository is pinned to a full commit.
+      assert.match(sent.args?.base ?? inputs[0].base_sha, /^[a-f0-9]{40}$/, `${form}: after "${line.trim()}"`);
+    }
+  }
+});
+
+test('explicit revision skips inspection, including a typed head', async () => {
+  const localWork = async () => assert.fail('explicit revision must not inspect working tree');
+  for (const input of [
+    { repo: 'o/r', base: 'main' },
+    { assignment: { inputs: [{ github_repo: 'o/r', base_sha: SHA }] } },
+    { assignment: { inputs: [{ github_repo: 'o/r', head_sha: SHA }] } },
+    { assignment: { inputs: [{ kind: 'repo', repo: 'o/r', ref: 'main' }] } },
+  ]) {
+    await completeRequest(input, { resolve, localWork });
+  }
 });
 
 test('explicit choices are kept, and a read-only job is not given host execution', async () => {
@@ -373,4 +561,19 @@ test('the installed requester policy loader applies owner and repo exclusion ind
   assert.deepEqual(seen,[]);
   assert.equal((await completeRequest({repo:'o/r',base:'#8'},opts)).args.base,SHA);
   assert.deepEqual(seen,[['o/r','#8']]);
+});
+
+test('a short commit name that the network cannot complete is completed in the checkout, or the refusal says what to send', async () => {
+  const withLocal = (answer, gitRows = () => null) => {
+    const source = readFileSync(new URL('./requester-defaults.mjs', import.meta.url), 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
+    return runInNewContext(source + '\nresolveGithubCommit', { execFile: (file, args, _options, callback) => callback(new Error('no gh here'), gitRows(args)), isCommitSha, completeShortCommit: answer, process: { env: {} } });
+  };
+  assert.equal(await withLocal(async () => ({ sha: SHA }))('o/r', 'abc1234'), SHA);
+  for (const [answer, why] of [[null, /o\/r to a pushed commit: send/], [{ problem: 'abc1 names 2 commits in ~/r' }, /\(abc1 names 2 commits in ~\/r\): send/]])
+    await assert.rejects(withLocal(async () => answer)('o/r', 'abc1'), error => {
+      assert.equal(error.code, 'base_unresolved');
+      assert.match(error.message, why);
+      assert.match(error.message, /send the full 40-character commit, or a branch name$/);
+      return true;
+    });
 });

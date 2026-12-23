@@ -77,6 +77,7 @@ import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
+import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
@@ -166,7 +167,7 @@ import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import {createRegistryArchiveRead, createToolRegistry, createT3PostHandler, RegistryError, registryMcpErrorResult, projectToolGrants} from './tool-registry.mjs';
 import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import {SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion, workContractDiscovery} from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision, CONSUMER_CONTRACT_VERSION, OFFER_ACTION } from './consumer.mjs';
 import { w1LegacyAdmissionClosed, w1Live } from './w1-chooser.mjs';
 import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
@@ -3620,7 +3621,9 @@ const adminServer=http.createServer(async(req,res)=>{
         assertReachable(consumer,body,delivery,selectReachabilityDisposition(heldAdmission?'held':'direct',selectedMode));
       }
       // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
-      const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
+      // A continuing offer is read by the agent that makes it, so an offer that names no action says just that.
+      const offered=body.subagent_id!==undefined&&body.assignment.schema_version>=CONSUMER_CONTRACT_VERSION?OFFER_ACTION:undefined;
+      const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action??offered,body.assignment.schema_version);
       // v3 Amendment 10: a linked follow-up carries its predecessor's result whatever route sent it, decided here once.
       // After the offer fingerprint, which binds the wire offer as sent; a retry keeps what its first admission sealed.
       let priorResultCarried=false;
@@ -3651,6 +3654,14 @@ const adminServer=http.createServer(async(req,res)=>{
       const refusals=new Map();
       const candidateModes=new Map();
       let unavailableCandidate=false;
+      // For a change that names no worker: the workers this job and repository could go to, so that no other name is offered.
+      // Allowed is what the repository rule says. A relationship that ended is its own reason, never an argument to allow another.
+      const unnamedChange=()=>{
+        const configured=[...workers.workers.keys()], passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
+        const ruled=configured.filter(passes(name=>{ assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); }));
+        const allowed=ruled.filter(passes(name=>store.relationshipForSubmission(name)));
+        return {repo:payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo,configured,allowed,ended:allowed.length?[]:ruled};
+      };
       const candidate=(name,rank=false)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
@@ -3726,7 +3737,7 @@ const adminServer=http.createServer(async(req,res)=>{
           const snapshot=scopePreview(payload,scopeWorker,exceeds);
           const ownerHash=createHash('sha256').update(owner).digest('hex');
           const held=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash,nowMs:store.nowMs(),stamp:store.stamp}));
-          if(!held.admitted) throw held.error;
+          if(!held.admitted) throw Object.assign(held.error,{heldRepository:{worker:scopeWorker,repo}});
           scopeApproval={snapshot,binding:held.binding,ownerHash};
         }
       }
@@ -3763,7 +3774,8 @@ const adminServer=http.createServer(async(req,res)=>{
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean):[],
-            unavailableCandidate})
+            unavailableCandidate,
+            unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):linkedSubmitTarget(body.worker,{follows,revises,supersedes},payload);
       // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
@@ -3782,6 +3794,13 @@ const adminServer=http.createServer(async(req,res)=>{
                 :`Queued for ${effectiveTarget}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`};
         }catch{ pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:'unknown',
               message:`Queued for ${effectiveTarget}, but pickup evidence could not be read, so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`}; }
+      }
+      // Every send says how its job starts, with or without a named worker. A worker seen polling or subscribed needs no line.
+      let howItStarts=null;
+      if(!retry&&!continuingSelection&&!routingBinding) {
+        let mode=null;
+        try{ mode=(candidateModes.get(effectiveTarget)??(url.pathname==='/submit-preview'?readOnlyWorkerMode(store.db,effectiveTarget,store.nowMs()):refreshWorkerMode(store.db,effectiveTarget,store.nowMs()))).evidenced_mode; }catch{}
+        if(mode!=='push'&&mode!=='poll') howItStarts=startLine(effectiveTarget);
       }
       if(!retry) { assertTarget(workers,target??'dot'); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
       if(existingRequest) {
@@ -3959,7 +3978,7 @@ const adminServer=http.createServer(async(req,res)=>{
         }
         log({kind:'submit_dry_run',...rejected,verdict:order?.verdict??'admissible',reason_codes:logReasonCodes(order?.reasons),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
-        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{execution:jobExecution}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...projectWorkOrderPreview(order,payload?{...admission(),...(forecastW5?{w5:forecastW5}:{})}:null,operatorPresented||homeOwnerPresented?'owner':'requester'),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
+        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{execution:jobExecution}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...projectWorkOrderPreview(order,payload?{...admission(),...(forecastW5?{w5:forecastW5}:{})}:null,operatorPresented||homeOwnerPresented?'owner':'requester'),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
       }
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
@@ -4058,7 +4077,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // Information only: nothing is refused or re-routed here.
       const workerRecordNote=sameJobWorkerRecord(store,{worker:store.db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(payload.request_id)?.target_worker,
         consumer:stamped?.consumer??consumer,named:body.worker!==undefined,payload:stored,execution:storedExecution});
-      return json(res,200,{...result,...(workerRecordNote?{worker_record:workerRecordNote}:{}),...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -4934,6 +4953,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const detail=ownerActionPath==='/protocol/wait'?`${ownerAction.code}: ${ownerAction.detail}`:ownerAction.detail;
       return json(res,ownerAction.status,{code:ownerAction.code,error:detail,fix:[ownerAction.fix],
         ...(advice?{requester_advice:[advice]}:{}),
+        ...(e.heldRepository?{held_repository:e.heldRepository}:{}),
         // Existing authenticated confirmation previews remain available to legacy callers only.
         ...(ownerAction.code.startsWith('confirmation_')&&e.confirmation!==undefined?{confirmation:e.confirmation}:{}),
         request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});

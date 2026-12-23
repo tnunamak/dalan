@@ -82,3 +82,17 @@ test('client-approval: a hostile name is sanitized and labelled; the record bind
   assert.deepEqual(Object.keys(record).sort(), ['approvedAt', 'clientId', 'connectionId', 'issuer', 'ownerId', 'redirectOrigin', 'redirectUri', 'resource', 'scopes', 'worker']);
   assert.equal(record.redirectOrigin, 'https://c.example');
 });
+
+test('worker allow notice: host only for a live checked HTTPS sign-in of that worker', async () => {
+  const { workerAllowNotice } = await import('../src/client-approval.mjs');
+  const live = [{ worker: 'lark', redirect_uri: 'https://provider.example/cb', revoked_at: null, signed_in: true }];
+  assert.equal(workerAllowNotice('lark', 'acme/project', live),
+    'From now on, lark can read acme/project. Its content goes to its provider (provider.example). Undo: dalan worker deny lark acme/project');
+  const whoever = 'From now on, lark can read acme/project. Its content goes to whoever runs that worker. Undo: dalan worker deny lark acme/project';
+  assert.equal(workerAllowNotice('lark', 'acme/project', []), whoever, 'no sign-in');
+  assert.equal(workerAllowNotice('lark', 'acme/project', [{ ...live[0], revoked_at: '2026-01-01T00:00:00.000Z' }]), whoever, 'revoked');
+  assert.equal(workerAllowNotice('lark', 'acme/project', [{ ...live[0], worker: 'other' }]), whoever, 'other worker');
+  assert.equal(workerAllowNotice('lark', 'acme/project', [{ ...live[0], signed_in: false }]), whoever, 'expired sign-in');
+  assert.equal(workerAllowNotice('lark', 'acme/project', [{ worker: 'lark', redirect_uri: 'http://127.0.0.1:9/cb', revoked_at: null, signed_in: true }]), whoever, 'loopback');
+  assert.equal(workerAllowNotice('lark', 'acme/project', [{ worker: 'lark', redirect_uri: 'https://UPPER.example/cb', revoked_at: null, signed_in: true }]), whoever, 'unchecked address');
+});

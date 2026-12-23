@@ -5,6 +5,10 @@ import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 export const workerPrompt = requestId =>
   `Request ${requestId} is your only job: claim it with Dalan, do what its brief asks, report progress and finish it with the claim_id. Stop if it is missing or cancelled. Claim no other job.`;
 
+// How a queued job starts when its worker neither polls nor gets a push. One line for every send, so it lives here once.
+export const startLine = worker =>
+  `Nothing shows that ${worker} is waiting for jobs. Start it: dalan worker run ${worker} -- COMMAND (for example: -- opencode run --standalone --auto). Or tell the agent connected as ${worker}: "Take the next Dalan job."`;
+
 // This is a local scheduling ceiling, not a grant, a wake source, or a tool permission.
 export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8) {

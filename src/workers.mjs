@@ -342,7 +342,7 @@ export const choosableWorkers=(profile,scope)=>{
 export const hasCapability=(profile,worker,capability)=>profile.workers.get(worker)?.capabilities.has(capability)===true;
 export function assertTarget(profile,worker) {
   if(worker==='pool') throw new Error('worker "pool" is not supported');
-  if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+  if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${[...profile.workers.keys()].join(', ')}. Leave out the worker, or name one of these.`);
   return worker;
 }
 // What a new entry declares until the owner says otherwise: treat the worker as able to act outside Dalan with its own
@@ -927,7 +927,7 @@ export function submitFreshExplicitTarget(profile,requested) {
 
 // Pure ranking over candidates whose authorization was checked by the owner
 // route. Capacity is advisory and never overrides a pin or durable binding.
-export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map(),unavailableCandidate=false}){
+export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map(),unavailableCandidate=false,unnamed}){
   // Connection and destination checks share one anonymous hint, never a candidate's name or policy.
   const availabilityHint=unavailableCandidate?'Check that a worker can connect and run this request at an approved destination.':undefined;
   const fail=(code,message,detail)=>{throw Object.assign(new Error(message),{continuing_selection_code:code,...(detail?{continuing_selection_detail:detail}:{})});};
@@ -941,6 +941,13 @@ export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllow
   }
   if(!autoAllowed)fail('worker_pin_required','Select an approved worker for work outside the automatic read-only route.');
   if(!candidates.length){
+    // Said first: nothing about the workers themselves was looked at, so no other reason would be true.
+    if(unnamed?.allowed.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',
+      `this change names no worker, and the owner lets Dalan choose none for changes; configured workers: ${unnamed.allowed.join(', ')}`);
+    if(unnamed?.ended.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',
+      `this change names no worker, and the relationship has ended for each worker that may take it: ${unnamed.ended.join(', ')}`);
+    if(unnamed?.repo&&unnamed.configured.length)fail('no_eligible_worker','No configured worker is currently eligible for this request.',
+      `this change names no worker, and no worker is allowed for ${unnamed.repo}; configured workers: ${unnamed.configured.join(', ')}`);
     const detail=[...refusals].map(([w,m])=>`${w}: ${m}`);
     if(availabilityHint)detail.push(availabilityHint);
     fail('no_eligible_worker','No configured worker is currently eligible for this request.',detail.join('; ')||undefined);

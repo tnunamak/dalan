@@ -265,6 +265,10 @@ try {
       assert.match(error.message, /dalan service install --worker assistant --local/);
       assert.ok(error.message.includes(label), 'the provider that lacks only its setup is named in Gozar\'s words');
       assert.match(error.message, /--public-url https:\/\/HOST/);
+      assert.match(error.message, /how-your-bridge-gets-a-public-address/);
+      assert.match(error.message, /connect your agent again/);
+      assert.match(error.message, /Waiting jobs may expire/);
+      assert.doesNotMatch(error.message, /\(shortest\)/);
       return true;
     });
     assert.equal(fs.existsSync(path.join(router.userHome, '.local/share/dalan-service', '.config')), false, 'nothing was installed');

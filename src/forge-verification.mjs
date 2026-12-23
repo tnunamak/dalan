@@ -251,13 +251,16 @@ const FIXES = {
   no_change_to_check: ['Nothing to check: the job made no change. If you expected one, read the report with dalan get {id}.'],
 };
 export const NOT_RUN_REASONS_WITH_FIXES = Object.freeze(Object.keys(FIXES));
-export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO', workerChecked = false, planState = null } = {}) {
+export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO', workerChecked = false, planState = null, platform = process.platform } = {}) {
   const fix = Object.hasOwn(FIXES, reason) ? FIXES[reason] : null;
   const ownerPlanFix=reason==='owner_plan_empty'
     ? planState==='managed'?['Add a check to the managed plan: dalan checks enable {repo}, then resubmit with --execution host.',publish]
       :['Edit the hand-authored verification_plan for {repo} in checks.json and resubmit with --execution host.',publish]
     :null;
-  const lines = ownerPlanFix ?? fix ?? ['Dalan did not check it (' + reason + ').', publish];
+  const all = ownerPlanFix ?? fix ?? ['Dalan did not check it (' + reason + ').', publish];
+  // Owner-host checks need Linux: on a Mac, advice to turn them on leads nowhere.
+  const usable = platform === 'darwin' ? all.filter(line => !/owner[- ]host check|dalan checks enable/.test(line)) : all;
+  const lines = usable.length ? usable : [publish];
   return lines.map(line => {
     const filled = fix && reason === 'owner_verification_sensitive_paths_present'
       ? line.replaceAll('{worker_check_or}', workerChecked ? ', ' : ', or ')
