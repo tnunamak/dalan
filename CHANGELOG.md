@@ -15,6 +15,11 @@ When the worker that has a job disappears, Dalan can give the job to another wor
 - **A worker that has used up its allowance hands the job back to you,** and the message names the other workers that are free.
 - **You hear once about a job that is stuck,** with why it stays and what you can do.
 - **Dalan keeps answering while it copies a repository for the next worker.**
+- **`dalan service workspace on` can be run again after a failed restart.** Before, it could then answer that nothing changed, while your workers were still without the tools.
+- **Without an installed service, `dalan service workspace` says so** and what to do instead, not `ENOENT`.
+- **`dalan worker run` no longer says that repository tools are off on a legacy profile** when your bridge allows them.
+- **Jobs that are refused because the tools are off no longer stop the runner** after three of them.
+- **The line that tells you to turn the tools on includes your `DALAN_HOME`.** The report to the sender does not.
 
 ## 0.9.111
 
@@ -29,24 +34,25 @@ One command makes the coding agent you already have a Dalan worker, the first jo
 ### Changes
 
 - **Your agent's first job goes through.** An agent can send an ordinary job with a repository and a sentence, without nesting fields. A refused job says why and what to do next, and a step that would give you less than you asked for says to ask you first. From a terminal, `dalan submit --repo OWNER/REPO --brief TEXT` needs no job file.
-- **Dalan says when your unpushed work is not in a job.** Before a job leaves from your folder, Dalan compares the folder with GitHub. Changed files and commits that you did not push stop the job, and you choose what to do; new files are named and the job goes out. Your work leaves the computer only when you say so. In a repository with its own Git filter setting, Dalan does not read changed files; it says so and asks for a pushed branch.
+- **Dalan says when your unpushed work is not in a job.** Before a job leaves from your folder, Dalan compares the folder with GitHub. Changed files and commits that you did not push stop the job, and you choose what to do; new files are named and the job goes out. Your work leaves the computer only when you say so. In a repository with its own Git filter setting, Dalan does not read changed files. When nothing is staged or unpushed, the job goes out and says so; to include such changes, push a branch.
 - **A job without a code change is called a reading job,** and the reply says that no patch comes back.
 - **A repeated job stays one job,** also when your folder changed since you sent it.
 - **What a worker writes is marked as information for your agent,** not as an instruction to follow.
 - **The approval screen says who gets your code.** When an app asks to connect, the first lines say who is asking, what it can read from then on, what it cannot do, how long that lasts and how to undo it. Worker push, tools you granted and your T3 threads each add a line. `dalan try` shows the same lines. If what the worker may do changes while you are reading, you are asked again. The IDs are still there with `dalan connect pending --verbose`. The browser page says only who is asking, the code and what to do. Stopping a local trial now ends your worker's sign-in, a command for a bridge in another folder names that folder, and replacing a current sign-in is a second step: add `--replace`.
 - **`dalan worker run NAME -- COMMAND...`** waits for jobs and starts your command for each one, in a new folder with the exact commit of the job. The changes and the command's last words come back to you. The command runs with your own rights, without a sandbox; read [Let Dalan start your agent](docs/worker-run.md) first.
-- **Nothing that did not reach you is deleted.** The runner keeps a job's folder when it holds anything Dalan did not get (a commit on another branch, a stash, ignored files, changes that could not be sent, a change with a token in it that Dalan does not hand out) and says where it is. A job you cancel is the exception.
+- **Work that did not reach you stays in its folder.** The runner keeps a job's folder when it holds anything Dalan did not get (a commit on another branch, a stash, ignored files, changes that could not be sent, a change with a token in it that Dalan does not hand out) and says where it is. There are two exceptions: the folder of a job you cancel is deleted, and when the result arrived and only ignored files are left, the folder stays until a later job leaves such files. Of several commits on the same file you get the last state.
+- **A worker without repository tools says so before any work is done.** Without them Dalan takes no change back. `dalan worker run` tells you at its start and does not start your command for a job that changes code. `dalan service workspace on` turns the tools on, now also for a worker that you added later.
 - **`dalan try --local` prints the line for it,** ready to copy, with the flags that fit the OpenCode you have.
 - **A note you send while the command runs is not given to it,** and the job's result says so.
-- **A job that the command did not finish stays with you.** When it stops with an error, runs out of time or does nothing, the report names the worker and gives its last lines. Dalan does not give the job to another worker by itself.
+- **A job that the command did not finish is not passed on silently.** When the command stops with an error after half a minute or more, runs out of time or does nothing, the report names the worker and gives its last lines, and Dalan does not give the job to another worker by itself. When it ends at once with an error, the job goes back to the queue and the runner takes no more jobs until you start it again.
 - **The second agent cannot hand its job on.** In a job that Dalan started, sending work and changing settings are refused, through the plugin and through the `dalan` command. This stops mistakes, not a hostile agent.
 - **When no worker is listening, Dalan says what to tell your agent.**
 - **The code you compare is on both screens.** `dalan worker run` prints the code of its own sign-in, and the approval says where to look for it.
 - **`dalan submit` does not ask you to pass a job to a worker it sees waiting;** it says the worker takes the job by itself.
 - **A warning from `dalan submit` shows its words** and no longer `[object Object]`.
 - **A worker can change a file whose name has a space.** Dalan refused such a patch with "patch header path mismatch".
-- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is. A secret in such a file is looked for as in any other, and a changed file that a patch leaves out is named at the end of the result.
-- **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list. The tools not shown can be reached to read, or to add a note to a job; your agent asks you before a verdict is recorded.
+- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is. A secret in such a file, or in a file that Git itself calls binary, is looked for as in any other. Zip and gzip files are opened for that. Some go out without a full look inside: more than 256 files, more than 64 MB unpacked, packed more than 100 to 1, encrypted or damaged, packed in an unusual way, or an archive inside an archive inside an archive. A changed file that a patch leaves out is named at the end of the result.
+- **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list. Through one of the eleven, your agent can still look things up with the others, write to a worker, or add a note to a job. It is told to leave the verdict on a result to you.
 
 ## 0.9.110
 

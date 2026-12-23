@@ -23,6 +23,7 @@ import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
+import { signInEnding } from './client-approval.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
@@ -133,6 +134,16 @@ export async function runWorker(options, deps = {}) {
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : os.homedir();
   const configDir = defaultPath(home, '.config/dot-bridge'), root = defaultPath(home, '.local/share/dot-bridge');
   const workersFile = readEnv('DALAN_WORKERS_FILE', env) || path.join(configDir, 'workers.json');
+  const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan`;
+  // Without repository tools Dalan takes no change back from this worker. Read each time: they can be turned on meanwhile.
+  const toolsOff = () => {
+    let service = {};
+    try { service = JSON.parse(fs.readFileSync(path.join(configDir, 'service-install.json'), 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const profile = loadOwnerWorkers(workersFile);
+    // As the bridge decides it: on a legacy profile no worker has a setting of its own.
+    return service.enable_workspace === false || !profile.legacy && profile.workers.get(name)?.workspaceAllowed !== true;
+  };
+  const turnOn = `Turn them on: ${dalan} service workspace on`;
   let workers, address, pathSecret;
   try {
     workers = loadOwnerWorkers(workersFile).workers;
@@ -217,6 +228,8 @@ export async function runWorker(options, deps = {}) {
     const pairing = await beginPairing(address, { clientName: 'Dalan worker runner', signal: stop, ...(waitMs ? { timeoutMs: waitMs } : {}) });
     const request = (await pendingSignIns()).pending.find(item => item.code === pairing.code);
     const facts = request?.plan_facts;
+    // A trial says in its own terminal how long the sign-in lasts.
+    const trial = fs.existsSync(path.join(home, '.dalan-trial')), lasts = request?.approval?.sign_in_seconds;
     const covers = [
       `\nYou are letting this program work as "${name}":`,
       `  It takes the jobs sent to "${name}", also those already waiting, and reports on them.`,
@@ -224,16 +237,17 @@ export async function runWorker(options, deps = {}) {
       ...(facts?.replaces_connection ? [`  The sign-in that "${name}" has now ends. Whatever used it can no longer take its jobs.`] : []),
       `  "${command.join(' ')}" then runs on this computer with your own rights, without a sandbox.`,
       '  The text of a job can come from outside, for example from a GitHub issue that your agent read.',
+      ...(lasts && !trial ? signInEnding(name, lasts, dalan).map(line => `  ${line}`) : []),
     ];
     const approve = ['approve', pairing.code, '--worker', name, '--confirm-redirect', DEMO_REDIRECT, '--replace'];
     if (!open) await connect(approve, { ...humanSeam, show: () => say([...covers, `  Check number (digest): ${request?.plan_digest_short}\n`].join('\n')) });
     else {
-      const line = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan ${['connect', ...approve].map(shellWord).join(' ')}`;
+      const line = `${dalan} ${['connect', ...approve].map(shellWord).join(' ')}`;
       const until = `Waiting until ${clock(Date.now() + waitMs)}.`;
-      if (!fs.existsSync(path.join(home, '.dalan-trial'))) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
+      if (!trial) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
       else {
         // The code of this program's own request, as Dalan answered it: what the person compares with the other terminal.
-    say([...covers, '', `Code ${pairing.code}. Answer y in the terminal where "dalan try" runs, if it shows this code.`, until].join('\n'));
+        say([...covers, '', `Code ${pairing.code}. Answer y in the terminal where "dalan try" runs, if it shows this code.`, until].join('\n'));
         hint = setTimeout(() => say(`No answer yet. If "dalan try" does not ask, approve in another terminal:\n  ${line}`), timing.hintMs);
       }
     }
@@ -389,10 +403,15 @@ export async function runWorker(options, deps = {}) {
     const folder = path.join(jobs, `${job.request_id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)}-${randomBytes(4).toString('hex')}`);
     save({ folder });
     // What Dalan has of the folder, until a report is stored: nothing. So whatever goes wrong, work stays.
-    let fate = {};
+    let fate = {}, refusedForTools = false;
     try {
       let start, cause, exit = null, output = '', errors = '', elapsed = 0, running;
-      try { start = await prepareFolder(assignment, folder, commandEnv(yours, secrets())); }
+      try {
+        refusedForTools = changesCode(assignment) && toolsOff();
+        // The sender reads this: no path of yours, so no DALAN_HOME. Your terminal gets the line with it.
+        if (refusedForTools) throw fault('needs_decision', `repository tools are off for "${name}", so Dalan could not take a change back. The command was not started. Turn them on: dalan service workspace on`);
+        start = await prepareFolder(assignment, folder, commandEnv(yours, secrets()));
+      }
       catch (error) { cause = blocked(error.blocked ?? 'needs_decision', error.blocked ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`); }
       if (stop.aborted) { await stopping(); return; }
       const stdout = capture(), stderr = capture(), began = Date.now();
@@ -521,8 +540,13 @@ export async function runWorker(options, deps = {}) {
       for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
       const test = parseTestSummary(output).test_count;
       const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'not tested';
-      if (cause) report(`blocked: ${firstLine(cause.summary.replace(/^reason: \w+, /, ''))}`);
+      if (cause) {
+        const why = firstLine(cause.summary.replace(/^reason: \w+, /, ''));
+        report(`blocked: ${refusedForTools ? why.replace('dalan service workspace on', () => `${dalan} service workspace on`) : why}`);
+      }
       else report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
+      // A job that was refused before the command started says nothing about the command.
+      if (refusedForTools) return;
       if (cause && Date.now() - started < timing.fastMs && elapsed < timing.fastMs) {
         failures++;
         lastWords = lastLine([errors, output, cause.result]);
@@ -561,6 +585,7 @@ export async function runWorker(options, deps = {}) {
       forget();
     }
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
+    if (toolsOff()) say(`Repository tools are off for "${name}": it can answer, but not change code. ${turnOn}`);
     let told = '';
     const tell = line => { if (line !== told) report(line); told = line; };
     while (!stop.aborted) {

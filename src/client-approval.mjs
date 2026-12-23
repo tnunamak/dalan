@@ -114,7 +114,6 @@ export function approvalSummary({ view, worker, scopes, repos, access, signInSec
   const files = read ? access?.fileTools ?? [] : [], send = work && access?.t3Send;
   const noTool = !!access && !push && !send && !command.length && !post.length && !other.length;
   const limits = [...(read ? ['That content goes to its provider.'] : []), ...(noTool ? ['Through Dalan it has no tool to send, approve or publish a job.'] : [])];
-  const days = seconds => `${Math.round(seconds / 86400)} days`;
   return [
     ...approvalWho(view, worker),
     // Repositories come with a claimed job, so only a sign-in that can do work reaches them.
@@ -129,8 +128,14 @@ export function approvalSummary({ view, worker, scopes, repos, access, signInSec
     ...(send ? ['It also has your approval to send one exact message to one of your T3 threads.'] : []),
     ...(access ? [] : [`Dalan could not read what else this worker was granted. Check ${dalan} tool list before you approve.`]),
     ...(replaces ? [`It replaces the current connection of ${worker}${read ? ', and gets its queued and future jobs' : ''}.`] : []),
-    ...(ending ?? [`Its sign-in lasts at most ${days(signInSeconds.grant)}, and at most ${days(signInSeconds.refresh)} without use.`, `Undo: ${dalan} connect revoke ${worker}`]),
+    ...(ending ?? signInEnding(worker, signInSeconds, dalan)),
   ];
+}
+
+const days = seconds => `${Math.round(seconds / 86400)} days`;
+// How long a sign-in lasts, and how to undo it.
+export function signInEnding(worker, signInSeconds, dalan) {
+  return [`Its sign-in lasts at most ${days(signInSeconds.grant)}, and at most ${days(signInSeconds.refresh)} without use.`, `Undo: ${dalan} connect revoke ${worker}`];
 }
 
 // The same lines for one waiting sign-in as the bridge reports it: `approval` holds the live facts. A trial passes its own

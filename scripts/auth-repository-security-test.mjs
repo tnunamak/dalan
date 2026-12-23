@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
+import { zipOf } from '../src/test-support/zip.mjs';
 import { createHash, generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { adminSocketPath } from '../src/admin-socket.mjs';
@@ -342,18 +344,45 @@ test('R2: diff display uses the redacted patch BEFORE truncation', () => {
   } finally { ws.diff = originalDiff; }
 });
 
-test('I2: binary patch displays are withheld rather than exposing encoded secret blobs', () => {
-  const a = open({ scope_paths: ['binary.mjs'] });
+test('I2: a binary file that holds a secret is left out of the patch and named, and no binary patch is displayed', () => {
+  const a = open({ scope_paths: ['binary.mjs', 'image.bin'] });
   assert(!ws.read(a.id, a.claim, 'fixture-subject', 'binary.mjs').text.includes(token));
+  // The file holds the secret already in the commit: a binary patch of any change to it would carry the secret, encoded.
   fs.appendFileSync(path.join(a.dir, 'binary.mjs'), 'safe change\n');
+  const held = ws.diff(a.dir, base);
+  assert.equal(held.patch, '');
+  assert.deepEqual(held.omissions, [{ path: 'binary.mjs', size: null, reason: 'secret_in_file' }]);
+  fs.writeFileSync(path.join(a.dir, 'binary.mjs'), Buffer.from(`before\0${token}\nafter\n`));
+  fs.writeFileSync(path.join(a.dir, 'image.bin'), Buffer.from([0x50, 0, 1, 2]));
   const raw = ws.diff(a.dir, base).patch;
   assert.match(raw, /GIT binary patch/);
-  fs.writeFileSync(path.join(a.dir, 'binary.mjs'), Buffer.from(`before\0${token}\nafter\n`));
+  fs.rmSync(path.join(a.dir, 'image.bin'));
   ws.apply(a.id, a.claim, 'fixture-subject', raw);
   const result = ws.result(a.id, a.claim, 'fixture-subject');
   assert.match(result.diff_preview, /binary diff withheld/); assert(!result.diff_preview.includes('GIT binary patch'));
   const snapshot = ws.snapshot(a.id, a.claim, 'fixture-subject');
   assert.equal(ws.artifact(snapshot.patch_artifact.artifact_id, a.id).bytes.toString(), raw);
+});
+
+test('I2: archives without a secret go through unchanged; one with a secret inside is left out', () => {
+  const files = {
+    'report.docx': zipOf('word/document.xml', Buffer.from('ordinary text '.repeat(50)), 8), 'stored.zip': zipOf('a.txt', Buffer.from('hello'), 0),
+    'log.gz': gzipSync('ordinary text'), 'cut.zip': zipOf('a.txt', Buffer.from('hello'), 0).subarray(0, -5),
+    'key.zip': zipOf('key.txt', Buffer.from(`key=${token}\n`), 8), 'key.gz': gzipSync(`key=${token}\n`),
+  };
+  const held = ['key.gz', 'key.zip'], good = Object.keys(files).filter(name => !held.includes(name));
+  for (const staged of [false, true]) {
+    const a = open({ scope_paths: Object.keys(files) });
+    for (const [name, bytes] of Object.entries(files)) fs.writeFileSync(path.join(a.dir, name), bytes);
+    if (staged) assert.equal(spawnSync('git', ['-C', a.dir, 'add', '-A']).status, 0);
+    const { patch, omissions } = ws.diff(a.dir, base);
+    assert.deepEqual(omissions.map(item => [item.path, item.reason]).sort(), held.map(name => [name, 'secret_in_file']), `staged ${staged}`);
+    // What went into the patch comes out of it byte for byte.
+    const b = open({ scope_paths: Object.keys(files) });
+    ws.apply(b.id, b.claim, 'fixture-subject', patch);
+    for (const name of good) assert.deepEqual(fs.readFileSync(path.join(b.dir, name)), files[name], name);
+    for (const name of held) assert.equal(fs.existsSync(path.join(b.dir, name)), false, name);
+  }
 });
 
 test('I2/I3: check artifacts use the same whole-block redactor as file and diff displays', () => {

@@ -113,11 +113,38 @@ test('a number that another process has now, or a restart of the computer, signa
   assert.equal(alive(run.stubborn), true);
 });
 
+test('without repository tools the runner says so, does not start the command for a change, and still answers', async t => {
+  const w = await build(), file = path.join(defaultPath(w.home, '.config/dot-bridge'), 'workers.json');
+  const profile = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete profile.workers.w1.workspaceAllowed;
+  fs.writeFileSync(file, JSON.stringify(profile), { mode: 0o600 });
+  const id = await w.send(t, 'edit');
+  // As many as stop the runner when a command fails: these never reach the command.
+  await w.send(t, 'edit'); await w.send(t, 'edit');
+  const run = runner(t, w);
+  await run.says(/Repository tools are off for "w1": it can answer, but not change code\. Turn them on: .*dalan service workspace on\n/);
+  await run.says(/blocked: repository tools are off for "w1", so Dalan could not take a change back\. The command was not started\. Turn them on: DALAN_HOME=\S+ dalan service workspace on\n/);
+  await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' });
+  await run.says(/done: answer sent/);
+  assert.equal(run.out().match(/blocked: repository tools are off/g).length, 3);
+  assert.doesNotMatch(run.out(), /^I added a line\.$|Stopped: three jobs/m);
+  const { report } = await w.job(id);
+  assert.match(report.summary, /Turn them on: dalan service workspace on$/);
+  assert.doesNotMatch(JSON.stringify(report), new RegExp(`DALAN_HOME|${w.home}`));
+});
+
+test('on a legacy profile the runner does not ask for a setting of the worker', async t => {
+  const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot' });
+  await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' }, 'dot');
+  await run.says(/done: answer sent/);
+  assert.doesNotMatch(run.out(), /Repository tools are off/);
+});
+
 test('a job is taken, done in a new folder with the exact commit, and handed back; one runner for each name', async t => {
   const w = await world(), id = await w.send(t, 'edit'), run = runner(t, w);
   await run.says(/done: 1 file changed, not tested/);
   assert.match(run.out(), /You are letting this program work as "w1"/);
-  assert.match(run.out(), /with your own rights, without a sandbox\.\n.*can come from outside/);
+  assert.match(run.out(), /with your own rights, without a sandbox\.\n.*can come from outside.*\n {2}Its sign-in lasts at most 90 days, and at most 30 days without use\.\n {2}Undo: .*dalan connect revoke w1\n/);
   assert.match(run.out(), /^I added a line\.$/m, 'the command speaks on the terminal');
   assert.equal(JSON.parse(await w.cli('connect', 'pending', '--json')).window, null, 'the window it opened is closed again');
   const job = await w.job(id);
@@ -511,7 +538,7 @@ async function twoRunners(t) {
   const first = runner(t, w);
   await first.says(/Waiting for jobs/);
   // Only w1 listens at the send, so Dalan picks it.
-  const id = await w.send(t, 'keep', undefined, { named: false });
+  const id = await w.send(t, 'keep', undefined, null);
   const command = await pidOfCommand(w);
   const other = scratchDir('wr-seen2-');
   const second = runner(t, w, { worker: 'w2', env: { SEEN: other } });

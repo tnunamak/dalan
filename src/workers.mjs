@@ -727,8 +727,9 @@ export function removeWorker(file,name) {
   });
 }
 // Lets every worker that has not decided otherwise use repository tools. A worker the owner set to false stays refused. The audit
-// log records repository grants only, so this writes no audit event.
-export function setWorkspaceAllowed(file) {
+// log records repository grants only, so this writes no audit event. `takeBack` names workers that an earlier call changed: they
+// are left undecided again.
+export function setWorkspaceAllowed(file,takeBack) {
   return withAuditLock(file,()=>{
     const stat=fs.lstatSync(file);
     if(!stat.isFile()||stat.isSymbolicLink()) fail('workers file must be a regular file');
@@ -736,7 +737,9 @@ export function setWorkspaceAllowed(file) {
     const raw=JSON.parse(fs.readFileSync(file,'utf8'));
     parseOwnerWorkers(raw);
     const changed=[];
-    for(const [name,setting] of Object.entries(raw.workers)) if(setting.workspaceAllowed===undefined) { setting.workspaceAllowed=true; changed.push(name); }
+    for(const [name,setting] of Object.entries(raw.workers)) if(takeBack?takeBack.includes(name)&&setting.workspaceAllowed===true:setting.workspaceAllowed===undefined) {
+      setting.workspaceAllowed=takeBack?undefined:true; changed.push(name);
+    }
     if(changed.length) {
       parseOwnerWorkers(raw);
       const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;

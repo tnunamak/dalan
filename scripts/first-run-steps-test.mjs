@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultPath } from '../src/paths.mjs';
 import { installService, serviceMain } from '../src/service.mjs';
 import { setWorkspace } from '../src/service-workspace.mjs';
+import { addWorker, removeWorker } from '../src/workers.mjs';
 import { serviceInstallPlanDigest, installPlanBindingMatches } from '../src/service-plan-binding.mjs';
 import { servicePlist, launchdLabels } from '../src/service-launchd.mjs';
 
@@ -106,6 +107,13 @@ test('repository tools turn on after install and keep the home', async () => {
   assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, false, 'running it twice changes nothing');
   assert.equal(control.length, 3, 'a repeat does not restart the service');
 
+  // A worker added while the tools are on gets them by the same command, and the service starts again to see it.
+  addWorker(workersFile, 'second');
+  assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, true);
+  assert.equal(JSON.parse(fs.readFileSync(workersFile, 'utf8')).workers.second.workspaceAllowed, true);
+  assert.equal(control.length, 6, 'the service started again');
+  removeWorker(workersFile, 'second');
+
   // An owner who set a worker to false keeps that choice; turning off flips only the host setting.
   const raw = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
   const off = await setWorkspace({ home, enabled: false }, seams);
@@ -176,4 +184,35 @@ test('self-update uses the package name from package.json', async () => {
       await assert.rejects(latestRelease({}, { registry: base }), /invalid Dalan release metadata/, 'a release of another package is refused');
     }
   } finally { registry.close(); }
+});
+
+test('a failed restart takes back the tools that this run gave, and the next run finishes', async () => {
+  const { home, config } = await ownAddressInstall('failed-restart');
+  const workersFile = path.join(config, 'workers.json');
+  const allowed = () => Object.fromEntries(Object.entries(JSON.parse(fs.readFileSync(workersFile, 'utf8')).workers).map(([name, worker]) => [name, worker.workspaceAllowed]));
+  const receipt = () => JSON.parse(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8'));
+  const actions = [];
+  const seams = { platform: 'linux', control: async (_receipt, action) => actions.push(action), waitForSocket: async () => true };
+  const noRestart = { ...seams, control: async (_receipt, action) => { if (action === 'restart') throw new Error('restart refused'); } };
+
+  // The unit and the receipt change in the same run: they stay, the worker's setting goes back.
+  await assert.rejects(setWorkspace({ home, enabled: true }, { ...seams, waitForSocket: async () => false }), /did not answer after the restart\..*run this command again, so that assistant can use them/);
+  assert.deepEqual(allowed(), { assistant: undefined });
+  assert.equal(receipt().enable_workspace, true);
+  assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, true);
+  assert.deepEqual(actions.slice(-2), ['daemon-reload', 'restart']);
+  assert.deepEqual(allowed(), { assistant: true });
+
+  // Only a worker's setting changes: the one that had the tools before keeps them.
+  addWorker(workersFile, 'second');
+  await assert.rejects(setWorkspace({ home, enabled: true }, noRestart), /restart refused/);
+  assert.deepEqual(allowed(), { assistant: true, second: undefined });
+  assert.deepEqual((await setWorkspace({ home, enabled: true }, seams)).workers_granted, ['second']);
+});
+
+test('without an installed service the command says what to do', async () => {
+  const home = path.join(root, 'no-service');
+  for (const action of ['on', 'off']) await assert.rejects(serviceMain(['workspace', action, '--home', home], { platform: 'linux' }),
+    /^Error: No Dalan service is installed in .*no-service, so nothing was changed: a trial \(dalan try\) already has repository tools.*DALAN_ENABLE_WORKSPACE=1.*workspaceAllowed/);
+  assert.equal(fs.existsSync(home), false);
 });
