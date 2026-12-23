@@ -5,19 +5,24 @@
 //   node scripts/stranger-walk.mjs --package 0.9.106 --throwaway-account   (a machine or account you will discard)
 // It installs into an empty temporary HOME and runs the README's own commands. It prints one line per step and exits 1
 // when any step fails. The `public` step opens a real public route through a relay on the internet.
+// The `change` step goes on from there to a patch, on a small public repository that it only reads.
 // The `service` step installs a real service, which the system's service manager only reads from the account's own home,
 // so it needs --throwaway-account and an account that has no Dalan data.
 import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
-import { beginPairing, workJob } from '../src/demo-worker.mjs';
+import { beginPairing, claimQueued, openSession, workJob } from '../src/demo-worker.mjs';
 
 const PACKAGE = '@tnunamak/dalan';
-export const STEPS = ['install', 'local', 'agent', 'service', 'public'];
+export const STEPS = ['install', 'local', 'agent', 'service', 'change', 'public'];
 const REPORT = 'bridge first report';
+// GitHub's own practice repository: public, three files, and it has a README.md. The walk clones and reads it.
+const REPOSITORY = 'octocat/Spoon-Knife';
+const MARK = '(edited by the release walk)';
 
 // Every command line inside the README's `sh` blocks.
 export function readmeCommands(markdown) {
@@ -36,6 +41,21 @@ export function readmeCommandStarting(commands, start) {
 export function readmeCommand(commands, command) {
   if (!commands.includes(command)) throw new Error(`README.md no longer has the command: ${command}`);
   return command;
+}
+
+// The README's example job file that holds `marker`.
+export function readmeJson(markdown, marker) {
+  const found = [...markdown.matchAll(/^```json\r?\n([\s\S]*?)^```/gm)].map(block => block[1]).find(block => block.includes(marker));
+  if (!found) throw new Error(`README.md no longer has a JSON example with: ${marker}`);
+  return JSON.parse(found);
+}
+
+// What a worker sends for "edit the first line": a patch with up to two lines of context.
+export function firstLinePatch(file, text) {
+  const [first, ...rest] = text.replace(/\n$/, '').split('\n');
+  const context = rest.slice(0, 2);
+  const size = context.length + 1;
+  return [`diff --git a/${file} b/${file}`, `--- a/${file}`, `+++ b/${file}`, `@@ -1,${size} +1,${size} @@`, `-${first}`, `+${first} ${MARK}`, ...context.map(line => ` ${line}`), ''].join('\n');
 }
 
 // The path of a connector URL is its password. Any long hex run is hidden too: a secret can be printed without its URL.
@@ -141,7 +161,7 @@ export function dalanTraces(home) {
 const expect = (condition, message) => { if (!condition) throw new Error(message); };
 const noStackTrace = text => expect(!/^\s+at .*(:\d+:\d+|node:)/m.test(text), 'a stack trace was printed');
 
-function walker({ spec, home, commands, account }) {
+function walker({ spec, home, commands, markdown, account }) {
   // A real account also needs what names its service manager's session.
   const kept = ['PATH', 'TMPDIR', 'LANG', 'LC_ALL', ...(account ? ['USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'] : [])];
   // In a real account other processes name its home, so only what this walk installed is named there.
@@ -238,6 +258,7 @@ function walker({ spec, home, commands, account }) {
       approve.type(`${digest}\r`);
       expect(await finish(approve, 60_000) === 0, 'dalan connect approve failed');
       const token = await pairing.complete();
+      walk.worker = { url, token };
 
       const submit = dalan(readmeCommandStarting(commands, 'dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief '), { terminal: true });
       const [requestId] = await submit.until(/req_[0-9a-f]+(?:-[0-9a-f]+)*(?=\W)/, 60_000);
@@ -250,6 +271,51 @@ function walker({ spec, home, commands, account }) {
       expect(job.status === 'finished' && job.report?.outcome === 'completed' && job.report.result === REPORT,
         `dalan get shows the job ${job.status}, outcome ${job.report?.outcome ?? 'none'}, not completed with the worker's report`);
       return `a worker signed in and finished the first job; dalan get shows it ${job.status}, outcome ${job.report.outcome}`;
+    },
+
+    // From that worker's first report on to a changed file, as the README tells it.
+    async change() {
+      expect(walk.worker, 'needs the worker that the service step connects, and that step did not get that far');
+      const { url, token } = walk.worker;
+      const readme = command => readmeCommand(commands, command);
+      const named = command => readme(command).replace('OWNER/REPO', REPOSITORY);
+      const done = async (session, what, ms = 90_000) => {
+        expect(await finish(session, ms) === 0, what);
+        return session.text;
+      };
+      const work = fs.mkdtempSync(path.join(home, 'walk-change-'));
+      const clone = path.join(work, 'clone');
+      try {
+        // The person's own clone, which they had before they met Dalan.
+        await done(shell(`git clone -q https://github.com/${REPOSITORY}.git clone`, { cwd: work }), `could not clone ${REPOSITORY}`);
+        await done(dalan(readme('dalan service workspace on'), { terminal: true }), 'dalan service workspace on failed');
+        await done(dalan(named('dalan worker allow assistant OWNER/REPO')), 'dalan worker allow failed');
+        const listed = await done(dalan(readme('dalan worker list assistant --json')), 'dalan worker list failed');
+        expect(listed.toLowerCase().includes(REPOSITORY.toLowerCase()), `dalan worker list does not show ${REPOSITORY}`);
+        const how = 'git fetch && git rev-parse origin/HEAD';
+        const told = markdown.includes(how);
+        const sha = (await done(shell(told ? how : 'git rev-parse origin/HEAD', { cwd: clone }), 'could not read the commit')).trim();
+        expect(/^[0-9a-f]{40}$/.test(sha), `not a commit: ${sha}`);
+        const job = readmeJson(markdown, '"execution_scope": "implementation"');
+        job.request_id = `walk_change_${randomBytes(6).toString('hex')}`;
+        job.inputs = [{ github_repo: REPOSITORY, base_sha: sha }];
+        fs.writeFileSync(path.join(work, 'change-job.json'), JSON.stringify(job, null, 2));
+
+        const submit = dalan(readme('dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait'), { terminal: true, cwd: work });
+        await submit.until(/Send your worker:/, 90_000);
+        const call = await openSession(url, token, { signal: AbortSignal.timeout(120_000) });
+        const held = { request_id: job.request_id, claim_id: (await claimQueued(call, job.request_id, 'stranger-walk')).claim_id };
+        const file = await call('read_file', { ...held, path: 'README.md' });
+        await call('apply_patch', { ...held, patch: firstLinePatch('README.md', file.text) });
+        await call('finish', { ...held, outcome: 'completed', summary: REPORT, result: REPORT });
+        await done(submit, 'dalan submit --wait did not end with the finished job', 120_000);
+
+        await done(dalan(readme('dalan apply REQUEST_ID --dir PATH').replace('REQUEST_ID', job.request_id).replace('PATH', 'clone'), { cwd: work }), 'dalan apply failed');
+        const changed = (await done(shell('git diff --name-only', { cwd: clone }), 'git diff failed')).trim();
+        expect(changed === 'README.md' && fs.readFileSync(path.join(clone, 'README.md'), 'utf8').includes(MARK), `the file was not changed (git diff names: ${changed || 'nothing'})`);
+        await done(dalan(named('dalan worker deny assistant OWNER/REPO')), 'dalan worker deny failed');
+        return `dalan apply changed README.md in a clone of ${REPOSITORY}${told ? '' : ' (the page gives no command for the commit)'}`;
+      } finally { fs.rmSync(work, { recursive: true, force: true }); }
     },
 
     async public() {
@@ -280,7 +346,8 @@ function walker({ spec, home, commands, account }) {
     expect(await finish(uninstall, 120_000) === 0, `the walk could not remove its service: ${lastLines(uninstall.text, 3).join(' ')}`);
   };
 
-  walk.run = async name => {
+  // `keep` leaves the service up for a later step that goes on from this one.
+  walk.run = async (name, { keep = false } = {}) => {
     sessions.length = 0;
     walk.output = '';
     let failure, proof;
@@ -289,6 +356,7 @@ function walker({ spec, home, commands, account }) {
     // What the step showed, before the walk's own Ctrl-C adds to it.
     walk.output = sessions.at(-1)?.text ?? '';
     for (const session of sessions) await session.close();
+    if (keep && !failure) return proof;
     if (walk.installed) {
       walk.installed = false;
       // A refused install leaves nothing to remove, so only a step that passed requires the removal to work.
@@ -315,26 +383,30 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
   }
   const spec = /^\d+\.\d+\.\d+/.test(values.package) && !fs.existsSync(values.package)
     ? `${PACKAGE}@${values.package}` : path.resolve(values.package);
-  const commands = readmeCommands(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8'));
+  const markdown = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const commands = readmeCommands(markdown);
   const home = fs.realpathSync(account ? os.userInfo().homedir : fs.mkdtempSync(path.join(os.tmpdir(), 'walk-')));
   const traces = account ? dalanTraces(home) : [];
   if (traces.length) {
     process.stderr.write(`--throwaway-account needs an account that has never had Dalan; this one has: ${traces.join(', ')}\n`);
     return 2;
   }
-  const walk = walker({ spec, home, commands, account });
+  const walk = walker({ spec, home, commands, markdown, account });
   // An account's home is never removed; the temporary one always is.
   const discard = () => { if (!account) fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }); };
   const interrupted = () => { for (const child of running) child.kill('SIGTERM'); discard(); process.exit(130); };
   process.once('SIGINT', interrupted).once('SIGTERM', interrupted);
   let failed = 0;
+  const began = performance.now();
   try {
     // Every other step needs the install, so it always runs first.
-    for (const name of STEPS.filter(step => step === 'install' || asked.includes(step))) {
+    // A code change goes on from the service step, so that one runs with it.
+    const planned = STEPS.filter(step => step === 'install' || asked.includes(step) || step === 'service' && asked.includes('change'));
+    for (const name of planned) {
       const started = performance.now();
       const seconds = () => `${((performance.now() - started) / 1000).toFixed(1)} s`;
       try {
-        const proof = await walk.run(name);
+        const proof = await walk.run(name, { keep: name === 'service' && planned.includes('change') });
         say(`PASS ${name} ${seconds()}${proof ? `: ${proof}` : ''}`);
       } catch (error) {
         failed++;
@@ -347,6 +419,7 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
     process.off('SIGINT', interrupted).off('SIGTERM', interrupted);
     discard();
   }
+  say(`${failed ? 'FAILED' : 'PASSED'} the walk in ${((performance.now() - began) / 1000).toFixed(0)} s`);
   return failed ? 1 : 0;
 }
 

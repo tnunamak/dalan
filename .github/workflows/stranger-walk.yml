@@ -43,7 +43,7 @@ jobs:
         name: [Local steps, Public trial]
         include:
           - name: Local steps
-            steps: install,local,agent,service
+            steps: install,local,agent,service,change
             # The hosted runner is discarded after the job, so the walk may install a real service in its account.
             account: --throwaway-account
           - name: Public trial
