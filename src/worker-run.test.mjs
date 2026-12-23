@@ -145,19 +145,25 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.deepEqual(jobFolders(w), []);
 });
 
-test('an agent that takes its folder from its environment works in the job\'s folder, not where the runner was started', async t => {
+test('each agent works in the job\'s folder, however it finds its folder, and the folder you start it in stays as it is', { timeout: 180_000 }, async t => {
   const w = await world(), yours = scratchDir('wr-yours-');
-  execFileSync('git', ['init', '-q', yours]);
-  fs.writeFileSync(path.join(yours, 'README.md'), '# Mine\n');
-  // Your shell, npm and a git hook leave these behind; each names the folder the runner is started in.
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', '-C', yours, ...args], { encoding: 'utf8' });
+  git('init', '-q'); fs.writeFileSync(path.join(yours, 'README.md'), '# Mine\n'); git('add', '-A'); git('commit', '-qm', 'mine');
+  fs.appendFileSync(path.join(yours, 'README.md'), 'not committed\n');
+  const bytes = () => fs.readdirSync(yours, { recursive: true }).sort().map(name => path.join(yours, name)).filter(name => fs.statSync(name).isFile()).map(name => [name, fs.readFileSync(name, 'base64')]);
+  const before = bytes();
+  // Your shell, npm and a Git hook leave these behind; each names the folder the runner is started in.
   const env = { PWD: yours, OLDPWD: yours, INIT_CWD: yours, npm_config_local_prefix: yours, GIT_DIR: path.join(yours, '.git'), GIT_WORK_TREE: yours };
-  const id = await w.send(t, 'place'), run = runner(t, w, { cwd: yours, env });
-  await run.says(/done: 1 file changed/);
-  assert.match(await w.patch(id), new RegExp(`\\+${PATCHED}`));
-  assert.equal(fs.readFileSync(path.join(yours, 'README.md'), 'utf8'), '# Mine\n', 'your own file is as it was');
-  const place = JSON.parse(fs.readFileSync(path.join(w.seen, 'place.json'), 'utf8'));
-  assert.equal(place.repository, path.join(place.folder, '.git'), 'git works on the job\'s repository');
-  assert.equal(place.start, null);
+  const run = runner(t, w, { cwd: yours, env });
+  let done = 0;
+  // Claude Code and OpenCode 2 ask the system, OpenCode 1 reads PWD; tools started by npm or Git read the others.
+  for (const how of ['cwd', 'PWD', 'INIT_CWD', 'npm_config_local_prefix', 'git']) {
+    const id = await w.send(t, `place finds:${how}`);
+    await run.says(new RegExp(`(?:done: 1 file changed[^]*){${++done}}`));
+    assert.match(await w.patch(id), new RegExp(`\\+${PATCHED}`), how);
+    assert.deepEqual(bytes(), before, `${how}: your own files are as they were`);
+  }
+  assert.equal(run.child.exitCode, null);
 });
 
 test('the command gets no secret of Dalan and no withheld file, cannot send jobs, and its words are only its words', async t => {

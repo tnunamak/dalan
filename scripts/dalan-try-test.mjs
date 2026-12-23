@@ -1459,6 +1459,8 @@ test('the trial waits only for a clock check that ends by itself, and not for ev
   };
   const back = await attempt(refuse('boot_changed'), 31);
   assert.deepEqual([back.result, back.calls, back.said], ['open', 32, 1]);
+  const settling = await attempt(refuse('overdue_draining'), 2);
+  assert.deepEqual([settling.result, settling.calls], ['open', 3]);
   for (const error of [refuse('wall_below_high_water'), refuse('not_a_reason'), new Error('dalan connect start failed: another fault')]) {
     assert.deepEqual(await attempt(error), { result: error, calls: 1, said: 0, waited: 0 });
   }

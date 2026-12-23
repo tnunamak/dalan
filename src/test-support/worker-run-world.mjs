@@ -29,8 +29,13 @@ const edit = () => fs.appendFileSync('README.md', '${PATCHED}\\n');
 const summary = () => console.log('# tests 2\\n# pass 2\\n# fail 0\\n# skipped 0');
 if (!mode) console.log('The trial job is done.');
 if (mode === 'edit') { edit(); console.log('I added a line.'); }
-// An agent that works in the folder its environment names, as OpenCode 1 does.
-if (mode === 'place') { process.chdir(process.env.PWD); edit(); fs.writeFileSync(seen + '/place.json', JSON.stringify({ folder: process.cwd(), repository: git('rev-parse', '--absolute-git-dir').trim(), start: process.env.INIT_CWD ?? null })); console.log('I added a line.'); }
+// Agents find their folder in different ways. Each of these edits where it believes the work is.
+if (mode === 'place') {
+  const how = /finds:(\\S+)/.exec(text)[1];
+  const top = () => git('rev-parse', '--show-toplevel').trim();
+  process.chdir(how === 'cwd' ? '.' : how === 'git' ? top() : process.env[how] ?? '.');
+  edit(); console.log('I worked in ' + process.cwd());
+}
 if (mode === 'script') process.exit(spawnSync('sh', ['-c', /^BEGIN\\n([\\s\\S]*?)\\nEND$/m.exec(text)[1]], { stdio: 'inherit' }).status ?? 1);
 if (mode === 'answer') console.log('The answer is 4.');
 if (mode === 'echo') console.log(text);

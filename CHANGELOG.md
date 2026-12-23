@@ -2,13 +2,14 @@
 
 ## 0.9.112
 
-An agent that Dalan starts now works in the job's own folder, also OpenCode 1, and `dalan try` starts again after a restart of the computer.
+**Update if you use `dalan worker run` of 0.9.111 with OpenCode 1.** There the agent worked in the folder where you had started the command, not in the job's own folder. It could change or delete your files in it, and the job said that nothing was changed. Update, start the command again, and look at that folder: in a Git repository, `git status` and `git diff` show what changed. OpenCode 2 and Claude Code were not affected in our runs, and neither were older versions of Dalan, which do not have the command.
+
+This release also makes `dalan try` start again after a restart of the computer.
 
 ### Before you update
 
 - **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
 - **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.112` in the commands.
-- **If you used `dalan worker run` of 0.9.111 with OpenCode 1,** look at the folder where you started it: the agent may have changed files there. Stop the runner and start it again after the update.
 
 ### Changes
 
