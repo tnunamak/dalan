@@ -1,0 +1,56 @@
+# A machine that has never had Dalan follows README.md, on Linux and macOS. Run it before every release.
+name: Stranger walk
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published package version to walk (empty packs this commit)
+        required: false
+        default: ''
+  pull_request:
+    paths:
+      - README.md
+      - 'src/try*.mjs'
+      - 'src/service*.mjs'
+      - src/setup.mjs
+      - src/gozar-routes.mjs
+      - package.json
+      - scripts/stranger-walk.mjs
+      - .github/workflows/stranger-walk.yml
+
+permissions:
+  contents: read
+
+jobs:
+  walk:
+    name: ${{ matrix.name }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # The public step needs a relay on the internet, so it has its own job: a relay fault shows there and nowhere else.
+        name: [Local steps, Public trial]
+        include:
+          - name: Local steps
+            steps: install,local,agent
+          - name: Public trial
+            steps: install,public
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Follow the README
+        env:
+          VERSION: ${{ inputs.version }}
+          STEPS: ${{ matrix.steps }}
+        run: |
+          if [ -z "$VERSION" ]; then
+            VERSION="$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          fi
+          node scripts/stranger-walk.mjs --package "$VERSION" --steps "$STEPS"

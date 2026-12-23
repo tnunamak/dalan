@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { hideSecrets, lastLines, readmeCommand, readmeCommands } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
 const heading = '## Give your connected agent a job';
@@ -48,3 +49,23 @@ for (const shell of ['bash', 'zsh']) {
     assert.deepEqual(argv, ['submit', '--worker', 'assistant', '--execution', 'none', '--consumer', 'owner-digest', '--wait', '--brief', brief]);
   });
 }
+
+// The pure parts of the release walk (scripts/stranger-walk.mjs), which runs the README's commands on a new machine.
+test('the release walk reads its commands from the README shell blocks only', () => {
+  const commands = readmeCommands('`dalan no`\n\n```sh\n# note\ndalan --version\n  dalan try --local\n```\n\n```text\ndalan other\n```\n');
+  assert.deepEqual(commands, ['dalan --version', 'dalan try --local']);
+  assert.equal(readmeCommand(commands, 'dalan try --local'), 'dalan try --local');
+  assert.throws(() => readmeCommand(commands, 'dalan try --public'), /README\.md no longer has the command: dalan try --public/);
+});
+
+test('the published README still has every command the release walk runs', () => {
+  const commands = readmeCommands(readme);
+  for (const command of ['npm install -g --prefix "$HOME/.local" @tnunamak/dalan', 'export PATH="$HOME/.local/bin:$PATH"', 'dalan --version', 'dalan try --local </dev/null', 'dalan try --local', 'dalan try --public']) readmeCommand(commands, command);
+});
+
+test('the release walk hides a connector secret in what it prints', () => {
+  const secret = 'ab'.repeat(32);
+  const shown = hideSecrets(`URL https://demo.example.test/${secret}/mcp and https://demo.example.test/short-password/mcp\nalone ${secret}\nhttp://127.0.0.1:8799/<secret>/mcp`);
+  assert.equal(shown, 'URL https://demo.example.test/<secret>/mcp and https://demo.example.test/<secret>/mcp\nalone <secret>\nhttp://127.0.0.1:8799/<secret>/mcp');
+  assert.deepEqual(lastLines(Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n') + '\n\n'), Array.from({ length: 20 }, (_, i) => `line ${i + 10}`));
+});
