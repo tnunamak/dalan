@@ -217,6 +217,7 @@ try {
         assert.equal(except,'fixture-job');
         return occupied;
       },
+      cancelledPlaces:()=>'',
     });
     const enforce=()=>Store.prototype.assertWorkerClaimSlot.call(fixture,'fixture','fixture-job');
     assert.doesNotThrow(enforce);

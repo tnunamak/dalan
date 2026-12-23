@@ -819,7 +819,7 @@ test('fresh admission closes attempt controls even with carrying off; malformed 
 const full=/capacity|lane/i;
 function cancelledRun(t,worker,before=()=>{}) {
   const f=bridge(t,{names:['lark'],capacity:1,worker:{lark:worker}});
-  f.submit('job_dropped'); f.claim('lark','job_dropped');
+  f.submit('job_dropped'); f.held=f.claim('lark','job_dropped');
   before(f);
   f.cancelled=f.store.cancel('job_dropped','not needed');
   f.submit('job_next');
@@ -831,6 +831,29 @@ test('a worker profile written at install frees the only slot at the cancel itse
   writeGenericProfile(file,'lark');
   const f=cancelledRun(t,{unmediated_effects:JSON.parse(fs.readFileSync(file,'utf8')).workers.lark.unmediated_effects});
   assert.ok(f.claim('lark','job_next'));
+});
+
+test('a release after a cancel says what became of the place, and a full worker names the setting and the cancelled job',t=>{
+  const refused=fn=>{try{fn();}catch(error){return error.message;}assert.fail('not refused');};
+  const freed=cancelledRun(t,{unmediated_effects:true});
+  for(let i=0;i<2;i++) assert.equal(refused(()=>freed.release('lark',freed.held,'done with it')),'This job was cancelled. Nothing more to do; its place is free.');
+  const f=cancelledRun(t,{unmediated_effects:undefined});
+  const events=()=>f.events('job_dropped','released').length, before=events();
+  const said=refused(()=>f.release('lark',f.held,'done with it'));
+  const until=/^This job was cancelled\. Nothing more to do; its place is taken until (\S+Z)\.$/.exec(said)?.[1];
+  assert.ok(until,said);
+  assert.equal(events(),before,'the release changes nothing');
+  const full=JSON.parse(refused(()=>f.claim('lark','job_next')));
+  assert.equal(full.message,`Worker lark already holds 1 live claims for this principal. Job job_dropped was cancelled, nobody has confirmed that its run stopped, and it keeps a place until ${until}.`);
+  assert.equal(full.fix,'wait for a running job to finish, or raise max_claimed_outer_assignments (up to 10) in limits.json');
+  // Someone who does not hold the cancelled run learns nothing from it.
+  assert.doesNotMatch(refused(()=>f.release('lark',{...f.held,epoch:f.held.epoch+1},'x')),/cancelled/);
+  f.quiet();
+  assert.equal(refused(()=>f.release('lark',f.held,'done with it')),'This job was cancelled. Nothing more to do; its place is free.');
+  const checking=cancelledRun(t,{unmediated_effects:true},g=>g.store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES('check-1','job_dropped',?,'default',?,'running',?,0)")
+    .run(g.held.claim_id,'0'.repeat(64),new Date(start).toISOString()));
+  assert.equal(refused(()=>checking.release('lark',checking.held,'x')),'This job was cancelled. Nothing more to do; its place is taken until its host check is stopped.');
+  assert.match(JSON.parse(refused(()=>checking.claim('lark','job_next'))).message,/Job job_dropped was cancelled, .* until its host check is stopped\.$/);
 });
 
 test('a worker that declared nothing gets the slot of a cancelled job back when that lease is over, with no setting',t=>{

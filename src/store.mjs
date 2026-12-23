@@ -679,6 +679,8 @@ function refuseDefaultHomeMigration(file, authorized) {
 }
 
 // A claim refused for lack of lanes: the typed JSON refusal every capacity throw shares, with the fix in it.
+// The fix names the limit that is really in the way: the lower of the two, both when they are equal, neither once it cannot go higher.
+const laneFix=(limit,lane,outer)=>limit>=10?'wait for a running job to finish':`wait for a running job to finish, or raise ${lane<outer?'worker_lane_capacity':lane>outer?'max_claimed_outer_assignments':'worker_lane_capacity and max_claimed_outer_assignments'} (up to 10) in limits.json`;
 const capacityFull=(worker,message,fix)=>Object.assign(new Error(JSON.stringify({error:'capacity_full',worker,message,fix})),{code:'capacity_full'});
 
 // Delivered named wakes for still-queued jobs inside the cadence window. It runs on every drain tick (500 ms) while the
@@ -7717,7 +7719,8 @@ export class Store {
     const active=this.activeClaims(subject,worker,id);
     this.assertWorkerClaimSlot(worker,id);
     const claimLimit=this.laneClaimRefusal(subject,worker,id,capacity,active);
-    if(claimLimit!==null) throw capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
+    if(claimLimit!==null) throw capacityFull(worker,`Worker ${worker} already holds ${claimLimit} live claims for this principal.${this.cancelledPlaces(worker,subject)}`,
+      laneFix(claimLimit,this.admissionReservation(worker)?this.limits.laneCapacity??6:Infinity,capacity));
     this.assertUnstartedClaimRoom(subject,worker,id);
     this.assertClaimGap(id,subject,worker,active);
     this.recordPrPreflight(id,'claim',JSON.parse(a.payload),preflight,!!old);
@@ -8117,6 +8120,14 @@ export class Store {
         matchReleaseEndContext(null,disposition);
         return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
       }
+      // A release after a cancel changes nothing; the worker that held the job is told so, and what became of its place.
+      const cancelled=this.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
+        WHERE a.request_id=? AND a.status='cancelled' AND c.claim_id=? AND c.epoch=? AND c.subject=? AND c.worker=?`).get(id,claimId,epoch,subject,worker);
+      if(cancelled&&this.mayAct(worker,id)) {
+        this.assertMutationConnection(id,cancelled,connectionId);
+        const until=this.cancelledPlaceUntil(cancelled);
+        throw new Error(`This job was cancelled. Nothing more to do; its place is ${until?`taken ${until}`:'free'}.`);
+      }
       const claim=this.assertClaim(id,claimId,subject,worker,{release:true});
       if(claim.epoch!==epoch) throw new Error('claim epoch is not current');
       this.assertMutationConnection(id,claim,connectionId);
@@ -8214,7 +8225,8 @@ export class Store {
       const held=reserved&&reserved.request_id!==id?1:0;
       const occupied=this.workerOccupiedClaims(worker,id);
       if(occupied+held>=max) return {error:'capacity_full',worker,
-        message:occupied>=max?`Worker ${worker} has no free claim slots; live claims and unverified local host stops count`:`Worker ${worker} has a lane reserved for another request`};
+        message:(occupied>=max?`Worker ${worker} has no free claim slots; live claims and unverified local host stops count.`:`Worker ${worker} has a lane reserved for another request.`)+this.cancelledPlaces(worker),
+        fix:`wait for a running job to finish, or raise worker_max_claims for ${worker} in limits.json`};
     }
     if((this.limits?.workerCallerReserve?.[worker]??0)>0&&this.activeCallerReserve(worker)>0&&
       this.db.prepare("SELECT reserve_hold FROM assignments WHERE request_id=? AND status='queued'").get(id)?.reserve_hold!==1&&this.fillerRoom(worker,id)<=0)
@@ -8415,6 +8427,21 @@ export class Store {
     for(const {request_id} of stops)charged.add(request_id);
     return charged.size;
   }
+  // How long a cancelled job's run still takes a place, or null when it takes none. Nobody has confirmed that it stopped.
+  cancelledPlaceUntil(claim) {
+    if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND claim_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(claim.request_id,claim.claim_id))
+      return 'until its host check is stopped';
+    const hold=this.stopUnprovedHold(claim.request_id,claim.claim_id);
+    if(!hold) return null;
+    return Store.cancelFreesAtLeaseEnd(hold.fence_refused)?`until ${this.leaseExpiresAt(claim)}`:'until the stop of its run is proved';
+  }
+  // For a refusal that would otherwise blame running jobs: the cancelled jobs among the places in use. subject: one lane's only.
+  cancelledPlaces(worker,subject=null) {
+    return this.chargesWithoutStopProof(worker).filter(row=>subject===null||row.lane_scope==='worker'||row.lane_key===subject)
+      .map(({request_id})=>this.db.prepare("SELECT c.* FROM assignments a JOIN claims c USING(request_id) WHERE a.request_id=? AND a.status='cancelled'").get(request_id))
+      .filter(Boolean).map(claim=>` Job ${claim.request_id} was cancelled, nobody has confirmed that its run stopped, and it keeps a place ${this.cancelledPlaceUntil(claim)}.`)
+      .filter((words,i,all)=>all.indexOf(words)===i).join('');
+  }
   // The per-lane claim limit a new claim would exceed, or null when the lane has room.
   laneClaimRefusal(subject,worker,id,capacity,active=this.activeClaims(subject,worker,id)) {
     const reserved=this.admissionReservation(worker);
@@ -8425,7 +8452,8 @@ export class Store {
     const reserved=this.admissionReservation(worker);
     if(!reserved||reserved.request_id===id) return;
     const limit=Math.min(this.limits.laneCapacity??6,this.capacity);
-    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw capacityFull(worker,`Worker ${worker} has a lane reserved for another request.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
+    if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw capacityFull(worker,`Worker ${worker} has a lane reserved for another request.${this.cancelledPlaces(worker,subject)}`,
+      laneFix(limit,this.limits.laneCapacity??6,this.capacity));
   }
   freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null,stops=null) {
     stops??=this.chargesWithoutStopProof(worker);
