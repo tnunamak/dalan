@@ -116,3 +116,10 @@ test('M-147 admission refuses a placeholder consumer sent from the CLI or HTTP a
   assert.throws(()=>admissionConsumer('t3:<thread>',2),{code:'invalid_consumer'},'a malformed name stays refused');
   for(const real of [DETECTED,'t3:thread-0a1b2c3d','owner-digest','steward','subagent:sg_'+'x'.repeat(22)]) assert.equal(admissionConsumer(real,2),real);
 });
+
+test('a phrase that names nobody counts as left out, and a claimed name is still judged', () => {
+  for (const phrase of ['current session', 'this session', 'the current agent session', 'my thread', 'current', 'self', '<session id>', 'None'])
+    assert.equal(resolveExplicitConsumer(phrase, {}), undefined, phrase);
+  for (const name of ['session:claude:current', 't3:<thread>', 'somebody else', 'codex'])
+    assert.throws(() => resolveExplicitConsumer(name, {}), { code: 'invalid_consumer' }, name);
+});

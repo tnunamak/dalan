@@ -1296,6 +1296,13 @@ try {
     main.sql("UPDATE oidc SET expires_at=? WHERE model='AccessToken' AND id=?", Date.now() - 1000, main.tokenId('AccessToken', c.access));
     assert.equal((await main.rpc(c.access, 'tools/list')).status, 401);
   });
+  await check('14b2', 'the connection list says whether a sign-in still holds a usable token', async () => {
+    const c = await vendor.connect('lark');
+    const signedIn = () => main.list().connections.find(x => x.connection_id === c.approval.connection_id).signed_in;
+    assert.equal(signedIn(), true);
+    main.sql("UPDATE oidc SET expires_at=? WHERE grant_id=?", Date.now() - 1000, c.approval.grant_id);
+    assert.equal(signedIn(), false, 'every token of the grant has expired; the connection itself is not revoked');
+  });
   await check('14c', 'an ID token, a refresh token or an authorization code used as a bearer is refused', async () => {
     const c = await vendor.connect('lark', { scope: 'openid dot-bridge.read dot-bridge.work' });
     assert.ok(c.tokens.id_token, 'openid scope should yield an id_token'); assert.ok(c.tokens.scope.includes('dot-bridge.work'));

@@ -55,3 +55,16 @@ export function approvalRecord({ worker, issuer, resource, clientId, redirectUri
     approvedAt: new Date(approvedAt).toISOString(), connectionId,
   };
 }
+
+// The plain line after `dalan worker allow NAME OWNER/REPO`. The host is shown only for a sign-in
+// of this worker that still holds a usable token, whose client address (its redirect) passes the checked-address policy
+// as HTTPS; a loopback, revoked, other worker's, or unchecked address names no provider.
+export function workerAllowNotice(name, repo, connections) {
+  let host = null;
+  for (const connection of Array.isArray(connections) ? connections : []) {
+    if (connection?.worker !== name || connection.revoked_at || connection.signed_in !== true) continue;
+    const policy = validateRedirectUri(connection.redirect_uri);
+    if (policy.ok && policy.kind === 'https') { host = policy.host; break; }
+  }
+  return `From now on, ${name} can read ${repo}. Its content goes to ${host ? `its provider (${host})` : 'whoever runs that worker'}. Undo: dalan worker deny ${name} ${repo}`;
+}

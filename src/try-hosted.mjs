@@ -520,6 +520,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         }
         say('Hosted worker completed the demo.');
         say(`Report: ${terminalSafe(result)}`);
+        if (trialEndsAt !== null) say('This address is temporary (3 hours at most). To keep using Dalan: dalan service install. It starts fresh: save results you need, stop the trial and connect your hosted agent again.');
         const answer = await askOnce('Accept this result? [y/N] ');
         if (answer?.trim().toLowerCase() === 'y') { await dalan(['decide', requestId, 'accepted']); say(`Recorded as accepted. The trial stays available until you press Ctrl-C.`); }
         else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the trial runs:\n${commandLine(ownCommand('decide', requestId, 'accepted'))}`);

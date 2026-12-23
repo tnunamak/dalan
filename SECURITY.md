@@ -1,5 +1,7 @@
 # Security
 
+One Dalan serves one person. Two people run two. Every program that runs as you can use your Dalan as you.
+
 ## Report a vulnerability
 
 Use GitHub private vulnerability reporting. Never put secrets, exploit details, or private host information in public issues or pull requests.

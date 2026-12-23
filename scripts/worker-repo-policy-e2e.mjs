@@ -277,6 +277,12 @@ try {
   const cliEnv={...env,HOME:adminHome};
   const workerCli=(...args)=>spawnSync(process.execPath,['bin/dalan.mjs','worker',...args],{cwd:repo,env:cliEnv,encoding:'utf8'});
   const cliAllow=workerCli('allow','alpha','acme/project','--json');assert.equal(cliAllow.status,0,cliAllow.stderr||cliAllow.stdout);
+  assert.doesNotMatch(cliAllow.stdout,/From now on/,'--json output gained the plain notice');
+  const plainAllow=workerCli('allow','alpha','acme/project');assert.equal(plainAllow.status,0,plainAllow.stderr||plainAllow.stdout);
+  assert.match(plainAllow.stdout,/^alpha: exact \(acme\/project\)\nFrom now on, alpha can read acme\/project\. Its content goes to whoever runs that worker\. Undo: dalan worker deny alpha acme\/project\n?$/,'plain allow without a live sign-in names no provider');
+  const plainDeny=workerCli('deny','alpha','acme/project');assert.equal(plainDeny.status,0,plainDeny.stderr||plainDeny.stdout);
+  assert.doesNotMatch(plainDeny.stdout,/From now on/,'deny gained the allow notice');
+  assert.equal(workerCli('allow','alpha','acme/project','--json').status,0);
   const allowProfile=JSON.parse(fs.readFileSync(cliFile,'utf8'));
   assert.deepEqual(allowProfile.workers.alpha.repos,['acme/project']);assert.deepEqual(allowProfile.workers.beta,cliProfile.workers.beta);
   assert.deepEqual(allowProfile.workers.alpha.connections,cliProfile.workers.alpha.connections);

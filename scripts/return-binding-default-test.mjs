@@ -12,7 +12,6 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
-import { w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import * as wake from '../src/wake.mjs';
 import { createDestinations, parseDelivery } from '../src/destinations/index.mjs';
 import { createW2Effects, migrateW2Effects, w2Gates } from '../src/w2-effects.mjs';
@@ -190,14 +189,8 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     assert.equal(b.seen[before].url, '/submit-preview');
     assert.equal(b.seen[before].sent.delivery, 'none', 'dry-run keeps the sealed none instead of previewing the terminal route');
     assert.equal(b.seen[before].sent.return_mode, 'native_followed');
-    // No session and no consumer: before the W1 legacy cutover a version 1 submit is still sent (ruling g, e192d19d), and its
-    // return says why nothing is bound. From the cutover the CLI refuses it (consumer-named-test covers both sides).
-    if (!w1LegacyAdmissionClosed()) assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: undefined, reason: 'no_calling_session' });
-    else {
-      const refused = await run(submitArgs(), fresh('real'), { DALAN_HOME: home });
-      assert.notEqual(refused.code, 0);
-      assert.match(refused.stderr, /consumer_required/);
-    }
+    // No session and no --consumer: the sender reads it (owner-digest), and the return says why nothing is bound.
+    assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: 'owner-digest', reason: 'no_calling_session' });
   } finally { await b.close(); }
 });
 

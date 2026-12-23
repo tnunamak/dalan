@@ -76,6 +76,10 @@ const detectedSession = (kind, env) => {
   if (!kind) return undefined;
   return consumerCandidates({ env }).find(name => name.startsWith(`session:${kind}:`));
 };
+// A phrase for "whoever is sending" and no name at all, such as "current session": it says nothing, so it counts as left out.
+// A value with a kind before a colon (session:..., t3:...) claims a particular reader and is judged as a name.
+const plainPlaceholder = value => typeof value === 'string' && !value.includes(':') &&
+  (consumerPlaceholder(value) || /^(?:(?:the|my|this|current|own)[ _-]+)+(?:agent[ _-]+)?(?:session|thread|agent|caller)(?:[ _-]?id)?$/i.test(value.trim()));
 export const invalidConsumerError = () => Object.assign(
   new Error(`${INVALID_CONSUMER}: that consumer is a placeholder or is not a valid name, and no agent session was detected to use instead`),
   { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real id: session:claude:<session id>, session:codex:<thread id>, t3:<thread id>, steward, owner-digest or subagent:<handle>'] });
@@ -85,7 +89,7 @@ export const invalidConsumerError = () => Object.assign(
 // name there only picks which of the job's stored readers the read counts for, and the bridge records nothing for any
 // other name, so a session woken under a different id can still count the read for the session that asked.
 export function resolveExplicitConsumer(explicit, env = process.env, { otherSession = 'replace' } = {}) {
-  if (explicit === undefined || explicit === null || explicit === '') return undefined;
+  if (explicit === undefined || explicit === null || explicit === '' || plainPlaceholder(explicit)) return undefined;
   const session = typeof explicit === 'string' ? /^session:(claude|codex):/.exec(explicit) : null;
   if (!isConsumerName(explicit) || consumerPlaceholder(explicit)) {
     const detected = detectedSession(session?.[1], env);
@@ -199,6 +203,7 @@ export function assertConsumerReachable(consumer, { delivery = 'none', callerWai
 // What the named consumer will do with the result, in plain text (v3 line 264: admit a concrete requested task with a consumer
 // and action). The length is a default chosen where v3 is silent: one or two sentences, never a brief.
 export const ACTION_MAX_CHARS = 280;
+export const OFFER_ACTION = 'The agent that asked takes the result in.';
 export const ACTION_REQUIRED = 'action_required';
 export const ACTION_FIX = 'say what the consumer will do with the result: pass --action TEXT, or `action` in the tool call';
 export const actionRequiredError = () => Object.assign(

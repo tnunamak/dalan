@@ -115,7 +115,22 @@ test('required options are not shown as optional', () => {
 });
 
 test('the flags that error messages tell users to pass appear in help', () => {
-  assert.match(dalan('submit', '--help').stdout, /--allow-scope-prune/);
+  assert.match(dalan('submit', '--help', '--all').stdout, /--allow-scope-prune/);
+});
+
+test('submit help starts with six existing options and offers the complete help', () => {
+  const short = dalan('submit', '--help');
+  assert.equal(short.status, 0, short.stderr);
+  assert.deepEqual([...short.stdout.matchAll(/^  (--[a-z-]+)\b/gm)].map(m => m[1]),
+    ['--brief', '--file', '--repo', '--worker', '--wait', '--json']);
+  assert.match(short.stdout, /All options: dalan submit --help --all/);
+  assert.doesNotMatch(short.stdout, /--allow-scope-prune/);
+  assert.equal(dalan('submit', '-h').stdout, short.stdout);
+  assert.equal(dalan('help', 'submit').stdout, short.stdout);
+  const all = dalan('submit', '--help', '--all');
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(all.stdout, /--allow-scope-prune/);
+  assert.equal(dalan('help', 'submit', '--all').stdout, all.stdout);
 });
 
 
@@ -147,10 +162,10 @@ test('mcp help matches both tools/list profiles and documents the delegation req
 });
 
 test('submit help explains what follows does and which other options it excludes', () => {
-  const run = dalan('submit', '--help');
+  const run = dalan('submit', '--help', '--all');
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /--follows REQUEST_ID[^\n]*finished job[^\n]*this bridge home/);
-  assert.match(run.stdout, /its result is not copied/i);
+  assert.match(run.stdout, /its result is added to a plain-text brief/i);
   assert.match(run.stdout, /cannot combine with --eligible, --policy, or --revises/i);
 });
 test('apply help describes finished jobs, not accepted ones', () => {
@@ -173,7 +188,7 @@ test('init help does not name the legacy worker as the default', () => {
 });
 
 test('submit help states every default and shows the first-job sequence', () => {
-  const text = dalan('submit', '--help').stdout;
+  const text = dalan('submit', '--help', '--all').stdout;
   assert.match(text, /--deliver none\|t3:ID .*default: none/);
   assert.match(text, /--execution none\|worker\|host .*default: /);
   assert.match(text, /--timeout S .*default: 300/);
@@ -233,7 +248,9 @@ test('top-level help names DALAN_HOME before "Start here"', () => {
 });
 
 test('submit help lists --brief with an example, and inbox help explains "producer"', () => {
-  const submit = dalan('submit', '--help').stdout;
+  assert.match(dalan('submit', '--help').stdout, /^Example: dalan submit --repo OWNER\/REPO --brief "/m);
+  const submit = dalan('submit', '--help', '--all').stdout;
+  assert.match(submit, /^ {2}--repo OWNER\/REPO +with --brief/m);
   assert.match(submit, /^Usage: dalan submit \(--file PATH \| --stdin \| --brief TEXT\) \[options\]$/m);
   assert.match(submit, /^ {2}--file PATH \| --stdin \| --brief TEXT\n +where the job comes from \(exactly one\)/m);
   assert.match(submit, /^ {2}dalan submit --worker local --consumer owner-digest --wait --brief "What does a database index do\?"$/m);

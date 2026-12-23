@@ -121,6 +121,10 @@ try {
   const shown = JSON.parse((viaCli.err.trim() || viaCli.out.trim()).split('\n').filter(l => l.startsWith('{')).at(-1));
   assert.equal(shown.code, 'deleted', JSON.stringify(shown));
   assert.equal(shown.http_status, 410);
+  const helpViaCli = await cli(['service', '--help']);
+  assert.equal(helpViaCli.code, 0, helpViaCli.err);
+  assert.match(helpViaCli.out, /dalan service uninstall/);
+  assert.match(helpViaCli.out, /does not erase it/);
 
   // A migrated legacy tombstone retains its pathname as a locator, but without
   // recorded generation evidence it cannot authorize deletion, even inside the root.

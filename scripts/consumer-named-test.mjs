@@ -1,10 +1,11 @@
 // A job names its consumer when it is admitted; the consumer's read of the result is recorded as a consumption receipt,
 // separate from delivery; and a read-only result its consumer took in is accepted by rule. Real Store and real bridge; the
 // CLI part uses a stand-in bridge that keeps exactly what the CLI sends.
+import { requesterErrorFields } from '../src/requester-advice.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,7 +13,8 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { unreceiptedByReader, UNREAD_BY_READER_LIMIT } from '../src/consumption.mjs';
 import { formatStatusSummary, unreadByReaderLine } from '../src/status-summary.mjs';
-import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, OFFER_ACTION, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { workOfferFingerprint } from '../src/owner-capability.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { DALAN_VERSION } from '../src/contract-versions.mjs';
 
@@ -25,8 +27,8 @@ const scrub = (home, extra = {}) => {
   for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER']) if (!(k in extra)) delete e[k];
   return e;
 };
-const run = (args, home, extra = {}) => new Promise(resolve => {
-  const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env: scrub(home, extra) });
+const run = (args, home, extra = {}, cwd = repo) => new Promise(resolve => {
+  const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { cwd, env: scrub(home, extra) });
   let stdout = '', stderr = '';
   child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
   child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
@@ -46,12 +48,15 @@ async function standIn(home) {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/submit' || req.url === '/submit-preview') {
         const sent = JSON.parse(body); seen.push({ url: req.url, sent });
+        if (sent.assignment.brief === 'decline me') { res.statusCode = 409; return res.end(JSON.stringify({ error: 'fixture declines', code: 'fixture_declined' })); }
         return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
       }
       if (req.url.startsWith('/get') || req.url.startsWith('/wait') || req.url === '/owner-mark-read') {
         reads.push({ url: req.url, body });
         return res.end(JSON.stringify({ request_id: 'req_standin0', status: 'finished', results: [], marked: 0, artifacts: [], report: { summary: 'x' } }));
       }
+      const admitted = new URL('http://x' + req.url);
+      if (admitted.pathname === '/admission') return res.end(JSON.stringify({ exists: seen.some(row => row.url === '/submit' && row.sent.assignment.request_id === admitted.searchParams.get('id')) }));
       res.statusCode = 404; res.end(JSON.stringify({ error: 'not found' }));
     });
   });
@@ -60,56 +65,20 @@ async function standIn(home) {
 }
 const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', ...more];
 
-// The CLI as installed at another release: the same files, with package.json naming that version. Symlinks are preserved so
-// the release is read from the copy (src/contract-versions.mjs reads ../package.json).
-function cliAtRelease(version) {
-  const dir = fresh(`release-${version}`);
-  if (!fs.existsSync(path.join(dir, 'package.json'))) {
-    for (const name of fs.readdirSync(repo)) if (name !== 'package.json' && name !== '.git') fs.symlinkSync(path.join(repo, name), path.join(dir, name));
-    const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
-    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ ...pkg, version }));
-  }
-  return (args, home, extra = {}) => new Promise(resolve => {
-    const child = spawn(process.execPath, ['--preserve-symlinks', '--preserve-symlinks-main', path.join(dir, 'bin/dalan.mjs'), ...args], { cwd: dir, env: scrub(home, extra) });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
-    child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
-  });
-}
-
-test('the CLI sends an older job with no consumer before the cutover release, with a warning, and refuses it from the cutover', async () => {
-  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.84');
-  const home = fresh('refuse'), b = await standIn(home);
+test('a send from a terminal with no name says that you read the result, and reads as you', async () => {
+  const home = fresh('unnamed'), b = await standIn(home);
   try {
-    const before = cliAtRelease('0.9.83');
-    for (const more of [[], ['--deliver', 'none']]) {
-      const out = await before(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
+    for (const more of [[], ['--deliver', 'none'], ['--dry-run']]) {
+      const out = await run(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
       assert.equal(out.code, 0, out.stderr);
-      assert.match(out.stderr, /names no consumer/);
-      assert.match(out.stderr, /from Dalan 0\.9\.84 this submit will be refused/);
-      assert.match(out.stderr, /--consumer owner-digest/);
+      assert.doesNotMatch(out.stderr, /names no consumer/);
+      assert.equal(b.seen.at(-1).sent.consumer, 'owner-digest');
     }
-    assert.equal(b.seen.length, 2);
-    for (const { sent } of b.seen) {
-      assert.equal(sent.assignment.schema_version, 1, 'sent on contract version 1, which the bridge admits as unnamed-legacy');
-      assert.equal('consumer' in sent, false, 'no consumer is sent; the bridge stores unnamed-legacy');
-    }
-    const at = cliAtRelease('0.9.84');
-    for (const more of [[], ['--deliver', 'none']]) {
-      const out = await at(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
-      assert.notEqual(out.code, 0, 'from the cutover a submit with no consumer must fail');
-      assert.match(out.stderr, /consumer_required/);
-      assert.match(out.stderr, /update the Dalan plugin/);
-      assert.match(out.stderr, /--consumer owner-digest/);
-      assert.match(out.stderr, /--consumer steward/);
-      assert.match(out.stderr, /agent session/);
-    }
-    assert.equal(b.seen.length, 2, 'nothing more was sent');
-    for (const cli of [before, at]) {
-      const dry = await cli(submitArgs('--dry-run'), fresh('real'), { DALAN_HOME: home });
-      assert.equal(dry.code, 0, 'a dry run stores nothing and needs no consumer');
-      assert.doesNotMatch(dry.stderr, /names no consumer/, 'a dry run gives no warning');
-    }
+    const file = path.join(fresh('unnamed-file'), 'job.json'), id = 'req_unnamed_read_1';
+    fs.writeFileSync(file, JSON.stringify(job(id)));
+    assert.equal((await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none'], fresh('real'), { DALAN_HOME: home })).code, 0);
+    await run(['wait', id, '--timeout', '1', '--json'], fresh('real'), { DALAN_HOME: home });
+    assert.ok(b.reads.some(read => /[?&]reader=owner-digest(&|$)/.test(read.url)), JSON.stringify(b.reads.map(read => read.url)));
   } finally { await b.close(); }
 });
 
@@ -152,11 +121,222 @@ test('reads send the names they speak as', async () => {
   } finally { await b.close(); }
 });
 
+test('a repeat keeps its reader: sent from a session, repeated by hand', async () => {
+  const home = fresh('keeps'), b = await standIn(home);
+  try {
+    const id = `req_${randomUUID()}`, file = path.join(fresh('keeps-file'), 'job.json');
+    fs.writeFileSync(file, JSON.stringify(job(id)));
+    const send = extra => run(['submit', '--file', file, '--worker', 'local', '--execution', 'none'], fresh('real'), { DALAN_HOME: home, ...extra });
+    assert.equal((await send({ CLAUDE_CODE_SESSION_ID: 'sess-keeps-1' })).code, 0);
+    assert.equal((await send({})).code, 0);
+    assert.deepEqual(b.seen.map(row => row.sent.consumer), ['session:claude:sess-keeps-1', undefined], 'the repeat names nobody, so the admitted reader stays');
+  } finally { await b.close(); }
+});
+
+// A checkout of you/shop with an uncommitted change, and a `gh` that knows its default branch.
+function dirtyCheckout(name) {
+  const root = fresh(name), shop = path.join(root, 'shop'), tools = path.join(root, 'tools');
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: shop, encoding: 'utf8' }).status, 0, args.join(' '));
+  fs.mkdirSync(shop); fs.mkdirSync(tools);
+  git('init', '-q', '-b', 'main'); git('remote', 'add', 'origin', 'https://github.com/you/shop.git');
+  fs.writeFileSync(path.join(shop, 'a.js'), 'one\n'); git('add', '-A'); git('commit', '-qm', 'one');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD'); git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  fs.writeFileSync(path.join(shop, 'a.js'), 'two\n');
+  fs.writeFileSync(path.join(tools, 'gh'), `#!/bin/sh\necho ${'c'.repeat(40)}\n`, { mode: 0o755 });
+  return { shop, env: { PATH: `${tools}${path.delimiter}${process.env.PATH}`, DALAN_TEST_NO_GITHUB: '' } };
+}
+
+test('a terminal send of a job file says what to set in the file, and a repeat of an admitted job is not stopped by the folder', async () => {
+  const home = fresh('folder'), b = await standIn(home), { shop, env } = dirtyCheckout('folder-shop');
+  await run(['worker', 'allow', 'local', 'you/shop'], fresh('real'), { DALAN_HOME: home });
+  try {
+    const id = `req_${randomUUID()}`, file = path.join(fresh('folder-file'), 'job.json');
+    const withRepo = input => fs.writeFileSync(file, JSON.stringify({ ...job(id), inputs: [input] }));
+    const send = () => run(['submit', '--file', file, '--worker', 'local', '--execution', 'none'], fresh('real'), { DALAN_HOME: home, ...env }, shop);
+    withRepo({ github_repo: 'you/shop' });
+    const stopped = await send();
+    assert.notEqual(stopped.code, 0);
+    assert.match(stopped.stderr, /"base_sha": "main"/);
+    assert.match(stopped.stderr, /Set one of these in the job file/);
+    assert.doesNotMatch(stopped.stderr, /Ask your user|base "main"/);
+    assert.equal(b.seen.length, 0);
+    withRepo({ github_repo: 'you/shop', base_sha: 'c'.repeat(40) });
+    const clean = await send();
+    assert.equal(clean.code, 0, clean.stderr);
+    // The same job again, as it was first written: the bridge has it, so the folder is not asked.
+    withRepo({ github_repo: 'you/shop' });
+    const again = await send();
+    assert.equal(again.code, 0, again.stderr);
+    assert.equal(b.seen.length, 2);
+  } finally { await b.close(); }
+});
+
+test('a tool send that names an admitted job is not stopped by the folder; one without an ID is told that an earlier send may exist', async () => {
+  const home = fresh('folder-tool'), b = await standIn(home), { shop, env } = dirtyCheckout('folder-tool-shop');
+  await run(['worker', 'allow', 'local', 'you/shop'], fresh('real'), { DALAN_HOME: home });
+  const tool = args => new Promise(resolve => {
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { cwd: shop, env: scrub(fresh('real'), { DALAN_HOME: home, ...env }), stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', chunk => {
+      out += chunk;
+      const reply = out.split('\n').slice(0, -1).map(line => JSON.parse(line)).find(frame => frame.id === 2);
+      if (reply) { child.stdin.end(); resolve(reply.result.content[0].text); }
+    });
+    for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } } },
+      { method: 'notifications/initialized' }, { id: 2, method: 'tools/call', params: { name: 'dalan_submit', arguments: args } }]) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`);
+  });
+  try {
+    const request_id = `req_${randomUUID()}`, ask = { repo: 'you/shop', brief: 'Read a.js', worker: 'local', execution: 'none' };
+    assert.match(await tool(ask), /Not sent\..*If you sent this job before, it may exist already: look with dalan_jobs\./s);
+    const admitted = await tool({ ...ask, base: 'c'.repeat(40), assignment: { request_id } });
+    assert.equal(b.seen.length, 1, admitted);
+    const again = await tool({ ...ask, assignment: { request_id } });
+    assert.doesNotMatch(again, /Not sent/);
+    assert.equal(b.seen.length, 2);
+  } finally { await b.close(); }
+});
+
+// A checkout with work of its own on a pushed branch, and each way to send from it.
+async function sender(name) {
+  const home = fresh(name), b = await standIn(home), { shop, env } = dirtyCheckout(`${name}-shop`);
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: shop, encoding: 'utf8' }).status, 0, args.join(' '));
+  git('checkout', '-qb', 'fix'); git('commit', '-qm', 'two', '--allow-empty'); git('update-ref', 'refs/remotes/origin/fix', 'HEAD');
+  await run(['worker', 'allow', 'local', 'you/shop'], fresh('real'), { DALAN_HOME: home });
+  const own = { DALAN_HOME: home, ...env }, ends = ['--worker', 'local', '--execution', 'none'];
+  const cli = async args => { const done = await run(['submit', ...args, ...ends], fresh('real'), own, shop); return { ok: done.code === 0, text: done.stderr }; };
+  const jobFile = input => { const file = path.join(fresh('follow-file'), 'job.json'); fs.writeFileSync(file, JSON.stringify({ ...job(), inputs: [input] })); return cli(['--file', file]); };
+  const mcp = (method, params) => new Promise(resolve => {
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { cwd: shop, env: scrub(fresh('real'), own), stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', chunk => {
+      out += chunk;
+      const reply = out.split('\n').slice(0, -1).map(line => JSON.parse(line)).find(frame => frame.id === 2);
+      if (reply) { child.stdin.end(); resolve(reply.result); }
+    });
+    for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'x', version: '1' } } },
+      { method: 'notifications/initialized' }, { id: 2, method, params }]) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`);
+  });
+  const tool = async args => { const reply = await mcp('tools/call', { name: 'dalan_submit', arguments: { brief: 'Read a.js', worker: 'local', execution: 'none', ...args } }); return { ok: !reply.isError, text: reply.content[0].text }; };
+  return { b, shop, cli, jobFile, mcp, tool };
+}
+
+// Each way a job can be sent: the refusal's own words are followed to the letter, and the next send has to be accepted.
+test('every choice a refusal offers is accepted, however the job is sent', async () => {
+  const { b, cli, jobFile, tool } = await sender('follow');
+  const entry = (send, first) => ({ first, send, put: (input, key, value) => ({ ...input, [key]: value }) });
+  const FORMS = {
+    'tool with repo': { first: { repo: 'you/shop' }, send: tool, put: (args, key, value) => ({ ...args, [key]: value }) },
+    'tool with assignment.inputs': { first: { github_repo: 'you/shop' }, send: input => tool({ assignment: { inputs: [input] } }), put: (input, key, value) => ({ ...input, [key]: value }) },
+    'job file': entry(jobFile, { github_repo: 'you/shop' }),
+    'job file, older form': entry(jobFile, { kind: 'repo', repo: 'you/shop' }),
+    'terminal flags': { first: ['--brief', 'Read a.js', '--repo', 'you/shop'], send: cli, put: (args, key, value) => [...args, `--${key}`, value] },
+  };
+  const CHOSEN = /(?:^|\\n|\n)  (?:--(base) (\S+)|(base) \\?"([^"\\]+)\\?"|\\?"(base_sha|ref)\\?": \\?"([^"\\]+)\\?")/g;
+  try {
+    for (const [name, { first, send, put }] of Object.entries(FORMS)) {
+      const refused = await send(first);
+      assert.equal(refused.ok, false, `${name}: ${refused.text}`);
+      const choices = [...refused.text.matchAll(CHOSEN)].map(([, ...m]) => m.filter(x => x !== undefined));
+      assert.deepEqual(choices.map(([, value]) => value), ['main', 'fix', 'working-tree'], `${name}: ${refused.text}`);
+      for (const [key, value] of choices) {
+        const before = b.seen.length, next = await send(put(first, key, value));
+        assert.ok(next.ok && b.seen.length === before + 1, `${name}, "${key}" "${value}": ${next.text}`);
+      }
+    }
+  } finally { await b.close(); }
+});
+
+test('the working tree is said to be carried only by a job that was taken', async () => {
+  const { b, cli } = await sender('carried'), send = brief => cli(['--brief', brief, '--repo', 'you/shop', '--base', 'working-tree']);
+  try {
+    assert.match((await send('Read a.js')).text, /carries your changes/);
+    const declined = await send('decline me');
+    assert.equal(declined.ok, false);
+    assert.doesNotMatch(declined.text, /carries your changes/);
+  } finally { await b.close(); }
+});
+
+test('the tool puts the advice to look for an earlier job on its own line, and says what a filter changes', async () => {
+  const { b, mcp, tool } = await sender('earlier');
+  try {
+    assert.match((await tool({ repo: 'you/shop' })).text, /(?:\n|\\n)If you sent this job before/);
+    const { tools } = await mcp('tools/list', {});
+    assert.match(tools.find(t => t.name === 'dalan_submit').inputSchema.properties.base.description, /filter/);
+  } finally { await b.close(); }
+});
+
+test('an offer that names no action and one that says the stored sentence are one offer, also at recovery', async () => {
+  const bridge = await bridgeUp('offer-action');
+  try {
+    const HANDLE = `sg_${'a'.repeat(30)}`;
+    const id = `req_${randomUUID()}`, offer = submitBody(job(id, 2), { consumer: `subagent:${HANDLE}`, subagent_id: HANDLE, continuing_worker_selection: true });
+    offer.command_key = `offer-${id}`;
+    const said = { ...offer, action: OFFER_ACTION };
+    const headers = { 'x-owner-capability': offer.owner_token };
+    const recover = wire => bridge.call(`/get?id=${id}&peek=1&subagent_id=${HANDLE}&offer_fingerprint=${workOfferFingerprint(wire, offer.owner_token)}`, 'GET', undefined, headers);
+    // The first answer is lost; the offer is sent once more with the sentence said out loud, and that answer is lost too.
+    const subagent = headers;
+    const first = await bridge.call('/submit', 'POST', offer, subagent);
+    assert.equal(first.status, 200, 'FIRST ' + JSON.stringify(first.body));
+    assert.equal((await bridge.call('/submit', 'POST', said, subagent)).body.duplicate, true);
+    for (const wire of [offer, said]) {
+      const found = await recover(wire);
+      assert.equal(found.status, 200, 'RECOVER ' + (wire === said ? 'said' : 'silent') + JSON.stringify(found.body));
+    }
+    assert.equal((await recover({ ...offer, action: 'Something else.' })).body.code, 'work_offer_conflict');
+    const key = offer.owner_token;
+    assert.notEqual(workOfferFingerprint(offer, key), workOfferFingerprint({ ...offer, action: 'Something else.' }, key));
+    // An offer of an earlier version that names no action keeps its fingerprint.
+    const { action: _none, ...plain } = offer;
+    assert.equal(workOfferFingerprint(plain, 'key'), createHmac('sha256', 'key').update('dalan:work-offer:v1\0').update(JSON.stringify(plain, (_k, value) => value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)).digest('hex'));
+  } finally { await bridge.stop(); }
+});
+
+test('a change that names no worker offers only workers that may take its repository', async () => {
+  const bridge = await bridgeUp('unnamed-change', () => {
+    const dir = path.join(fresh('unnamed-change'), '.config/dalan');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'workers.json'), JSON.stringify({ workers: Object.fromEntries([['alpha', ['you/shop']], ['beta', []]].map(([name, repos]) => [name, { repos, connections: [{ issuer: 'https://issuer.example', subject: name, client_id: name }] }])), default_execution: 'none' }), { mode: 0o600 });
+  });
+  try {
+    const HANDLE = `sg_${'b'.repeat(30)}`;
+    const refused = async repoName => {
+      const id = `req_${randomUUID()}`;
+      const reply = await bridge.call('/submit', 'POST', submitBody({ ...job(id), execution_scope: 'implementation', inputs: [{ github_repo: repoName, base_sha: 'c'.repeat(40) }] },
+        { subagent_id: HANDLE, consumer: `subagent:${HANDLE}`, continuing_worker_selection: true, command_key: id }), { 'x-owner-capability': 'owner-x' });
+      assert.equal(reply.body.code, 'no_eligible_worker', JSON.stringify(reply.body));
+      return reply.body.detail;
+    };
+    assert.equal(await refused('you/shop'), 'this change names no worker, and the owner lets Dalan choose none for changes; configured workers: alpha');
+    assert.equal(await refused('you/elsewhere'), 'this change names no worker, and no worker is allowed for you/elsewhere; configured workers: alpha, beta');
+  } finally { await bridge.stop(); }
+});
+
+test('a worker that may take the repository but whose relationship ended is named as ended, not as not allowed', async () => {
+  const bridge = await bridgeUp('ended-change', store => {
+    store.db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,ended_at) VALUES('rel_ended','["requester"]','alpha','outbound_only','unknown','none',?,?)`).run(store.stamp(), store.stamp());
+    const dir = path.join(fresh('ended-change'), '.config/dalan');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'workers.json'), JSON.stringify({ workers: Object.fromEntries([['alpha', ['you/shop']], ['beta', []]].map(([name, repos]) => [name, { repos, connections: [{ issuer: 'https://issuer.example', subject: name, client_id: name }] }])), default_execution: 'none' }), { mode: 0o600 });
+  });
+  try {
+    const id = `req_${randomUUID()}`, HANDLE = `sg_${'c'.repeat(30)}`;
+    const reply = await bridge.call('/submit', 'POST', submitBody({ ...job(id), execution_scope: 'implementation', inputs: [{ github_repo: 'you/shop', base_sha: 'c'.repeat(40) }] },
+      { subagent_id: HANDLE, consumer: `subagent:${HANDLE}`, continuing_worker_selection: true, command_key: id }), { 'x-owner-capability': 'owner-x' }), { body } = reply;
+    assert.equal(body.detail, 'this change names no worker, and the relationship has ended for each worker that may take it: alpha', JSON.stringify(body));
+    const said = JSON.stringify(requesterErrorFields(Object.assign(new Error(body.error), { kind: 'http', http_status: reply.status, ...body, request_certainty: 'declined' }), { mutationSent: true, action: 'submit' }));
+    assert.match(said, /relationship .* has ended: alpha/);
+    assert.match(said, /dalan connect start --worker NAME/);
+    assert.doesNotMatch(said, /worker allow|No worker is allowed/);
+  } finally { await bridge.stop(); }
+});
+
 test('every internal submit path names a consumer', () => {
   const read = file => fs.readFileSync(path.join(repo, file), 'utf8');
   const has = (file, pattern, why) => assert.match(read(file), pattern, `${file}: ${why}`);
   has('bin/dot-worker.mjs', /\.\.\.\(consumer\?\{consumer\}:\{\}\)/, 'the CLI submit body carries the consumer it derived');
-  has('bin/dot-worker.mjs', /if\(!consumer&&!dryRun&&admissionConsumer\(undefined,body\.schema_version,!w1LegacyAdmissionClosed\(\)\)===UNNAMED_LEGACY\)/, 'the CLI applies the bridge admission rule to a job with no consumer');
+  has('bin/dot-worker.mjs', /exists===true\)\)\) consumer='owner-digest';/, 'the CLI names you as the reader of a new job that names nobody');
   has('src/mcp-stdio.mjs', /consumer:workConsumer\(args,handle,delivery\)/, 'continuing work offers, follow-ups and corrections');
   has('src/mcp-stdio.mjs', /flags\.push\('--consumer'/, 'dalan_submit, dalan_forecast and dalan_correct pass an explicit consumer to the CLI');
   has('bin/dot-acp-agent.mjs', /body\.consumer=continuing\?`subagent:\$\{continuing\.id\}`:'owner-digest'/, 'the editor (ACP) agent');
@@ -414,7 +594,7 @@ test('a retry keeps its admitted consumer: an exact or consumer-less retry retur
     const sent = { consumer: 'session:claude:s1', caller_waiting: true, action: 'merge the fix' };
     const direct = job(undefined, 2);
     const first = await bridge.call('/submit', 'POST', submitBody(direct, sent));
-    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.status, 200, 'FIRST ' + JSON.stringify(first.body));
     const exact = await bridge.call('/submit', 'POST', submitBody(direct, sent));
     assert.equal(exact.status, 200, JSON.stringify(exact.body));
     assert.equal(exact.body.duplicate, true, 'an exact retry returns the original receipt');
@@ -687,7 +867,7 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
     const policyJob = { ...job(undefined, 2), valid_until: new Date(Date.now() + 3_600_000).toISOString() };
     const routed = extra => bridge.call('/submit', 'POST', submitBody(policyJob, { ...named, execution: 'worker', routing: { version: 1, allowed_workers: ['dot'], fan_out: 1 }, ...extra }));
     const first = await routed({ action: 'merge the fix' });
-    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.status, 200, 'FIRST ' + JSON.stringify(first.body));
     assert.equal((await routed({ action: 'merge the fix' })).status, 200, 'an exact policy retry is accepted');
     const policyOmitted = await routed({});
     assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));

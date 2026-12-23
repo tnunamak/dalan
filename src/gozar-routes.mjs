@@ -408,7 +408,8 @@ function noCandidateError(catalog) {
   if (catalog.candidates.length && catalog.candidates.every(c => c.setup.state === 'unsupported')) return Object.assign(new RouteError('unsupported', 'No route is supported on this computer yet.'), { noRoute: true });
   // A provider that meets the request except for its own setup on this computer: worth naming to the owner, in Gozar's words.
   const lacksOnlySetup = catalog.candidates.filter(c => c.unmet.length > 0 && c.unmet.every(u => u.requirement === 'setup'))
-    .map(c => ({ label: c.display.label, cost: c.properties.cost.summary }));
+    .map(c => ({ label: c.display.label, cost: c.properties.cost.summary,
+      nextStep: explainRouteError({ nextAction: c.setup.actions?.[0] ?? null }).fix }));
   return Object.assign(new RouteError('requirements_unsatisfied', 'No route satisfies what Dalan needs.'), { noRoute: true, lacksOnlySetup });
 }
 
