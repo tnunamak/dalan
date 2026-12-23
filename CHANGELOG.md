@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.109
+
+When the answer to a job gets lost and your agent sends it again, you get the first job back instead of a second one. Dalan also answers faster while many agents work.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.109` in the commands.
+
+### Changes
+
+- **A job that is sent twice is one job.** Your agent sends a job and the answer never arrives, so it sends the same job again. It now gets the first job back, also when that one is already finished and nobody has read the result. This works on the computer that sent the job, for the same session and the same content, and when both sends go the same way (both by tool or both by command).
+- **The first job from one sentence needs fewer tries.** The texts your agent reads say what to leave out: name no worker unless you need that one, and leave the choice of where tests run to Dalan.
+- **`dalan get` names the next step.** For a finished change it prints the command that puts the change into your folder.
+- **When Dalan is not running, your agent hears that.** It says that nothing was sent, instead of a message about a connection.
+- **Shorter waits when many agents work.** For nearly every call Dalan read the whole log of repository permissions again. On an installation with a long history that stopped everybody for about 16 ms each time; now it takes under 1 ms.
+- **Two sign-ins at the same time no longer blame a stranger.** Your own app may have started again by itself. Dalan says so, and tells you to approve nothing if you cannot tell which code is yours.
+
 ## 0.9.108
 
 You can connect an agent to a newly installed Dalan again, and Dalan works on a Mac again. Since 0.9.91 a new install refused every new agent; since 0.9.93 an agent could not read any file on a Mac, so `dalan try` stopped there; and the public trial did not start for people without a Tailscale account.
