@@ -86,7 +86,7 @@ const submitProperties = {
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: SUBMIT_PRIORITIES, description: 'Queue priority (default normal).' },
   minutes: { type: 'integer', minimum: 1, maximum: MAX_STATED_MINUTES, description: 'How many minutes of work you judge this job to be. A worker that is given only shorter jobs is left out. Leave it out if you do not know.' },
-  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. In a server set up with dalan setup --client, a submit with no session is read by you (owner-digest); elsewhere a job with no consumer is refused.' },
+  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. With no session either, you read it yourself (owner-digest).' },
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
@@ -1458,11 +1458,6 @@ function toolsFor(profile) {
     inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,
       timeout_seconds:{...tool.inputSchema.properties.timeout_seconds,maximum:cap,description:`Seconds to wait; values above ${cap} are lowered to ${cap} because this client stops a tool call after ${profile.toolTimeoutSec} s.`}}}});
 }
-// A server that `dalan setup --client NAME` started serves the owner's own agent. When that agent names no session, the
-// owner reads the result through it, so a job it submits is not refused for naming nobody.
-const withClientReader = (name, args, clientProfile) => clientProfile && ['dalan_submit', 'dalan_forecast'].includes(name) &&
-  isRecord(args) && args.consumer === undefined && !consumerCandidates({ env: process.env }).length ? { ...args, consumer: 'owner-digest' } : args;
-
 export async function handleFrame(message, {requesterWork=localRequesterWork,signal,clientProfile}={}) {
   const candidateId = message?.id;
   if (candidateId !== undefined && candidateId !== null && typeof candidateId !== 'string' &&
@@ -1537,7 +1532,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         }
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
-        const result = await callTool(params.name, withClientReader(params.name, callArgs, clientProfile),{signal});
+        const result = await callTool(params.name, callArgs,{signal});
         return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);

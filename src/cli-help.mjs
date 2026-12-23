@@ -79,8 +79,8 @@ export const COMMANDS = [
     detail: ['Use the subagent and request IDs printed by the earlier offer.', 'Choose a distinct request ID for the follow-up. It keeps the selected worker and can include one selected local text file.', 'If a reply is uncertain, look up that exact request ID before retrying.'] },
   { name: 'submit', group: 'everyday', summary: 'Queue a job for a worker', usage: 'dalan submit (--file PATH | --stdin | --brief TEXT) [options]',
     detail: ['Queues a job. Give it a JSON assignment (request_id, inputs, brief, ...) or, with --brief, plain text for a question that needs no files.', 'Prints the request ID.', '',
-      'Options:', '  --file PATH | --stdin | --brief TEXT', '                            where the job comes from (exactly one). --brief makes a read-only job with', '                            no repository from TEXT, used exactly as typed', '  --eligible LIST           route one read-only result to explicit workers; job needs valid_until', '  --policy PATH             JSON routing policy and optional destination_revisions', `                            pool setup and worker flow: ${docsUrl('docs/pull-queue.md')}`, '  --worker NAME             queue for a named worker (default: the profile\'s only worker;', '                            required when the profile has several)',
-      '  --thread ID               deliver the result to a T3 Code thread (optional integration)', '  --deliver none|t3:ID      delivery route (default: none; not with --thread). none names no consumer; t3:ID names that thread; resume:<harness>:<id> wakes that agent session with the result', '  --caller-waiting          the caller is waiting for the result in this call, so no wake is bound (not with --background)', '                            With none and a session consumer, also pass --wait on this submit, or name', '                            --consumer owner-digest and read with get/wait; otherwise the job is refused', '                            (consumer_unreachable) once the reachability check is on', '  --consumer NAME           who takes the result in: owner-digest (you), steward, t3:THREAD, or an agent', '                            session (the default inside Claude Code or Codex). A job with none is refused', '                            (until 0.9.84 a version 1 job with none is sent with a warning)', '  --action TEXT             what the consumer will do with the result (up to 280 characters), e.g. "merge into v3-all if tests pass".', '                            Required on job format version 2', '  --review                  ask for a review of work already done',
+      'Options:', '  --file PATH | --stdin | --brief TEXT', '                            where the job comes from (exactly one). --brief makes a read-only job with', '                            no repository from TEXT, used exactly as typed', '  --repo OWNER/REPO         with --brief: the job is about this repository (the whole of it, secret files withheld)', '  --change                  with --repo: ask for a code change; without it the job only reads', '                            With --repo, --base says where the work starts: a commit, a branch, #N, or', '                            working-tree (your tracked changes and unpushed commits; read-only jobs)', '  --eligible LIST           route one read-only result to explicit workers; job needs valid_until', '  --policy PATH             JSON routing policy and optional destination_revisions', `                            pool setup and worker flow: ${docsUrl('docs/pull-queue.md')}`, '  --worker NAME             queue for a named worker (default: the profile\'s only worker;', '                            required when the profile has several)',
+      '  --thread ID               deliver the result to a T3 Code thread (optional integration)', '  --deliver none|t3:ID      delivery route (default: none; not with --thread). none names no consumer; t3:ID names that thread; resume:<harness>:<id> wakes that agent session with the result', '  --caller-waiting          the caller is waiting for the result in this call, so no wake is bound (not with --background)', '                            With none and a session consumer, also pass --wait on this submit, or name', '                            --consumer owner-digest and read with get/wait; otherwise the job is refused', '                            (consumer_unreachable) once the reachability check is on', '  --consumer NAME           who takes the result in: owner-digest (you), steward, t3:THREAD, or an agent', '                            session (the default inside Claude Code or Codex). With none, you read it (owner-digest)', '  --action TEXT             what the consumer will do with the result (up to 280 characters), e.g. "merge into v3-all if tests pass".', '                            Required on job format version 2', '  --review                  ask for a review of work already done',
       '  --tool FILE               attach owner-authorized tool JSON (requires --worker NAME)', '  --use-tool NAME           attach a tool the owner saved with dalan tool save (repeatable; requires --worker NAME)', '                            command = write; snapshot_read = read already-exported evidence',
       '  --w2-retain-seconds N       opt in to a minimum durable report lifetime (ordinary read-only work, no delivery)',
       '  --w2-accept-shorter-seconds N   explicitly accept this shorter lifetime instead',
@@ -273,6 +273,18 @@ export function commandHelp(name) {
   return [`${c.summary}.`, '', `Usage: ${c.usage}`, ...(c.detail ? ['', ...c.detail] : []), '', 'Other commands: dalan help --all. Internal maintenance commands: dalan help --internal.'].join('\n');
 }
 
+function submitShortHelp() {
+  return ['Queue a job for a worker.', '', 'Usage: dalan submit (--brief TEXT | --file PATH) [options]', '',
+    '  --brief TEXT       the job in your own words',
+    '  --file PATH        read a JSON assignment',
+    '  --repo OWNER/REPO  with --brief: the repository the job is about (add --change for a code change)',
+    '  --worker NAME      choose the worker when there is more than one',
+    '  --wait             wait for the result',
+    '  --json             print JSON', '',
+    'Example: dalan submit --repo OWNER/REPO --brief "Why does the login test fail?"',
+    '', 'All options: dalan submit --help --all'].join('\n');
+}
+
 function distance(a, b) {
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
   for (let i = 1; i <= a.length; i++) {
@@ -327,7 +339,7 @@ export function resolveHelp(argv, { freeTextCommandHelp = false } = {}) {
   if (command === 'help') {
     const topic = rest.find(a => !a.startsWith('-'));
     if (topic) {
-      const text = commandHelp(topic);
+      const text = topic === 'submit' && !rest.includes('--all') ? submitShortHelp() : commandHelp(topic);
       if (!text) return unknown(topic, rest.includes('--json'));
       return { stream: 'stdout', code: 0, text };
     }
@@ -335,7 +347,11 @@ export function resolveHelp(argv, { freeTextCommandHelp = false } = {}) {
   }
   const definition = find(command);
   if (!definition) return unknown(command, rest.includes('--json'));
-  if (wantsHelp(definition, rest, freeTextCommandHelp)) return { stream: 'stdout', code: 0, text: commandHelp(command) };
+  if (wantsHelp(definition, rest, freeTextCommandHelp)) {
+    const all = command === 'submit' && parsedCommandOptions(command, rest)?.unknown.includes('--all');
+    const text = command === 'submit' && !all ? submitShortHelp() : commandHelp(command);
+    return { stream: 'stdout', code: 0, text };
+  }
   return null;
 }
 

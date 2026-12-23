@@ -81,11 +81,10 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
-import { admissionAction, admissionConsumer, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { currentThread, returnThread } from '../src/requester-thread.mjs';
-import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
-import { pinRepositoryInputs, repositoryAlias } from '../src/requester-defaults.mjs';
+import { completeRequest, pinRepositoryInputs, repositoryAlias, repositoryInput } from '../src/requester-defaults.mjs';
 import { plainBranchName } from '../src/publication-binding.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
@@ -571,7 +570,7 @@ function explicitConsumer() {
 }
 const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:readerThread});
 // The names a read speaks as, sent with get and wait. The bridge records a receipt only when one of them is the job's consumer.
-const readerQuery=()=>{ const names=readerNames({explicit:explicitConsumer(),thread:readerThread}); return names.length?'&reader='+encodeURIComponent(names.join(',')):''; };
+const readerQuery=()=>{ const names=readerNames({explicit:explicitConsumer(),thread:readerThread}); return '&reader='+encodeURIComponent((names.length?names:['owner-digest']).join(',')); };
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
 // Producer receipts. A parsed receipt never changes, so it is read once; one still being written is retried next time.
@@ -1071,6 +1070,22 @@ async function main() {
         {preview,route:submitOptions.has('--eligible')||submitOptions.has('--policy')?'policy':submitOptions.has('--after')?'held':'ordinary'});
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!parsedArgs.has('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      // --brief with --repo: the fields of the agent's submit tool, filled in by the same code. --change asks for a code change.
+      const repoGiven=parsedArgs.has('--repo');
+      let excludeSensitive=false, filledIn=[];
+      if((repoGiven||parsedArgs.has('--change'))&&!briefGiven) throw jobFix('--repo and --change go with --brief: a job file names its repository in inputs', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
+      if(parsedArgs.has('--change')&&!repoGiven) throw jobFix('--change asks for a code change, so it needs a repository', `${cli} submit --brief "what to change" --repo OWNER/REPO --change`);
+      if(repoGiven) {
+        const repo=option('--repo'), revision=parsedArgs.has('--base')?option('--base'):undefined;
+        if(!repo||SUBMIT_OPTIONS.includes(repo)) throw jobFix('--repo needs OWNER/REPO', `${cli} submit --brief "what to do" --repo OWNER/REPO`);
+        if(parsedArgs.values('--base').length>1) throw jobFix('--base was given more than once','keep one --base, then run the same command again');
+        let completed;
+        try { completed=await completeRequest({repo,...(revision!==undefined?{base:revision}:{}),assignment:{...body,...(parsedArgs.has('--change')?{execution_scope:'implementation'}:{})}},{say:value=>`--base ${value}`}); }
+        catch(e) { if(!e.code||e.request_certainty==='not_sent') throw e; throw jobFix(`${e.message}; nothing was sent`, 'check the repository and branch name, or name a branch that is pushed with --base BRANCH'); }
+        const {assignment,...plain}=completed.args;
+        body=plain.repo===undefined?assignment:{...assignment,inputs:[repositoryInput(plain)]};
+        excludeSensitive=completed.excludeSensitive===true; filledIn=completed.filled;
+      }
       // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
       let repeated=false;
       if(briefGiven&&!preview) {
@@ -1083,7 +1098,7 @@ async function main() {
       body=applySubmitAttemptFlags(body,parsedOptions);
       // --base BRANCH: the branch a published patch targets, sent as the repository input's base_ref so the bridge freezes it with the
       // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
-      if(parsedArgs.has('--base')) {
+      if(parsedArgs.has('--base')&&!repoGiven) {
         const target=option('--base');
         // A second --base would silently lose to the first, so a corrected value must not be appended (R-220).
         if(parsedArgs.values('--base').length>1) throw jobFix('--base was given more than once, and a job has one target branch', `keep a single --base BRANCH, then run the same command again`);
@@ -1100,7 +1115,6 @@ async function main() {
       }
       // A repository named by a branch, tag or short name is pinned here, before anything is sent: the bridge takes only a
       // full commit (src/requester-defaults.mjs pinRepositoryInputs). A name that cannot be resolved fails here and sends nothing.
-      let excludeSensitive=false;
       if(Array.isArray(body.inputs)) {
         let pinned;
         try { pinned=await pinRepositoryInputs(body.inputs,{change:body.execution_scope==='implementation'}); }
@@ -1111,6 +1125,7 @@ async function main() {
         // A working-tree input of a job file: its review gets the whole repository, secret files left out.
         if(pinned.excludeSensitive) { excludeSensitive=true; if(body.scope_paths===undefined) body.scope_paths=['.']; }
       }
+      for(const line of filledIn) process.stderr.write(`dalan: ${line}\n`);
       const id=body.request_id, review=parsedArgs.has('--review'), background=parsedArgs.has('--background'), worker=option('--worker');
       if(parsedArgs.has('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
       if(parsedArgs.has('--eligible')&&parsedArgs.has('--policy'))throw new Error('use either --eligible or --policy');
@@ -1159,13 +1174,18 @@ async function main() {
       if(dryRun&&parsedArgs.has('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
       // The consumer is named before anything is sent or saved. A dry run only previews, so it needs none.
       readerThread=thread??(delivery?.startsWith('t3:')?delivery.slice(3):null);
-      const consumer=consumerNames()[0]??null;
+      let consumer=consumerNames()[0]??null;
       // No destination given: the result belongs to the calling session (the session its consumer names), recorded whether or not
       // wake is on. A retry keeps the route its receipt recorded. An explicit --deliver none is the caller's own opt-out.
       let bindingReason=null, keptReceipt=null, wakeIntent=null;
       try { keptReceipt=receipt(id); } catch {} // W2cont-R15: a dry-run retry previews the sealed disposition it would keep; reading writes nothing
+      // Nobody else is named, so you read the result yourself. A retry of an admitted job keeps the reader it was admitted
+      // with: naming one now would count as a changed request.
+      const named=consumer;
+      if(!consumer&&(dryRun||!(keptReceipt&&(await request('/admission?id='+encodeURIComponent(id)).catch(()=>null))?.exists===true))) consumer='owner-digest';
       if(delivery===null) {
-        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||parsedArgs.has('--wait'),
+        // Why nothing is bound is said from the name the caller had, not from the one filled in here.
+        const bound=defaultReturnBinding({consumer:named,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||parsedArgs.has('--wait'),
           w2Return:parsedArgs.has('--w2-retain-seconds')||parsedArgs.has('--w2-accept-shorter-seconds')});
         delivery=keptReceipt?.delivery??bound.route??'none';
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
@@ -1196,10 +1216,6 @@ async function main() {
       // Guided order (v3 line 750): a home with no bridge and no worker hears the setup step before any requester refusal below.
       // A responding bridge is authoritative even if the CLI has no local profile. A retry with a saved receipt skips this.
       if(!dryRun&&!fs.existsSync(receiptPath(id))&&!workerSetup().configured&&!(await socketListening(socket)))await request('/status');
-      // The bridge's own admission rule decides, so the two cannot disagree (v3 lines 59 and 62): before the W1 cutover release a
-      // contract-version-1 job with no consumer is sent without one and admitted as unnamed-legacy; from it, it is refused here.
-      if(!consumer&&!dryRun&&admissionConsumer(undefined,body.schema_version,!w1LegacyAdmissionClosed())===UNNAMED_LEGACY)
-        process.stderr.write(`warning: this job names no consumer, so nobody is expected to take its result; from Dalan ${W1_LEGACY_ADMISSION_CUTOVER_RELEASE} this submit will be refused. To fix it, ${CONSUMER_FIX}\n`);
       // What will be done with the result. Contract version 2 refuses a job that says nothing; the bridge checks it again.
       const action=admissionAction(option('--action'),[1,2].includes(body.schema_version)?body.schema_version:1);
       if(parsedArgs.has('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
@@ -1325,12 +1341,14 @@ async function main() {
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         throw error;
       }
-      for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
+      for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w?.message??w}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
       if(parsedArgs.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
+      const howItStarts=result?.how_it_starts;
+      if(parsedArgs.has('--wait')&&!json&&howItStarts) process.stderr.write(`dalan: ${howItStarts}\n`);
       if(parsedArgs.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { const headers={'x-owner-capability':receipt(id).token}; result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),headers); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
@@ -1344,6 +1362,8 @@ async function main() {
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
       else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`send your worker the job, then run: ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
+      // A retry, or a worker seen polling or subscribed, gets no line.
+      if(!json&&!activeW2&&result?.how_it_starts&&!waitOutput) endNote=`${result.how_it_starts}\n${endNote}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.
       // The receipt shows the target the job carries (M-509): the branch selected at submit, or that it has none.
@@ -1431,7 +1451,7 @@ async function main() {
       break;
     }
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
-    case 'delete': { const id=args[0]; if(!id) throw new Error('delete requires request id'); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); break; }
+    case 'delete': { const id=args[0]; if(!id) throw new Error('delete requires request id'); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); if(!json&&result?.deleted) console.error('Deleted the stored result and notices; result files may remain if cleanup is pending. The original job text remains in the database and may remain in backups or requester receipts. To remove the service data, run dalan service uninstall and inspect and remove the folder it names. The worker’s provider may keep its own copy.'); break; }
     case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
       if(supportMode) {

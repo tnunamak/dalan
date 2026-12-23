@@ -60,56 +60,20 @@ async function standIn(home) {
 }
 const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', ...more];
 
-// The CLI as installed at another release: the same files, with package.json naming that version. Symlinks are preserved so
-// the release is read from the copy (src/contract-versions.mjs reads ../package.json).
-function cliAtRelease(version) {
-  const dir = fresh(`release-${version}`);
-  if (!fs.existsSync(path.join(dir, 'package.json'))) {
-    for (const name of fs.readdirSync(repo)) if (name !== 'package.json' && name !== '.git') fs.symlinkSync(path.join(repo, name), path.join(dir, name));
-    const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
-    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ ...pkg, version }));
-  }
-  return (args, home, extra = {}) => new Promise(resolve => {
-    const child = spawn(process.execPath, ['--preserve-symlinks', '--preserve-symlinks-main', path.join(dir, 'bin/dalan.mjs'), ...args], { cwd: dir, env: scrub(home, extra) });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
-    child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
-  });
-}
-
-test('the CLI sends an older job with no consumer before the cutover release, with a warning, and refuses it from the cutover', async () => {
-  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.84');
-  const home = fresh('refuse'), b = await standIn(home);
+test('a send from a terminal with no name says that you read the result, and reads as you', async () => {
+  const home = fresh('unnamed'), b = await standIn(home);
   try {
-    const before = cliAtRelease('0.9.83');
-    for (const more of [[], ['--deliver', 'none']]) {
-      const out = await before(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
+    for (const more of [[], ['--deliver', 'none'], ['--dry-run']]) {
+      const out = await run(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
       assert.equal(out.code, 0, out.stderr);
-      assert.match(out.stderr, /names no consumer/);
-      assert.match(out.stderr, /from Dalan 0\.9\.84 this submit will be refused/);
-      assert.match(out.stderr, /--consumer owner-digest/);
+      assert.doesNotMatch(out.stderr, /names no consumer/);
+      assert.equal(b.seen.at(-1).sent.consumer, 'owner-digest');
     }
-    assert.equal(b.seen.length, 2);
-    for (const { sent } of b.seen) {
-      assert.equal(sent.assignment.schema_version, 1, 'sent on contract version 1, which the bridge admits as unnamed-legacy');
-      assert.equal('consumer' in sent, false, 'no consumer is sent; the bridge stores unnamed-legacy');
-    }
-    const at = cliAtRelease('0.9.84');
-    for (const more of [[], ['--deliver', 'none']]) {
-      const out = await at(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
-      assert.notEqual(out.code, 0, 'from the cutover a submit with no consumer must fail');
-      assert.match(out.stderr, /consumer_required/);
-      assert.match(out.stderr, /update the Dalan plugin/);
-      assert.match(out.stderr, /--consumer owner-digest/);
-      assert.match(out.stderr, /--consumer steward/);
-      assert.match(out.stderr, /agent session/);
-    }
-    assert.equal(b.seen.length, 2, 'nothing more was sent');
-    for (const cli of [before, at]) {
-      const dry = await cli(submitArgs('--dry-run'), fresh('real'), { DALAN_HOME: home });
-      assert.equal(dry.code, 0, 'a dry run stores nothing and needs no consumer');
-      assert.doesNotMatch(dry.stderr, /names no consumer/, 'a dry run gives no warning');
-    }
+    const file = path.join(fresh('unnamed-file'), 'job.json'), id = 'req_unnamed_read_1';
+    fs.writeFileSync(file, JSON.stringify(job(id)));
+    assert.equal((await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none'], fresh('real'), { DALAN_HOME: home })).code, 0);
+    await run(['wait', id, '--timeout', '1', '--json'], fresh('real'), { DALAN_HOME: home });
+    assert.ok(b.reads.some(read => /[?&]reader=owner-digest(&|$)/.test(read.url)), JSON.stringify(b.reads.map(read => read.url)));
   } finally { await b.close(); }
 });
 
@@ -156,7 +120,7 @@ test('every internal submit path names a consumer', () => {
   const read = file => fs.readFileSync(path.join(repo, file), 'utf8');
   const has = (file, pattern, why) => assert.match(read(file), pattern, `${file}: ${why}`);
   has('bin/dot-worker.mjs', /\.\.\.\(consumer\?\{consumer\}:\{\}\)/, 'the CLI submit body carries the consumer it derived');
-  has('bin/dot-worker.mjs', /if\(!consumer&&!dryRun&&admissionConsumer\(undefined,body\.schema_version,!w1LegacyAdmissionClosed\(\)\)===UNNAMED_LEGACY\)/, 'the CLI applies the bridge admission rule to a job with no consumer');
+  has('bin/dot-worker.mjs', /exists===true\)\)\) consumer='owner-digest';/, 'the CLI names you as the reader of a new job that names nobody');
   has('src/mcp-stdio.mjs', /consumer:workConsumer\(args,handle,delivery\)/, 'continuing work offers, follow-ups and corrections');
   has('src/mcp-stdio.mjs', /flags\.push\('--consumer'/, 'dalan_submit, dalan_forecast and dalan_correct pass an explicit consumer to the CLI');
   has('bin/dot-acp-agent.mjs', /body\.consumer=continuing\?`subagent:\$\{continuing\.id\}`:'owner-digest'/, 'the editor (ACP) agent');

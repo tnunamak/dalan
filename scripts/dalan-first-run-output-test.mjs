@@ -81,7 +81,7 @@ test('the status summary prints the select-home line only when DALAN_HOME is uns
 });
 
 test('submit help shows a synopsis that does not leave out the options it lists', () => {
-  assert.match(dalan(['submit', '--help'], fresh('help')).stdout, /^Usage: dalan submit \(--file PATH \| --stdin \| --brief TEXT\) \[options\]$/m);
+  assert.match(dalan(['submit', '--help', '--all'], fresh('help')).stdout, /^Usage: dalan submit \(--file PATH \| --stdin \| --brief TEXT\) \[options\]$/m);
 });
 
 test('help --all hides internal maintenance commands; help --internal lists them, and they still dispatch', () => {
