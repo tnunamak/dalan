@@ -2721,6 +2721,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const recovery=store.workerRecovery(requestId,grant.claim_id,subject,worker,connectionId);
         const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND claim_id=? ORDER BY started_at DESC LIMIT 1").get(requestId,grant.claim_id);
         const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:grant.claim_id});
+        const quiet=strictJob?[]:store.quietHeldJobs(subject,worker,connectionId,requestId);
         return {...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
           ...visibleAdmission(row,grant),holds_your_slot:true,uses_your_lane:true,...(recovery?{recovery}:{}),
           ...(!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),
@@ -2728,7 +2729,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touched),
           checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
           ...pinnedSourceReply(row,principal,connectionId,a),
-          guidance:store.guidanceFor(worker,row.assignment,a.claim_id?grant.claim_id:null)+checkpointHint(strictJob)+questionHint(strictJob)+(pendingCheck?
+          ...(quiet.length?{also_held:quiet}:{}),
+          guidance:store.guidanceFor(worker,row.assignment,a.claim_id?grant.claim_id:null)+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
+            ` You also hold ${quiet.length===1?'a job':`${quiet.length} jobs`} with no sign of work for 5 minutes: ${quiet.slice(0,8).join(', ')}. If nobody works on ${quiet.length===1?'it, go on with it':'them, go on with them'} first or call release.`:'')+(pendingCheck?
             ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
       });
       if(projected.holds_your_slot===true)return projected;

@@ -309,6 +309,7 @@ export function submitIntentDigest(identity,delivery,environmentId,review,priori
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
 export const ADAPTIVE_LANES_RETIRED='adaptive_lanes is retired: Dalan v3 adopts no per-worker inferred capacity as an authority (v3:41). Remove it from limits.json or set every worker to false; use worker_max_claims for a fixed cap.';
+const QUIET_HELD_MS=5*60_000;
 const defaultRedeliveryLimits={maxFencedClaimDropsPerJob:3,dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:DEFAULT_WORKER_SILENCE_MS,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerStartWindowMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const DEFAULT_MAX_FENCED_CLAIM_DROPS = defaultRedeliveryLimits.maxFencedClaimDropsPerJob;
 const RUN_DEADLINE_MARK=' (run deadline)';
@@ -4230,6 +4231,18 @@ export class Store {
     return this.startWindowMs(worker)!==null&&this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`)
       .all(subject,worker,excludeId,excludeId).some(c=>this.claimUnworked(c)&&!this.deadlineExpired(c)&&!this.silenceExpired(c)&&!this.workerRunCapEnded(c));
+  }
+  // Jobs this worker holds over the same connection that nobody has touched for QUIET_HELD_MS. A worker that lost sight of a job
+  // reads them when it opens another one. A job whose check still runs, or that waits for an answer, is not forgotten.
+  quietHeldJobs(subject,worker,connectionId,excludeId) {
+    const before=this.nowMs()-QUIET_HELD_MS;
+    return this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
+      WHERE c.subject=? AND c.worker=? AND c.connection_id IS ? AND c.request_id<>? AND c.state='active' AND a.status='claimed'
+      AND a.cancelled_at IS NULL ORDER BY c.claimed_at`).all(subject,worker,connectionId??null,excludeId)
+      .filter(c=>Math.max(...[c.claimed_at,c.last_claim_activity_at,c.last_progress_at,c.last_tool_at,c.last_successful_work_at].map(at=>Date.parse(at)||0))<before&&
+        !this.isProtocolJob(c.request_id)&&!(this.callsInFlight.get(c.claim_id)>0)&&!this.hasSupervisedCheck(c)&&!this.hasWorkingLentClaim(c)&&
+        !this.parkedClaim(c.request_id,c.claim_id)&&!(Date.parse(c.declared_expected_end_at)>this.nowMs())&&!this.leaseExpired(c))
+      .map(c=>c.request_id);
   }
   ordinaryUnstartedClaimRoom(subject,worker,excludeId=null) {
     if(this.holdsUnworkedClaim(subject,worker,excludeId))return 0;

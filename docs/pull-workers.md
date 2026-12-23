@@ -51,6 +51,8 @@ Bridge-selected batches and automatic handoffs do not mark an earlier job as ski
 
 When that ceiling is on, free lanes and claimable lanes can differ: the worker may have room for running jobs but have no allowance to take another job before starting one it already holds. The batch offer reports `unstarted_claim_limit` when that is the blocker. A job counts as started once its worker reports real progress on it, asks a question, saves a checkpoint or works in its workspace. Reading the queue, an empty note or the automatic note of a dispatcher does not count. An existing grant and its exact replay are still usable.
 
+When a worker opens a job with `get` and holds other jobs over the same connection that nobody touched for 5 minutes, the reply names them in `also_held`, and `guidance` says to go on with them or release them. A job with a running check or a stated end time is not named.
+
 Operators can set a per-worker ceiling in `limits.json` with `worker_max_claims`, for example `{"worker_max_claims":{"hosted_worker":3}}`. This is a hard live-grant limit across principals for that worker, not an additional slot budget. An offer may be lower because the worker declares fewer slots, other limits apply, or work is not ready. Unconfigured workers keep their existing capacity.
 
 For a worker whose runs are short, set the longest job it is given in `limits.json` with `worker_longest_stated_minutes`, for example `{"worker_longest_stated_minutes":{"hosted_worker":5}}` (1 to 1440). It applies when a job is sent, and only to jobs whose sender states a time with `--minutes`; see [Submit options](usage.md#submit-options). A worker without an entry has no longest time.
