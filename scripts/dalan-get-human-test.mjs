@@ -50,12 +50,12 @@ test('on a terminal, get prints a human view with the result and the next comman
     const lines = human.stdout.split('\n');
     assert.ok(lines.includes(`Job ${ID}: finished`), human.stdout);
     assert.ok(lines.includes('Worker: local'), human.stdout);
-    assert.ok(lines.includes('Summary: Answered the question.'), human.stdout);
-    assert.ok(lines.includes('The answer is 42.'), human.stdout);
+    assert.match(human.stdout, /^Summary:\n  \| Answered the question\.$/m);
+    assert.ok(lines.includes('  | The answer is 42.'), human.stdout);
     assert.ok(lines.includes(`Next: dalan decide ${ID} accepted`), human.stdout);
     assert.doesNotMatch(human.stdout, /"status"|"report"|[{}]/, 'a terminal shows no JSON');
     const asJson = await tty(['get', ID, '--json'], b.env);
-    assert.equal(JSON.parse(asJson.stdout.trim().split('\n').at(-1)).report.result, 'The answer is 42.');
+    assert.equal(JSON.parse(asJson.stdout.split('\n').find(line => line.startsWith('{'))).report.result, 'The answer is 42.'); // a terminal shows stderr too
     const pipedOut = await piped(['get', ID], b.env);
     assert.equal(pipedOut.code, 0, pipedOut.stderr);
     // The bridge's record byte for byte, plus the one field the CLI adds for a finished job: who checked its change.

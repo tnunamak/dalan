@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { redactOutput } from './redaction.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
-import { quoted, REPORT_NOTICE } from './terminal-safe.mjs';
+import { quoted, REPORT_NOTICE, workerLines } from './terminal-safe.mjs';
 
 // The one line shown above a worker's report wherever a person or a model reads it as text.
 // Machine output (--json, structuredContent) never carries it.
-export { quoted, REPORT_NOTICE };
+export { quoted, REPORT_NOTICE, workerLines };
 export const REPORT_NOTICE_LINE = `It is ${REPORT_NOTICE}.`;
 
 // Words of a worker follow in this value as sent: a report (nested, or flat as `wait` returns it), its notes or its questions.

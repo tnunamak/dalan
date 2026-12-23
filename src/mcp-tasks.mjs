@@ -8,6 +8,7 @@ import { ownerToken } from './owner-capability.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { readDefaultHome } from './default-home.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
+import { quoted } from './terminal-safe.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { liveClaimQuestions } from './live-claim-questions.mjs';
 
@@ -190,7 +191,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
           .map(question => [question.question_id, {
             method: 'elicitation/create',
             params: {
-              mode: 'form', message: safeDiagnostic(`Work ${requestId}, question ${question.question_id}: ${question.text}`, 4500),
+              mode: 'form', message: safeDiagnostic(`Work ${requestId}, question ${question.question_id}: ${quoted(question.text)}`, 4500),
               requestedSchema: { type: 'object', properties: { answer: { type: 'string', minLength: 1, maxLength: MAX_ANSWER_BYTES } }, required: ['answer'] },
             },
           }]));

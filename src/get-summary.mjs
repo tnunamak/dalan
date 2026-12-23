@@ -2,7 +2,7 @@ import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { formatUseStates } from './owner-use.mjs';
 import { verificationLines, verificationSummary } from './forge-verification.mjs';
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
-import { quoted, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
+import { quoted, REPORT_NOTICE_LINE, workerLines } from './owner-report-return.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -19,7 +19,7 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (job.runs?.length) {
     lines.push(`${job.runs.length} attempt${job.runs.length === 1 ? '' : 's'} so far:`);
     for (const [i, run] of job.runs.entries()) lines.push(`  ${i + 1}. ${run.worker}: ${run.words}`, ...(run.note ? [`     ${run.note}`] : []),
-      ...(run.partial ? [`     Its partial report (not the result of this job). ${REPORT_NOTICE_LINE}`, ...run.partial.split('\n').map(line => `       ${line}`)] : []));
+      ...(run.partial ? [`     Its partial report (not the result of this job). ${REPORT_NOTICE_LINE}`, workerLines(run.partial)] : []));
   } else if (job.attempts?.list?.length > 1) {
     lines.push(`Attempts (${job.attempts.list.length} of at most ${job.attempts.cap}):`);
     for (const a of job.attempts.list) lines.push(`  ${a.number}. ${a.worker}: ${a.stage}${a.expired ? ' (expired, not proved stopped)' : ''}${a.end_reason ? `, ended ${a.end_reason}${a.tool ? ` (${a.tool})` : ''}` : ''}`);
@@ -43,8 +43,8 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary || report?.result) lines.push(REPORT_NOTICE_LINE);
-  if (report?.summary) lines.push(`Summary: ${report.summary}`);
-  if (report?.result) lines.push('', report.result);
+  if (report?.summary) lines.push('Summary:', workerLines(report.summary));
+  if (report?.result) lines.push('', workerLines(report.result));
   if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
   const workerRuns = workerRunEvidenceLines(job);
   if (workerRuns.length) lines.push('', ...(platform === 'darwin' && job.worker_runs?.length ? ['The worker says it ran these commands:'] : []), ...workerRuns);

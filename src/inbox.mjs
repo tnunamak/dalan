@@ -53,7 +53,7 @@ function ownerItem(state,v) {
     const q=v.waiting_on_answer, waiting=v.waiting_on_answers??[q];
     return {group:'question',...base,status:'waiting_on_answer',question_id:q.question_id,
       // The wait notice leads; the first line of the question itself still follows it, as the inbox always showed it.
-      text:v.unanswered_blocker?`${q.message}: ${quoted(firstLine(v.unanswered_blocker.text))}`:q.message,updated_at:q.since,waiting_on_answer:q,waiting_on_answers:waiting,
+      text:v.unanswered_blocker?`${q.message}: ${quoted(firstLine(v.unanswered_blocker.text))}`:q.message,...(v.unanswered_blocker?{text_is:REPORT_NOTICE}:{}),updated_at:q.since,waiting_on_answer:q,waiting_on_answers:waiting,
       next:[`dalan questions ${state.request_id} --json`,...waiting.map(question=>question.human_only
         ? 'A human must take the required operator action.'
         : `dalan answer ${state.request_id} ${question.question_id} "..." --json`)]};
@@ -233,7 +233,7 @@ export function formatInbox(inbox) {
     const tests=i.completion?.tests, checks=tests?` [Dalan's checks: ${tests==='none'?'none ran':tests}]`:'';
     const partial=i.completion?.partial?` [the worker's summary calls this partial: ${i.completion.partial}]`:'';
     const moved=i.moved_notice?` [${i.moved_notice}]`:'';
-    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
+    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+delivered+superseded+held+verification+moved;
     const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
