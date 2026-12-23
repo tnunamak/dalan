@@ -96,6 +96,12 @@ try {
   assert.deepEqual(given,[5000,2600,200]);
   assert.match(unfinishedLook({error:Object.assign(new Error('x'),{code:'ETIMEDOUT'})}),/in time/);assert.equal(unfinishedLook({error:new Error('BLOCKED: no lockfile')}),null);
 
+  // A worker removed while the bridge is still running is not recommended by a stale roster.
+  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{brief:{connections:[{issuer,subject:'W1',client_id:'pull-test'}],repos:[]}}}),{mode:0o600});
+  const afterRemoval=job({worker:'brief',minutes:12}),removedRefusal=await a.admin('POST','/submit',afterRemoval);
+  assert.match(removedRefusal.error,/Nothing was queued\. Cut the job/);
+  assert.doesNotMatch(removedRefusal.error,/\(steady\)/);assert.equal(stored(afterRemoval.assignment.request_id),0);
+
   // One worker, and the job names none: also a job that is held for an earlier one.
   await a.killServer();
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{brief:{connections:[{issuer,subject:'W1',client_id:'pull-test'}],repos:[]}}}),{mode:0o600});

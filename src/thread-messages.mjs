@@ -166,16 +166,23 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   const stale=message=>message.created_ms<(setting('on')??0);
   const ids=messageId=>({commandId:`dalan:${messageId}`,messageId:`dalan-message:${messageId}`});
 
-  async function dispatch(send,message,view) {
+  // An unsent message may be discarded and rebuilt. A send with an uncertain outcome must retain its original ID and text.
+  const questionsClosed=messageId=>db.prepare("SELECT request_id,question_id FROM thread_message_items WHERE message_id=? AND question_id<>''")
+    .all(messageId).some(item=>!waits(item.request_id,item.question_id));
+  async function dispatch(send,message,view,first=false) {
     // The owner may have said no since the look, while T3 answered. Asked again directly before the message leaves.
-    const allowed=()=>store.inTransaction(()=>!stale(message)&&closedTo(now(),message.thread_id,view,asksIn(message.message_id))===null);
+    let changed=false;
+    const allowed=()=>store.inTransaction(()=>{
+      changed=first&&questionsClosed(message.message_id);
+      return !changed&&!stale(message)&&closedTo(now(),message.thread_id,view,asksIn(message.message_id))===null;
+    });
     try {
       const turn=await send({...ids(message.message_id),text:message.text,allowed});
       store.inTransaction(()=>learn(message.message_id,turn));
       log({kind:'thread_message',message_id:message.message_id,state:'delivered',turn});
       return 'delivered';
     } catch(error) {
-      if(error?.notSent===true) return 'not_sent';
+      if(error?.notSent===true) return changed?'items_changed':'not_sent';
       if(error?.refusedBefore===true) { // T3 will never take this message: its jobs are ready again, for a new one later
         later.set(message.thread_id,{at:now()+rules.spacingMs,wait:rules.recheckMs,reason:'refused',asks:asksIn(message.message_id)});
         forget(message.message_id);
@@ -204,8 +211,10 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
           for(const item of items) db.prepare('INSERT INTO thread_message_items VALUES(?,?,?)').run(item.request_id,item.question_id,message_id);
         });
         if(stored) later.delete(threadId); // a refusal by T3 sets it again
-        if(stored&&await dispatch(send,stored,view)==='not_sent') {
-          forget(stored.message_id); stored=null; reason=store.inTransaction(()=>closedTo(now(),threadId,view,first.asks))??'t3_unavailable';
+        const sent=stored?await dispatch(send,stored,view,true):null;
+        if(sent==='not_sent'||sent==='items_changed') {
+          forget(stored.message_id); stored=null;
+          reason=sent==='items_changed'?'items_changed':store.inTransaction(()=>closedTo(now(),threadId,view,first.asks))??'t3_unavailable';
         }
       });
     } catch { if(!stored) reason='t3_unavailable'; } // with a stored message only the end of the visit failed; its outcome is recorded

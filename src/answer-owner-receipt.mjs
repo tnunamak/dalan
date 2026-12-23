@@ -22,3 +22,16 @@ export function ownerQuestionReadback(listing,job,questionId) {
   const matches=listing.questions.filter(item=>item?.question_id===questionId);
   return matches.length===1?matches[0]:undefined;
 }
+
+const shellId=id=>/^[A-Za-z0-9._:-]+$/.test(id)?id:"'"+id.replaceAll("'","'\"'\"'")+"'";
+// Only a pending clarification gets a suggested command, never an owner-only decision.
+export function ownerQuestionCommands(listing,job) {
+  if(listing?.available===false||!Array.isArray(listing?.questions))return listing;
+  const now=Date.parse(listing.bridge_time);
+  return {...listing,questions:listing.questions.map(q=>{
+    if(typeof q?.question_id!=='string'||!q.question_id||q.question_id.startsWith('-')||q.answered_at||q.answer!=null||q.consumed_at||
+      q.disposition==='declined'||q.purpose&&q.purpose!=='clarification'||
+      q.park&&(q.park.state!=='parked'||q.park.respondent==='human_owner'||Date.parse(q.park.expires_at)<=now))return q;
+    return {...q,answer_command:`dalan answer ${shellId(job)} ${shellId(q.question_id)} "YOUR ANSWER"`};
+  })};
+}

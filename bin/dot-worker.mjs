@@ -2,7 +2,7 @@
 import {applySubmitAttemptFlags} from '../src/assignment-attempt-controls.mjs';
 import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
 import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
-import { ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
+import { ownerQuestionCommands, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} from '../src/submit-controls.mjs';
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
@@ -1540,7 +1540,7 @@ async function main() {
         } else result.verification_evidence=await jobVerification(job,headers);
       } catch(error) {if(forChecks)result.forge_follow={state:'not_run',reason:forgeObservationRouteMissing(error)?error.code:'forge_ci_unreadable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
     case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
-    case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
+    case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});result=ownerQuestionCommands(result,ids[0]);break; }
     case 'answer': {
       if(args.some((a,i)=>a.startsWith('-')&&!['--json','--stdin'].includes(a)&&!(i===0&&existingRequestId.test(a)))) throw new Error('answer accepts only --json and --stdin as options');
       const stdinCount=args.filter(a=>a==='--stdin').length;

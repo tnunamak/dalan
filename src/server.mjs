@@ -2234,7 +2234,7 @@ function refuseStatedMinutes(worker,minutes,payload) {
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
   const others=payload===null?[]:[...workers.workers.keys()].filter(name=>{
     if(name===worker||tooLongFor(longest,name,minutes)) return false;
-    try { if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
+    try { assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
   throw statedMinutesRefusal(longest,worker,minutes,others);
 }
 async function submitPolicy(body,req,dryRun,statedMinutes) {

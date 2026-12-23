@@ -100,6 +100,18 @@ test('a question is told also when the worker gave the job back, until it is ans
   const row=w.threads.get(A); row.state='held'; park(); await w.look(73*HOUR); row.state='idle'; await w.look(HOUR); assert.equal(w.texts(A).length,1,'no answer can be given any more');
 });
 
+test('a question closed before the first send is omitted and remaining items are told once',async t=>{
+  const w=world(t); w.part.on({questions:true}); w.at(1);
+  const ask=()=>{const id=w.submit(),claim=w.claim(id); w.store.askQuestion(id,claim,'q1','Which?',subject); return id;};
+  const closed=ask(), open=ask(), result=done(w); let oldId;
+  w.t3.beforeSend=message=>{ if(!oldId) { oldId=message.messageId; w.store.answerQuestion(closed,'q1','This one'); } };
+  await w.look(RULES.graceMs); assert.ok(oldId); assert.equal(w.texts(A).length,0); await w.look(); assert.equal(w.texts(A).length,1);
+  const message=w.threads.get(A).messages[0];
+  assert.notEqual(message.messageId,oldId); assert.ok(!message.text.includes(closed)); assert.ok(message.text.includes(open)); assert.ok(message.text.includes(result));
+  assert.equal(w.part.status().last_24h.started,1);
+  await w.look(HOUR); assert.equal(w.texts(A).length,1);
+});
+
 test('an answered question and a result that was read, decided or cancelled need no message',async t=>{
   const w=world(t); w.part.on({questions:true}); w.at(1);
   const asked=w.submit(), claim=w.claim(asked); w.store.askQuestion(asked,claim,'q1','Which?',subject); w.store.answerQuestion(asked,'q1','This one');
@@ -173,7 +185,7 @@ test("T3's answer is lost: the message is found or sent again with the same ID, 
   for(const arrived of [true,false]) {
     const w=world(t); w.part.on(); w.at(1); done(w);
     if(arrived) w.t3.loseAnswer=true; else w.t3.beforeSend=()=>{throw new Error('T3 WebSocket request failed');};
-    await w.look(RULES.graceMs); w.t3.loseAnswer=false; w.t3.beforeSend=null; assert.equal(w.texts(A).length,arrived?1:0);
+    await w.look(RULES.graceMs); Object.assign(w.t3,{loseAnswer:false,beforeSend:null}); assert.equal(w.texts(A).length,arrived?1:0);
     await w.look(RULES.lookAgainMs); assert.equal(w.texts(A).length,1); await w.look(HOUR); assert.equal(w.texts(A).length,1);
     assert.equal(w.store.db.prepare("SELECT count(*) n FROM thread_messages WHERE state='delivered'").get().n,1);
   }

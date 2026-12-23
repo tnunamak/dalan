@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {answerThroughJournal,journalPath} from '../src/answer-journal.mjs';
-import {answerReceiptProof} from '../src/answer-owner-receipt.mjs';
+import { ownerQuestionCommands,answerReceiptProof} from '../src/answer-owner-receipt.mjs';
 import {QUESTION_PARK_MAX_MS} from '../src/w2-question-park.mjs';
 
 test('W2b-05: second ordinary clarification is refused before storage or wake',t=>{
@@ -346,4 +346,27 @@ test('W2b-20: a stale human-only answer without operator authority is refused, n
   assert.throws(()=>store.answerQuestion(id,'Q','Synthetic late answer',{key:'k1'}),err=>err.code==='FORBIDDEN');
   assert.equal(rowsOf(store,id),before);
   assert.equal(store.answerQuestion(id,'Q','Synthetic late answer',{key:'k1'},null,'operator').disposition,'stale');
+});
+
+test('question commands are additive, quoted, and only for pending clarifications',()=>{
+  const questions=[
+    {question_id:'choice'},
+    {question_id:"it's a choice",purpose:'clarification'},
+    {question_id:'human',purpose:'human_decision'},
+    {question_id:'auth',purpose:'authentication'},
+    {question_id:'permission',purpose:'tool_permission'},
+    {question_id:'answered',answered_at:'2026-01-01T00:00:00Z'},
+    {question_id:'declined',disposition:'declined'},
+    {question_id:'expired',park:{state:'parked',respondent:'parent_agent',expires_at:'2026-01-01T00:00:00Z'}},
+    {question_id:'ready',park:{state:'input_ready',respondent:'parent_agent'}},
+    {question_id:'-option'},
+  ];
+  const listing={request_id:'fixture:job',bridge_time:'2026-01-02T00:00:00Z',questions};
+  const result=ownerQuestionCommands(listing,listing.request_id);
+  assert.equal(result.questions[0].answer_command,'dalan answer fixture:job choice "YOUR ANSWER"');
+  assert.equal(result.questions[1].answer_command,"dalan answer fixture:job 'it'\"'\"'s a choice' \"YOUR ANSWER\"");
+  for(const q of result.questions.slice(2))assert.equal(q.answer_command,undefined);
+  assert.deepEqual(result.questions.map(({answer_command,...q})=>q),questions);
+  assert.equal(questions[0].answer_command,undefined);
+  assert.equal(ownerQuestionCommands({available:false,questions},listing.request_id).questions,questions);
 });
