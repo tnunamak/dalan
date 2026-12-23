@@ -455,12 +455,13 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   errorContext.logFile = logFile;
   errorContext.shellLog = shellQuote(logFile);
   let server = null, exited = true, stopped = Promise.resolve();
-  let listening = false, addressInUse = false;
+  let listening = false, addressInUse = false, killed = false;
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600);
     try { fs.fchmodSync(log, 0o600); } finally { fs.closeSync(log); }
     listening = false;
     addressInUse = false;
+    killed = false;
     // Server output is sanitized line by line before it is persisted; a partial line is held until it completes.
     server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port), DALAN_TRIAL_WORKER: WORKER }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
     exited = false;
@@ -486,7 +487,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     if (exited) return;
     server.kill('SIGTERM');
     await Promise.race([stopped, sleep(5000)]);
-    if (!exited) { server.kill('SIGKILL'); await stopped; }
+    if (!exited) { killed = true; server.kill('SIGKILL'); await stopped; }
   };
   const waitForListening = async () => {
     for (let waited = 0; !listening; waited += 100) {
@@ -719,8 +720,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     if (cleanupOnExit && stoppedCleanly && !await cleanupTrial()) failure ??= new Error('the trial could not be fully cleaned up');
   }
   if (signInNotEnded) say(`Could not end your worker's sign-in (${safeDiagnostic(signInNotEnded, 300)}). The next start of this trial ends it.`);
+  if (killed) say("The trial's Dalan did not stop in time and was killed. Its sign-in is still recorded; nothing can use it now, and the next start of this trial ends it.");
   if (failure) throw failure;
-  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
+  say(`Stopped. Trial home kept at ${home}; delete it to start over.${killed ? '' : ' The demo grant and files are removed.'}${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
 }
 

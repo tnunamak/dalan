@@ -550,8 +550,11 @@ const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionSti
   return current?.builtin===true&&current.connection_id===connectionId;
 }});
 // Only `dalan try` sets this. A trial's bridge ends with the process that started it, and its worker's sign-in ends when the
-// bridge starts (a killed trial may have left one) and when it stops.
-const trialWorker=builtinMode?readEnv('DALAN_TRIAL_WORKER'):undefined;
+// bridge starts (a killed trial may have left one) and when it stops. A variable left in somebody's environment must not do
+// that to another bridge, so it counts only in a home that `dalan try` made.
+const askedTrialWorker=builtinMode?readEnv('DALAN_TRIAL_WORKER'):undefined;
+const trialWorker=askedTrialWorker&&fs.existsSync(path.join(home,'.dalan-trial'))?askedTrialWorker:undefined;
+if(askedTrialWorker&&!trialWorker) log({kind:'trial_setting_ignored',setting:'DALAN_TRIAL_WORKER',reason:'this home is not a trial home'});
 const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return; as.ops.revoke({worker:trialWorker}); console.log(done); };
 logShutdownSignals(log,{signals:trialWorker?['SIGTERM','SIGINT','SIGHUP']:undefined,beforeExit:()=>{
   stopRecoveryChecks();
@@ -767,7 +770,7 @@ if(builtinMode) {
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
-// A failure here ends the start, so a trial never opens a route with an old sign-in still good.
+// The old sign-in ends before a trial's Dalan listens (a saved route may already point here); a failure ends the start.
 if(trialWorker) endTrialSignIn('Trial sign-in of an earlier run ended.');
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
 const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.workers.keys()],publicUrl:as.publicUrl,log}):null;
@@ -3308,7 +3311,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       if(res.statusCode>=200&&res.statusCode<300&&!sealing()&&!clientGone.signal.aborted)
         firstWorkerMcp.record({principal,method:rpc.method,tool:rpc.params?.name,reply:terminal,httpFinished:true,session:transportSession});
     });
-    // The sign-in ended while the call waited: the same answer as any later call with it.
+    // The sign-in ended while the call waited: the same answer as any later call with it. In the streaming form the reply has
+    // begun by then, so the waiting call gets the tool error "connection inactive", with no job; the next call gets 401.
     if(principal.ended&&!res.headersSent) {
       await exchange.close();
       if(meterCall) store.finishResponseBytes(meterCall,0);

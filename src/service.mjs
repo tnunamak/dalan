@@ -222,7 +222,7 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
       `Environment=DALAN_ENABLE_WORKSPACE=${o.enableWorkspace ? '1' : '0'}`, `Environment=DALAN_ENABLE_T3_TOOLS=${o.enableT3 ? '1' : '0'}`,
       `Environment=DALAN_PORT=${o.port}`, `Environment=PATH=${[path.dirname(node), '/usr/local/bin', '/usr/bin', '/bin'].join(':')}`,
       ...(o.local ? ['Environment=DALAN_LOOPBACK=1'] : []),
-      `UnsetEnvironment=OPENAI_API_KEY ANTHROPIC_API_KEY ${o.local ? '' : 'DALAN_LOOPBACK '}DOT_BRIDGE_LOOPBACK DALAN_WORKERS_FILE DOT_BRIDGE_WORKERS_FILE`, 'Restart=on-failure', 'RestartSec=3', 'UMask=0077', '',
+      `UnsetEnvironment=OPENAI_API_KEY ANTHROPIC_API_KEY ${o.local ? '' : 'DALAN_LOOPBACK '}DOT_BRIDGE_LOOPBACK DALAN_WORKERS_FILE DOT_BRIDGE_WORKERS_FILE DALAN_TRIAL_WORKER DOT_BRIDGE_TRIAL_WORKER`, 'Restart=on-failure', 'RestartSec=3', 'UMask=0077', '',
       '[Install]', 'WantedBy=default.target', '',
     ].join('\n'),
   };

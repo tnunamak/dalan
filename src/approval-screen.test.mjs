@@ -8,9 +8,11 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { approvalAccess, approvalSummary, approvalWho, describeClient, pendingSummary, shownName } from './client-approval.mjs';
 import { connectCommand, dalanCommand, formatPending } from './connect-cli.mjs';
-import { describeAttempt } from './try.mjs';
+import { describeAttempt, runTry } from './try.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
 import { reservedPort } from './test-support/port.mjs';
 
@@ -337,6 +339,7 @@ const within = (promise, what) => Promise.race([promise, new Promise((_, reject)
 
 test('a trial bridge ends its sign-in when it stops and when it starts, and ends itself when its parent is gone', async t => {
   const bridge = await ownBridge(t);
+  fs.writeFileSync(path.join(bridge.home, '.dalan-trial'), '');
   // A stop, by any of the signals, ends the sign-in: also one approved from another terminal that no trial screen ever showed.
   for (const signal of ['SIGTERM', 'SIGHUP']) {
     await bridge.start(TRIAL);
@@ -391,4 +394,43 @@ test('a list_pending that waits gets nothing once the sign-in has ended', async 
   assert.match(answer.challenge, /^Bearer /);
   assert.doesNotMatch(answer.text, /req_after_revoke|SENT-AFTER-REVOKE/);
   assert.equal((await call('list_pending')).status, 401);
+});
+
+test('the trial setting does nothing in a home that `dalan try` did not make', async t => {
+  const bridge = await ownBridge(t);
+  await bridge.start();
+  const { call } = await bridge.signIn();
+  await bridge.stop();
+  const server = await bridge.start(TRIAL);
+  const lines = fs.readFileSync(path.join(bridge.home, '.local/state/dot-bridge/requests.jsonl'), 'utf8').split('\n');
+  assert.equal(lines.filter(line => line.includes('"trial_setting_ignored"')).length, 1, 'one line says why');
+  assert.equal((await call('list_pending')).status, 200, 'the start ended nothing');
+  await new Promise(resolve => server.stdin.end(resolve));
+  for (let asked = 0; asked < 5; asked++) assert.equal((await call('list_pending')).status, 200);
+  await bridge.stop();
+  await bridge.start();
+  assert.equal(bridge.live(), 1, 'the stop ended nothing');
+});
+
+test("a trial's Dalan that had to be killed is not reported as having ended its sign-in", { timeout: 30_000 }, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = path.join(home, '.config/dot-bridge');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  fs.writeFileSync(path.join(config, 'workers.json'), '{}');
+  const controller = new AbortController();
+  let output = '';
+  // A stand-in Dalan that says it listens and then ignores SIGTERM.
+  const spawnServer = () => {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    child.kill = signal => { if (signal === 'SIGKILL') { child.stdout.end(); child.stderr.end(); child.emit('exit', null, signal); child.emit('close', null, signal); } };
+    queueMicrotask(() => { child.stdout.write('MCP listening\n'); controller.abort(); });
+    return child;
+  };
+  await runTry({ argv: ['--home', home], env: { PATH: process.env.PATH }, input: new PassThrough(), signal: controller.signal, pickPort: async () => 9876, spawnServer,
+    out: { write: text => { output += text; } } });
+  assert.match(output, /was killed\. Its sign-in is still recorded; nothing can use it now, and the next start of this trial ends it\./);
+  assert.match(output, /Stopped\. Trial home kept at /);
+  assert.doesNotMatch(output, /removed|sign-in has ended/);
 });
