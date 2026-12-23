@@ -6,12 +6,14 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { writeAtomic } from './as-files.mjs';
 import { binaryAttribute, gitEnv, unreadableParts } from './git-env.mjs';
+import { artifactSecretRule } from './redaction.mjs';
 import { sensitivePolicyPaths, withheldRepoPath } from './submission-policy.mjs';
 import { whatIsLeft } from './worker-command.mjs';
 
 export const PATCH_BYTES = 262_144; // the most apply_patch takes at once
 export const PATCH_FILES = 200; // the most files apply_patch takes at once, and the most new files Dalan keeps of a job
 const NAMES_SHOWN = 5;
+export const NOT_HANDED_OUT = 'Dalan does not hand out this change, because it holds something that looks like a password or token.';
 // Beside the working folder `work`, what this program itself puts into a job's folder has a folder of its own, with these
 // names in it. Anything else in either place is the command's.
 const OWN = 'dalan';
@@ -135,6 +137,8 @@ export async function folderPatch(folder, start, env) {
   const added = await list(['diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', start.base, tree, '--']);
   if (added.length > PATCH_FILES) throw fault('patch_does_not_apply', `Dalan keeps at most ${PATCH_FILES} new files of one job, and the command made ${added.length}`);
   let bytes = await diff([]);
+  // The guard of Dalan's download, on the change as text: a binary part would hide what it holds from it.
+  const withheld = Boolean(artifactSecretRule(bytes));
   if (!isUtf8(bytes)) {
     const parts = unreadableParts(bytes, files);
     const unreadable = parts ? [...parts.keys()] : [];
@@ -153,7 +157,7 @@ export async function folderPatch(folder, start, env) {
     await raw(['apply', '--cached', '--whitespace=nowarn', file]);
   }
   if ((patch ? await text(['write-tree']) : await text(['rev-parse', `${start.base}^{tree}`])) !== tree) throw fault('patch_does_not_apply', 'the patch does not give the same files as the folder');
-  return { tree, files, patch };
+  return { tree, files, patch, withheld };
 }
 
 const few = names => names.length > NAMES_SHOWN ? `${names.slice(0, NAMES_SHOWN).join(', ')} and ${names.length - NAMES_SHOWN} more` : names.join(', ');
@@ -230,7 +234,7 @@ export function folderKeeper({ mine, env, report }) {
   // `have` is the tree of the files that Dalan has; `delivered` says that it has the result and that only ignored files
   // may stay behind. A job that its sender cancelled is the one exception.
   // `unconfirmed` says that the result was sent and no answer came, so what Dalan has is not known.
-  const settle = async (record, { have = null, delivered = false, cancelled = false, unconfirmed = false } = {}) => {
+  const settle = async (record, { have = null, delivered = false, cancelled = false, unconfirmed = false, withheld = false } = {}) => {
     const { folder } = record;
     if (!folder || !fs.existsSync(folder)) return;
     // Only a look: nothing is signalled here. A command that is not proved to have ended keeps its folder.
@@ -239,7 +243,7 @@ export function folderKeeper({ mine, env, report }) {
     if (cancelled || !record.start) { remove(folder); return; }
     const left = await inspect(record, have);
     if (!anything(left)) { remove(folder); return; }
-    if (left.kept.length || !delivered) { report(`The work is kept in ${folder}\n       ${unconfirmed ? 'Delivery not confirmed' : 'Not sent'}: ${some(left)}`); return; }
+    if (left.kept.length || !delivered) { report(withheld ? `${NOT_HANDED_OUT} The work is kept in ${folder}` : `The work is kept in ${folder}\n       ${unconfirmed ? 'Delivery not confirmed' : 'Not sent'}: ${some(left)}`); return; }
     // Only ignored files are left, of a job whose result Dalan has. One such folder stays, so they cannot fill the disk.
     let before;
     try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')).folder; } catch (error) { if (error.code !== 'ENOENT') throw error; }
