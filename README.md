@@ -129,13 +129,13 @@ Compare the code your agent's browser page shows with the code here:
 dalan connect pending
 ```
 
-Only if they match, copy the command that `pending` prints after `APPROVE` and run it. For a hosted agent it looks like this:
+Only if they match, approve it. For a hosted agent, run this with your code:
 
 ```sh
 dalan connect approve CODE --worker assistant
 ```
 
-For an agent on this computer it also names the address the code goes back to, so the short form is refused. Dalan then asks you to type a few characters it shows; that is your approval.
+For an agent on this computer, copy the command that `pending` prints after `APPROVE`: it also names the address the code goes back to, and the short form is refused. Each time, Dalan then asks you to type a few characters it shows; that is your approval.
 
 Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](docs/workers/README.md).
 

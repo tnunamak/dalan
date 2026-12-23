@@ -11,8 +11,8 @@ const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 
 // Whether the sender is done with a job, so that the same words again mean a new job. A finished result that nobody has read
-// is not done: its sender may never have learned the ID.
-export const senderIsDone = job => job?.status === 'cancelled' || (job?.status === 'finished' && job.use_states?.unread?.value !== true);
+// is not done: its sender may never have learned the ID. A deleted job is done; any other failure to read says nothing.
+export const senderIsDone = (job, error) => error?.code === 'deleted' || job?.status === 'cancelled' || (job?.status === 'finished' && job.use_states?.unread?.value !== true);
 
 // `content` is everything the sender chose; `freshId` is the ID made up for this send. `isDone(id)` answers senderIsDone for an
 // earlier send; false also when nobody can say. Returns the ID to send with, and whether it is an earlier one.
@@ -33,7 +33,12 @@ export async function submitIntent({ dir, session, content, freshId, isDone }) {
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       const earlier = fs.readFileSync(file, { encoding: 'utf8', flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
       if (!ID.test(earlier)) throw new Error('not a saved ID');
-      if (!await isDone(earlier)) return { id: earlier, repeated: true };
+      // A note in use stays: without the first one, the next send would start over and make a second job.
+      const done = `${file}-done`, now = new Date();
+      fs.utimesSync(file, now, now);
+      if (fs.existsSync(done)) fs.utimesSync(done, now, now);
+      else if (await isDone(earlier)) fs.writeFileSync(done, '', { mode: 0o600 }); // done stays done, so it is asked once
+      else return { id: earlier, repeated: true };
       after = earlier;
     }
   } catch { return fresh; } // The note could not be kept or read. Sending the job matters more than recognising a repeat.
@@ -47,4 +52,4 @@ function forgetOld(dir) {
   }
 }
 
-export const alreadySentNote = id => `You sent this job before: it is ${id}, and no second one was made. To send it once more on purpose, change its text or give it a request_id of its own.`;
+export const alreadySentNote = (id, { typed = false } = {}) => `You sent this job before: it is ${id}, and no second one was made. To send it once more on purpose, change its text${typed ? '' : ' or give it a request_id of its own'}.`;

@@ -295,7 +295,6 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
     const transportFailure=error=>{
       if(supportRead) return supportUnavailable();
       const beforeConnect=error.syscall==='connect'&&['ENOENT','ECONNREFUSED','EACCES','EPERM'].includes(error.code);
-      const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect});
       let stopped=beforeConnect&&['ENOENT','ECONNREFUSED'].includes(error.code);
       if(beforeConnect&&!stopped) {
         // Some restricted hosts deny connect before checking filesystem
@@ -303,8 +302,9 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         try { fs.lstatSync(socket); }
         catch(e) { if(e.code==='ENOENT'){stopped=true;error.code='ENOENT';} }
       }
+      const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect,stopped});
       const diagnosed=stopped?bridgeNotRunning(error):error;
-      reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?diagnosed.message:detail.error,
+      reject(Object.assign(diagnosed,{...detail,kind:'transport',message:stopped?`${diagnosed.message}\n${detail.error}`:detail.error,
         fix:stopped?diagnosed.fix:detail.fix,local_code:diagnosed.local_code??detail.code}));
     };
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
@@ -1057,15 +1057,6 @@ async function main() {
       if(!body||typeof body!=='object'||Array.isArray(body)) throw jobFix(`${source} is not a job: it must be a JSON object`, `a valid example: ${JOB_EXAMPLE_URL}`);
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       const preview=submitOptions.has('--dry-run');
-      // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
-      let repeated=false;
-      if(briefGiven&&!preview) {
-        const {request_id:freshId,...job}=body;
-        const intent=await submitIntent({dir:path.join(root,'submit-intents'),session:producerId(),freshId,
-          content:{options:[...new Set(submitOptions.controls)].filter(name=>!['--json','--wait'].includes(name)).sort().map(name=>[name,submitOptions.values(name)]),job},
-          isDone:async earlier=>{ try { return senderIsDone(await submitBridgeRequest('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})); } catch { return false; } }});
-        body.request_id=intent.id;repeated=intent.repeated;
-      }
       // How long the sender judges the job to be: used once, to choose a worker. A repeated option is two answers to one question.
       if(submitOptions.values('--minutes').length>1) throw jobFix('--minutes was given more than once','keep one --minutes N, then run the same command again');
       const minutes=submitOptions.has('--minutes')?Number(submitOptions.value('--minutes')??NaN):undefined;
@@ -1079,6 +1070,15 @@ async function main() {
         {preview,route:submitOptions.has('--eligible')||submitOptions.has('--policy')?'policy':submitOptions.has('--after')?'held':'ordinary'});
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!parsedArgs.has('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      // --brief makes up the ID. When the reply to an equal earlier send of this session was lost, that send's ID is used again.
+      let repeated=false;
+      if(briefGiven&&!preview) {
+        const {request_id:freshId,...job}=body;
+        const intent=await submitIntent({dir:path.join(root,'submit-intents'),session:producerId(),freshId,
+          content:{options:[...new Set(submitOptions.controls)].filter(name=>!['--json','--wait','--timeout','--consumer-waits'].includes(name)).sort().map(name=>[name,submitOptions.values(name)]),job},
+          isDone:async earlier=>{ try { return senderIsDone(await submitBridgeRequest('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})); } catch(error) { return senderIsDone(null,error); } }});
+        body.request_id=intent.id;repeated=intent.repeated;
+      }
       body=applySubmitAttemptFlags(body,parsedOptions);
       // --base BRANCH: the branch a published patch targets, sent as the repository input's base_ref so the bridge freezes it with the
       // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
@@ -1322,7 +1322,7 @@ async function main() {
         throw error;
       }
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
-      if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id)}; else console.error(`dalan: ${alreadySentNote(id)}`); }
+      if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).

@@ -17,7 +17,7 @@ import { parseWorkers, addWorker, validWorkerName } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
-import { cliCommand } from './cli-name.mjs';
+import { cliCommand, typedCommand } from './cli-name.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
@@ -1170,7 +1170,7 @@ export async function serviceMain(argv, seams = {}) {
   const o = parseOptions(args, seams.env ?? process.env);
   if (o.help) return serviceMain(['help'], seams);
   // The command to repeat, when the install has to stop for something the owner can fix.
-  o.again = [cliCommand(process.argv[1], seams.env ?? process.env), 'service install', ...args.map(arg => /^[A-Za-z0-9_./:=@-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`)].join(' ');
+  o.again = typedCommand(`${cliCommand(process.argv[1], seams.env ?? process.env)} service install`, args);
   const out0 = seams.out ?? console.log;
   // v3 W6.1: same-UID standalone mode needs an explicit operator-trusted opt-in. The caveat comes before anything is written.
   if (!o.writeUnitsOnly || o.sameUidAccepted) {

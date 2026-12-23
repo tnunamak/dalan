@@ -43,7 +43,7 @@ test('owner apply rejects a mismatched structured digest before any apply step',
   // CLI source witness: the production caller reaches this pure gate before
   // checkout work, patch downloads, or a write reservation.
   const source=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8').split("case 'apply':")[1].split(/\n    case '/)[0];
-  const gate=source.indexOf('assertPatchEvidenceBinding(got.report)');
+  const gate=source.indexOf('assertPatchToApply(got.report,id)');
   assert.ok(gate>=0);
   for(const op of ['indexArtifacts(', 'applyLocalAttachmentResult(', 'fs.mkdtempSync(', 'phase(\'reserve\')', 'await download('])
     assert.ok(source.indexOf(op)>gate,op);

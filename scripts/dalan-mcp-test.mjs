@@ -1187,11 +1187,14 @@ try {
   await as(mineSession, 'dalan_submit', { ...lost, assignment: { request_id: `req_${randomUUID()}` } });
   assert.equal(rowsOf(lost.brief).length, 4);
   // `dalan submit --brief` makes up the ID too, and finds the earlier job the same way.
-  const typed = (session, brief) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'submit', '--brief', brief, '--worker', WORKER, '--execution', 'none', '--json'],
+  const typed = (session, brief, ...more) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'submit', '--brief', brief, '--worker', WORKER, '--execution', 'none', '--json', ...more],
     { env: { ...env, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, timeout: 30_000 }, (error, stdout, stderr) => error ? reject(new Error(stderr)) : resolve(JSON.parse(stdout))));
   const typedFirst = await typed(mineSession, 'Typed fixture'), typedAgain = await typed(mineSession, 'Typed fixture');
   assert.equal(typedAgain.request_id, typedFirst.request_id);
-  assert.match(typedAgain.already_sent, /no second one was made/);
+  assert.match(typedAgain.already_sent, /no second one was made.*change its text\.$/, 'a typed job has no request_id to give');
+  // How long the sender waits says nothing about the job.
+  for (const wait of ['1', '2']) await typed(mineSession, 'Typed fixture', '--wait', '--timeout', wait).catch(() => {});
+  assert.equal(rowsOf('Typed fixture').length, 1);
   // A terminal that names no session keeps its old behavior: nothing says that the two sends belong together.
   assert.notEqual((await typed(null, 'Typed fixture')).request_id, (await typed(null, 'Typed fixture')).request_id);
   assert.equal(rowsOf('Typed fixture').length, 3);
@@ -1215,6 +1218,21 @@ try {
   assert.equal(textOf(await call('dalan_result', { request_id: againId })).status, 'finished');
   assert.notEqual(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, againId);
   assert.equal(rowsOf(lost.brief).length, 6);
+  // The notes of earlier sends stay as long as a later send uses them: 29 days on, the open job is still found, and again after that.
+  const notes = path.join(home, '.local/share/dalan/submit-intents'), age = days => { const at = new Date(Date.now() - days * 86_400_000); for (const name of fs.readdirSync(notes)) fs.utimesSync(path.join(notes, name), at, at); };
+  const openId = textOf(await as(mineSession, 'dalan_submit', lost)).request_id;
+  age(29);
+  assert.equal(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, openId);
+  assert.ok(fs.readdirSync(notes).filter(name => Date.now() - fs.statSync(path.join(notes, name)).mtimeMs < 60_000).length >= 3, 'every note on the way was used');
+  assert.equal(rowsOf(lost.brief).length, 6);
+  // A deleted job is over: the same words are a new job, by tool and by command.
+  for (const send of [() => as(mineSession, 'dalan_submit', { ...lost, brief: 'Deleted fixture' }).then(textOf), () => typed(mineSession, 'Deleted typed fixture')]) {
+    const gone = (await send()).request_id, { claim_id: goneClaim } = await claimAsNext(gone);
+    await workerCall('finish', { request_id: gone, claim_id: goneClaim, outcome: 'completed', summary: 'gone', result: 'gone' });
+    await new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'delete', gone, '--json'], { env, cwd: repo }, (error, _out, stderr) => error ? reject(new Error(stderr)) : resolve()));
+    const next = await send();
+    assert.ok(next.request_id && next.request_id !== gone, JSON.stringify(next));
+  }
 
   // The arguments a coding agent really sent on its first try: sentences where the names of the owner's checks belong.
   // The refusal must name that field and the repair, so that the agent's second try works.
@@ -1240,6 +1258,11 @@ try {
   assert.equal(nobody.structuredContent.error, 'Dalan is not running on this computer, so nothing was sent.');
   assert.equal(nobody.structuredContent.request_certainty, 'not_sent');
   assert.match(nobody.structuredContent.requester_advice[0].fix, /dalan service status/);
+  for (const [tool, args] of [['dalan_submit', { brief: 'Nobody there' }], ['dalan_status', {}]]) {
+    const value = textOf(await as(mineSession, tool, args, fs.mkdtempSync(path.join(tempRoot, 'nobody-'))));
+    assert.match(value.error, /\nDalan is not running on this computer, so nothing was sent\.$/, tool);
+    assert.equal(value.requester_advice[0].code, 'dalan_not_running', tool);
+  }
 
   // Bad arguments and unknown ids are tool errors, not crashes or transport errors.
   const noId = await call('dalan_wait', {});

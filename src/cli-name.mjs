@@ -7,6 +7,9 @@ import path from 'node:path';
 const defaultBin = path.resolve(import.meta.dirname, '..', 'bin/dalan.mjs');
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
+// A command with its arguments, as the user can paste it.
+export const typedCommand = (command, args) => [command, ...args.map(arg => /^[A-Za-z0-9_./:=@-]+$/.test(arg) ? arg : shellQuote(arg))].join(' ');
+
 export function cliCommand(argv1, env = process.env) {
   const real = p => { try { return fs.realpathSync(p); } catch { return null; } };
   const self = real(path.resolve(argv1 ?? defaultBin));

@@ -618,7 +618,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
     const { request_id: freshId, ...content } = assignment;
     const intent = await submitIntent({ dir: path.join(defaultPath(serviceHomeFor(), '.local/share/dot-bridge'), 'submit-intents'),
       session: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || PROCESS_SESSION, content: { flags, job: content }, freshId,
-      isDone: async id => senderIsDone((await readJob(id, { peek: true })).value) });
+      isDone: async id => { const read = await readJob(id, { peek: true }); return read.isError ? senderIsDone(null, read.value) : senderIsDone(read.value); } });
     assignment.request_id = intent.id;
     repeated = intent.repeated;
     if (repeated) filled = filled.filter(line => !line.startsWith('request_id:'));
