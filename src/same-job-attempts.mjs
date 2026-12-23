@@ -9,7 +9,7 @@
 import {createHash} from 'node:crypto';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction} from './same-job-attempt-core.mjs';
-import {canSee} from './workers.mjs';
+import {canSee,choosableWorkers} from './workers.mjs';
 import {repoConfirmed} from './scope-confirmation.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
 import {readOnlyWorkerMode} from './worker-mode.mjs';
@@ -138,7 +138,7 @@ export function openAtAdmission(store,id,{named=true,minutes}={}) {
   const policy=payload.attempts??{}, worker=a.target_worker;
   if(!['read-only','implementation'].includes(payload.execution_scope)||typeof policy.pin==='string'&&policy.pin!==worker) return;
   const pinned=named||policy.pin!==undefined?worker:undefined;
-  const others=pinned?[]:[...store.workers.workers.keys()].filter(name=>name!==worker&&allowedNow(store,name,payload,claimContext(a)));
+  const others=pinned?[]:choosableWorkers(store.workers,payload.execution_scope).filter(name=>name!==worker&&allowedNow(store,name,payload,claimContext(a)));
   if(!others.length&&minutes===undefined) return;
   // valid_until bounds queue pickup, not the run, so the ledger carries no deadline of its own.
   const ledger=openAttemptLedger({enabled:true,job:id,revision:1,deadline:Number.MAX_SAFE_INTEGER,cap:attemptCap(store),
@@ -264,6 +264,7 @@ const heard=(store,worker)=>store.activeSubscriptions().some(sub=>sub.worker===w
 
 // Whether `to` may take this job from `from`: allowed now, reachable, with no narrower way to work on it and no wider grant.
 function mayReceive(store,a,payload,from,to) {
+  if(!choosableWorkers(store.workers,payload.execution_scope).includes(to)) return false;
   if(!allowedNow(store,to,payload,claimContext(a))||store.holdingBreak(to)||!heard(store,to)) return false;
   try {
     if(usesRepo(payload)&&!store.workers.legacy) {
