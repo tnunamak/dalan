@@ -3,7 +3,7 @@
 import { until, childOutput } from './until.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -154,3 +154,39 @@ export function submitJob(world, worker, brief = 'Say a colour.') {
 }
 
 export const job = (world, id) => JSON.parse(world.must('get', id, '--json'));
+
+// An ordinary hosted worker, paired as the owner does it (window, sign-up, code, `connect approve`): its access token.
+export async function pairHostedWorker(world, worker) {
+  world.must('connect', 'start', '--worker', worker, '--json');
+  const oauth = `${world.origin}/${world.secret()}/oauth`, redirect = 'http://127.0.0.1:9/callback', resource = `${world.origin}/${world.secret()}/mcp`;
+  const jar = new Map();
+  const hit = async (url, options = {}) => {
+    const response = await fetch(url, { redirect: 'manual', ...options, headers: { connection: 'close', ...options.headers, ...(jar.size ? { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; ') } : {}) } });
+    for (const line of response.headers.getSetCookie()) { const [one] = line.split(';'), at = one.indexOf('='); if (one.length > at + 1) jar.set(one.slice(0, at), one.slice(at + 1)); else jar.delete(one.slice(0, at)); }
+    return response;
+  };
+  const registered = await hit(`${oauth}/reg`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: [redirect], application_type: 'native', token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] }) });
+  assert.equal(registered.status, 201);
+  const { client_id } = await registered.json();
+  const verifier = randomBytes(32).toString('base64url');
+  const query = new URLSearchParams({ client_id, response_type: 'code', redirect_uri: redirect, scope: 'dalan.read dalan.work', state: 'x', resource, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' });
+  const interaction = (await hit(`${oauth}/auth?${query}`)).headers.get('location');
+  const page = await (await hit(world.origin + interaction)).text();
+  const code = page.match(/class="code">([A-Z0-9-]+)</)?.[1];
+  assert.ok(code, page.slice(0, 500));
+  world.must('connect', 'approve', code, '--worker', worker, '--confirm-redirect', redirect, '--json');
+  const done = (await hit(world.origin + interaction)).headers.get('location');
+  const back = (await hit(new URL(done, world.origin).href)).headers.get('location');
+  const answer = await tokenRequest(world, `/${world.secret()}/oauth/token`, { grant_type: 'authorization_code', client_id, code: new URL(back).searchParams.get('code'), redirect_uri: redirect, code_verifier: verifier, resource });
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  return answer.body.access_token;
+}
+
+// The result of one request on the work path, as the text of its JSON.
+export async function workResult(world, token, method, params) {
+  const { status, text } = await rpc(world, `/${world.secret()}/mcp`, token, method, params);
+  assert.equal(status, 200, text);
+  const body = JSON.parse(text.startsWith('{') ? text : /^data: (.*)$/m.exec(text)[1]);
+  return JSON.stringify(body.result);
+}
