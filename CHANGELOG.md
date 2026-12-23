@@ -2,7 +2,7 @@
 
 ## 0.9.112
 
-An agent that Dalan starts now works in the job's own folder in every case, and `dalan try` starts again after a restart of the computer.
+An agent that Dalan starts now works in the job's own folder, also OpenCode 1, and `dalan try` starts again after a restart of the computer.
 
 ### Before you update
 
