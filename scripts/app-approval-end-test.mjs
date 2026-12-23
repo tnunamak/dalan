@@ -94,7 +94,7 @@ describe('the app ends an approval', () => {
     await refused(world, { one, approval });
   });
 
-  test('the click and the end arriving together: in either order nobody is left in', async () => {
+  test('the click and the end arriving together, the end first: nobody is left in', async () => {
     const one = lender('lender-a6');
     const [end, approval] = await together(app, endMessage('x1', one), approveMessage('x2', one));
     assert.equal(end.ok, true);
