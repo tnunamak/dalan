@@ -95,7 +95,7 @@ try {
   const decide=await cli(['decide','req_old_aaaaaaa1','accepted','--json']);
   assert.equal(decide.code,1); assert.match(JSON.stringify(decide.value),/stale_revision: req_old_aaaaaaa1 was revised by req_new_bbbbbbb1/);
   const accept=await cli(['accept','req_old_aaaaaaa1','--json']); assert.equal(accept.code,1); assert.match(JSON.stringify(accept.value),/stale_revision/);
-  const direct=await admin('/decide',{id:'req_old_aaaaaaa1',decision:'applied',via:'apply'},{'x-owner-capability':JSON.parse(fs.readFileSync(join(root,'receipts',fs.readdirSync(join(root,'receipts')).find(f=>JSON.parse(fs.readFileSync(join(root,'receipts',f),'utf8')).request_id==='req_old_aaaaaaa1')),'utf8')).token});
+  const direct=await admin('/decide',{id:'req_old_aaaaaaa1',decision:'applied',via:'apply'},{'x-owner-capability':JSON.parse(fs.readFileSync(join(root,'receipts',fs.readdirSync(join(root,'receipts')).filter(name=>name.endsWith('.json')).find(f=>JSON.parse(fs.readFileSync(join(root,'receipts',f),'utf8')).request_id==='req_old_aaaaaaa1')),'utf8')).token});
   assert.equal(direct.status,400); assert.equal(direct.value.stale.revised_by,'req_new_bbbbbbb1'); assert.equal(direct.value.stale.request_id,'req_old_aaaaaaa1');
   assert.deepEqual(read('SELECT decision,actor,via,note FROM decisions WHERE request_id=?','req_old_aaaaaaa1'),[{decision:'stale',actor:'system',via:'revises',note:'revised by req_new_bbbbbbb1'}],'stale is recorded once');
   assert.deepEqual(read("SELECT type FROM lifecycle_events WHERE request_id=? AND type='accepted'",'req_old_aaaaaaa1'),[]);
@@ -123,7 +123,7 @@ try {
   pass('(b) the finish commits first: the finished job is byte-identical after the correction, the successor is queued new work, accept is refused');
 
   // ---- two-phase apply through the real server: the fence is at the reservation
-  const capability=id=>{ const dir=join(root,'receipts'); return {'x-owner-capability':JSON.parse(fs.readFileSync(join(dir,fs.readdirSync(dir).find(f=>JSON.parse(fs.readFileSync(join(dir,f),'utf8')).request_id===id)),'utf8')).token}; };
+  const capability=id=>{ const dir=join(root,'receipts'); return {'x-owner-capability':JSON.parse(fs.readFileSync(join(dir,fs.readdirSync(dir).filter(name=>name.endsWith('.json')).find(f=>JSON.parse(fs.readFileSync(join(dir,f),'utf8')).request_id===id)),'utf8')).token}; };
   const phase=(id,name,extra={})=>admin('/decide',{id,decision:'applied',phase:name,via:'apply',...extra},capability(id));
   assert.equal((await submit('req_old_fffffff1',['--revision','r1'])).code,0);
   await whileStopped(s=>{const g=claimAlone(s,'req_old_fffffff1','W1','local-principal',100);s.finish('req_old_fffffff1',g.claim_id,'completed','f summary','f result');});
