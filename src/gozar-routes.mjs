@@ -210,6 +210,7 @@ export const isPublished = view => view?.state === 'usable' && typeof view.publi
 
 // The one state a second route may follow: this route is alive at this address, nothing about its consent changed, nothing
 // of it waits for cleanup, and Gozar has simply not confirmed it. Every field must say so; anything else, known or not, is not it.
+// Gozar leaves `consentChange` out of a view when nothing changed, so missing is its normal form for unchanged.
 export const onlyUnconfirmed = (view, handle, origin) => Boolean(view) && sameRouteHandle(view.handle, handle) && view.origin === origin &&
   view.state === 'unverified' && view.routeState === 'detected' && view.published === null && view.verification?.status === 'unverified' &&
   !view.consentChange && view.cleanup?.state === 'none';
@@ -226,18 +227,18 @@ function routeEnding(route, type, origin) {
   return null;
 }
 
-export async function waitForPublication({ gozar, home, handle, origin, signal, timeoutMs, onRoute = () => {} }) {
-  const deadline = AbortSignal.timeout(timeoutMs);
+export async function waitForPublication({ gozar, home, handle, origin, signal, deadline, onRoute = () => {} }) {
   const watchSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  let latest;
+  let latest, ended = false;
   for await (const { route, type } of gozar.watchRoutes({ home, handle, signal: watchSignal })) {
     latest = route;
     onRoute(route);
-    if (routeEnding(route, type, origin) || route.state === 'uncertain' || route.consentChange) break;
+    if (routeEnding(route, type, origin) || route.state === 'uncertain' || route.consentChange) { ended = true; break; }
     if (isPublished(route) && route.published === origin) return route;
   }
   signal?.throwIfAborted();
-  throw routeFailure(latest, 'Gozar could not prove that the route reaches this bridge.');
+  // `late`: nothing but the deadline ended the wait.
+  throw Object.assign(routeFailure(latest, 'Gozar could not prove that the route reaches this bridge.'), { late: !ended && deadline.aborted });
 }
 
 // Only a durable host write before the dispatch fence proves the SDK was never called.

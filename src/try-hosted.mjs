@@ -155,6 +155,10 @@ export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable
 // of it was handed out, and the end of the trial stays where the first one set it.
 export const RETRY_NOTICE = 'The public relay or the network did not confirm the link, so Dalan closed it and is trying once more with a new link.';
 export const NOT_CONFIRMED_TWICE = 'The public relay or the network did not confirm the link on two tries, so no link was handed out.';
+// Less of the trial left than this, and no second route is opened. The link takes under a minute, then the person adds it
+// to their client and signs in, and one sign-in attempt stays open this long.
+const SECOND_TRY_MIN_MS = PAIRING_MINUTES * 60_000;
+export const TOO_LITTLE_TIME = `The public relay or the network did not confirm the link, and less than ${PAIRING_MINUTES} minutes of this trial are left, too little for another try, so no link was handed out.`;
 
 // What a yes was given to: everything Gozar binds it to, except the one-time token and the session's lifetime, which is
 // only ever shorter on a second try. Gozar's digest covers the lifetime, so where it shows what the digest is made of,
@@ -329,7 +333,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     if (server) fs.appendFileSync(logFile, line);
   } });
   // `unconfirmed`: the one state a second route may follow. `refused`: the second route failed Gozar's check outright.
-  let unconfirmed = false, refused = false, temporary = false, stoppedByOwner = false;
+  let unconfirmed = false, refused = false, temporary = false, stoppedByOwner = false, outOfTime = false;
   let releaseHome;
   try { releaseHome = acquireHomeLock(home); } catch (error) { lines.close(); throw error; }
   const emptyIdentity = made.every(dir => !fs.existsSync(dir));
@@ -385,7 +389,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     };
     // A second try does not ask again for exactly what was already approved.
     let asked = null;
-    const consent = async candidate => {
+    const agreed = async candidate => {
       const terms = approvedTerms(asked, candidate);
       if (attempt.approved === terms) { say('Using the route and terms you approved above.'); return true; }
       say(describeCandidate(candidate).join('\n'));
@@ -393,6 +397,12 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       const yes = /^y(es)?$/i.test(String(await askRoute('Use this route? [y/N]') ?? '').trim());
       if (yes) attempt.approved = terms;
       return yes;
+    };
+    // The route is opened right after the yes. Setup and the question take time, so a second try looks at the clock here.
+    const consent = async candidate => {
+      if (!await agreed(candidate)) return false;
+      outOfTime = attempt.number === 2 && attempt.endsAt - clock.now() < SECOND_TRY_MIN_MS;
+      return !outOfTime;
     };
     const setup = candidate => runRouteSetup({ gozar, candidate, home: routeHome, env, say, ask: askRoute,
       ...(terminal.terminal && {
@@ -461,10 +471,31 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     const shownResource = `${origin}/<secret>/mcp`;
     const urlFile = path.join(home, 'resource-url');
     checks.watch(origin);
-    try { await waitForPublication({ gozar, home: routeHome, handle: route.handle, origin, signal, timeoutMs: deps.readyMs ?? PUBLIC_READY_MS, onRoute: checks.route }); }
+    // At either deadline Gozar is asked once more, now. It must still say the same of the route, and the address must
+    // still answer as this bridge; `seen` is the identity it answered with before, when there was a before.
+    const judgeDeadline = async seen => {
+      try {
+        const limit = AbortSignal.any([AbortSignal.timeout(15_000), ...(signal ? [signal] : [])]);
+        const view = await Promise.race([gozar.routeStatus({ home: routeHome, handle: route.handle }),
+          new Promise((_, reject) => limit.addEventListener('abort', () => reject(limit.reason), { once: true }))]);
+        checks.note(`at the deadline: state=${view?.state} routeState=${view?.routeState} published=${view?.published ? 'yes' : 'no'} verification=${view?.verification?.status} cleanup=${view?.cleanup?.state} consent=${view?.consentChange?.reason ?? 'unchanged'} address=${view?.origin === origin ? 'same' : 'other'}`);
+        if (!onlyUnconfirmed(view, route.handle, origin)) return;
+        const now = await checkPublicIdentity({ origin, secret, fetchImpl: deps.fetchImpl ?? fetch, signal: limit, timeoutMs: 10_000 });
+        unconfirmed = now.kind === 'ready' && (!seen || identityMatches(now.identity, seen)) && !routeDied;
+      } catch (error) { checks.note(`the route could not be read at the deadline: ${error?.message}`); }
+    };
+    // Both waits for Gozar's confirmation, this one and the one before the link is handed out, end this long after they start.
+    const proofMs = deps.readyMs ?? PUBLIC_READY_MS;
+    const proofDeadlineNow = () => clock.timeout?.(proofMs) ?? AbortSignal.timeout(proofMs);
+    try { await waitForPublication({ gozar, home: routeHome, handle: route.handle, origin, signal, deadline: proofDeadlineNow(), onRoute: checks.route }); }
     catch (error) {
+      if (error.late && !stopRequested()) {
+        checks.note('gozar did not confirm the public address before the first deadline');
+        await judgeDeadline(null);
+      }
+      // No hint to check by hand a temporary address that is about to be closed for this.
       const { fix } = explainRouteError(error);
-      if (fix) say(`Next: ${fix}`);
+      if (fix && !(unconfirmed && temporary && emptyIdentity)) say(`Next: ${fix}`);
       throw error;
     }
     let sdkPublished = false, handoffEnabled = false;
@@ -521,8 +552,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       routeGone = Promise.race([routeGone, expiry]);
     }
     const trialLeft = () => trialEndsAt === null ? '' : ` Local shutdown limit: ${timeLeft(trialEndsAt - clock.now())}. The temporary link can stop earlier.`;
-    const proofMs = deps.readyMs ?? PUBLIC_READY_MS;
-    const proofDeadline = clock.timeout?.(proofMs) ?? AbortSignal.timeout(proofMs);
+    const proofDeadline = proofDeadlineNow();
     const proofTimedOut = new Promise(resolve => proofDeadline.addEventListener('abort', resolve, { once: true }));
     while (!sdkPublished && !routeDied && !stopRequested() && !trialOver() && !proofDeadline.aborted) {
       await Promise.race([publication.promise, untilStopRequested(), proofTimedOut]);
@@ -532,19 +562,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
     if (!sdkPublished || trialOver()) {
       checks.note('gozar did not confirm the same public address before the handoff deadline');
-      // Asked once more, now: Gozar must still say the same of the route, and the address must still answer as this bridge.
-      if (!trialOver()) {
-        try {
-          const limit = AbortSignal.any([AbortSignal.timeout(15_000), ...(signal ? [signal] : [])]);
-          const view = await Promise.race([gozar.routeStatus({ home: routeHome, handle: route.handle }),
-            new Promise((_, reject) => limit.addEventListener('abort', () => reject(limit.reason), { once: true }))]);
-          checks.note(`at the deadline: state=${view?.state} routeState=${view?.routeState} published=${view?.published ? 'yes' : 'no'} verification=${view?.verification?.status} cleanup=${view?.cleanup?.state} consent=${view?.consentChange?.reason ?? 'unchanged'} address=${view?.origin === origin ? 'same' : 'other'}`);
-          if (onlyUnconfirmed(view, route.handle, origin)) {
-            const now = await checkPublicIdentity({ origin, secret, fetchImpl: deps.fetchImpl ?? fetch, signal: limit, timeoutMs: 10_000 });
-            unconfirmed = now.kind === 'ready' && identityMatches(now.identity, ready.identity) && !routeDied;
-          }
-        } catch (error) { checks.note(`the route could not be read at the deadline: ${error?.message}`); }
-      }
+      await judgeDeadline(ready.identity);
       throw Object.assign(new Error('Gozar did not verify the same public address before the handoff deadline.'), { tryKind: 'route' });
     }
     checks.stop();
@@ -713,8 +731,10 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     // Stable routes retain the bridge configuration, including its path secret, for the next run.
     // A failed handoff can also leave a private resource file when its removal was already attempted.
     await cleanup('trial secrets cleanup', () => removeTrialSecrets(home, configDir, { keepConfig: stableAddress, skipHandoff: ignoredHandoffCleanup }));
-    if (unconfirmed && attempt.number === 1 && temporary && emptyIdentity && !stoppedByOwner && !signal?.aborted && !cleanupError && !revocationUnconfirmed &&
-        routeStopped?.removed && trialEndsAt !== null && clock.now() < trialEndsAt) {
+    const mayRetry = unconfirmed && attempt.number === 1 && temporary && emptyIdentity && !stoppedByOwner && !signal?.aborted && !cleanupError && !revocationUnconfirmed &&
+        routeStopped?.removed && trialEndsAt !== null;
+    if (mayRetry && trialEndsAt - clock.now() < SECOND_TRY_MIN_MS) outOfTime = true;
+    else if (mayRetry) {
       try {
         for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
         attempt.retry = true;
@@ -733,9 +753,8 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     }
   }
   if (trialFailed) {
-    if (attempt.number === 2 && (unconfirmed || refused) && cleaned && !cleanupError && !revocationUnconfirmed) {
-      trialError = Object.assign(new Error(NOT_CONFIRMED_TWICE, { cause: trialError }), { tryKind: 'unconfirmed' });
-    }
+    const why = outOfTime ? TOO_LITTLE_TIME : attempt.number === 2 && (unconfirmed || refused) ? NOT_CONFIRMED_TWICE : null;
+    if (why && cleaned && !cleanupError && !revocationUnconfirmed) trialError = Object.assign(new Error(why, { cause: trialError }), { tryKind: 'unconfirmed' });
     // Cleanup that threw, or a started route whose removal was not confirmed, is reported with the trial failure as its
     // cause. A route that never started keeps the trial's own error.
     if (cleanupError || (route && !cleaned)) {
