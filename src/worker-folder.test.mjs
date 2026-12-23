@@ -1,15 +1,17 @@
 // A job's folder of `dalan worker run`: it is deleted only when Dalan has everything in it that differs from the start,
 // or nothing differs. Real folders, made from a local repository, one for each kind of difference.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { scratchDir } from './test-support/scratch.mjs';
 import { childOutput, every, until } from './test-support/until.mjs';
-import { jobFolders, pidOfCommand, runner, world } from './test-support/worker-run-world.mjs';
+import { build, jobFolders, pidOfCommand, runner, world } from './test-support/worker-run-world.mjs';
 import { folderKeeper, folderPatch, patchPieces, prepareFolder } from './worker-folder.mjs';
 import { validateIntegrationPatch } from './workspace.mjs';
+import { endCommand } from './worker-command.mjs';
+import { lintLocalAttachmentPatch } from './local-attachment-route.mjs';
 import { runWorker } from './worker-run.mjs';
 
 const user = scratchDir('wf-user-'), host = scratchDir('wf-host-');
@@ -40,6 +42,9 @@ const KINDS = {
   'a commit': { script: commit, sent: true },
   'commits that undo each other': { script: `${commit}; ${me} revert --no-edit HEAD >/dev/null`, lost: /^2 commits$/ },
   'a commit on a branch': { script: `git checkout -qb feature; ${commit}; git checkout -q --detach dalan-base`, lost: /^1 commit \(feature\)$/ },
+  'a commit that was taken back, then another change': { script: `${commit}; git checkout -q HEAD~1 -- README.md; echo K > new.txt`, sent: true, lost: /^1 commit$/ },
+  'a change of permissions that the repository says to ignore': { script: 'git config core.fileMode false; chmod +x README.md', sent: true },
+  'a file beside the folder with the name of one of Dalan\'s': { script: 'echo K > ../changes.patch', lost: /^files beside the working folder: changes\.patch$/ },
   'a commit that was dropped again': { script: `${commit}; git reset -q --hard HEAD~1`, lost: /^1 commit$/ },
   'a stash': { script: `echo K >> README.md; ${me} stash -q`, lost: /^a stash$/ },
   'an ignored file': { script: 'mkdir out; echo K > out/report.md', ignored: 'out/' },
@@ -122,11 +127,50 @@ test('a file that is not UTF-8 arrives byte for byte, also with signs in its nam
   for (const name of names) assert.deepEqual(fs.readFileSync(path.join(copy, name)), Buffer.from('caf\xe9\nnoch\xe9\n', 'latin1'), name);
 });
 
+test('more than 200 new files are refused before anything is sent, and the folder stays', async () => {
+  const each = await job('for i in $(seq 201); do echo K > f$i.txt; done', scratchDir('wf-mine-'));
+  await assert.rejects(folderPatch(each.record.folder, each.record.start, env), /at most 200 new files of one job, and the command made 201/);
+  await each.settle(each.record);
+  assert.equal(fs.existsSync(each.record.folder), true);
+});
+
+test('a new folder that cannot be read keeps the job\'s folder, whatever was delivered', async t => {
+  const each = await job('echo K >> README.md; mkdir locked; echo K > locked/x; chmod 000 locked', scratchDir('wf-mine-'));
+  const locked = path.join(each.record.folder, 'work', 'locked');
+  t.after(() => fs.chmodSync(locked, 0o700));
+  await assert.rejects(folderPatch(each.record.folder, each.record.start, env), error => /could not open directory/.test(error.stderr));
+  await each.settle(each.record, { delivered: true });
+  assert.equal(fs.existsSync(each.record.folder), true);
+  assert.match(each.said.join('\n'), /what Dalan cannot read in it/);
+});
+
+test('a result that got no answer is not called unsent', async () => {
+  const each = await job('echo K >> README.md', scratchDir('wf-mine-'));
+  await each.settle(each.record, { unconfirmed: true });
+  assert.match(each.said.join('\n'), /\n {7}Delivery not confirmed: changed files: README\.md$/);
+});
+
+test('a process that has the number of an old command now is never signalled', async t => {
+  const other = spawn(process.execPath, ['-e', 'setInterval(String,1000)'], { detached: true, stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  // The record of a command that started at another time.
+  const record = { pid: other.pid, start: 'another time', marker: 'an old command' };
+  assert.deepEqual(await endCommand(record, { own: true, graceMs: 200, killMs: 200 }), { ended: true });
+  const each = await job('true', scratchDir('wf-mine-'));
+  await each.settle({ ...each.record, command: record });
+  assert.equal(fs.existsSync(each.record.folder), false);
+  assert.equal(other.kill(0), true);
+  assert.equal(other.signalCode, null);
+});
+
 test('pieces of a patch are counted in bytes', () => {
   const file = name => `diff --git a/${name} b/${name}\n+${'中'.repeat(40_000)}\n`;
   assert.equal(patchPieces(file('a') + file('b') + file('c')).length, 2);
   for (const piece of patchPieces(file('a') + file('b') + file('c'))) assert.ok(Buffer.byteLength(piece) <= 262_144);
   assert.throws(() => patchPieces(file('a').repeat(1) + '中'.repeat(90_000)), /too large/);
+  // Dalan takes at most 200 files in one piece.
+  const small = Array.from({ length: 401 }, (_, i) => `diff --git a/${i} b/${i}\n+x\n`).join('');
+  assert.deepEqual(patchPieces(small).map(piece => piece.split('diff --git ').length - 1), [200, 200, 1]);
 });
 
 test('SSH asks nothing: a command of your own for SSH is left as it is', async () => {
@@ -263,6 +307,53 @@ test('what is sent arrives byte for byte, whatever the name or the encoding', as
   for (const name of ['README.md', 'my notes.md', 'café.md', 'win.txt']) assert.deepEqual(fs.readFileSync(path.join(clone, name)), fs.readFileSync(path.join(w.seen, 'copy', name)), name);
 });
 
+// A token that no file of this repository spells out.
+const TOKEN = `ghp_${'a1B2'.repeat(9)}`;
+const SPELL = "$(printf 'gh%s_' p)$(printf 'a1B2%.0s' 1 2 3 4 5 6 7 8 9)";
+
+test('a file that is not UTF-8 is guarded for secrets as any file, and a file left out of a patch is named', async t => {
+  // The token is far from the line that the job changes, so no changed line shows it.
+  const w = await build({}, { 'old.ini': Buffer.from(`  token=${TOKEN}\n${'\n'.repeat(10)}# caf\xe9\n`, 'latin1') });
+  const run = runner(t, w);
+  const refused = async (id, what) => assert.rejects(w.patch(id), /artifact_secret_content/, what);
+  for (const [name, byte] of [['utf8', 'e'], ['latin1', '\\351']]) {
+    const id = await w.send(t, script(`printf 'caf${byte} %s=%s\\n' token "${SPELL}" > ${name}.ini; echo finished`));
+    await reported(w, id, run.out);
+    await refused(id, `a new file, ${name}`);
+    const changed = await w.send(t, script(`printf 'caf${byte} %s=%s\\n' token "${SPELL}" >> README.md; echo finished`));
+    await reported(w, changed, run.out);
+    await refused(changed, `a changed file, ${name}`);
+  }
+  // Dalan leaves this file out and says so. A repeated finish is still the same finish.
+  const from = run.out().length;
+  w.lose.add('finish');
+  const id = await w.send(t, script(`echo more >> old.ini; echo finished`));
+  await run.says(/[\s\S]*blocked: .*does not keep all of it: old\.ini \(secret_in_file\)/);
+  await reported(w, id, run.out);
+  const job = await w.job(id);
+  assert.match(job.report.result, /\n\nNot in the patch, left out by Dalan: old\.ini \(secret_in_file\)\.$/);
+  assert.doesNotMatch(JSON.stringify(job), /a1B2a1B2/);
+  assert.doesNotMatch(run.out().slice(from), /Dalan refused|different accepted/);
+  await stopRunner(run);
+});
+
+test('what the repository says about its files does not change what arrives', async t => {
+  const w = await world(), run = runner(t, w);
+  const id = await w.send(t, script(`echo '*.md diff=markdown' > .gitattributes; printf 'caf\\351\\n' >> README.md; cp README.md "$SEEN/readme"; echo finished`));
+  await run.says(/done: 2 files changed/);
+  await stopRunner(run);
+  const job = await w.job(id);
+  assert.doesNotMatch(job.report.result, /Not in the patch/);
+  // The preview hides the binary part only.
+  assert.match(job.report.workspace_evidence.diff_preview, /\*\.md diff=markdown[\s\S]*binary diff withheld|binary diff withheld[\s\S]*\*\.md diff=markdown/);
+  assert.doesNotMatch(job.report.workspace_evidence.diff_preview, /GIT binary patch/);
+  const clone = path.join(scratchDir('wf-attr-'), 'repo'), patch = path.join(w.seen, 'attr.patch');
+  execFileSync('git', ['clone', '-q', source, clone]);
+  fs.writeFileSync(patch, await w.patch(id));
+  git(clone, 'apply', '--index', patch);
+  assert.deepEqual(fs.readFileSync(path.join(clone, 'README.md')), fs.readFileSync(path.join(w.seen, 'readme')));
+});
+
 test('a header line that ends in a tab names a file only when its name has a space', () => {
   const dir = scratchDir('wf-names-');
   execFileSync('git', ['init', '-q', dir]);
@@ -273,6 +364,7 @@ test('a header line that ends in a tab names a file only when its name has a spa
   assert.throws(() => check(patch('my notes.md', 'other notes.md', '\t')), /header path mismatch/);
   assert.throws(() => check(patch('my notes.md', 'my notes.md', '\t\t')), /header path mismatch/);
   assert.throws(() => check(patch('notes.md', 'notes.md', '\t')), /header path mismatch/);
+  assert.deepEqual(lintLocalAttachmentPatch(Buffer.from(patch('my notes.md', 'my notes.md', '\t')), { policyPaths: [] }), ['my notes.md']);
 });
 
 test('a NUL in the job\'s text is removed and said, and a command that cannot be started is said', async t => {

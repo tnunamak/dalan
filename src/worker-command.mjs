@@ -63,12 +63,13 @@ export function whatIsLeft(record, { own = false, platform = process.platform, i
     const rows = table.filter(row => row.group === record.pid);
     inGroup = rows.filter(row => !row.zombie).map(row => row.pid);
     group = !rows.length || inGroup.length > 0; // only zombies left: nothing runs
-    if (group && !own) {
+    if (group) {
       const leader = inspect(record.pid);
       if (leader.state === 'present' && leader.start && record.start) {
-        // Another process has the number now, which the system allows only after the old group emptied.
+        // Another process has the number now, which the system allows only after the old group emptied. Whoever asks,
+        // it is not the command's and is never signalled.
         if (leader.start !== record.start) { group = false; inGroup = []; }
-      } else if (!inGroup.some(pid => marked.includes(pid))) {
+      } else if (!own && !inGroup.some(pid => marked.includes(pid))) {
         return { state: 'unknown', pids: inGroup, why: 'its first process has ended and the rest cannot be matched to it' };
       }
     }

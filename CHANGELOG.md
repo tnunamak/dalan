@@ -13,7 +13,7 @@ Dalan can now start your second agent for you: you run one command in a terminal
 - **When no worker is listening, Dalan says what to tell your agent.**
 - **A warning from `dalan submit` shows its words** and no longer `[object Object]`.
 - **A worker can change a file whose name has a space.** Dalan refused such a patch with "patch header path mismatch".
-- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is.
+- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is. A secret in such a file is looked for as in any other, and a changed file that a patch leaves out is named at the end of the result.
 
 ## 0.9.110
 
