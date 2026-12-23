@@ -32,6 +32,7 @@ export function inboxItem(state) {
     ...(['attested_exit','observed_cases','none'].includes(v.verification?.evidence)?{verification:v.verification}:{}),
     ...(v.requester_pickup?{requester_pickup:v.requester_pickup}:{}),
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
+    ...(v.completion?{completion:v.completion}:{}),
   }:{};
   if(!held) return item?{...item,...evidence}:item;
   const wake_held={kind:held.kind,reason:held.reason,detail:held.detail,since:held.since};
@@ -227,8 +228,11 @@ export function formatInbox(inbox) {
     ].join('; ')}]`:pickupHint?` [${pickupHint}]`:
       i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
     const verification=i.verification_evidence?` [${verificationSummary(i.verification_evidence)}]`:'';
+    // Two facts that stay apart: what Dalan's own checks saw, and the worker's own word that it did not finish.
+    const tests=i.completion?.tests, checks=tests?` [Dalan's checks: ${tests==='none'?'none ran':tests}]`:'';
+    const partial=i.completion?.partial?` [the worker's summary calls this partial: ${i.completion.partial}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:i.group==='dot_pickup_stall'?
-      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+delivered+superseded+held+verification;
+      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+delivered+superseded+held+verification;
     const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
