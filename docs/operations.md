@@ -4,7 +4,7 @@
 
 The isolated wake runner is split in two. A small, stable shim (`src/w2-wake-runner-shim.mjs`) is installed root-owned at `/opt/dalan-wake/w2-wake-runner.mjs` and runs as the `dalan-wake` account; it changes only when its own interface changes (the allowlist format, the installed paths, or the runner argv and JSON-lines contract). The runner logic (`src/w2-wake-runner.mjs`) is release-owned and may change every release: the shim starts it only after its sha256 matches `/opt/dalan-wake/allowlist.json`, a root-written, user-readable file naming the logic path and its allowed hashes. The shim refuses code whose hash is not on the allowlist, and runs exactly the bytes it hashed. Ordinary releases therefore need no sudo step for wake records to keep being written.
 
-When a release does change the shim, `dalan service update` preflight compares the installed shim with the release's shim. If they differ, it stages the new allowlist in the service home, prints the exact one-line `sudo install ...` step, and pages the owner once for that shim; repeat updates do not page again. Until that one step is run, the old shim keeps gating the logic it already allows.
+When a release does change the shim and `dalan wake` is on, `dalan service update` preflight compares the installed shim with the release's shim. While it is off, nothing uses the shim, so the update says nothing; `dalan wake on` makes the same comparison. If they differ, it stages the new allowlist in the service home, prints the exact one-line `sudo install ...` step, and pages the owner once for that shim; repeat updates do not page again. Until that one step is run, the old shim keeps gating the logic it already allows.
 
 ## Wake delivery and job pickup
 
