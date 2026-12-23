@@ -9795,7 +9795,11 @@ export class Store {
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
     }
     const requesterPickup=a.status==='finished'?this.requesterPickup(id):null;
+    // Each run starts with a claim, so a job claimed fewer than three times cannot have three.
+    const attempts=!['finished','cancelled'].includes(a.status)&&one("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'",id).n>=3
+      ?sameJobAttempts.runsView(this,id).length:0;
     return {
+      ...(attempts>=3?{attempts_so_far:attempts}:{}),
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
       finished_at:report?.created_at??null,outcome:report?.outcome??null,
       ...(verified?{verification:{state:verified.state,evidence:verified.evidence,reason:verified.reason}}:{}),

@@ -10,6 +10,7 @@ import {lifecycleTypes} from './lifecycle.mjs';
 import {recordGrant} from './same-job-attempts.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 import {parseWorkers} from './workers.mjs';
+import {buildInbox,formatInbox} from './inbox.mjs';
 
 const subject='local-principal', silence=540_000, repo='acme/app';
 const start=Date.parse('2026-12-12T22:00:00Z');
@@ -217,7 +218,12 @@ test('T7: the hand-back cap moves a job once, and the next worker cap ends it wi
 test('with no other worker the sender is told once at the cap and the job ends at twice the cap',t=>{
   const f=bridge(t,{names:['dot']});
   f.submit('job_alone');
-  for(let i=1;i<=5;i++) f.release('dot',f.claim('dot','job_alone'),'again');
+  const listed=()=>buildInbox([{request_id:'job_alone',status:f.job('job_alone').status,inbox:f.store.ownerInbox('job_alone')}],'all',{cutoff:start+86_400_000});
+  for(let i=1;i<=2;i++) f.release('dot',f.claim('dot','job_alone'),'again');
+  assert.deepEqual(listed().items,[],'two attempts are not worth a line');
+  f.release('dot',f.claim('dot','job_alone'),'again');
+  assert.match(formatInbox(listed()),/^running  job_alone  dot  3 attempts so far  A fixture job\.  -> dalan get job_alone\n1 item: /,'an open job is listed however old it is');
+  for(let i=4;i<=5;i++) f.release('dot',f.claim('dot','job_alone'),'again');
   assert.equal(f.job('job_alone').status,'queued');
   assert.deepEqual(f.told('job_alone'),['[bridge] BLOCKED: dot handed this job back 3 times without finishing it, and no other worker can take it. Dalan stops after 6. You can run it yourself instead: dalan cancel job_alone, then do the task.']);
   f.release('dot',f.claim('dot','job_alone'),'again');
