@@ -1027,7 +1027,7 @@ export function workerRecord(store,{worker,consumer,named,payload,execution,requ
     &&!workerReturns(store,{worker:name,consumer,scope}));
   const also=others.length?` ${others.join(', ')} ${others.length===1?'is':'are'} also allowed for this repository.${named?' Leave the worker out to let Dalan pick.':''}`:'';
   return {worker,without_result:found.without,of:found.of,execution_scope:scope,window_hours:RETURN_HOURS,last_reason:found.reason,also_allowed:others,
-    note:`${worker} returned ${found.without} of your last ${found.of} ${scope} jobs without doing them (last: '${found.reason}').${also}`};
+    note:`${worker} returned ${found.without} of your last ${found.of} ${scope} jobs without doing them (last: ${quoted(found.reason)}).${also}`};
 }
 
 // The way a finish ends an attempt instead of the job: a blocked report that says this worker cannot do it, with no patch,
