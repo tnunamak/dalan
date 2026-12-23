@@ -24,7 +24,9 @@ export function formatGetSummary(job, { id, cli }) {
   if (job.timing?.first_substantive_at) lines.push(`Work started: ${job.timing.first_substantive_at}`);
   else if (job.timing) lines.push('Work started: unknown (no start receipt observed)');
   if (job.timing?.ended_at) lines.push(`Job ended: ${job.timing.ended_at}`);
-  if (!job.test_summary && job.host_check_availability?.cause === 'job_execution_mode')
+  // The line starts "Tests:" when Dalan has something of its own to say about them; a quote alone replaces nothing.
+  const tested = typeof job.test_summary === 'string' && job.test_summary.startsWith('Tests:');
+  if (!tested && job.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (job.result_delivery?.delivery === 'unknown')
     lines.push(`Result delivery: unknown (${job.result_delivery.uncertain_reason ?? 'no reason recorded'}). The result is recoverable: ${cli} inbox`);
@@ -41,9 +43,9 @@ export function formatGetSummary(job, { id, cli }) {
   if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
   const workerRuns = workerRunEvidenceLines(job);
   if (workerRuns.length) lines.push('', ...workerRuns);
-  const checked = verificationLines(job.verification_evidence).filter(line => !job.test_summary || line.startsWith('Published head:'));
+  const checked = verificationLines(job.verification_evidence).filter(line => !tested || line.startsWith('Published head:'));
   if (checked.length) lines.push('', ...checked);
-  const verification = job.test_summary ? [] : checkEvidenceLines(report?.delegated_result?.verification, report?.delegated_result?.receipts?.e5_check_runs, cli);
+  const verification = tested ? [] : checkEvidenceLines(report?.delegated_result?.verification, report?.delegated_result?.receipts?.e5_check_runs, cli);
   if (verification.length) lines.push('', ...verification);
   if (!report?.retention?.retain_until && (state === 'queued' || state === 'claimed')) lines.push('', ordinaryRetentionStatement);
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);

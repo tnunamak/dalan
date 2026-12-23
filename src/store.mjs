@@ -19,6 +19,7 @@ import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispat
 import { readRequesterPickup } from './requester-pickup.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
+import {completionFacts} from './build-test-summary.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
 import {implementationGuidance,hasSealedWorkspacePatch,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
@@ -9779,10 +9780,17 @@ export class Store {
     const a=this.db.prepare('SELECT status,payload,target_worker,created_at,cancelled_at,cancelled_reason,owner_read_at FROM assignments WHERE request_id=?').get(id);
     const one=(sql,...p)=>this.db.prepare(sql).get(...p);
     const pending=this.requesterResultStatus(id,a.status)==='checking';
-    const report=pending?null:one('SELECT outcome,created_at,receipt_id FROM reports WHERE request_id=?',id);
-    let verified=null;
-    if(report?.receipt_id) try { verified=readDelegatedResult(this.db,report.receipt_id)?.verification; }
+    const report=pending?null:one('SELECT outcome,created_at,receipt_id,summary,workspace_evidence FROM reports WHERE request_id=?',id);
+    let delegated=null;
+    if(report?.receipt_id) try { delegated=readDelegatedResult(this.db,report.receipt_id); }
     catch { /* Unreadable evidence must not manufacture a label or break the inbox listing. */ }
+    const verified=delegated?.verification??null;
+    let completion=null;
+    if(a.status==='finished'&&report) try {
+      const facts=completionFacts({status:a.status,request_id:id,assignment:JSON.parse(a.payload),report:{outcome:report.outcome,summary:report.summary,
+        receipt_id:report.receipt_id,delegated_result:delegated,workspace_evidence:report.workspace_evidence?JSON.parse(report.workspace_evidence):undefined}});
+      if(facts.tests||facts.partial) completion=facts;
+    } catch { /* As above: a listing never fails on unreadable evidence. */ }
     const cancelActor=a.status==='cancelled'?this.w2CancellationActor(id):null;
     const lastAnswer=one('SELECT max(at) at FROM owner_notes WHERE request_id=?',id)?.at??null;
     // A structured question is no longer open just because its progress
@@ -9799,7 +9807,7 @@ export class Store {
     const attempts=!['finished','cancelled'].includes(a.status)&&one("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'",id).n>=3
       ?sameJobAttempts.runsView(this,id).length:0;
     return {
-      ...(attempts>=3?{attempts_so_far:attempts}:{}),
+      ...(attempts>=3?{attempts_so_far:attempts}:{}),...(completion?{completion}:{}),
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
       finished_at:report?.created_at??null,outcome:report?.outcome??null,
       ...(verified?{verification:{state:verified.state,evidence:verified.evidence,reason:verified.reason}}:{}),
