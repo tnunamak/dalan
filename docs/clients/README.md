@@ -67,7 +67,7 @@ Ready-made setups for more clients ship in the `integrations/harnesses` folder: 
 
 | Feature | MCP tools | CLI | Guide |
 |---|---|---|---|
-| Delegate | `dalan_submit`, `dalan_delegate` (push, needs MCP Tasks), `dalan_work_offer` (returns IDs to keep) | `dalan submit`, `dalan offer` | [README](../../README.md#give-your-connected-agent-a-job) |
+| Delegate | `dalan_submit`, `dalan_delegate` (push, needs MCP Tasks), `dalan_work_offer` (returns IDs to keep) | `dalan submit`, `dalan offer` | [README](../getting-started.md#give-your-connected-agent-a-job) |
 | Preview before queuing | `dalan_forecast` | `dalan forecast`, `dalan submit --dry-run` | |
 | Learn it finished | `dalan_wait`, `dalan_result`, `dalan_jobs` | `dalan wait`, `dalan get`, `dalan inbox --all` | |
 | Read an artifact | `dalan_artifact`, `dalan_work_artifact` | `dalan artifact` | |

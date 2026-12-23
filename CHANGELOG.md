@@ -10,6 +10,23 @@ An app that comes with Dalan can let a person you know take jobs from this compu
 - **The app can end this at any time.** The person's computer is refused at its next step, also during a job, and jobs waiting for it are given to nobody else.
 - **Nothing changes for a Dalan that you start yourself.** The feature is off unless an app starts Dalan with it. For people who build such an app: [Approvals from an app that ships Dalan](docs/app-approval.md).
 
+## 0.9.112
+
+**Update if you use `dalan worker run` of 0.9.111 with OpenCode 1.** There the agent worked in the folder where you had started the command, not in the job's own folder. It could change or delete your files in it, and the job said that nothing was changed. Update, start the command again, and look at that folder: in a Git repository, `git status` and `git diff` show what changed. OpenCode 2 and Claude Code were not affected in our runs, and neither were older versions of Dalan, which do not have the command.
+
+This release also makes `dalan try` start again after a restart of the computer.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.112` in the commands.
+
+### Changes
+
+- **OpenCode 1 works in the job's folder.** With 0.9.111 it worked in the folder where you had started `dalan worker run`, could change your files there, and the job said that nothing was changed. Now the variables with which a shell, npm or Git names the current folder or repository are left out or point to the job's folder. Of the variables that begin with `GIT_`, the command gets only those for sign-in, identity, the connection, your editor and pager, and the place of your Git settings. Git settings that you give through `git -c` or `GIT_CONFIG_COUNT` do not reach it; put them in your `~/.gitconfig`. The rest of your environment is passed on as it is, also `PATH` and an active Python environment.
+- **`dalan try` works again after a restart of the computer.** A trial that you had used before stopped with `clock_unverified` when you started it after a restart or a long break. Now it says that it checks the clock, waits about a minute and goes on.
+- **A trial that you stopped in its first seconds starts again.** Its own unfinished demo job no longer keeps the only place for an hour. If a job of yours is still open from an earlier start, the trial skips its self-check, says so and starts.
+
 ## 0.9.111
 
 One command makes the coding agent you already have a Dalan worker, the first job you send goes through, and the approval screen says in plain words who gets your code.

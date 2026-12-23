@@ -71,10 +71,18 @@ export function jobText(assignment, notes = []) {
   return text.includes('\0') ? `${text.replaceAll('\0', '')}\n\n${NUL_REMOVED}` : text;
 }
 
-// The command gets your environment without Dalan's settings and without any value that holds one of Dalan's secrets.
-export function commandEnv(env, secrets = []) {
-  return Object.fromEntries(Object.entries(env).filter(([key, value]) =>
-    !/^(?:DALAN_|DOT_BRIDGE_|DOT_ACP_|BRIDGE_PATH_SECRET$)/.test(key) && !secrets.some(secret => secret && value.includes(secret))));
+// Variables that name the folder the runner was started in. An agent that believes them works there, on the owner's own
+// files, and not in the job's folder (OpenCode 1 takes its folder from PWD).
+const PLACE = /^(?:PWD|OLDPWD|INIT_CWD|PROJECT_CWD|npm_config_local_prefix|npm_package_json)$/;
+// Of Git's own variables only the ones for sign-in, identity and the connection are passed on. Any other can name a
+// repository, a folder or a program of the place the runner was started in: GIT_DIR, or settings of a parent `git -c`.
+const GIT_KEPT = /^GIT_(?:SSH|SSH_COMMAND|SSH_VARIANT|ASKPASS|TERMINAL_PROMPT|(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)|CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)|EDITOR|PAGER|SSL_\w+|HTTP_\w+|PROXY_COMMAND|ALLOW_PROTOCOL)$/;
+// The command gets your environment without Dalan's settings, without any value that holds one of Dalan's secrets, and
+// with `folder` as the only place it is told of.
+export function commandEnv(env, secrets = [], folder = null) {
+  const kept = Object.fromEntries(Object.entries(env).filter(([key, value]) =>
+    !/^(?:DALAN_|DOT_BRIDGE_|DOT_ACP_|BRIDGE_PATH_SECRET$)/.test(key) && !PLACE.test(key) && (!key.startsWith('GIT_') || GIT_KEPT.test(key)) && !secrets.some(secret => secret && value.includes(secret))));
+  return folder ? { ...kept, PWD: folder } : kept;
 }
 
 // What a sender reads about a note that came too late for the command.
@@ -406,7 +414,7 @@ export async function runWorker(options, deps = {}) {
       const stdout = capture(), stderr = capture(), began = Date.now();
       if (!cause) {
         save({ start });
-        try { running = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets()), marker: randomUUID(), note: command_ => save({ command: command_ }) }); }
+        try { running = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets(), path.join(folder, 'work')), marker: randomUUID(), note: command_ => save({ command: command_ }) }); }
         catch (error) {
           // Nothing was started, so nothing is left to look for.
           save({ command: undefined });

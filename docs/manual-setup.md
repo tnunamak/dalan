@@ -2,15 +2,15 @@
 
 # Manual setup
 
-`try` runs ordinary `dalan` commands in a private trial home. Use this page to run each piece yourself: to keep the bridge in the foreground, to choose your own worker name, or to set up a client that `try` does not cover. You need the npm package, two shells and a compatible HTTP MCP worker client with OAuth. This page uses the [installed CLI](../README.md#install-the-cli); `npx` alone does not put it on your persistent PATH. On Windows, use a shell inside WSL, not PowerShell or Command Prompt.
+`try` runs ordinary `dalan` commands in a private trial home. Use this page to run each piece yourself: to keep the bridge in the foreground, to choose your own worker name, or to set up a client that `try` does not cover. You need the npm package, two shells and a compatible HTTP MCP worker client with OAuth. This page uses the [installed CLI](getting-started.md#install-the-cli); `npx` alone does not put it on your persistent PATH. On Windows, use a shell inside WSL, not PowerShell or Command Prompt.
 
-For a hosted first result instead, use `dalan try --public` (after `npm install -g @tnunamak/dalan`) ([hosted trial](../README.md#quickstart)). Dalan asks Gozar for a public HTTPS route and asks for consent before exposure; some routes are temporary and some route operators can read the connector URL and traffic. Keep private work out of the demo. A temporary demo link can change or stop without warning; the three-hour trial limit is not an availability promise. For a bridge that keeps running, use `dalan service install` ([service setup](service-setup.md)); it needs no `DALAN_HOME`. The loopback recipe below creates no public route and uses its own home, so it sets `DALAN_HOME` as an override.
+For a hosted first result instead, use `dalan try --public` (after `npm install -g @tnunamak/dalan`) ([hosted trial](getting-started.md#quickstart)). Dalan asks Gozar for a public HTTPS route and asks for consent before exposure; some routes are temporary and some route operators can read the connector URL and traffic. Keep private work out of the demo. A temporary demo link can change or stop without warning; the three-hour trial limit is not an availability promise. For a bridge that keeps running, use `dalan service install` ([service setup](service-setup.md)); it needs no `DALAN_HOME`. The loopback recipe below creates no public route and uses its own home, so it sets `DALAN_HOME` as an override.
 
 <a id="owner-and-requester-setup"></a>
 
 ## Owner and requester setup
 
-1. Follow [Install the CLI](../README.md#install-the-cli). In the server shell, record the package directory and the actual Node executable before changing `HOME`:
+1. Follow [Install the CLI](getting-started.md#install-the-cli). In the server shell, record the package directory and the actual Node executable before changing `HOME`:
 
    ```sh
    DALAN_PACKAGE="$(npm root -g)/@tnunamak/dalan"

@@ -1,4 +1,4 @@
-# A machine that has never had Dalan follows README.md, on Linux and macOS. Run it before every release.
+# A machine that has never had Dalan follows docs/getting-started.md, on Linux and macOS. Run it before every release.
 name: Stranger walk
 
 on:
@@ -10,7 +10,7 @@ on:
         default: ''
   pull_request:
     paths:
-      - README.md
+      - docs/getting-started.md
       - 'src/try*.mjs'
       - 'src/service*.mjs'
       - 'src/as*.mjs'
@@ -54,7 +54,7 @@ jobs:
         run: |
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-      - name: Follow the README
+      - name: Follow the guide
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Follow the README
+      - name: Follow the guide
         env:
           VERSION: ${{ inputs.version }}
         run: |

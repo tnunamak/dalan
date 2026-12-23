@@ -13,7 +13,7 @@ process.env.DALAN_SETUP_SOCKET_WAIT_MS = '0';
 
 const failures=[];
 const check=(name,fn)=>{ try { fn(); console.log(`PASS ${name}`); } catch(error) { failures.push(`${name}: ${error.message}`); console.log(`FAIL ${name}`); } };
-const readme=fs.readFileSync(new URL('../README.md',import.meta.url),'utf8');
+const readme=fs.readFileSync(new URL('../docs/getting-started.md',import.meta.url),'utf8');
 // The step-by-step setup moved out of the README newcomer path into this guide.
 const manualSetup=fs.readFileSync(new URL('../docs/manual-setup.md',import.meta.url),'utf8');
 const setup=fs.readFileSync(new URL('./worker-bridge-setup.mjs',import.meta.url),'utf8');

@@ -611,6 +611,6 @@ test('only named owner commands can open a pairing window; no service install, u
   const files=fs.readdirSync(path.join(REPO_ROOT,'src'),{recursive:true}).filter(f=>f.endsWith('.mjs')&&!f.endsWith('.test.mjs')&&!f.startsWith('test-support'+path.sep));
   const opens=/\/connect\/start|'connect',\s*'start'|ops\.start\(|openWindow\(/;
   assert.deepEqual(files.filter(f=>opens.test(fs.readFileSync(path.join(REPO_ROOT,'src',f),'utf8'))).sort(),
-    // as/as-store/server implement it; connect-cli is `connect start`; auth-check is `doctor --auth`; try* are trials.
-    ['as-store.mjs','as.mjs','auth-check.mjs','connect-cli.mjs','server.mjs','try-hosted.mjs','try.mjs']);
+    // as/as-store/server implement it; connect-cli is `connect start`; auth-check is `doctor --auth`; try is both trials.
+    ['as-store.mjs','as.mjs','auth-check.mjs','connect-cli.mjs','server.mjs','try.mjs']);
 });
