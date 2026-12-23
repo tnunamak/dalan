@@ -919,7 +919,7 @@ test('the words of a worker are marked as data wherever the sender reads them', 
   // Three jobs that it says it cannot do: the next send to it carries its last words.
   for (const mode of ['one', 'two', 'three']) {
     const id = await job(mode), run = await take(id);
-    await call('finish', { ...held(run), outcome: 'blocked', summary: `reason: other, ${WORDS}`, result: WORDS });
+    await call('finish', { ...held(run), outcome: 'blocked', summary: `reason: tests_not_runnable ${WORDS}`, result: WORDS });
     await read(mode, id);
   }
   const done = await job('done'), third = await take(done);

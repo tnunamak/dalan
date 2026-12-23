@@ -25,9 +25,9 @@ const job = (id, validUntil) => JSON.stringify({ schema_version: 1, request_id: 
 const rows = bridge => bridge.sql('SELECT request_id,target_worker,status,cancelled_reason FROM assignments ORDER BY created_at').map(r => ({ ...r }));
 const listing = async (bridge, access) => JSON.parse((await bridge.tool(access, 'list_pending', {})).text).assignments.map(a => a.request_id);
 
-async function setup(t) {
+async function setup(t, workers = { alpha: {}, beta: {} }) {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-'));
-  const bridge = new ClockedBridge(root, { alpha: {}, beta: {} });
+  const bridge = new ClockedBridge(root, workers);
   t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
   await bridge.start();
   return { bridge, alpha: await bridge.pair('alpha'), beta: await bridge.pair('beta') };
@@ -114,7 +114,9 @@ test('with two workers a job with no named worker is queued for one of them; wit
 });
 
 test('after three jobs come back blocked, the next submit says so and an unnamed job goes to the other worker', async t => {
-  const { bridge, alpha } = await setup(t);
+  // Only a worker that the job could move to is named: connected, and known not to act outside Dalan.
+  const { bridge, alpha, beta } = await setup(t, { alpha: { unmediated_effects: false }, beta: { unmediated_effects: false } });
+  await listing(bridge, beta.access);
   const submit = (id, ...flags) => {
     const r = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest', ...flags], job(id));
     assert.equal(r.code, 0, r.stderr + r.stdout);
@@ -124,7 +126,7 @@ test('after three jobs come back blocked, the next submit says so and an unnamed
     const id = `req_back_${n}`;
     assert.equal(submit(id, '--worker', 'alpha').reply.worker_record, undefined, 'two are not a pattern');
     const claim = JSON.parse((await bridge.tool(alpha.access, 'claim', { request_id: id, claimant: 'run', acquisition_id: `acq-back-${n}` })).text);
-    const done = await bridge.tool(alpha.access, 'finish', { request_id: id, claim_id: claim.claim_id, outcome: 'blocked', result: 'Not done.', summary: 'reason: other, bounded review only' });
+    const done = await bridge.tool(alpha.access, 'finish', { request_id: id, claim_id: claim.claim_id, outcome: 'blocked', result: 'Not done.', summary: 'reason: tests_not_runnable bounded review only' });
     assert.equal(JSON.parse(done.text).moved, undefined, 'a named job stays with its worker');
   }
   const named = submit('req_back_named', '--worker', 'alpha');
