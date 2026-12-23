@@ -250,6 +250,41 @@ export function assertReportAuthority(store,id,claimId) {
   }
 }
 
+// A safety refusal counts from every run this worker really held, also one that has already ended (the job moved on, or
+// the run expired). It is not work of that run: nothing the late call carries is kept, only that this worker refused the
+// job. A job still open ends as by a cancel; a finished one keeps its result and says who refused. False leaves the call to
+// the ordinary finish and release: the job's live run, a claim this caller never held, or one already answered.
+export function lateSafetyRefusal(store,id,claimId,{subject,worker}) {
+  const db=store.db; need(db);
+  const held=readRow(db,id);
+  if(!held) return false;
+  if(held.ledger.refused?.claim===claimId) return held.ledger.refused.worker===worker;
+  if(db.prepare("SELECT 1 FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId)
+    ||db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)
+    ||db.prepare("SELECT 1 FROM voluntary_release_receipts WHERE request_id=? AND claim_id=? AND json_extract(end_context_json,'$.detail')='refused'").get(id,claimId)) return false;
+  const claimed=db.prepare("SELECT epoch FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' AND actor=? AND COALESCE(worker,?)=?")
+    .get(id,claimId,`worker:${subject}`,worker,worker);
+  const a=assignmentRow(db,id);
+  if(!claimed||a.status==='cancelled') return false;
+  const at=store.stamp();
+  writeLedger(db,held.revision,{...held.ledger,revision:held.revision+1,refused:{claim:claimId,worker,at}});
+  if(a.status==='finished') return true;
+  store.cancelInTransaction(id,`safety_refusal: ${worker} refused this job for safety`,'system');
+  const note=`[bridge] BLOCKED: ${worker} refused this job for safety, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
+  // After the cancel, which withholds what was still waiting to be sent.
+  db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
+    .run(`evt_refused_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
+  return true;
+}
+// What a finished job's result says when a worker refused it after its run had ended.
+export function lateRefusalNotice(db,id) {
+  const refused=readRow(db,id)?.ledger.refused;
+  return refused?`${refused.worker} refused this job for safety, from a run that had already ended. The result above is another run's.`:null;
+}
+export const lateRefusalReply=(id,claimId)=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
+  guidance:'Your refusal was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.'});
+
 // A result or a cancel closes the ledger.
 export function settleTerminal(store,id) {
   const db=store.db; need(db);

@@ -109,7 +109,7 @@ import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detache
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
-import {movedFinishReplay,allowedNow,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
+import {movedFinishReplay,lateRefusalReply,allowedNow,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -2385,6 +2385,26 @@ async function trackRestartEffect(run) {
 }
 
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
+// The three ways a worker says its provider refused for safety. The reply when that run has already ended, else null.
+function lateRefusalCall(name,a,principal,oauth) {
+  const {worker,subject}=principal;
+  const through=name==='call_tool_write'&&a?.tool===refusalRegistration.name;
+  const call=through?'finish':name;
+  const sent=through?{...a.arguments,outcome:PROVIDER_REFUSAL}:call==='finish'||call==='release'?repairArguments(call,a).args:null;
+  if(typeof sent?.request_id!=='string'||typeof sent.claim_id!=='string') return null;
+  if(oauth) needScope(principal,scopeFor(name));
+  const actor={subject,worker};
+  let reply=null;
+  if(call==='release'&&sent.end_context?.detail==='refused') {
+    if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor))
+      reply={...lateRefusalReply(sent.request_id,sent.claim_id),released:true,epoch:sent.epoch};
+  } else if(call==='finish') {
+    reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
+      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type},actor);
+  }
+  if(reply) notifyAttachedWaiter(sent.request_id);
+  return reply;
+}
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
@@ -2562,6 +2582,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type,artifactIds:sent.artifact_ids});
     if(moved) return moved;
   }
+  // Amendment 13: a safety refusal counts also from a run that has ended, so it is read before that run's worker is refused.
+  const refusedLate=lateRefusalCall(name,a,principal,oauth);
+  if(refusedLate) return refusedLate;
   // A release that handed the job on is repeated by a worker the job no longer names; its own receipt still answers it.
   const releasedBefore=name==='release'&&typeof a?.request_id==='string'&&store.hasOwnRelease(a.request_id,a.claim_id,principal.subject,worker);
   if(a&&typeof a==='object') {

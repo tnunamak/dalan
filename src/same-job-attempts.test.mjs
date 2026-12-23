@@ -375,6 +375,68 @@ test('T8: a safety refusal also ends a job that another worker already had',t=>{
   endedFor(off,'job_off_refused','lark');
 });
 
+// Lark goes quiet and the job passes to muse; lark then comes back and refuses the job for safety.
+test('a safety refusal from a run that has already ended ends the job, and only the fact of it counts',t=>{
+  const lateWords='lark-private-words';
+  const stopped=(id,worker='lark')=>`[bridge] BLOCKED: ${worker} refused this job for safety, from a run that had already ended. Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+  const ways={release:(f,c)=>f.release('lark',c,lateWords,refused),
+    finish:(f,c)=>f.finish('lark',c,'refused_by_provider',lateWords,lateWords),
+    failure:(f,c)=>f.store.finish(c.request_id,c.claim_id,'blocked',lateWords,lateWords,subject,null,'lark',null,null,conn.lark,[],[],'guardian_denied')};
+  for(const [way,refuse] of Object.entries(ways)) for(const next of ['waiting','working']) {
+    const f=bridge(t), id=`job_late_${way}_${next}`, label=`${way}, the next worker ${next}`;
+    f.submit(id); const old=f.claim('lark',id); f.quiet();
+    const taken=next==='working'?f.claim('muse',id):null;
+    assert.equal(f.job(id).target_worker,'muse',label);
+    const reply=refuse(f,old);
+    assert.deepEqual([reply.terminal,reply.result_authority],[true,false],label);
+    const done=f.job(id);
+    assert.deepEqual([done.status,done.cancelled_reason],['cancelled','safety_refusal: lark refused this job for safety'],label);
+    assert.deepEqual(f.told(id),[stopped(id)],label);
+    assert.equal(f.store.db.prepare("SELECT state FROM notifications WHERE id=?").get(`evt_refused_${id}`).state,'pending',label);
+    assert.deepEqual([f.listed('muse'),f.listed('lark')],[[],[]],label);
+    // The present run is stopped as by a cancel.
+    if(taken) assert.throws(()=>f.finish('muse',taken,'completed','muse did it'),/assignment_cancelled/,label);
+    else assert.throws(()=>f.claim('muse',id),undefined,label);
+    assert.doesNotMatch(JSON.stringify([f.job(id),f.told(id),f.store.db.prepare('SELECT note FROM progress WHERE request_id=?').all(id)]),new RegExp(lateWords),label);
+    // The same call again is answered, and says nothing twice.
+    assert.equal(refuse(f,old).terminal,true,label);
+    assert.equal(f.told(id).length,1,label);
+  }
+});
+test('a late safety refusal of a finished job keeps the result and adds one line that says who refused',t=>{
+  const f=bridge(t);
+  f.submit('job_late_done'); const old=f.claim('lark','job_late_done'); f.quiet();
+  f.finish('muse',f.claim('muse','job_late_done'),'completed','muse did it','The muse result');
+  const before=f.job('job_late_done');
+  f.finish('lark',old,'refused_by_provider','lark-private-words');
+  const done=f.job('job_late_done');
+  assert.deepEqual([done.status,done.report.outcome,done.report.worker,done.report.result],['finished','completed','muse',before.report.result]);
+  assert.equal(done.report.refusal_notice,"lark refused this job for safety, from a run that had already ended. The result above is another run's.");
+  assert.deepEqual(f.told('job_late_done'),[]);
+  assert.equal(f.finish('lark',old,'refused_by_provider','again').terminal,true);
+  assert.equal(f.job('job_late_done').report.refusal_notice,done.report.refusal_notice);
+});
+test('a late safety refusal counts only for a run this worker really held, also when the job came back to it',t=>{
+  const f=bridge(t);
+  f.submit('job_late_other'); const old=f.claim('lark','job_late_other'); f.quiet();
+  // Muse never held that run.
+  assert.throws(()=>f.finish('muse',old,'refused_by_provider','not mine'));
+  assert.throws(()=>f.release('muse',old,'not mine',refused));
+  assert.equal(f.job('job_late_other').status,'queued');
+  // A run the sender already cancelled stays cancelled for the sender's reason.
+  f.submit('job_late_cancelled'); const held=f.claim('lark','job_late_cancelled'); f.quiet();
+  f.store.cancel('job_late_cancelled','not needed');
+  assert.throws(()=>f.release('lark',held,'no',refused));
+  assert.deepEqual([f.job('job_late_cancelled').cancelled_reason,f.told('job_late_cancelled')],['not needed',[]]);
+  // No other worker is allowed any more, so the job waits for lark again; lark's late refusal still ends it.
+  f.submit('job_late_same'); const first=f.claim('lark','job_late_same');
+  f.configure(config=>({lark:config.lark}));
+  f.quiet();
+  assert.deepEqual([f.job('job_late_same').status,f.job('job_late_same').target_worker],['queued','lark']);
+  f.release('lark',first,'no',refused);
+  assert.equal(f.job('job_late_same').status,'cancelled');
+});
+
 test('T8: a refusal is not held back for a second look, and an open question does not keep the job alive',t=>{
   const f=bridge(t);
   f.submit('job_noted_done'); const d=f.claim('lark','job_noted_done');

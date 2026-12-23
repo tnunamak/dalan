@@ -338,3 +338,37 @@ test('after a job passes to another worker, neither that worker nor the sender i
   // The sender still learns how to read what was set aside.
   assert.match(JSON.stringify(got.progress),/dalan artifact art_/);
 });
+
+test('a worker whose run has ended can still refuse the job for safety: the job ends and the next worker can do nothing more',{timeout:120000},async t=>{
+  const entry={repos:['acme/project'],unmediated_effects:false};
+  const f=await fixture(t,{workers:{default_execution:'worker',workers:{lark:entry,muse:entry}}});
+  const connected={lark:f.connect('Lark','lark'),muse:f.connect('Muse','muse')};
+  f.child.on('message',message=>{if(message.barrier)f.child.send({go:true});});
+  const sql=(text,...values)=>{const db=openWitnessedDb(f.dbFile);try{db.exec('PRAGMA busy_timeout=5000');return db.prepare(text).all(...values);}finally{db.close();}};
+  const ok=reply=>{assert.ok(!reply.error,JSON.stringify(reply));return reply;};
+  // The three ways a worker says its provider refused it, each sent by a run that has already ended.
+  const late=(claim,id)=>({request_id:id,claim_id:claim.claim_id});
+  const ways={
+    finish:(worker,claim,id)=>f.rpc(worker,'finish',{...late(claim,id),outcome:'blocked',failure_type:'provider_refusal',summary:'late words',result:'late words'}),
+    release:(worker,claim,id)=>f.rpc(worker,'release',{...late(claim,id),epoch:claim.epoch,note:'late words',end_context:{end_kind:'handed_back',detail:'refused'}}),
+    tool:(worker,claim,id)=>f.rpc(worker,'call_tool_write',{tool:'finish_provider_refusal',arguments:{...late(claim,id),result:'late words'},idempotency_key:'late-refusal'}),
+  };
+  for(const [way,refuse] of Object.entries(ways)) {
+    const id=`req_refused_after_move_${way}`;
+    const sent=await f.admin('/submit',{owner_token:'owner',delivery:'none',assignment:assignment(id)},{'x-owner-capability':'owner'});
+    assert.equal(sent.request_id,id,JSON.stringify(sent));
+    for(const worker of Object.values(connected)) await f.rpc(worker,'list_pending');
+    const first=sql('SELECT target_worker w FROM assignments WHERE request_id=?',id)[0].w, second=first==='lark'?'muse':'lark';
+    const c1=ok(await f.rpc(connected[first],'claim',{request_id:id,claimant:`${way}-1`}));
+    ok(await f.rpc(connected[first],'release',{...late(c1,id),epoch:c1.epoch,end_context:{end_kind:'tool_unavailable',detail:'required_tool_missing'}}));
+    const c2=ok(await f.rpc(connected[second],'claim',{request_id:id,claimant:`${way}-2`}));
+    const reply=ok(await refuse(connected[first],c1,id));
+    assert.deepEqual([reply.terminal,reply.result_authority],[true,false],`${way}: ${JSON.stringify(reply)}`);
+    const next=await f.rpc(connected[second],'finish',{...late(c2,id),outcome:'completed',summary:'done',result:'done'});
+    assert.match(JSON.stringify(next),/assignment_cancelled/,way);
+    const got=await f.owned('/get?id='+id+'&peek=1');
+    assert.deepEqual([got.status,got.cancelled_reason],['cancelled',`safety_refusal: ${first} refused this job for safety`],JSON.stringify(got));
+    assert.match(JSON.stringify(got.progress),/refused this job for safety, from a run that had already ended/,way);
+    assert.doesNotMatch(JSON.stringify(got),/late words/,way);
+  }
+});

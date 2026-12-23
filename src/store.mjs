@@ -5528,6 +5528,8 @@ export class Store {
     const notice=report&&sameJobAttempts.refusalNotice(id,report,
       report.outcome===PROVIDER_REFUSAL&&reportedRefusalKind(report.summary,report.result)==='execution_risk');
     if(notice) report.refusal_notice=notice;
+    const refusedLate=report&&sameJobAttempts.lateRefusalNotice(this.db,id);
+    if(refusedLate) report.refusal_notice=[report.refusal_notice,refusedLate].filter(Boolean).join(' ');
     // Existing report prose is the worker's statement; delegated facts below are generated separately by the bridge.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     if(report) {
@@ -8118,6 +8120,16 @@ export class Store {
   }
   // Worker release is affirmative, authenticated and epoch-bound. A
   // progress message, safety refusal, or idle budget observation is not a release.
+  // A safety refusal from a run that has ended still ends the job (Amendment 13). True when this call was one.
+  lateSafetyRefusal(id,claimId,actor) {
+    return this.transaction(()=>sameJobAttempts.lateSafetyRefusal(this,id,claimId,actor));
+  }
+  // The same for a finish, by the codes it reports and by the text older worker runtimes send. Null leaves it to finish.
+  lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},actor) {
+    const safety=sameJobAttempts.safetyRefusal(outcome,failureType)||outcome==='blocked'&&!!reportedRefusalKind(summary,result);
+    if(!safety||this.isProtocolJob(id)||!this.lateSafetyRefusal(id,claimId,actor)) return null;
+    return sameJobAttempts.lateRefusalReply(id,claimId);
+  }
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
     const disposition=normalizeReleaseEndContext(endContext);
     if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
@@ -8126,6 +8138,8 @@ export class Store {
     const actor='worker:'+subject;
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     sameJobAttempts.copyForMove(this,id);
+    if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker}))
+      return {request_id:id,claim_id:claimId,epoch,released:true,end_context:disposition,...sameJobAttempts.lateRefusalReply(id,claimId)};
     return this.transaction(()=>{
       const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
@@ -8860,6 +8874,8 @@ export class Store {
     const sent={outcome,summary,result,failureType,artifactIds:replayArtifactIds};
     const movedAlready=sameJobAttempts.movedFinishReplay(this.db,id,claimId,subject,worker,sent);
     if(movedAlready) return movedAlready;
+    const refusedLate=this.lateRefusedFinish(id,claimId,{outcome,summary,result,failureType},{subject,worker});
+    if(refusedLate) return refusedLate;
     // Unsupported outcomes may recover only an exact, already-accepted ordinary receipt.
     // Do not apply a withdrawal or capture evidence on that readback path.
     if(!FINISH_OUTCOMES.has(outcome)) {
