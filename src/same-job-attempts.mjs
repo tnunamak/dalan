@@ -1,18 +1,25 @@
-// Same-job attempts (v3 Amendment 13): the Store side of src/same-job-attempt-core.mjs.
-// Off unless limits.json sets same_job_attempts.enabled. With it off no function here reads or writes anything,
-// so a bridge that has not opted in behaves exactly as before.
+// Same-job attempts (v3 Amendment 13): a job whose worker disappeared, gave up or refused passes to another worker the owner has
+// allowed for it. This is the Store side of src/same-job-attempt-core.mjs and the only writer of same_job_attempt_ledgers.
 //
-// This module is the only writer of same_job_attempt_ledgers. Every function runs inside the Store's own
-// transaction and compares the ledger revision, so a grant, an expiry fence, a report check and a terminal
-// outcome each see and change one exact ledger state. Expiry here only records that the grant is no longer
-// authoritative: it proves no stop and frees no lane (Store holds the lane through stop_unproved_holds).
+// One attempt is one worker's turn. A ledger is opened when the job is admitted and only when it can matter (another allowed
+// worker, or a stated run length). Every function runs inside the Store's own transaction and compares the ledger revision.
+// limits.json "carry_jobs" (on unless set false) decides whether ledgers are opened, jobs moved and runs ended; a ledger that
+// already exists keeps fencing its grants either way. Expiry only records that a grant is no longer authoritative: it proves no
+// stop and frees no lane (Store holds the lane through stop_unproved_holds).
+import {createHash} from 'node:crypto';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction} from './same-job-attempt-core.mjs';
 import {canSee} from './workers.mjs';
+import {repoConfirmed} from './scope-confirmation.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
+import {readOnlyWorkerMode} from './worker-mode.mjs';
+import {w1IsLegacyRow} from './w1-chooser.mjs';
+import {redactOutput} from './redaction.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
 const workerName=/^[a-z][a-z0-9_-]{0,31}$/;
+const HEARD_MS=24*3_600_000;
+const CANNOT_REASONS=new Set(['tests_not_runnable','pin_unavailable','other']);
 
 export function migrateSameJobAttempts(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS same_job_attempt_ledgers(
@@ -33,11 +40,10 @@ export function migrateSameJobAttempts(db) {
       BEGIN SELECT RAISE(ABORT,'${table}.${column} is immutable'); END;`);
   }
 }
-export const openWorkerGate=(store,job,worker)=>{ need(store.db); store.db.prepare('INSERT OR REPLACE INTO same_job_attempt_gate(job,worker) VALUES(?,?)').run(job,worker); };
-export const closeWorkerGate=(store,job)=>{ store.db.prepare('DELETE FROM same_job_attempt_gate WHERE job=?').run(job); };
 
-// limits.json "same_job_attempts": {"enabled":true,"cap":3,"workers":["other-worker"]}. Absent or enabled:false means off.
-// cap counts every attempt, the first included. workers lists the other workers a job may be handed to.
+// limits.json "same_job_attempts": {"enabled":true,"cap":3}. cap counts every attempt, the first included. enabled:false turns
+// carrying off like "carry_jobs": false. "workers" is read by older versions only: who may take a job is the owner's repository
+// grants, checked at admission and again at each move.
 export function parseSameJobAttempts(value) {
   if(value===undefined) return undefined;
   if(value===null||typeof value!=='object'||Array.isArray(value)||typeof value.enabled!=='boolean') throw new Error('invalid same_job_attempts');
@@ -48,7 +54,18 @@ export function parseSameJobAttempts(value) {
   return value.enabled?{enabled:true,cap,workers}:undefined;
 }
 
-export const attemptsEnabled=store=>store.limits?.sameJobAttempts?.enabled===true;
+// limits.json: carry_jobs (default true), claim_silence_ms (how long a claim may go without work, default 30 minutes, 0 for no
+// default limit) and handback_cap (how often one worker may hand a job back, default 5). Older versions ignore all three.
+export function parseCarrySettings(value) {
+  const carryJobs=value.carry_jobs??true, claimSilenceMs=value.claim_silence_ms??1_800_000, handbackCap=value.handback_cap??5;
+  if(typeof carryJobs!=='boolean') throw new Error('invalid carry_jobs');
+  if(!Number.isSafeInteger(claimSilenceMs)||claimSilenceMs!==0&&(claimSilenceMs<60_000||claimSilenceMs>86_400_000)) throw new Error('invalid claim_silence_ms');
+  if(!Number.isInteger(handbackCap)||handbackCap<1||handbackCap>100) throw new Error('invalid handback_cap');
+  return {carryJobs:carryJobs&&value.same_job_attempts?.enabled!==false,claimSilenceMs,handbackCap};
+}
+export const carrying=store=>store.limits?.carryJobs===true;
+const attemptCap=store=>store.limits?.sameJobAttempts?.cap??3;
+const handbackCap=store=>store.limits?.handbackCap??5;
 
 const readRow=(db,job)=>{
   const row=db.prepare('SELECT revision,body FROM same_job_attempt_ledgers WHERE job=?').get(job);
@@ -57,7 +74,6 @@ const readRow=(db,job)=>{
   if(ledger.job!==job||ledger.revision!==row.revision) throw fail('attempt_ledger_invalid');
   return {revision:row.revision,ledger};
 };
-const insertLedger=(db,ledger)=>db.prepare('INSERT INTO same_job_attempt_ledgers(job,revision,body) VALUES(?,?,?)').run(ledger.job,ledger.revision,JSON.stringify(ledger));
 // Compare-and-swap on the revision the caller read in this same transaction.
 const writeLedger=(db,expected,next)=>{
   const {changes}=db.prepare('UPDATE same_job_attempt_ledgers SET revision=?,body=? WHERE job=? AND revision=?')
@@ -66,6 +82,7 @@ const writeLedger=(db,expected,next)=>{
 };
 const need=db=>{ if(!db.isTransaction) throw fail('attempt_writer_required'); };
 const repoOf=payload=>(payload.inputs??[]).map(i=>i?.github_repo).filter(r=>typeof r==='string').sort().join(',')||'none';
+const usesRepo=payload=>(payload.inputs??[]).some(i=>i?.github_repo!==undefined);
 
 // Same grants, execution class and scope for every worker; only the worker and its repository grant differ.
 function routeFor(a,payload,worker) {
@@ -73,68 +90,103 @@ function routeFor(a,payload,worker) {
     scope:String(payload.execution_scope),reader:'owner',execution:String(a.execution??'host'),
     capabilities:a.required_capabilities??'none'};
 }
+const profileOf=store=>store.destinationProfile?.()??store.workers;
+const claimContext=a=>({requestId:a.request_id,execution:a.execution??'host',
+  requiredCapabilities:a.required_capabilities?JSON.parse(a.required_capabilities):null});
+// Jobs whose claims the Store governs by its ordinary rules. Protocol, policy-queue and legacy jobs keep their own.
+const ordinary=(store,a)=>!!a&&!w1IsLegacyRow(a)&&!store.isProtocolJob(a.request_id)&&!store.pullQueue.row(a.request_id);
+const assignmentRow=(db,id)=>db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id);
 
-// A grant was written (new claim, takeover or a new epoch of the held claim). The first grant of an eligible job
-// opens its ledger; a later grant must come from the current attempt's own worker and only moves that attempt's grant.
+// The grant checks a claim by this worker meets now: the bridge knows it, the owner allows it for the job's repository, the
+// destination it would disclose to is the approved one, and it admits the job's required tools. Never widens a grant.
+export function allowedNow(store,worker,payload,{requestId=payload.request_id,execution='host',requiredCapabilities=null}={}) {
+  try {
+    if(!canSee(store.workers,worker,worker)) return false;
+    const profile=profileOf(store);
+    if(!profile.legacy&&(payload.inputs??[]).some(input=>input?.github_repo!==undefined&&
+      !profile.allowsRepo(worker,input.github_repo)&&!repoConfirmed(store.db,requestId,worker,input.github_repo))) return false;
+    const approval=store.destinationApproval(requestId);
+    if(!store.destinationClaimable(approval,store.destinationSnapshot(worker,execution,payload,{required:!!approval}))) return false;
+    if(requiredCapabilities) store.admitClaimCapabilities?.(worker,execution,requiredCapabilities);
+    return true;
+  } catch { return false; }
+}
+
+// Called inside the transaction that admits a job. named: the sender chose the worker, so the job never moves.
+export function openAtAdmission(store,id,{named=true,minutes}={}) {
+  if(!carrying(store)) return;
+  const db=store.db; need(db);
+  const a=assignmentRow(db,id);
+  if(!ordinary(store,a)||readRow(db,id)||hasLocalAttachment(db,id)||store.workerPushAsk(id)) return;
+  const payload=JSON.parse(a.payload);
+  try { validateAssignmentAttemptControls(payload); } catch { return; }
+  const policy=payload.attempts??{}, worker=a.target_worker;
+  if(!['read-only','implementation'].includes(payload.execution_scope)||typeof policy.pin==='string'&&policy.pin!==worker) return;
+  const pinned=named||policy.pin!==undefined?worker:undefined;
+  const others=pinned?[]:[...store.workers.workers.keys()].filter(name=>name!==worker&&allowedNow(store,name,payload,claimContext(a)));
+  if(!others.length&&minutes===undefined) return;
+  // valid_until bounds queue pickup, not the run, so the ledger carries no deadline of its own.
+  const ledger=openAttemptLedger({enabled:true,job:id,revision:1,deadline:Number.MAX_SAFE_INTEGER,cap:attemptCap(store),
+    routes:[worker,...others].map(name=>routeFor(a,payload,name)),firstRoute:routeFor(a,payload,worker),
+    writesFenced:true,ownerConsent:true,externalActions:false,attachments:false,pinned,handOver:policy.opt_out!==true&&!pinned});
+  db.prepare('INSERT INTO same_job_attempt_ledgers(job,revision,body) VALUES(?,?,?)')
+    .run(id,ledger.revision,JSON.stringify({...ledger,...(minutes===undefined?{}:{minutes})}));
+  store.lifecycle(id,'attempt_opened','system',`attempt 1 worker=${worker} cap=${ledger.cap}`,{claim_id:null,epoch:null,worker});
+}
+
+export const statedMinutes=(db,id)=>readRow(db,id)?.ledger.minutes;
+export const admittedWorker=(db,id)=>readRow(db,id)?.ledger.attempts[0].route.worker;
+
+// The epoch of the last grant of the attempt before the current one; 0 while no attempt has ended. A claim at or below it
+// belongs to an ended attempt: its checkout, uploads and checks are not part of the job's work any more.
+export const attemptFloor=(db,id)=>readRow(db,id)?.ledger.attempts.at(-2)?.grant?.epoch??0;
+// The claim ids of the current attempt, or null while every claim of the job counts.
+export function currentAttemptClaims(db,id) {
+  const floor=attemptFloor(db,id);
+  if(!floor) return null;
+  return new Set(db.prepare("SELECT DISTINCT claim_id FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").all(id,floor).map(r=>r.claim_id));
+}
+
+// True when this new claim's job ended its last attempt at the claim before it. Called before the grant is recorded.
+export function startsAttempt(db,id,claimId) {
+  const floor=attemptFloor(db,id);
+  return floor>0&&db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId)?.epoch===floor+1;
+}
+// What the claim reply says to the first claim of an attempt that follows another worker's.
+export const movedClaimFields=(db,id,epoch)=>{
+  const attempts=readRow(db,id)?.ledger.attempts;
+  return attempts?.length>1&&epoch===(attempts.at(-2).grant?.epoch??0)+1
+    ?{checkout:'clean',moved_from_attempt:attempts.length-1,note:'This job was moved to you. The checkout is clean at the pinned commit: nothing an earlier worker changed is in it. Start from the brief.'}:{};
+};
+
+// A grant was written (new claim, takeover or a new epoch of the held claim). It must come from the current attempt's worker.
 export function recordGrant(store,id,{claim_id,epoch,worker}) {
-  if(!attemptsEnabled(store)) return;
   const db=store.db; need(db);
   const held=readRow(db,id);
-  const grant={claim:claim_id,epoch,worker};
-  if(held) {
-    const {ledger}=held, cur=ledger.attempts.at(-1);
-    if(ledger.terminal) throw fail('stale_attempt_authority','this job already ended; no attempt can take a grant');
-    if(cur.route.worker!==worker) throw fail('attempt_worker_mismatch',`attempt ${cur.number} is bound to ${cur.route.worker}; ${worker} cannot take its grant`);
-    const {expired,expirySignal,...rest}=cur;
-    const next={...ledger,revision:ledger.revision+1,attempts:[...ledger.attempts.slice(0,-1),{...rest,stage:'claimed',disclosed:true,grant}]};
-    writeLedger(db,held.revision,next);
-    return;
-  }
-  const a=db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id);
-  if(!a) return;
-  const payload=JSON.parse(a.payload);
-  // Legacy rows can replay and use ordinary claims, but cannot gain a new attempt ledger.
-  try { validateAssignmentAttemptControls(payload); } catch { return; }
-  const policy=payload.attempts??{};
-  // Read-only work with no output paths and no local attachment: the scope the core accepts. Anything else stays a legacy job.
-  if(payload.execution_scope!=='read-only'||payload.output_paths?.length||hasLocalAttachment(db,id)) return;
-  const pinned=typeof policy.pin==='string'?policy.pin:undefined;
-  if(pinned!==undefined&&pinned!==worker) return;
-  const setting=store.limits.sameJobAttempts;
-  const first=routeFor(a,payload,worker);
-  const names=[...new Set([worker,...setting.workers])];
-  // valid_until is the queue pickup bound, not a job evaluation deadline: using it would refuse the report of a long run. No
-  // requester-set absolute deadline is wired yet, so the ledger carries none (the core still checks one when it is set).
-  const deadline=Number.MAX_SAFE_INTEGER;
-  const ledger=openAttemptLedger({enabled:true,job:id,revision:1,deadline,cap:setting.cap,
-    routes:names.map(n=>routeFor(a,payload,n)),firstRoute:first,publicReadOnly:true,ownerConsent:true,
-    externalActions:false,attachments:false,pinned,
-    // A native protocol job has fixed grant deadlines and a relationship-bound job names its counterpart: both stay visible but never move.
-    handOver:policy.opt_out!==true&&pinned===undefined&&!store.isProtocolJob(id)&&a.relationship_id==null});
-  ledger.attempts[0]={...ledger.attempts[0],stage:'claimed',disclosed:true,grant};
-  insertLedger(db,ledger);
-  store.lifecycle(id,'attempt_opened','system',`attempt 1 worker=${worker} cap=${setting.cap}`,{claim_id,epoch,worker});
+  if(!held) return;
+  const {ledger}=held, cur=ledger.attempts.at(-1);
+  if(ledger.terminal) throw fail('stale_attempt_authority','this job already ended; no attempt can take a grant');
+  if(cur.route.worker!==worker) throw fail('attempt_worker_mismatch',`attempt ${cur.number} is bound to ${cur.route.worker}; ${worker} cannot take its grant`);
+  const {expired,expirySignal,...rest}=cur;
+  writeLedger(db,held.revision,{...ledger,revision:ledger.revision+1,
+    attempts:[...ledger.attempts.slice(0,-1),{...rest,stage:'claimed',disclosed:true,grant:{claim:claim_id,epoch,worker}}]});
 }
 
 // The Store has just decided, in its own writer, that this exact claim's grant ended by silence, lease expiry or run-cap end.
 // The ledger is fenced for that epoch only. An observation from any other epoch changes nothing.
 export function recordExpiry(store,claim,qualifiedSignal) {
-  if(!attemptsEnabled(store)) return;
   const db=store.db; need(db);
   const held=readRow(db,claim.request_id);
   if(!held||held.ledger.terminal) return;
   const cur=held.ledger.attempts.at(-1);
   if(cur.grant?.claim!==claim.claim_id||cur.grant.epoch!==claim.epoch||cur.grant.worker!==claim.worker||cur.expired===true) return;
-  const next=fenceAttemptExpiry(held.ledger,{job:claim.request_id,attempt:cur.number,grant:cur.grant,revision:held.revision,qualifiedSignal});
-  writeLedger(db,held.revision,next);
+  writeLedger(db,held.revision,fenceAttemptExpiry(held.ledger,{job:claim.request_id,attempt:cur.number,grant:cur.grant,revision:held.revision,qualifiedSignal}));
   store.lifecycle(claim.request_id,'attempt_expired','system',`attempt ${cur.number}: ${qualifiedSignal}`,claim);
 }
 
 // True when the ledger fenced this exact claim at expiry: that epoch can no longer continue or report.
 export function isFenced(store,claim) {
-  if(!attemptsEnabled(store)) return false;
-  const held=readRow(store.db,claim.request_id);
-  const cur=held?.ledger.attempts.at(-1);
+  const cur=readRow(store.db,claim.request_id)?.ledger.attempts.at(-1);
   return cur?.expired===true&&cur.grant?.claim===claim.claim_id&&cur.grant.epoch===claim.epoch;
 }
 
@@ -142,7 +194,6 @@ export function isFenced(store,claim) {
 // terminal, or the report names an epoch that is not the ledger's. An exact replay of an accepted report is read-only and
 // passes through to the Store's own receipt check. Nothing here releases a lane or proves a stop.
 export function assertReportAuthority(store,id,claimId) {
-  if(!attemptsEnabled(store)) return;
   const db=store.db; need(db);
   const held=readRow(db,id);
   if(!held) return;
@@ -150,9 +201,11 @@ export function assertReportAuthority(store,id,claimId) {
   // A cancelled job keeps a late report as audit evidence only (finishOnce); the ledger has nothing to add there.
   if(db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='cancelled'").get(id)) return;
   const c=db.prepare('SELECT claim_id,epoch,worker FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
-  const cur=held.ledger.attempts.at(-1);
   // An epoch the claims row no longer holds is refused by the Store's own claim check (claim_superseded), which the worker already understands.
   if(!c) return;
+  const cur=held.ledger.attempts.at(-1), before=held.ledger.attempts.at(-2)?.grant?.epoch??0;
+  // A grant written by a version that does not keep the ledger is newer than anything the ledger knows: the claim check decides.
+  if(cur.grant?c.epoch>cur.grant.epoch:c.worker===cur.route.worker&&c.epoch>before) return;
   try {
     assertCurrentAttemptGrant(held.ledger,{job:id,attempt:cur.number,grant:{claim:c.claim_id,epoch:c.epoch,worker:c.worker},
       revision:held.revision,now:store.nowMs(),currentAuthority:true});
@@ -166,7 +219,6 @@ export function assertReportAuthority(store,id,claimId) {
 
 // A result or a cancel closes the ledger.
 export function settleTerminal(store,id) {
-  if(!attemptsEnabled(store)) return;
   const db=store.db; need(db);
   const held=readRow(db,id);
   if(!held||held.ledger.terminal) return;
@@ -175,8 +227,6 @@ export function settleTerminal(store,id) {
 
 // The owner's read of every attempt. Absent for a job with no ledger, so a legacy job's read is unchanged.
 export function attemptsView(db,id) {
-  const exists=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='same_job_attempt_ledgers'").get();
-  if(!exists) return null;
   const held=readRow(db,id);
   if(!held) return null;
   const {ledger}=held;
@@ -189,72 +239,226 @@ export function attemptsView(db,id) {
     ...(ledger.terminal?{closed:true}:{}),...(ledger.outcome?{outcome:ledger.outcome,verified_workers:ledger.verifiedWorkers}:{}),list};
 }
 
-// A later grant of a job whose current attempt is bound to `worker` may take the job's abandoned claim row from the worker of the
-// attempt before it. Anything else keeps the Store's rule that a claim never changes workers.
-export function mayTakeOver(store,id,old,worker) {
-  if(!attemptsEnabled(store)||old.state!=='abandoned') return false;
-  const held=readRow(store.db,id);
-  const cur=held?.ledger.attempts.at(-1);
-  return !!cur&&!held.ledger.terminal&&held.ledger.attempts.length>1&&cur.stage==='queued'&&cur.route.worker===worker;
-}
+// Jobs that were handed to this worker. The assignment keeps the relationship it was admitted under, so ending the worker's own
+// relationship must reach these too.
+export const movedTo=(db,worker)=>db.prepare(`SELECT a.request_id FROM same_job_attempt_ledgers l JOIN assignments a ON a.request_id=l.job
+  WHERE a.target_worker=? AND a.status IN ('queued','claimed') AND json_array_length(l.body,'$.attempts')>1`).all(worker).map(r=>r.request_id);
 
-// The route would pass the grant checks a claim by this worker meets now: it is a worker the bridge knows, the approved
-// destination (if any) is the one it would disclose to, its pinned source is ready and it admits the job's tools. Read live in the
-// writer's transaction, so the observation cannot be older than the move it supports.
-function routeReady(store,a,payload,worker) {
+const heard=(store,worker)=>store.activeSubscriptions().some(sub=>sub.worker===worker)||
+  !!store.db.prepare('SELECT 1 FROM worker_calls WHERE worker=? AND minute>=? LIMIT 1').get(worker,Math.floor((store.nowMs()-HEARD_MS)/60000));
+
+// Whether `to` may take this job from `from`: allowed now, reachable, with no narrower way to work on it and no wider grant.
+function mayReceive(store,a,payload,from,to) {
+  if(!allowedNow(store,to,payload,claimContext(a))||store.holdingBreak(to)||!heard(store,to)) return false;
   try {
-    if(!canSee(store.workers,worker,worker)) return false;
-    const approval=store.destinationApproval(a.request_id);
-    const current=store.destinationSnapshot(worker,a.execution,payload,{required:!!approval});
-    if(!store.destinationClaimable(approval,current)) return false;
-    store.requireRepositoryReady(payload,worker);
-    if(a.required_capabilities) store.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
-    return true;
+    if(usesRepo(payload)&&!store.workers.legacy) {
+      const reads=worker=>profileOf(store).workers.get(worker)?.workspaceAllowed===true;
+      if((payload.execution_scope==='implementation'||reads(from))&&!reads(to)) return false;
+    }
+    // The job keeps its admitted relationship; the new worker's own must be live and must allow exactly as much.
+    const next=store.relationshipForSubmission(to);
+    const was=a.relationship_id&&store.db.prepare('SELECT publish_grant,worker_push_grant FROM relationships WHERE relationship_id=?').get(a.relationship_id);
+    return (was?.publish_grant??null)===(next?.publish_grant??null)&&(was?.worker_push_grant??null)===(next?.worker_push_grant??null);
   } catch { return false; }
 }
 
-// The one move primitive. The Store has just requeued an abandoned claim in this transaction. If the ledger allows a hand-over
-// and an untried approved worker is ready, the attempt ends with its typed reason and a new attempt opens for that worker at the
-// queue tail, with the job's target worker changed in the same transaction. The old attempt must have an accepted release basis:
-// stop proof, or a fence the Store qualifies as having no outside effect. Expiry or a quiet run alone never moves a job.
-// Returns {from,to} when it moved; null otherwise (the job stays queued for the same worker, as before).
-export function handOverAfterRelease(store,old,{endType}) {
-  if(!attemptsEnabled(store)) return null;
-  const db=store.db; need(db);
-  const id=old.request_id, held=readRow(db,id);
+// Whether this exact, still-current grant may end and the job pass on, and to whom. Read-only.
+function movePlan(store,old,how) {
+  if(!carrying(store)) return null;
+  const db=store.db, id=old.request_id, held=readRow(db,id);
   if(!held||held.ledger.terminal||held.ledger.handOver!==true) return null;
   const {ledger}=held, cur=ledger.attempts.at(-1);
   if(cur.grant?.claim!==old.claim_id||cur.grant.epoch!==old.epoch||cur.route.worker!==old.worker) return null;
+  if(ledger.attempts.length>=ledger.cap||how==='refused'&&ledger.attempts.some(x=>x.endReason==='refused')) return null;
+  // A host check of the ending attempt must be over, so none of its output can appear as the next worker's evidence.
+  if(db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id)) return null;
   const stopProved=!!db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(id,old.claim_id);
   const basis=stopProved?'verified_stop':store.fenceReleases(old)?'qualified_no_outside_effect':null;
-  if(basis===null) return null;
-  const a=db.prepare("SELECT * FROM assignments WHERE request_id=? AND status='queued'").get(id);
-  if(!a) return null;
+  if(basis===null||store.workerPushAsk(id)) return null;
+  const a=assignmentRow(db,id);
+  if(!ordinary(store,a)) return null;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return null; }
-  const now=store.nowMs(), generation=`boot:${store.leaseBootId??store.startedMs}`;
-  for(const route of ledger.routes) {
-    if(ledger.attempts.some(x=>x.route.worker===route.worker)||!routeReady(store,a,payload,route.worker)) continue;
-    try {
-      moveAttemptInTransaction(db,{job:id,expectedRevision:held.revision,readFacts:()=>({now,consent:true,route,available:true,generation,
-        observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
-        retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:endType}})});
-    } catch(error) {
-      // The cap is spent or the core refused the move: the job stays with its worker, exactly as without hand-over.
-      if(error.code==='attempt_route_not_approved'||error.code==='attempt_release_unproved') return null;
-      throw error;
-    }
-    const at=store.stamp();
+  const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(db,worker,store.nowMs()).evidenced_mode);
+  const routes=ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,old.worker,route.worker))
+    .sort((x,y)=>listening(y.worker)-listening(x.worker));
+  return routes.length?{held,cur,basis,payload,routes}:null;
+}
+export const mayMove=(store,claim,how)=>movePlan(store,claim,how)!==null;
+
+// The one move. The Store has just requeued this abandoned claim in this transaction. The attempt ends with its reason and a new
+// one opens for the next worker, with the job's target worker changed in the same transaction. Returns {from,to}, or null when
+// the job stays with its worker. finish: the digest of the report that asked for the move, so a retry gets the same answer.
+export function tryMove(store,old,how,{said,finish}={}) {
+  const db=store.db; need(db);
+  const plan=movePlan(store,old,how);
+  if(!plan||!db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='queued'").get(old.request_id)) return null;
+  const id=old.request_id, {held,cur,basis,payload}=plan;
+  for(const route of plan.routes) {
+    // Each worker has its own copy of the pinned repository; the next one gets the admitted commits before it can be offered the job.
+    try { store.copyRepositoryPin?.(payload,old.worker,route.worker); store.requireRepositoryReady(payload,route.worker); }
+    catch { continue; }
+    const now=store.nowMs(), generation=`boot:${store.leaseBootId??store.startedMs}`;
+    const unfenced=how==='worker_dark'&&store.workerUnmediatedEffects(old.worker)===true;
+    moveAttemptInTransaction(db,{job:id,expectedRevision:held.revision,readFacts:()=>({now,consent:true,route,available:true,generation,
+      observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
+      retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:how,said,unfenced}})});
     openWorkerGate(store,id,route.worker);
     const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
       passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,old.worker);
+    // The ended claim row carries the next worker too, so a version without the ledger lets that worker claim the job.
+    db.prepare('UPDATE claims SET worker=? WHERE request_id=? AND claim_id=?').run(route.worker,id,old.claim_id);
     closeWorkerGate(store,id);
     if(changes!==1) throw fail('attempt_revision_changed');
     db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
-    store.deadlines.closePickup(id,'re_placed',at);
-    store.lifecycle(id,'attempt_ended','system',`attempt ${cur.number}: ${endType}`,old);
+    store.deadlines.closePickup(id,'re_placed',store.stamp());
+    store.lifecycle(id,'attempt_ended',finish?`worker:${old.subject}`:'system',`attempt ${cur.number}: ${how}${finish?` finish=${finish}`:''}`,old);
     store.lifecycle(id,'queued','system',`handed_over to ${route.worker}`,null);
     return {from:old.worker,to:route.worker};
   }
   return null;
+}
+export const openWorkerGate=(store,job,worker)=>{ need(store.db); store.db.prepare('INSERT OR REPLACE INTO same_job_attempt_gate(job,worker) VALUES(?,?)').run(job,worker); };
+export const closeWorkerGate=(store,job)=>{ store.db.prepare('DELETE FROM same_job_attempt_gate WHERE job=?').run(job); };
+
+// One wake per job and reason: the lifecycle row is the record that the sender was told, written with the wake.
+function tellOnce(store,claim,why,text) {
+  const db=store.db, id=claim.request_id; need(db);
+  if(db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='attempt_expired' AND reason=?").get(id,`owner_told:${why}`)) return;
+  store.lifecycle(id,'attempt_expired','system',`owner_told:${why}`,claim);
+  const note=`[bridge] BLOCKED: ${text} You can run it yourself instead: dalan cancel ${id}, then do the task.`, at=store.stamp();
+  db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,claim.worker);
+  // No claim epoch in the body: a later claim must not withdraw this message before the sender has it.
+  db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
+    .run(`evt_told_${why}_${id}`,store.deliveryKind(id,'blocker'),id,JSON.stringify({note}),at);
+}
+
+const endKind=disposition=>disposition?.detail==='refused'?'refused'
+  :disposition?.end_kind==='tool_unavailable'||disposition?.detail==='no_worker_started'?'declined':'handed_back';
+// Releases that put the job back in the queue as a plain hand-back. A release after a question is a park, not one.
+const handbacks=(db,id,after)=>db.prepare(`SELECT end_context_json FROM voluntary_release_receipts r WHERE request_id=? AND epoch>?
+  AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=r.request_id AND p.claim_id=r.claim_id)`).all(id,after)
+  .filter(r=>endKind(r.end_context_json&&JSON.parse(r.end_context_json))==='handed_back').length;
+
+const sentence=text=>String(redactOutput(String(text??''))).replace(/\s+/g,' ').trim().slice(0,200);
+// The job ends with a report from the bridge: what each run did, then what to do next.
+function endJob(store,old,outcome,summary,reason) {
+  const id=old.request_id;
+  const notes=store.db.prepare("SELECT note FROM progress WHERE request_id=? AND note NOT LIKE '[bridge]%' ORDER BY id DESC LIMIT 5").all(id).reverse()
+    .map(r=>`- ${sentence(r.note)}`);
+  const runs=runsView(store,id).map((run,i)=>`${i+1}. ${run.worker}: ${run.words}${run.note?` ${run.note}`:''}`);
+  const result=[summary,'',...runs,...(notes.length?['','Last progress notes:',...notes]:[]),'',
+    `Run it yourself: the brief is in "dalan get ${id}". Dalan did not apply any of these attempts to your repository.`].join('\n');
+  return {ended:{receipt_id:store.systemTerminalReportInTransaction(id,old,outcome,summary,result,reason),failed:reason}};
+}
+
+// Runs after a worker's own release requeued the job. disposition: the release's end_context. said: its note.
+export function afterRelease(store,old,{disposition,said}) {
+  const db=store.db, id=old.request_id;
+  if(!carrying(store)||!ordinary(store,assignmentRow(db,id))) return null;
+  const how=endKind(disposition), words=sentence(said);
+  if(how!=='handed_back') {
+    const moved=tryMove(store,old,how,{said:words});
+    if(moved) return {moved};
+    const because=words?`: "${words}"`:'';
+    return how==='refused'
+      ?endJob(store,old,'refused_by_provider',`refused_by_provider: ${refusals(store,id,{worker:old.worker,said:words})}`,'refused_by_provider')
+      :endJob(store,old,'failed',`declined: ${old.worker} said it cannot do this job${because}, and no other worker can take it`,'attempt_declined');
+  }
+  const cap=handbackCap(store), floor=attemptFloor(db,id);
+  // This release is not in the receipts yet.
+  const mine=handbacks(db,id,floor)+1, total=handbacks(db,id,0)+1;
+  if(mine<cap) return null;
+  const moved=tryMove(store,old,how,{said:words});
+  if(moved) {
+    tellOnce(store,old,'cap',`${old.worker} handed this job back ${mine} times without finishing it. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} does not finish it either, Dalan stops.`);
+    return {moved};
+  }
+  if(floor>0||total>=2*cap) {
+    const runs=runsView(store,id), workers=new Set(runs.map(r=>r.worker)).size;
+    return endJob(store,old,'failed',`attempts_exhausted: Dalan stopped after ${runs.length} attempts by ${workers} worker${workers===1?'':'s'}; none finished.`,'attempts_exhausted');
+  }
+  tellOnce(store,old,'cap',`${old.worker} handed this job back ${mine} times without finishing it, and no other worker can take it. Dalan stops after ${2*cap}.`);
+  return null;
+}
+const refusals=(store,id,last)=>{
+  const first=readRow(store.db,id)?.ledger.attempts.find(a=>a.endReason==='refused');
+  const one=(worker,said)=>`${worker} refused this task${said?`: "${said}"`:''}`;
+  return [first&&one(first.route.worker,first.said),one(last.worker,last.said)].filter(Boolean).join('; ');
+};
+
+// Runs after an expired run (silence, lease, or never started) requeued the job.
+export function afterExpiry(store,old) {
+  if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return null;
+  const moved=tryMove(store,old,'worker_dark');
+  if(moved) return {moved};
+  tellOnce(store,old,'wait',`${old.worker} went quiet on this job and no other worker can take it. It waits for ${old.worker}.`);
+  return null;
+}
+
+// A moved or requeued job nobody has picked up for the silence limit: the sender is told once.
+export function noticeUnclaimed(store,limit=20) {
+  const ms=store.limits?.claimSilenceMs;
+  if(!carrying(store)||!(ms>0)) return;
+  const rows=store.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
+    WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=?
+    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed'))
+    AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=a.request_id AND p.state='parked')
+    AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
+    AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
+    ORDER BY c.abandoned_at LIMIT ?`).all(new Date(store.nowMs()-ms).toISOString(),limit);
+  if(!rows.length) return;
+  store.inTransaction(()=>{
+    for(const claim of rows) if(ordinary(store,assignmentRow(store.db,claim.request_id)))
+      tellOnce(store,claim,'unclaimed',`this job has waited ${Math.round(ms/60000)} min for ${claim.worker} and ${claim.worker} has not taken it.`);
+  });
+}
+
+// The way a finish ends an attempt instead of the job: a safety refusal, or a blocked report that says this worker could not do
+// it and delivered nothing. Every other ending is the job's report.
+export const finishEnds=({outcome,reason,delivered})=>outcome==='refused_by_provider'?'refused'
+  :outcome==='blocked'&&CANNOT_REASONS.has(reason)&&!delivered?'declined':null;
+export const finishDigest=({outcome,summary,result,failureType,artifactIds})=>createHash('sha256')
+  .update(JSON.stringify([outcome,summary??'',result??'',failureType??null,[...(artifactIds??[])].sort()])).digest('hex');
+export const movedReply=(id,claimId,duplicate=false)=>({request_id:id,claim_id:claimId,duplicate,moved:true,terminal:true,result_authority:false,
+  guidance:'Your report was taken and Dalan gave this job to another worker. Nothing more is needed from you for it; call list_pending for your next job.'});
+// The answer a moved finish already got, for an exact retry by the same worker. Any other body is a stale claim as usual.
+export function movedFinishReplay(db,id,claimId,subject,worker,sent) {
+  const row=db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='attempt_ended' AND actor=? AND worker=? AND reason LIKE ?")
+    .get(id,claimId,`worker:${subject}`,worker,`% finish=${finishDigest(sent)}`);
+  return row?movedReply(id,claimId,true):null;
+}
+
+const runEnd=reason=>reason==='run_cap_ended'?'run_limit':reason==='handoff_start_expired'?'never_started'
+  :/^(silent|unworked|lease_expired)/.test(reason??'')?'worker_dark':reason==='worker_released'?null:'withdrawn';
+const minutesBetween=(from,to)=>Math.max(0,Math.round((Date.parse(to)-Date.parse(from))/60000));
+// Every run of a job in plain words, from its lifecycle: who held it and how that run ended.
+export function runsView(store,id) {
+  const db=store.db, runs=[];
+  let open=null;
+  for(const e of db.prepare("SELECT claim_id,worker,type,at,reason FROM lifecycle_events WHERE request_id=? AND type IN ('claimed','abandoned','attempt_ended','completed','cancelled') ORDER BY id").all(id)) {
+    if(e.type==='claimed') {
+      if(!open) runs.push(open={worker:e.worker,from:e.at,claim:e.claim_id});
+      else open.claim=e.claim_id;
+    } else if(e.type==='attempt_ended') {
+      const run=runs.findLast(r=>r.claim===e.claim_id), how=/^attempt \d+: (\w+)/.exec(e.reason??'')?.[1];
+      if(run&&how) Object.assign(run,{how,moved:true});
+    } else if(open) {
+      Object.assign(open,{to:e.at,how:e.type==='abandoned'?runEnd(e.reason):e.type});
+      open=null;
+    }
+  }
+  const attempts=readRow(db,id)?.ledger.attempts??[];
+  return runs.map(run=>{
+    const receipt=run.how===null&&db.prepare('SELECT end_context_json FROM voluntary_release_receipts WHERE request_id=? AND claim_id=?').get(id,run.claim);
+    const how=run.to===undefined?'working':run.how??endKind(receipt?.end_context_json&&JSON.parse(receipt.end_context_json));
+    const attempt=attempts.find(a=>a.grant?.claim===run.claim&&a.stage==='ended');
+    const said=attempt?.said?`: "${attempt.said}"`:'';
+    const quiet=store.limits?.workerClaimSilenceMs?.[run.worker]??store.limits?.claimSilenceMs;
+    const words={working:'working',handed_back:`handed back after ${minutesBetween(run.from,run.to)} min`,
+      worker_dark:quiet>0?`went quiet; no work for ${Math.round(quiet/60000)} min`:'went quiet',never_started:'never started',
+      declined:`said it cannot${said}`,refused:`refused${said}${run.moved?' (moved once, brief unchanged)':''}`,
+      run_limit:'reached its run limit',completed:'finished',cancelled:'cancelled',withdrawn:'taken back by the owner'}[how];
+    return {worker:run.worker,how,words,...(attempt?.unfenced?{note:`${run.worker} may still have acted outside Dalan (for example pushed a branch).`}:{})};
+  });
 }

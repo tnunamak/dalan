@@ -11,157 +11,350 @@ import {recordGrant} from './same-job-attempts.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 import {parseWorkers} from './workers.mjs';
 
-const worker='dot', subject='local-principal', silence=540_000;
+const subject='local-principal', silence=540_000, repo='acme/app';
 const start=Date.parse('2026-12-12T22:00:00Z');
 const tmp=fs.mkdtempSync(path.join(process.env.HOME,'.tmp','same-job-attempts-'));
 test.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
 
-function fixture(t,{attempts={enabled:true,cap:3,workers:['muse']},file=':memory:',held=false}={}) {
-  let now=start,mono=5000;
-  const store=new Store(file,{w1QualifiedReservationWidth:8,now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot'});
-  store.limits.workerClaimSilenceMs={[worker]:silence};
-  if(attempts) store.limits.sameJobAttempts=attempts;
-  // An undeclared worker's expired jobs stay held (stop_unproved): expiry is then not stop proof and the lane stays charged.
-  if(held) store.workerUnmediatedEffects=()=>undefined;
-  t.after(()=>{try{store.db.close();}catch{}});
-  const submit=(id,extra={})=>store.submit({schema_version:1,request_id:id,brief:'A fixture job.',inputs:[],expected_output:'Result',execution_scope:'read-only',...extra},{mode:'none'},null,'owner');
-  const claim=(id,acq='run-a')=>store.claim(id,'runner',subject,8,null,worker,acq,3_600_000);
-  const ledger=id=>store.db.prepare('SELECT revision,body FROM same_job_attempt_ledgers WHERE job=?').get(id);
-  return {store,submit,claim,ledger,tick(ms){now+=ms;mono+=ms;}};
-}
 const refusal=(fn,code)=>assert.throws(fn,e=>{
   const body=(()=>{try{return JSON.parse(e.message);}catch{return {};}})();
   return e.code===code||body.error===code;
 },`expected ${code}`);
 
-test('the setting parses, defaults to off, and rejects bad values',t=>{
+// Named workers, each with a live built-in connection, so a job can pass from one to the next. profile() is read at every
+// check, so a test can revoke or narrow a grant while a job is running.
+const conn={dot:'conn-dot',muse:'conn-muse',kite:'conn-kite'};
+function bridge(t,{names=['dot','muse'],worker={},limits={},file=':memory:',repositoryReady,copyRepositoryPin}={}) {
+  let now=start,mono=5000;
+  const parse=config=>parseWorkers({workers:config},{builtin:true,builtinConnectionIds:()=>Object.values(conn)});
+  const config=Object.fromEntries(names.map(name=>[name,{unmediated_effects:false,repos:[repo],...worker[name]}]));
+  let workers=parse(config);
+  const store=new Store(file,{capacity:8,now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot',workers,destinationProfile:()=>workers,
+    connectionIsLive:id=>Object.values(conn).includes(id),...(repositoryReady?{repositoryReady}:{}),...(copyRepositoryPin?{copyRepositoryPin}:{})});
+  Object.assign(store.limits,{carryJobs:true,claimSilenceMs:silence,handbackCap:3,...limits});
+  for(const name of names)
+    store.subscribe(`sub-${name}`,`https://inert-${name}.invalid/hook`,'synthetic-fixture-key',new Date(now+86_400_000*30).toISOString(),subject,name,
+      {builtin:true,issuer:'fixture',connection_id:conn[name],connection:{worker:name}});
+  t.after(()=>{try{store.db.close();}catch{}});
+  let runs=0;
+  // named: the sender chose the worker. An unnamed job was placed on `to` by Dalan.
+  const submit=(id,{to=names[0],named=false,minutes,...extra}={})=>{
+    const a={schema_version:1,request_id:id,brief:'A fixture job.',inputs:[],expected_output:'Result',execution_scope:'read-only',...extra};
+    // The optional arguments between defaultExecution and placement, at their declared defaults.
+    return store.submit(a,{mode:'none'},null,'owner',false,null,'normal',null,a,null,to,'worker','worker',
+      null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named,minutes});
+  };
+  const claim=(name,id,acq=`run-${++runs}`)=>store.claim(id,`runner-${name}`,subject,8,null,name,acq,3_600_000,null,conn[name]);
+  const release=(name,c,note,endContext)=>store.releaseWorkerClaim(c.request_id,c.claim_id,c.epoch,note,{subject,worker:name,connectionId:conn[name],endContext});
+  const finish=(name,c,outcome,summary,result='Result')=>store.finish(c.request_id,c.claim_id,outcome,summary,result,subject,null,name,null,null,conn[name]);
+  const job=id=>store.get(id);
+  const events=(id,type)=>store.db.prepare('SELECT reason FROM lifecycle_events WHERE request_id=? AND type=? ORDER BY id').all(id,type).map(r=>r.reason);
+  // A job with no chat thread has its messages under the 'wait' kind.
+  const told=id=>store.db.prepare("SELECT body,state FROM notifications WHERE request_id=? AND kind IN ('blocker','wait') AND body LIKE '%[bridge] BLOCKED:%' ORDER BY rowid").all(id).map(r=>JSON.parse(r.body).note);
+  const ledger=id=>store.db.prepare('SELECT revision,body FROM same_job_attempt_ledgers WHERE job=?').get(id);
+  return {store,submit,claim,release,finish,job,events,told,ledger,
+    listed:name=>store.listPending(name).map(x=>x.request_id),
+    configure:next=>{workers=parse(next(structuredClone(config)));store.workers=workers;},
+    tick(ms){now+=ms;mono+=ms;},
+    quiet(ms=silence+60_000){now+=ms;mono+=ms;return store.sweepStaleLeases();}};
+}
+const attempts=job=>job.attempts.list.map(a=>[a.number,a.worker,a.stage,a.end_reason??null]);
+const words=job=>(job.runs??[]).map(r=>`${r.worker}: ${r.words}`);
+
+test('the settings default to on, parse and reject bad values; same_job_attempts.enabled false still turns carrying off',()=>{
   const file=path.join(tmp,'limits.json');
-  const write=value=>fs.writeFileSync(file,JSON.stringify(value===undefined?{}:{same_job_attempts:value}),{mode:0o600});
-  write(undefined); assert.equal(loadRedeliveryLimits(file).sameJobAttempts,undefined);
-  write({enabled:false}); assert.equal(loadRedeliveryLimits(file).sameJobAttempts,undefined);
-  write({enabled:true}); assert.deepEqual(loadRedeliveryLimits(file).sameJobAttempts,{enabled:true,cap:3,workers:[]});
-  write({enabled:true,cap:2,workers:['muse']}); assert.deepEqual(loadRedeliveryLimits(file).sameJobAttempts,{enabled:true,cap:2,workers:['muse']});
-  for(const bad of [null,[],{},{enabled:'yes'},{enabled:true,cap:0},{enabled:true,cap:11},{enabled:true,workers:['A B']},{enabled:true,workers:['muse','muse']},{enabled:true,extra:1}]) {
-    write(bad); assert.throws(()=>loadRedeliveryLimits(file),/invalid same_job_attempts/);
+  const load=value=>{fs.writeFileSync(file,JSON.stringify(value),{mode:0o600});return loadRedeliveryLimits(file);};
+  const read=value=>{const l=load(value);return [l.carryJobs,l.claimSilenceMs,l.handbackCap];};
+  assert.deepEqual(read({}),[true,1_800_000,5]);
+  assert.deepEqual(read({carry_jobs:false,claim_silence_ms:0,handback_cap:2}),[false,0,2]);
+  assert.deepEqual(read({same_job_attempts:{enabled:false}}),[false,1_800_000,5]);
+  const missing=loadRedeliveryLimits(path.join(tmp,'absent.json'));
+  assert.deepEqual([missing.carryJobs,missing.claimSilenceMs,missing.handbackCap],[true,1_800_000,5]);
+  assert.deepEqual(load({same_job_attempts:{enabled:true,cap:2,workers:['muse']}}).sameJobAttempts,{enabled:true,cap:2,workers:['muse']});
+  for(const bad of [{carry_jobs:'yes'},{claim_silence_ms:1000},{claim_silence_ms:-1},{handback_cap:0},{handback_cap:101}])
+    assert.throws(()=>load(bad),/invalid (carry_jobs|claim_silence_ms|handback_cap)/,JSON.stringify(bad));
+  for(const bad of [null,[],{},{enabled:'yes'},{enabled:true,cap:0},{enabled:true,cap:11},{enabled:true,workers:['A B']},{enabled:true,extra:1}])
+    assert.throws(()=>load({same_job_attempts:bad}),/invalid same_job_attempts/,JSON.stringify(bad));
+});
+
+test('a ledger is opened at admission only when it can matter, and carrying off keeps today behaviour',t=>{
+  const off=bridge(t,{limits:{carryJobs:false}});
+  off.submit('job_off_1'); off.claim('dot','job_off_1');
+  assert.equal(off.ledger('job_off_1'),undefined);
+  assert.equal('attempts' in off.job('job_off_1'),false);
+  const f=bridge(t);
+  f.submit('job_two_allowed');
+  assert.deepEqual(attempts(f.job('job_two_allowed')),[[1,'dot','queued',null]]);
+  assert.equal(f.job('job_two_allowed').attempts.hand_over,true);
+  f.submit('job_named',{named:true});
+  assert.equal(f.ledger('job_named'),undefined,'a named job never moves');
+  f.submit('job_named_minutes',{named:true,minutes:120});
+  assert.deepEqual([f.job('job_named_minutes').attempts.pinned,f.job('job_named_minutes').attempts.hand_over],['dot',false]);
+  f.submit('job_opted_out',{attempts:{opt_out:true}});
+  assert.equal(f.job('job_opted_out').attempts.hand_over,false);
+  const one=bridge(t,{names:['dot']});
+  one.submit('job_only_one'); assert.equal(one.ledger('job_only_one'),undefined);
+  // A worker that is not allowed for the repository is not a second worker.
+  const narrow=bridge(t,{worker:{muse:{repos:['acme/other']}}});
+  narrow.submit('job_one_allowed',{inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]});
+  assert.equal(narrow.ledger('job_one_allowed'),undefined);
+});
+
+test('T1: an exact retry of an unnamed submit returns the same job with one ledger, also after the job moved',t=>{
+  const f=bridge(t);
+  f.submit('job_retry_one'); const before=f.ledger('job_retry_one').revision;
+  const a=f.job('job_retry_one').assignment;
+  assert.equal(f.submit('job_retry_one',{to:undefined,...a}).duplicate,true);
+  assert.equal(f.ledger('job_retry_one').revision,before);
+  f.claim('dot','job_retry_one'); f.quiet();
+  assert.equal(f.job('job_retry_one').target_worker,'muse');
+  assert.equal(f.submit('job_retry_one',{to:'dot',...a}).duplicate,true,'compared with the worker it was admitted to');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM assignments').get().n,1);
+});
+
+test('T2: a job whose sender named its worker stays with it when that worker goes quiet, and the sender is told once',t=>{
+  const f=bridge(t);
+  f.submit('job_named_quiet',{named:true}); f.claim('dot','job_named_quiet');
+  assert.deepEqual(f.quiet(),['job_named_quiet']);
+  assert.deepEqual([f.job('job_named_quiet').target_worker,f.job('job_named_quiet').status],['dot','queued']);
+  assert.deepEqual(f.told('job_named_quiet'),['[bridge] BLOCKED: dot went quiet on this job and no other worker can take it. It waits for dot. You can run it yourself instead: dalan cancel job_named_quiet, then do the task.']);
+  f.claim('dot','job_named_quiet'); f.quiet();
+  assert.equal(f.told('job_named_quiet').length,1,'told once');
+});
+
+test('T3: a silent worker job moves in one transaction, the next worker starts clean, and the old claim can do nothing',t=>{
+  const f=bridge(t);
+  f.submit('job_dark'); const first=f.claim('dot','job_dark');
+  assert.deepEqual(f.quiet(),['job_dark']);
+  const moved=f.job('job_dark');
+  assert.deepEqual([moved.target_worker,moved.status],['muse','queued']);
+  assert.deepEqual(attempts(moved),[[1,'dot','ended','worker_dark'],[2,'muse','queued',null]]);
+  assert.deepEqual([f.listed('muse'),f.listed('dot')],[['job_dark'],[]]);
+  assert.deepEqual(f.events('job_dark','queued').slice(-1),['handed_over to muse']);
+  assert.equal(f.told('job_dark').length,0,'a move after silence is shown in the job read, not sent as a message');
+  assert.throws(()=>f.claim('dot','job_dark'),/not found|invalid claim/);
+  refusal(()=>f.finish('dot',first,'completed','Old'),'stale_attempt_authority');
+  assert.throws(()=>f.store.progress('job_dark',first.claim_id,'still here',subject,false,'dot'));
+  const second=f.claim('muse','job_dark','run-2');
+  assert.deepEqual([second.epoch,second.checkout,second.moved_from_attempt],[2,'clean',1]);
+  assert.match(second.note,/nothing an earlier worker changed is in it/);
+  assert.equal(f.claim('muse','job_dark','run-2').duplicate,true);
+  assert.equal(f.finish('muse',second,'completed','Done').duplicate,false);
+  assert.equal(f.job('job_dark').attempts.closed,true);
+  assert.deepEqual(words(f.job('job_dark')),['dot: went quiet; no work for 9 min','muse: finished']);
+  assert.match(formatGetSummary(f.job('job_dark'),{id:'job_dark',cli:'dalan'}),/2 attempts so far:\n  1\. dot: went quiet; no work for 9 min\n  2\. muse: finished/);
+});
+
+test('a worker that can act outside Dalan: its silent job moves and the job read says it may still have acted',t=>{
+  const f=bridge(t,{worker:{dot:{unmediated_effects:true}}});
+  f.submit('job_outside'); f.claim('dot','job_outside'); f.quiet();
+  assert.equal(f.job('job_outside').target_worker,'muse');
+  f.claim('muse','job_outside');
+  assert.match(formatGetSummary(f.job('job_outside'),{id:'job_outside',cli:'dalan'}),/dot may still have acted outside Dalan \(for example pushed a branch\)\./);
+  // An undeclared worker keeps its claim: nothing moves until it comes back or a person decides.
+  const held=bridge(t); held.store.workerUnmediatedEffects=()=>undefined;
+  held.submit('job_undeclared'); held.claim('dot','job_undeclared');
+  assert.deepEqual(held.quiet(),[]);
+  assert.deepEqual([held.job('job_undeclared').target_worker,held.job('job_undeclared').status],['dot','claimed']);
+});
+
+test('T4: a job never moves to a worker that is not allowed for its repository now, whatever was allowed at submit',t=>{
+  const inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}];
+  for(const [name,change] of [['revoked',c=>{delete c.muse;return c;}],['narrowed',c=>{c.muse.repos=['acme/other'];return c;}]]) {
+    const f=bridge(t), id=`job_grant_${name}`;
+    f.submit(id,{inputs}); f.claim('dot',id);
+    f.configure(change); f.quiet();
+    assert.deepEqual([f.job(id).target_worker,f.job(id).attempts.list.length],['dot',1],name);
+  }
+  // Allowed only after submit: the set of workers is fixed at admission.
+  const late=bridge(t,{names:['dot','muse','kite'],worker:{muse:{repos:['acme/other']}}});
+  late.submit('job_late_grant',{inputs}); late.claim('dot','job_late_grant');
+  late.configure(c=>{c.muse.repos=[repo];return c;}); late.quiet();
+  assert.equal(late.job('job_late_grant').target_worker,'kite');
+  // No copy of the repository for the next worker, or a destination it would disclose to that nobody approved: no move.
+  const unready=bridge(t,{copyRepositoryPin:()=>{throw new Error('no copy');}});
+  unready.submit('job_no_copy',{inputs}); unready.claim('dot','job_no_copy'); unready.quiet();
+  assert.equal(unready.job('job_no_copy').target_worker,'dot');
+  const copies=[];
+  const ready=bridge(t,{copyRepositoryPin:(payload,from,to)=>copies.push([payload.request_id,from,to])});
+  ready.submit('job_copied',{inputs}); ready.claim('dot','job_copied'); ready.quiet();
+  assert.deepEqual(copies,[['job_copied','dot','muse']]);
+});
+
+test('T9: a job that can have effects outside Dalan by a granted write tool or a requested push is not moved',t=>{
+  const f=bridge(t);
+  f.submit('job_tool'); f.claim('dot','job_tool');
+  f.store.outsideEffectTools=()=>['deploy']; f.quiet();
+  assert.deepEqual([f.job('job_tool').target_worker,f.job('job_tool').attempts.list.length],['dot',1]);
+  const g=bridge(t);
+  g.submit('job_push'); const c=g.claim('dot','job_push');
+  g.store.workerPushAsk=()=>({request_id:'job_push'});
+  g.release('dot',c,'cannot',{end_kind:'tool_unavailable',detail:'required_tool_missing'});
+  assert.equal(g.job('job_push').target_worker,'dot');
+});
+
+test('T7: the hand-back cap moves a job once, and the next worker cap ends it with a report that says what to do',t=>{
+  const f=bridge(t);
+  f.submit('job_back');
+  for(let i=1;i<=2;i++) { f.release('dot',f.claim('dot','job_back'),`not finished ${i}`); assert.equal(f.job('job_back').target_worker,'dot'); }
+  assert.equal(f.told('job_back').length,0);
+  f.release('dot',f.claim('dot','job_back'),'third try');
+  assert.equal(f.job('job_back').target_worker,'muse');
+  assert.deepEqual(attempts(f.job('job_back')),[[1,'dot','ended','handed_back'],[2,'muse','queued',null]]);
+  assert.match(f.told('job_back')[0],/dot handed this job back 3 times without finishing it\. Dalan moved it to muse.*If muse does not finish it either, Dalan stops\./);
+  assert.equal(f.store.handbackReserved('job_back','other','other'),false,'a moved job is not held for the worker that left it');
+  for(let i=1;i<=2;i++) f.release('muse',f.claim('muse','job_back'),'still not');
+  assert.equal(f.job('job_back').status,'queued');
+  const last=f.release('muse',f.claim('muse','job_back'),'giving it back');
+  assert.equal(last.released,true);
+  const done=f.job('job_back');
+  assert.deepEqual([done.status,done.report.outcome],['finished','failed']);
+  assert.equal(done.report.summary,'attempts_exhausted: Dalan stopped after 6 attempts by 2 workers; none finished.');
+  assert.match(done.report.result,/1\. dot: handed back after 0 min[\s\S]*6\. muse: handed back[\s\S]*Last progress notes:[\s\S]*giving it back[\s\S]*Dalan did not apply any of these attempts/);
+  assert.equal(f.told('job_back').length,1,'one message at the cap; the end is the result itself');
+});
+
+test('with no other worker the sender is told once at the cap and the job ends at twice the cap',t=>{
+  const f=bridge(t,{names:['dot']});
+  f.submit('job_alone');
+  for(let i=1;i<=5;i++) f.release('dot',f.claim('dot','job_alone'),'again');
+  assert.equal(f.job('job_alone').status,'queued');
+  assert.deepEqual(f.told('job_alone'),['[bridge] BLOCKED: dot handed this job back 3 times without finishing it, and no other worker can take it. Dalan stops after 6. You can run it yourself instead: dalan cancel job_alone, then do the task.']);
+  f.release('dot',f.claim('dot','job_alone'),'again');
+  assert.deepEqual([f.job('job_alone').status,f.job('job_alone').report.outcome],['finished','failed']);
+});
+
+test('a release that says the worker cannot do it moves the job, or ends it when nobody else can take it',t=>{
+  const cannot={end_kind:'tool_unavailable',detail:'required_tool_missing'};
+  const f=bridge(t);
+  f.submit('job_cannot'); f.release('dot',f.claim('dot','job_cannot'),'no compiler here',cannot);
+  assert.deepEqual(attempts(f.job('job_cannot')),[[1,'dot','ended','declined'],[2,'muse','queued',null]]);
+  f.claim('muse','job_cannot');
+  assert.equal(words(f.job('job_cannot'))[0],'dot: said it cannot: "no compiler here"');
+  const alone=bridge(t,{names:['dot']});
+  alone.submit('job_cannot_alone'); alone.release('dot',alone.claim('dot','job_cannot_alone'),'no compiler here',cannot);
+  assert.deepEqual([alone.job('job_cannot_alone').status,alone.job('job_cannot_alone').report.outcome],['finished','failed']);
+  assert.match(alone.job('job_cannot_alone').report.summary,/^declined: dot said it cannot do this job: "no compiler here"/);
+});
+
+test('T8: the first safety refusal moves the job with the brief unchanged; a second one ends it with both reasons',t=>{
+  const refused={end_kind:'handed_back',detail:'refused'};
+  const f=bridge(t,{names:['dot','muse','kite']});
+  f.submit('job_refuse'); const brief=f.job('job_refuse').assignment;
+  f.release('dot',f.claim('dot','job_refuse'),'first reason',refused);
+  assert.equal(f.job('job_refuse').target_worker,'muse');
+  assert.deepEqual(f.job('job_refuse').assignment,brief);
+  f.release('muse',f.claim('muse','job_refuse'),'second reason',refused);
+  const done=f.job('job_refuse');
+  assert.deepEqual([done.status,done.report.outcome],['finished','refused_by_provider'],'never a third worker');
+  assert.equal(done.report.summary,'refused_by_provider: dot refused this task: "first reason"; muse refused this task: "second reason"');
+  assert.equal(words(done)[0],'dot: refused: "first reason" (moved once, brief unchanged)');
+  // The same through finish: the refusal moves the job instead of being its report.
+  const g=bridge(t);
+  g.submit('job_refuse_finish'); const c=g.claim('dot','job_refuse_finish');
+  assert.equal(g.finish('dot',c,'refused_by_provider','The provider refused it').moved,true);
+  assert.equal(g.job('job_refuse_finish').report,null);
+  assert.equal(g.finish('muse',g.claim('muse','job_refuse_finish'),'refused_by_provider','Refused too').duplicate,false);
+  assert.equal(g.job('job_refuse_finish').report.outcome,'refused_by_provider');
+});
+
+test('a blocked finish that says this worker could not do it moves the job; an exact retry gets the same answer',t=>{
+  const f=bridge(t);
+  f.submit('job_blocked'); const c=f.claim('dot','job_blocked');
+  const send=()=>f.finish('dot',c,'blocked','reason: tests_not_runnable no database here','Nothing changed');
+  const reply=send();
+  assert.deepEqual([reply.moved,reply.duplicate,reply.terminal],[true,false,true]);
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,0);
+  assert.deepEqual(attempts(f.job('job_blocked')),[[1,'dot','ended','declined'],[2,'muse','queued',null]]);
+  assert.deepEqual(send(),{...reply,duplicate:true});
+  refusal(()=>f.finish('dot',c,'completed','Changed my mind'),'stale_attempt_authority');
+  assert.equal(f.finish('muse',f.claim('muse','job_blocked'),'blocked','reason: other also not here').duplicate,false,'the second cannot is the report');
+  for(const [id,summary] of [['job_needs_owner','reason: brief_unclear which app?'],['job_wrong_pin','reason: patch_does_not_apply hunks rejected']]) {
+    f.submit(id); f.finish('dot',f.claim('dot',id),'blocked',summary);
+    assert.equal(f.job(id).report.outcome,'blocked',id);
   }
 });
 
-test('off by default: no ledger, no attempts in the job read, and the legacy late finish still revives a held run',t=>{
-  const f=fixture(t,{attempts:null,held:true});
-  f.submit('job_off'); const c=f.claim('job_off');
-  assert.equal(f.ledger('job_off'),undefined);
-  assert.equal('attempts' in f.store.get('job_off'),false);
-  f.tick(silence+60_000);
-  assert.deepEqual(f.store.sweepStaleLeases(),[]);
-  assert.ok(f.store.stopUnprovedHold('job_off',c.claim_id),'expiry held the run without stop proof');
-  const done=f.store.finish('job_off',c.claim_id,'completed','Finished','Result',subject,null,worker);
-  assert.equal(done.duplicate,false,'legacy: the held run came back and its report was accepted');
+test('T11: ordinary endings send no hand-over message, and a moved job nobody takes sends one',t=>{
+  const f=bridge(t);
+  f.submit('job_plain'); f.release('dot',f.claim('dot','job_plain'),'once');
+  f.finish('dot',f.claim('dot','job_plain'),'completed','Done');
+  assert.equal(f.told('job_plain').length,0);
+  f.submit('job_waiting'); f.claim('dot','job_waiting'); f.quiet();
+  f.store.sweepStaleLeases(); assert.equal(f.told('job_waiting').length,0,'not yet');
+  f.quiet();
+  assert.deepEqual(f.told('job_waiting'),['[bridge] BLOCKED: this job has waited 9 min for muse and muse has not taken it. You can run it yourself instead: dalan cancel job_waiting, then do the task.']);
+  f.quiet(); assert.equal(f.told('job_waiting').length,1);
+  // A later claim does not withdraw a message the sender has not had yet.
+  f.claim('muse','job_waiting');
+  assert.equal(f.store.db.prepare("SELECT state FROM notifications WHERE request_id='job_waiting' AND body LIKE '%[bridge] BLOCKED:%'").get().state,'pending');
 });
 
-test('the first grant opens the ledger and every attempt shows in the job read; scope, opt-out and pin',t=>{
-  const f=fixture(t);
-  f.submit('job_a'); const c=f.claim('job_a');
-  const view=f.store.get('job_a').attempts;
-  assert.deepEqual(view,{cap:3,hand_over:true,list:[{number:1,worker,stage:'claimed',epoch:1}]});
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='job_a' AND type='attempt_opened'").get().n,1);
-  // Exact retry of the same claim writes nothing.
-  const before=f.ledger('job_a').revision;
-  assert.equal(f.claim('job_a').duplicate,true);
-  assert.equal(f.ledger('job_a').revision,before);
-  assert.match(formatGetSummary(f.store.get('job_a'),{id:'job_a',cli:'dalan'}),/Attempts \(1 of at most 3\):\n  1\. dot: claimed/);
-  // Implementation work is outside the approved scope: no ledger, legacy behaviour.
-  f.submit('job_impl',{execution_scope:'implementation',inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40)}]});
-  assert.equal(f.store.get('job_impl').status,'queued');
-  // A job can opt out of hand-over (still visible) or pin a worker (pin elsewhere leaves it a legacy job).
-  f.submit('job_out',{attempts:{opt_out:true}}); f.claim('job_out','run-b');
-  assert.equal(f.store.get('job_out').attempts.hand_over,false);
-  f.submit('job_pin',{attempts:{pin:worker}}); f.claim('job_pin','run-c');
-  assert.deepEqual([f.store.get('job_pin').attempts.pinned,f.store.get('job_pin').attempts.hand_over],[worker,false]);
-  f.submit('job_far',{attempts:{pin:'muse'}}); f.claim('job_far','run-d');
-  assert.equal(f.ledger('job_far'),undefined);
-  void c;
+test('a run that states its length is given that long before it counts as quiet',t=>{
+  const f=bridge(t);
+  f.submit('job_long',{minutes:120}); f.claim('dot','job_long');
+  assert.deepEqual(f.quiet(60*60_000),[]);
+  assert.deepEqual(f.quiet(61*60_000),['job_long']);
 });
 
-test('a claim can never change the worker of an attempt',t=>{
-  const f=fixture(t);
-  f.submit('job_w'); f.claim('job_w');
-  f.store.db.exec('BEGIN IMMEDIATE');
-  try { refusal(()=>recordGrant(f.store,'job_w',{claim_id:'claim_x',epoch:2,worker:'muse'}),'attempt_worker_mismatch'); }
-  finally { f.store.db.exec('ROLLBACK'); }
+test('ending the relationship of the worker a job was handed to reaches that job',t=>{
+  const f=bridge(t);
+  f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_muse','[]','muse','outbound_only','unknown','none',?)").run(new Date(start).toISOString());
+  f.submit('job_rel'); f.claim('dot','job_rel'); f.quiet();
+  assert.equal(f.job('job_rel').target_worker,'muse');
+  f.store.endRelationship('rel_muse');
+  assert.equal(f.job('job_rel').status,'cancelled');
 });
 
 test('expiry fences the exact epoch: a late report is refused, the lane stays charged, and nothing is proved stopped',t=>{
-  const f=fixture(t,{held:true});
-  f.submit('job_e'); const c=f.claim('job_e');
-  const reportsBefore=()=>f.store.db.prepare('SELECT count(*) n FROM reports').get().n;
-  f.tick(silence+60_000);
-  assert.deepEqual(f.store.sweepStaleLeases(),[]);
+  const f=bridge(t); f.store.workerUnmediatedEffects=()=>undefined;
+  f.submit('job_e'); const c=f.claim('dot','job_e');
+  assert.deepEqual(f.quiet(),[]);
   const hold=f.store.stopUnprovedHold('job_e',c.claim_id);
   assert.ok(hold&&!hold.resolution,'the run is held without stop proof');
-  const view=f.store.get('job_e').attempts.list[0];
+  const view=f.job('job_e').attempts.list[0];
   assert.deepEqual([view.stage,view.expired,view.expiry_signal,view.epoch],['held',true,'claim_work_silence',1]);
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='job_e' AND type='attempt_expired'").get().n,1);
-  // The ledger recorded no stop and freed no lane: the claim row is still active and the hold still charges the worker.
-  assert.equal(f.store.db.prepare("SELECT state FROM claims WHERE request_id='job_e'").get().state,'active');
-  assert.equal(f.store.workerOccupiedClaims(worker),1,'the held run still occupies its lane');
+  assert.equal(f.store.workerOccupiedClaims('dot'),1,'the held run still occupies its lane');
   const revision=f.ledger('job_e').revision;
-  refusal(()=>f.store.finish('job_e',c.claim_id,'completed','Late','Late result',subject,null,worker),'stale_attempt_authority');
-  assert.equal(reportsBefore(),0);
-  // The held run cannot come back and keep working either.
-  assert.throws(()=>f.store.progress('job_e',c.claim_id,'still here',subject,false,worker),/lease_expired|stale_attempt_authority/);
-  assert.ok(f.store.stopUnprovedHold('job_e',c.claim_id)&&!f.store.stopUnprovedHold('job_e',c.claim_id).resolution,'still held after the refused calls');
-  assert.equal(f.ledger('job_e').revision,revision,'refused calls changed nothing');
-  // Observing the same expiry again, or for another epoch, changes nothing.
-  f.tick(1_000);
-  assert.deepEqual(f.store.sweepStaleLeases(),[]);
-  assert.equal(f.ledger('job_e').revision,revision);
+  refusal(()=>f.finish('dot',c,'completed','Late'),'stale_attempt_authority');
+  assert.throws(()=>f.store.progress('job_e',c.claim_id,'still here',subject,false,'dot'),/lease_expired|stale_attempt_authority/);
+  f.quiet(1_000);
+  assert.equal(f.ledger('job_e').revision,revision,'refused calls and a second look changed nothing');
 });
 
-test('a stale epoch cannot report; the current epoch can, once; an exact replay reads the receipt; the ledger then closes',t=>{
-  const f=fixture(t);
-  f.submit('job_s'); const first=f.claim('job_s');
-  f.tick(silence+60_000);
-  assert.deepEqual(f.store.sweepStaleLeases(),['job_s'],'a declared-safe worker is released at expiry and the job requeues');
-  assert.equal(f.store.get('job_s').attempts.list[0].expired,true);
-  const second=f.claim('job_s','run-b');
-  assert.equal(second.epoch,2);
-  assert.deepEqual(f.store.get('job_s').attempts.list,[{number:1,worker,stage:'claimed',epoch:2}],'the same attempt carries the new epoch; nothing carries the old expiry');
-  refusal(()=>f.store.finish('job_s',first.claim_id,'completed','Old','Old epoch result',subject,null,worker),'claim_superseded');
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,0);
-  const done=f.store.finish('job_s',second.claim_id,'completed','Done','Result',subject,null,worker);
-  assert.equal(done.duplicate,false);
-  const replay=f.store.finish('job_s',second.claim_id,'completed','Done','Result',subject,null,worker);
-  assert.deepEqual([replay.duplicate,replay.receipt_id],[true,done.receipt_id]);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,1);
-  assert.equal(f.store.get('job_s').attempts.closed,true);
-  assert.equal(JSON.parse(f.ledger('job_s').body).terminal,true);
-});
-
-test('a cancel closes the ledger and a late report is still audit evidence only',t=>{
-  const f=fixture(t);
-  f.submit('job_c'); const c=f.claim('job_c');
+test('a stale epoch cannot report; the current one can, once; a cancel closes the ledger; a claim cannot change the worker',t=>{
+  const f=bridge(t);
+  f.submit('job_s',{attempts:{opt_out:true}}); const first=f.claim('dot','job_s');
+  f.quiet();
+  const second=f.claim('dot','job_s');
+  refusal(()=>f.finish('dot',first,'completed','Old'),'claim_superseded');
+  const done=f.finish('dot',second,'completed','Done');
+  assert.deepEqual([f.finish('dot',second,'completed','Done').receipt_id,f.job('job_s').attempts.closed],[done.receipt_id,true]);
+  f.submit('job_c'); const c=f.claim('dot','job_c');
+  f.store.db.exec('BEGIN IMMEDIATE');
+  try { refusal(()=>recordGrant(f.store,'job_c',{claim_id:'claim_x',epoch:2,worker:'muse'}),'attempt_worker_mismatch'); }
+  finally { f.store.db.exec('ROLLBACK'); }
   f.store.cancel('job_c','owner changed their mind');
-  assert.equal(f.store.get('job_c').attempts.closed,true);
-  assert.throws(()=>f.store.finish('job_c',c.claim_id,'completed','Late','Late result',subject,null,worker),/assignment_cancelled/);
-  assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,0);
+  assert.equal(f.job('job_c').attempts.closed,true);
+  assert.throws(()=>f.finish('dot',c,'completed','Late'),/assignment_cancelled/);
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM late_evidence').get().n,1);
 });
 
 test('a new epoch by idle rotation moves the same attempt to the new grant',t=>{
-  const f=fixture(t);
-  f.submit('job_r'); const c=f.claim('job_r');
+  const f=bridge(t);
+  f.submit('job_r'); const c=f.claim('dot','job_r');
   f.store.db.exec('BEGIN IMMEDIATE');
   let next;
   try { next=f.store.startNextEpoch(f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get('job_r'),'runner','run-r',3_600_000,null); f.store.db.exec('COMMIT'); }
   catch(error) { f.store.db.exec('ROLLBACK'); throw error; }
-  assert.deepEqual(f.store.get('job_r').attempts.list,[{number:1,worker,stage:'claimed',epoch:next.epoch}]);
-  refusal(()=>f.store.finish('job_r',c.claim_id,'completed','Old','Old',subject,null,worker),'claim_superseded');
+  assert.deepEqual(f.job('job_r').attempts.list,[{number:1,worker:'dot',stage:'claimed',epoch:next.epoch}]);
+  refusal(()=>f.finish('dot',c,'completed','Old'),'claim_superseded');
 });
 
 test('upgrade: a copy of the current schema without attempts or the new event types opens, keeps its rows and then works',t=>{
   const file=path.join(tmp,'upgrade.db');
-  const seed=fixture(t,{attempts:null,file});
-  seed.submit('job_old'); seed.claim('job_old');
+  const seed=bridge(t,{file,limits:{carryJobs:false}});
+  seed.submit('job_old'); seed.claim('dot','job_old');
   const eventsBefore=seed.store.db.prepare('SELECT type,at,actor,source,reason,worker FROM lifecycle_events ORDER BY id').all().map(e=>({...e}));
   const version=seed.store.db.prepare('PRAGMA user_version').get().user_version;
   // A database that held work was anchored by its settlement drain; a reopen without one holds new work.
@@ -181,9 +374,8 @@ test('upgrade: a copy of the current schema without attempts or the new event ty
   const insert=raw.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason,worker) VALUES('job_old',?,?,?,?,?,?)");
   for(const e of eventsBefore) insert.run(e.type,e.at,e.actor,e.source,e.reason,e.worker);
   assert.throws(()=>raw.exec("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES('x','attempt_opened','t','a','live')"),/CHECK constraint failed/);
-  assert.equal(raw.prepare("SELECT 1 FROM sqlite_master WHERE name='same_job_attempt_ledgers'").get(),undefined);
   raw.close();
-  const f=fixture(t,{file,attempts:{enabled:true,cap:3,workers:[]}});
+  const f=bridge(t,{file});
   assert.equal(f.store.db.prepare('PRAGMA user_version').get().user_version,version,'no schema number change: the step is additive');
   assert.deepEqual(f.store.db.prepare('SELECT type,at,actor,source,reason,worker FROM lifecycle_events WHERE id<=? ORDER BY id').all(eventsBefore.length).map(e=>({...e})),eventsBefore,'every event survives, in order');
   assert.ok(lifecycleTypes.every(type=>f.store.db.prepare("SELECT sql FROM sqlite_master WHERE name='lifecycle_events'").get().sql.includes(`'${type}'`)));
@@ -195,103 +387,23 @@ test('upgrade: a copy of the current schema without attempts or the new event ty
   assert.throws(()=>f.store.db.exec("UPDATE assignments SET target_worker='muse' WHERE request_id='job_old'"),/target_worker is immutable/);
   assert.throws(()=>f.store.db.exec("UPDATE claims SET worker='muse' WHERE request_id='job_old'"),/worker is immutable/);
   f.store.db.exec("UPDATE assignments SET target_worker=target_worker WHERE request_id='job_old'");
-  f.submit('job_new'); f.claim('job_new');
-  assert.equal(f.store.get('job_new').attempts.list.length,1);
-  assert.equal('attempts' in f.store.get('job_old'),false,'the old job keeps its legacy read');
+  f.submit('job_new'); f.claim('dot','job_new');
+  assert.equal(f.job('job_new').attempts.list.length,1);
+  assert.equal('attempts' in f.job('job_old'),false,'the old job keeps its legacy read');
 });
 
-// Two named workers, each with a live built-in connection, so a job can be handed from dot to muse.
-const conn={dot:'conn-dot',muse:'conn-muse'};
-function pair(t,{attempts={enabled:true,cap:3,workers:['muse']},second=true}={}) {
-  let now=start;
-  const workers=parseWorkers({workers:{dot:{unmediated_effects:false},...(second?{muse:{unmediated_effects:false}}:{})}},
-    {builtin:true,builtinConnectionIds:()=>Object.values(conn)});
-  const store=new Store(':memory:',{capacity:8,now:()=>now,elapsedNow:()=>now,bootId:'fixture-boot',workers,destinationProfile:()=>workers,
-    connectionIsLive:id=>Object.values(conn).includes(id)});
-  store.limits.workerClaimSilenceMs={dot:silence,muse:silence};
-  if(attempts) store.limits.sameJobAttempts=attempts;
-  for(const w of second?['dot','muse']:['dot'])
-    store.subscribe(`sub-${w}`,`https://inert-${w}.invalid/hook`,'synthetic-fixture-key',new Date(now+86_400_000).toISOString(),subject,w,
-      {builtin:true,issuer:'fixture',connection_id:conn[w],connection:{worker:w}});
-  t.after(()=>{try{store.db.close();}catch{}});
-  const submit=(id,extra={})=>{
-    const a={schema_version:1,request_id:id,brief:'A fixture job.',inputs:[],expected_output:'Result',execution_scope:'read-only',...extra};
-    store.submit(a,{mode:'none'},null,'owner',false,null,'normal',null,a,null,'dot','worker','worker');
-  };
-  const claim=(w,id,acq)=>store.claim(id,`runner-${w}`,subject,8,null,w,acq,3_600_000,null,conn[w]);
-  const listed=w=>store.listPending(w).map(x=>x.request_id);
-  return {store,submit,claim,listed,tick(ms){now+=ms;}};
-}
-
-test('a run that went quiet and was released hands the job to the next approved worker, in one transaction, with every attempt visible',t=>{
-  const f=pair(t);
-  f.submit('job_h'); const first=f.claim('dot','job_h','acq-1');
-  f.tick(silence+60_000);
-  assert.deepEqual(f.store.sweepStaleLeases(),['job_h']);
-  const job=f.store.get('job_h');
-  assert.equal(job.target_worker,'muse');
-  assert.equal(job.status,'queued');
-  assert.deepEqual(job.attempts.list,[
-    {number:1,worker:'dot',stage:'ended',expired:true,expiry_signal:'claim_work_silence',epoch:1,end_reason:'worker_dark'},
-    {number:2,worker:'muse',stage:'queued'}]);
-  assert.deepEqual(f.listed('muse'),['job_h']);
-  assert.deepEqual(f.listed('dot'),[]);
-  const types=f.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id='job_h' AND type IN ('attempt_ended','queued') ORDER BY id").all().map(x=>[x.type,x.reason]);
-  assert.deepEqual(types.slice(-2),[['attempt_ended','attempt 1: worker_dark'],['queued','handed_over to muse']].map(x=>x));
-  // The old worker cannot claim it again or report on it; the new worker's claim is a new epoch of attempt 2.
-  assert.throws(()=>f.claim('dot','job_h','acq-1b'),/not found|invalid claim|claimed/);
-  refusal(()=>f.store.finish('job_h',first.claim_id,'completed','Old','Old result',subject,null,'dot'),'stale_attempt_authority');
-  const second=f.claim('muse','job_h','acq-2');
-  assert.equal(second.epoch,2);
-  assert.equal(f.store.db.prepare("SELECT worker FROM claims WHERE request_id='job_h'").get().worker,'muse');
-  assert.deepEqual(f.store.get('job_h').attempts.list.map(a=>[a.number,a.worker,a.stage,a.end_reason??null]),[[1,'dot','ended','worker_dark'],[2,'muse','claimed',null]]);
-  const done=f.store.finish('job_h',second.claim_id,'completed','Done','Result',subject,null,'muse',null,null,conn.muse);
-  assert.equal(done.duplicate,false);
-  assert.equal(f.store.get('job_h').attempts.closed,true);
-});
-
-test('an authenticated release hands the job back; the cap, an opt-out, a pin, a missing worker and a held run each stop a hand-over',t=>{
-  const f=pair(t);
-  f.submit('job_b'); const c=f.claim('dot','job_b','acq-b');
-  f.store.releaseWorkerClaim('job_b',c.claim_id,c.epoch,'cannot run this here',{subject,worker:'dot',connectionId:conn.dot});
-  assert.deepEqual(f.store.get('job_b').attempts.list.map(a=>[a.number,a.worker,a.stage,a.end_reason??null]),[[1,'dot','ended','handed_back'],[2,'muse','queued',null]]);
-  assert.equal(f.store.get('job_b').target_worker,'muse');
-  // The second worker's run also goes quiet: no untried approved worker is left, so the job stays queued for muse.
-  f.claim('muse','job_b','acq-b2'); f.tick(silence+60_000);
-  assert.deepEqual(f.store.sweepStaleLeases(),['job_b']);
-  assert.equal(f.store.get('job_b').target_worker,'muse');
-  assert.deepEqual(f.store.get('job_b').attempts.list.map(a=>[a.number,a.stage]),[[1,'ended'],[2,'held']]);
-  // Cap of one attempt: nothing to open.
-  const capped=pair(t,{attempts:{enabled:true,cap:1,workers:['muse']}});
-  capped.submit('job_cap'); capped.claim('dot','job_cap','a'); capped.tick(silence+60_000);
-  assert.deepEqual(capped.store.sweepStaleLeases(),['job_cap']);
-  assert.deepEqual([capped.store.get('job_cap').target_worker,capped.store.get('job_cap').attempts.list.length],['dot',1]);
-  // Opt-out, a pin, and a worker the bridge does not know.
-  for(const [id,extra,second] of [['job_out',{attempts:{opt_out:true}},true],['job_pin',{attempts:{pin:'dot'}},true],['job_none',{},false]]) {
-    const g=pair(t,{second}); g.submit(id,extra); g.claim('dot',id,'a'); g.tick(silence+60_000);
-    assert.deepEqual(g.store.sweepStaleLeases(),[id]);
-    assert.equal(g.store.get(id).target_worker,'dot',id);
-    assert.equal(g.store.get(id).attempts.list.length,1,id);
-  }
-  // A run that expires with no release basis stays held with its worker: expiry alone moves nothing.
-  const held=pair(t); held.store.workerUnmediatedEffects=()=>undefined;
-  held.submit('job_held'); held.claim('dot','job_held','a'); held.tick(silence+60_000);
-  assert.deepEqual(held.store.sweepStaleLeases(),[]);
-  assert.deepEqual([held.store.get('job_held').target_worker,held.store.get('job_held').status,held.store.get('job_held').attempts.list.length],['dot','claimed',1]);
-});
-
-test('fresh admission closes attempt controls even with feature off; malformed old rows stay legacy',t=>{
-  const off=fixture(t,{attempts:null});
+test('fresh admission closes attempt controls even with carrying off; malformed old rows stay legacy',t=>{
+  const off=bridge(t,{limits:{carryJobs:false}});
   refusal(()=>off.submit('job_invalid_attempts',{attempts:{enabled:true}}),'invalid_attempt_controls');
   assert.equal(off.store.hasAssignment('job_invalid_attempts'),false);
-  const on=fixture(t);
+  const on=bridge(t,{limits:{carryJobs:false}});
   on.submit('job_old_attempts');
-  const legacy={...on.store.get('job_old_attempts').assignment,attempts:{opt_out:'false'}};
+  const legacy={...on.job('job_old_attempts').assignment,attempts:{opt_out:'false'}};
   const canonical=Object.fromEntries(Object.entries(legacy).sort(([a],[b])=>a<b?-1:a>b?1:0));
   on.store.db.prepare("UPDATE assignments SET payload=?,payload_hash=? WHERE request_id=?")
     .run(JSON.stringify(legacy),createHash('sha256').update(JSON.stringify(canonical)).digest('hex'),'job_old_attempts');
-  assert.equal(on.submit('job_old_attempts',{attempts:legacy.attempts}).duplicate,true);
+  on.store.limits.carryJobs=true;
   assert.throws(()=>on.submit('job_old_attempts',{attempts:{opt_out:false}}),/EXISTS|conflict/);
-  assert.ok(on.claim('job_old_attempts').claim_id,'ordinary legacy claim remains usable');
+  assert.ok(on.claim('dot','job_old_attempts').claim_id,'ordinary legacy claim remains usable');
   assert.equal(on.ledger('job_old_attempts'),undefined,'an old malformed record must not open a new hand-over ledger');
 });
