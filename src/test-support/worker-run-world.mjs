@@ -53,8 +53,8 @@ if (mode === 'look') {
 
 export const collected = stream => { let text = ''; stream.on('data', chunk => { text += chunk; }); return () => text; };
 
-// `first` is added to the first worker's settings before the bridge starts.
-export async function build(first = {}) {
+// `first` is added to the first worker's settings before the bridge starts; `files` to the repository.
+export async function build(first = {}, files = {}) {
   const home = scratchDir('wr-home-'), user = scratchDir('wr-user-'), host = scratchDir('wr-host-'), seen = scratchDir('wr-seen-');
   markTestHuman(home); markTestHuman(user);
   const source = path.join(host, 'source');
@@ -62,6 +62,7 @@ export async function build(first = {}) {
   git('init', '-q', '-b', 'main', source);
   fs.writeFileSync(path.join(source, 'README.md'), '# Hello\n');
   fs.writeFileSync(path.join(source, '.env'), 'WITHHELD_VALUE=do-not-copy-me\n');
+  for (const [name, bytes] of Object.entries(files)) fs.writeFileSync(path.join(source, name), bytes);
   git('-C', source, 'add', '-A', '-f'); git('-C', source, 'commit', '-qm', 'one');
   const sha = git('-C', source, 'rev-parse', 'HEAD');
   git('clone', '-q', '--bare', source, path.join(host, 'ex', 'repo'));

@@ -491,9 +491,11 @@ export async function runWorker(options, deps = {}) {
       }
       save({ sent: have, passing });
       let reply;
+      fate = { unconfirmed: true };
       try { reply = await finish(job, job.unread ? withUnreadNote(args) : args); }
       catch (error) {
         if (!error.refused) throw error;
+        fate = {};
         const status = await jobStatus(job);
         if (status) { fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
         // Taking the same job again would run the command again for a result that may be refused again.
