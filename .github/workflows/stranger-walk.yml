@@ -33,21 +33,12 @@ concurrency:
 
 jobs:
   walk:
-    name: ${{ matrix.name }} (${{ matrix.os }})
+    name: Local steps (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         # macos-latest often gets no machine before GitHub ends the job; macos-15 starts at once.
         os: [ubuntu-latest, macos-15]
-        # The public step needs a relay on the internet, so it has its own job: a relay fault shows there and nowhere else.
-        name: [Local steps, Public trial]
-        include:
-          - name: Local steps
-            steps: install,local,agent,service,change
-            # The hosted runner is discarded after the job, so the walk may install a real service in its account.
-            account: --throwaway-account
-          - name: Public trial
-            steps: install,public
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -58,20 +49,46 @@ jobs:
         with:
           node-version: 24
       - name: Start the user service manager
-        if: runner.os == 'Linux' && matrix.account
+        if: runner.os == 'Linux'
         run: |
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Follow the README
         env:
           VERSION: ${{ inputs.version }}
-          STEPS: ${{ matrix.steps }}
-          ACCOUNT: ${{ matrix.account }}
         run: |
           if [ -z "$VERSION" ]; then
             VERSION="$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
           fi
-          node scripts/stranger-walk.mjs --package "$VERSION" --steps "$STEPS" $ACCOUNT
+          # The hosted runner is discarded after the job, so the walk may install a real service in its account.
+          node scripts/stranger-walk.mjs --package "$VERSION" --steps install,local,agent,service,change --throwaway-account
+
+  # The public step needs a relay on the internet, so it has its own job: a relay fault shows there and nowhere else.
+  # A pull request from a fork does not run it: its code would use that relay.
+  public:
+    name: Public trial (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Follow the README
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -z "$VERSION" ]; then
+            VERSION="$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          fi
+          node scripts/stranger-walk.mjs --package "$VERSION" --steps install,public
 
   confined-files:
     name: Confined files (macos-15)

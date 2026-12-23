@@ -96,14 +96,14 @@ code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 sys.exit(code if code >= 0 else 128 - code)
 `;
 
-const running = new Set();
-
 // One command with its whole terminal output. `until` waits for a condition on that output, with a limit.
-function start(argv, { env, cwd, terminal = false }) {
+export function start(argv, { env, cwd, terminal = false }) {
   const [file, args] = terminal ? ['python3', ['-I', '-c', PTY_RELAY, ...argv]] : [argv[0], argv.slice(1)];
-  const child = spawn(file, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  // Its own process group: a Ctrl-C at the person's terminal reaches the walk only, and the walk then ends each command.
+  const child = spawn(file, args, { env, cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
   let raw = '', code = null, changed = () => {};
   const session = {
+    pid: child.pid,
     get text() { return readable(raw); },
     get code() { return code; },
     type: keys => child.stdin.write(keys),
@@ -111,9 +111,8 @@ function start(argv, { env, cwd, terminal = false }) {
   for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', chunk => { raw += chunk; changed(); });
   child.stdin.on('error', () => {});
   if (!terminal) child.stdin.end();
-  running.add(child);
   session.exit = new Promise(resolve => {
-    const done = value => { code = value; running.delete(child); changed(); resolve(value); };
+    const done = value => { code = value; changed(); resolve(value); };
     child.once('error', error => { raw += `${error.message}\n`; done(127); });
     child.once('close', (status, signal) => done(status ?? signal));
   });
@@ -134,17 +133,26 @@ function start(argv, { env, cwd, terminal = false }) {
     try { return await Promise.race([session.exit, late]); }
     finally { clearTimeout(timer); }
   };
-  // Ctrl-C first, so the command can remove what it opened; then the process group is ended.
-  session.close = async () => {
-    if (code !== null) return;
-    if (terminal) child.stdin.write('\x03');
-    try { await session.ended(30_000); }
-    catch { child.kill('SIGTERM'); await session.exit; }
+  // Ctrl-C first, so the command can remove what it opened; then SIGTERM, then SIGKILL. Says false when it did not end.
+  // A terminal's relay ends the command's group on SIGTERM; any other command leads its own group.
+  session.close = async (limit = 30_000) => {
+    const ended = ms => session.ended(ms).then(() => true, () => false);
+    const signal = name => { try { if (terminal) child.kill(name); else process.kill(-child.pid, name); } catch { /* it ended by itself */ } };
+    if (code !== null) return true;
+    if (terminal) { child.stdin.write('\x03'); if (await ended(limit)) return true; }
+    signal('SIGTERM');
+    if (await ended(terminal ? 5_000 : limit)) return true;
+    signal('SIGKILL');
+    if (await ended(5_000)) return true;
+    for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy();
+    child.unref();
+    return false;
   };
   return session;
 }
 
-// Processes that still name a path only this run made, so only this run started them.
+// Processes that still name a path of this run. A command line is no proof of who started a process: these are reported,
+// never stopped.
 const leftIn = marks => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n')
   .filter(line => marks.some(mark => line.includes(mark))).map(line => Number.parseInt(line, 10)).filter(pid => pid > 0 && pid !== process.pid);
 
@@ -171,12 +179,16 @@ function walker({ spec, home, commands, markdown, account }) {
     HOME: home, TERM: 'xterm', WALK_PACKAGE: spec,
   };
   // The terminal output a failure is explained with.
-  const walk = { output: '' };
+  const walk = { output: '', stopping: false, problems: [] };
   const sessions = [];
-  const shell = (script, options) => {
-    const session = start(['sh', '-c', script], { env, cwd: home, ...options });
+  const run = (argv, options) => {
+    const session = start(argv, { env, cwd: home, ...options });
     sessions.push(session);
     return session;
+  };
+  const shell = (script, options) => {
+    expect(!walk.stopping, 'the walk is stopping');
+    return run(['sh', '-c', script], options);
   };
   // The README's PATH line, then the command in the same shell. `exec` sends Ctrl-C to Dalan, not to the shell.
   const pathLine = () => readmeCommand(commands, 'export PATH="$HOME/.local/bin:$PATH"');
@@ -199,7 +211,8 @@ function walker({ spec, home, commands, markdown, account }) {
       if (/^\d/.test(spec.slice(PACKAGE.length + 1))) expect(spec === `${PACKAGE}@${installed}`, `asked for ${spec} and got ${installed}`);
       const status = dalan('dalan status');
       const code = await finish(status, 60_000);
-      expect(typeof code === 'number' && code < 126, `dalan status before setup ended with ${code}`);
+      expect(code === 1 && status.text.includes('cannot reach the bridge') && status.text.includes('No worker is configured in this bridge home'),
+        `dalan status before setup ended with ${code}, or did not say that no bridge runs and no worker is configured`);
     },
 
     async local() {
@@ -284,7 +297,8 @@ function walker({ spec, home, commands, markdown, account }) {
       const job = JSON.parse(get.text.slice(get.text.indexOf('{'), get.text.lastIndexOf('}') + 1));
       expect(job.status === 'finished' && job.report?.outcome === 'completed' && job.report.result === REPORT,
         `dalan get shows the job ${job.status}, outcome ${job.report?.outcome ?? 'none'}, not completed with the worker's report`);
-      return `a worker signed in and finished the first job; dalan get shows it ${job.status}, outcome ${job.report.outcome}`;
+      const added = asks ? '' : ' (the walk added --accept-same-uid, which the page does not say)';
+      return `a worker signed in and finished the first job; dalan get shows it ${job.status}, outcome ${job.report.outcome}${added}`;
     },
 
     // From that worker's first report on to a changed file, as the README tells it.
@@ -297,6 +311,11 @@ function walker({ spec, home, commands, markdown, account }) {
         expect(await finish(session, ms) === 0, what);
         return session.text;
       };
+      // The page gives the command for the commit from 0.9.109 on. An older page does not, and the walk says what it ran.
+      const how = 'git fetch && git rev-parse origin/HEAD';
+      const told = markdown.includes(how);
+      const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+      expect(told || version.localeCompare('0.9.109', 'en', { numeric: true }) < 0, `README.md no longer has the command that prints the commit: ${how}`);
       const work = fs.mkdtempSync(path.join(home, 'walk-change-'));
       const clone = path.join(work, 'clone');
       try {
@@ -315,8 +334,6 @@ function walker({ spec, home, commands, markdown, account }) {
         await done(dalan(named('dalan worker allow assistant OWNER/REPO')), 'dalan worker allow failed');
         const listed = await done(dalan(readme('dalan worker list assistant --json')), 'dalan worker list failed');
         expect(listed.toLowerCase().includes(REPOSITORY.toLowerCase()), `dalan worker list does not show ${REPOSITORY}`);
-        const how = 'git fetch && git rev-parse origin/HEAD';
-        const told = markdown.includes(how);
         const sha = (await done(shell(told ? how : 'git rev-parse origin/HEAD', { cwd: clone }), 'could not read the commit')).trim();
         expect(/^[0-9a-f]{40}$/.test(sha), `not a commit: ${sha}`);
         const job = readmeJson(markdown, '"execution_scope": "implementation"');
@@ -337,7 +354,7 @@ function walker({ spec, home, commands, markdown, account }) {
         const changed = (await done(shell('git diff --name-only', { cwd: clone }), 'git diff failed')).trim();
         expect(changed === 'README.md' && fs.readFileSync(path.join(clone, 'README.md'), 'utf8').includes(MARK), `the file was not changed (git diff names: ${changed || 'nothing'})`);
         await done(dalan(named('dalan worker deny assistant OWNER/REPO')), 'dalan worker deny failed');
-        return `dalan apply changed README.md in a clone of ${REPOSITORY}${told ? '' : ' (the page gives no command for the commit)'}${waited}`;
+        return `dalan apply changed README.md in a clone of ${REPOSITORY}${told ? '' : ' (the walk read the commit with its own command; the page gives none)'}${waited}`;
       } finally { fs.rmSync(work, { recursive: true, force: true }); }
     },
 
@@ -363,33 +380,67 @@ function walker({ spec, home, commands, markdown, account }) {
     },
   };
 
-  // The service outlives its step, so the walk removes it with the product's own command.
-  const removeService = async () => {
-    const uninstall = dalan('dalan service uninstall --revoke workers --revoke requesters', { terminal: true });
-    expect(await finish(uninstall, 120_000) === 0, `the walk could not remove its service: ${lastLines(uninstall.text, 3).join(' ')}`);
+  // Runs one of the cleanup's own commands to its end, with a limit. Returns why it failed, or nothing.
+  const attempt = async (argv, options) => {
+    const session = run(argv, options);
+    try {
+      const code = await session.ended(options?.limit ?? 30_000);
+      return code === 0 ? '' : lastLines(session.text, 3).join(' ') || `exit ${code}`;
+    } catch (error) { return error.message; }
+    finally { await session.close(5_000); }
   };
 
-  // `keep` leaves the service up for a later step that goes on from this one.
-  walk.run = async (name, { keep = false } = {}) => {
-    sessions.length = 0;
-    walk.output = '';
-    let failure, proof;
-    try { proof = await steps[name](); }
-    catch (error) { failure = error; }
-    // What the step showed, before the walk's own Ctrl-C adds to it.
-    walk.output = sessions.at(-1)?.text ?? '';
-    for (const session of sessions) await session.close();
-    if (keep && !failure) return proof;
+  // The service outlives its step. The product's own command removes it. What that leaves is stopped by its unit name:
+  // the account had no Dalan unit before this run, so a unit that names this home is this run's.
+  const removeService = async required => {
+    let why;
+    try { why = await attempt(['sh', '-c', `${pathLine()}\nexec dalan service uninstall --revoke workers --revoke requesters`], { terminal: true, limit: 60_000 }); }
+    catch (error) { why = error.message; }
+    const units = dalanTraces(home).filter(name => /\.(service|timer|socket|path|plist)$/.test(name));
+    if (why && (required || units.length)) walk.problems.push(`dalan service uninstall failed: ${why}`);
+    for (const file of units) {
+      const unit = path.basename(file), label = unit.replace(/\.plist$/, '');
+      // A timer or socket names no home: it belongs to the service of the same name.
+      const names = name => { try { return fs.readFileSync(path.join(home, name), 'utf8').includes(`${home}/`); } catch { return false; } };
+      const ours = names(file) || names(file.replace(/\.(timer|socket|path)$/, '.service'));
+      if (!ours) { walk.problems.push(`left ${unit} alone: the walk cannot tell that this run made it`); continue; }
+      const stop = process.platform === 'darwin' ? ['launchctl', 'bootout', `user/${process.getuid()}/${label}`] : ['systemctl', '--user', 'disable', '--now', unit];
+      const failed = await attempt(stop);
+      walk.problems.push(failed ? `could not stop ${unit}: ${failed}` : `stopped ${unit} by its name`);
+    }
+  };
+
+  // The one cleanup: every command ends, then (unless a later step goes on from it) the service is removed. Calls run
+  // one after another, and a second one finds nothing left to do.
+  let cleaning = Promise.resolve();
+  walk.cleanup = ({ keepService = false, passed = false } = {}) => cleaning = cleaning.then(async () => {
+    for (const session of sessions.splice(0)) if (!await session.close()) walk.problems.push(`a command did not stop: PID ${session.pid}`);
+    if (keepService) return;
     if (walk.installed) {
       walk.installed = false;
       // A refused install leaves nothing to remove, so only a step that passed requires the removal to work.
-      try { await removeService(); }
-      catch (error) { failure ??= error; }
-      for (const session of sessions) await session.close();
+      await removeService(passed);
     }
-    const left = leftIn(marks);
-    for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch { /* it ended by itself */ }
-    if (left.length) failure = new Error(`${failure ? `${failure.message}; ` : ''}${left.length} process(es) were left running`);
+    const left = leftIn(marks).filter(pid => !walk.reported.has(pid));
+    for (const pid of left) walk.reported.add(pid);
+    if (left.length) walk.problems.push(`left running, not stopped because the walk cannot be sure it started them: PID ${left.join(', ')}`);
+  });
+  walk.reported = new Set();
+
+  // `keep` leaves the service up for a later step that goes on from this one.
+  walk.run = async (name, { keep = false } = {}) => {
+    walk.output = '';
+    let failure, proof;
+    const before = walk.problems.length;
+    try { proof = await steps[name](); }
+    catch (error) { failure = error; }
+    finally {
+      // What the step showed, before the walk's own Ctrl-C adds to it.
+      walk.output = sessions.at(-1)?.text ?? '';
+      await walk.cleanup({ keepService: keep && !failure, passed: !failure });
+    }
+    const problems = walk.problems.splice(before);
+    if (problems.length) failure = new Error([failure?.message, ...problems].filter(Boolean).join('; '));
     if (failure) throw failure;
     return proof;
   };
@@ -417,8 +468,19 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
   const walk = walker({ spec, home, commands, markdown, account });
   // An account's home is never removed; the temporary one always is.
   const discard = () => { if (!account) fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }); };
-  const interrupted = () => { for (const child of running) child.kill('SIGTERM'); discard(); process.exit(130); };
-  process.once('SIGINT', interrupted).once('SIGTERM', interrupted);
+  // A signal ends the step that runs; the finally below then cleans up. A second signal does not cut the cleanup short.
+  let signalled, interrupted;
+  const stopped = new Promise((_, reject) => {
+    interrupted = signal => {
+      if (signalled) return;
+      signalled = signal;
+      walk.stopping = true;
+      say(`${signal}: stopping what this walk started`);
+      reject(new Error(`interrupted by ${signal}`));
+    };
+  });
+  stopped.catch(() => {});
+  process.on('SIGINT', interrupted).on('SIGTERM', interrupted);
   let failed = 0;
   const began = performance.now();
   try {
@@ -429,19 +491,23 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
       const started = performance.now();
       const seconds = () => `${((performance.now() - started) / 1000).toFixed(1)} s`;
       try {
-        const proof = await walk.run(name, { keep: name === 'service' && planned.includes('change') });
+        const proof = await Promise.race([walk.run(name, { keep: name === 'service' && planned.includes('change') }), stopped]);
         say(`PASS ${name} ${seconds()}${proof ? `: ${proof}` : ''}`);
       } catch (error) {
         failed++;
         say(`FAIL ${name} ${seconds()}: ${hideSecrets(error.message)}`);
         for (const line of lastLines(walk.output)) say(`  | ${line}`);
-        if (name === 'install') break;
+        if (name === 'install' || signalled) break;
       }
     }
   } finally {
-    process.off('SIGINT', interrupted).off('SIGTERM', interrupted);
+    await walk.cleanup();
+    for (const problem of walk.problems) say(`  cleanup: ${hideSecrets(problem)}`);
     discard();
+    process.off('SIGINT', interrupted).off('SIGTERM', interrupted);
   }
+  // The step that was cut short may still wait for something, so end here.
+  if (signalled) process.exit(130);
   say(`${failed ? 'FAILED' : 'PASSED'} the walk in ${((performance.now() - began) / 1000).toFixed(0)} s`);
   return failed ? 1 : 0;
 }

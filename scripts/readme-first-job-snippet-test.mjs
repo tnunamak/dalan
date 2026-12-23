@@ -25,14 +25,17 @@ function runSnippet(shell) {
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin);
     const stub = path.join(bin, 'dalan');
-    // NUL separators retain argument boundaries, including the brief's spaces.
-    fs.writeFileSync(stub, `#!/bin/sh\nfor a in "$@"; do printf '%s\\0' "$a"; done > '${path.join(dir, 'argv.bin')}'\n`, { mode: 0o755 });
+    // NUL separators retain argument boundaries, including the brief's spaces. Each call appends its argument count and then
+    // its arguments, so a second submission is seen.
+    fs.writeFileSync(stub, `#!/bin/sh\nprintf '%s\\0' "$#" "$@" >> '${path.join(dir, 'argv.bin')}'\n`, { mode: 0o755 });
     const result = spawnSync(shell, ['-s'], {
-      input: block, encoding: 'utf8', cwd: dir,
+      input: block, encoding: 'utf8', cwd: dir, timeout: 20_000, killSignal: 'SIGKILL',
       env: { PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin`, HOME: dir },
     });
-    const argv = fs.existsSync(path.join(dir, 'argv.bin')) ? fs.readFileSync(path.join(dir, 'argv.bin'), 'utf8').split('\0').slice(0, -1) : null;
-    return { result, argv };
+    const words = fs.existsSync(path.join(dir, 'argv.bin')) ? fs.readFileSync(path.join(dir, 'argv.bin'), 'utf8').split('\0').slice(0, -1) : [];
+    const calls = [];
+    while (words.length) calls.push(words.splice(0, Number(words.shift())));
+    return { result, calls };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -44,9 +47,9 @@ test('the README first-job section has one explicit submission command', () => {
 
 for (const shell of ['bash', 'zsh']) {
   test(`${shell}: the published first-job command preserves the CLI arguments`, { skip: !hasShell(shell) && `${shell} not installed` }, () => {
-    const { result, argv } = runSnippet(shell);
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(argv, ['submit', '--worker', 'assistant', '--execution', 'none', '--consumer', 'owner-digest', '--wait', '--brief', brief]);
+    const { result, calls } = runSnippet(shell);
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    assert.deepEqual(calls, [['submit', '--worker', 'assistant', '--execution', 'none', '--consumer', 'owner-digest', '--wait', '--brief', brief]]);
   });
 }
 
