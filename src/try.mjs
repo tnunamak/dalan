@@ -319,6 +319,18 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
+// The line that starts the user's agent for each job. OpenCode 2 runs `run` in a background program unless it is told
+// `--standalone`, and OpenCode 1 does not know that flag. When the version cannot be read, the form for 1.x is given:
+// that is what `npm install -g opencode-ai` installs today.
+export async function openCodeRun(env) {
+  const major = await new Promise(resolve => {
+    const child = execFile('opencode', ['--version'], { env: { PATH: env.PATH, HOME: env.DALAN_CALLER_HOME ?? env.HOME }, timeout: 10_000 },
+      (error, stdout) => resolve(error ? null : Number(/(\d+)\.\d+\.\d+/.exec(stdout)?.[1]) || null));
+    child.stdin?.end();
+  });
+  return { words: major >= 2 ? 'opencode run --standalone --auto' : 'opencode run --auto', known: major !== null };
+}
+
 export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
   // The mode is asked only on a terminal. A pipe, CI or `< /dev/null` never opens a public route: it runs the local self-check.
@@ -596,8 +608,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say('');
       // The short way first: a new user starts at the top.
       say(`Job ${jobId} is queued for your worker. Let Dalan start your agent for each job. Run this in a second terminal:`);
-      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- opencode run --standalone --auto`));
-      say('The part after -- can be another agent\'s command. OpenCode 1.x does not know --standalone: leave it out there.');
+      const agent = await openCodeRun(env);
+      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${agent.words}`));
+      say(`The part after -- can be another agent's command.${agent.known ? '' : ' With OpenCode 2, add --standalone after run.'}`);
       say('');
       say('Or connect your worker yourself, as an HTTP MCP server with OAuth:');
       say(`  MCP URL file: ${urlFile}`);

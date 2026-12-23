@@ -14,7 +14,7 @@ import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession, workJob } from '../src/demo-worker.mjs';
 import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs';
-import { finishedNotice, reviewFinishedJob, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
+import { openCodeRun, finishedNotice, reviewFinishedJob, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
 
@@ -315,10 +315,18 @@ function bridgePid(port) {
 }
 
 // `runTry` in this process with its input and output captured. `finished` settles with {} or { error }.
-async function liveTry(name, { clock, beforeCommand } = {}) {
+// An `opencode` that only says its version, so that the printed line does not depend on what this machine has.
+function fakeOpenCode(name, script) {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'opencode'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return dir;
+}
+
+async function liveTry(name, { clock, beforeCommand, opencode = 'echo "opencode v2.5.0"' } = {}) {
   const run = { port: null, out: '', fullOut: '', errorContext: { started: false, shellCli: `'${path.resolve(dalanBin)}'` }, input: new PassThrough(), controller: new AbortController(), home: path.join(tmp, name) };
   run.finished = runTry({
-    argv: ['--home', run.home], env: { PATH: process.env.PATH, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) },
+    argv: ['--home', run.home], env: { PATH: `${fakeOpenCode(`${name}-opencode`, opencode)}${path.delimiter}${process.env.PATH}`, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) },
     out: { write: text => { run.out += text; run.fullOut += text; const match=run.out.match(/Bridge up on http:\/\/127\.0\.0\.1:(\d+)/);if(match)run.port=Number(match[1]); } }, input: run.input, signal: run.controller.signal, clock, beforeCommand, errorContext: run.errorContext,
   }).then(() => ({}), error => ({ error }));
   run.until = async (pattern, ms = 60_000) => {
@@ -334,6 +342,13 @@ async function liveTry(name, { clock, beforeCommand } = {}) {
 }
 
 const attempt = extra => ({ code: 'ABCD-1234', client_id: 'cid', client_name: 'app', redirect_uri: 'http://127.0.0.1/cb', scopes: ['a', 'b'], ...extra });
+
+test('the line that starts OpenCode fits the version that is installed', async () => {
+  const line = async script => (await openCodeRun({ PATH: script === null ? path.join(tmp, 'no-such-folder') : fakeOpenCode(`oc-${randomUUID()}`, script) })).words;
+  assert.equal(await line('echo "opencode v2.5.0"'), 'opencode run --standalone --auto');
+  assert.equal(await line('echo 1.19.6'), 'opencode run --auto');
+  for (const unreadable of ['echo hello', 'exit 1', null]) assert.equal(await line(unreadable), 'opencode run --auto');
+});
 
 test('option parsing is strict', () => {
   assert.deepEqual(parseTryArgs([]), { home: null, port: null, callbacks: [] });
