@@ -16,7 +16,9 @@ test('ordinary finish defers and returns an unseen owner note before evidence or
     finishPatchOutcome: (_id, _claimId, outcome, summary) => ({outcome,summary}),
     isProtocolJob: () => false,
     unreadRepositoryFinish: () => null,
-    db: { prepare(sql) {
+    // The Store runs finishOnce in its writer; this job never had an attempt ledger.
+    db: { isTransaction: true, prepare(sql) {
+      if (sql.startsWith('SELECT revision,body FROM same_job_attempt_ledgers')) return {get:() => undefined};
       if (sql.startsWith('SELECT 1 FROM local_attachment_bindings')) return {get:() => null};
       if (sql.startsWith('SELECT * FROM reports')) return {get:() => null};
       if (sql.startsWith('SELECT status,cancelled_reason')) return {get:() => ({status:'claimed'})};
