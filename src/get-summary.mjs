@@ -12,7 +12,10 @@ export function formatGetSummary(job, { id, cli }) {
   const lines = [`Job ${id}: ${waiting[0]?.message ?? state}`, ...waiting.slice(1).map(q => `  ${q.message}`)];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
-  if (job.attempts?.list?.length) {
+  if (job.runs?.length > 1) {
+    lines.push(`${job.runs.length} attempts so far:`);
+    for (const [i, run] of job.runs.entries()) lines.push(`  ${i + 1}. ${run.worker}: ${run.words}`, ...(run.note ? [`     ${run.note}`] : []));
+  } else if (job.attempts?.list?.length > 1) {
     lines.push(`Attempts (${job.attempts.list.length} of at most ${job.attempts.cap}):`);
     for (const a of job.attempts.list) lines.push(`  ${a.number}. ${a.worker}: ${a.stage}${a.expired ? ' (expired, not proved stopped)' : ''}${a.end_reason ? `, ended ${a.end_reason}${a.tool ? ` (${a.tool})` : ''}` : ''}`);
     if (job.attempts.outcome === 'tool_unavailable') lines.push(`  No attempt left: verified workers were ${job.attempts.verified_workers?.join(', ') || 'none'}`);

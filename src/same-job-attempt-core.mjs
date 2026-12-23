@@ -1,5 +1,4 @@
-// Inert attempt ledger. Intentionally not imported by Store or the server.
-// Evidence, consent and route facts must be obtained from a trusted writer,
+// The attempt ledger's rules. Evidence, consent and route facts must be obtained from a trusted writer,
 // not copied from a request. This module cannot dispatch or release a lane.
 const str = x => typeof x === 'string' && x.length > 0;
 const nat = x => Number.isSafeInteger(x) && x > 0;
@@ -11,11 +10,13 @@ const sameRoute = (a,b) => !!a && !!b &&
 const samePlacementScope = (a,b) => ['relationship','scope','reader','execution','capabilities'].every(k => a[k]===b[k]);
 const current = s => s.attempts.at(-1);
 // One end reason per attempt (Amendment 13 item 3). None of them proves a stop.
-export const ATTEMPT_END_REASONS = ['tool_unavailable','worker_dark','handed_back'];
+export const ATTEMPT_END_REASONS = ['tool_unavailable','worker_dark','handed_back','declined','refused'];
 const endReasonOf = r => {
   if(r===undefined) return {};
   if(!r||!ATTEMPT_END_REASONS.includes(r.type)||(r.type==='tool_unavailable'&&!str(r.tool))) throw fail('attempt_end_reason_invalid');
-  return {endReason:r.type,...(r.type==='tool_unavailable'?{endTool:r.tool}:{})};
+  // said: the worker's own words for why it ended. unfenced: the worker can act outside Dalan and may still have done so.
+  return {endReason:r.type,...(r.type==='tool_unavailable'?{endTool:r.tool}:{}),
+    ...(str(r.said)?{said:r.said}:{}),...(r.unfenced===true?{unfenced:true}:{})};
 };
 // The old attempt may end only with durable never-disclosed evidence, exact non-start evidence, or an accepted release basis.
 function assertOldAttemptReleased(old,job,retirement) {
@@ -29,8 +30,8 @@ function assertOldAttemptReleased(old,job,retirement) {
   if(!neverDisclosed&&!offeredNonStart&&!grantedRelease)throw fail('attempt_release_unproved');
 }
 
-export function openAttemptLedger({enabled=false,job,revision,deadline,cap,routes,publicReadOnly=false,ownerConsent=false,externalActions,attachments,pinned,handOver=true,firstRoute}={}) {
-  if(enabled!==true||ownerConsent!==true||publicReadOnly!==true||externalActions!==false||attachments!==false||
+export function openAttemptLedger({enabled=false,job,revision,deadline,cap,routes,writesFenced=false,ownerConsent=false,externalActions,attachments,pinned,handOver=true,firstRoute}={}) {
+  if(enabled!==true||ownerConsent!==true||writesFenced!==true||externalActions!==false||attachments!==false||
       !str(job)||!nat(revision)||!nat(deadline)||!nat(cap)||!Array.isArray(routes)||!sameRoute(firstRoute,firstRoute)||
       !routes.some(r=>sameRoute(firstRoute,r))||routes.some(r=>!sameRoute(r,r)||!samePlacementScope(firstRoute,r))||(pinned!==undefined&&pinned!==firstRoute.worker))
     throw fail('attempt_scope_not_approved');
