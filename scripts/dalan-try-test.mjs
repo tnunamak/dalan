@@ -935,7 +935,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     // The screen starts with what approval means. A grant added at the question is shown and asked again, so that yes approves nothing.
     const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) };
     const dalan = (...args) => { const out = spawnSync(process.execPath, [dalanBin, ...args], { env, cwd: runCwd, encoding: 'utf8' }); assert.equal(out.status, 0, out.stderr); return out.stdout; };
-    assert.match(run.stdout, /The person at that browser wants to be your worker "local"\.[\s\S]*no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs\.\nUndo: stop the trial \(Ctrl-C\)\.\nCode [-A-Z0-9]+\. Approve only if the page you opened, or your teammate read to you, shows this code\.\n\ncode /);
+    assert.match(run.stdout, /A program on a computer wants to be your worker "local"\.[\s\S]*no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs\.\nUndo: stop the trial \(Ctrl-C\)\.\nCode [-A-Z0-9]+\. Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you\.\n\ncode /);
     dalan('worker', 'push', 'local', 'on');
     const asked = run.stdout.length;
     run.child.stdin.write('y\n');
@@ -949,7 +949,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     await run.until(/Not approved\.\n/);
     await assert.rejects(refused.complete(), /not approved in time/);
     await run.until(new RegExp(`code\\s+${stale.code}`));
-    await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page, or your teammate's, shows/);
+    await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page or "dalan worker run" terminal, or your teammate's, shows/);
     run.stdout = run.stdout.slice(run.stdout.lastIndexOf(stale.code));
     await run.until(/Approve this connection for worker "local"\?/);
     run.child.stdin.write('n\n');

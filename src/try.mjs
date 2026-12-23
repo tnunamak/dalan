@@ -154,8 +154,8 @@ export function parsePending(result) {
   return { window: result.window, pending };
 }
 
-// Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their browser page does.
-export const SEVERAL_SIGN_INS = "More than one sign-in has asked for this worker. Approve only the code that your own browser page, or your teammate's, shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.";
+// Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their own page or terminal does.
+export const SEVERAL_SIGN_INS = "More than one sign-in has asked for this worker. Approve only the code that your own browser page or \"dalan worker run\" terminal, or your teammate's, shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.";
 
 // A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
 export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
@@ -174,7 +174,7 @@ export function describeAttempt(attempt, expectedResource, ending = trialEnding(
     ...pendingSummary(attempt, { ending, command }), approveIfShown(attempt.code), '',
     `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(shownName(attempt.client_name))}`,
     `redirect    ${JSON.stringify(String(attempt.redirect_uri ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim())}`, resourceLine, `scopes      ${attempt.scopes.map(q).join(' ')}`,
-    ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel.'] : []),
+    ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened or your "dalan worker run" terminal, or the code the person at the worker read to you over a trusted channel.'] : []),
   ].join('\n');
   return { text, blocked: resourceMatches === false, resourceReported: resourceMatches !== null };
 }

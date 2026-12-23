@@ -25,6 +25,8 @@ One command makes the coding agent you already have a Dalan worker, the first jo
 - **A job that the command did not finish stays with you.** When it stops with an error, runs out of time or does nothing, the report names the worker and gives its last lines. Dalan does not give the job to another worker by itself.
 - **The second agent cannot hand its job on.** In a job that Dalan started, sending work and changing settings are refused, through the plugin and through the `dalan` command. This stops mistakes, not a hostile agent.
 - **When no worker is listening, Dalan says what to tell your agent.**
+- **The code you compare is on both screens.** `dalan worker run` prints the code of its own sign-in, and the approval says where to look for it.
+- **`dalan submit` does not ask you to pass a job to a worker it sees waiting;** it says the worker takes the job by itself.
 - **A warning from `dalan submit` shows its words** and no longer `[object Object]`.
 - **A worker can change a file whose name has a space.** Dalan refused such a patch with "patch header path mismatch".
 - **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is.

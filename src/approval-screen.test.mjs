@@ -34,10 +34,10 @@ test('a checked hosted client with no grants: who, what it reads, what it cannot
   ].join('\n'));
 });
 
-test('a client whose identity cannot be checked is the person at that browser, and its name is only what it says', () => {
-  for (const [uri, said] of [['http://127.0.0.1:43210/callback', '"Some App" (a program on their computer).'], ['https://vendor.example/cb', '"Some App" at vendor.example.']]) {
+test('a client whose identity cannot be checked is not called by a name of its own, and a program is not said to be in a browser', () => {
+  for (const [uri, who, said] of [['http://127.0.0.1:43210/callback', 'A program on a computer', '"Some App".'], ['https://vendor.example/cb', 'The person at that browser', '"Some App" at vendor.example.']]) {
     const text = summary({ view: view(uri) });
-    assert.ok(text.startsWith(`The person at that browser wants to be your worker "assistant". Not checked: the app calls itself ${said}`), text);
+    assert.ok(text.startsWith(`${who} wants to be your worker "assistant". Not checked: the app calls itself ${said}`), text);
     assert.doesNotMatch(text, /checked by its address/);
   }
 });
@@ -81,7 +81,7 @@ test('an app name cannot pass for a line or a word of Dalan', () => {
   assert.ok(who.endsWith(`Not checked: the app calls itself "x'. Checked." at vendor.example.`), who);
   // A trial's screen shows the same name and asks for the same check of the code.
   const { text } = describeAttempt({ code: 'ABCD-1234', client_id: 'c', client_name: 'App\u2800\u201d ok', redirect_uri: 'https://vendor.example/cb', resource: '', scopes: ['dalan.read'] }, '');
-  assert.match(text, /\nCode ABCD-1234\. Approve only if the page you opened, or your teammate read to you, shows this code\.\n/);
+  assert.match(text, /\nCode ABCD-1234\. Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you\.\n/);
   assert.match(text, /client_name \[untrusted, set by the app\] "App' ok"/);
 });
 
@@ -116,7 +116,7 @@ test('the pending screen puts those lines first and the IDs behind --verbose', (
     scopes: ['dalan.read', 'dalan.work'], age_seconds: 1, expires_in_seconds: 90, native: false, approval: { repos: [], access: NOTHING, replaces: false, sign_in_seconds: signInSeconds }, plan_digest_short: '9f3a-11c0-7b2e', plan_facts: { repos: [] } };
   const result = { window: { worker: 'assistant', expires_at: 'soon' }, pending: [pairing] };
   const short = formatPending(result);
-  assert.equal(short, [...summary().split('\n'), 'Code K7TQ-94AB. Approve only if the page you opened, or your teammate read to you, shows this code.',
+  assert.equal(short, [...summary().split('\n'), 'Code K7TQ-94AB. Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you.',
     'Plan digest 9f3a-11c0-7b2e. Approval is refused if the facts behind it change.',
     'APPROVE     dalan connect approve K7TQ-94AB --worker assistant', '', 'Pairing window open for worker assistant until soon (--verbose: all IDs)'].join('\n'));
   assert.match(formatPending(result, { verbose: true }), /client_id {3}"client-1"/);
@@ -245,7 +245,7 @@ test('a running bridge shows the live grants, and `connect pending --json` carri
   const browser = async () => (await fetch(origin + auth.headers.get('location'), { headers: { cookie } })).text();
 
   const first = await browser();
-  assert.match(first, /<p>The person at that browser wants to be your worker &quot;assistant&quot;\. Not checked:/);
+  assert.match(first, /<p>A program on a computer wants to be your worker &quot;assistant&quot;\. Not checked:/);
   assert.match(dalan('connect', 'pending'), NO_TOOL);
 
   dalan('worker', 'push', 'assistant', 'on');
@@ -256,7 +256,7 @@ test('a running bridge shows the live grants, and `connect pending --json` carri
   dalan('tool', 'grant', 'tell_me', 'assistant');
 
   const screen = dalan('connect', 'pending');
-  assert.ok(screen.startsWith('The person at that browser wants to be your worker "assistant". Not checked: the app calls itself "Some App" (a program on their computer).\n'), screen);
+  assert.ok(screen.startsWith('A program on a computer wants to be your worker "assistant". Not checked: the app calls itself "Some App".\n'), screen);
   assert.match(screen, /\(now: me\/private\)[\s\S]*may also push its own branch[\s\S]*tools you granted it: tell_me\./);
   assert.doesNotMatch(screen, NO_TOOL);
   assert.doesNotMatch(screen, /client_id/);

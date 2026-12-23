@@ -21,7 +21,7 @@ Read this before you start it: **the command runs with your own rights, without 
 
 The first start for a worker asks you to type six characters, as every sign-in of a worker does. It is not asked again while the sign-in lasts.
 
-Beside `dalan try --local`, the trial prints the whole line for a second terminal, with its `DALAN_HOME`. Answer `y` in the trial's terminal. With a service of your own, no `DALAN_HOME` is needed.
+Beside `dalan try --local`, the trial prints the whole line for a second terminal, with its `DALAN_HOME`. Answer `y` in the trial's terminal if it shows the code that the runner printed. With a service of your own, no `DALAN_HOME` is needed.
 
 A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`.
 

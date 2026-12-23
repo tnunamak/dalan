@@ -218,13 +218,16 @@ test('the status summary names the bridge, each worker and one next step', () =>
 });
 
 // A stand-in bridge: answers /status with sampleStatus and /submit with the given handler.
-async function standIn(home, submit) {
+// `reads` answers the other routes a case needs, by route name (status, get, wait).
+async function standIn(home, submit, reads = {}) {
   const root = dalan(['paths', '--data-root'], fresh('paths'), { DALAN_HOME: home }).stdout.trim();
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const server = http.createServer((req, res) => {
     let body = ''; req.on('data', b => { body += b; });
     req.on('end', () => {
       res.setHeader('content-type', 'application/json');
+      const route = req.url.slice(1).split('?')[0];
+      if (Object.hasOwn(reads, route)) return res.end(JSON.stringify(reads[route]()));
       if (req.url === '/status') return res.end(JSON.stringify(sampleStatus));
       if (req.url === '/submit') { const [code, value] = submit(JSON.parse(body)); res.statusCode = code; return res.end(JSON.stringify(value)); }
       res.statusCode = 404; res.end(JSON.stringify({ error: 'not found' }));
@@ -302,13 +305,52 @@ test('a queued submit ends with one plain Next line', async () => {
   } finally { await bridge.close(); }
 });
 
+test('a submit to a worker that is listening does not ask you to send it the job', async () => {
+  const home = fresh('submit-listening');
+  const id = 'req_first_run_listening_01';
+  const ago = minutes => new Date(Date.now() - minutes * 60_000).toISOString();
+  const seen = { last: 0, mode: 'poll', paused: false, reply: {} };
+  const bridge = await standIn(home, sent => [200, { request_id: sent.request_id ?? id, status: 'queued', duplicate: false, execution: 'none', ...seen.reply }], {
+    status: () => ({ ...sampleStatus, paused: seen.paused, by_worker: { local: { wake_mode: { evidenced_mode: seen.mode }, subscriptions_active: 0, last_call_at: ago(seen.last) } } }),
+    get: () => ({ request_id: id, status: 'queued', target_worker: 'local' }),
+    wait: () => ({ request_id: id, status: 'finished' }),
+  });
+  const send = (extra = []) => run(['submit', '--brief', 'Report hi.', ...extra], fresh('submit-real'), { DALAN_HOME: home, ...onPath });
+  const takes = /^local is waiting for jobs and takes this job by itself\.$/m;
+  const asks = /Send your worker: |send your worker/;
+  try {
+    const listening = await send();
+    assert.equal(listening.code, 0, listening.stderr);
+    assert.match(listening.stderr, takes);
+    assert.doesNotMatch(listening.stderr + listening.stdout, asks);
+    assert.match(listening.stderr, /^Next: wait for the result with: dalan wait req_\S+ \(check it any time with: dalan get req_\S+\)/m);
+    const waiting = await send(['--wait']);
+    assert.match(waiting.stderr, takes);
+    assert.doesNotMatch(waiting.stderr + waiting.stdout, asks);
+    const json = await send(['--json']);
+    assert.equal(json.stderr, '');
+    assert.doesNotMatch(json.stdout, takes);
+    // Not listening, or not sure: the text is as it was.
+    for (const [name, change] of Object.entries({
+      'no pulls seen': { mode: 'unknown' }, 'no call for a while': { last: 11 }, 'bridge paused': { paused: true },
+      'the reply says how to start it': { reply: { how_it_starts: 'Nothing shows that local is waiting for jobs.' } },
+    })) {
+      Object.assign(seen, { last: 0, mode: 'poll', paused: false, reply: {} }, change);
+      const out = await send();
+      assert.match(out.stderr, /^Send your worker: Request req_/m, name);
+      assert.match(out.stderr, /^Next: send your worker the job, then run: dalan wait /m, name);
+      assert.doesNotMatch(out.stderr, takes, name);
+    }
+  } finally { await bridge.close(); }
+});
+
 test('the try approval warning speaks to someone working alone as well as with a teammate', async () => {
   const { describeAttempt } = await import('../src/try.mjs');
   const { text } = describeAttempt({ code: 'ABCD-1234', client_id: 'c', client_name: 'n', redirect_uri: 'http://127.0.0.1/callback', resource: '', scopes: ['mcp'], native: true }, 'http://127.0.0.1:8799/s/mcp');
-  assert.match(text, /Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel\./);
+  assert.match(text, /Approve only if this code matches the browser page you opened or your "dalan worker run" terminal, or the code the person at the worker read to you over a trusted channel\./);
   assert.doesNotMatch(text.split('\n').find(line => line.startsWith('WARNING')), /teammate/);
-  // The line every sign-in gets names both cases: your own page, or what a teammate reads to you.
-  assert.match(text, /Approve only if the page you opened, or your teammate read to you, shows this code\./);
+  // The line every sign-in gets names each case: your own page, the runner's terminal, or what a teammate reads to you.
+  assert.match(text, /Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you\./);
 });
 
 test('get and wait fixes name the CLI the way the user ran it; --json keeps plain dalan', () => {

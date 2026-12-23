@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
+import { beginPairing } from './demo-worker.mjs';
 import { defaultPath } from './paths.mjs';
 import { reservedPort } from './test-support/port.mjs';
 import { stopChild } from './test-support/process.mjs';
@@ -437,8 +438,12 @@ test('a sign-in window for another worker is not used and not touched', async t 
   assert.deepEqual(view.pending, []);
 });
 
+// The runner's own code, in the form the approval shows it.
+const OWN_CODE = /^Code ([A-Z0-9-]+)\. Answer y in the terminal where "dalan try" runs, if it shows this code\.$/m;
+const ASKED_CODE = /^Code ([A-Z0-9-]+)\. Approve only if /m;
+
 // The real trial, started as a person starts it, and the runner beside it.
-async function trial(t, env = {}) {
+async function trial(t, env = {}, beforeRunner) {
   const w = await world(), home = scratchDir('wr-try-');
   const child = spawn(node, [bin, 'try', '--local', '--home', home, '--port', String(await reservedPort())], { env: { PATH: process.env.PATH, HOME: w.user, TMPDIR: process.env.TMPDIR, NODE_OPTIONS: process.env.NODE_OPTIONS }, stdio: ['pipe', 'pipe', 'pipe'] });
   const out = collected(child.stdout), err = collected(child.stderr);
@@ -446,6 +451,7 @@ async function trial(t, env = {}) {
     .catch(error => { throw new Error(`${error.message}\n${out()}${err()}`); });
   t.after(async () => { await stopChild(child, { signal: 'SIGINT', graceMs: 15_000 }); });
   await says(/Waiting for your worker\./);
+  const before = await beforeRunner?.(home);
   const run = spawn(node, [bin, 'worker', 'run', 'local', '--', ...w.command], { env: { ...w.env, DALAN_HOME: home, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const runOut = collected(run.stdout), runErr = collected(run.stderr);
   const exited = new Promise(resolve => run.once('close', (code, signal) => resolve(signal ?? code)));
@@ -453,13 +459,15 @@ async function trial(t, env = {}) {
   const runSays = pattern => until(() => pattern.test(runOut() + runErr()), childOutput(run), { timeoutMs: 90_000, label: String(pattern) })
     .catch(error => { throw new Error(`${error.message}\n${runOut()}${runErr()}\n--- trial ---\n${out()}`); });
   const signIn = path.join(defaultPath(home, '.local/share/dot-bridge'), 'worker-run', 'local', 'sign-in.json');
-  return { child, out, says, run, runOut, runErr, runSays, exited, signIn };
+  return { child, out, says, run, runOut, runErr, runSays, exited, signIn, before };
 }
 
 test('beside `dalan try --local`, one answer signs the runner in and the trial\'s first job finishes', async t => {
   const both = await trial(t);
-  await both.runSays(/Answer y in the terminal where "dalan try" runs\./);
+  await both.runSays(OWN_CODE);
   await both.says(/Approve this connection for worker "local"\?/);
+  // The two terminals show one code: the person compares them before answering.
+  assert.equal(ASKED_CODE.exec(both.out())[1], OWN_CODE.exec(both.runOut())[1]);
   both.child.stdin.write('y\n');
   await both.runSays(/done: answer sent, not tested/);
   await both.says(/Your worker finished req_.*Report:\nThe trial job is done\./);
@@ -470,8 +478,19 @@ test('beside `dalan try --local`, one answer signs the runner in and the trial\'
 });
 
 test('beside `dalan try --local`, an answer of n leaves the runner with no access, and it says so', async t => {
-  const both = await trial(t, { DALAN_TEST_WORKER_RUN_SIGN_IN_MS: '20000' });
+  // Another sign-in waits already, so the terminal of `dalan try` shows more than one code.
+  const both = await trial(t, { DALAN_TEST_WORKER_RUN_SIGN_IN_MS: '20000' }, async home => {
+    const address = fs.readFileSync(path.join(home, 'resource-url'), 'utf8').trim();
+    return (await beginPairing(address, { clientName: 'Dalan worker runner' })).code;
+  });
   await both.says(/Approve this connection for worker "local"\?/);
+  await both.runSays(OWN_CODE);
+  const own = OWN_CODE.exec(both.runOut())[1];
+  assert.notEqual(own, both.before, 'the runner shows the code of its own request, not the other one');
+  // The trial asks about the other sign-in first. A person who compares says n, and is then asked about their own.
+  assert.equal(ASKED_CODE.exec(both.out())[1], both.before);
+  both.child.stdin.write('n\n');
+  await both.says(new RegExp(`Code ${own}\\. Approve only if `));
   both.child.stdin.write('n\n');
   await both.runSays(/No answer yet\..*\n {2}DALAN_HOME=.* connect approve /);
   assert.equal(await both.exited, 1);

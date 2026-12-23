@@ -94,13 +94,13 @@ export function approvalWho(view, worker) {
   return [
     view.known_client
       ? `${view.known_client} (${shownAddress(view)}, checked by its address, not whose account it is) wants to be your worker "${worker}".`
-      : `The person at that browser wants to be your worker "${worker}". Not checked: the app calls itself ${JSON.stringify(shownName(view.client_name))}${native ? ' (a program on their computer)' : ` at ${shownAddress(view)}`}.`,
+      : `${native ? 'A program on a computer' : 'The person at that browser'} wants to be your worker "${worker}". Not checked: the app calls itself ${JSON.stringify(shownName(view.client_name))}${native ? '' : ` at ${shownAddress(view)}`}.`,
     ...(view.redirect_punycode ? ['WARNING: the address contains punycode (xn--). It may look like another name when decoded.'] : []),
   ];
 }
 
 // The one check that tells the owner's own sign-in from a stranger's.
-export const approveIfShown = code => `Code ${code}. Approve only if the page you opened, or your teammate read to you, shows this code.`;
+export const approveIfShown = code => `Code ${code}. Approve only if you see this code on the page you opened or in the terminal where you started "dalan worker run", or your teammate read it to you.`;
 
 // The first lines of an approval: who asks, what it can read from now on, what it cannot do, how long that lasts and how to
 // undo it. `access` is what this worker holds now beyond its jobs; null means it could not be read. `command` is how to run

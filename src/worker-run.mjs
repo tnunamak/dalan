@@ -232,7 +232,8 @@ export async function runWorker(options, deps = {}) {
       const until = `Waiting until ${clock(Date.now() + waitMs)}.`;
       if (!fs.existsSync(path.join(home, '.dalan-trial'))) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
       else {
-        say([...covers, '', 'Answer y in the terminal where "dalan try" runs.', until].join('\n'));
+        // The code of this program's own request, as Dalan answered it: what the person compares with the other terminal.
+    say([...covers, '', `Code ${pairing.code}. Answer y in the terminal where "dalan try" runs, if it shows this code.`, until].join('\n'));
         hint = setTimeout(() => say(`No answer yet. If "dalan try" does not ask, approve in another terminal:\n  ${line}`), timing.hintMs);
       }
     }
