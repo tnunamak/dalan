@@ -67,7 +67,7 @@ For a hosted first result instead, use `dalan try --public` (after `npm install 
 3. **Approve the sign-in.** Start the sign-in in the client and keep the browser page with the pairing code open. In the owner shell, inspect the pending attempt, then approve it. A client on this computer with a loopback callback is a native client; its approval needs `--confirm-redirect` with the exact redirect that `pending` shows.
 
    ```sh
-   dalan connect pending
+   dalan connect pending --verbose
    dalan connect approve CODE --worker local --confirm-redirect REDIRECT
    ```
 

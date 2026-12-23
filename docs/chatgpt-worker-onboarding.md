@@ -28,7 +28,7 @@ Owner sequence:
    dalan connect start --worker NAME
    ```
 
-2. When ChatGPT registers, read the redirect in the pending attempt. Check HTTPS, the exact host `chatgpt.com` and the full path, including any connection-specific suffix. A curated ChatGPT name or icon appears only when the redirect's exact origin is `https://chatgpt.com`; a lookalike host, another port or plain HTTP shows only the generic label. The label is a convenience and never a reason to approve. The bridge refuses callback queries that change the redirect, fragments and credentials. The `as_registration_refused` log records no callback details; it is not a callback source. [Bridge callback handling](https://github.com/tnunamak/dalan/blob/main/scripts/live-trial/README.md#4-pair-fixture-a-and-allow-its-callback)
+2. When ChatGPT registers, read the redirect in the pending attempt (`dalan connect pending --verbose`). Check HTTPS, the exact host `chatgpt.com` and the full path, including any connection-specific suffix. A curated ChatGPT name or icon appears only when the redirect's exact origin is `https://chatgpt.com`; a lookalike host, another port or plain HTTP shows only the generic label. The label is a convenience and never a reason to approve. The bridge refuses callback queries that change the redirect, fragments and credentials. The `as_registration_refused` log records no callback details; it is not a callback source. [Bridge callback handling](https://github.com/tnunamak/dalan/blob/main/scripts/live-trial/README.md#4-pair-fixture-a-and-allow-its-callback)
 
 If the redirect differs from what ChatGPT showed, do not approve; restart the connection. Record the redirect that ChatGPT showed so you can compare it with the pending attempt.
 
@@ -41,7 +41,7 @@ If the UI instead shows **Settings → Apps → Advanced → Developer mode** an
 During the owner-initiated browser flow:
 
 ```sh
-dalan connect pending
+dalan connect pending --verbose
 ```
 
 Compare the browser pairing code **exactly** with the local pending code. Check the expected worker, client ID, full callback, resource and scopes; a familiar client name, curated label or vendor redirect does not establish which account initiated the flow. Approve only the matching code, within the 10-minute window:

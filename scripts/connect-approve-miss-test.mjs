@@ -13,7 +13,7 @@ const { connectCommand } = connect;
 
 test('committed connection gets a fresh callback budget without re-approval', async () => {
   const source = readFileSync(new URL('../src/connect-cli.mjs', import.meta.url), 'utf8');
-  const code = source.slice(source.indexOf('async function completeLocalConnection('), source.indexOf('\nexport async function connectCommand('))
+  const code = source.slice(source.indexOf('async function confirmAsShown('), source.indexOf('\nexport async function connectCommand('))
     .replace(/^export /gm, '');
   const first = { aborted: false }, second = { aborted: false };
   let timers = 0, approvals = 0, callbacks = 0;
@@ -149,7 +149,7 @@ test('pairing preview classifies only the requested live worker and never writes
     const second = { ...pairing, code: 'ZYXW-VTSR-QPNM-LKJH-GFED-CBA9-87' };
     const several = (await preview({ window, pending: [pairing, second] }, { ...list, connections: [revoked] })).out.result;
     assert.equal(several.status, 'relink');
-    assert.match(several.message, /More than one sign-in is waiting\. Approve only the code that your own browser page shows, even if it is not the newest\./);
+    assert.match(several.message, /More than one sign-in is waiting\. Approve only the code that your own browser page, or your teammate's, shows, even if it is not the newest\./);
     assert.doesNotMatch(several.message, /approve the newest|ZYXW/);
 
     const { out, calls } = await preview(pending, { ...list, connections: [active] },

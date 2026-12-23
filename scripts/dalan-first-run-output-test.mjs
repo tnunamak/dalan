@@ -306,7 +306,9 @@ test('the try approval warning speaks to someone working alone as well as with a
   const { describeAttempt } = await import('../src/try.mjs');
   const { text } = describeAttempt({ code: 'ABCD-1234', client_id: 'c', client_name: 'n', redirect_uri: 'http://127.0.0.1/callback', resource: '', scopes: ['mcp'], native: true }, 'http://127.0.0.1:8799/s/mcp');
   assert.match(text, /Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel\./);
-  assert.doesNotMatch(text, /teammate/);
+  assert.doesNotMatch(text.split('\n').find(line => line.startsWith('WARNING')), /teammate/);
+  // The line every sign-in gets names both cases: your own page, or what a teammate reads to you.
+  assert.match(text, /Approve only if the page you opened, or your teammate read to you, shows this code\./);
 });
 
 test('get and wait fixes name the CLI the way the user ran it; --json keeps plain dalan', () => {

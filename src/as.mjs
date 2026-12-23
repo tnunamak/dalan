@@ -8,7 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { acquireAsOwner, asFiles, LIFETIMES, PAIRING_MINUTES, PAIRING_CODE_LENGTH, PAIRING_WINDOW_MAX_MINUTES, loadAsConfig, loadKeys, isLoopbackCallback, matchesCallback, parseAsConfig, parseCallbackPattern, parseNativeLoopback, saveAsCallbacks, untrusted } from './as-files.mjs';
 import { AsStore, LIMITS, normalizeCode, showCode } from './as-store.mjs';
 import { matchRegisteredRedirect, validateRedirectUri } from './redirect-policy.mjs';
-import { approvalFacts, approvalRecord, describeClient } from './client-approval.mjs';
+import { approvalFacts, approvalRecord, approvalWho, describeClient } from './client-approval.mjs';
 import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import { pairingPlanDigest } from './service-plan-binding.mjs';
 import { refusalText } from './requester-advice.mjs';
@@ -26,6 +26,8 @@ export function builtinIssuer(publicUrl,resourceUrl) {
 }
 export const ACCOUNT = 'owner';
 const ACCESS_TOKEN_TTL = 3600;
+// How long one approval lasts: in all, and without use. The approval screen states both.
+const SIGN_IN_SECONDS = Object.freeze({ grant: 90 * 86400, refresh: 30 * 86400 });
 // The token rotated away one step ago, presented this soon after, is a concurrent holder of the connection, not a replay
 // (Okta rotation grace period, Auth0 rotation overlap). Measured need: stale holders arrived 38 s and 175 s late; Okta allows 0-60 s.
 // DALAN_REFRESH_REUSE_WINDOW_MS overrides it (clamped to 1 s .. 1 h) so tests can cross the window quickly.
@@ -53,7 +55,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
@@ -141,7 +143,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     responseTypes: ['code'],
     scopes: [...OFFERED],
     pkce: { required: () => true }, // S256 is the only method the library supports
-    ttl: { AuthorizationCode: 600, AccessToken: ACCESS_TOKEN_TTL, RefreshToken: 30 * 86400, Grant: 90 * 86400, Interaction: LIFETIMES.interaction, Session: LIFETIMES.session, IdToken: LIFETIMES.idToken, ClientCredentials: 600, DeviceCode: 600 },
+    ttl: { AuthorizationCode: 600, AccessToken: ACCESS_TOKEN_TTL, RefreshToken: SIGN_IN_SECONDS.refresh, Grant: SIGN_IN_SECONDS.grant, Interaction: LIFETIMES.interaction, Session: LIFETIMES.session, IdToken: LIFETIMES.idToken, ClientCredentials: 600, DeviceCode: 600 },
     // A reuse inside the window answers with the current head and must not rotate it again.
     rotateRefreshToken: async ctx => !ctx.dalanReuseHead,
     // A connection is the owner's approval, not a browser login: its tokens must not die with the pairing session.
@@ -410,6 +412,11 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       return { plan_digest: digest, plan_digest_short: shortDigest(digest), plan_facts: { ...facts, resource: shownResource(facts.resource), pairing_expires_at: new Date(facts.pairing_expires_at).toISOString(), window_expires_at: new Date(facts.window_expires_at).toISOString() } };
     } catch { return { plan_digest: null, plan_digest_short: null, plan_facts: null }; }
   };
+  // What the approval screen states, from the settings as they are now. A setting that cannot be read is null, never empty.
+  const approvalFactsNow = pairing => {
+    const live = read => { try { return read(pairing.worker) ?? null; } catch { return null; } };
+    return { repos: live(workerRepos), access: live(workerAccess), replaces: !!store.activeConnection(pairing.worker), sign_in_seconds: SIGN_IN_SECONDS };
+  };
   async function interactionPage(req, res, uid) {
     if (req.method !== 'GET') { res.writeHead(405, { allow: 'GET' }); res.end(); return; }
     let details;
@@ -437,10 +444,13 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     if (pairing.expires_at <= now() || !window || window.worker !== pairing.worker || pairing.worker_generation !== store.workerGeneration(pairing.worker)) return unavailable();
     const code = showCode(pairing.code);
     const native = isLoopbackCallback(new URL(pairing.redirect_uri));
-    const facts = approvalFacts(describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), code }));
+    const view = describeClient({ name: pairing.client_name, clientId: pairing.client_id, redirectUri: pairing.redirect_uri, worker: pairing.worker, issuer: shownIssuer, resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), code });
+    const facts = approvalFacts(view);
     const planShort = planView(pairing, window).plan_digest_short;
+    // Anyone with the connector URL can open this page, so it says who asks and nothing about what this bridge holds.
+    const summary = approvalWho(view, pairing.worker).map(line => `<p>${html(line)}</p>`).join('');
     const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
-    page(res, 200, 'Connect to Dalan', `<p>Pairing code</p><p class="code">${html(code)}</p>${factList}<p>Run approval on the bridge computer:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>${native ? '<p>Native client, identity not verified: host and name prove nothing. The owner must compare this code with the teammate\'s browser page over a trusted channel. The redirect confirmation is only a typo check, not proof of identity.</p>' : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>'}<p>This page waits. It checks again every few seconds.</p>`, { refresh: 3 });
+    page(res, 200, 'Connect to Dalan', `<p>Pairing code</p><p class="code">${html(code)}</p>${summary}${factList}<p>Run approval on the bridge computer:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>${native ? '<p>Native client, identity not verified: host and name prove nothing. The owner approves only the code that the person at this browser reads from this page. The redirect confirmation is only a typo check, not proof of identity.</p>' : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>'}<p>This page waits. It checks again every few seconds.</p>`, { refresh: 3 });
   }
   async function complete(req, res, details, pairing, client) {
     const connection = store.connectionByGrant(pairing.grant_id);
@@ -468,7 +478,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
       native: isLoopbackCallback(new URL(pairing.redirect_uri)),
       interaction_fingerprint: fingerprint(pairing.uid),
       redirect_uri: pairing.redirect_uri, redirect_host: shown.redirect_host, redirect_origin: shown.redirect_origin, redirect_punycode: shown.redirect_punycode, known_client: shown.known_client,
-      resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), age_seconds: Math.max(0, Math.round((now() - pairing.created_at) / 1000)),
+      resource: shownResource(pairing.resource), scopes: pairing.scopes.split(' '), approval: approvalFactsNow(pairing), age_seconds: Math.max(0, Math.round((now() - pairing.created_at) / 1000)),
       expires_in_seconds: Math.max(0, Math.round((pairing.expires_at - now()) / 1000)),
     };
   };

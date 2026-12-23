@@ -917,6 +917,16 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     // The resource line is shown whatever the bridge reports: either the bridge's own URL or a plain "not reported".
     assert.match(run.stdout, /^resource +(\(not reported: |"http:\/\/127\.0\.0\.1:\d+\/<secret>\/mcp")/m);
     assert.doesNotMatch(run.stdout, /NOT this bridge's MCP URL/);
+    // The screen starts with what approval means. A grant added at the question is shown and asked again, so that yes approves nothing.
+    const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(port) };
+    const dalan = (...args) => { const out = spawnSync(process.execPath, [dalanBin, ...args], { env, cwd: runCwd, encoding: 'utf8' }); assert.equal(out.status, 0, out.stderr); return out.stdout; };
+    assert.match(run.stdout, /The person at that browser wants to be your worker "local"\.[\s\S]*no tool to send, approve or publish a job\.\nIt can reach Dalan only while this trial runs\.\nUndo: stop the trial \(Ctrl-C\)\.\nCode [-A-Z0-9]+\. Approve only if the page you opened, or your teammate read to you, shows this code\.\n\ncode /);
+    dalan('worker', 'push', 'local', 'on');
+    const asked = run.stdout.length;
+    run.child.stdin.write('y\n');
+    await run.until(/What this worker may do changed while you were reading[\s\S]*may also push its own branch[\s\S]*\[y\/N\] /);
+    assert.doesNotMatch(run.stdout.slice(asked), /no tool to send/);
+    assert.deepEqual(JSON.parse(dalan('connect', 'list')).connections.filter(c => c.revoked_at === null), [], 'the first answer approved nothing');
     const stale = await beginPairing(url, { redirect: 'http://localhost:43115/callback', clientName: 'middle', timeoutMs: 500 });
     const newest = await beginPairing(url, { redirect: 'http://localhost:43116/callback', clientName: 'newest', timeoutMs: 500 });
     run.child.stdin.write('n\n');
@@ -924,7 +934,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     await run.until(/Not approved\.\n/);
     await assert.rejects(refused.complete(), /not approved in time/);
     await run.until(new RegExp(`code\\s+${stale.code}`));
-    await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page shows/);
+    await run.until(/More than one sign-in has asked for this worker\. Approve only the code that your own browser page, or your teammate's, shows/);
     run.stdout = run.stdout.slice(run.stdout.lastIndexOf(stale.code));
     await run.until(/Approve this connection for worker "local"\?/);
     run.child.stdin.write('n\n');
@@ -934,7 +944,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     run.child.stdin.write('n\n');
     assert.equal(run.stdout.includes('Approve later with:'), false);
     const later = await run.until(/Not approved\. Approve later with:\n  (DALAN_HOME=.*)\n/);
-    assert.deepEqual(argvOf(later[1]), [`DALAN_HOME=${home}`, 'node', path.resolve(dalanBin), 'connect', 'approve', newest.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43116/callback', '--replace'], 'the later-approval command (a native callback needs its exact redirect), as a shell reads it');
+    assert.deepEqual(argvOf(later[1]), [`DALAN_HOME=${home}`, 'node', path.resolve(dalanBin), 'connect', 'approve', newest.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43116/callback'], 'the later-approval command (a native callback needs its exact redirect), as a shell reads it');
     await assert.rejects(newest.complete(), /not approved in time/);
 
     // The owner says yes: the client pairs, takes the job and the owner accepts the report.
@@ -957,7 +967,10 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
   } finally {
     run.child.kill('SIGKILL');
   }
-  assert.match(run.stdout, /Stopped\. Trial home kept at/);
+  // "Undo: stop the trial" is true: the worker's sign-in ended with it.
+  assert.match(run.stdout, /Stopped\. Trial home kept at .* The demo grant and files are removed\. Your worker's sign-in has ended\./);
+  const db = new DatabaseSync(spawnSync('find', [home, '-name', 'as.sqlite'], { encoding: 'utf8' }).stdout.trim(), { readOnly: true });
+  try { assert.equal(db.prepare('SELECT count(*) AS n FROM connections WHERE revoked_at IS NULL').get().n, 0, 'no sign-in outlives the trial'); } finally { db.close(); }
   assert.ok(await bridgeClosed(run.home), 'this trial bridge stopped with the command');
   assert.ok(!run.stdout.includes('\u001b'), 'plain text output');
 });
@@ -1189,9 +1202,15 @@ test('the CLI never prints or logs the path credential, on success or on failure
   const { run: ok } = await startAutoTry(okHome);
   try {
     await ok.until(/Waiting for your worker/, 250_000);
-    ok.child.stdin.end();
-    const exit = await ok.exitsWithin(30_000, 'input ended while waiting for a worker');
-    assert.equal(exit.code, 0, ok.stderr);
+    // kill -9 of `try` alone: its Dalan goes too, so nothing keeps serving the worker.
+    // A connection held on its owner socket closes when that Dalan ends; the test's time limit is the failure.
+    const held = net.connect({ path: defaultPath(okHome, '.local/share/dot-bridge', 'admin.sock') });
+    await new Promise((resolve, reject) => { held.once('connect', resolve); held.once('error', reject); });
+    const gone = new Promise(resolve => held.once('close', resolve));
+    held.on('error', () => {}).resume();
+    ok.child.kill('SIGKILL');
+    await gone;
+    assert.ok(await bridgeClosed(okHome), 'nothing serves this home after `try` was killed');
     assertSecretAbsent(homeSecret(okHome), okHome, ok, 'success');
   } finally { ok.child.kill('SIGKILL'); }
 
@@ -1231,7 +1250,7 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
     const commands = commandLines(stdout).map(argvOf);
     assert.deepEqual(commands, [
       [...cli, 'try', '--home', run.home, '--callback', 'PATTERN'],
-      [home, ...cli, 'connect', 'approve', declined.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43161/callback', '--replace'],
+      [home, ...cli, 'connect', 'approve', declined.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43161/callback'],
       [home, ...cli, 'decide', jobId, 'accepted'],
     ]);
     assertNoLooseCommands(stdout);
@@ -1258,8 +1277,10 @@ test('an approval goes to the code on the screen, never to a newer one that bega
     assert.equal(await Promise.race([run.finished, sleepMs(300).then(() => 'running')]), 'running', `the bridge was stopped\n${scrub(run.out)}`);
     run.out = run.out.slice(run.out.lastIndexOf(second.code));
     await run.until(/Approve this connection for worker "local"\? /);
-    run.input.write('y\n');
-    await workJob(url, await second.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
+    // The first sign-in is current now. The command to approve the second one later does not end it by itself.
+    run.input.write('n\n');
+    await run.until(/Not approved\. Approve later with:\n  DALAN_HOME=(?:(?!--replace)[^\n])*\nadd --replace to end the current sign-in\n/);
+    await workJob(url, await first.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
     await run.until(/Your worker finished req_[-\w]+\. Report:\nbridge first report/);
     run.input.end();
     assert.deepEqual(await run.finished, {});

@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { cliCommand } from './cli-name.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
+import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { workerPrompt } from './worker-prompt.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
@@ -147,23 +148,31 @@ export function parsePending(result) {
       code: p.code, worker: typeof p.worker === 'string' ? p.worker : '', client_id: p.client_id, client_name: typeof p.client_name === 'string' ? p.client_name : '', redirect_uri: p.redirect_uri,
       resource: typeof p.resource === 'string' ? p.resource : '', scopes: [...p.scopes], native: p.native === true,
       expires_in_seconds: Number.isFinite(p.expires_in_seconds) ? p.expires_in_seconds : null,
+      ...(p.approval ? { approval: p.approval } : {}),
     };
   });
   return { window: result.window, pending };
 }
 
 // Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their browser page does.
-export const SEVERAL_SIGN_INS = 'More than one sign-in has asked for this worker. Approve only the code that your own browser page shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.';
+export const SEVERAL_SIGN_INS = "More than one sign-in has asked for this worker. Approve only the code that your own browser page, or your teammate's, shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.";
 
-// What the owner sees for one attempt. The resource is the MCP URL the app asked to use. A bridge that does not report
+// A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
+export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
+// The grants an answer was given to. A trial reads them again after the answer and asks once more when they differ.
+export const sameApproval = (a, b) => JSON.stringify(a.approval) === JSON.stringify(b.approval);
+export const APPROVAL_CHANGED = 'What this worker may do changed while you were reading. Nothing is approved yet: read it again.';
+
+// What the owner sees for one attempt: first what approval means, then the IDs. The resource is the MCP URL the app asked to use. A bridge that does not report
 // it is shown as such (not hidden), and a resource that is not this bridge's own URL blocks approval.
-export function describeAttempt(attempt, expectedResource) {
+export function describeAttempt(attempt, expectedResource, ending = trialEnding(), command = 'dalan') {
   const q = value => JSON.stringify(untrusted(value, 200));
   const resourceMatches = attempt.resource === '' ? null : attempt.resource === expectedResource;
   const resourceLine = resourceMatches === null ? 'resource    (not reported: this bridge did not say which resource the app asked for)'
     : resourceMatches ? `resource    ${q(attempt.resource)}` : `resource    ${q(attempt.resource)}  <-- NOT this bridge's MCP URL`;
   const text = [
-    `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(attempt.client_name)}`,
+    ...pendingSummary(attempt, { ending, command }), approveIfShown(attempt.code), '',
+    `code        ${attempt.code}`, `client_id   ${q(attempt.client_id)}`, `client_name [untrusted, set by the app] ${q(shownName(attempt.client_name))}`,
     `redirect    ${JSON.stringify(String(attempt.redirect_uri ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim())}`, resourceLine, `scopes      ${attempt.scopes.map(q).join(' ')}`,
     ...(attempt.native ? ['WARNING     native client identity is unverified; host and name prove nothing. Approve only if this code matches the browser page you opened, or the code the person at the worker read to you over a trusted channel.'] : []),
   ].join('\n');
@@ -453,7 +462,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     listening = false;
     addressInUse = false;
     // Server output is sanitized line by line before it is persisted; a partial line is held until it completes.
-    server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    server = spawnServer(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(port), DALAN_TRIAL_WORKER: WORKER }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
     exited = false;
     const child = server;
     const sinks = [child.stdout, child.stderr].map(stream => {
@@ -462,6 +471,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         // The masker emits complete lines even when the child splits a marker across chunks.
         listening ||= /^MCP listening(?:[ \t]|$)/m.test(text);
         addressInUse ||= /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(text);
+        signInEnded ||= /^Trial sign-in ended\./m.test(text);
+        signInNotEnded ??= /^Trial sign-in not ended: (.*)/m.exec(text)?.[1] ?? null;
       });
       stream.setEncoding('utf8').on('data', chunk => persist(chunk));
       return persist;
@@ -487,6 +498,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   };
 
   let cleanupOnExit = false, failure;
+  // What the bridge says about the sign-in it ends as it stops.
+  let signInEnded = false, signInNotEnded = null;
   try {
     if (!await cleanupTrial()) {
       throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
@@ -542,7 +555,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       return requestId;
     };
     const job = async requestId => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
-    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
+    const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json', '--verbose'])));
 
     // 1. The built-in demo worker: real pairing, a real MCP session, real job tools. Ctrl-C stops every step.
     const demoId = await submit();
@@ -647,7 +660,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             if (seen.has(attempt.code)) continue;
             seen.add(attempt.code);
             if (attempt.expires_in_seconds !== null) deadlines.set(attempt.code, clock.now() + attempt.expires_in_seconds * 1000);
-            const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl);
+            const { text, blocked, resourceReported } = describeAttempt(attempt, shownMcpUrl, trialEnding(), ownCommand().trimEnd());
             say(`\n${text}`);
             if (blocked) { say('Not approving: this attempt names a different MCP URL than this bridge.'); continue; }
             if (seen.size > 1 || view.pending.length > 1) say(SEVERAL_SIGN_INS);
@@ -656,6 +669,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
             if (exited && !stopRequested()) break;
             if (answer?.trim().toLowerCase() === 'y') {
+              const now = (await pendingNow()).pending.find(p => p.code === attempt.code);
+              if (now && !sameApproval(now, attempt)) { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
               if (await approveIfCurrent(attempt)) { approved = true; say('Approved. Waiting for the worker to finish the job.'); }
               else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
@@ -669,7 +684,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             if (stopRequested()) { say('\nNot approved.'); break; }
             // Another code is asked next: how to approve the refused one would only be in the way.
             if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
-            else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace'))}`);
+            else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : [])))}${attempt.approval?.replaces ? '\nadd --replace to end the current sign-in' : ''}`);
           }
           if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
             remind();
@@ -703,15 +718,16 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     }
     if (cleanupOnExit && stoppedCleanly && !await cleanupTrial()) failure ??= new Error('the trial could not be fully cleaned up');
   }
+  if (signInNotEnded) say(`Could not end your worker's sign-in (${safeDiagnostic(signInNotEnded, 300)}). The next start of this trial ends it.`);
   if (failure) throw failure;
-  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.`);
+  say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
 }
 
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
 
 export async function main() {
   const controller = new AbortController();

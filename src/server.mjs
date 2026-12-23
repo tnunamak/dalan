@@ -79,6 +79,7 @@ import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
 import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
+import { approvalAccess } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -153,7 +154,7 @@ import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} fro
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
-import { logShutdownSignals } from './shutdown-signal.mjs';
+import { endWithParent, logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { checkPrivateBridgeDirectory, checkPrivateBridgeDb, readStartupCredential } from './private-startup-files.mjs';
@@ -549,7 +550,15 @@ const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionSti
   const current=store.subscriptionConnection(sub);
   return current?.builtin===true&&current.connection_id===connectionId;
 }});
-logShutdownSignals(log,{beforeExit:stopRecoveryChecks});
+// Only `dalan try` sets this. A trial's bridge ends with the process that started it, and its worker's sign-in ends when the
+// bridge starts (a killed trial may have left one) and when it stops.
+const trialWorker=builtinMode?readEnv('DALAN_TRIAL_WORKER'):undefined;
+const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return; as.ops.revoke({worker:trialWorker}); console.log(done); };
+logShutdownSignals(log,{signals:trialWorker?['SIGTERM','SIGINT','SIGHUP']:undefined,beforeExit:()=>{
+  stopRecoveryChecks();
+  if(trialWorker&&as) try { endTrialSignIn('Trial sign-in ended.'); } catch(error) { console.log(`Trial sign-in not ended: ${String(error?.message).slice(0,200)}`); }
+}});
+if(trialWorker) endWithParent();
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
 const scopedInputIdentity = row => createHash('sha256')
@@ -743,6 +752,9 @@ for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?
   const entry={kind:'repository_policy_empty',worker,queued_repo_jobs_blocked:blocked};
   log(entry);console.error(JSON.stringify(redactLogEntry(entry)));
 }
+const workerAccess=worker=>approvalAccess({worker,grants:toolRegistry.listGrants(),kindOf:name=>toolRegistry.getTool(name).handler.kind,
+  push:loadEffectiveOwnerWorkers(workersFile).workers.get(worker)?.workerSelfPush===true,
+  t3:t3ToolsEnabled&&hasCapability(workers,worker,'t3'),t3ReadTools,t3ReadToolsOff:t3ReadToolsOff(),nowMs:store.nowMs()});
 // Built-in authorization server (DALAN_AUTH_MODE=builtin): the bridge issues and checks its own opaque tokens. Without it,
 // DALAN_AUTH_MODE=oauth keeps the external-issuer path (Keycloak JWTs) exactly as it was.
 let as=null;
@@ -750,12 +762,14 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttpAllowed,loopback,workerNames:()=>[...workers.workers.keys()],
-    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
+    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
+// A failure here ends the start, so a trial never opens a route with an old sign-in still good.
+if(trialWorker) endTrialSignIn('Trial sign-in of an earlier run ended.');
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
 const signal=as?createSignal({dir:configDir,store,workerNames:()=>[...workers.workers.keys()],publicUrl:as.publicUrl,log}):null;
 // The owner-issued signal identifies pickup by polling. Only the current
@@ -2593,6 +2607,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // Record the executor's own report first, so a handoff or batch offer made by this same poll sees it.
       if(a.readiness!==undefined&&executorReadiness) store.recordExecutorReadiness(worker,connectionId,a.readiness);
       const waited_ms=await waitForPending(principal,a,signal);
+      // A revoke or a replacement can land while this call waits: nothing queued since may reach the ended sign-in.
+      if(principal.builtin&&!as.store.connectionIsLive(principal.connection_id)) { principal.ended=true; throw new Error('connection inactive'); }
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const departed=!!signal?.aborted;
@@ -3293,6 +3309,12 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       if(res.statusCode>=200&&res.statusCode<300&&!sealing()&&!clientGone.signal.aborted)
         firstWorkerMcp.record({principal,method:rpc.method,tool:rpc.params?.name,reply:terminal,httpFinished:true,session:transportSession});
     });
+    // The sign-in ended while the call waited: the same answer as any later call with it.
+    if(principal.ended&&!res.headersSent) {
+      await exchange.close();
+      if(meterCall) store.finishResponseBytes(meterCall,0);
+      res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return;
+    }
     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:(bytes,sdkErrorCode)=>{
       if(!terminal&&sdkErrorCode!==undefined) {
         outcome.state.error_type='sdk_transport';

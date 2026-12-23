@@ -59,7 +59,7 @@ dalan connect start --worker WORKER
 claude mcp add --transport http --scope user WORKER 'http://127.0.0.1:8799/SECRET/mcp'
 ```
 
-Run `claude mcp login WORKER`; it opens the sign-in page and waits. (In an interactive `claude` session, `/mcp`, then `WORKER`, then **Authenticate** does the same.) In the owner shell, run `dalan connect pending`, check that the code, redirect and scopes match, and approve:
+Run `claude mcp login WORKER`; it opens the sign-in page and waits. (In an interactive `claude` session, `/mcp`, then `WORKER`, then **Authenticate** does the same.) In the owner shell, run `dalan connect pending --verbose`, check that the code, redirect and scopes match, and approve:
 
 ```sh
 dalan connect approve CODE --worker WORKER --confirm-redirect REDIRECT
@@ -67,7 +67,7 @@ dalan connect approve CODE --worker WORKER --confirm-redirect REDIRECT
 
 A native client needs the exact redirect that `pending` shows. Add `--replace` only to replace an existing connection.
 
-**What you see.** Claude Code prints a sign-in URL and tries to open a browser. It uses `http://localhost:PORT/callback` with a random port, which is why the pattern uses `localhost`. It asks for the scopes `dalan.read dalan.work t3.read t3.write` (or the older `dot-bridge.*` names); Dalan accepts them, and the `t3.*` scopes give no extra access. The client name in `pending` is `Claude Code (WORKER)`.
+**What you see.** Claude Code prints a sign-in URL and tries to open a browser. It uses `http://localhost:PORT/callback` with a random port, which is why the pattern uses `localhost`. It asks for the scopes `dalan.read dalan.work t3.read t3.write` (or the older `dot-bridge.*` names); Dalan accepts them, and the `t3.*` scopes give no extra access. The client name in `pending --verbose` is `Claude Code (WORKER)`.
 
 **Check:** `claude mcp login` prints `Authenticated with "WORKER". Its tools are now available in Claude Code.`
 
