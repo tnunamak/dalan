@@ -272,6 +272,7 @@ function walker({ spec, home, commands, markdown, account }) {
       await workJob(url, token, requestId, { claimant: 'stranger-walk', report: REPORT, signal });
       expect(await finish(submit, 120_000) === 0, 'dalan submit --wait did not end with the finished job');
       expect(submit.text.includes(REPORT), 'dalan submit --wait did not print the report');
+      walk.worker.first = requestId;
       // A page shows `get` as text or as the full record. Run what it shows, then read the record for the proof.
       const shown = readmeCommandStarting(commands, 'dalan get REQUEST_ID').replace('REQUEST_ID', requestId);
       if (!shown.endsWith(' --json')) {
@@ -289,7 +290,7 @@ function walker({ spec, home, commands, markdown, account }) {
     // From that worker's first report on to a changed file, as the README tells it.
     async change() {
       expect(walk.worker, 'needs the worker that the service step connects, and that step did not get that far');
-      const { url, token } = walk.worker;
+      const { url, token, first } = walk.worker;
       const readme = command => readmeCommand(commands, command);
       const named = command => readme(command).replace('OWNER/REPO', REPOSITORY);
       const done = async (session, what, ms = 90_000) => {
@@ -302,6 +303,15 @@ function walker({ spec, home, commands, markdown, account }) {
         // The person's own clone, which they had before they met Dalan.
         await done(shell(`git clone -q https://github.com/${REPOSITORY}.git clone`, { cwd: work }), `could not clone ${REPOSITORY}`);
         await done(dalan(readme('dalan service workspace on'), { terminal: true }), 'dalan service workspace on failed');
+        // It restarts the service, and on a Mac can return before the service takes commands again. A person who types the
+        // next steps does not notice; a script does. Wait until the first job can be read, and say that it was needed.
+        const restarted = performance.now();
+        let early = false;
+        while (await finish(dalan(`dalan get ${first} --json`), 30_000) !== 0) {
+          early = true;
+          expect(performance.now() - restarted < 60_000, 'the service did not take commands again after dalan service workspace on');
+        }
+        const waited = early ? ` (\`service workspace on\` returned before the service answered; the walk waited ${((performance.now() - restarted) / 1000).toFixed(1)} s)` : '';
         await done(dalan(named('dalan worker allow assistant OWNER/REPO')), 'dalan worker allow failed');
         const listed = await done(dalan(readme('dalan worker list assistant --json')), 'dalan worker list failed');
         expect(listed.toLowerCase().includes(REPOSITORY.toLowerCase()), `dalan worker list does not show ${REPOSITORY}`);
@@ -327,7 +337,7 @@ function walker({ spec, home, commands, markdown, account }) {
         const changed = (await done(shell('git diff --name-only', { cwd: clone }), 'git diff failed')).trim();
         expect(changed === 'README.md' && fs.readFileSync(path.join(clone, 'README.md'), 'utf8').includes(MARK), `the file was not changed (git diff names: ${changed || 'nothing'})`);
         await done(dalan(named('dalan worker deny assistant OWNER/REPO')), 'dalan worker deny failed');
-        return `dalan apply changed README.md in a clone of ${REPOSITORY}${told ? '' : ' (the page gives no command for the commit)'}`;
+        return `dalan apply changed README.md in a clone of ${REPOSITORY}${told ? '' : ' (the page gives no command for the commit)'}${waited}`;
       } finally { fs.rmSync(work, { recursive: true, force: true }); }
     },
 
