@@ -1,0 +1,35 @@
+name: Worker run on macOS
+on: {push: {branches: [one-dalan/worker-run-mac]}}
+permissions: {contents: read}
+concurrency: {group: worker-run-mac, cancel-in-progress: true}
+jobs:
+  try:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: {os: [macos-15, ubuntu-latest]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - name: README step 1 with a package of this commit
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          page="$RUNNER_TEMP/page"
+          mkdir -p "$page/.github/readme"
+          git fetch -q --depth=1 origin d0b7fa4f8a4479727cedbfae0b0f4d47b0228bfd
+          git show FETCH_HEAD:README.md > "$page/README.md"
+          git show FETCH_HEAD:.github/readme/step1.py > "$page/.github/readme/step1.py"
+          cd "$RUNNER_TEMP" && python3 "$page/.github/readme/step1.py" "$package"
+      - name: The runner's own tests
+        if: ${{ !cancelled() }}
+        run: |
+          umask 022
+          npm install --ignore-scripts --no-audit --no-fund --silent --no-package-lock
+          mkdir -p "$HOME/.tmp/x"
+          export TMPDIR="$HOME/.tmp/x"
+          DALAN_CONSUMER=owner-digest NODE_OPTIONS="--import=$PWD/src/test-support/fixture-consumer-preload.mjs" node --test src/worker-run.test.mjs
