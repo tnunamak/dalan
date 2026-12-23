@@ -2,14 +2,14 @@
 
 Install Dalan once to keep your MCP agent connected to your Mac or Linux computer. You do not need to run the trial first.
 
-Before you begin, [install the CLI and check its version](../README.md#install-the-cli). Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
+Before you begin, [install the CLI and check its version](getting-started.md#install-the-cli). Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
 
 <a id="owner-setup"></a>
 
 ## Install and connect your agent
 
 - **macOS:** The installer uses a per-user LaunchAgent. Run it as your logged-in user, not with `sudo`.
-- **Linux:** The installer uses the systemd user manager. Run `systemctl --user status` first. If it cannot connect to the user bus or systemd is not running, use the [foreground trial](../README.md#verify-the-install-with-a-local-first-job) instead.
+- **Linux:** The installer uses the systemd user manager. Run `systemctl --user status` first. If it cannot connect to the user bus or systemd is not running, use the [foreground trial](getting-started.md#verify-the-install-with-a-local-first-job) instead.
 - **Windows:** There is no native Windows service. Run Dalan inside WSL. Use the Linux service instructions only if systemd and its user manager are available in that distribution; otherwise use the foreground trial. The bridge stops when its WSL distribution stops.
 
 This example names your worker `assistant`. Choose another lowercase name if you prefer, and use it in every command.
@@ -39,7 +39,7 @@ dalan connect approve CODE --worker assistant
 
 Do not approve a code you did not request, and do not share the connector URL or codes.
 
-Next, [send your first job](../README.md#give-your-connected-agent-a-job), using `assistant` as the worker name. Dalan queues jobs; you must ask your agent to claim them. A new installation has no repository grants or permission to run host checks.
+Next, [send your first job](getting-started.md#give-your-connected-agent-a-job), using `assistant` as the worker name. Dalan queues jobs; you must ask your agent to claim them. A new installation has no repository grants or permission to run host checks.
 
 ### How your bridge gets a public address
 

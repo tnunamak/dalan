@@ -1,0 +1,79 @@
+// A trial that is started again: after a restart of the computer, and after a start that left a job open. Real bridge processes.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { beginPairing, openSession } from '../src/demo-worker.mjs';
+import { tryInternals } from '../src/try.mjs';
+import { defaultPath } from '../src/paths.mjs';
+import { dalanBin, liveTry, runCwd, tryUrl } from '../src/test-support/try-world.mjs';
+
+test('a trial that comes back after a restart of the computer waits for the clock check and then works', { timeout: 120_000 }, async () => {
+  const name = 'comes-back';
+  const first = await liveTry(name);
+  try { await first.until(/Self-check passed/); } finally { await first.close(); }
+  // What a restart leaves behind: the database remembers the clock of another boot.
+  const db = new DatabaseSync(path.join(defaultPath(first.home, '.local/share/dot-bridge'), 'bridge.db'));
+  try {
+    for (const fn of ['w1_store_witness', 'w1_store_witness_mode']) db.function(fn, { varargs: true }, () => 1);
+    assert.equal(db.prepare("UPDATE settlement_clock SET anchor_boot='00000000-0000-4000-8000-000000000000'").run().changes, 1);
+  } finally { db.close(); }
+
+  // The check needs a steady minute. Here the owner's own command ends it before the trial's second attempt.
+  let starts = 0, attested = null;
+  const run = await liveTry(name, { beforeCommand: async args => {
+    if (args.join(' ') !== `connect start --worker ${tryInternals.WORKER}` || ++starts !== 2) return;
+    attested = spawnSync(process.execPath, [dalanBin, 'settlement', 'attest-clock'], { env: { PATH: process.env.PATH, HOME: first.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' });
+  } });
+  try {
+    await Promise.race([run.until(/Self-check passed/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
+    assert.equal(attested?.status, 0, attested?.stderr);
+    assert.equal(run.fullOut.match(/Dalan now checks the clock before it lets anyone in\. This takes about a minute\./g)?.length, 1, 'said once');
+  } finally { await run.close(); }
+});
+
+test('the trial waits only for a clock check that ends by itself, and not for ever', async () => {
+  const refuse = reason => new Error(`dalan connect start failed: dalan: clock_unverified: The bridge cannot bound the current time (${reason}), so it opens no pairing window.`);
+  const attempt = async (error, failures = Infinity) => {
+    let at = 0, calls = 0; const said = [];
+    const result = await tryInternals.openSignIn({ worker: 'local', say: line => said.push(line), clock: { now: () => at, sleep: async ms => { at += ms; } },
+      dalan: async () => { if (++calls > failures) return 'open'; throw error; } }).catch(e => e);
+    return { result, calls, said: said.length, waited: at };
+  };
+  const back = await attempt(refuse('boot_changed'), 31);
+  assert.deepEqual([back.result, back.calls, back.said], ['open', 32, 1]);
+  const settling = await attempt(refuse('overdue_draining'), 2);
+  assert.deepEqual([settling.result, settling.calls], ['open', 3]);
+  for (const error of [refuse('wall_below_high_water'), refuse('not_a_reason'), new Error('dalan connect start failed: another fault')]) {
+    assert.deepEqual(await attempt(error), { result: error, calls: 1, said: 0, waited: 0 });
+  }
+  const stuck = refuse('anchor_missing'), end = await attempt(stuck);
+  assert.equal(end.result, stuck); assert.equal(end.waited, 120_000);
+});
+
+test('a job left open by an earlier start does not stop the next one: the demo job is cancelled, the owner\'s own is kept', { timeout: 120_000 }, async () => {
+  const name = 'left-open';
+  const start = async () => { const run = await liveTry(name); try { await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]); } catch (error) { await run.close(); throw error; } return run; };
+  // A worker takes the job of the first start, and everything stops before it has finished.
+  let run = await start(), jobId;
+  try {
+    jobId = /Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut)[1];
+    const url = await tryUrl(run), pairing = await beginPairing(url, { redirect: 'http://localhost:43191/callback', clientName: 'stops halfway' });
+    await run.until(/Approve this connection for worker "local"\? /);
+    run.input.write('y\n');
+    await (await openSession(url, await pairing.complete()))('claim', { request_id: jobId, claimant: 'stops halfway' });
+  } finally { await run.close(); }
+
+  run = await start();
+  try {
+    assert.match(run.fullOut, /Self-check skipped: a job from an earlier start is still open for worker "local"/);
+    assert.doesNotMatch(run.fullOut, /Self-check passed/);
+  } finally { await run.close(); }
+
+  // The same open job, but as one the trial made for its own check.
+  fs.writeFileSync(path.join(run.home, '.demo-job'), jobId);
+  run = await start();
+  try { assert.match(run.fullOut, /Self-check passed/); assert.equal(fs.existsSync(path.join(run.home, '.demo-job')), false); } finally { await run.close(); }
+});

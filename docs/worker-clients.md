@@ -121,7 +121,7 @@ opencode does not start by itself. On the bridge computer, this waits for jobs a
 dalan worker run NAME -- opencode run --standalone --auto
 ```
 
-This does not use the folder above: opencode runs in the job's folder, with your own opencode settings and your own rights, and can edit files and run commands. OpenCode 1.x does not know `--standalone`; leave it out there. Read [worker run](worker-run.md) first. For a worker on another computer, see [waking a worker](pull-workers.md).
+This does not use the folder above: opencode runs in the job's folder, with your own opencode settings and your own rights, and can edit files and run commands. OpenCode 1.x does not know `--standalone`; leave it out there, and use Dalan 0.9.112 or newer. Read [worker run](worker-run.md) first. For a worker on another computer, see [waking a worker](pull-workers.md).
 
 To remove the worker, run `opencode mcp logout local` in its folder, then delete the folder.
 
@@ -239,7 +239,7 @@ Leave that terminal running. If `8799` is occupied, choose a free port and use i
 
 Run one `allow-callback` command, for the callback that your client really uses. For a native client, add `--confirm-redirect REDIRECT` to the approve command, with the exact redirect that `pending` shows. A fresh `init` creates one worker, refuses to overwrite an existing profile, grants no repositories and no T3 Code access, and sets execution to `none`. Approval binds the connection to that worker. Changing the model or vendor in the client does not change the connection or its repository grants.
 
-For repository work, grant exact repositories with `dalan worker allow personal OWNER/REPO`. Workspace tools, host checks and repository grants are separate controls; see the README's [repository job](../README.md#separate-repository-assignment) and [operations](operations.md) before you enable execution. A finished job is separate from owner acceptance, patch application and merge authority. See [pull workers](pull-workers.md) for schedules and wake signals after the first job works.
+For repository work, grant exact repositories with `dalan worker allow personal OWNER/REPO`. Workspace tools, host checks and repository grants are separate controls; see the README's [repository job](getting-started.md#separate-repository-assignment) and [operations](operations.md) before you enable execution. A finished job is separate from owner acceptance, patch application and merge authority. See [pull workers](pull-workers.md) for schedules and wake signals after the first job works.
 
 These examples use built-in OAuth, while an external OAuth issuer uses connection identity records in the worker profile; see [authentication profiles](portable-auth-profile.md). A deployment with several workers must configure each identity explicitly.
 

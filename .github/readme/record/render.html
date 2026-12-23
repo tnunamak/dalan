@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf8">
+<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
+<script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #0b0e14; color: #e6e9ef; font: 16px Inter, "Noto Sans", "Helvetica Neue", Arial, sans-serif }
+#c { display: inline-block; padding: 18px }
+#steps { display: flex; gap: 10px; margin-bottom: 14px; align-items: center }
+.s { padding: 8px 14px; border-radius: 99px; color: #8b93a7; background: #141926; font-weight: 600; white-space: nowrap }
+.s.on { color: #0b0e14; background: #ffd166 }
+.s.done { color: #9be9a8; background: #12261c }
+#time { margin-left: auto; font: 14px "JetBrains Mono", "JetBrainsMonoNL Nerd Font Mono", monospace; color: #aab2c5; white-space: nowrap }
+#fast { color: #ffd166; margin-right: 12px }
+#w { display: flex; gap: 16px }
+.win { border: 1px solid #2a3142; border-radius: 10px; overflow: hidden; background: #10141d }
+.win.live { border-color: #ffd166 }
+.t { padding: 8px 12px; font-size: 15px; font-weight: 600; background: #171c29; color: #dfe4ee; border-bottom: 1px solid #2a3142 }
+.t i { font-style: normal; color: #9aa3b7; font-weight: 400 }
+.x { padding: 8px 10px }
+.xterm-viewport { overflow: hidden !important }
+.xterm .scrollbar { display: none !important }
+/* phone: one step label at a time, the two windows on top of each other */
+.tall #w { flex-direction: column; gap: 12px }
+.tall #c { padding: 10px }
+.tall .s { display: none; font-size: 17px }
+.tall .s.on { display: block }
+.tall #time { font-size: 15px }
+</style>
+<body>
+<div id="c">
+  <div id="steps">
+    <span class="s">1&ensp;You ask your agent</span>
+    <span class="s">2&ensp;Another agent does the job</span>
+    <span class="s">3&ensp;Your agent applies and tests it</span>
+    <span id="time"><span id="fast"></span><span id="clock"></span></span>
+  </div>
+  <div id="w">
+    <div class="win" id="wl"><div class="t">Your agent <i>· Claude Code</i></div><div class="x" id="l"></div></div>
+    <div class="win" id="wr"><div class="t">Another agent <i id="agent"></i></div><div class="x" id="r"></div></div>
+  </div>
+</div>
+<script>
+const theme = { background: '#10141d', foreground: '#d7dce7', cursor: '#10141d', cursorAccent: '#10141d', green: '#7ee787', red: '#ff7b72', yellow: '#ffd166', blue: '#79c0ff', brightBlack: '#8d96ab' };
+const terms = {};
+window.init = (cols, rows, tall, agent) => {
+  document.getElementById('agent').textContent = `· ${agent}`;
+  document.body.className = tall ? 'tall' : '';
+  for (const key of ['l', 'r']) {
+    terms[key] = new Terminal({ cols, rows, theme, fontSize: 14, lineHeight: 1.15, scrollback: 0, cursorBlink: false, cursorInactiveStyle: 'none', fontFamily: '"JetBrains Mono", "JetBrainsMonoNL Nerd Font Mono", "DejaVu Sans Mono", monospace' });
+    terms[key].open(document.getElementById(key));
+  }
+};
+window.put = (key, base64) => new Promise(done => terms[key].write(Uint8Array.from(atob(base64), c => c.charCodeAt(0)), done));
+window.state = (step, clock, fast) => {
+  document.querySelectorAll('.s').forEach((el, i) => { el.className = 's ' + (i + 1 === step ? 'on' : i + 1 < step ? 'done' : ''); });
+  document.getElementById('clock').textContent = clock;
+  document.getElementById('fast').textContent = fast && `sped up ${fast}`;
+  document.getElementById('wl').className = 'win' + (step === 2 ? '' : ' live');
+  document.getElementById('wr').className = 'win' + (step === 2 ? ' live' : '');
+};
+</script>

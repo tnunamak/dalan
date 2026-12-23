@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.113
 
 When the worker that has a job disappears, Dalan can give the job to another worker you allowed. When a worker refuses a job, the decision is yours.
 
@@ -17,9 +17,10 @@ When the worker that has a job disappears, Dalan can give the job to another wor
 - **`dalan worker run` stops its command for a job that passed on,** keeps the folder if anything in it did not arrive, and takes the next job.
 - **You can leave the worker name out when several workers are set up.** Dalan picks one that you allowed for the repository. Name a worker when the job must stay with it.
 - **A refusal for safety ends the job.** Dalan offers it to no other worker. The worker's reason is on the job at once, with no command for sending the job elsewhere, and goes to you in a message where your job can get one. A refusal that arrives after the job passed on counts too.
-- **An ending with no clear reason also stops the job,** and you read the worker's own words. As after a refusal, no command for sending it again comes with it. A late report that a run failed, timed out or could not send its result is no refusal: it is on the job, and stops nothing.
+- **An ending with no clear reason also stops the job,** and you read the worker's own words. As after a refusal, no command for sending it again comes with it, also not later, whatever else happens to the job. Dalan marks the words of a worker that it repeats as data, not as an instruction. A late report that a run failed, timed out or could not send its result is no refusal: it is on the job, and stops nothing.
 - **A worker that has used up its allowance hands the job back to you,** and the message names the other workers that are free.
-- **A runner whose command ends at once with an error keeps the job,** and you are told at once what the command said and which other workers are free.
+- **A runner whose command ends at once with an error keeps the job,** and you are told at once, each time it happens, what the command said and which other workers are free.
+- **`dalan worker run` names a kept folder again at its next start** when it stopped by itself. With `--quiet` it shows nothing that the command said.
 - **`dalan worker run` shows a few lines for each job:** its title, that it still runs, what came out, the changed files and `dalan get ID`. It says when your command has been silent for 2 minutes. A job that was not checked says `not tested by Dalan`. `--show-output` shows all that your command prints, as before.
 - **Dalan says once about a job that is stuck** why it stays and what you can do. `dalan get` and `dalan wait` show it, and where your job can get messages you get one.
 - **Dalan keeps answering while it copies a repository for the next worker.**
@@ -28,6 +29,23 @@ When the worker that has a job disappears, Dalan can give the job to another wor
 - **`dalan worker run` no longer says that repository tools are off on a legacy profile** when your bridge allows them.
 - **Jobs that are refused because the tools are off no longer stop the runner** after three of them.
 - **The line that tells you to turn the tools on includes your `DALAN_HOME`.** The report to the sender does not.
+
+## 0.9.112
+
+**Update if you use `dalan worker run` of 0.9.111 with OpenCode 1.** There the agent worked in the folder where you had started the command, not in the job's own folder. It could change or delete your files in it, and the job said that nothing was changed. Update, start the command again, and look at that folder: in a Git repository, `git status` and `git diff` show what changed. OpenCode 2 and Claude Code were not affected in our runs, and neither were older versions of Dalan, which do not have the command.
+
+This release also makes `dalan try` start again after a restart of the computer.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.112` in the commands.
+
+### Changes
+
+- **OpenCode 1 works in the job's folder.** With 0.9.111 it worked in the folder where you had started `dalan worker run`, could change your files there, and the job said that nothing was changed. Now the variables with which a shell, npm or Git names the current folder or repository are left out or point to the job's folder. Of the variables that begin with `GIT_`, the command gets only those for sign-in, identity, the connection, your editor and pager, and the place of your Git settings. Git settings that you give through `git -c` or `GIT_CONFIG_COUNT` do not reach it; put them in your `~/.gitconfig`. The rest of your environment is passed on as it is, also `PATH` and an active Python environment.
+- **`dalan try` works again after a restart of the computer.** A trial that you had used before stopped with `clock_unverified` when you started it after a restart or a long break. Now it says that it checks the clock, waits about a minute and goes on.
+- **A trial that you stopped in its first seconds starts again.** Its own unfinished demo job no longer keeps the only place for an hour. If a job of yours is still open from an earlier start, the trial skips its self-check, says so and starts.
 
 ## 0.9.111
 

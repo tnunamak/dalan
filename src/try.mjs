@@ -25,6 +25,7 @@ import { writeWorkerInstructions } from './worker-instructions.mjs';
 import { adminSocketPath, adminSocketPathError } from './admin-socket.mjs';
 import { waitForChildExit } from './child-exit.mjs';
 import { githubCloneOverrideKey } from './projects.mjs';
+import { clockStopRemedy, W4_CLOCK_REQUALIFY_MS } from './w4-clock.mjs';
 
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -64,6 +65,22 @@ async function alternateTrial(preferPort) {
     }
   }
   return null;
+}
+
+// Opens the window for a worker's sign-in. After a restart of the computer, or a long time without this trial, the bridge
+// gives no access until it has watched the clock for a steady minute and settled what became due in the meantime
+// (`overdue_draining`). Both end by themselves, so the trial says so and waits.
+async function openSignIn({ dalan, worker, say, clock }) {
+  const giveUp = clock.now() + 2 * W4_CLOCK_REQUALIFY_MS;
+  for (let told = false; ; await clock.sleep(2000)) {
+    try { return await dalan(['connect', 'start', '--worker', worker]); }
+    catch (error) {
+      const reason = /\bclock_unverified: [^(]*\(([a-z_]+)\)/.exec(error.message)?.[1];
+      if (!reason || (reason !== 'overdue_draining' && clockStopRemedy(reason) !== 'wait') || clock.now() >= giveUp) throw error;
+      if (!told) say('This trial was off for a while, or the computer was restarted. Dalan now checks the clock before it lets anyone in. This takes about a minute.');
+      told = true;
+    }
+  }
 }
 
 function formatTryError(error, context, alternate = null) {
@@ -558,10 +575,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 
     for (const pattern of [...DEFAULT_CALLBACKS, ...options.callbacks]) await dalan(['connect', 'allow-callback', pattern]);
     await dalan(['connect', 'stop']); // a window left from an earlier run cannot be extended
-    await dalan(['connect', 'start', '--worker', WORKER]);
+    await openSignIn({ dalan, worker: WORKER, say, clock });
 
-    const submit = async () => {
-      const requestId = `req_${randomUUID()}`;
+    const submit = async (requestId = `req_${randomUUID()}`) => {
       const file = path.join(home, `${requestId}.json`);
       fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: BRIEF, inputs: [], expected_output: `Text report containing: ${REPORT}.`, execution_scope: 'read-only' }), { mode: 0o600 });
       await dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
@@ -570,46 +586,65 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     const job = async requestId => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
     const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json', '--verbose'])));
 
+    // A demo job that an earlier start did not finish still holds the worker's only place, for up to an hour, and its demo
+    // worker is gone. The trial made that job, so it cancels it. The file names the job from before it exists until it is done.
+    const demoRunFile = path.join(home, '.demo-job');
+    const demoRun = id => fs.writeFileSync(demoRunFile, id, { mode: 0o600 });
+    let leftOver = null;
+    try { leftOver = /^req_[0-9a-f-]{36}$/.exec(fs.readFileSync(demoRunFile, 'utf8'))?.[0]; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (leftOver) await dalan(['cancel', leftOver]).catch(error => { if (signal?.aborted) throw error; }); // it may be finished, or never sent
+
     // 1. The built-in demo worker: real pairing, a real MCP session, real job tools. Ctrl-C stops every step.
-    const demoId = await submit();
+    const demoId = `req_${randomUUID()}`;
+    demoRun(demoId);
+    await submit(demoId);
     const pairing = await beginPairing(mcpUrl, { signal });
     await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace']);
     const token = await pairing.complete();
-    await workJob(mcpUrl, token, demoId, { report: REPORT, signal });
-    const done = await job(demoId);
-    if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
-    await dalan(['decide', demoId, 'accepted']);
-    const firstJobSeconds = ((clock.now() - started) / 1000).toFixed(1);
-    let selfCheck = `a demo worker, approved by this command, finished a job`;
+    // A job of the owner's from an earlier start can still hold the worker's only place. The trial is useful without its
+    // self-check, and the owner needs it running to finish or cancel that job.
+    const busy = await workJob(mcpUrl, token, demoId, { report: REPORT, signal }).then(() => false, error => { if (!/"error":"capacity_full"/.test(error.message)) throw error; return true; });
+    if (busy) {
+      await dalan(['cancel', demoId]);
+      say(`Self-check skipped: a job from an earlier start is still open for worker "${WORKER}", which takes one job at a time. To see it:\n${commandLine(ownCommand('jobs', '--json', '--status', 'claimed'))}\nIf your agent gets no job here, start a new trial with --home and a new folder.`);
+    } else {
+      const done = await job(demoId);
+      if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
+      await dalan(['decide', demoId, 'accepted']);
+      const firstJobSeconds = ((clock.now() - started) / 1000).toFixed(1);
+      let selfCheck = `a demo worker, approved by this command, finished a job`;
 
-    // 2. A repository job: refused before a grant, then finished by the same demo worker through the real claim path.
-    if (!demoRepo.bare) printTryError(out, new Error(`Repository step skipped: ${demoRepo.reason}`), errorContext);
-    else {
-      const submitRepo = async (repoName, requestId) => {
-        const file = path.join(home, `${requestId}.json`);
-        fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: 'Read README.md at the pinned commit and report its title. Do not run checks or change files.',
-          inputs: [{ github_repo: repoName, base_sha: demoRepo.sha }], expected_output: 'README title and pinned revision; no patch or check claim.', scope_paths: ['README.md'], execution_scope: 'read-only' }), { mode: 0o600 });
-        return dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
-      };
-      let refusal = null;
-      const deniedId = `req_${randomUUID()}`;
-      try { await submitRepo(DENIED_REPO, deniedId); } catch (error) { refusal = error.message; }
-      // The refusal must also leave no job behind: `get` must not find it.
-      const leftBehind = await job(deniedId).then(() => true, error => { if (!/"code":"unknown_request"/.test(error.message)) throw error; return false; });
-      if (!refusal || !/not allowed/.test(refusal) || leftBehind) { const error = new Error(`a repository job for ${DENIED_REPO} was not refused cleanly before any grant; stopping`); error.tryKind = 'invariant'; throw error; }
-      await dalan(['worker', 'allow', WORKER, DEMO_REPO]);
-      // The grant is exact: another repository is still refused, and the refusal is recorded.
-      const stillDenied = await submitRepo(DENIED_REPO, `req_${randomUUID()}`).then(() => false, error => /not allowed/.test(error.message));
-      if (!stillDenied) { const error = new Error(`a repository job for ${DENIED_REPO} was not refused after the grant; stopping`); error.tryKind = 'invariant'; throw error; }
-      const repoId = `req_${randomUUID()}`;
-      await submitRepo(DEMO_REPO, repoId);
-      await workRepositoryJob(mcpUrl, token, repoId, { sha: demoRepo.sha, signal });
-      const repoDone = await job(repoId);
-      if (repoDone.status !== 'finished' || !repoDone.report?.result?.includes(DEMO_TITLE) || !repoDone.report.result.includes(demoRepo.sha)) throw new Error(`repository demo job did not finish as expected: ${repoDone.status}`);
-      await dalan(['decide', repoId, 'accepted']);
-      selfCheck += '; the repository grant works and a second repository is refused';
+      // 2. A repository job: refused before a grant, then finished by the same demo worker through the real claim path.
+      if (!demoRepo.bare) printTryError(out, new Error(`Repository step skipped: ${demoRepo.reason}`), errorContext);
+      else {
+        const submitRepo = async (repoName, requestId) => {
+          const file = path.join(home, `${requestId}.json`);
+          fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: 'Read README.md at the pinned commit and report its title. Do not run checks or change files.',
+            inputs: [{ github_repo: repoName, base_sha: demoRepo.sha }], expected_output: 'README title and pinned revision; no patch or check claim.', scope_paths: ['README.md'], execution_scope: 'read-only' }), { mode: 0o600 });
+          return dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
+        };
+        let refusal = null;
+        const deniedId = `req_${randomUUID()}`;
+        try { await submitRepo(DENIED_REPO, deniedId); } catch (error) { refusal = error.message; }
+        // The refusal must also leave no job behind: `get` must not find it.
+        const leftBehind = await job(deniedId).then(() => true, error => { if (!/"code":"unknown_request"/.test(error.message)) throw error; return false; });
+        if (!refusal || !/not allowed/.test(refusal) || leftBehind) { const error = new Error(`a repository job for ${DENIED_REPO} was not refused cleanly before any grant; stopping`); error.tryKind = 'invariant'; throw error; }
+        await dalan(['worker', 'allow', WORKER, DEMO_REPO]);
+        // The grant is exact: another repository is still refused, and the refusal is recorded.
+        const stillDenied = await submitRepo(DENIED_REPO, `req_${randomUUID()}`).then(() => false, error => /not allowed/.test(error.message));
+        if (!stillDenied) { const error = new Error(`a repository job for ${DENIED_REPO} was not refused after the grant; stopping`); error.tryKind = 'invariant'; throw error; }
+        const repoId = `req_${randomUUID()}`;
+        demoRun(repoId);
+        await submitRepo(DEMO_REPO, repoId);
+        await workRepositoryJob(mcpUrl, token, repoId, { sha: demoRepo.sha, signal });
+        const repoDone = await job(repoId);
+        if (repoDone.status !== 'finished' || !repoDone.report?.result?.includes(DEMO_TITLE) || !repoDone.report.result.includes(demoRepo.sha)) throw new Error(`repository demo job did not finish as expected: ${repoDone.status}`);
+        await dalan(['decide', repoId, 'accepted']);
+        selfCheck += '; the repository grant works and a second repository is refused';
+      }
+      say(`✔ Self-check passed in ${firstJobSeconds} s: ${selfCheck}.`);
     }
-    say(`✔ Self-check passed in ${firstJobSeconds} s: ${selfCheck}.`);
+    fs.rmSync(demoRunFile, { force: true });
     // The demo's work is done, so end its connection. Your worker then pairs without replacing anything.
     await dalan(['connect', 'revoke', WORKER]);
 
@@ -675,7 +710,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         // a retry is a new attempt that needs its own approval.
         if (current.status === 'queued') {
           let view = await pendingNow();
-          if (!view.window) { await dalan(['connect', 'start', '--worker', WORKER]); view = await pendingNow(); }
+          if (!view.window) { await openSignIn({ dalan, worker: WORKER, say, clock }); view = await pendingNow(); }
           // A client can retry, so ask about each code, oldest first. A newer code never replaces an older one.
           for (const attempt of view.pending) {
             if (seen.has(attempt.code)) continue;
@@ -749,7 +784,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
 
 export async function main() {
   const controller = new AbortController();
