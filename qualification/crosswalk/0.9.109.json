@@ -207,15 +207,15 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "independent final-head review of 0.9.108 and re-check of its fixes, 0 P1",
-    "review_id": "one-dalan-r108-recheck (at 5f2499909c70d7b58225bd3246d84f7674e116b8)",
-    "head_sha": "5f2499909c70d7b58225bd3246d84f7674e116b8",
+    "reviewer": "Muse (re-check of the final code) and an independent Claude reviewer (full review)",
+    "review_id": "one-dalan-r109-recheck, after the full review of 35f468658 (at 82e9077999cc595789adc43e5d6fc1ceaee1760d)",
+    "head_sha": "82e9077999cc595789adc43e5d6fc1ceaee1760d",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.109",
     "release_id": "v0.9.109",
-    "commit": "5f2499909c70d7b58225bd3246d84f7674e116b8"
+    "commit": "82e9077999cc595789adc43e5d6fc1ceaee1760d"
   },
   "rollback_proof": {
     "status": "not_observed",
