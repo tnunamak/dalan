@@ -164,7 +164,7 @@ client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer
 client_assertion=<the statement>
 ```
 
-Send no `scope` and no `resource`. The answer is `{"access_token":"...","expires_in":600,"token_type":"Bearer"}`. There is no refresh token: the lender signs again. A new pass belongs to the same approval, so a running job goes on across passes and across a restart of Dalan.
+Send no `scope` and no `resource`: a request that carries one is refused with status 400. The answer is `{"access_token":"...","expires_in":600,"token_type":"Bearer"}`. There is no refresh token: the lender signs again. A new pass belongs to the same approval, so a running job goes on across passes and across a restart of Dalan.
 
 A refusal is an OAuth error (`error`, `error_description`). Two refusals also carry a fixed word in `dalan_error`:
 
