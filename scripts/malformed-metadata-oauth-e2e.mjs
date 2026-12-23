@@ -233,6 +233,13 @@ class Vendor {
   }
 }
 
+// A finished job runs no more checks, so its owner read looks none up; the finish snapshot keeps the diagnostic.
+function assertNoLookup(value, label) {
+  assert.deepEqual(value.available_checks, [], `${label}: a finished job advertised a check`);
+  assert.equal(value.available_checks_error, undefined, `${label}: a finished job looked up its checks`);
+  assert.ok(!JSON.stringify(value).includes(excerpt), `${label}: metadata excerpt leaked`);
+}
+
 function assertDiagnostic(value, label) {
   assert.deepEqual(value.available_checks, [], `${label}: malformed metadata advertised a check`);
   assert.equal(value.available_checks_error, diagnostic, `${label}: missing sanitized diagnostic`);
@@ -289,6 +296,10 @@ async function runNonHost(bridge, access, execution, baseSha) {
   must(workspace.ok, `${execution} workspace_result failed`);
   assertDiagnostic(workspace.value, `${execution} workspace_result`);
 
+  const openOwner = bridge.cli(['get', requestId, '--json']);
+  assert.equal(openOwner.code, 0, `${execution} owner get before finish failed`);
+  assertDiagnostic(JSON.parse(openOwner.stdout), `${execution} owner get before finish`);
+
   const finish = await bridge.tool(access, 'finish', {
     request_id: requestId,
     claim_id: claim.value.claim_id,
@@ -301,7 +312,7 @@ async function runNonHost(bridge, access, execution, baseSha) {
   const owner = bridge.cli(['get', requestId, '--json']);
   assert.equal(owner.code, 0, `${execution} owner get failed`);
   const ownerResult = JSON.parse(owner.stdout);
-  assertDiagnostic(ownerResult, `${execution} owner get`);
+  assertNoLookup(ownerResult, `${execution} owner get`);
   assertDiagnostic(ownerResult.report.workspace_evidence, `${execution} finish snapshot`);
   assert.equal(bridge.db('SELECT status FROM assignments WHERE request_id=?', requestId)[0].status, 'finished');
   console.log(`PASS execution=${execution}: submit → claim/retry/get/workspace_result/snapshot/finish → owner get`);
@@ -338,6 +349,10 @@ async function runHost(bridge, access, baseSha) {
   assert.equal(bridge.db('SELECT count(*) n FROM check_jobs WHERE request_id=?', requestId)[0].n, 0, 'refused host check started a job');
   assert.equal(bridge.db('SELECT count(*) n FROM check_runs WHERE request_id=?', requestId)[0].n, 0, 'host check wrote a receipt');
 
+  const openOwner = bridge.cli(['get', requestId, '--json']);
+  assert.equal(openOwner.code, 0, 'host owner get before finish failed');
+  assertDiagnostic(JSON.parse(openOwner.stdout), 'host owner get before finish');
+
   const finish = await bridge.tool(access, 'finish', {
     request_id: requestId,
     claim_id: claim.value.claim_id,
@@ -349,7 +364,7 @@ async function runHost(bridge, access, baseSha) {
   const owner = bridge.cli(['get', requestId, '--json']);
   assert.equal(owner.code, 0, 'host owner get failed');
   const ownerResult = JSON.parse(owner.stdout);
-  assertDiagnostic(ownerResult, 'host owner get');
+  assertNoLookup(ownerResult, 'host owner get');
   assertDiagnostic(ownerResult.report.workspace_evidence, 'host finish snapshot');
   console.log('PASS execution=host: claim returned diagnostic; run_check remained fail-closed; blocked finish and owner get succeeded');
 }

@@ -97,7 +97,7 @@ import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
 import { NOTE_ACKS_HINT, advertiseToolList, selectWorkerToolList } from './worker-tool-list.mjs';
 import { confinedDescriptorCapability, confinedWorkspaceTools } from './confined-descriptor.mjs';
-import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
+import { Workspace, NOT_IDENTIFIED, endedCheckAvailability, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerBuildRead, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
@@ -439,7 +439,7 @@ const successorSetting=(worker,requestId)=>successorGate.offered(worker,requeste
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
 const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
-store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId));
+store.transaction(()=>store.alertsStartHere(bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId)));
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute)=>store.cachedStatusRead(key,compute),
   available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
@@ -835,6 +835,7 @@ function hasWorkspaceFinishEvidence(requestId) {
     EXISTS(SELECT 1 FROM check_runs WHERE request_id=?) OR
     EXISTS(SELECT 1 FROM artifacts WHERE request_id=?) AS present`).get(requestId,requestId,requestId,requestId).present;
 }
+const jobEnded=response=>['finished','cancelled'].includes(response.status);
 function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);
   const artifacts=store.sealedUploads(response.request_id,{clientIds:workerSurface});
@@ -866,6 +867,8 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   if(workerSurface&&!workspaceAllowed) return enriched;
   const target=store.db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(response.request_id)?.target_worker??worker;
   if(!mayPrepareCheckMetadata(response,target,subject)) return {...enriched,available_checks:[],available_checks_error:'repository_policy_denied'};
+  // Nobody can run a check for a job that has ended, and looking them up starts git: programs that read hundreds of results made everyone wait.
+  if(!workerSurface&&jobEnded(response)) return {...enriched,available_checks:[],host_check_availability:endedCheckAvailability(execution)};
   return {...enriched,...workspace.availableChecksResponse(response.assignment,null,execution,target)};
 }
 // Worker-written text in an owner read is masked on the way out. The database keeps the exact text, so a retried finish
@@ -2231,7 +2234,7 @@ function refuseStatedMinutes(worker,minutes,payload) {
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
   const others=payload===null?[]:[...workers.workers.keys()].filter(name=>{
     if(name===worker||tooLongFor(longest,name,minutes)) return false;
-    try { if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
+    try { assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
   throw statedMinutesRefusal(longest,worker,minutes,others);
 }
 async function submitPolicy(body,req,dryRun,statedMinutes) {
@@ -4115,7 +4118,7 @@ const adminServer=http.createServer(async(req,res)=>{
       got.protocol_revision=store.isProtocolJob(requestId)?store.protocolRevision(requestId):null;
       Object.assign(got,store.ownerMaterialRevisionProjection(requestId,req.headers['x-owner-capability'],{operatorPeek}));
       Object.assign(got,artifactHostProjection);
-      if(!workspaceEnabled||got.assignment?.execution_scope!=='implementation'||got.available_checks_error==='repository_policy_denied') return json(res,200,got);
+      if(!workspaceEnabled||got.assignment?.execution_scope!=='implementation'||got.available_checks_error==='repository_policy_denied'||jobEnded(got)) return json(res,200,got);
       try { return json(res,200,{...got,check_metadata:workspace.checkMetadataFor(got.assignment,got.target_worker)}); }
       catch(error) { return json(res,200,{...got,check_metadata:null,check_metadata_error:publicErrorText(error,'check metadata')}); }
     }

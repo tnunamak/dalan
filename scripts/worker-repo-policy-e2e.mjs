@@ -50,7 +50,7 @@ fs.writeFileSync(workersFile,`${JSON.stringify(profile,null,2)}\n`,{mode:0o600})
 fs.writeFileSync(path.join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=${jwksBase}/jwks\nOAUTH_ALLOWED_SUBJECTS=owner\n`,{mode:0o600});
 const gitLog=path.join(root,'fetches.log');
 const bin=path.join(root,'bin');fs.mkdirSync(bin,{recursive:true});
-fs.writeFileSync(path.join(bin,'git'),`#!/bin/sh\ncase " $* " in *" fetch "*) printf '%s\\n' "$*" >> "$BRIDGE_FETCH_LOG";; esac\nexec ${git} "$@"\n`,{mode:0o755});
+fs.writeFileSync(path.join(bin,'git'),`#!/bin/sh\nprintf '%s\\n' "$*" >> "$BRIDGE_FETCH_LOG.all"\ncase " $* " in *" fetch "*) printf '%s\\n' "$*" >> "$BRIDGE_FETCH_LOG";; esac\nexec ${git} "$@"\n`,{mode:0o755});
 const t3Log=path.join(root,'t3.log');
 fs.writeFileSync(path.join(bin,'t3code'),'#!/usr/bin/env node\nconst fs=require("fs"),a=process.argv.slice(2);fs.appendFileSync(process.env.TEST_T3_LOG,a.join(" ")+"\\n");if(fs.existsSync(process.env.TEST_T3_LOG+".tighten")){const p=JSON.parse(fs.readFileSync(process.env.TEST_WORKERS_FILE));p.workers.alpha.repos=[];fs.writeFileSync(process.env.TEST_WORKERS_FILE,JSON.stringify(p),{mode:384});}console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:"fixture-env"},thread:{id:a[a.indexOf("--thread")+1],status:"active"}}}));\n',{mode:0o755});
 const env={...process.env,HOME:path.dirname(path.dirname(path.dirname(config))),DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'oauth',DOT_BRIDGE_TEST_OAUTH:'1',NODE_ENV:'test',DOT_BRIDGE_ENABLE_WORKSPACE:'1',DOT_BRIDGE_WORKSPACE_ROOT:path.join(root,'work'),DOT_BRIDGE_MIN_FREE_BYTES:'0',BRIDGE_FETCH_LOG:gitLog,PATH:`${bin}${path.delimiter}${process.env.PATH}`,GITHUB_CLONE_BASE_URL:fixture,DOT_BRIDGE_GITHUB_URL_ACME_PROJECT:fixture,DOT_BRIDGE_GITHUB_URL_ACME_SECRET:fixture};
@@ -141,10 +141,23 @@ try {
   const metadataId=`req_${randomUUID()}`;
   const metadataSubmit=await adminSubmit(metadataId,'alpha','acme/project','/submit',{assignment:{...assignment(metadataId,'acme/project'),execution_scope:'implementation'}});
   assert.equal(metadataSubmit.status,200,JSON.stringify(metadataSubmit));
-  const ownerGet=()=>new Promise((resolve,reject)=>{
-    const q=http.request({socketPath:path.join(env.HOME,'.local/share/dot-bridge/admin.sock'),path:`/get?id=${metadataId}&peek=1`,headers:{'x-owner-capability':`raw-${metadataId}`}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve({status:r.statusCode,body:JSON.parse(b)}));});q.on('error',reject);q.end();
+  const ownerGet=(id=metadataId)=>new Promise((resolve,reject)=>{
+    const q=http.request({socketPath:path.join(env.HOME,'.local/share/dot-bridge/admin.sock'),path:`/get?id=${id}&peek=1`,headers:{'x-owner-capability':`raw-${id}`}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve({status:r.statusCode,body:JSON.parse(b)}));});q.on('error',reject);q.end();
   });
   assert.equal((await ownerGet()).body.check_metadata.review_marker.argv[0],'/runtime/node');
+  // Nobody can run a check for a job that has ended, so reading it starts no git.
+  const endedId=`req_${randomUUID()}`,gitCalls=()=>fs.readFileSync(`${gitLog}.all`,'utf8').split('\n').length;
+  assert.equal((await adminSubmit(endedId,'alpha','acme/project','/submit',{assignment:{...assignment(endedId,'acme/project'),execution_scope:'implementation'}})).status,200);
+  assert.ok((await ownerGet(endedId)).body.check_metadata.review_marker);
+  const cancelled=await new Promise((resolve,reject)=>{
+    const body=JSON.stringify({id:endedId,reason:'fixture'});
+    const q=http.request({socketPath:path.join(env.HOME,'.local/share/dot-bridge/admin.sock'),path:'/cancel',method:'POST',headers:{'x-owner-capability':`raw-${endedId}`,'content-type':'application/json','content-length':Buffer.byteLength(body)}},r=>{r.resume();r.on('end',()=>resolve(r.statusCode));});q.on('error',reject);q.end(body);
+  });
+  assert.equal(cancelled,200);
+  const beforeEnded=gitCalls(),ended=(await ownerGet(endedId)).body;
+  assert.equal(ended.status,'cancelled');assert.deepEqual(ended.available_checks,[]);assert.equal(ended.check_metadata,undefined);
+  assert.equal(ended.host_check_availability.cause,'job_execution_mode');
+  assert.equal(gitCalls(),beforeEnded,'reading an ended job started git');
   const scopedMirror=worker=>path.join(env.DOT_BRIDGE_WORKSPACE_ROOT,'mirrors','workers',worker,'acme','project.git');
   assert.equal(fs.existsSync(scopedMirror('dot')),false,'owner get prepared the default worker cache instead of the persisted target');
   assert.equal(JSON.parse(fs.readFileSync(workersFile,'utf8')).workers.alpha.guidance,'resume','profile identity fields retained');

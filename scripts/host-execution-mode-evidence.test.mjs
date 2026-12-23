@@ -17,7 +17,7 @@ test('same configured check describes immutable mode separately from host readin
   write(path.join(config,'host-check-allowlist.json'),{version:1,checks:[{repo:name,check_id:'named'},{repo:name,check_id:'default'}]});
   write(path.join(config,'checks.json'),{[name]:{checks:{default:{argv:['node','scripts/default.mjs'],
     host_budget:{cpu_ms:1000,wall_ms:5000,memory_bytes:134217728,processes:16,disk_write_bytes:1048576,output_bytes:4096}}}}});
-  const {Workspace}=await import('../src/workspace.mjs');
+  const {Workspace,endedCheckAvailability}=await import('../src/workspace.mjs');
   const {hostCheckAuthorization}=await import('../src/host-execution-policy.mjs');
   const {formatGetSummary}=await import('../src/get-summary.mjs');
   const assignment={execution_scope:'implementation',inputs:[{github_repo:name}],scope_paths:['.'],checks:['node scripts/named-fixture.mjs']};
@@ -30,6 +30,8 @@ test('same configured check describes immutable mode separately from host readin
   assert.deepEqual(none.available_check_runnable.default,{runnable:false,reason:'host_execution_unavailable'});
   assert.match(none.host_check_availability.worker_action,/workspace_result patch/);
   assert.match(formatGetSummary({...none,status:'finished'},{id:'req_fixture',cli:'dalan'}),/not requested \(execution=none\)/);
+  assert.deepEqual(endedCheckAvailability('none'),none.host_check_availability,'the advice for a job without host checks stays after it ended');
+  assert.deepEqual(endedCheckAvailability('host'),{execution:'host',cause:'job_ended'});
   const host=read('host');
   assert.equal(host.host_check_availability.execution,'host');
   assert.notEqual(host.host_check_availability.cause,'job_execution_mode');
