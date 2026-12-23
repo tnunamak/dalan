@@ -4,7 +4,7 @@ This guide takes you from a built-in OAuth connection to one completed job. Dala
 
 A client you have not listed here follows the same flow: give it the complete MCP URL, let it register itself, then compare the code and redirect in the pending attempt before you approve. Dalan shows a curated name and icon only when the redirect's exact HTTPS origin is a known one, such as `https://chatgpt.com`. That label is a convenience, not proof of who is connecting, and it never decides whether you may approve.
 
-**Just trying it?** Follow the [README hosted trial](../README.md#quickstart). It prints the connector URL and steps for a short hosted demo, then returns the agent's report to your terminal. The rest of this guide sets up a permanent bridge.
+**Just trying it?** Follow the [README hosted trial](getting-started.md#quickstart). It prints the connector URL and steps for a short hosted demo, then returns the agent's report to your terminal. The rest of this guide sets up a permanent bridge.
 
 ## Owner setup
 

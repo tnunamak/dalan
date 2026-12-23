@@ -205,7 +205,7 @@ JS
 
 ## Use
 
-The [first-job walkthrough](../README.md#quickstart) starts with `inputs: []`, `execution_scope: "read-only"`, and explicit `--worker NAME --execution none --consumer owner-digest` (you read the result yourself; inside an agent session leave the consumer out). It works without a repository grant or host checks. Follow it with receipt-based recovery before a separate repository assignment: `dalan worker allow NAME OWNER/REPO`, then `dalan worker list NAME --json` to verify exact authority. Basic macOS delegation stays on `none`; Linux host checks are an optional, separately admitted branch with the prerequisites below.
+The [first-job walkthrough](getting-started.md#quickstart) starts with `inputs: []`, `execution_scope: "read-only"`, and explicit `--worker NAME --execution none --consumer owner-digest` (you read the result yourself; inside an agent session leave the consumer out). It works without a repository grant or host checks. Follow it with receipt-based recovery before a separate repository assignment: `dalan worker allow NAME OWNER/REPO`, then `dalan worker list NAME --json` to verify exact authority. Basic macOS delegation stays on `none`; Linux host checks are an optional, separately admitted branch with the prerequisites below.
 
 `dalan service uninstall` stops and removes the service and its update timer; it moves the private home aside to `<home>.removed-<date>` and never deletes it. See [Remove an installation](#remove-an-installation).
 

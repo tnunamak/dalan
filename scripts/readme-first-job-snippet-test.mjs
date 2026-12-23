@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Execute the README's first submission with a stub CLI, preserving its argument boundaries.
+// Execute the getting-started guide's first submission with a stub CLI, preserving its argument boundaries.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands } from './stranger-walk.mjs';
 
-const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+const readme = fs.readFileSync(new URL('../docs/getting-started.md', import.meta.url), 'utf8');
 const heading = '## Give your connected agent a job';
 const start = readme.indexOf(heading);
 const section = start < 0 ? '' : readme.slice(start + heading.length).split('\n## ')[0];
@@ -39,7 +39,7 @@ function runSnippet(shell) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-test('the README first-job section has one explicit submission command', () => {
+test('the first-job section has one explicit submission command', () => {
   assert.ok(start >= 0, 'first-job section is missing');
   assert.match(block ?? '', /^dalan submit /);
   assert.ok(brief, 'the brief must be one nonempty quoted argument');
@@ -53,22 +53,22 @@ for (const shell of ['bash', 'zsh']) {
   });
 }
 
-// The pure parts of the release walk (scripts/stranger-walk.mjs), which runs the README's commands on a new machine.
-test('the release walk reads its commands from the README shell blocks only', () => {
+// The pure parts of the release walk (scripts/stranger-walk.mjs), which runs the guide's commands on a new machine.
+test('the release walk reads its commands from the shell blocks of the guide only', () => {
   const commands = readmeCommands('`dalan no`\n\n```sh\n# note\ndalan --version\n  dalan try --local\n```\n\n```text\ndalan other\n```\n');
   assert.deepEqual(commands, ['dalan --version', 'dalan try --local']);
   assert.equal(readmeCommand(commands, 'dalan try --local'), 'dalan try --local');
-  assert.throws(() => readmeCommand(commands, 'dalan try --public'), /README\.md no longer has the command: dalan try --public/);
+  assert.throws(() => readmeCommand(commands, 'dalan try --public'), /getting-started\.md no longer has the command: dalan try --public/);
 });
 
-test('the published README still has every command the release walk runs', () => {
+test('the published guide still has every command the release walk runs', () => {
   const commands = readmeCommands(readme);
   for (const command of ['npm install -g --prefix "$HOME/.local" @tnunamak/dalan', 'export PATH="$HOME/.local/bin:$PATH"', 'dalan --version', 'dalan try --local </dev/null', 'dalan try --local', 'dalan try --public',
     'dalan service install --worker assistant --local', 'cat ~/.local/share/dalan-service/resource-url', 'dalan connect start --worker assistant', 'dalan connect pending']) readmeCommand(commands, command);
   for (const start of ['dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief ', 'dalan get REQUEST_ID']) readmeCommandStarting(commands, start);
 });
 
-test('the README still has the commands and the job file of its path to a code change', () => {
+test('the guide still has the commands and the job file of its path to a code change', () => {
   const commands = readmeCommands(readme);
   for (const command of ['dalan service workspace on', 'dalan worker allow assistant OWNER/REPO', 'dalan worker list assistant --json',
     'dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait', 'dalan apply REQUEST_ID --dir PATH', 'dalan worker deny assistant OWNER/REPO']) readmeCommand(commands, command);
