@@ -5,7 +5,7 @@ import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
-export function formatGetSummary(job, { id, cli }) {
+export function formatGetSummary(job, { id, cli, platform = process.platform }) {
   const state = job.status ?? 'unknown';
   const report = job.report ?? null;
   const waiting = job.waiting_on_answers ?? (job.waiting_on_answer ? [job.waiting_on_answer] : []);
@@ -36,7 +36,7 @@ export function formatGetSummary(job, { id, cli }) {
   if (report?.result) lines.push('', report.result);
   if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
   const workerRuns = workerRunEvidenceLines(job);
-  if (workerRuns.length) lines.push('', ...workerRuns);
+  if (workerRuns.length) lines.push('', ...(platform === 'darwin' && job.worker_runs?.length ? ['The worker says it ran these commands:'] : []), ...workerRuns);
   const checked = verificationLines(job.verification_evidence).filter(line => !job.test_summary || line.startsWith('Published head:'));
   if (checked.length) lines.push('', ...checked);
   const verification = job.test_summary ? [] : checkEvidenceLines(report?.delegated_result?.verification, report?.delegated_result?.receipts?.e5_check_runs, cli);
@@ -52,6 +52,18 @@ export function formatGetSummary(job, { id, cli }) {
   const use = state === 'finished' ? formatUseStates(job.use_states) : null;
   if (use) lines.push('', use);
   const partial = partialPatch(job);
+  const untestedMac = platform === 'darwin' && (partial || completedUnappliedPatch(job)) &&
+    (report?.delegated_result?.verification?.state === 'not_run' ||
+      (!report?.delegated_result && !job.checks?.length));
+  if (untestedMac) {
+    const pin = job.assignment?.inputs?.find(input => input.github_repo)?.base_sha;
+    const base = /^[a-f0-9]{40}$/.test(pin ?? '') ? pin : 'BASE';
+    // A folder name of this job's own, so the printed line runs as it stands.
+    const folder = `../check-${id.replace(/[^A-Za-z0-9]/g, '').slice(-8)}`;
+    lines.push('', 'Not tested by Dalan. Look and test in a separate folder. Run this in your checkout of the repository:',
+      `  git worktree add --detach ${folder} ${base} && ${cli} apply ${id} --dir ${folder}`,
+      'This records "applied"; you can still apply it to your own folder.');
+  }
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
   const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'

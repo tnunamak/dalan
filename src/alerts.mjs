@@ -196,7 +196,7 @@ async function stewardRefusedAlerts(store,steward,send) {
     const condition=`steward_refused:${job}`;
     if(store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(condition)?.attention_sent_at)continue;
     const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
-    const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${why}. Run dalan get ${job}; turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or apply it yourself with dalan apply ${job} --dir DIR.`,
+    const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${why}. Run dalan get ${job}; ${process.platform==='darwin'?'owner host checks need Linux, so':'turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or'} apply it yourself with dalan apply ${job} --dir DIR.`,
       `alert:steward-refused:${job}`);
     if(published)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
   }

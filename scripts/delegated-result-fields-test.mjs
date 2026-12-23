@@ -124,6 +124,10 @@ test('new outcome and unapplied result facts are additive and do not imply landi
 });
 
 test('only a legacy wait summary describes a checkout exit as a tested completion',()=>{
+  const mac = describeHostCheckObservations([], null, {platform:'darwin'}).checks_summary;
+  assert.match(mac, /Not tested by Dalan on this Mac/);
+  assert.doesNotMatch(mac, /checks enable/);
+  assert.match(describeHostCheckObservations([], null, {platform:'linux'}).checks_summary, /checks enable/);
   const checks=[{check_id:'unit',status:'completed',phase:'check',exit_code:0,timed_out:false,duration_ms:500,
     claim_relation:'report_claim',diff_relation:'delivered'}];
   const old=describeHostCheckObservations(checks,null);

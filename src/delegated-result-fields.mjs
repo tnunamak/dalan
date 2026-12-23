@@ -53,7 +53,7 @@ export function withCheckEvidence(verification) {
 // Legacy results keep their historical prose. Typed reports keep the raw
 // bridge observation, but only delegated_result.verification can say the
 // candidate passed or failed.
-export function describeHostCheckObservations(rows,delegated) {
+export function describeHostCheckObservations(rows,delegated,{platform=process.platform}={}) {
   const checks=rows.map(c=>{const outcome=checkRunOutcome(c);return outcome&&outcome!=='ran'?{...c,outcome}:c;});
   const observedOnly=delegated!=null;
   const stopped={not_run:'not run',timed_out:'timed out',indeterminate:'outcome indeterminate'};
@@ -68,7 +68,7 @@ export function describeHostCheckObservations(rows,delegated) {
     checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE,
       evidence:check.phase==='check'&&check.status==='completed'&&check.timed_out!==true&&Number.isSafeInteger(check.exit_code)?'attested_exit':'none'})):checks,
     ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
-    checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job. To have tests run on future jobs, the owner can run `dalan checks enable OWNER/REPO`."
+    checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:platform==='darwin'?'Not tested by Dalan on this Mac: owner-host checks require Linux. Review and test the patch in a separate Git worktree.':"No check ran on the owner's machine for this job. To have tests run on future jobs, the owner can run `dalan checks enable OWNER/REPO`."
   };
 }
 const version = value => id(value) || (Number.isSafeInteger(value) && value >= 0);
