@@ -228,7 +228,7 @@ async function build() {
 
   const runnerFiles = path.join(defaultPath(home, '.local/share/dot-bridge'), 'worker-run', 'w1');
   return {
-    home, user, seen, lose, lost, silent, refuse, cli, gitConfig, runnerFiles, command: [node, agent],
+    home, user, seen, sha, lose, lost, silent, refuse, cli, gitConfig, runnerFiles, command: [node, agent],
     env: { ...shared, HOME: user, SEEN: seen, DALAN_TEST_WORKER_RUN_MS: '100', USER_GIT_CONFIG: path.join(user, '.gitconfig'),
       NODE_OPTIONS: `${shared.NODE_OPTIONS} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
     secret: () => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'env'), 'utf8'))[1],
@@ -483,6 +483,17 @@ test('after the sender cancels, the command is stopped and the next job starts w
   await run.says(/done: 1 file changed/);
   assert.ok(Date.now() - cancelled < 30_000);
   assert.equal((await w.job(next)).status, 'finished');
+});
+
+test('a warning that dalan submit gives is printed as words', async t => {
+  const w = await world(), id = `req_warn_${randomUUID().slice(0, 8)}`, file = path.join(w.home, `${id}.json`);
+  // The test repository has a `.env`, so the submit warns that a file is withheld.
+  fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: id, brief: 'mode:answer', expected_output: 'A result.', execution_scope: 'implementation', scope_paths: ['.'], inputs: [{ github_repo: 'ex/repo', base_sha: w.sha }] }));
+  t.after(() => w.cli('cancel', id).catch(() => {}));
+  const done = await promisify(execFile)(node, [bin, 'submit', '--worker', 'w1', '--execution', 'none', '--deliver', 'none', '--exclude-sensitive', '--file', file, '--json'],
+    { env: { ...w.env, HOME: w.home }, encoding: 'utf8' });
+  assert.match(done.stderr, /^dalan: WARNING: 1 path\(s\) will be withheld/m);
+  assert.doesNotMatch(done.stderr, /\[object Object\]/);
 });
 
 test('inside a job the dalan command reads, and refuses what would send work or change a setting', async () => {
