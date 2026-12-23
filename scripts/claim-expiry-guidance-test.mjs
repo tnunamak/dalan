@@ -183,6 +183,12 @@ try {
       // A scope denial, unclear brief or owner decision is stored at once: reading cannot change it.
       const denied=job('denied-review');
       assert.notEqual(reads.finish('denied-review',denied.claim_id,'blocked','reason: scope_denied, the bundle is outside policy','No source bytes returned.','subject').deferred,true);
+      // A safety refusal is stored at once: nothing asks that worker to try again.
+      for(const [id,outcome,type] of [['refused-review','refused_by_provider'],['guarded-review','blocked','guardian_denied']]) {
+        const refused=job(id);
+        assert.notEqual(reads.finish(id,refused.claim_id,outcome,'reason: other, not this','no verdict','subject',null,'dot',null,null,null,[],[],type).deferred,true,id);
+        assert.equal(reads.get(id).status,'finished');
+      }
       const implementation=job('unread-build',{execution_scope:'implementation'});
       assert.notEqual(blocked('unread-build',implementation).deferred,true);
       reads.workspaceReads=()=>false;

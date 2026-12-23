@@ -145,8 +145,8 @@ test('a silent worker job moves in one transaction, the next worker starts clean
   assert.equal(f.claim('muse','job_dark','run-2').duplicate,true);
   assert.equal(f.finish('muse',second,'completed','Done').duplicate,false);
   assert.equal(f.job('job_dark').attempts.closed,true);
-  assert.deepEqual(words(f.job('job_dark')),['lark: went quiet; no work for 9 min','muse: finished']);
-  assert.match(formatGetSummary(f.job('job_dark'),{id:'job_dark',cli:'dalan'}),/2 attempts so far:\n  1\. lark: went quiet; no work for 9 min\n  2\. muse: finished/);
+  assert.deepEqual(words(f.job('job_dark')),['lark: went quiet','muse: finished']);
+  assert.match(formatGetSummary(f.job('job_dark'),{id:'job_dark',cli:'dalan'}),/2 attempts so far:\n  1\. lark: went quiet\n  2\. muse: finished/);
 });
 
 test('a worker that can act outside Dalan: its silent job moves and the job read says it may still have acted',t=>{
@@ -205,7 +205,7 @@ test('T7: the hand-back cap moves a job once, and the next worker cap ends it wi
   f.release('lark',f.claim('lark','job_back'),'third try');
   assert.equal(f.job('job_back').target_worker,'muse');
   assert.deepEqual(attempts(f.job('job_back')),[[1,'lark','ended','handed_back'],[2,'muse','queued',null]]);
-  assert.match(f.told('job_back')[0],/lark handed this job back 3 times in 0 min without finishing it\. Dalan moved it to muse.*If muse does not finish it either, Dalan stops\./);
+  assert.match(f.told('job_back')[0],/lark handed this job back 3 times in 0 min without finishing it\. Dalan moved it to muse.*If muse hands it back 3 times too, Dalan moves it again only if another allowed worker is left and fewer than 3 workers have had it; otherwise the job ends\./);
   assert.equal(f.store.handbackReserved('job_back','other','other'),false,'a moved job is not held for the worker that left it');
   for(let i=1;i<=2;i++) f.release('muse',f.claim('muse','job_back'),'still not');
   assert.equal(f.job('job_back').status,'queued');
@@ -280,25 +280,138 @@ test('a release that says the worker cannot do it moves the job, or ends it when
   assert.match(alone.job('job_cannot_alone').report.summary,/^declined: lark said it cannot do this job: "no compiler here"/);
 });
 
-test('T8: the first safety refusal moves the job with the brief unchanged; a second one ends it with both reasons',t=>{
-  const refused={end_kind:'handed_back',detail:'refused'};
+const refused={end_kind:'handed_back',detail:'refused'};
+const endedFor=(f,id,worker,message)=>{
+  const done=f.job(id);
+  assert.deepEqual([done.status,done.report?.outcome,done.report?.worker],['finished','refused_by_provider',worker],message??id);
+  assert.equal(done.target_worker,worker,`${id} is offered to nobody else`);
+  return done;
+};
+const wakes=(store,id)=>store.db.prepare("SELECT count(*) n FROM notifications WHERE request_id=? AND kind NOT IN ('blocker','event','watch') AND body IS NULL AND state='pending'").get(id).n;
+const next=(id,worker,why)=>`${worker} refused this job for safety: ${why} Dalan did not pass it to another worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows ${id}, with your brief. That is a new job, so name ${id} in the brief.`;
+
+test('T8: a safety refusal ends the job on the first run, and the sender is woken with who, why and what can be done',t=>{
   const f=bridge(t,{names:['lark','muse','kite']});
-  f.submit('job_refuse'); const brief=f.job('job_refuse').assignment;
-  f.release('lark',f.claim('lark','job_refuse'),'first reason',refused);
-  assert.equal(f.job('job_refuse').target_worker,'muse');
-  assert.deepEqual(f.job('job_refuse').assignment,brief);
-  f.release('muse',f.claim('muse','job_refuse'),'second reason',refused);
-  const done=f.job('job_refuse');
-  assert.deepEqual([done.status,done.report.outcome],['finished','refused_by_provider'],'never a third worker');
-  assert.equal(done.report.summary,'refused_by_provider: lark refused this task: "first reason"; muse refused this task: "second reason"');
-  assert.equal(words(done)[0],'lark: refused: "first reason" (moved once, brief unchanged)');
-  // The same through finish: the refusal moves the job instead of being its report.
-  const g=bridge(t);
-  g.submit('job_refuse_finish'); const c=g.claim('lark','job_refuse_finish');
-  assert.equal(g.finish('lark',c,'refused_by_provider','The provider refused it').moved,true);
-  assert.equal(g.job('job_refuse_finish').report,null);
-  assert.equal(g.finish('muse',g.claim('muse','job_refuse_finish'),'refused_by_provider','Refused too').duplicate,false);
-  assert.equal(g.job('job_refuse_finish').report.outcome,'refused_by_provider');
+  f.submit('job_refuse'); const c=f.claim('lark','job_refuse');
+  const reply=f.release('lark',c,'first reason',refused);
+  const done=endedFor(f,'job_refuse','lark');
+  assert.equal(done.report.summary,'first reason');
+  assert.equal(done.report.refusal_notice,next('job_refuse','lark','"first reason".'));
+  assert.match(done.report.result,/1\. lark: refused\n/);
+  assert.equal(wakes(f.store,'job_refuse'),1);
+  assert.deepEqual([f.listed('muse'),f.listed('kite'),attempts(done).length],[[],[],1]);
+  // The reply to the release was lost: the same release again is answered, and nothing more happens.
+  assert.deepEqual(f.release('lark',c,'first reason',refused),{...reply,duplicate:true});
+  assert.equal(wakes(f.store,'job_refuse'),1);
+  // A refusal with no words still ends the job.
+  f.submit('job_refuse_silent'); f.release('lark',f.claim('lark','job_refuse_silent'),undefined,refused);
+  assert.equal(endedFor(f,'job_refuse_silent','lark').report.refusal_notice,
+    next('job_refuse_silent','lark','the worker gave no reason.'));
+  // Through finish: the report is the worker's own, and an exact retry gets the same receipt.
+  f.submit('job_refuse_finish'); const held=f.claim('lark','job_refuse_finish');
+  const send=()=>f.finish('lark',held,'refused_by_provider','The provider\nrefused it','Exact words');
+  const receipt=send();
+  assert.notEqual(receipt.moved,true);
+  assert.deepEqual(send(),{...receipt,duplicate:true});
+  assert.equal(endedFor(f,'job_refuse_finish','lark').report.refusal_notice,next('job_refuse_finish','lark','"The provider refused it".'));
+  assert.equal(wakes(f.store,'job_refuse_finish'),1);
+  // The refused job can be followed with the existing link, by a worker the sender names.
+  f.store.submit({schema_version:1,request_id:'job_again_1',brief:'A changed task, after job_refuse.',inputs:[],expected_output:'Result',execution_scope:'read-only'},
+    {mode:'none'},null,'owner',false,null,'normal',null,undefined,null,'muse','worker','worker',
+    null,null,null,null,null,null,null,null,null,{prior_id:'job_refuse',prior_token:'owner'},
+    undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named:true});
+  assert.equal(f.job('job_again_1').follows.request_id,'job_refuse');
+  assert.equal(f.claim('muse','job_again_1').request_id,'job_again_1');
+});
+
+test('T8: a safety refusal also ends a job that another worker already had',t=>{
+  const f=bridge(t,{names:['lark','muse','kite']});
+  f.submit('job_after_dark'); f.claim('lark','job_after_dark'); f.quiet();
+  f.release('muse',f.claim('muse','job_after_dark'),'second worker says no',refused);
+  assert.deepEqual(words(endedFor(f,'job_after_dark','muse')),['lark: went quiet','muse: refused']);
+  f.submit('job_after_back'); f.release('lark',f.claim('lark','job_after_back'),'pausing');
+  f.release('lark',f.claim('lark','job_after_back'),'no',refused);
+  endedFor(f,'job_after_back','lark','after its own hand-back');
+  f.submit('job_after_cap');
+  for(let i=0;i<3;i++) f.release('lark',f.claim('lark','job_after_cap'),'pausing');
+  assert.equal(f.finish('muse',f.claim('muse','job_after_cap'),'refused_by_provider','No').moved,undefined);
+  endedFor(f,'job_after_cap','muse','after a move');
+  // A job that named its worker, and a bridge with hand-over off: no second try there either.
+  f.submit('job_named_refused',{named:true});
+  f.release('lark',f.claim('lark','job_named_refused'),'no',refused);
+  endedFor(f,'job_named_refused','lark');
+  const off=bridge(t,{limits:{carryJobs:false}});
+  off.submit('job_off_refused'); off.release('lark',off.claim('lark','job_off_refused'),'no',refused);
+  endedFor(off,'job_off_refused','lark');
+});
+
+test('T8: a refusal is not held back for a second look, and an open question does not keep the job alive',t=>{
+  const f=bridge(t);
+  f.submit('job_noted_done'); const d=f.claim('lark','job_noted_done');
+  f.store.note('job_noted_done','One more thing.');
+  assert.equal(f.finish('lark',d,'completed','Done').deferred,true,'a note holds back another finish');
+  f.submit('job_noted'); const c=f.claim('lark','job_noted');
+  f.store.note('job_noted','One more thing.');
+  assert.equal(f.finish('lark',c,'refused_by_provider','No').terminal,true);
+  endedFor(f,'job_noted','lark');
+  f.submit('job_parked'); const p=f.claim('lark','job_parked');
+  f.store.askQuestion('job_parked',p.claim_id,'q1','Which one?',subject,'lark',null,conn.lark,'clarification');
+  f.release('lark',p,'and I will not do it',refused);
+  endedFor(f,'job_parked','lark');
+});
+
+test('T8: the refusal and its wake are stored together, so a restart keeps both and moves nothing',t=>{
+  const file=path.join(tmp,'refused-restart.db');
+  const f=bridge(t,{file});
+  f.submit('job_restart'); f.release('lark',f.claim('lark','job_restart'),'no',refused);
+  f.store.db.close();
+  const g=bridge(t,{file});
+  g.quiet();
+  endedFor(g,'job_restart','lark');
+  assert.equal(wakes(g.store,'job_restart'),1);
+  assert.deepEqual(g.listed('muse'),[]);
+});
+
+// The codes a worker reports decide, never its words.
+test('T8: a finish that does not clearly say this worker cannot do the job ends it',t=>{
+  const f=bridge(t,{names:['lark','muse','kite']});
+  const cases=[['job_other_code','reason: other, not this one',undefined,'blocked','lark did not do this job and gave no clear reason: "not this one".'],
+    ['job_other_typed','reason: other, not this one','worker_blocked','blocked','lark did not do this job and gave no clear reason: "not this one".'],
+    ['job_guarded','reason: tests_not_runnable, no database','guardian_denied','blocked','lark refused this job for safety: "no database".'],
+    ['job_policy','reason: scope_denied, not allowed','provider_refusal','blocked','lark refused this job for safety: "not allowed".'],
+    ['job_failed_policy','It said no','provider_refusal','failed','lark refused this job for safety: "It said no".']];
+  for(const [id,summary,type,outcome,opening] of cases) {
+    f.submit(id); const c=f.claim('lark',id);
+    const reply=f.store.finish(id,c.claim_id,outcome,summary,'Result',subject,null,'lark',null,null,conn.lark,[],[],type);
+    assert.notEqual(reply.moved,true,id);
+    const done=f.job(id);
+    assert.deepEqual([done.status,done.report.outcome,done.target_worker],['finished',outcome,'lark'],id);
+    assert.ok(done.report.refusal_notice.startsWith(`${opening} Dalan did not pass it`),`${id}: ${done.report.refusal_notice}`);
+  }
+  // An ordinary failure is the job's report, with no refusal words.
+  f.submit('job_plain_fail'); f.finish('lark',f.claim('lark','job_plain_fail'),'failed','It broke');
+  assert.equal(f.job('job_plain_fail').report.refusal_notice,undefined);
+});
+
+test('T8: each way of saying "I cannot" still passes the job on',t=>{
+  const f=bridge(t,{names:['lark','muse']});
+  let n=0;
+  const moved=(id,label)=>assert.deepEqual([f.job(id).target_worker,f.job(id).report],['muse',null],label);
+  const finishes=[['pin_unavailable'],['scope_denied'],['tests_not_runnable'],
+    ...['usage_break','usage_cap','transport_error','adapter_error'].map(type=>['other',type])];
+  for(const [code,type] of finishes) {
+    const id=`job_cannot_${n++}`;
+    f.submit(id); const c=f.claim('lark',id);
+    assert.equal(f.store.finish(id,c.claim_id,'blocked',`reason: ${code}, not here`,'Result',subject,null,'lark',null,null,conn.lark,[],[],type).moved,true,`${code} ${type}`);
+    moved(id,`${code} ${type}`);
+  }
+  const releases=[{end_kind:'handed_back',detail:'no_worker_started'},
+    ...['workspace_unavailable','required_tool_missing','unspecified'].map(detail=>({end_kind:'tool_unavailable',detail}))];
+  for(const end of releases) {
+    const id=`job_cannot_${n++}`;
+    f.submit(id); f.release('lark',f.claim('lark',id),'not here',end);
+    moved(id,end.detail);
+  }
 });
 
 test('a blocked finish that says this worker could not do it moves the job; an exact retry gets the same answer',t=>{
@@ -311,7 +424,7 @@ test('a blocked finish that says this worker could not do it moves the job; an e
   assert.deepEqual(attempts(f.job('job_blocked')),[[1,'lark','ended','declined'],[2,'muse','queued',null]]);
   assert.deepEqual(send(),{...reply,duplicate:true});
   refusal(()=>f.finish('lark',c,'completed','Changed my mind'),'stale_attempt_authority');
-  assert.equal(f.finish('muse',f.claim('muse','job_blocked'),'blocked','reason: other also not here').duplicate,false,'the second cannot is the report');
+  assert.equal(f.finish('muse',f.claim('muse','job_blocked'),'blocked','reason: scope_denied also not here').duplicate,false,'the second cannot is the report');
   for(const [id,summary] of [['job_needs_owner','reason: brief_unclear which app?'],['job_wrong_pin','reason: patch_does_not_apply hunks rejected']]) {
     f.submit(id); f.finish('lark',f.claim('lark',id),'blocked',summary);
     assert.equal(f.job(id).report.outcome,'blocked',id);
@@ -322,7 +435,7 @@ test('a blocked finish that says this worker could not do it moves the job; an e
 // failure, again and again. Any blocked finish with nothing to apply is a decline, unless its cause faults the job itself.
 test('a blocked finish with no patch and no open question moves the job once, and the first partial text stays readable',t=>{
   const f=bridge(t,{names:['lark','muse','kite']});
-  for(const [i,code] of ['other','scope_denied','tests_not_runnable','pin_unavailable'].entries()) {
+  for(const [i,code] of ['scope_denied','tests_not_runnable','pin_unavailable'].entries()) {
     const id=`job_declined_${i}`;
     f.submit(id);
     assert.equal(f.finish('lark',f.claim('lark',id),'blocked',`reason: ${code}, bounded review only`,`Looked at two of five files (${code}).`).moved,true,code);
@@ -333,9 +446,9 @@ test('a blocked finish with no patch and no open question moves the job once, an
     assert.match(formatGetSummary(moved,{id,cli:'dalan'}),/1\. lark: said it cannot: "bounded review only"\n     Its partial report \(not the result of this job\):\n       reason: /);
     const second=f.claim(next,id);
     assert.equal(JSON.stringify(f.store.workerStatusRow(id)).includes('Looked at two of five files'),false,'the next worker gets the brief as it was');
-    f.finish(next,second,'blocked','reason: other, not here either','Nothing.');
+    f.finish(next,second,'blocked','reason: scope_denied, not here either','Nothing.');
     const done=f.job(id);
-    assert.deepEqual([done.status,done.report.outcome,done.report.summary],['finished','blocked','reason: other, not here either'],'it moves at most once');
+    assert.deepEqual([done.status,done.report.outcome,done.report.summary],['finished','blocked','reason: scope_denied, not here either'],'it moves at most once');
     assert.match(done.runs[0].partial,/Looked at two of five files/);
   }
   for(const [id,summary] of [['job_unclear','reason: brief_unclear which app?'],['job_wrong_base','reason: patch_does_not_apply hunks rejected'],
@@ -347,7 +460,7 @@ test('a blocked finish with no patch and no open question moves the job once, an
   }
   const alone=bridge(t,{names:['lark']});
   alone.submit('job_no_other');
-  alone.finish('lark',alone.claim('lark','job_no_other'),'blocked','reason: other, bounded review only');
+  alone.finish('lark',alone.claim('lark','job_no_other'),'blocked','reason: scope_denied, bounded review only');
   assert.equal(alone.job('job_no_other').report.outcome,'blocked','with no other worker it finishes as before');
 });
 
@@ -356,11 +469,11 @@ test('a blocked finish does not move a job with an open question or past its val
   f.submit('job_asked'); const c=f.claim('lark','job_asked');
   f.store.db.prepare("INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES('job_asked','q1',?,?,'lark',?,'Which one?',?,'clarification')")
     .run(c.claim_id,c.epoch,subject,f.store.stamp());
-  assert.notEqual(f.finish('lark',c,'blocked','reason: other, waiting for you').moved,true);
+  assert.notEqual(f.finish('lark',c,'blocked','reason: scope_denied, waiting for you').moved,true);
   assert.equal(f.job('job_asked').target_worker,'lark');
   f.submit('job_late',{valid_until:new Date(start+120_000).toISOString()}); const late=f.claim('lark','job_late');
   f.tick(180_000);
-  assert.notEqual(f.finish('lark',late,'blocked','reason: other, too late').moved,true);
+  assert.notEqual(f.finish('lark',late,'blocked','reason: scope_denied, too late').moved,true);
   assert.equal(f.job('job_late').report.outcome,'blocked');
 });
 

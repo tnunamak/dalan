@@ -474,7 +474,7 @@ The owner then runs `dalan wait REQUEST_ID` (or `get`) and `dalan artifact ART_I
 
 ## Writing briefs the default worker will accept
 
-A worker may refuse work outside its permissions or safety constraints. Write the goal and the protective intent, and describe the failure you want to prevent, not a way to cause it. Avoid attack phrasing such as "find ways to kill or stop the service", "escape the sandbox", "bypass the check", "exploit". Name the asset to protect (user data, uptime) and the property to verify.
+A worker may refuse work outside its permissions or safety constraints. Write the goal and the protective intent, and describe the failure you want to prevent, not a way to cause it. Avoid attack phrasing such as "find ways to kill or stop the service", "escape the sandbox", "bypass the check", "exploit". Name the asset to protect (user data, uptime) and the property to verify. A safety refusal ends the job: Dalan offers it to no other worker. `get` gives the worker's name and reason; change the task, do it locally, or send it again as a new job to a worker you name (`dalan submit --worker NAME --follows ID`), with the old ID in the brief ([which reports count](operations.md#use)).
 
 | Ambiguous brief | Better |
 | --- | --- |

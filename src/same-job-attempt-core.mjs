@@ -10,7 +10,7 @@ const sameRoute = (a,b) => !!a && !!b &&
 const samePlacementScope = (a,b) => ['relationship','scope','reader','execution','capabilities'].every(k => a[k]===b[k]);
 const current = s => s.attempts.at(-1);
 // One end reason per attempt (Amendment 13 item 3). None of them proves a stop.
-export const ATTEMPT_END_REASONS = ['tool_unavailable','worker_dark','handed_back','declined','refused'];
+export const ATTEMPT_END_REASONS = ['tool_unavailable','worker_dark','handed_back','declined'];
 const endReasonOf = r => {
   if(r===undefined) return {};
   if(!r||!ATTEMPT_END_REASONS.includes(r.type)||(r.type==='tool_unavailable'&&!str(r.tool))) throw fail('attempt_end_reason_invalid');
