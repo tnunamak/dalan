@@ -327,6 +327,12 @@ export function resolveWorker(profile,principal,authority) {
 }
 export const visibleTargets=(profile,worker)=>profile.workers.has(worker)?[worker]:[];
 export const canSee=(profile,worker,target)=>profile.workers.has(worker)&&worker===target;
+// The workers Dalan may choose for a job whose sender named none. Once the owner marked any worker auto_implementation,
+// implementation work goes only to the marked ones, at the first choice and at every hand-over.
+export const choosableWorkers=(profile,scope)=>{
+  const names=[...profile.workers.keys()], marked=names.filter(name=>profile.workers.get(name).autoImplementation===true);
+  return scope==='implementation'&&marked.length?marked:names;
+};
 export const hasCapability=(profile,worker,capability)=>profile.workers.get(worker)?.capabilities.has(capability)===true;
 export function assertTarget(profile,worker) {
   if(worker==='pool') throw new Error('worker "pool" is not supported');

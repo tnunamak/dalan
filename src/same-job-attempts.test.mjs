@@ -599,6 +599,24 @@ test('after a hand-over, ending the relationship of the worker that disappeared 
   }
 });
 
+test('a hand-over keeps the owner consent for unnamed implementation work, also when it is changed after admission',t=>{
+  const patch={inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],expected_output:'patch',execution_scope:'implementation'};
+  const marked={auto_implementation:true,workspaceAllowed:true}, plain={workspaceAllowed:true};
+  const f=bridge(t,{worker:{lark:marked,muse:plain}});
+  f.submit('job_consent',patch); f.claim('lark','job_consent'); f.quiet();
+  assert.equal(f.job('job_consent').target_worker,'lark','muse was never given this consent');
+  // Given when the job was sent and withdrawn before the move: the move asks again.
+  const g=bridge(t,{names:['lark','muse','kite'],worker:{lark:marked,muse:marked,kite:plain}});
+  g.submit('job_withdrawn',patch); g.claim('lark','job_withdrawn');
+  g.configure(c=>({...c,muse:{...c.muse,auto_implementation:false}}));
+  g.quiet();
+  assert.equal(g.job('job_withdrawn').target_worker,'lark');
+  // Read-only work needs no such mark.
+  const r=bridge(t,{worker:{lark:marked,muse:plain}});
+  r.submit('job_read'); r.claim('lark','job_read'); r.quiet();
+  assert.equal(r.job('job_read').target_worker,'muse');
+});
+
 test('expiry fences the exact epoch: a late report is refused, the lane stays charged, and nothing is proved stopped',t=>{
   const f=bridge(t); f.store.workerUnmediatedEffects=()=>undefined;
   f.submit('job_e'); const c=f.claim('lark','job_e');

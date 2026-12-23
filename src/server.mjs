@@ -79,7 +79,7 @@ import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
-import {resolveContinuingWorker} from './workers.mjs';
+import {resolveContinuingWorker,choosableWorkers} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
@@ -3694,8 +3694,7 @@ const adminServer=http.createServer(async(req,res)=>{
         body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
         !Object.hasOwn(payload,'protocol')&&!workers.legacy&&workers.workers.size>1;
       const pickWorker=()=>{
-        const marked=payload.execution_scope==='implementation'&&[...workers.workers.values()].some(w=>w.autoImplementation===true);
-        const names=[...workers.workers.keys()].filter(w=>!marked||workers.workers.get(w).autoImplementation===true);
+        const names=choosableWorkers(workers,payload.execution_scope);
         const who={consumer:consumer??null,scope:payload.execution_scope};
         const ranked=preferredWorkers(store,names,who).map(w=>candidate(w,true)).filter(Boolean);
         if(ranked.length) return resolveContinuingWorker({candidates:ranked,refusals});
