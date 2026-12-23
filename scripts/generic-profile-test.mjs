@@ -63,7 +63,7 @@ try {
   await check('fresh init creates a generic profile (mode 0600, no capabilities, execution none)', async () => {
     const r = fresh.cli(['init', '--worker', 'lark', '--public-url', fresh.pub, '--json']);
     assert.equal(r.code, 0, r.stderr);
-    assert.deepEqual(JSON.parse(fs.readFileSync(fresh.workersFile, 'utf8')), { workers: { lark: { repos: [] } }, default_execution: 'none' });
+    assert.deepEqual(JSON.parse(fs.readFileSync(fresh.workersFile, 'utf8')), { workers: { lark: { unmediated_effects: true, repos: [] } }, default_execution: 'none' });
     assert.equal(fs.statSync(fresh.workersFile).mode & 0o777, 0o600);
   });
   await check('a second init refuses to overwrite and leaves workers.json unchanged', async () => {
