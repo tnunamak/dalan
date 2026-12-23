@@ -249,6 +249,8 @@ A job can move only if the sender named no worker, it did not opt out (`"attempt
 
 The next worker starts from a clean checkout at the pinned commit. Uploads, checkpoints and checks of the earlier attempt are not part of the job any more; owner notes and answers are. The old claim can do nothing further. A worker that can act outside Dalan may still have done so, and `get` says that for its attempt. A job moved by a blocked or refused finish answers that finish with `moved: true`, and the same again on a retry.
 
+When the worker a job goes to gave back 3 or more of this sender's jobs of the same kind in the last 24 hours (blocked with nothing to apply, or declined), the reply to submit and to a work offer says so, with a `worker_record` field: how many of how many, the last reason as quoted data, and which other workers are allowed. It is information; nothing is refused. A job that names no worker prefers a worker without such a run.
+
 `dalan get ID` lists the attempts when there are two or more, and `dalan inbox` lists an open job from the third on. The sender is also told once when a moved or requeued job has waited the silence limit for its worker.
 
 An example that enables all three for one worker: `{"worker_claim_silence_ms":{"helper":540000},"max_claim_expiries_per_job":2,"fair_requeue":true}`.

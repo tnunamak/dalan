@@ -7,7 +7,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {Store,loadRedeliveryLimits} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
-import {recordGrant} from './same-job-attempts.mjs';
+import {recordGrant,workerRecord,preferredWorkers,workerReturnQueries} from './same-job-attempts.mjs';
 import {parseWorkers} from './workers.mjs';
 import {buildInbox,formatInbox} from './inbox.mjs';
 import {formatGetSummary} from './get-summary.mjs';
@@ -370,6 +370,33 @@ test('a second release that says it cannot ends the job: a decline moves it once
   const done=f.job('job_twice');
   assert.deepEqual([done.status,done.report.outcome],['finished','failed']);
   assert.equal(done.report.summary,'declined: dot said it cannot do this job: "no compiler here"; muse said it cannot do this job: "none here either"');
+});
+
+test('a sender is told when the chosen worker has been giving their jobs back, counted through indexes',t=>{
+  const f=bridge(t), sender='session:claude:00000000-0000-4000-8000-000000000001', other='t3:another-thread';
+  const send=(id,extra={},from=sender)=>{ f.submit(id,extra); f.store.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(from,id); return f.claim(f.job(id).target_worker,id); };
+  const ask=(extra={})=>workerRecord(f.store,{worker:'dot',consumer:sender,named:true,execution:'worker',payload:{execution_scope:'read-only',...extra}});
+  for(const i of [1,2]) f.finish('dot',send(`job_back_${i}`,{named:true}),'blocked','reason: other, bounded review only');
+  assert.equal(ask(),null,'two are not a pattern');
+  for(const i of [1,2]) f.finish('dot',send(`job_done_${i}`,{named:true}),'completed','Reviewed.');
+  f.finish('dot',send('job_unclear',{named:true}),'blocked','reason: brief_unclear which app?');
+  f.tick(1000);
+  // A decline that moved the job on counts too: its report is the next worker's.
+  assert.equal(f.finish('dot',send('job_moved'),'blocked','reason: scope_denied I only review small\u001b[31m diffs').moved,true);
+  assert.deepEqual(ask(),{worker:'dot',without_result:3,of:6,execution_scope:'read-only',window_hours:24,last_reason:'I only review small\\x1b[31m diffs',
+    also_allowed:['muse'],note:"dot returned 3 of your last 6 read-only jobs without doing them (last: 'I only review small\\x1b[31m diffs'). muse is also allowed for this repository. Leave the worker out to let Dalan pick."});
+  assert.equal(ask({execution_scope:'implementation'}),null,'each kind of work is counted by itself');
+  assert.equal(workerRecord(f.store,{worker:'dot',consumer:other,named:true,execution:'worker',payload:{execution_scope:'read-only'}}),null,'and each sender');
+  assert.equal(workerRecord(f.store,{worker:'dot',consumer:sender,named:false,execution:'worker',payload:{execution_scope:'read-only'}}).note.includes('Leave the worker out'),false);
+  assert.deepEqual(preferredWorkers(f.store,['dot','muse'],{consumer:sender,scope:'read-only'}),['muse']);
+  assert.deepEqual(preferredWorkers(f.store,['dot'],{consumer:sender,scope:'read-only'}),['dot'],'never leaves nobody');
+  assert.deepEqual(preferredWorkers(f.store,['dot','muse'],{consumer:other,scope:'read-only'}),['dot','muse']);
+  for(const [sql,...args] of workerReturnQueries(f.store,{worker:'dot',consumer:sender,scope:'read-only'})) {
+    const plan=f.store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(r=>r.detail);
+    assert.equal(plan.some(step=>/^SCAN /.test(step)),false,plan.join(' | '));
+  }
+  f.tick(86_400_000+1000);
+  assert.equal(ask(),null,'only the last day counts');
 });
 
 test('T11: ordinary endings send no hand-over message, and a moved job nobody takes sends one',t=>{
