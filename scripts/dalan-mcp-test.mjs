@@ -1159,8 +1159,8 @@ try {
 
   // A sender whose first reply was lost sends the same job again. Each `as` is a new program of the named agent session,
   // the way an agent comes back after a restart; the first one's reply is thrown away.
-  const as = (session, name, args) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, DALAN_HOME: home, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, stdio: ['pipe', 'pipe', 'ignore'] });
+  const as = (session, name, args, at = home) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, DALAN_HOME: at, ...(session ? { CLAUDE_CODE_SESSION_ID: session } : {}) }, cwd: repo, stdio: ['pipe', 'pipe', 'ignore'] });
     child.once('error', reject);
     readline.createInterface({ input: child.stdout }).on('line', line => { const frame = JSON.parse(line); if (frame.id === 2) { child.stdin.end(); resolve(frame.result); } });
     for (const frame of [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } } },
@@ -1215,12 +1215,18 @@ try {
   assert.match(sentences.structuredContent.requester_advice[0].fix, /omit the field.*Put free-text acceptance wishes in the brief/);
 
   // The next two mistakes of the same kind of agent: an empty ID, and a word that is not a worker. Each refusal says what to send instead.
-  const offer = more => as(mineSession, 'dalan_work_offer', { repo: 'example/fixture', base: fixtureSha, ...more, assignment: { schema_version: 1, request_id: `req_${randomUUID()}`,
-    brief: 'Show how long the rehearsal took.', inputs: [], expected_output: 'A focused patch.', execution_scope: 'implementation', ...more.assignment } });
+  const offer = ({ home: at, ...more }) => as(mineSession, 'dalan_work_offer', { repo: 'example/fixture', base: fixtureSha, ...more, assignment: { schema_version: 1, request_id: `req_${randomUUID()}`,
+    brief: 'Show how long the rehearsal took.', inputs: [], expected_output: 'A focused patch.', execution_scope: 'implementation', ...more.assignment } }, at);
   assert.match((await offer({ assignment: { request_id: '' } })).content[0].text, /must be a new ID that you choose: 8 to 128 letters/);
   const guessed = (await offer({ worker: 'lowest-cost' })).structuredContent;
   assert.equal(guessed.request_certainty, 'declined');
   assert.ok(guessed.detail.includes(`configured workers: ${WORKER}`), guessed.detail);
+
+  // No service at all: the agent hears that Dalan is not running and how to look, not that a reply is missing.
+  const nobody = await offer({ home: fs.mkdtempSync(path.join(tempRoot, 'nobody-')) });
+  assert.equal(nobody.structuredContent.error, 'Dalan is not running on this computer, so nothing was sent.');
+  assert.equal(nobody.structuredContent.request_certainty, 'not_sent');
+  assert.match(nobody.structuredContent.requester_advice[0].fix, /dalan service status/);
 
   // Bad arguments and unknown ids are tool errors, not crashes or transport errors.
   const noId = await call('dalan_wait', {});

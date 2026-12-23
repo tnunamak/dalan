@@ -53,7 +53,7 @@ export function formatGetSummary(job, { id, cli }) {
   if (use) lines.push('', use);
   const partial = partialPatch(job);
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
-  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
+  const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
       : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
     : state === 'cancelled' ? null
@@ -121,12 +121,24 @@ function partialPatch(job) {
 const correctionAction = (job, cli) => job?.revised_by?.request_id ? `${cli} get ${job.revised_by.request_id}` : null;
 const hasSuccessfulReport = job => ['completed', 'done'].includes(job?.report?.outcome);
 
+// Only a nonempty, bridge-designated workspace patch is a change. A report or
+// an arbitrary attachment alone does not establish that there is a patch.
+function completedUnappliedPatch(job) {
+  const artifact = job?.report?.workspace_evidence?.patch_artifact;
+  return job?.status === 'finished' && hasSuccessfulReport(job) &&
+    artifact?.artifact_id && Number.isSafeInteger(artifact.size) && artifact.size > 0 &&
+    !job.use_states?.landed?.value && !job.use_states?.used?.value && !job.use_states?.stale?.value &&
+    !['applied', 'stale', 'rejected'].includes(job.decision?.decision);
+}
+
 // Piped human output retains the full JSON record and adds only this stderr guidance.
 export function formatGetEndNote(job, { id, cli, decideWords }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
   if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
-  return job?.status === 'finished' && hasSuccessfulReport(job) ? `decide: ${cli} decide ${id} ${decideWords}` : null;
+  const decide = `decide: ${cli} decide ${id} ${decideWords}`;
+  if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}\nor ${decide}`;
+  return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : null;
 }
 
 // `dalan wait` on a terminal: one line, in place of the JSON status document.

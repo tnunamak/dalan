@@ -98,6 +98,32 @@ test('unrevised completed report offers a decision', () => {
     'Job job-original: finished\nOutcome: completed\n\nNext: dalan decide job-original accepted\nFull record: dalan get job-original --json');
   assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
 });
+test('completed report with an unapplied sealed workspace patch offers apply', () => {
+  for (const outcome of ['completed', 'done']) {
+    const job = { status: 'finished', report: { outcome, workspace_evidence: {
+      patch_artifact: { artifact_id: 'artifact-patch', size: 42 },
+    } }, use_states: { landed: { value: false }, used: { value: false } } };
+    assert.match(formatGetSummary(job, options), /Next: dalan apply job-original/);
+    assert.doesNotMatch(formatGetSummary(job, options), /Next: dalan decide/);
+    assert.equal(formatGetEndNote(job, options), 'Next: dalan apply job-original\nor decide: dalan decide job-original accepted|rejected|applied');
+    const revised = { ...job, revised_by: { request_id: 'job-correction' } };
+    assert.match(formatGetSummary(revised, options), /Next: dalan get job-correction/);
+    assert.equal(formatGetEndNote(revised, options), 'Next: dalan get job-correction');
+    for (const use_states of [{ landed: { value: true } }, { used: { value: true } }, { stale: { value: true } }]) {
+      const settled = { ...job, use_states };
+      assert.doesNotMatch(formatGetSummary(settled, options), /Next: dalan apply/);
+      assert.doesNotMatch(formatGetEndNote(settled, options) ?? '', /dalan apply/);
+    }
+  }
+});
+test('an empty patch or unrelated artifact never offers apply', () => {
+  for (const patch_artifact of [undefined, { artifact_id: 'empty', size: 0 }, { size: 42 }]) {
+    const job = { status: 'finished', report: { outcome: 'completed', workspace_evidence: { patch_artifact } },
+      artifacts: [{ id: 'other-artifact', size: 42 }] };
+    assert.match(formatGetSummary(job, options), /Next: dalan decide job-original accepted/);
+    assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
+  }
+});
 for (const outcome of ['failed', 'blocked', 'refused_by_provider', undefined]) {
   test(`finished job with ${outcome ?? 'no report'} offers no acceptance guidance`, () => {
     const job = { status: 'finished', ...(outcome === undefined ? {} : { report: { outcome } }) };

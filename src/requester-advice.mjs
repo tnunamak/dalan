@@ -244,7 +244,12 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     return {code:error.code,cause_code:error.code,request_certainty:'not_sent',error:error.message.slice(0,400)};
   }
   if(error?.kind==='transport'&&error.request_certainty==='not_sent') {
-    return requesterTransportFields({action,mutation:mutationSent},{mayHaveReachedBridge:false});
+    const fields=requesterTransportFields({action,mutation:mutationSent},{mayHaveReachedBridge:false});
+    // Nothing listens on the local socket: say so, instead of blaming a reply that nobody could have given.
+    if(!['ENOENT','ECONNREFUSED'].includes(error.code)) return fields;
+    const cause='Dalan is not running on this computer, so nothing was sent.';
+    const fix='Look with `dalan service status`. Without an installed service, run `dalan service install --worker NAME`. Then send the same job again.';
+    return {...fields,error:cause,fix:[fix],requester_advice:fields.requester_advice.map(item=>({...item,cause,fix}))};
   }
   if(error?.kind==='http'&&error.http_status===503&&error.code==='bridge_quiescing'&&error.request_certainty==='declined') {
     return {code:error.code,cause_code:error.code,request_certainty:'declined',
