@@ -369,16 +369,18 @@ export function afterRelease(store,old,{disposition,said}) {
   // This release is not in the receipts yet.
   const mine=handbacks(db,id,floor)+1, total=handbacks(db,id,0)+1;
   if(mine<cap) return null;
+  const since=db.prepare("SELECT min(at) at FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
+  const often=`${old.worker} handed this job back ${mine} times in ${minutesBetween(since,store.stamp())} min without finishing it`;
   const moved=tryMove(store,old,how,{said:words});
   if(moved) {
-    tellOnce(store,old,'cap',`${old.worker} handed this job back ${mine} times without finishing it. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} does not finish it either, Dalan stops.`);
+    tellOnce(store,old,'cap',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} does not finish it either, Dalan stops.`);
     return {moved};
   }
   if(floor>0||total>=2*cap) {
     const runs=runsView(store,id), workers=new Set(runs.map(r=>r.worker)).size;
     return endJob(store,old,'failed',`attempts_exhausted: Dalan stopped after ${runs.length} attempts by ${workers} worker${workers===1?'':'s'}; none finished.`,'attempts_exhausted');
   }
-  tellOnce(store,old,'cap',`${old.worker} handed this job back ${mine} times without finishing it, and no other worker can take it. Dalan stops after ${2*cap}.`);
+  tellOnce(store,old,'cap',`${often}, and no other worker can take it. Dalan stops after ${2*cap}.`);
   return null;
 }
 const refusals=(store,id,last)=>{
