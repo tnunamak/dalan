@@ -45,7 +45,7 @@ class Host {
         } else resolve(child);
       };
       child.stdout.on('data', chunk => { output += String(chunk); if (portFromListeningBanner(output)) finish(); });
-      child.stderr.on('data', chunk => { errors += String(chunk); });
+      child.stderr.on('data', chunk => { errors += String(chunk); this.stderr = errors; });
       child.once('error', finish);
       child.once('exit', code => finish(new Error(`bridge exited ${code}: ${errors}`)));
     }) });
@@ -127,6 +127,29 @@ try {
     await multi.stop();
   });
 
+  const undeclared = await host('undeclared', 'builtin');
+  await check('a worker that says nothing about acting outside Dalan: start and status give the edit, and Dalan changes nothing', async () => {
+    assert.equal(undeclared.cli(['init', '--worker', 'lark', '--public-url', undeclared.pub, '--json']).code, 0);
+    const write = lark => fs.writeFileSync(undeclared.workersFile, JSON.stringify({ workers: { lark, muse: { unmediated_effects: false } }, default_execution: 'none' }), { mode: 0o600 });
+    write({});
+    const before = fs.readFileSync(undeclared.workersFile, 'utf8');
+    await undeclared.start();
+    const edit = `add "unmediated_effects": true inside "workers" -> "lark" in ${undeclared.workersFile} and restart Dalan`;
+    assert.ok(undeclared.stderr.includes(edit), undeclared.stderr);
+    for (const args of [['status'], ['status', '--all']]) {
+      const r = undeclared.cli(args);
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(r.stdout.includes(edit), r.stdout);
+      assert.doesNotMatch(r.stdout, /Worker muse does not say/);
+    }
+    assert.equal(fs.readFileSync(undeclared.workersFile, 'utf8'), before);
+    await undeclared.stop();
+    write({ unmediated_effects: false });
+    undeclared.stderr = '';
+    await undeclared.start();
+    assert.doesNotMatch(undeclared.stderr + undeclared.cli(['status']).stdout, /does not say whether it can act outside Dalan/);
+    await undeclared.stop();
+  });
   const legacy = await host('legacy-submit', '');
   await check('legacy mode (no workers.json): submit without --worker still defaults to worker', async () => {
     await legacy.start();

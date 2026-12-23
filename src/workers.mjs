@@ -327,6 +327,12 @@ export function resolveWorker(profile,principal,authority) {
 }
 export const visibleTargets=(profile,worker)=>profile.workers.has(worker)?[worker]:[];
 export const canSee=(profile,worker,target)=>profile.workers.has(worker)&&worker===target;
+// A record with no unmediated_effects keeps quiet jobs on that worker and keeps the place of a cancelled job taken. Only the
+// owner may say what a worker can do, so Dalan writes nothing: it names the edit, and what the edit gives.
+export const undeclaredWorkerNotices=(profile,file)=>profile.legacy?[]:[...profile.workers].filter(([,worker])=>worker.unmediatedEffects===undefined)
+  .map(([name])=>`Worker ${name} does not say whether it can act outside Dalan. So a job it goes quiet on cannot move to another worker, `+
+    `and a job you cancel keeps its place until that run's time is up. To change both, add "unmediated_effects": true inside "workers" -> "${name}" `+
+    `in ${file} and restart Dalan. That is what Dalan writes for new workers; write false only if the worker has no access of its own, such as a GitHub login.`);
 // The workers Dalan may choose for a job whose sender named none. Once the owner marked any worker auto_implementation,
 // implementation work goes only to the marked ones, at the first choice and at every hand-over.
 export const choosableWorkers=(profile,scope)=>{
