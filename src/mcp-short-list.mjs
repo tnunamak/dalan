@@ -14,11 +14,11 @@ export const SHORT_INSTRUCTIONS = 'Local requester tools for a Dalan bridge. To 
 // One flat form. Each name is a top-level argument that the full dalan_submit accepts; the server checks the values.
 const text = description => ({ type: 'string', description });
 const submitForm = {
-  description: 'Give one job to a Dalan worker. Only brief is required; for a repository, add repo. Returns the request_id to pass to dalan_wait. A refused job comes back with the reasons: change it and send again.',
+  description: 'Give one job to a Dalan worker. Only brief is required. With repo and brief it is a reading job (a report, no patch); when the worker must change files, also set execution_scope to implementation. Returns the request_id to pass to dalan_wait. A refused job comes back with the reasons: change it and send again.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
     brief: text('The job, in plain words, used exactly as written.'),
     repo: text('GitHub owner/repo, when the job is about a repository.'),
-    base: text('Where the work starts: a commit SHA, a branch or #N. Needs repo. Left out: the default branch. "working-tree" (read-only jobs) takes your tracked changes along.'),
+    base: text('Where the work starts: a commit SHA, a branch or #N. Needs repo. Left out: the default branch. "working-tree" (read-only jobs) takes your tracked changes and unpushed commits along; use it only when your user asked for that work to be sent.'),
     execution_scope: { type: 'string', enum: ['read-only', 'implementation'], description: 'implementation when the worker must change files. Left out: read-only.' },
     publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'Set draft, with base_ref, when the user asks for a pull request; dalan_publish opens it later. Left out: nothing is published.' },
     base_ref: text('The target branch of the pull request, such as main. Needs repo.'),

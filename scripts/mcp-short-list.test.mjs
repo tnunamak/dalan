@@ -76,6 +76,16 @@ test('every field of the flat form is an argument of the full dalan_submit, with
   }
 });
 
+test('the flat form keeps the full form\'s warnings about a reading job and about sending unpushed work', async () => {
+  const tool = async handler => (await handler(request(1, 'tools/list'))).result.tools.find(row => row.name === 'dalan_submit');
+  const [full, flat] = [await tool(handleFrame), await tool(short)];
+  for (const said of [/reading job \(a report, no patch\)/, /set execution_scope to implementation/]) {
+    assert.match(full.description, said);
+    assert.match(flat.description, said);
+  }
+  for (const form of [full, flat]) assert.match(form.inputSchema.properties.base.description, /use it only when your user asked for that work to be sent/);
+});
+
 test('a modern Tasks client gets the same eleven names and no second way to send', async () => {
   const meta = modern(TASKS);
   const listed = await short(request(1, 'tools/list', { _meta: meta }));
