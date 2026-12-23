@@ -17,8 +17,8 @@ import { refusalText } from './requester-advice.mjs';
 //  - `dalan try` already asked the person on its own terminal, so it hands its approve child a one-use nonce over an
 //    inherited pipe (fd 3) and leaves only the nonce's hash in the trial home; the child consumes the hash file on first
 //    use, so the handoff cannot be replayed by a later process.
-//  - a test stands in for the person by creating the test flag file inside its fixture home (markTestHuman); sourcing a
-//    fixture environment into a real shell creates no flag in the real home.
+//  - a test stands in for the person by creating the test flag file inside its fixture home (markTestHuman). The file counts only
+//    in a source checkout, which has src/test-support; the published package leaves that folder out, so there the file means nothing.
 export const TYPED_DIGEST_LENGTH = 6;
 export const TEST_HUMAN_FLAG = '.dalan-test-human';
 const HANDOFF_FILE = '.dalan-human-handoff';
@@ -82,7 +82,8 @@ function parentHandoff(env) {
   } catch { /* no fd 3, no handoff file: not a parent handoff */ }
   return handoff;
 }
-const testHuman = env => Boolean(env.HOME) && fs.existsSync(path.join(env.HOME, TEST_HUMAN_FLAG));
+const sourceCheckout = fs.existsSync(new URL('./test-support/fixture-consumer-preload.mjs', import.meta.url));
+const testHuman = env => sourceCheckout && Boolean(env.HOME) && fs.existsSync(path.join(env.HOME, TEST_HUMAN_FLAG));
 const stoodInFor = env => parentHandoff(env) || testHuman(env);
 
 export const humanSeam = {

@@ -146,6 +146,11 @@ await check('H7', 'v3 W6.2 fallback: no environment variable turns the confirmat
   assert.equal(probe({ DALAN_HUMAN_SEAM: '1' }), 'false');
   // A test stands in only by a flag file inside the fixture home.
   markTestHuman(probeHome); assert.equal(probe(), 'true', 'the test flag file in the home does not stand in');
+  // The published package has no src/test-support, and there the file means nothing.
+  const installed = path.join(probeHome, 'installed', 'src'); fs.mkdirSync(installed, { recursive: true });
+  for (const name of fs.readdirSync(path.join(repoRoot, 'src'))) if (name.endsWith('.mjs')) fs.copyFileSync(path.join(repoRoot, 'src', name), path.join(installed, name));
+  assert.equal(spawnSync(process.execPath, ['--input-type=module', '-e', "import {humanSeam} from './src/human-confirmation.mjs';process.stdout.write(String(humanSeam.interactive()))"],
+    { cwd: path.dirname(installed), encoding: 'utf8', env: { PATH: process.env.PATH, HOME: probeHome } }).stdout, 'false', 'an installed Dalan takes the test flag file for a person');
   fs.rmSync(path.join(probeHome, TEST_HUMAN_FLAG)); assert.equal(probe(), 'false');
   // dalan try hands its approve child a one-use nonce over fd 3; the same child shape without the nonce, or a
   // replay after the handoff was consumed, has no terminal.
