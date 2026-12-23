@@ -358,7 +358,10 @@ const endKind=disposition=>disposition?.detail==='refused'?'refused'
 :disposition?.end_kind==='tool_unavailable'?'declined':'handed_back';
 // Releases that count toward the hand-back limit, also "I cannot" from a worker the job stayed with. A release after a
 // question is a park, not one.
+// A run that ended with its progress saved (checkpoint_partial) is work going on, not a job given back.
+const savedProgress=disposition=>disposition?.detail==='checkpoint_partial';
 const handbacks=(db,id,after)=>db.prepare(`SELECT count(*) n FROM voluntary_release_receipts r WHERE request_id=? AND epoch>?
+  AND COALESCE(json_extract(r.end_context_json,'$.detail'),'')<>'checkpoint_partial'
   AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=r.request_id AND p.claim_id=r.claim_id)`).get(id,after).n;
 
 const sentence=text=>String(redactOutput(String(text??''))).replace(/\s+/g,' ').trim().slice(0,200);
@@ -382,7 +385,7 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   const how=endKind(disposition), words=sentence(said);
   // A safety refusal ends the job: nobody gets it again, also with hand-over off or a question open.
   if(how==='refused') return endJob(store,old,'refused_by_provider',words,'refused_by_provider',how);
-  if(parked||!carrying(store)) return null;
+  if(parked||!carrying(store)||savedProgress(disposition)) return null;
   const cap=handbackCap(store), floor=attemptFloor(db,id);
   // This release is not in the receipts yet.
   const mine=handbacks(db,id,floor)+1, total=handbacks(db,id,0)+1;

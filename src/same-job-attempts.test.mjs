@@ -639,6 +639,21 @@ test('the limit Dalan chooses applies only while another worker could take the j
   assert.deepEqual(state(set,'job_set'),['queued','lark']);
 });
 
+test('a run that saved progress is not counted as giving the job back',t=>{
+  const saved={end_kind:'handed_back',detail:'checkpoint_partial'};
+  const f=bridge(t,{names:['lark'],limits:{handbackCap:2}});
+  f.submit('job_saving',{named:true});
+  for(let i=1;i<=6;i++) { f.release('lark',f.claim('lark','job_saving'),`step ${i} saved`,saved); f.tick(60_000); }
+  assert.deepEqual([f.job('job_saving').status,f.told('job_saving')],['queued',[]]);
+  // The runs that saved nothing still reach the limit.
+  for(let i=1;i<=4;i++) { f.release('lark',f.claim('lark','job_saving'),'not done',{end_kind:'handed_back',detail:'run_ending'}); f.tick(60_000); }
+  assert.equal(f.job('job_saving').status,'finished');
+  const g=bridge(t,{limits:{handbackCap:2}});
+  g.submit('job_stays');
+  for(let i=1;i<=3;i++) { g.release('lark',g.claim('lark','job_stays'),`step ${i} saved`,saved); g.tick(60_000); }
+  assert.equal(g.job('job_stays').target_worker,'lark');
+});
+
 test('expiry fences the exact epoch: a late report is refused, the lane stays charged, and nothing is proved stopped',t=>{
   const f=bridge(t); f.store.workerUnmediatedEffects=()=>undefined;
   f.submit('job_e'); const c=f.claim('lark','job_e');
