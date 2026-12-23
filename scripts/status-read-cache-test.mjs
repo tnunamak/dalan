@@ -9,7 +9,8 @@ import { Store } from '../src/store.mjs';
 
 const MIN=60000, dir=mkdtempSync(join(tmpdir(),'dalan-status-read-cache-'));
 let now=Date.parse('2026-12-01T00:00:00.000Z');
-const s=new Store(join(dir,'cache.db'),{now:()=>now,random:()=>0.5,capacity:2,limits:{intervalMs:10*60000,maxCount:3,silenceMs:20*60000,leaseMs:3600000,laneCapacity:2}});
+let elapsed=0; // what the Store measures as the time a count took
+const s=new Store(join(dir,'cache.db'),{now:()=>now,elapsedMs:()=>elapsed,random:()=>0.5,capacity:2,limits:{intervalMs:10*60000,maxCount:3,silenceMs:20*60000,leaseMs:3600000,laneCapacity:2}});
 const pass=message=>console.log(`PASS ${message}`);
 const runs={use:0,unread:0};
 const prepare=s.db.prepare.bind(s.db);
@@ -59,4 +60,15 @@ try {
   assert.equal(s.status().use_states.computed_at,new Date(now).toISOString(),'a clock that stepped back reads afresh');
   assert.equal(runs.use,3);
   pass('a clock that steps back does not serve a count from the future');
+
+  // A slow count is kept in proportion to what it took; a very slow one for 15 minutes and no longer.
+  const slow=took=>at=>{elapsed+=took;return at;};
+  for(const [took,keep] of [[100,MIN],[1200,10*MIN],[60000,15*MIN]]) {
+    const key=`slow_${took}`,made=s.cachedStatusRead(key,slow(took)).computed_at;
+    now+=keep-1;
+    assert.equal(s.cachedStatusRead(key,slow(took)).computed_at,made,`a count of ${took} ms is kept until ${keep} ms`);
+    now+=1;
+    assert.equal(s.cachedStatusRead(key,slow(took)).computed_at,new Date(now).toISOString(),`and made again at ${keep} ms`);
+  }
+  pass('a slow count is kept longer, at most 15 minutes');
 } finally { s.db.close(); rmSync(dir,{recursive:true,force:true}); }

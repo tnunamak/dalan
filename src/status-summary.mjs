@@ -122,7 +122,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
-  // The unseen counts and the two counts further down are kept up to a minute (Store.cachedStatusRead), so each line says when it
+  // The unseen counts and the two counts further down are kept a minute, or longer when counting is slow (Store.cachedStatusRead), so each line says when it
   // was counted.
   const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
