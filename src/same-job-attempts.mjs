@@ -300,12 +300,33 @@ function movePlan(store,old,how) {
   if(!ordinary(store,a)||a.valid_until&&a.valid_until_source!=='queue_p90'&&a.valid_until<=store.stamp()) return null;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return null; }
-  const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(db,worker,store.nowMs()).evidenced_mode);
-  const routes=ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,old.worker,route.worker))
-    .sort((x,y)=>listening(y.worker)-listening(x.worker));
+  const routes=nextRoutes(store,ledger,a,payload,old.worker);
   return routes.length?{held,cur,basis,payload,routes}:null;
 }
 export const mayMove=(store,claim,how)=>movePlan(store,claim,how)!==null;
+
+// The workers not tried yet that may take the job now, those that listen first.
+function nextRoutes(store,ledger,a,payload,from) {
+  const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
+  return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker))
+    .sort((x,y)=>listening(y.worker)-listening(x.worker));
+}
+
+// Each worker has its own copy of the pinned repository, and the next one gets the admitted commits before it can be offered
+// the job. Called before the transaction that may move the job: a large copy must not hold the database. It stops at the first
+// copy that works, in the order the move uses; a worker whose copy failed is left out of that move.
+export function copyForMove(store,id) {
+  if(!carrying(store)||!store.copyRepositoryPin||store.db.isTransaction) return;
+  const ledger=readRow(store.db,id)?.ledger;
+  if(!ledger||ledger.terminal||ledger.handOver!==true) return;
+  const a=assignmentRow(store.db,id);
+  if(!a||!['claimed','queued'].includes(a.status)) return;
+  const payload=JSON.parse(a.payload);
+  if(!usesRepo(payload)) return;
+  for(const {worker} of nextRoutes(store,ledger,a,payload,a.target_worker)) {
+    try { store.copyRepositoryPin(payload,a.target_worker,worker); return; } catch { /* the next worker's copy is tried */ }
+  }
+}
 
 // The one move. The Store has just requeued this abandoned claim in this transaction. The attempt ends with its reason and a new
 // one opens for the next worker, with the job's target worker changed in the same transaction. Returns {from,to}, or null when
@@ -316,8 +337,8 @@ export function tryMove(store,old,how,{said,partial,finish}={}) {
   if(!plan||!db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='queued'").get(old.request_id)) return null;
   const id=old.request_id, {held,cur,basis,payload}=plan;
   for(const route of plan.routes) {
-    // Each worker has its own copy of the pinned repository; the next one gets the admitted commits before it can be offered the job.
-    try { store.copyRepositoryPin?.(payload,old.worker,route.worker); store.requireRepositoryReady(payload,route.worker); }
+    // copyForMove fetched the admitted commits before this transaction.
+    try { store.requireRepositoryReady(payload,route.worker); }
     catch { continue; }
     const now=store.nowMs(), generation=`boot:${store.leaseBootId??store.startedMs}`;
     const unfenced=how==='worker_dark'&&store.workerUnmediatedEffects(old.worker)===true;
@@ -454,6 +475,7 @@ export function retryAfterChecks(store,limit=20) {
     JOIN claims c ON c.request_id=a.request_id
     WHERE a.status='queued' AND c.state='abandoned' AND json_extract(l.body,'$.waiting.claim')=c.claim_id
       AND json_extract(l.body,'$.waiting.epoch')=c.epoch AND NOT EXISTS(${PENDING_CHECK.replace('?','a.request_id')}) LIMIT ?`).all(limit);
+  for(const claim of rows) copyForMove(store,claim.request_id);
   for(const claim of rows) store.inTransaction(()=>{
     tryMove(store,claim,'worker_dark');
     // Looked at once: a job that still cannot move stays with its worker.
@@ -466,16 +488,22 @@ export function retryAfterChecks(store,limit=20) {
 export function noticeUnclaimed(store,limit=20) {
   const ms=store.limits?.claimSilenceMs;
   if(!carrying(store)||!(ms>0)) return;
-  const rows=store.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
+  const query=store.db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
     WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=?
     AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed'))
     AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=a.request_id AND p.state='parked')
     AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
-    ORDER BY c.abandoned_at LIMIT ?`).all(new Date(store.nowMs()-ms).toISOString(),limit);
+    ORDER BY c.abandoned_at`);
+  // Counted after the rows that are never told, so old ones of those cannot take up every place.
+  const rows=[];
+  for(const claim of query.iterate(new Date(store.nowMs()-ms).toISOString())) {
+    if(ordinary(store,assignmentRow(store.db,claim.request_id))) rows.push(claim);
+    if(rows.length>=limit) break;
+  }
   if(!rows.length) return;
   store.inTransaction(()=>{
-    for(const claim of rows) if(ordinary(store,assignmentRow(store.db,claim.request_id)))
+    for(const claim of rows)
       tellOnce(store,claim,'unclaimed',`this job has waited ${Math.round(ms/60000)} min for ${claim.worker} and ${claim.worker} has not taken it.`);
   });
 }

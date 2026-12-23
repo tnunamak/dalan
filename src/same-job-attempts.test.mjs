@@ -8,7 +8,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {Store,loadRedeliveryLimits,HANDOFF_ACQUISITION_PREFIX,HANDOFF_START_MS} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
-import {recordGrant,workerRecord,preferredWorkers,workerReturnQueries} from './same-job-attempts.mjs';
+import {recordGrant,noticeUnclaimed,workerRecord,preferredWorkers,workerReturnQueries} from './same-job-attempts.mjs';
 import {parseWorkers,writeGenericProfile} from './workers.mjs';
 import {buildInbox,formatInbox} from './inbox.mjs';
 import {formatGetSummary} from './get-summary.mjs';
@@ -181,7 +181,7 @@ test('T4: a job never moves to a worker that is not allowed for its repository n
   late.configure(c=>{c.muse.repos=[repo];return c;}); late.quiet();
   assert.equal(late.job('job_late_grant').target_worker,'kite');
   // No copy of the repository for the next worker, or a destination it would disclose to that nobody approved: no move.
-  const unready=bridge(t,{copyRepositoryPin:()=>{throw new Error('no copy');}});
+  const unready=bridge(t,{copyRepositoryPin:()=>{throw new Error('no copy');},repositoryReady:(_assignment,worker)=>worker==='lark'});
   unready.submit('job_no_copy',{inputs}); unready.claim('lark','job_no_copy'); unready.quiet();
   assert.equal(unready.job('job_no_copy').target_worker,'lark');
   const copies=[];
@@ -494,7 +494,8 @@ test('a denial of permission stays with the job as its report, whatever failure 
 
 test('a blocked report is stored when the next worker cannot get the repository',t=>{
   const inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}];
-  const f=bridge(t,{copyRepositoryPin:()=>{throw new Error('no space left for the copy');},repositoryReady:()=>true});
+  const f=bridge(t,{copyRepositoryPin:()=>{throw new Error('no space left for the copy');},
+    repositoryReady:(_assignment,worker)=>worker==='lark'});
   f.submit('job_nocopy',{inputs});
   const reply=f.finish('lark',f.claim('lark','job_nocopy'),'blocked','reason: tests_not_runnable, cannot run them','A long report.');
   assert.deepEqual([reply.terminal,reply.moved],[true,undefined]);
@@ -677,6 +678,39 @@ test('after a hand-over, the next request on the same continuing handle goes to 
   assert.throws(()=>f.submit('job_back',{to:'lark',subagent:handle,follows:{prior_id:'job_first',prior_token:'owner'}}),/subagent_unavailable/);
   f.submit('job_next',{to:'muse',subagent:handle,follows:{prior_id:'job_first',prior_token:'owner'}});
   assert.equal(f.job('job_next').target_worker,'muse');
+});
+
+test('the repository is copied to the next worker before the transaction that moves the job, on every path',t=>{
+  const inputs=[{github_repo:repo,base_sha:'a'.repeat(40)}], seen=[], copied=new Set(['lark']);
+  let f;
+  f=bridge(t,{names:['lark','muse'],limits:{handbackCap:1},
+    copyRepositoryPin:(_assignment,from,to)=>{seen.push(f.store.db.isTransaction);copied.add(to);},
+    repositoryReady:(_assignment,worker)=>copied.has(worker)});
+  const paths=[
+    id=>f.quiet(),
+    id=>f.release('lark',f.claim('lark',id),'not done'),
+    id=>f.finish('lark',f.claim('lark',id),'blocked','reason: tests_not_runnable, cannot run them'),
+  ];
+  for(const [i,end] of paths.entries()) {
+    const id=`job_copy_${i}`;
+    seen.length=0; copied.delete('muse');
+    f.submit(id,{inputs});
+    if(!i) f.claim('lark',id);
+    end(id);
+    assert.deepEqual([f.job(id).target_worker,seen],['muse',[false]],`path ${i}`);
+  }
+});
+
+test('jobs that are never told do not use up the places of the ones that are',t=>{
+  const f=bridge(t,{names:['lark']});
+  const ids=Array.from({length:4},(_,i)=>`job_wait_${i}`);
+  for(const id of ids) { f.submit(id); f.release('lark',f.claim('lark',id),'not done'); f.tick(1000); }
+  // The three oldest belong to a record the ordinary rules do not govern.
+  const legacy=new Set(ids.slice(0,3)), protocol=f.store.isProtocolJob.bind(f.store);
+  f.store.isProtocolJob=id=>legacy.has(id)||protocol(id);
+  f.tick(silence+60_000);
+  noticeUnclaimed(f.store,2);
+  assert.equal(f.told('job_wait_3').length,1);
 });
 
 test('expiry fences the exact epoch: a late report is refused, the lane stays charged, and nothing is proved stopped',t=>{
