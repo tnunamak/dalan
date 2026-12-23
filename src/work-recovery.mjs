@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
 import { localAttachmentPublicationRestriction } from './local-attachment-result.mjs';
 import { parseDelivery } from './destinations/index.mjs';
+import { attemptWork } from './same-job-attempts.mjs';
 
 // v3 W2b-32: a session other than the one the job recorded read the work back. The job records its session as the
 // delivery address resume:<harness>:<session-id>; no other identity is added. Omitted when either side is unknown.
@@ -153,7 +154,7 @@ function priorWorkReference(store,work,grant) {
     if(!store.liveHeldClaim(work,grant.claim_id,grant.subject,grant.worker))return undefined;
     store.assertMutationConnection(work,grant,grant.connection_id);
   } catch {return undefined;}
-  const hasArtifacts=!!db.prepare('SELECT 1 FROM artifacts WHERE request_id=? AND sealed=1 LIMIT 1').get(edge.prior_id);
+  const hasArtifacts=attemptWork(db,edge.prior_id).rows(db.prepare('SELECT claim_id FROM artifacts WHERE request_id=? AND sealed=1').all(edge.prior_id)).length>0;
   return {kind:'prior_result_reference',request_id:receipt.request_id,receipt_id:receipt.receipt_id,
     issuer:'worker_report_accepted',...source,result_sha256:digest(source.result),summary_sha256:digest(source.summary),runtime_state:'not_resumed',
     ...(hasArtifacts?{omissions:['artifact_delivery_not_verified']}:{}),

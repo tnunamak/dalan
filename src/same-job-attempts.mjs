@@ -162,6 +162,29 @@ export function currentAttemptClaims(db,id) {
   return new Set(db.prepare("SELECT DISTINCT claim_id FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").all(id,floor).map(r=>r.claim_id));
 }
 
+// What of a job's recorded work belongs to the attempt that has the job now. A job that never moved owns all of it. Every
+// reader of work by job asks here; the source test in same-job-attempts.test.mjs lists those that do not, and why.
+export function attemptWork(db,id) {
+  const claims=currentAttemptClaims(db,id);
+  const has=claim=>!claims||claim==null||claims.has(claim);
+  return {has,rows:(rows,field='claim_id')=>claims?rows.filter(row=>has(row[field])):rows};
+}
+export const earlierWorkers=(db,id)=>new Set(readRow(db,id)?.ledger.attempts.slice(0,-1).map(a=>a.route.worker));
+
+// What the worker that has a moved job is shown about it: an earlier worker's notes are marked as such, and nothing that
+// worker changed or ran is named. The sender's reads keep all of it.
+export function forNextWorker(store,response) {
+  const id=response.request_id, earlier=earlierWorkers(store.db,id);
+  if(!earlier.size) return response;
+  const work=attemptWork(store.db,id);
+  const oldRuns=new Set(store.db.prepare('SELECT id,claim_id FROM check_jobs WHERE request_id=?').all(id).filter(row=>!work.has(row.claim_id)).map(row=>row.id));
+  return {...response,
+    ...(response.progress?store.progressPage(id,null,{nextWorker:true}):{}),
+    ...(response.runs?{runs:response.runs.map(run=>{ if(!earlier.has(run.worker)) return run; const {note,partial,...kept}=run; return kept; })}:{}),
+    ...(response.lifecycle_events?{lifecycle_events:response.lifecycle_events.filter(event=>
+      !(event.type.startsWith('check_')&&oldRuns.has(/check_run_id=([^;]+)/.exec(event.reason??'')?.[1])))}:{})};
+}
+
 // What the claim reply says to the first claim of an attempt that follows another worker's.
 export const movedClaimFields=(db,id,epoch)=>{
   const attempts=readRow(db,id)?.ledger.attempts;

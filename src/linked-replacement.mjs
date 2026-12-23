@@ -2,6 +2,7 @@
 // The replacement is the `revises` link (a correction) aimed at a job that has already ended. `follows` is the ordinary
 // follow-up and `supersedes` edits the queue; neither replaces a terminal outcome. A correction of a job that has not ended
 // is v3 T6 and stays unrestricted: only a correction that arrives after the terminal outcome is a replacement.
+import {attemptWork} from './same-job-attempts.mjs';
 export const LINKED_REPLACEMENTS_PER_TERMINAL_JOB = 1;
 
 // The store's terminalNoPatch definition (src/store.mjs), replicated exactly: terminalNoPatch is a Store method and the
@@ -24,7 +25,7 @@ function terminalNoPatch(db, priorId) {
 // returns its original receipt through the retry path.
 export function assertLinkedReplacementAllowed(db, priorId, priorStatus, requestId) {
   // A sealed patch stays decidable whatever the outcome label: refuse before the no-patch gate below.
-  if (['finished', 'cancelled'].includes(priorStatus) && db.prepare("SELECT 1 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 AND sha256 IS NOT NULL LIMIT 1").get(priorId))
+  if (['finished', 'cancelled'].includes(priorStatus) && attemptWork(db, priorId).rows(db.prepare("SELECT claim_id FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 AND sha256 IS NOT NULL").all(priorId)).length)
     throw new Error(`replacement_prior_has_patch: ${priorId} ended with a patch; decide that patch instead of replacing it (a replacement would make it stale)`);
   const terminal = terminalNoPatch(db, priorId);
   if (!terminal) return;

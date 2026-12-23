@@ -833,20 +833,19 @@ function workerWorkspaceAllowed(worker,requestId=null) { const policy=repoPolicy
 // Claim guidance and the unread-repository finish check point a worker at workspace reads only when it has them.
 store.workspaceReads=(worker,requestId)=>workspaceEnabled&&workerWorkspaceAllowed(worker,requestId);
 function hasWorkspaceFinishEvidence(requestId) {
-  return !!store.db.prepare(`SELECT
-    EXISTS(SELECT 1 FROM workspaces WHERE request_id=?) OR
-    EXISTS(SELECT 1 FROM check_jobs WHERE request_id=?) OR
-    EXISTS(SELECT 1 FROM check_runs WHERE request_id=?) OR
-    EXISTS(SELECT 1 FROM artifacts WHERE request_id=?) AS present`).get(requestId,requestId,requestId,requestId).present;
+  return store.attemptWork(requestId).rows(store.db.prepare(`SELECT claim_id FROM workspaces WHERE request_id=? UNION ALL
+    SELECT claim_id FROM check_jobs WHERE request_id=? UNION ALL SELECT claim_id FROM check_runs WHERE request_id=? UNION ALL
+    SELECT claim_id FROM artifacts WHERE request_id=?`).all(requestId,requestId,requestId,requestId)).length>0;
 }
 const jobEnded=response=>['finished','cancelled'].includes(response.status);
 function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);
+  if(workerSurface) response=store.forNextWorker(response);
   const artifacts=store.sealedUploads(response.request_id,{clientIds:workerSurface});
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
   if(workerSurface) for(const artifact of artifacts) delete artifact.origin_claim_id;
-  if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
-  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
+  if(!workerSurface) artifacts.push(...store.attemptWork(response.request_id).rows(store.db.prepare("SELECT id,claim_id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id)).map(({claim_id,...row})=>row));
+  const checks=store.attemptWork(response.request_id).rows(store.db.prepare("SELECT j.claim_id job_claim,j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id),'job_claim').map(({job_claim,...row})=>row).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&!store.isProtocolJob(response.request_id)&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
     ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' '),
@@ -1310,7 +1309,9 @@ function answerRegisteredWaiter(res,requestId) {
   if(ownerWaitResponses.check(res,requestId)) return json(res,200,waitSummary(requestId));
 }
 function artifactIdsFor(requestId, report) {
-  const ids=new Set(store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND sealed=1 ORDER BY id").all(requestId).map(row=>row.id));
+  // Not what an earlier worker of the job uploaded, ran or changed: the sender reads that only by its own ID.
+  const ids=new Set(store.attemptWork(requestId).rows(store.db.prepare("SELECT id,claim_id,kind FROM artifacts WHERE request_id=? AND sealed=1 ORDER BY id").all(requestId))
+    .filter(row=>row.kind!=='set-aside-patch').map(row=>row.id));
   const evidence=report?.workspace_evidence;
   if(evidence?.patch_artifact?.artifact_id) ids.add(evidence.patch_artifact.artifact_id);
   for(const artifact of evidence?.artifacts??[]) if(artifact?.id) ids.add(artifact.id);
@@ -1341,8 +1342,7 @@ function hostCheckSummary(requestId,report) {
     END AS checked_diff
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
-  const attemptClaims=store.currentAttemptClaims?.(requestId);
-  const checks=rows.filter(c=>!attemptClaims||attemptClaims.has(c.claim_id)).map(c=>{
+  const checks=store.attemptWork(requestId).rows(rows).map(c=>{
     // The projection fails closed when the snapshot cannot name its base.
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
       publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;

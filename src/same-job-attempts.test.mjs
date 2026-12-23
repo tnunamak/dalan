@@ -968,3 +968,70 @@ test('what an ended attempt changed never reaches the next worker, however and w
     assert.equal(space.chunk(id,second.claim_id,subject,'art_shared_name1',0,upload.toString('base64'),true,digest,'muse').sealed,true,'the name is free');
   }
 });
+
+// Every read of a job's recorded work, by job, is either filtered to the attempt that has the job (attemptWork in
+// same-job-attempts.mjs) or listed here with why it counts every attempt. A new read fails this test until it is one of the two.
+// A read of one claim's or one row's own data needs neither, and nor does a read of reports alone: a job has one report, and it
+// is accepted only from the attempt that has the job or written by the bridge when the job ends.
+const EVERY_ATTEMPT={
+  'something of it may still run, have acted or be unproved, whichever attempt started it':[
+    ['catalog-switch-inventory','SELECT id,request_id AS job,check_id'],['host-lent-stop-observer','SELECT 1 FROM check_jobs'],
+    ['read-api','SELECT COUNT(*) AS total'],['same-job-attempts','SELECT 1 FROM check_jobs k'],['store','SELECT id,status,stop_verified,stop_evidence FROM check_jobs'],
+    ['store',"SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop",2],['store',"SELECT count(*) AS n FROM check_jobs"],
+    ['w2-wake-service','SELECT 1 FROM artifacts'],['workspace','SELECT id,request_id,claim_id,check_id,status FROM check_jobs'],
+    ['workspace','SELECT id,stop_evidence FROM check_jobs'],['workspace','SELECT min(started_at) started FROM check_jobs'],['workspace','SELECT 1 FROM check_jobs WHERE id<>?']],
+  'a job does not move while a check runs, so a running check is the current attempt\'s':[
+    ['store',"SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'"],['w4-returning-poll','SELECT c.*,a.execution AS __execution'],
+    ['workspace','SELECT * FROM check_jobs WHERE request_id=?']],
+  'one claim\'s own rows (the statement also has an OR on their state)':[
+    ['delegated-receipts-store','SELECT j.id FROM check_jobs j'],['delegated-results-store','SELECT j.check_id,j.status,j.error'],
+    ['delegated-results-store','SELECT 1 FROM check_jobs j WHERE j.id=?'],['store','SELECT 1 FROM check_jobs WHERE request_id=? AND claim_id=?',2],
+    ['store','SELECT DISTINCT c.request_id,c.lane_scope'],['workspace','SELECT a.* FROM artifacts a'],['workspace-reclaim','SELECT 1 FROM artifacts WHERE request_id=? AND claim_id=?']],
+  'stored bytes are kept, charged or removed whichever attempt made them':[
+    ['job-delete','SELECT id,path FROM artifacts'],['job-delete','SELECT 1 FROM artifacts'],['service-recovery-custody','SELECT id,path,size,sha256'],
+    ['service-recovery-custody','SELECT path,size,sha256,sealed FROM artifacts'],['workspace-reclaim','SELECT 1 FROM job_input_bindings'],
+    ['workspace-reclaim','SELECT 1 FROM w2_return_terminal'],['workspace-reclaim','SELECT path,claim_id FROM workspaces'],
+    ['workspace','SELECT count(*) count,total(bytes) bytes',2],['workspace','SELECT request_id,path FROM workspaces'],['workspace','SELECT 1 FROM workspaces WHERE request_id=?',2],
+    ['workspace','SELECT path FROM workspaces'],['workspace','SELECT id FROM artifacts WHERE retention_until'],['workspace','SELECT 1 FROM artifacts WHERE id=? OR path=?'],
+    ['workspace','SELECT w.request_id,w.path,a.payload']],
+  'the job has one checkout; an ended attempt\'s is set aside before the next claim':[
+    ['owner-use','SELECT fetched_at FROM workspaces'],['owner-use','SELECT count(*) finished'],['workspace','SELECT claim_id,base_sha,path,initial_patch_applied'],
+    ['workspace','SELECT claim_id,path FROM workspaces'],['workspace','SELECT * FROM workspaces WHERE request_id=?',2],['workspace','SELECT * FROM workspaces WHERE path=?'],
+    ['workspace','SELECT path,base_sha FROM workspaces'],['workspace','SELECT r.claim_id,r.workspace_evidence,rr.body']],
+  'reads only the named worker\'s or epoch\'s own rows; no worker has two attempts of a job':[
+    ['store','SELECT 1 FROM work_checkpoints'],['store','SELECT accepted_at FROM work_checkpoints'],['w2-question-park','SELECT seq,intent FROM work_checkpoints'],
+    ['w2-question-park','SELECT intent,summary,artifact_refs'],['work-recovery','SELECT seq,intent,accepted_at'],['work-recovery','SELECT * FROM work_checkpoints']],
+  'history, and the notes of every attempt as the sender reads them':[
+    ['lifecycle','SELECT request_id,note,created_at FROM progress'],['lifecycle','SELECT j.*,r.phase'],['owner-report-artifact','SELECT id,typeof(note)'],
+    ['owner-unseen','SELECT p.request_id,p.note'],['same-job-attempts','SELECT note FROM progress',2],['server','SELECT note FROM progress'],
+    ['store','SELECT count(*) n FROM check_runs'],['store','SELECT id,note text FROM progress'],['store','SELECT count(*) n FROM progress'],
+    ['store','SELECT note,created_at FROM progress'],['w2-owner-inbox','SELECT request_id,at,open_q,rn']],
+  'the next worker\'s copy is marked where the rows become notes':[['store','SELECT CAST(p.id AS TEXT) AS cursor']],
+  'filtered where it is used':[['patch-join','SELECT id,created_at,claim_id FROM artifacts']],
+  'a file the sender attached: no attempt made it':[['w4-inputs','SELECT id FROM artifacts']]
+};
+test('every read of job work by job is filtered to the current attempt, or says why it is not',()=>{
+  const tables='check_jobs|check_runs|artifacts|workspaces|work_checkpoints|work_checkpoint_projections|reports|progress|patch_attempts';
+  const read=new RegExp(`\\b(?:FROM|JOIN)\\s+(${tables})\\b`,'gi'), literal=/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`/g;
+  const root=new URL('..',import.meta.url), entries=Object.entries(EVERY_ATTEMPT).flatMap(([why,list])=>list.map(([file,start,times=1])=>({why,file,start,times,found:0})));
+  const unlisted=[];
+  for(const file of ['src','bin'].flatMap(dir=>fs.readdirSync(new URL(`${dir}/`,root)).filter(name=>name.endsWith('.mjs')&&!name.endsWith('.test.mjs')).map(name=>`${dir}/${name}`))) {
+    const source=fs.readFileSync(new URL(file,root),'utf8'), lines=source.split('\n'), name=file.slice(file.indexOf('/')+1,-'.mjs'.length);
+    const reads=[...source.matchAll(literal)].map(match=>{
+      const sql=match[0].slice(1,-1).replace(/\s+/g,' ').trim(), first=source.slice(0,match.index).split('\n').length-1;
+      return {sql,first,last:first+match[0].split('\n').length-1,tables:[...sql.matchAll(read)].map(x=>x[1].toLowerCase())};
+    }).filter(x=>x.tables.length&&!/^(DELETE|INSERT|CREATE|ALTER)\b/i.test(x.sql));
+    for(const [i,x] of reads.entries()) {
+      if(x.tables.every(table=>table==='reports')) continue;
+      if(/(?:claim_id|\bid|client_artifact_id,id\)|artifact_id)\s*=\s*\?/.test(x.sql)&&!/\bOR\b/.test(x.sql)) continue;
+      // The filter is in the statement's own lines or just after them, before any other read.
+      const near=lines.slice(x.first,Math.max(x.last+1,Math.min(x.last+4,reads[i+1]?.first??lines.length))).join('\n');
+      if(/attemptWork\(|work\.(?:rows|has)\(|earlier\.has\(|!floor\|\|/.test(near)) continue;
+      const entry=entries.find(e=>e.file===name&&x.sql.startsWith(e.start));
+      if(entry) entry.found++; else unlisted.push(`${file}:${x.first+1} ${x.sql.slice(0,100)}`);
+    }
+  }
+  assert.deepEqual(unlisted,[],'filter these with attemptWork, or list them in EVERY_ATTEMPT with why they count every attempt');
+  assert.deepEqual(entries.filter(e=>e.found!==e.times).map(e=>`${e.file}: ${e.start} (listed ${e.times}, found ${e.found})`),[],'the list is out of date');
+});
+

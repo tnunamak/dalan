@@ -11,6 +11,7 @@ test('Workspace refuses a changed second diff before saving any artifact',()=>{
   const ws=Object.create(Workspace.prototype), saved=[];
   Object.assign(ws,{activeChecks:new Set(),store:{db:{isTransaction:true,prepare(sql){
     if(sql.includes('FROM workspaces'))return {get:()=>({path:'/fixture/never-open',base_sha:'fixture-pin'})};
+    if(sql.includes('same_job_attempt_ledgers'))return {get:()=>undefined};
     assert.match(sql,/checked_patch_reapplications/);
     return {get:()=>null};
   }},get:()=>({assignment:{}}),assignmentMetadata:()=>({assignment:{}}),sealedUploads:()=>[]},

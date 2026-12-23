@@ -10,7 +10,7 @@ import { withConsumer } from './lib/test-consumer.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {DatabaseSync} from 'node:sqlite';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import os from 'node:os';
 import {AsStore} from '../src/as-store.mjs';
 import {openWitnessedDb} from '../src/test-support/witnessed-db.mjs';
@@ -35,7 +35,7 @@ function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,reso
 
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 // The requester allowance (v3 W6.2) is lifted for the claim tests; allowance:null leaves the owner's default cap in force.
-async function fixture(t,{native=false,allowance='off'}={}) {
+async function fixture(t,{native=false,allowance='off',workers=null}={}) {
   const home=fs.mkdtempSync(path.join(root,'http-')),config=path.join(home,'.config/dalan'),data=path.join(home,'.local/share/dalan');
   const socket=adminSocketPath(data);
   let port;
@@ -50,7 +50,7 @@ async function fixture(t,{native=false,allowance='off'}={}) {
   fs.writeFileSync(path.join(config,'limits.json'),JSON.stringify({max_claimed_outer_assignments:6,...(allowance===null?{}:{requester_allowance:allowance})}),{mode:0o600});
   const workersFile=path.join(config,'workers.json');
   const writeWorkers=value=>fs.writeFileSync(workersFile,typeof value==='string'?value:JSON.stringify(value),{mode:0o600});
-  writeWorkers({default_execution:'worker',workers:{dot:{destination:declaration,repos:['acme/project']},other:{}}});
+  writeWorkers(workers??{default_execution:'worker',workers:{dot:{destination:declaration,repos:['acme/project']},other:{}}});
 
   const barrier=path.join(home,'barrier.mjs');
   fs.writeFileSync(barrier,`import {pathToFileURL} from 'node:url';
@@ -104,13 +104,14 @@ Workspace.prototype.quiesce=async function(id,...args) {
     if(!r.ok)return {error:`HTTP ${r.status}`};
     const b=await r.json();if(b.error)return {error:b.error};if(b.result?.isError)return {error:b.result.content[0].text};return JSON.parse(b.result.content[0].text);
   }
-  const a=connect('A');
+  const a=workers?null:connect('A');
+  const owned=route=>new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'GET',headers:{'x-owner-capability':'owner'}},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>resolve(JSON.parse(text)));});req.on('error',reject);req.end();});
   async function submit(id,extra={}) {
     const body={assignment:{...assignment(id),...extra,...(native?{protocol:{profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'fixture',retain_until_ms:Date.now()+3600000}}:{})},worker:'dot',owner_token:'owner',delivery:'none',execution:'worker'};
     const preview=await admin('/submit-preview',body);assert.ok(preview.destination_disclosure,JSON.stringify(preview));
     const result=await admin('/submit',{...body,destination_revision:preview.destination_disclosure.revision});assert.ok(!result.error,JSON.stringify(result));
   }
-  return {a,auth,child,connect,submit,rpc,admin,writeWorkers,sha,home,dbFile:path.join(data,'bridge.db'),
+  return {a,owned,auth,child,connect,submit,rpc,admin,writeWorkers,sha,home,dbFile:path.join(data,'bridge.db'),
     logFile:path.join(home,'.local/state/dalan/requests.jsonl')};
 }
 
@@ -287,4 +288,53 @@ test('a requester without the owner key gets one live text job and three per ten
     assert.equal((await offer('req_allowance_five',handle('f'))).request_id,'req_allowance_five');
   } finally { db.close(); }
   assert.ok(runner.token);
+});
+
+test('after a job passes to another worker, neither that worker nor the sender is shown what the earlier one ran or changed',{timeout:120000},async t=>{
+  const entry={repos:['acme/project'],workspaceAllowed:true,unmediated_effects:false};
+  const f=await fixture(t,{workers:{default_execution:'worker',workers:{lark:entry,muse:entry}}});
+  const connected={lark:f.connect('Lark','lark'),muse:f.connect('Muse','muse')};
+  // This file's preload holds each claim that ends an old run; these claims go straight on.
+  f.child.on('message',message=>{if(message.barrier)f.child.send({go:true});});
+  const id='req_moved_job_views';
+  const sent=await f.admin('/submit',{owner_token:'owner',delivery:'none',assignment:{...assignment(id),expected_output:'patch',execution_scope:'implementation',
+    scope_paths:['README.md'],inputs:[{github_repo:'acme/project',base_sha:f.sha}]}},{'x-owner-capability':'owner'});
+  assert.equal(sent.request_id,id,JSON.stringify(sent));
+  for(const worker of Object.values(connected)) await f.rpc(worker,'list_pending');
+  // Each statement on its own connection, closed at once: the bridge is the writer here.
+  const sql=(text,...values)=>{const db=openWitnessedDb(f.dbFile);try{db.exec('PRAGMA busy_timeout=5000');return db.prepare(text).all(...values);}finally{db.close();}};
+  const first=sql('SELECT target_worker w FROM assignments WHERE request_id=?',id)[0].w, second=first==='lark'?'muse':'lark';
+  const ok=reply=>{assert.ok(!reply.error,JSON.stringify(reply));return reply;};
+  const c1=ok(await f.rpc(connected[first],'claim',{request_id:id,claimant:'run-1'}));
+  const work={request_id:id,claim_id:c1.claim_id};
+  ok(await f.rpc(connected[first],'apply_patch',{...work,patch:'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-fixture\n\\ No newline at end of file\n+edited by the first worker\n\\ No newline at end of file\n'}));
+  ok(await f.rpc(connected[first],'artifact_chunk',{...work,artifact_id:'art_first_worker_notes',offset:0,data_base64:Buffer.from('upload of the first worker').toString('base64'),final:true,sha256:createHash('sha256').update('upload of the first worker').digest('hex')}));
+  ok(await f.rpc(connected[first],'progress',{...work,note:'first worker step one'}));
+  // One finished check of the first run, as the checker records it.
+  const at=new Date().toISOString();
+  sql("INSERT INTO check_jobs(id,request_id,claim_id,check_id,status,diff_sha256,output_preview,stop_verified,started_at,finished_at) VALUES('check_first_1',?,?,'unit','completed',?,'all 12 tests passed for the first worker',1,?,?)",
+    id,c1.claim_id,'d'.repeat(64),at,at);
+  ok(await f.rpc(connected[first],'release',{...work,epoch:c1.epoch,note:'no compiler here',end_context:{end_kind:'tool_unavailable',detail:'required_tool_missing'}}));
+  const kept=sql("SELECT id,kind FROM artifacts WHERE request_id=?",id);
+  assert.deepEqual(kept.map(row=>row.kind).sort(),['set-aside-patch','upload'],'both are still stored for the sender');
+  const hidden=new RegExp(['check_first_1','all 12 tests passed','dalan artifact','edited by the first worker','upload of the first worker',...kept.map(row=>row.id)].join('|'));
+  const c2=ok(await f.rpc(connected[second],'claim',{request_id:id,claimant:'run-2'}));
+  const read=ok(await f.rpc(connected[second],'get',{request_id:id}));
+  for(const [name,reply] of [['claim',c2],['get',read]]) {
+    assert.doesNotMatch(JSON.stringify(reply),hidden,`the next worker's ${name} reply`);
+    assert.deepEqual([reply.checks??[],reply.artifacts??[]],[[],[]],name);
+  }
+  const notes=read.progress.map(row=>row.note);
+  assert.ok(notes.includes('From the worker before you: first worker step one'),JSON.stringify(notes));
+  assert.ok(notes.some(note=>/^From the worker before you: \[bridge\] Set aside: .* is not part of it\.$/.test(note)),JSON.stringify(notes));
+  // Its ID is not one the next worker can finish with.
+  const borrowed=await f.rpc(connected[second],'finish',{request_id:id,claim_id:c2.claim_id,outcome:'completed',result:'done',artifact_ids:[kept.find(row=>row.kind==='set-aside-patch').id]});
+  assert.equal(borrowed.error_code,'finish_attachment_unavailable',JSON.stringify(borrowed));
+  ok(await f.rpc(connected[second],'finish',{request_id:id,claim_id:c2.claim_id,outcome:'completed',summary:'done',result:'the second worker ran nothing'}));
+  const waited=await f.owned('/wait?id='+id+'&timeout=2'), got=await f.owned('/get?id='+id+'&peek=1');
+  for(const [name,reply] of [['wait',waited],['get',got]]) {
+    assert.doesNotMatch(JSON.stringify([reply.checks,reply.artifacts,reply.artifact_ids,reply.host_checks,reply.checks_summary,reply.report]),/check_first_1|all 12 tests passed|art_/,`the sender's ${name} reply`);
+  }
+  // The sender still learns how to read what was set aside.
+  assert.match(JSON.stringify(got.progress),/dalan artifact art_/);
 });

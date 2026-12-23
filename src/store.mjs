@@ -2594,7 +2594,6 @@ export class Store {
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
   // The claims whose work is still the job's; null while every claim counts.
-  currentAttemptClaims(id) { return sameJobAttempts.currentAttemptClaims(this.db,id); }
   requesterRelationshipEnded(id) {
     return !!this.db.prepare(`SELECT 1 FROM assignments a LEFT JOIN same_job_attempt_ledgers l ON l.job=a.request_id
       JOIN relationships r ON r.relationship_id=${sameJobAttempts.governing('l','a.relationship_id')}
@@ -4647,9 +4646,10 @@ export class Store {
   // Reports written before this name start with `worker_session_lost:`; readers match both prefixes.
   failRepeatedExpiry(id,old,{count}) {
     const summary=`lease_expired_repeatedly: this job's claim lease expired ${count} time${count===1?'':'s'} without a finish; split it into smaller jobs or resubmit`;
-    const notes=this.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id DESC LIMIT 5').all(id).reverse()
+    const earlier=sameJobAttempts.earlierWorkers(this.db,id), work=this.attemptWork(id);
+    const notes=this.db.prepare('SELECT note,worker FROM progress WHERE request_id=? ORDER BY id DESC').all(id).filter(r=>!earlier.has(r.worker)).slice(0,5).reverse()
       .map(r=>`- ${Store.clipBytes(redactOutput(String(r.note)),400).replace(/\s+/g,' ')}`);
-    const artifacts=this.db.prepare('SELECT id,kind,size,sealed FROM artifacts WHERE request_id=? ORDER BY created_at LIMIT 8').all(id)
+    const artifacts=work.rows(this.db.prepare('SELECT id,claim_id,kind,size,sealed FROM artifacts WHERE request_id=? ORDER BY created_at').all(id)).slice(0,8)
       .map(r=>`- ${r.id} (${r.kind}, ${r.size} bytes${r.sealed?', sealed':''})`);
     const result=[summary+'.',
       notes.length?`Last progress notes from the worker:\n${notes.join('\n')}`:'The worker sent no progress notes.',
@@ -5138,10 +5138,10 @@ export class Store {
         ELSE 0 END`).run(id,id,claimId);
     // Nothing of an ended attempt carries over, however late the claim: only a checkout held by a claim of this attempt and
     // uploads made in it move. The ended attempt's checkout is set aside at the move, and its uploads stay with it as evidence.
-    const attemptClaims=sameJobAttempts.currentAttemptClaims(this.db,id), floor=sameJobAttempts.attemptFloor(this.db,id);
+    const work=this.attemptWork(id), floor=sameJobAttempts.attemptFloor(this.db,id);
     const held=this.db.prepare('SELECT claim_id FROM workspaces WHERE request_id=?').get(id);
     // The worktree is not an artifact: it is mutable working state the new epoch is meant to continue, so it moves with the claim.
-    if(held&&(!attemptClaims||attemptClaims.has(held.claim_id))) this.db.prepare('UPDATE workspaces SET claim_id=? WHERE request_id=?').run(claimId,id);
+    if(held&&work.has(held.claim_id)) this.db.prepare('UPDATE workspaces SET claim_id=? WHERE request_id=?').run(claimId,id);
     // An ended attempt's upload names are free for the next worker.
     if(floor) this.db.prepare("UPDATE artifacts SET client_artifact_id=NULL WHERE request_id=? AND kind='upload' AND origin_epoch<=?").run(id,floor);
     // Release only mutable alias heads; immutable upload history and old bytes stay.
@@ -5470,7 +5470,10 @@ export class Store {
     const {payload,review,...fields}=a;
     return {...fields,cancelled_reason:a.cancelled_reason??null,assignment:JSON.parse(payload),review:!!review};
   }
-  progressPage(id,before=null) {
+  attemptWork(id) { return sameJobAttempts.attemptWork(this.db,id); }
+  forNextWorker(response) { return sameJobAttempts.forNextWorker(this,response); }
+  // nextWorker: the reader is the worker a moved job passed to.
+  progressPage(id,before=null,{nextWorker=false}={}) {
     const limit=32,maxNoteBytes=16384;
     const invalid=()=>Object.assign(new Error('Invalid progress history cursor.'),{code:'invalid_progress_cursor'});
     if(before!==null&&(typeof before!=='string'||!/^[1-9][0-9]{0,18}$/.test(before)||
@@ -5486,6 +5489,7 @@ export class Store {
     if(more)rows.pop();
     const next_before=more?rows.at(-1).cursor:null;
     let truncated_count=0;
+    const earlier=nextWorker?sameJobAttempts.earlierWorkers(this.db,id):null;
     const progress=rows.reverse().map(({note_bytes,created_at,worker,message_id})=>{
       const truncated=note_bytes.length>maxNoteBytes;
       let end=note_bytes.length;
@@ -5494,7 +5498,10 @@ export class Store {
         end=maxNoteBytes;
         while(end>0&&(note_bytes[end]&0xC0)===0x80)end--;
       }
-      const event={note:Buffer.from(note_bytes.buffer,note_bytes.byteOffset,end).toString('utf8'),created_at,...(truncated?{note_truncated:true}:{})};
+      let note=Buffer.from(note_bytes.buffer,note_bytes.byteOffset,end).toString('utf8');
+      // Without the command or folder that holds what that worker changed: that is for the sender.
+      if(earlier?.has(worker)) note=`From the worker before you: ${note.startsWith('[bridge] Set aside:')?note.replace(/ (?:Read it with: |Its files are in )[\s\S]*$/,''):note}`;
+      const event={note,created_at,...(truncated?{note_truncated:true}:{})};
       return message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker};
     });
     const total_count=this.db.prepare('SELECT count(*) n FROM progress WHERE request_id=?').get(id).n;
@@ -8510,9 +8517,10 @@ export class Store {
     const ids=[...new Set(artifactIds)];
     if(!ids.length)return [];
     const read=this.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND (claim_id=? OR kind<>'upload') AND sealed=1");
+    const work=this.attemptWork(id);
     return ids.map(artifactId=>{
       const row=read.get(artifactId,id,claimId);
-      if(!row)throw new Error('invalid sealed artifact');
+      if(!row||!work.has(row.claim_id))throw new Error('invalid sealed artifact');
       return row;
     });
   }
@@ -9971,7 +9979,7 @@ export class Store {
     } catch { return false; }
   }
   producesPatch(id) {
-    if(this.db.prepare("SELECT 1 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 LIMIT 1").get(id)) return true;
+    if(this.attemptWork(id).rows(this.db.prepare("SELECT claim_id FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1").all(id)).length) return true;
     const a=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id), report=this.db.prepare('SELECT workspace_evidence FROM reports WHERE request_id=?').get(id);
     try { if(JSON.parse(report?.workspace_evidence??'null')?.patch_artifact) return true; } catch {}
     try { return JSON.parse(a.payload).execution_scope==='implementation'; } catch { return true; }
@@ -10001,7 +10009,7 @@ export class Store {
       if(report.bound_report_id!=null||evidence?.patch_artifact!=null||evidence?.diff_sha256!=null)
         return this.exactResultDigest(id);
     }
-    const patch=this.db.prepare("SELECT sha256 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 AND sha256 IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1").get(id);
+    const patch=this.attemptWork(id).rows(this.db.prepare("SELECT sha256,claim_id FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 AND sha256 IS NOT NULL ORDER BY created_at DESC,rowid DESC").all(id))[0];
     if(patch&&/^[a-f0-9]{64}$/.test(patch.sha256)) return patch.sha256;
     if(!report) return null;
     return hash(JSON.stringify(canonical({outcome:report.outcome,summary:report.summary,result:report.result})));
