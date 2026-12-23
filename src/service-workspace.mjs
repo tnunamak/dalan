@@ -15,7 +15,7 @@ const fail = message => { throw new Error(message); };
 
 // Turn repository tools on or off for an installed service, keeping its home, workers, grants and jobs. The setting lives in four
 // places that must agree: the service unit, the install receipt, the receipt's plan digest and each worker's profile. Every step is
-// safe to repeat. A run that fails after it gave workers the tools takes that back, so the next run sees that work is left.
+// safe to repeat. A run that fails puts back all that it set and starts the service as it was, so the next run sees the work left.
 export async function setWorkspace({ home, enabled }, seams = {}) {
   const platform = seams.platform ?? process.platform;
   if (!['linux', 'darwin'].includes(platform)) fail('dalan service workspace needs Linux with a systemd user manager or macOS with launchd');
@@ -30,7 +30,7 @@ export async function setWorkspace({ home, enabled }, seams = {}) {
     const receiptFile = path.join(config, 'service-install.json');
     const info = fs.lstatSync(receiptFile);
     if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o600) fail('service receipt must be a private regular file');
-    const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    const receiptText = fs.readFileSync(receiptFile, 'utf8'), receipt = JSON.parse(receiptText);
     if (receipt.home !== home || !receipt.unit_dir || !receipt.node || typeof receipt.enable_workspace !== 'boolean') fail(`no Dalan service is installed for ${home}`);
     const observed = serviceHomeDirectoryDigest(home, config);
     if (!observed || !matchesStoredServiceHome(receipt, observed) || !installPlanBindingMatches(receipt)) fail('the service receipt no longer matches this home; refusing to change it');
@@ -48,23 +48,27 @@ export async function setWorkspace({ home, enabled }, seams = {}) {
     const workers = enabled ? setWorkspaceAllowed(path.join(config, 'workers.json')) : { workers: [] };
     // A worker that was added while the tools were on gets them now; the service reads that at its start.
     if (same && !workers.workers.length) return unchanged;
+    const mode = fs.statSync(unitFile).mode & 0o777, control = (state, action) => (seams.control ?? controlService)(state, action, seams.controlOptions);
     try {
       if (unitChanged) {
-        const mode = fs.statSync(unitFile).mode & 0o777;
-        if (mac) await (seams.control ?? controlService)(receipt, 'stop', seams.controlOptions);
+        if (mac) await control(receipt, 'stop');
         writeAtomic(unitFile, after, { mode });
       }
       const next = { ...receipt, enable_workspace: enabled };
       if (Object.hasOwn(next, 'install_plan_sha256')) next.install_plan_sha256 = serviceInstallPlanDigest(next) ?? fail('could not bind the changed install plan');
       writeAtomic(receiptFile, `${JSON.stringify(next, null, 2)}\n`);
-      await (seams.control ?? controlService)(next, 'daemon-reload', seams.controlOptions);
-      await (seams.control ?? controlService)(next, 'restart', seams.controlOptions);
+      await control(next, 'daemon-reload');
+      await control(next, 'restart');
       // As the install does: the next command must find a service that answers.
       if (!await (seams.waitForSocket ?? socketIsReady)(adminSocketPath(defaultPath(home, '.local/share/dot-bridge')), seams.socketTimeoutMs ?? 30000))
-        fail(`repository tools are ${enabled ? 'on' : 'off'}, but Dalan did not answer after the restart. Look at: ${mac ? `tail ${path.join(home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${receipt.unit}.service`}${workers.workers.length ? `. Then run this command again, so that ${workers.workers.join(', ')} can use them.` : ''}`);
+        fail(`Dalan did not answer after the restart, so repository tools were not turned ${enabled ? 'on' : 'off'}. Look at: ${mac ? `tail ${path.join(home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${receipt.unit}.service`}. Then run this command again.`);
     } catch (error) {
-      // Only what this run set. The unit and the receipt stay: the next run goes on from them and restarts the service.
+      // All that this run set goes back, so that the next run sees the whole of the work, and the service starts as it was.
       if (workers.workers.length) setWorkspaceAllowed(path.join(config, 'workers.json'), workers.workers);
+      if (unitChanged) writeAtomic(unitFile, before, { mode });
+      writeAtomic(receiptFile, receiptText);
+      try { await control(receipt, 'daemon-reload'); await control(receipt, 'restart'); }
+      catch { error.message += '. Dalan could not be started again, so it may be stopped. Run this command again.'; }
       throw error;
     }
     return { home, workspace: enabled, changed: true, workers_granted: workers.workers };
