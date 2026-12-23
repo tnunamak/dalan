@@ -27,7 +27,7 @@ const HEARD_MS=24*3_600_000;
 const JOB_FAULTS=new Set(['brief_unclear','patch_does_not_apply','needs_decision']);
 // Why a worker did not do a job, by the codes it reports and never by its words. Only "it cannot" passes the job on: a safety
 // refusal, and a report that does not clearly say which of the two it is, end it.
-const CANNOT_REASONS=new Set(['pin_unavailable','scope_denied','tests_not_runnable']);
+const CANNOT_REASONS=new Set(['pin_unavailable','tests_not_runnable']);
 const CANNOT_FAILURES=new Set(['usage_break','usage_cap','transport_error','adapter_error']);
 const SAFETY_FAILURES=new Set(['provider_refusal','guardian_denied']);
 export const safetyRefusal=(outcome,failureType)=>outcome==='refused_by_provider'||SAFETY_FAILURES.has(failureType);
@@ -492,7 +492,8 @@ export function workerRecord(store,{worker,consumer,named,payload,execution,requ
 // The way a finish ends an attempt instead of the job: a blocked report that says this worker cannot do it, with no patch,
 // no open question and no cause that faults the job itself. Every other ending is the job's report.
 export const finishEnds=(db,id,{outcome,reason,failureType,patched})=>outcome==='blocked'&&!safetyRefusal(outcome,failureType)
-  &&!JOB_FAULTS.has(reason)&&(CANNOT_REASONS.has(reason)||CANNOT_FAILURES.has(failureType))&&!patched
+  // scope_denied is a policy denial, which another worker must not get round (Amendment 13 item 3): it never moves.
+  &&!JOB_FAULTS.has(reason)&&reason!=='scope_denied'&&(CANNOT_REASONS.has(reason)||CANNOT_FAILURES.has(failureType))&&!patched
   &&!db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND answer IS NULL').get(id)?'declined':null;
 // What the sender reads when a report ends a job as a safety refusal, or without clearly saying that the worker cannot do it.
 export function refusalNotice(id,{outcome,summary,worker,failure_type,blocked_reason,workspace_evidence},executionRisk=false) {
