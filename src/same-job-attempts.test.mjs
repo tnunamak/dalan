@@ -8,9 +8,9 @@ import {test} from 'node:test';
 import {Store,loadRedeliveryLimits} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
 import {recordGrant} from './same-job-attempts.mjs';
-import {formatGetSummary} from './get-summary.mjs';
 import {parseWorkers} from './workers.mjs';
 import {buildInbox,formatInbox} from './inbox.mjs';
+import {formatGetSummary} from './get-summary.mjs';
 
 const subject='local-principal', silence=540_000, repo='acme/app';
 const start=Date.parse('2026-12-12T22:00:00Z');
@@ -313,6 +313,63 @@ test('a blocked finish that says this worker could not do it moves the job; an e
     f.submit(id); f.finish('dot',f.claim('dot',id),'blocked',summary);
     assert.equal(f.job(id).report.outcome,'blocked',id);
   }
+});
+
+// Seen in use: reviews and small changes came back `blocked` with `reason: other` or `reason: scope_denied` and no typed
+// failure, again and again. Any blocked finish with nothing to apply is a decline, unless its cause faults the job itself.
+test('a blocked finish with no patch and no open question moves the job once, and the first partial text stays readable',t=>{
+  const f=bridge(t,{names:['dot','muse','kite']});
+  for(const [i,code] of ['other','scope_denied','tests_not_runnable','pin_unavailable'].entries()) {
+    const id=`job_declined_${i}`;
+    f.submit(id);
+    assert.equal(f.finish('dot',f.claim('dot',id),'blocked',`reason: ${code}, bounded review only`,`Looked at two of five files (${code}).`).moved,true,code);
+    const moved=f.job(id), next=moved.target_worker;
+    assert.equal(moved.report,null);
+    assert.deepEqual([moved.runs[0].how,moved.runs[0].words],['declined',`said it cannot: "bounded review only"`]);
+    assert.equal(moved.runs[0].partial,`reason: ${code}, bounded review only\n\nLooked at two of five files (${code}).`);
+    assert.match(formatGetSummary(moved,{id,cli:'dalan'}),/1\. dot: said it cannot: "bounded review only"\n     Its partial report \(not the result of this job\):\n       reason: /);
+    const second=f.claim(next,id);
+    assert.equal(JSON.stringify(f.store.workerStatusRow(id)).includes('Looked at two of five files'),false,'the next worker gets the brief as it was');
+    f.finish(next,second,'blocked','reason: other, not here either','Nothing.');
+    const done=f.job(id);
+    assert.deepEqual([done.status,done.report.outcome,done.report.summary],['finished','blocked','reason: other, not here either'],'it moves at most once');
+    assert.match(done.runs[0].partial,/Looked at two of five files/);
+  }
+  for(const [id,summary] of [['job_unclear','reason: brief_unclear which app?'],['job_wrong_base','reason: patch_does_not_apply hunks rejected'],
+    ['job_owner_decides','reason: needs_decision which of the two?']]) {
+    f.submit(id); const held=f.claim('dot',id);
+    // A decision that could still be asked is turned back once into a question; the second send stands.
+    if(f.finish('dot',held,'blocked',summary).reason==='decision_needs_question') f.finish('dot',held,'blocked',summary);
+    assert.equal(f.job(id).report?.outcome,'blocked',`${id} is the job's own report`);
+  }
+  const alone=bridge(t,{names:['dot']});
+  alone.submit('job_no_other');
+  alone.finish('dot',alone.claim('dot','job_no_other'),'blocked','reason: other, bounded review only');
+  assert.equal(alone.job('job_no_other').report.outcome,'blocked','with no other worker it finishes as before');
+});
+
+test('a blocked finish does not move a job with an open question or past its validity',t=>{
+  const f=bridge(t);
+  f.submit('job_asked'); const c=f.claim('dot','job_asked');
+  f.store.db.prepare("INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES('job_asked','q1',?,?,'dot',?,'Which one?',?,'clarification')")
+    .run(c.claim_id,c.epoch,subject,f.store.stamp());
+  assert.notEqual(f.finish('dot',c,'blocked','reason: other, waiting for you').moved,true);
+  assert.equal(f.job('job_asked').target_worker,'dot');
+  f.submit('job_late',{valid_until:new Date(start+120_000).toISOString()}); const late=f.claim('dot','job_late');
+  f.tick(180_000);
+  assert.notEqual(f.finish('dot',late,'blocked','reason: other, too late').moved,true);
+  assert.equal(f.job('job_late').report.outcome,'blocked');
+});
+
+test('a second release that says it cannot ends the job: a decline moves it once',t=>{
+  const cannot={end_kind:'tool_unavailable',detail:'required_tool_missing'};
+  const f=bridge(t,{names:['dot','muse','kite']});
+  f.submit('job_twice');
+  f.release('dot',f.claim('dot','job_twice'),'no compiler here',cannot);
+  f.release('muse',f.claim('muse','job_twice'),'none here either',cannot);
+  const done=f.job('job_twice');
+  assert.deepEqual([done.status,done.report.outcome],['finished','failed']);
+  assert.equal(done.report.summary,'declined: dot said it cannot do this job: "no compiler here"; muse said it cannot do this job: "none here either"');
 });
 
 test('T11: ordinary endings send no hand-over message, and a moved job nobody takes sends one',t=>{
