@@ -55,6 +55,7 @@ import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand } from '../src/connect-cli.mjs';
+import { workerAllowNotice } from '../src/client-approval.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
@@ -1014,7 +1015,15 @@ async function main() {
       }
       const policyFile=action==='deny'?workerRepoDenialFile(file,defaultPath(home,'.config/dot-bridge/workers.json')):file;
       result=updateWorkerRepoPolicy(policyFile,name,action,repo);
-      if(!json) { result=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`; plainOutput=true; }
+      if(!json) {
+        const line=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`;
+        let notice='';
+        if(action==='allow'&&!result.reset_to_audited?.length) {
+          let connections=[]; try { connections=(await request('/connect/list','GET',null,{'x-operator-key':operator()},2500,true))?.connections??[]; } catch { /* no live sign-in list: name no provider */ }
+          notice=`\n${workerAllowNotice(name,repo,connections)}`;
+        }
+        result=line+notice; plainOutput=true;
+      }
       break;
     }
     case 'submit': {
