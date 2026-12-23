@@ -250,8 +250,9 @@ An attempt ends in one of three ways, and the job then moves in the same transac
 | `failure_type` `provider_refusal` or `guardian_denied` on a `blocked` or `failed` finish | ends: safety refusal |
 | `blocked` with `reason: other` and no patch | ends: no clear reason, so it counts as a refusal |
 | a release with `end_kind: "tool_unavailable"` | can pass on |
-| `blocked` with `reason: pin_unavailable`, `scope_denied` or `tests_not_runnable`, or any of them or `other` with `failure_type` `usage_break`, `usage_cap`, `transport_error` or `adapter_error` | can pass on |
+| `blocked` with `reason: pin_unavailable` or `tests_not_runnable`, or either of them or `other` with `failure_type` `usage_break`, `usage_cap`, `transport_error` or `adapter_error` | can pass on |
 | `blocked` with `reason: brief_unclear`, `patch_does_not_apply` or `needs_decision` | the job itself is at fault: this is its report |
+| `blocked` with `reason: scope_denied`, with any `failure_type` | permission was denied: this is the job's report, and no other worker gets it |
 | `failed`, `completed`, or any finish with a patch | this is the job's report |
 | a release with `run_ending`, `no_worker_started`, `unspecified` or no `end_context` | handed back, not a refusal |
 | a release with `checkpoint_partial` | the run saved its progress: the job waits for the same worker and this does not count as a hand-back |

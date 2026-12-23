@@ -414,7 +414,7 @@ test('T8: each way of saying "I cannot" still passes the job on',t=>{
   const f=bridge(t,{names:['lark','muse']});
   let n=0;
   const moved=(id,label)=>assert.deepEqual([f.job(id).target_worker,f.job(id).report],['muse',null],label);
-  const finishes=[['pin_unavailable'],['scope_denied'],['tests_not_runnable'],
+  const finishes=[['pin_unavailable'],['tests_not_runnable'],
     ...['usage_break','usage_cap','transport_error','adapter_error'].map(type=>['other',type])];
   for(const [code,type] of finishes) {
     const id=`job_cannot_${n++}`;
@@ -442,18 +442,18 @@ test('a blocked finish that says this worker could not do it moves the job; an e
   assert.deepEqual(attempts(f.job('job_blocked')),[[1,'lark','ended','declined'],[2,'muse','queued',null]]);
   assert.deepEqual(send(),{...reply,duplicate:true});
   refusal(()=>f.finish('lark',c,'completed','Changed my mind'),'stale_attempt_authority');
-  assert.equal(f.finish('muse',f.claim('muse','job_blocked'),'blocked','reason: scope_denied also not here').duplicate,false,'the second cannot is the report');
+  assert.equal(f.finish('muse',f.claim('muse','job_blocked'),'blocked','reason: tests_not_runnable also not here').duplicate,false,'the second cannot is the report');
   for(const [id,summary] of [['job_needs_owner','reason: brief_unclear which app?'],['job_wrong_pin','reason: patch_does_not_apply hunks rejected']]) {
     f.submit(id); f.finish('lark',f.claim('lark',id),'blocked',summary);
     assert.equal(f.job(id).report.outcome,'blocked',id);
   }
 });
 
-// Seen in use: reviews and small changes came back `blocked` with `reason: other` or `reason: scope_denied` and no typed
-// failure, again and again. Any blocked finish with nothing to apply is a decline, unless its cause faults the job itself.
+// Seen in use: reviews and small changes came back `blocked` with nothing to apply, again and again. Such a finish is a
+// decline when its code says this worker cannot do it.
 test('a blocked finish with no patch and no open question moves the job once, and the first partial text stays readable',t=>{
   const f=bridge(t,{names:['lark','muse','kite']});
-  for(const [i,code] of ['scope_denied','tests_not_runnable','pin_unavailable'].entries()) {
+  for(const [i,code] of ['tests_not_runnable','pin_unavailable'].entries()) {
     const id=`job_declined_${i}`;
     f.submit(id);
     assert.equal(f.finish('lark',f.claim('lark',id),'blocked',`reason: ${code}, bounded review only`,`Looked at two of five files (${code}).`).moved,true,code);
@@ -464,9 +464,9 @@ test('a blocked finish with no patch and no open question moves the job once, an
     assert.match(formatGetSummary(moved,{id,cli:'dalan'}),/1\. lark: said it cannot: "bounded review only"\n     Its partial report \(not the result of this job\):\n       reason: /);
     const second=f.claim(next,id);
     assert.equal(JSON.stringify(f.store.workerStatusRow(id)).includes('Looked at two of five files'),false,'the next worker gets the brief as it was');
-    f.finish(next,second,'blocked','reason: scope_denied, not here either','Nothing.');
+    f.finish(next,second,'blocked','reason: tests_not_runnable, not here either','Nothing.');
     const done=f.job(id);
-    assert.deepEqual([done.status,done.report.outcome,done.report.summary],['finished','blocked','reason: scope_denied, not here either'],'it moves at most once');
+    assert.deepEqual([done.status,done.report.outcome,done.report.summary],['finished','blocked','reason: tests_not_runnable, not here either'],'it moves at most once');
     assert.match(done.runs[0].partial,/Looked at two of five files/);
   }
   for(const [id,summary] of [['job_unclear','reason: brief_unclear which app?'],['job_wrong_base','reason: patch_does_not_apply hunks rejected'],
@@ -478,8 +478,18 @@ test('a blocked finish with no patch and no open question moves the job once, an
   }
   const alone=bridge(t,{names:['lark']});
   alone.submit('job_no_other');
-  alone.finish('lark',alone.claim('lark','job_no_other'),'blocked','reason: scope_denied, bounded review only');
+  alone.finish('lark',alone.claim('lark','job_no_other'),'blocked','reason: tests_not_runnable, bounded review only');
   assert.equal(alone.job('job_no_other').report.outcome,'blocked','with no other worker it finishes as before');
+});
+
+test('a denial of permission stays with the job as its report, whatever failure the worker adds',t=>{
+  const f=bridge(t);
+  for(const [i,type] of [undefined,'usage_cap','transport_error'].entries()) {
+    const id=`job_denied_${i}`;
+    f.submit(id); const c=f.claim('lark',id);
+    f.store.finish(id,c.claim_id,'blocked','reason: scope_denied, the policy forbids this','Result',subject,null,'lark',null,null,conn.lark,[],[],type);
+    assert.deepEqual([f.job(id).status,f.job(id).target_worker,f.job(id).report.outcome],['finished','lark','blocked'],String(type));
+  }
 });
 
 test('a blocked report is stored when the next worker cannot get the repository',t=>{
@@ -497,11 +507,11 @@ test('a blocked finish does not move a job with an open question or past its val
   f.submit('job_asked'); const c=f.claim('lark','job_asked');
   f.store.db.prepare("INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES('job_asked','q1',?,?,'lark',?,'Which one?',?,'clarification')")
     .run(c.claim_id,c.epoch,subject,f.store.stamp());
-  assert.notEqual(f.finish('lark',c,'blocked','reason: scope_denied, waiting for you').moved,true);
+  assert.notEqual(f.finish('lark',c,'blocked','reason: tests_not_runnable, waiting for you').moved,true);
   assert.equal(f.job('job_asked').target_worker,'lark');
   f.submit('job_late',{valid_until:new Date(start+120_000).toISOString()}); const late=f.claim('lark','job_late');
   f.tick(180_000);
-  assert.notEqual(f.finish('lark',late,'blocked','reason: scope_denied, too late').moved,true);
+  assert.notEqual(f.finish('lark',late,'blocked','reason: tests_not_runnable, too late').moved,true);
   assert.equal(f.job('job_late').report.outcome,'blocked');
 });
 
@@ -525,7 +535,7 @@ test('a sender is told when the chosen worker has been giving their jobs back, c
   f.finish('lark',send('job_unclear',{named:true}),'blocked','reason: brief_unclear which app?');
   f.tick(1000);
   // A decline that moved the job on counts too: its report is the next worker's.
-  assert.equal(f.finish('lark',send('job_moved'),'blocked','reason: scope_denied I only review small\u001b[31m diffs').moved,true);
+  assert.equal(f.finish('lark',send('job_moved'),'blocked','reason: tests_not_runnable I only review small\u001b[31m diffs').moved,true);
   assert.deepEqual(ask(),{worker:'lark',without_result:3,of:6,execution_scope:'read-only',window_hours:24,last_reason:'I only review small\\x1b[31m diffs',
     also_allowed:['muse'],note:"lark returned 3 of your last 6 read-only jobs without doing them (last: 'I only review small\\x1b[31m diffs'). muse is also allowed for this repository. Leave the worker out to let Dalan pick."});
   assert.equal(ask({execution_scope:'implementation'}),null,'each kind of work is counted by itself');
