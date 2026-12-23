@@ -13,6 +13,7 @@
 - **A warning from `dalan submit` shows its words** and no longer `[object Object]`.
 - **A worker can change a file whose name has a space.** Dalan refused such a patch with "patch header path mismatch".
 - **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is.
+- **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list. The tools not shown can be reached to read, or to add a note to a job; your agent asks you before a verdict is recorded.
 
 ## 0.9.110
 

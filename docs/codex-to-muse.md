@@ -80,9 +80,10 @@ Add this entry to `~/.codex/config.toml`. Replace both paths with absolute paths
 [mcp_servers.dalan]
 command = "/absolute/path/to/dalan"
 args = ["mcp"]
+env = { DALAN_TOOLS = "short" }
 ```
 
-`dalan mcp` finds the remembered service home. Add `env = { DALAN_HOME = "/absolute/path/to/home" }` only to select a different home.
+`dalan mcp` finds the remembered service home. Add `DALAN_HOME = "/absolute/path/to/home"` to `env` only to select a different home.
 
 Start a new Codex CLI session on this computer so it loads the entry. Ask it to call `dalan_status`. To call these tools from `codex exec`, which has no screen to approve them, set per-tool approval for the `dalan` server as the `codex exec` paragraph of [Worker clients](worker-clients.md#native-cli-worker-codex-cli) describes.
 

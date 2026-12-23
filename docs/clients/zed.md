@@ -15,6 +15,8 @@ Zed gets the plain-tool path: it has no native MCP Tasks and no push, so Dalan o
 | Notes and worker messages | Yes | `dalan_note`, `dalan_tell`, `dalan_untell` |
 | Host tools, apply, publish | Via Zed's terminal tool | The agent runs `dalan submit --tool FILE`, `dalan apply`, `dalan materialize` in its shell |
 
+With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
+
 Source note: Zed configures MCP servers under `context_servers` in its settings file (`~/.config/zed/settings.json` on Linux and macOS, `%APPDATA%\Zed\settings.json` on Windows). A local server is a `command` with `args` and an optional `env` object. Per the Zed documentation, Zed currently supports MCP's Tools and Prompts features and welcomes contributions toward Discovery, Sampling and Elicitation; it handles `notifications/tools/list_changed`. MCP Tasks are not part of its client support. See [zed.dev/docs/ai/mcp](https://zed.dev/docs/ai/mcp).
 
 ## From nothing to a delegated job
@@ -36,13 +38,14 @@ Source note: Zed configures MCP servers under `context_servers` in its settings 
      "context_servers": {
        "dalan": {
          "command": "/absolute/path/to/node",
-         "args": ["/absolute/path/to/bin/dalan.mjs", "mcp", "--client", "zed"]
+         "args": ["/absolute/path/to/bin/dalan.mjs", "mcp", "--client", "zed"],
+         "env": { "DALAN_TOOLS": "short" }
        }
      }
    }
    ```
 
-   `"command": "dalan"` with `"args": ["mcp", "--client", "zed"]` also works when Zed can see the npm folder on its `PATH`; a GUI-built Zed often cannot, which is why setup writes absolute paths. Pass `--command "$(command -v dalan)"` to use the installed `dalan` program instead. For a `dalan try` bridge, add `--home /absolute/trial/home` (the exact home the trial printed) or run setup with `DALAN_HOME` set; the entry then carries `"env": { "DALAN_HOME": "..." }`. For a service made by `dalan service install`, you set nothing.
+   `"command": "dalan"` with `"args": ["mcp", "--client", "zed"]` also works when Zed can see the npm folder on its `PATH`; a GUI-built Zed often cannot, which is why setup writes absolute paths. Pass `--command "$(command -v dalan)"` to use the installed `dalan` program instead. For a `dalan try` bridge, add `--home /absolute/trial/home` (the exact home the trial printed) or run setup with `DALAN_HOME` set; `env` then also carries `"DALAN_HOME": "..."`. For a service made by `dalan service install`, you set nothing.
 3. **Check the connection.** Open Settings → AI → MCP Servers in Zed and confirm the indicator next to `dalan` is green ("Server is active"). Then ask the agent panel to call `dalan_status` and confirm the bridge it names is yours. Tool approval: by default Zed confirms each tool call (`agent.tool_permissions.default`); you can allow specific tools with per-tool rules keyed `mcp:dalan:<tool_name>`.
 4. **Delegate a job.** Ask the agent in plain words, for example: "Use Dalan to have worker assistant explain what a database index does, then show me its report." The agent calls `dalan_submit`, keeps the returned `request_id`, then calls `dalan_wait` until the job stops, then `dalan_result` for the report. If a wait returns a timeout, it calls `dalan_wait` again; if it returns a waiting question, see below.
 5. **Read the result.** The report appears in the agent panel. To review it outside the chat, run `dalan get REQUEST_ID --json` in a terminal on the bridge computer and record your decision with `dalan decide REQUEST_ID accepted`.

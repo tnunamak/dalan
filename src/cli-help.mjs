@@ -155,6 +155,7 @@ export const COMMANDS = [
       'Messaging: dalan_note adds a note to a job you submitted; dalan_tell queues a worker message; dalan_untell withdraws an unacknowledged message.',
       'Delegation: dalan_delegate (requires the MCP Tasks extension).',
       `--client NAME (${requesterClientIds().join(', ')}) selects the local client profile. Print its configuration with dalan setup --client NAME.`,
+      'DALAN_TOOLS=short in its environment lists eleven tools instead: ten everyday ones and one that reaches the rest. full, or nothing, lists all.',
       'With an explicit client profile, Tasks stay off unless the profile supports negotiation and the client requests the Tasks extension.',
       'The gemini-cli client profile uses ordinary tools for job results and questions, without Tasks.',
       'The server uses the same local admin socket access as the CLI.',
