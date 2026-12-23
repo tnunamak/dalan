@@ -162,11 +162,6 @@ export function currentAttemptClaims(db,id) {
   return new Set(db.prepare("SELECT DISTINCT claim_id FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").all(id,floor).map(r=>r.claim_id));
 }
 
-// True when this new claim's job ended its last attempt at the claim before it. Called before the grant is recorded.
-export function startsAttempt(db,id,claimId) {
-  const floor=attemptFloor(db,id);
-  return floor>0&&db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId)?.epoch===floor+1;
-}
 // What the claim reply says to the first claim of an attempt that follows another worker's.
 export const movedClaimFields=(db,id,epoch)=>{
   const attempts=readRow(db,id)?.ledger.attempts;
@@ -331,6 +326,7 @@ export function tryMove(store,old,how,{said,partial,finish}={}) {
     store.deadlines.closePickup(id,'re_placed',store.stamp());
     store.lifecycle(id,'attempt_ended',finish?`worker:${old.subject}`:'system',`attempt ${cur.number}: ${how}${finish?` finish=${finish}`:''}`,old);
     store.lifecycle(id,'queued','system',`handed_over to ${route.worker}`,null);
+    store.afterCommit(()=>store.onAttemptEnded?.(id));
     return {from:old.worker,to:route.worker};
   }
   return null;
@@ -539,6 +535,8 @@ export function runsView(store,id,ending) {
     const words={working:'working',handed_back:`handed back after ${minutesBetween(run.from,run.to)} min`,
       worker_dark:'went quiet',never_started:'never started',declined:`said it cannot${said}`,refused:'refused',
       run_limit:'reached its run limit',completed:'finished',cancelled:'cancelled',withdrawn:'taken back by the owner'}[how];
-    return {worker:run.worker,how,words,...partial,...(attempt?.unfenced?{note:`${run.worker} may still have acted outside Dalan (for example pushed a branch).`}:{})};
+    const kept=attempt&&db.prepare("SELECT note FROM progress WHERE request_id=? AND worker=? AND note LIKE '[bridge] Set aside:%' ORDER BY id DESC LIMIT 1").get(id,run.worker)?.note.slice('[bridge] '.length);
+    const note=[attempt?.unfenced&&`${run.worker} may still have acted outside Dalan (for example pushed a branch).`,kept].filter(Boolean).join(' ');
+    return {worker:run.worker,how,words,...partial,...(note?{note}:{})};
   });
 }
