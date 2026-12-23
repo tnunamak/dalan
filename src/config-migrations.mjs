@@ -117,7 +117,8 @@ function planWorkers(value) {
   for (const [name, setting] of Object.entries(value.workers).sort(([a], [b]) => a.localeCompare(b))) {
     if (!isMap(setting) || Object.hasOwn(setting, 'unmediated_effects')) continue;
     next.workers[name].unmediated_effects = true;
-    changes.push(`declare that worker ${/^[a-z][a-z0-9_-]{0,31}$/.test(name) ? name : '(unreadable name)'} may act outside Dalan (unmediated_effects true)`);
+    const who = /^[a-z][a-z0-9_-]{0,31}$/.test(name) ? name : '(unreadable name)';
+    changes.push(`Dalan now assumes worker ${who} can change things outside Dalan, for example push to GitHub, so a job it goes quiet on can pass to another worker. If it cannot, set "unmediated_effects": false for ${who} in workers.json.`);
   }
   return { next, changes };
 }
@@ -126,7 +127,7 @@ export const CONFIG_MIGRATIONS = Object.freeze([
   Object.freeze({ id: '0.9.91-publisher-missing-namespace', from: '0.9.90', to: '0.9.91', file: PUBLISHER_ATTESTATION, plan: planPublisher }),
   Object.freeze({ id: '0.9.91-limits-start-window', from: '0.9.90', to: '0.9.91', file: 'limits.json', plan: planLimits }),
   // optional: a workers.json this cannot safely rewrite (a link, another mode) is skipped, not a reason to refuse the update.
-  Object.freeze({ id: '0.9.110-workers-outside-effects', from: '0.9.109', to: '0.9.110', file: 'workers.json', plan: planWorkers, optional: true }),
+  Object.freeze({ id: '0.9.111-workers-outside-effects', from: '0.9.110', to: '0.9.111', file: 'workers.json', plan: planWorkers, optional: true }),
 ]);
 
 export const migrationsBetween = (fromVersion, toVersion, migrations = CONFIG_MIGRATIONS) =>
