@@ -1353,6 +1353,8 @@ async function main() {
         if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
+        // No answer came back, so the job may be there, and with it what was to be said about your files.
+        if(error.request_certainty==='unconfirmed') for(const line of shared) process.stderr.write(line.replace('carries your changes','MAY carry your changes'));
         throw error;
       }
       for(const line of shared) process.stderr.write(line);

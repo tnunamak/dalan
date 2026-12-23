@@ -284,6 +284,35 @@ test('a filter in the settings of one worktree counts where git reads them', asy
   assert.equal(filter.ran(), false);
 });
 
+test('the diff is built on a git that does not know --no-relative, from a folder inside the checkout, with diff.relative set', async t => {
+  const { shop } = fixture(t);
+  git(shop, 'config', 'diff.relative', 'true');
+  write(shop, 'src/login.js', 'export const login = 9;\n');
+  write(shop, 'top.txt', 'one\n');
+  git(shop, 'add', 'top.txt');
+  await withGit(t, 'case " $* " in *" --no-relative "*) exit 129;; esac', async () => {
+    const diff = await workingTreeDiff('you/shop', { cwd: path.join(shop, 'src') });
+    assert.deepEqual([diff.inspected, diff.files], [true, ['src/login.js', 'top.txt']]);
+    assert.match(diff.patch, /^diff --git a\/src\/login\.js b\/src\/login\.js$/m);
+    assert.match(diff.patch, /^diff --git a\/top\.txt b\/top\.txt$/m);
+  });
+});
+
+test('a setting in an included file cannot turn off the worktree settings, and a Git LFS extension counts as a filter', async t => {
+  const f = fixture(t), filter = watched(f);
+  git(f.shop, 'config', 'extensions.worktreeConfig', 'true');
+  git(f.shop, 'config', '--worktree', 'filter.wt.clean', filter.program);
+  write(f.shop, '.git/off.inc', '[extensions]\n\tworktreeConfig = false\n');
+  git(f.shop, 'config', 'include.path', 'off.inc');
+  write(f.shop, '.git/info/attributes', 'src/** filter=wt\n');
+  later(path.join(f.shop, 'src/login.js'));
+  assert.equal((await inspectLocalWork('you/shop', { cwd: f.shop })).unread, 'own_filter');
+  assert.equal(filter.ran(), false);
+  const lfs = fixture(t);
+  git(lfs.shop, 'config', 'lfs.extension.own.clean', 'own-program %f');
+  assert.equal((await inspectLocalWork('you/shop', { cwd: lfs.shop })).unread, 'own_filter');
+});
+
 test('a remote that has no address is skipped', async t => {
   const f = fixture(t), config = path.join(f.root, 'user.gitconfig');
   fs.writeFileSync(config, '[remote "upstream"]\n\tprune = true\n');
