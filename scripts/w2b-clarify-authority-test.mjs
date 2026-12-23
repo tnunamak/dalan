@@ -3,7 +3,10 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
-import {Store} from '../src/store.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {Store,loadRedeliveryLimits} from '../src/store.mjs';
 import {assertModelAnswer} from '../src/w2-clarify-authority.mjs';
 
 const owner='synthetic-owner';
@@ -94,6 +97,26 @@ test('W2b-19: an exhausted model budget is refused, and the cap stops a third cl
   assert.throws(()=>assertModelAnswer(store.db,{requestId:'req_c_d3',question:{question_id:'q3',epoch:1},rootId:root,digest:sha('three'),authority:exact}),
     {code:'model_answer_budget_exhausted'});
   assert.equal(rows(store).length,2);
+});
+
+test('the owner can change how many clarifications one chain of jobs may use',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'question-limit-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const read=value=>{const file=path.join(dir,'limits.json');fs.writeFileSync(file,JSON.stringify(value),{mode:0o600});return loadRedeliveryLimits(file);};
+  assert.equal(Object.hasOwn(read({}),'questionLimit'),false,'nothing changes for an owner who sets nothing');
+  for(const bad of [0,-1,1.5,'3',1001,true,{}]) assert.throws(()=>read({question_limit:bad}),/invalid question_limit/,JSON.stringify(bad));
+  const store=fresh(t);
+  store.limits={...store.limits,questionLimit:read({question_limit:3}).questionLimit};
+  open(store);
+  let claim=asked(store,'req_lim_1','q1');
+  modelAnswer(store,'req_lim_1','q1','one');
+  for(const n of [2,3]) {
+    claim=chainTo(store,`req_lim_${n}`,`req_lim_${n-1}`,claim,`q${n-1}`);
+    store.askQuestion(`req_lim_${n}`,claim,`q${n}`,'One more?');
+    modelAnswer(store,`req_lim_${n}`,`q${n}`,`answer ${n}`);
+  }
+  assert.deepEqual(store.questionLimit('req_lim_3'),{limit:3,used:3,remaining:0});
+  claim=chainTo(store,'req_lim_4','req_lim_3',claim,'q3');
+  assert.throws(()=>store.askQuestion('req_lim_4',claim,'q4','A fourth?'),error=>error.code==='question_limit_reached'&&/used its 3 clarifications \(limit 3, used 3, remaining 0\)/.test(error.message)&&error.question_limit.limit===3);
 });
 
 test('W2b-58: the cap counts distinct clarifications per rooted chain; terminal delivery is not gated',t=>{

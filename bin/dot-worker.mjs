@@ -50,6 +50,7 @@ import { applyLocalAttachmentResult } from '../src/local-attachment-result-apply
 import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
 import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend } from '../src/execution.mjs';
+import { sandboxRefusal } from '../src/host-sandbox-probe.mjs';
 import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
@@ -2134,7 +2135,12 @@ async function main() {
       // Observe local host configuration and a bounded, authenticated service snapshot.
       // The host executor's sandbox backends are Linux-only, so on macOS doctor names none of them instead of listing backends that can never run.
       const macHost=process.platform==='darwin',macReason='unavailable on macOS: host checks are not available; jobs can still be delegated with --execution none (no host checks)';
-      const readiness=macHost?{ready:false,reason:macReason}:hostReadiness(), backend=macHost?null:hostBackend(), pasta=macHost?null:['/usr/bin/pasta','/usr/local/bin/pasta'].find(f=>fs.existsSync(f))??null;
+      // The same start a check makes; a test that models a host without an executor gets that answer from hostReadiness.
+      const sandbox=process.platform==='linux'&&!readEnv('DALAN_TEST_HIDE_BWRAP')?sandboxRefusal():null;
+      const {folderWarning}=await import('../src/checks-enable.mjs');
+      const {workspaceRoot}=await import('../src/paths.mjs');
+      const folders=macHost?null:folderWarning(path.join(workspaceRoot(home),'materialized-candidates'));
+      let readiness=macHost?{ready:false,reason:macReason}:sandbox?{ready:false,reason:sandbox}:hostReadiness(), backend=macHost?null:hostBackend(), pasta=macHost?null:['/usr/bin/pasta','/usr/local/bin/pasta'].find(f=>fs.existsSync(f))??null;
       // Doctor diagnoses a broken setup, so it runs with no bridge home selected and reports that as one finding. A home
       // directory with bridge files is a bridge home (an older single-worker host), so that counts as selected.
       const trialHome=path.join(home,'.local/share/dalan-trial');
@@ -2208,6 +2214,9 @@ async function main() {
       const serviceSchema=Number.isSafeInteger(snapshot?.serving_schema)?snapshot.serving_schema:null;
       let supportedSchema=null;
       try { supportedSchema=(await import('../src/store.mjs')).SUPPORTED_SCHEMA_VERSION; } catch { /* Not observed. */ }
+      // Whether host checks are on is a setting of the running service, not of this shell: take its answer when it gave one.
+      const served=snapshot?.host_checks;
+      if(!macHost&&!sandbox&&typeof served?.ready==='boolean') { readiness={ready:served.ready,reason:served.ready?null:String(served.reason)}; backend=hostBackend(readiness); }
       const installObservation=homeSelected?readServiceReadiness(home):null;
       const diskFloor=workspaceDiskFloor();
       const {layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
@@ -2215,22 +2224,22 @@ async function main() {
         serviceInstall:installObservation?.reason??null,artifactPin:installObservation?.artifact_pin??null,homeStorage,homeStorageReason,serviceSchema,supportedSchema,cli,homeArg:shellQuote(home),
         hostRemedy:macHost?macReason:`to turn host checks on, see ${docsUrl('docs/operations.md','execution-capability-and-check-evidence')}`});
       const t3Warnings=readEnv('DALAN_ENABLE_T3_TOOLS')==='1'?[]:[...doctorWorkers.workers].filter(([,worker])=>worker.capabilities.has('t3')).map(([worker])=>`worker "${worker}" has the t3 capability, but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1 (legacy: DOT_BRIDGE_ENABLE_T3_TOOLS=1) to retain them`);
-      result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,setup_readiness:setupReadiness,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings,stop_fence:T3_STOP_FENCE_LINE},
-        note:macHost?null:`Historical backend values come from ${backend.measured_by.script} (which measured v1). Live capabilities are unknown while the executor is disabled; execution probes report SKIP.`};
-      if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),...formatDoctorLayers({layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}),T3_STOP_FENCE_LINE,macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
-        ...(macHost?[]:[readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
+      result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,setup_readiness:setupReadiness,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,sandbox,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings,stop_fence:T3_STOP_FENCE_LINE},
+        ...(folders?{warning:folders}:{}),note:macHost?null:`Historical backend values come from ${backend.measured_by.script} (which measured v1). Live capabilities are unknown while the executor is disabled; execution probes report SKIP.`};
+      if(!json) { result=[homeLine,...(folders?[`WARNING: ${folders}`]:[]),...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),...formatDoctorLayers({layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}),T3_STOP_FENCE_LINE,macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
+        ...(macHost?[]:[sandbox?`Host checks cannot run here: ${sandbox}`:readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
       break;
     }
     case 'checks': {
       const sub=args[0];
-      const {planEnable,describePlan,applyEnable,applyDisable,hostChecksStep,listChecks,defaultFiles,NEEDS_LINUX}=await import('../src/checks-enable.mjs');
+      const {planEnable,describePlan,applyEnable,applyDisable,hostChecksStep,folderWarning,listChecks,defaultFiles,NEEDS_LINUX}=await import('../src/checks-enable.mjs');
       const files=defaultFiles(), platform=process.platform;
       const parseJson=(flag,text)=>{ try { return JSON.parse(text); } catch { throw new Error(`checks: ${flag} must be valid JSON`); } };
       const need=flag=>{ const v=option(flag); if(args.includes(flag)&&(v==null||v.startsWith('--'))) throw new Error(`checks: ${flag} requires a value`); return v; };
       if(sub==='list') {
         refuseUnknownOptions('checks list',{flags:['list','--json']});
         const rows=listChecks(files);
-        result=json?{checks:rows}:rows.length?rows.map(r=>`${r.repo}  ${r.check_id}  ${r.enabled?'allowed':'not allowed'}${r.command?`  ${r.command}`:''}${r.setup?`  [setup: ${r.setup}]`:''}`).join('\n'):'no owner checks configured';
+        result=json?{checks:rows}:rows.length?rows.map(r=>`${r.repo}  ${r.check_id}  ${r.enabled?'allowed':'not allowed'}${r.command?`  ${r.command}`:''}${r.setup?`  [setup: ${r.setup}]`:''}${r.enabled&&r.runs_by_default===false?`\n  not run by itself: enabled by an earlier version. To have jobs run it, run dalan checks enable ${r.repo} again (with the same options)`:''}`).join('\n'):'no owner checks configured';
         plainOutput=!json; break;
       }
       if(sub==='disable') {
@@ -2265,8 +2274,9 @@ async function main() {
       }
       const written=applyEnable(plan,files);
       const step=hostChecksStep({platform,home,restart:args.includes('--yes')});
-      result=json?{written:true,repo,check_id:plan.check_id,...written,host_checks:step}
-        :[written.already_enabled?`already enabled: ${repo} ${plan.check_id} (nothing changed)`:`enabled ${repo} ${plan.check_id}${[written.checks.backup,written.allowlist.backup].filter(Boolean).map(b=>`\n  backup: ${b}`).join('')}`,
+      const warning=folderWarning();
+      result=json?{written:true,repo,check_id:plan.check_id,...written,host_checks:step,...(warning?{warning}:{})}
+        :[...(warning?[`WARNING: ${warning}`]:[]),written.already_enabled?`already enabled: ${repo} ${plan.check_id} (nothing changed)`:`enabled ${repo} ${plan.check_id}${[written.checks.backup,written.allowlist.backup].filter(Boolean).map(b=>`\n  backup: ${b}`).join('')}`,
           `host checks: ${step.message}`,...(step.restart?[`restart the service to apply: ${step.restart}`]:[]),...(step.restarted?['service restarted']:[]),...(step.state==='on'||step.state==='enabled'?[]:[`jobs on this repository return untested patches until host checks are on`])].join('\n');
       plainOutput=!json; break;
     }

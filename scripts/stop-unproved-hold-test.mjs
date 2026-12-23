@@ -12,7 +12,8 @@ import { mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
-import { LEGACY_PROFILE } from '../src/workers.mjs';
+import { readFileSync } from 'node:fs';
+import { LEGACY_PROFILE, writeGenericProfile } from '../src/workers.mjs';
 import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
 
 import { scratchDir } from '../src/test-support/scratch.mjs';
@@ -427,4 +428,37 @@ test('a held return earns one silence interval, and bare repeats do not extend i
   clock.now+=2*MIN; // T+61min: the interval is over; the T+30 bare repeat did not extend it to T+90
   assert.equal(s.silenceExpired(row()),true,'one interval only, then silence expires again');
   assert.deepEqual(s.sweepStaleLeases().held,['bounded'],'and the sweep holds it again');
+});
+
+// Seen on a new install: one cancel of a running job, and the only worker could take nothing else, for good.
+function cancelledRun(declared) {
+  const {s,clock}=fixture({declared}); s.capacity=1; s.limits.laneCapacity=1;
+  const take=id=>s.claim(id,'dot','local-principal',1,null,'dot','acq-'+id);
+  submit(s,'dropped'); take('dropped');
+  const cancelled=s.cancel('dropped','not needed'); submit(s,'next');
+  return {s,clock,take,cancelled};
+}
+
+test('a worker entry written at install gives its only place back at the cancel itself', ()=>{
+  const file=join(home,'installed','workers.json'); writeGenericProfile(file,'dot');
+  const f=cancelledRun(JSON.parse(readFileSync(file,'utf8')).workers.dot.unmediated_effects);
+  assert.ok(f.take('next').claim_id);
+});
+
+test('a worker that declares nothing gets the place of a cancelled job back when that run is out of time', ()=>{
+  const f=cancelledRun('undeclared');
+  assert.match(f.cancelled.stop_report,/The lane remains charged until that claim's lease is over\./);
+  f.clock.now+=MIN; f.s.sweepStaleLeases();
+  assert.throws(()=>f.take('next'),error=>error.code==='capacity_full','the cancelled run may still be working');
+  f.clock.now+=HOUR; f.s.sweepStaleLeases();
+  assert.ok(f.take('next').claim_id);
+  const row=hold(f.s,'dropped');
+  assert.deepEqual([row.resolution,row.residual],['epoch_fenced_no_outside_effect','worker_unmediated_effects_possible'],'the record says the run may have acted outside Dalan');
+});
+
+test('a cancelled job keeps its place when its run could still act through Dalan', ()=>{
+  const {s,clock}=fixture({declared:'undeclared',outside:true});
+  submit(s,'dropped'); claim(s,'dropped'); s.cancel('dropped','not needed');
+  clock.now+=3*HOUR; s.sweepStaleLeases();
+  assert.equal(hold(s,'dropped').resolved_at,null); assert.equal(lane(s),1);
 });

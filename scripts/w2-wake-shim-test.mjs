@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {wakeShimPreflight} from '../src/w2-wake-shim-preflight.mjs';
+import {wakeIsOn,wakeShimPreflight} from '../src/w2-wake-shim-preflight.mjs';
+import {MASTER_ROUTE} from '../src/w2-wake-service.mjs';
+import {defaultPath} from '../src/paths.mjs';
+import {DatabaseSync} from 'node:sqlite';
 import {ALLOWLIST_PATH,readAllowlist,verifiedLogic} from '../src/w2-wake-runner-shim.mjs';
 
 const SHIM=fileURLToPath(new URL('../src/w2-wake-runner-shim.mjs',import.meta.url));
@@ -22,7 +25,7 @@ function fixture(t) {
   const allowlistPath=path.join(installedDir,'allowlist.json');
   const prints=[],pages=[];
   const args={home,releaseShim:SHIM,releaseLogic:logic,installedShim,allowlistPath,
-    print:line=>prints.push(line),page:note=>pages.push(note)};
+    print:line=>prints.push(line),page:note=>pages.push(note),isOn:()=>true};
   const writeAllowlist=(target=logic,hashes=[sha256(fs.readFileSync(logic))])=>
     fs.writeFileSync(allowlistPath,JSON.stringify({interface:1,logic:target,sha256:hashes}),{mode:0o644});
   const lstat=fs.lstatSync;
@@ -92,6 +95,24 @@ test('matching shim still stages an allowlist for missing, moved, or changed log
   assert.notDeepEqual(JSON.parse(fs.readFileSync(fresh.staged_allowlist)),JSON.parse(fs.readFileSync(missing.staged_allowlist)));
   f.writeAllowlist();
   assert.equal(wakeShimPreflight(f.args).status,'match');
+});
+
+test('an update asks for no administrator command while waking a session is off',t=>{
+  const f=fixture(t);
+  fs.writeFileSync(f.installedShim,'// old shim\n');
+  const {isOn,...args}=f.args;
+  const file=defaultPath(f.args.home,'.local/share/dot-bridge/bridge.db');
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  const db=new DatabaseSync(file);
+  db.exec("CREATE TABLE w2_bindings(kind TEXT,route TEXT,enabled INTEGER)");
+  db.prepare("INSERT INTO w2_bindings VALUES('continue',?,0),('continue','t3:thread',1)").run(MASTER_ROUTE);
+  assert.deepEqual(wakeShimPreflight(args),{status:'wake_off'});
+  assert.deepEqual([f.prints,f.pages],[[],[]]);
+  assert.deepEqual(fs.readdirSync(f.args.home).filter(name=>name.startsWith('wake-')),[]);
+  db.prepare('UPDATE w2_bindings SET enabled=1').run(); db.close();
+  assert.equal(wakeShimPreflight(args).status,'differs');
+  fs.rmSync(file); // a switch that cannot be read never hides the step
+  assert.equal(wakeIsOn(f.args.home),true);
 });
 
 test('an unavailable page cannot hide the owner install step',t=>{

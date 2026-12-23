@@ -372,6 +372,23 @@ test('a named wake carries the free-lane count the bridge sees for the worker',t
   }
 });
 
+test('a worker that opens a job hears which of its other jobs nobody has touched for five minutes',t=>{
+  const f=slotFixture(t);
+  const quiet=(id,who=subject,worker='dot',conn=connection)=>f.store.quietHeldJobs(who,worker,conn,id);
+  for(const id of ['job_forgotten','job_busy','job_new','job_theirs'])f.submit(id);
+  f.claim('job_forgotten',3_600_000);const busy=f.claim('job_busy',3_600_000);
+  f.advance(4*60_000);
+  assert.deepEqual(quiet('job_new'),[],'four quiet minutes are not enough');
+  f.store.progress('job_busy',busy.claim_id,'Half of the files are read.',subject,false,'dot',null,null,connection);
+  f.advance(2*60_000);
+  f.claim('job_new',3_600_000);
+  assert.deepEqual(quiet('job_new'),['job_forgotten']);
+  assert.deepEqual(quiet('job_forgotten'),[],'the job it opens is not named to itself');
+  assert.deepEqual(quiet('job_new','other-subject'),[],'nobody else hears of it');
+  assert.deepEqual(quiet('job_new',subject,'muse'),[]);
+  assert.deepEqual(quiet('job_new',subject,'dot','another-connection'),[]);
+});
+
 test('get says whether the caller\'s own live claim holds the job, and says slot free only when no lane is charged',t=>{
   const f=slotFixture(t);
   const facts=(id,worker='dot',who=subject)=>f.store.workerSlotFacts(f.store.get(id),worker,who);

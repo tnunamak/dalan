@@ -122,7 +122,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
-  // The unseen counts and the two counts further down are kept up to a minute (Store.cachedStatusRead), so each line says when it
+  // The unseen counts and the two counts further down are kept a minute, or longer when counting is slow (Store.cachedStatusRead), so each line says when it
   // was counted.
   const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
@@ -217,7 +217,9 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
-  lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}`, `Do now: ${todo}`);
+  // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
+  const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
+  lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
   if (trial && (!envHome || path.resolve(envHome) !== path.resolve(home))) lines.push(`In this shell, select this bridge home: export DALAN_HOME=${shellQuote(home)}`);
   return [...lines, '', `More: ${cli} status --all`].join('\n');
 }

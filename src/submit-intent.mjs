@@ -35,8 +35,8 @@ export async function submitIntent({ dir, session, content, freshId, isDone }) {
       if (!ID.test(earlier)) throw new Error('not a saved ID');
       // A note in use stays: without the first one, the next send would start over and make a second job.
       const done = `${file}-done`, now = new Date();
-      fs.utimesSync(file, now, now);
-      if (fs.existsSync(done)) fs.utimesSync(done, now, now);
+      touch(file, now);
+      if (fs.existsSync(done)) touch(done, now);
       else if (await isDone(earlier)) fs.writeFileSync(done, '', { mode: 0o600 }); // done stays done, so it is asked once
       else return { id: earlier, repeated: true };
       after = earlier;
@@ -44,6 +44,9 @@ export async function submitIntent({ dir, session, content, freshId, isDone }) {
   } catch { return fresh; } // The note could not be kept or read. Sending the job matters more than recognising a repeat.
   finally { if (draft) fs.rmSync(draft, { force: true }); }
 }
+
+// The ID is already read, so a note that cannot be touched never hides it.
+const touch = (file, now) => { try { fs.utimesSync(file, now, now); } catch { /* another send removed it, or it is not ours to change */ } };
 
 function forgetOld(dir) {
   for (const name of fs.readdirSync(dir)) {

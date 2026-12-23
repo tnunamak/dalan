@@ -7,6 +7,7 @@ import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason
 import { W2_LIMITS } from './w2-effects.mjs';
 import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
 import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
+import {wakeShimPreflight} from './w2-wake-shim-preflight.mjs';
 
 /** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The owner's switch is
  *  read only from it (v3:463: one Store owns current authorization), so status cannot disagree with the bridge. The caps are the
@@ -78,7 +79,10 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
       const result=await ask('on','POST',{clarify:parsed.has('--clarify')});
       if(!result?.ok) throw unavailable(result?.reason??'bridge_refused',result?.fix,result?.detail);
     } else await ask('off');
-    return {...wakeStatus(await ask('status','GET')),harness,changed:action,
+    const status=wakeStatus(await ask('status','GET'));
+    // An update says nothing about the separate account's program while waking is off, so turning it on names a stale one.
+    if(action==='on'&&status.installation?.isolation==='isolated-account') wakeShimPreflight({home:env.HOME,isOn:()=>true});
+    return {...status,harness,changed:action,
       note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
   }
   if(action==='status'&&onlyJson&&parsed.positionals.length===1) return wakeStatus(await ask('status','GET'));

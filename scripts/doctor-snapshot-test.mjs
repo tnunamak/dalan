@@ -247,7 +247,7 @@ test('server: /doctor/snapshot needs the operator key, returns only allowlisted 
   const ok=await admin('/doctor/snapshot','doctor-srv-operator');
   assert.equal(ok.status,200,ok.text);
   const body=JSON.parse(ok.text);
-  assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','clock','expired_grants','owner_attention','port_bound','resource_origin','schema_version','serving_release','serving_schema','setup_readiness','update_restore_marker','update_restore_marker_mode_ok','workers']);
+  assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','clock','expired_grants','host_checks','owner_attention','port_bound','resource_origin','schema_version','serving_release','serving_schema','setup_readiness','update_restore_marker','update_restore_marker_mode_ok','workers']);
   assert.deepEqual(Object.keys(body.clock).sort(),['reason','status']);
   assert.ok(['verified','draining','unverified'].includes(body.clock.status),'M-070: the snapshot carries the bridge clock state');
   assert.deepEqual(body.expired_grants,[],'M-070: no connection, so no expired grant');

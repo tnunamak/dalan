@@ -5,9 +5,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {fileURLToPath} from 'node:url';
+import {DatabaseSync} from 'node:sqlite';
+import {defaultPath} from './paths.mjs';
+import {MASTER_ROUTE} from './w2-wake-service.mjs';
 import {ALLOWLIST_PATH,INSTALLED_SHIM,SHIM_INTERFACE,parseAllowlist} from './w2-wake-runner-shim.mjs';
 
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
+const beside=name=>fileURLToPath(new URL(name,import.meta.url)); // this release's own file
 const readOrNull=file=>{ try { return fs.readFileSync(file); } catch { return null; } };
 const shellQuote=value=>`'${String(value).replaceAll("'","'\\''")}'`;
 
@@ -25,13 +30,24 @@ function installedAllowlistMatches(file, wanted) {
   } catch { return false; }
 }
 
+/** Whether a finished job may start a session here (`dalan wake on`). Only a readable "off" counts as off. */
+export function wakeIsOn(home) {
+  try {
+    const db=new DatabaseSync(defaultPath(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
+    try { return Boolean(db.prepare("SELECT 1 FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(MASTER_ROUTE)); }
+    finally { db.close(); }
+  } catch { return true; }
+}
+
 /** Stage a stale shim and/or allowlist, but never install either privileged file. */
-export function wakeShimPreflight({home,releaseShim,releaseLogic,installedShim=INSTALLED_SHIM,
-  allowlistPath=ALLOWLIST_PATH,print=line=>console.error(line),page=null}={}) {
+export function wakeShimPreflight({home,releaseShim=beside('./w2-wake-runner-shim.mjs'),releaseLogic=beside('./w2-wake-runner.mjs'),installedShim=INSTALLED_SHIM,
+  allowlistPath=ALLOWLIST_PATH,print=line=>console.error(line),page=null,isOn=wakeIsOn}={}) {
   const release=readOrNull(releaseShim);
   if(!release) return {status:'no_release_shim'};
   const installed=readOrNull(installedShim);
   if(!installed&&!fs.existsSync(path.dirname(installedShim))) return {status:'not_installed'};
+  // Nothing uses the runner while waking is off; `dalan wake on` asks again and names the command then.
+  if(!isOn(home)) return {status:'wake_off'};
   const shimHash=sha256(release);
   const shimMatches=Boolean(installed&&sha256(installed)===shimHash);
   const wanted=allowlistFor(releaseLogic);

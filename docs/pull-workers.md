@@ -49,7 +49,9 @@ A revoked worker connection cannot prepare further slots or receive a batch repl
 
 Bridge-selected batches and automatic handoffs do not mark an earlier job as skipped by the worker. An explicit claim for a later job can still count as a pass-over under legacy queue rules.
 
-When that ceiling is on, free lanes and claimable lanes can differ: the worker may have room for running jobs but have no allowance to take another job before starting one it already holds. The batch offer reports `unstarted_claim_limit` when that is the blocker. A queue read or progress note alone does not open startup room. An existing grant and its exact replay are still usable.
+When that ceiling is on, free lanes and claimable lanes can differ: the worker may have room for running jobs but have no allowance to take another job before starting one it already holds. The batch offer reports `unstarted_claim_limit` when that is the blocker. A job counts as started once its worker reports real progress on it, asks a question, saves a checkpoint or works in its workspace. Reading the queue, an empty note or the automatic note of a dispatcher does not count. An existing grant and its exact replay are still usable.
+
+When a worker opens a job with `get` and holds other jobs over the same connection that nobody touched for 5 minutes, the reply names them in `also_held`, and `guidance` says to go on with them or release them. A job with a running check or a stated end time is not named.
 
 Operators can set a per-worker ceiling in `limits.json` with `worker_max_claims`, for example `{"worker_max_claims":{"hosted_worker":3}}`. This is a hard live-grant limit across principals for that worker, not an additional slot budget. An offer may be lower because the worker declares fewer slots, other limits apply, or work is not ready. Unconfigured workers keep their existing capacity.
 

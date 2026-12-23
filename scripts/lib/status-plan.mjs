@@ -50,8 +50,8 @@ const exact = normalize;
 // The owner unseen counts (src/owner-unseen.mjs), read through their own status cache key. A build without those exports
 // (before 0.9.83) has no entries here, so its uncached unseen reads fail as unexpected history reads.
 const UNSEEN = unseen.UNSEEN_SQL ? [
-  { table: 'reports', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.blocked_results),
-    reason: 'blocked results nobody took in (owner unseen counts): scans reports for outcome blocked, about 17% of finished jobs; an index on reports.outcome would need a schema change; bounded by the 60 s status cache' },
+  { table: 'reports', cache: `${unseen.OWNER_UNSEEN_CACHE_KEY}_slow`, sql: exact(unseen.UNSEEN_SQL.blocked_results),
+    reason: 'blocked results nobody took in (owner unseen counts): scans reports for outcome blocked, about 17% of finished jobs; an index on reports.outcome would need a schema change; kept 1 to 15 minutes, 500 times as long as it took' },
   { table: 'assignments', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.blocked_notes),
     reason: 'blocked notes on open jobs (owner unseen counts): finds the open jobs by walking the narrow covering index assignments_worker_status (about 6 ms live), then reads progress per open job; bounded by the 60 s status cache' },
   { table: 'notifications', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.held),

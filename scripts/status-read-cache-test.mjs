@@ -6,10 +6,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
+import { attentionStatus } from '../src/owner-attention.mjs';
 
 const MIN=60000, dir=mkdtempSync(join(tmpdir(),'dalan-status-read-cache-'));
 let now=Date.parse('2026-12-01T00:00:00.000Z');
-const s=new Store(join(dir,'cache.db'),{now:()=>now,random:()=>0.5,capacity:2,limits:{intervalMs:10*60000,maxCount:3,silenceMs:20*60000,leaseMs:3600000,laneCapacity:2}});
+let elapsed=0; // what the Store measures as the time a count took
+const s=new Store(join(dir,'cache.db'),{now:()=>now,elapsedMs:()=>elapsed,random:()=>0.5,capacity:2,limits:{intervalMs:10*60000,maxCount:3,silenceMs:20*60000,leaseMs:3600000,laneCapacity:2}});
 const pass=message=>console.log(`PASS ${message}`);
 const runs={use:0,unread:0};
 const prepare=s.db.prepare.bind(s.db);
@@ -59,4 +61,35 @@ try {
   assert.equal(s.status().use_states.computed_at,new Date(now).toISOString(),'a clock that stepped back reads afresh');
   assert.equal(runs.use,3);
   pass('a clock that steps back does not serve a count from the future');
+
+  // A slow count is kept in proportion to what it took; a very slow one for 15 minutes and no longer.
+  const slow=took=>at=>{elapsed+=took;return at;};
+  for(const [took,keep] of [[100,MIN],[1200,10*MIN],[60000,15*MIN]]) {
+    const key=`slow_${took}`,made=s.cachedStatusRead(key,slow(took)).computed_at;
+    now+=keep-1;
+    assert.equal(s.cachedStatusRead(key,slow(took)).computed_at,made,`a count of ${took} ms is kept until ${keep} ms`);
+    now+=1;
+    assert.equal(s.cachedStatusRead(key,slow(took)).computed_at,new Date(now).toISOString(),`and made again at ${keep} ms`);
+  }
+  pass('a slow count is kept longer, at most 15 minutes');
+
+  // Counting blocked results is slow with a long history. A question that a worker asks meanwhile must show at once, and what else a
+  // person decides within the window of a minute.
+  const slowRead=(key,compute,options)=>s.cachedStatusRead(key,at=>{ elapsed+=1200; return compute(at); },options);
+  const unseen=()=>attentionStatus(s.db,null,true,null,slowRead).unseen, counted=new Date(now).toISOString();
+  assert.equal(unseen().counts.open_questions,0);
+  const asked='req_cache_question';
+  s.submit({schema_version:1,request_id:asked,brief:'ask',inputs:[],expected_output:'one result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  const grant=s.claim(asked,'dot','subject_a',6); s.askQuestion(asked,grant.claim_id,'Q1','Which one?','subject_a');
+  assert.equal(unseen().counts.open_questions,1,'an open question shows on the next status');
+  assert.equal(unseen().total,1);
+  // A blocked note is no old result either: it shows within the window of a minute, also when its count is slow.
+  s.db.prepare('INSERT INTO progress(request_id,worker,note,created_at) VALUES(?,?,?,?)').run(asked,'dot','BLOCKED: no access',new Date(now).toISOString());
+  now+=MIN;
+  assert.equal(unseen().counts.blocked_notes,1,'a blocked note shows after a minute at the latest');
+  now+=4*MIN;
+  assert.equal(unseen().computed_at,counted,'the time shown is that of the oldest part');
+  now+=5*MIN;
+  assert.equal(unseen().computed_at,new Date(now).toISOString());
+  pass('a slow count of old results never hides an open question');
 } finally { s.db.close(); rmSync(dir,{recursive:true,force:true}); }

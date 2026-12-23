@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.109",
+  "version": "0.9.110",
   "description": "An MCP job bridge for bounded agent work, durable progress, results, and owner review.",
   "repository": {
     "type": "git",

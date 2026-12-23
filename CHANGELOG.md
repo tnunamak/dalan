@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.110
+
+A change that comes back is now tested on your Linux computer once you allowed the repository's tests, and Dalan says why when that cannot work. A worker's change no longer loses its last lines without a word.
+
+### Before you update
+
+- **From 0.9.100 or later.** The format of your data and the tool list for workers stay the same. Run `dalan service update --yes`. Agents that are already connected stay connected.
+- **From an older version.** Read the notes of 0.9.100 below first. They apply to this release too; use `@tnunamak/dalan@0.9.110` in the commands.
+
+### Changes
+
+- **Your tests run without being asked for.** After `dalan checks enable OWNER/REPO`, every job that may change the whole repository runs the tests on your computer, and the command says so before you answer yes. Before, a job had to ask for it, and most agents did not. A job that you limit to some folders is not tested by itself; its reply says so. Tests you enabled with an earlier version do not start by themselves: `dalan checks list` shows them, and the same command turns it on.
+- **Dalan tries the sandbox before it says that tests are on.** On a new Ubuntu the sandbox often cannot start. `dalan checks enable` and `dalan doctor` now start it once, and print the cause and the commands that repair it. `dalan checks enable` also names folders that other accounts can write to; they stopped every test of a finished change.
+- **`dalan doctor` no longer says that tests are off when they are on,** and `dalan service status` says when no service is installed.
+- **An agent's first job is no longer refused because it names no reader for the result.** The connection that `dalan setup --client` writes fills that in.
+- **A job that names no worker, with several workers set up, is still refused by `dalan submit` and `dalan_submit`.** The notes of 0.9.109 read as if Dalan always chose one. With one worker you can leave the name out; with several, name one for now.
+- **Your agent can read a returned change.** Its download tool refused the patch of a finished job, so agents reported a failed download and looked for another way. A refusal now also names `dalan apply`.
+- **The guide for OpenCode as a worker matches the version that installs today** and gives the worker a folder of its own, so that it does not mix up sending jobs with doing them.
+- **A change whose line count is wrong is refused, with the right numbers.** Workers write changes by hand and sometimes count the lines wrong. The rest of such a change was then cut off silently. Now the worker is told which header is wrong and what it must say. The same holds for lines that have no header at all.
+- **Cancelling a job no longer blocks your only worker.** On a new install, the worker can take the next job right after the cancel. On an older install it can once the cancelled run is out of time (an hour, if you changed nothing); before, the place could stay taken for good. To get it back at once there too, add `"unmediated_effects": true` to the worker in `workers.json` and restart Dalan. It means that this worker can act outside Dalan with its own accounts, as most agents can. (#1057)
+- **A worker that reports real progress may take its next job.** With `max_unstarted_claims` set, Dalan counted a job as not started until the worker opened its files, also when it already reported progress. A busy worker was refused while jobs waited. A worker that only takes jobs is still stopped.
+- **A worker is reminded of jobs it forgot.** When it opens a job, the reply names its other jobs that nobody touched for 5 minutes, so that it goes on with them or gives them back. You waited up to half an hour for such a job before.
+- **You decide how many questions a worker may ask.** A job and its follow-ups share two questions. `question_limit` in `limits.json` changes that.
+- **Fewer pauses on an installation with a long history.** Dalan counted all old results again every minute and answered nobody meanwhile, for more than a second with 49,000 jobs. A slow count is now kept longer: 500 times as long as it took, between 1 and 15 minutes.
+- **An update no longer asks for an administrator command that nothing uses.** The command serves one feature, a finished job that resumes your Claude Code session. Dalan now names it only while that is on, and when you turn it on.
+- **`dalan service workspace on` returns when Dalan answers again.** The next command could fail with "no bridge is running".
+- **`dalan jobs` says when no Dalan was set up yet,** and names the next command. It showed a database error.
+
 ## 0.9.109
 
 When the answer to a job gets lost and your agent sends it again, you get the first job back instead of a second one. Dalan also answers faster while many agents work.

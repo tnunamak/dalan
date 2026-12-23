@@ -1,5 +1,6 @@
 import { readAdmissionAccuracy } from './admission-accuracy.mjs';
 // Local operator reads. Keep SQL and storage names behind this versioned CLI interface.
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { canonicalMetaValue, canonicalKindSql } from './objectives.mjs';
@@ -182,7 +183,9 @@ export function readPage(file, command, options) {
 export function readMain(command, args, home) {
   try {
     const options = optionsFor(command, args);
-    const page = readPage(defaultPath(home, '.local/share/dot-bridge/bridge.db'), command, options);
+    const file = defaultPath(home, '.local/share/dot-bridge/bridge.db');
+    if (!fs.existsSync(file)) throw new Error(`there is no Dalan in ${home} yet, so it has no jobs to list. Set one up with: dalan service install --worker NAME. If yours is elsewhere, name its folder in DALAN_HOME`);
+    const page = readPage(file, command, options);
     process.stdout.write(JSON.stringify(page) + '\n');
   } catch (error) {
     process.stderr.write(JSON.stringify({ schema_version: READ_API_SCHEMA_VERSION, error: error.message, kind: 'local' }) + '\n');

@@ -7,6 +7,8 @@ import { serviceInstallPlanDigest, installPlanBindingMatches } from './service-p
 import { serviceHomeDirectoryDigest, matchesStoredServiceHome } from './service-home-binding.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { controlService } from './service-update-runtime.mjs';
+import { adminSocketPath } from './admin-socket.mjs';
+import { socketIsReady } from './service.mjs';
 import { setWorkspaceAllowed } from './workers.mjs';
 
 const fail = message => { throw new Error(message); };
@@ -51,6 +53,9 @@ export async function setWorkspace({ home, enabled }, seams = {}) {
     writeAtomic(receiptFile, `${JSON.stringify(next, null, 2)}\n`);
     await (seams.control ?? controlService)(next, 'daemon-reload', seams.controlOptions);
     await (seams.control ?? controlService)(next, 'restart', seams.controlOptions);
+    // As the install does: the next command must find a service that answers.
+    if (!await (seams.waitForSocket ?? socketIsReady)(adminSocketPath(defaultPath(home, '.local/share/dot-bridge')), seams.socketTimeoutMs ?? 30000))
+      fail(`repository tools are ${enabled ? 'on' : 'off'}, but Dalan did not answer after the restart. Look at: ${mac ? `tail ${path.join(home, 'logs', 'bridge.err.log')}` : `systemctl --user status ${receipt.unit}.service`}`);
     return { home, workspace: enabled, changed: true, workers_granted: workers.workers };
   } finally { release(); }
 }

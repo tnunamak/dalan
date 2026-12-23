@@ -123,9 +123,9 @@ import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, 
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
-import { admitImplementation, unfinishedLook } from './check-readiness.mjs';
+import { admitImplementation, unfinishedLook, untestedCheckNote } from './check-readiness.mjs';
 import { publicationBar, readMaterializeGrant } from './publication-permission.mjs';
-import { admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
+import { hostReadiness, admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
 import { admitWholeRoute } from './w4-route.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
@@ -441,7 +441,7 @@ const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>store.alertsStartHere(bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId)));
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
-  statusRead:(key,compute)=>store.cachedStatusRead(key,compute),
+  statusRead:(key,compute,options)=>store.cachedStatusRead(key,compute,options),
   available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
   paused:()=>store.paused(),
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
@@ -2721,6 +2721,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const recovery=store.workerRecovery(requestId,grant.claim_id,subject,worker,connectionId);
         const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND claim_id=? ORDER BY started_at DESC LIMIT 1").get(requestId,grant.claim_id);
         const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:grant.claim_id});
+        const quiet=strictJob?[]:store.quietHeldJobs(subject,worker,connectionId,requestId);
         return {...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
           ...visibleAdmission(row,grant),holds_your_slot:true,uses_your_lane:true,...(recovery?{recovery}:{}),
           ...(!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),
@@ -2728,7 +2729,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touched),
           checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
           ...pinnedSourceReply(row,principal,connectionId,a),
-          guidance:store.guidanceFor(worker,row.assignment,a.claim_id?grant.claim_id:null)+checkpointHint(strictJob)+questionHint(strictJob)+(pendingCheck?
+          ...(quiet.length?{also_held:quiet}:{}),
+          guidance:store.guidanceFor(worker,row.assignment,a.claim_id?grant.claim_id:null)+checkpointHint(strictJob)+questionHint(strictJob)+(quiet.length?
+            ` You also hold ${quiet.length===1?'a job':`${quiet.length} jobs`} with no sign of work for 5 minutes: ${quiet.slice(0,8).join(', ')}. If nobody works on ${quiet.length===1?'it, go on with it':'them, go on with them'} first or call release.`:'')+(pendingCheck?
             ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
       });
       if(projected.holds_your_slot===true)return projected;
@@ -3415,7 +3418,7 @@ const adminServer=http.createServer(async(req,res)=>{
         serving_schema:servingSchema,serving_release:packageVersion,
         setup_readiness:{...setup,first_worker_observations:firstMcp},
         owner_attention:{channel:alert.channel,state:alert.state,reason:alert.reason},
-        workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
+        host_checks:hostReadiness(),workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
         update_restore_marker:pendingRestore,update_restore_marker_mode_ok:markerModeOk,clock,expired_grants:expiredGrants});
     }
     dryRequested=url.pathname==='/submit-preview';
@@ -3809,9 +3812,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // Baseline admission has already validated the none route and sealed the
       // requested repository scope. A positive host observation may improve
       // only that ordinary job, never replace a required disclosure or approval.
-      let untestedBecause=null;
+      let untestedBecause=null,untestedNote=null;
       const chooseImplicitHost=()=>{
-        untestedBecause=null;
+        untestedBecause=null;untestedNote=null;
         if(!order||order.blocking||!['admissible','defer'].includes(order.verdict))return null;
         if(!mayObserveImplicitHost({requested:body.execution,admitted:admittedExecution,
           profileDefault:workers.defaultExecution,assignment:payload,isNew:isNew&&!store.hasAssignment(payload.request_id),
@@ -3829,10 +3832,10 @@ const adminServer=http.createServer(async(req,res)=>{
           const ready=checked?.host_check_observation?.checks?.some(check=>
             check.status==='prerequisites_observed'&&!check.check_id.startsWith('named/')&&
             !hostCheckAuthorization(repo,check.check_id).refusal);
-          if(!ready||!definitions.size){untestedBecause=unfinishedLook({observation:checked?.host_check_observation});return null;}
+          if(!ready||!definitions.size){untestedBecause=unfinishedLook({observation:checked?.host_check_observation});untestedNote=untestedCheckNote(payload);return null;}
           admitWholeRoute(payload,{execution:'host',requirements:store.verificationRequirements(payload,'host',{warn:false})});
           return {checked,definitions};
-        }catch(error){untestedBecause=unfinishedLook({error});return null;}
+        }catch(error){untestedBecause=unfinishedLook({error});untestedNote=untestedCheckNote(payload);return null;}
       };
       const baselineReadiness=order?.check_readiness??null;
       const baselineDefinitions=new Map(preparedCheckDefinitions);
@@ -3857,7 +3860,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
-      const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);};
+      const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
       if(dryRun)warnUntested();
       if(dryRun) {
         // This request is still identified and authorized as an exact retry by

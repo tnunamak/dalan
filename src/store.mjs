@@ -309,6 +309,7 @@ export function submitIntentDigest(identity,delivery,environmentId,review,priori
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
 export const ADAPTIVE_LANES_RETIRED='adaptive_lanes is retired: Dalan v3 adopts no per-worker inferred capacity as an authority (v3:41). Remove it from limits.json or set every worker to false; use worker_max_claims for a fixed cap.';
+const QUIET_HELD_MS=5*60_000;
 const defaultRedeliveryLimits={maxFencedClaimDropsPerJob:3,dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:DEFAULT_WORKER_SILENCE_MS,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerStartWindowMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const DEFAULT_MAX_FENCED_CLAIM_DROPS = defaultRedeliveryLimits.maxFencedClaimDropsPerJob;
 const RUN_DEADLINE_MARK=' (run deadline)';
@@ -465,6 +466,9 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   const maxUnstartedClaims=value.max_unstarted_claims??0;
   if(!Number.isSafeInteger(maxUnstartedClaims)||maxUnstartedClaims<0||maxUnstartedClaims>8)throw new Error('invalid max_unstarted_claims');
   // The same ceiling for one worker. It replaces max_unstarted_claims for that worker; 0 leaves the ceiling off.
+  const questionLimit=value.question_limit??CLARIFICATION_LIMIT;
+  if(!Number.isSafeInteger(questionLimit)||questionLimit<1||questionLimit>1000)
+    throw new Error('invalid question_limit: use a whole number from 1 to 1000');
   const workerMaxUnstartedClaims=value.worker_max_unstarted_claims??{};
   if(value.worker_max_unstarted_claims===null||typeof workerMaxUnstartedClaims!=='object'||Array.isArray(workerMaxUnstartedClaims)||
     Object.entries(workerMaxUnstartedClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<0||n>8))
@@ -576,7 +580,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   }
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {maxFencedClaimDropsPerJob,...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {maxFencedClaimDropsPerJob,...(value.question_limit===undefined?{}:{questionLimit}),...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,...(Object.keys(workerMaxUnstartedClaims).length?{workerMaxUnstartedClaims}:{}),...(Object.keys(workerLongestStatedMinutes).length?{workerLongestStatedMinutes}:{}),workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(sameJobAttemptsSetting?{sameJobAttempts:sameJobAttemptsSetting}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -738,7 +742,7 @@ export class Store {
     }
     this.capacity=options.capacity??6;
     // Status-only counts over every finished job: computed at most once per window, on this Store's clock (see cachedStatusRead).
-    this.statusCacheMs=options.statusCacheMs??60000; this.statusReads=new Map();
+    this.statusCacheMs=options.statusCacheMs??60000; this.statusReads=new Map(); this.elapsedMs=options.elapsedMs??(()=>performance.now());
     this.onRepeatedExpiry=null;
     this.callsInFlight=new Map();
     this.reserveIdleMinutesCache=new Map();
@@ -4228,6 +4232,18 @@ export class Store {
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`)
       .all(subject,worker,excludeId,excludeId).some(c=>this.claimUnworked(c)&&!this.deadlineExpired(c)&&!this.silenceExpired(c)&&!this.workerRunCapEnded(c));
   }
+  // Jobs this worker holds over the same connection that nobody has touched for QUIET_HELD_MS. A worker that lost sight of a job
+  // reads them when it opens another one. A job whose check still runs, or that waits for an answer, is not forgotten.
+  quietHeldJobs(subject,worker,connectionId,excludeId) {
+    const before=this.nowMs()-QUIET_HELD_MS;
+    return this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
+      WHERE c.subject=? AND c.worker=? AND c.connection_id IS ? AND c.request_id<>? AND c.state='active' AND a.status='claimed'
+      AND a.cancelled_at IS NULL ORDER BY c.claimed_at`).all(subject,worker,connectionId??null,excludeId)
+      .filter(c=>Math.max(...[c.claimed_at,c.last_claim_activity_at,c.last_progress_at,c.last_tool_at,c.last_successful_work_at].map(at=>Date.parse(at)||0))<before&&
+        !this.isProtocolJob(c.request_id)&&!(this.callsInFlight.get(c.claim_id)>0)&&!this.hasSupervisedCheck(c)&&!this.hasWorkingLentClaim(c)&&
+        !this.parkedClaim(c.request_id,c.claim_id)&&!(Date.parse(c.declared_expected_end_at)>this.nowMs())&&!this.leaseExpired(c))
+      .map(c=>c.request_id);
+  }
   ordinaryUnstartedClaimRoom(subject,worker,excludeId=null) {
     if(this.holdsUnworkedClaim(subject,worker,excludeId))return 0;
     const max=this.maxUnstartedClaims(worker);
@@ -4236,14 +4252,15 @@ export class Store {
       WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active'
       AND a.status='claimed' AND a.cancelled_at IS NULL AND c.last_successful_work_at IS NULL`)
       .all(subject,worker,excludeId,excludeId);
-    const used=held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.leaseExpired(c)).length;
+    // The same evidence as the start window: a worker that reports real progress, asks or saves a checkpoint has started.
+    const used=held.filter(c=>!this.isProtocolJob(c.request_id)&&!this.claimWorkEvidence(c)&&!this.leaseExpired(c)).length;
     return Math.max(0,max-used);
   }
-  // The two rules accept different proof of a start, so the refusal names the one that applies.
+  // Both rules accept the same proof of a start, so one sentence is true for both.
   unstartedClaimAdvice(subject,worker,excludeId=null) {
     return this.holdsUnworkedClaim(subject,worker,excludeId)
       ?'you hold a job with no work on it yet; post progress on it, finish it or release it before claiming another'
-      :'you hold as many unstarted jobs as you may; start one (a call in its workspace or a question to the owner), finish it or release it before claiming another (a progress note does not start a job)';
+      :'you hold as many jobs with no work on them yet as you may; post progress on one, finish it or release it before claiming another';
   }
   assertUnstartedClaimRoom(subject,worker,id) {
     if(this.maxUnstartedClaims(worker)===0&&this.startWindowMs(worker)===null)return;
@@ -4844,6 +4861,11 @@ export class Store {
   }
   // The worker record's declaration: true (it can act outside Dalan with its own credentials), false, or undefined.
   workerUnmediatedEffects(worker) { return this.workers.workers.get(worker)?.unmediatedEffects; }
+  // Whether cancelling a job held for this reason frees its lane later with nothing else done (sweepCancelledHolds).
+  static cancelFreesAtLeaseEnd(refusal) { return refusal==='worker_unmediated_effects_undeclared'; }
+  static cancelLaneWords(refusal) { return Store.cancelFreesAtLeaseEnd(refusal)
+    ?'Cancelling the job ends it, and this lane is free again when this claim\'s lease is over.'
+    :'Cancelling the job ends it but does not free this lane, because the run may still be working.'; }
   static UNMEDIATED_EFFECTS_TEXT={
     true:'this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub',
     false:'this worker declares it cannot act outside Dalan; a fenced run can change nothing',
@@ -5396,7 +5418,7 @@ export class Store {
         'Retiring this charge ends the job and frees only its lane; it does not prove the old run stopped. Inspect the held charge with dalan retire list (the retirement policy is off by default; see dalan retire policy show). Running dalan abandon again does not retire it (it is refused as generation_required); retire with dalan retire decide REVIEW_ID --generation N. Then submit a new job for any further work.'}}
     :hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
-      remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked, but only when the epoch was never exposed to those tools; an exposed epoch stays held after revocation, and that release is not stop proof). Retiring this charge ends the job and frees only its lane; it does not prove the old run stopped. Inspect the held charge with dalan retire list (the retirement policy is off by default; see dalan retire policy show). A plain dalan abandon does not retire it (it is refused as generation_required); retire with dalan retire decide REVIEW_ID --generation N. Then submit a new job for any further work. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
+      remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked, but only when the epoch was never exposed to those tools; an exposed epoch stays held after revocation, and that release is not stop proof). Retiring this charge ends the job and frees only its lane; it does not prove the old run stopped. Inspect the held charge with dalan retire list (the retirement policy is off by default; see dalan retire policy show). A plain dalan abandon does not retire it (it is refused as generation_required); retire with dalan retire decide REVIEW_ID --generation N. Then submit a new job for any further work. '+Store.cancelLaneWords(hold.fence_refused)}}:{};
   }
   // Authorization stays with the caller's existing owner/claim checks. Workspace
   // and finish need assignment state, not the activity/report projections.
@@ -5863,7 +5885,7 @@ export class Store {
   assertModelAnswerAllowed(id,questionId) {
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
     if(!question) return;
-    assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority});
+    assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority,limit:this.clarificationLimit()});
   }
   recordModelAnswerEffect(id,question) {
     if(!this.modelAnswer||(question.purpose??'clarification')!=='clarification') return;
@@ -6053,10 +6075,13 @@ export class Store {
       WHERE q.purpose='clarification' ORDER BY q.request_id,q.question_id`).all(roots[0].id);
     return {root:roots[0].id,ids:pairs.map(pair=>pair.question_id),pairs};
   }
+  /** limits.json question_limit, or two: how many clarifications one chain of jobs may ask, and how many of them a model may answer. */
+  clarificationLimit() { return this.limits?.questionLimit??CLARIFICATION_LIMIT; }
   /** The one count the refusal and every advertised figure use: {limit,used,remaining} for this job's rooted chain. */
   questionLimit(id) {
     const {pairs}=this.clarificationChain(id);
-    return {limit:CLARIFICATION_LIMIT,used:pairs.length,remaining:Math.max(0,CLARIFICATION_LIMIT-pairs.length)};
+    const limit=this.clarificationLimit();
+    return {limit,used:pairs.length,remaining:Math.max(0,limit-pairs.length)};
   }
   /** True when a question asked by this worker on this job parks it (v3 W2.3). Pull-queue work, protocol jobs and in-claim relay workers keep the question in their claim. */
   questionParksJob(id,worker) { return !this.isProtocolJob(id)&&!this.pullQueue.row(id)&&!this.inClaimQuestionWorkers.has(worker); }
@@ -6075,9 +6100,10 @@ export class Store {
     // the chain, or with new text, is a fresh clarification and counts against the cap.
     const replay=pairs.some(pair=>pair.request_id===id&&pair.question_id===questionId)&&
       (text===null||this.db.prepare('SELECT text FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId)?.text===text);
-    if(!replay&&pairs.length>=CLARIFICATION_LIMIT)
-      throw Object.assign(questionError('question_limit_reached',`this job chain has already used its two clarifications (limit ${CLARIFICATION_LIMIT}, used ${pairs.length}, remaining 0)`),
-        {question_limit:{limit:CLARIFICATION_LIMIT,used:pairs.length,remaining:0}});
+    const limit=this.clarificationLimit();
+    if(!replay&&pairs.length>=limit)
+      throw Object.assign(questionError('question_limit_reached',`this job chain has already used its ${limit===2?'two':limit} clarification${limit===1?'':'s'} (limit ${limit}, used ${pairs.length}, remaining 0)`),
+        {question_limit:{limit,used:pairs.length,remaining:0}});
   }
   /** The advertised figure for an ordinary job; a protocol job has no clarification cap. */
   advertisedQuestionLimit(id) { return this.isProtocolJob(id)?null:this.questionLimit(id); }
@@ -7892,7 +7918,7 @@ export class Store {
     if(unproved) {
       this.retirementDecisionInTransaction(hold??old,`${actor}: ${reason}`);
       throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
-        message:`Request ${id}: its run (epoch ${old.epoch}) went quiet without proof that it stopped, and abandoning it does not retire it, so the job stays with that run. It is freed when the run comes back or releases it, or when stop proof is recorded. Cancelling the job ends it but does not free this lane, because the run may still be working.`,
+        message:`Request ${id}: its run (epoch ${old.epoch}) went quiet without proof that it stopped, and abandoning it does not retire it, so the job stays with that run. It is freed when the run comes back or releases it, or when stop proof is recorded. ${Store.cancelLaneWords(hold?hold.fence_refused:this.fenceRefusal(old))}`,
         request_id:id,epoch:old.epoch,retirement_policy:Store.HELD_RUN_RETIREMENT})),{code:'stop_unproved'});
     }
     if(expired) this.recordFencedRecovery(old,reason,actor);
@@ -8298,6 +8324,28 @@ export class Store {
       UNION SELECT c.request_id,c.lane_scope,c.lane_key,1 cancelled_held FROM stop_unproved_holds h CROSS JOIN claims c
       ON c.request_id=h.request_id AND c.claim_id=h.claim_id CROSS JOIN assignments a ON a.request_id=h.request_id
       WHERE h.resolved_at IS NULL AND a.status='cancelled' AND c.worker=?`).all(worker,worker);
+  }
+  // A cancelled job never runs again, so its held charge protects only the worker's capacity. It ends with the claim's lease
+  // when the one thing against releasing it is that the worker declared nothing about outside effects; every other fence
+  // refusal keeps it. The record says the run may have acted. A job ended execution_unknown keeps its charge (v3 W1.2).
+  sweepCancelledHolds(limit) {
+    // Open holds are few, and ones that never qualify must not hide the rest, so the limit counts releases.
+    const held=this.db.prepare(`SELECT c.* FROM stop_unproved_holds h CROSS JOIN claims c ON c.request_id=h.request_id AND c.claim_id=h.claim_id
+      CROSS JOIN assignments a ON a.request_id=h.request_id WHERE h.resolved_at IS NULL AND a.status='cancelled'
+      AND a.cancelled_reason IS NOT 'execution_unknown'`).all();
+    let left=limit;
+    for(const c of held) {
+      if(left<=0) break;
+      if(this.heldAfterStart(c)||!this.leaseExpired(c)||this.fenceRefusal(c)!=='worker_unmediated_effects_undeclared') continue;
+      this.transaction(()=>{
+        if(!this.stopUnprovedHold(c.request_id,c.claim_id)) return;
+        this.db.prepare('UPDATE stop_unproved_holds SET residual=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL')
+          .run('worker_unmediated_effects_possible',c.request_id,c.claim_id);
+        this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'epoch_fenced_no_outside_effect',"bridge: the cancelled job's lease is over");
+        this.laneFreed();
+      });
+      left--;
+    }
   }
   // A job the W4 deadline ended while its epoch was held (heldJobDeadline). Its claim row stays active and fenced.
   static EXECUTION_UNKNOWN_JOB="a.status='cancelled' AND a.cancelled_reason='execution_unknown'";
@@ -9149,8 +9197,8 @@ export class Store {
     const bridge=box.reason==='verified'?`Bridge side: ${box.host_sandboxes} host sandbox check${box.host_sandboxes===1?'':'s'} stopped and verified.`
       :box.reason==='no_host_sandbox_ran'?'Bridge side: no host sandbox ran for this job, so there was nothing to stop here.'
       :`Bridge side: ${box.unverified.length} host sandbox check${box.unverified.length===1?'':'s'} not verified stopped.`;
-    const held=this.db.prepare('SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL LIMIT 1').get(id);
-    const capacity=held?' The lane remains charged while the stop is unverified.':'';
+    const held=this.db.prepare('SELECT fence_refused FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL').all(id);
+    const capacity=!held.length?'':held.every(h=>Store.cancelFreesAtLeaseEnd(h.fence_refused))?" The lane remains charged until that claim's lease is over.":' The lane remains charged while the stop is unverified.';
     return `Withdrawn: the job no longer has authority. ${bridge} Not stopped: the worker's own compute. A hosted agent may keep thinking until its next call; that call is refused. Only a bounded report from the still-authorized original holder can be kept as audit evidence, not a result.${capacity}`;
   }
   // Cancel only while the row is still queued, in one transaction, so a claim cannot slip in between a check and the cancel.
@@ -9288,7 +9336,7 @@ export class Store {
     const done=[];
     // v3 W1.3: an untrusted clock freezes release; nothing expires early and nothing is resurrected.
     if(!this.clockAllowsRelease()) return done;
-    if(!handoffsOnly)this.sweepQueuedFencedCap(limit);
+    if(!handoffsOnly){this.sweepQueuedFencedCap(limit);this.sweepCancelledHolds(limit);}
     const eligible=c=>!this.heldAfterStart(c,c.handoff_pending)
       &&(this.fenceReleases(c)||!this.stopUnprovedHold(c.request_id,c.claim_id))&&this.leaseExpired(c);
     let stale;
@@ -9748,11 +9796,16 @@ export class Store {
   }
   // Every client polls /status, and the owner-facing counts over all finished jobs (use states, unreceipted results) cost about a
   // second per read on a large home. They never feed a grant or a claim, so status computes each at most once per statusCacheMs
-  // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh.
-  cachedStatusRead(key,compute) {
+  // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh. Nothing else is answered while a
+  // count runs, so an expensive one is kept longer, in proportion: 500 times what it took, at most 15 minutes. A count of
+  // 1.2 s over 49,000 finished jobs then stops the service every 10 minutes and not every minute; up to 120 ms nothing changes.
+  // `history:false` is for counts that a person acts on: they are never kept longer than the window.
+  cachedStatusRead(key,compute,{history=true}={}) {
     const at=this.nowMs(),kept=this.statusReads.get(key);
-    if(kept&&at>=kept.at&&at-kept.at<this.statusCacheMs) return kept;
-    const read={at,value:compute(at),computed_at:new Date(at).toISOString()};
+    if(kept&&at>=kept.at&&at-kept.at<kept.keepMs) return kept;
+    const started=this.elapsedMs(),value=compute(at),cost=this.elapsedMs()-started;
+    const keepMs=this.statusCacheMs>0?Math.max(this.statusCacheMs,history?Math.min(cost*500,15*60000):0):0;
+    const read={at,keepMs,value,computed_at:new Date(at).toISOString()};
     this.statusReads.set(key,read);
     return read;
   }

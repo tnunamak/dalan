@@ -121,6 +121,14 @@ function normalizeToolchain(toolchain) {
   return {binds:binds.map(({host,dest})=>({host,dest})),pathDirs:[...pathDirs]};
 }
 
+// Why a unit that stopped sent no receipt. A line that starts "bwrap: " is the sandbox's own: a check's output never
+// reaches this stream, only the outer supervisor and the bwrap that it starts write to it.
+export function supervisorFailure(invalidResponse, stderr) {
+  const sandbox = !invalidResponse && /^bwrap: .*$/m.exec(stderr)?.[0];
+  if (sandbox) return `host preparation failed: the sandbox did not start (${sandbox.slice(0, 200)}); run dalan doctor for the repair`;
+  return `host preparation failed: ${invalidResponse ? 'invalid supervisor response' : 'supervisor exited without a receipt'}`;
+}
+
 export async function runHostBudget(options) {
   let spawned=false, waitStarted, busyRetries=0;
   const cancelled = options.cancelled ?? (() => false);
@@ -351,8 +359,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   if (stopped?.oom_kill > 0 || stopped?.result === 'oom-kill') error = 'budget exceeded: memory';
   else if (stopped?.result === 'timeout') error = 'budget exceeded: wall';
   else if (stopped && !message) {
-    error = stopped.result === 'signal' ? 'supervisor interrupted' :
-      `host preparation failed: ${invalidResponse ? 'invalid supervisor response' : 'supervisor exited without a receipt'}`;
+    error = stopped.result === 'signal' ? 'supervisor interrupted' : supervisorFailure(invalidResponse, stderr);
   } else if (!stopped) {
     const admissionReason = busy ? 'transient service unit already loaded or has a fragment file' :
       exit.error ? 'could not launch the service manager' : 'service unavailable';

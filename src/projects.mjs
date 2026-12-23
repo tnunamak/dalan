@@ -529,7 +529,9 @@ export function normalizeOwnerCheck(check, id) {
     const companion=normalizeCompanion(check.companion);
     // A setup prepares the environment; the obsolete install command beside it would run as well, and owner verification refuses it.
     if(check.setup!==undefined&&check.install_argv!=null) throw new Error(`invalid install ${id}`);
-    const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)}),...(companion?{companion}:{})};
+    // The owner's `checks enable` sets this: jobs that change code run the check without asking. Only owner configuration carries it.
+    if(check.runs_by_default!==undefined&&typeof check.runs_by_default!=='boolean') throw new Error(`invalid runs_by_default ${id}`);
+    const normalized={...normalizeCheck(check,id),...(check.runs_by_default===true?{runs_by_default:true}:{}),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)}),...(companion?{companion}:{})};
     return check.first_party_build===undefined ? normalized :
       {...normalized,first_party_build:normalizeFirstPartyBuild(check.first_party_build)};
   }
@@ -538,7 +540,7 @@ export function normalizeOwnerCheck(check, id) {
     const message = String(error?.message ?? '');
     const budget = /^invalid (host_budget\.(?:cpu_ms|wall_ms|memory_bytes|processes|disk_write_bytes|output_bytes)): (expected (?:\d+\.\.\d+|a multiple of 4096))$/.exec(message);
     const setting = [
-      ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
+      ['invalid runs_by_default ', 'runs_by_default'], ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
       ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
       ['invalid test_paths ', 'test_paths'], ['invalid no_tests_exit_code ', 'no_tests_exit_code'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
       ['invalid setup argv ', 'setup.argv'], ['invalid setup keys ', 'setup keys'], ['invalid setup inputs ', 'setup.inputs'],

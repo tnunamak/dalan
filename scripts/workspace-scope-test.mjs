@@ -118,6 +118,26 @@ try {
   assert(ws.result(iid,ic,'subject').diff_preview.includes('docs/new/report.md'),'implementation diff shows the new file');
  }
 {
+  // A hunk with more lines than its header says: git applies the counted lines, leaves out the rest and exits 0. The worker
+  // hears it instead, with the header that is right, and that header works.
+  const [hid,hc]=openWith({execution_scope:'implementation',scope_paths:['src']});
+  const added=header=>`diff --git a/src/counted.js b/src/counted.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/counted.js\n${header}\n+one\n+two\n+\n+four\n`;
+  let said='';try {ws.apply(hid,hc,'subject',added('@@ -0,0 +1,2 @@'));} catch(e) {said=JSON.parse(e.message);}
+  assert(said.error==='patch_hunk_count'&&said.message.endsWith('Send the patch again with the header @@ -0,0 +1,4 @@'),`short count named: ${JSON.stringify(said)}`);
+  assert(!fs.existsSync(path.join(ws.result(hid,hc,'subject').path??'/nowhere','src/counted.js')),'nothing was written');
+  // A blank end, a mail signature and a second hunk or file after a complete hunk are no lost lines.
+  const whole=added('@@ -0,0 +1,4 @@');
+  assert(ws.apply(hid,hc,'subject',whole+'\n-- \n2.40.0\n').files.join()==='src/counted.js','a mail signature is no body line');
+  assert(ws.read(hid,hc,'subject','src/counted.js').text==='one\ntwo\n\nfour\n','every line arrived');
+  const change=(a,b)=>`diff --git a/src/counted.js b/src/counted.js\n--- a/src/counted.js\n+++ b/src/counted.js\n${a}\n-one\n+1\n two\n${b}\n \n-four\n+4\n`;
+  assert(codeOf(()=>ws.apply(hid,hc,'subject',change('@@ -1 +1 @@','@@ -3,2 +3,2 @@')))==='patch_hunk_count','a hunk followed by another hunk is counted too');
+  // Lines under a file without any @@ header: git makes an empty file (or changes nothing) and exits 0.
+  for(const body of ['new file mode 100644\n+line one\n','new file mode 100644\nindex 0000000..e69de29\n+line one\n'])
+    assert(codeOf(()=>ws.apply(hid,hc,'subject',`diff --git a/src/loose.js b/src/loose.js\n${body}`))==='patch_hunk_count','lines without a header are refused');
+  assert(ws.apply(hid,hc,'subject',change('@@ -1,2 +1,2 @@','@@ -3,2 +3,2 @@')).files.length===1,'two complete hunks apply');
+  assert(ws.read(hid,hc,'subject','src/counted.js').text==='1\ntwo\n\n4\n','both hunks arrived');
+}
+{
   // A new file under a build-output directory name (node_modules, .venv, target, __pycache__) would be dropped from the patch
   // without an error, so apply_patch refuses it with generated_path. Other new files in scope still apply.
   const [gid,gc]=openWith({execution_scope:'implementation',scope_paths:['src']});

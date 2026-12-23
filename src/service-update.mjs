@@ -51,7 +51,8 @@ const sameHome = (recorded, home) => typeof recorded === 'string' && (recorded =
 function readReceipt(home) {
   const file = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
   const value=readManagedInstallReceipt(path.dirname(file));
-  if (!value || value.schema_version !== 1 || !sameHome(value.home, home) || !value.unit) fail(`${file} has an unsupported service receipt`);
+  if (!value) fail(`no Dalan service is installed in ${home} (there is no ${file}). A trial started with dalan try has no service; to install one, run dalan service install, or name the installed one with --home DIR`);
+  if (value.schema_version !== 1 || !sameHome(value.home, home) || !value.unit) fail(`${file} has an unsupported service receipt`);
   const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),value);
   if(Object.hasOwn(value,'install_owner_sha256')||readStoredServiceOwner(data)!==null) {
     const config=path.dirname(file);

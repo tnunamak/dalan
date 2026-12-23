@@ -243,6 +243,7 @@ const FIXES = {
   patch_does_not_apply: ['The sealed patch does not apply to the job\'s base commit, so the owner check had no changed tree to run on; this is not a test failure. Read the report with dalan get {id}.', publish],
   ...Object.fromEntries(['candidate_materialization_failed', 'sealed_patch_unavailable', 'sealed_patch_invalid', 'candidate_root_not_private', 'candidate_checkout_unavailable',
     'candidate_base_unavailable', 'candidate_tree_unavailable'].map(reason => [reason, ['Dalan could not build the changed tree from the sealed patch (' + reason + '), so the owner check did not run for this result; this is not a test failure. Read the report with dalan get {id}.', publish]])),
+  candidate_root_ancestor_untrusted: ['A folder above Dalan\'s home can be written by its group or by others, so Dalan did not check the finished patch; this is not a test failure. Run dalan doctor to see the folder and the command that repairs it, then send the job again.', publish],
   not_published: [publish],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
   forge_ci_not_observed: ['This view did not query forge CI. Run dalan get {id} from the home with the publication receipt to check the exact head.'],
