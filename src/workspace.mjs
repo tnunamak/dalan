@@ -2,6 +2,7 @@ import {descriptorPath,openAnchoredDirectory,openAnchoredChild,openAnchoredEntry
 import {patchEvidenceMismatch} from './patch-evidence-binding.mjs';
 import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
+import {attemptFloor,currentAttemptClaims} from './same-job-attempts.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import {gitEnv} from './git-env.mjs';
@@ -1278,6 +1279,12 @@ export class Workspace {
     if(this.activeChecks.has(requestId)&&!allowActive) throw new Error('check still running');
     const ctx=this.context(requestId,claimId,subject,false,worker),dir=path.join(worktrees,requestId),checkoutSha=(ctx.a.assignment.execution_scope==='read-only'||ctx.a.review)&&ctx.input.head_sha?ctx.input.head_sha:ctx.input.base_sha;
     let row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
+    // A job handed to another worker starts from the pinned commit. A claim of the same attempt moves the row along with it
+    // (rebindClaim), so another claim on the row, or a tree with no row, is what an ended attempt left.
+    if(attemptFloor(this.store.db,requestId)&&(row?row.claim_id!==claimId:fs.existsSync(dir))) {
+      this.discardCheckout(requestId,row,dir,ctx.mirror);
+      row=undefined;
+    }
     if(!row) {
       if(fs.existsSync(dir)) {
         const pointer=fs.readFileSync(path.join(dir,'.git'),'utf8');
@@ -1309,6 +1316,25 @@ export class Workspace {
       this.store.db.prepare('UPDATE workspaces SET initial_patch_applied=1 WHERE request_id=?').run(requestId);
     }
     return {...ctx,dir};
+  }
+  // Removed whole, never cleaned in place, so nothing the ended attempt changed or created survives: the tree, its dependency
+  // cache, the record of ignored files it wrote, then the row. A crash at any point leaves what the next call finishes.
+  discardCheckout(requestId,row,dir,mirror) {
+    if(row&&row.path!==dir) throw new Error('workspace binding mismatch');
+    if(pathExistsOrThrow(dir)) {
+      const saved=savedWorkspaceMirror(dir,requestId);
+      if(saved) spawnSync('git',['-C',saved,'worktree','remove','--force',dir],{timeout:60000,env:gitEnv()});
+      if(pathExistsOrThrow(dir)) { spawnSync('chmod',['-R','u+w',dir]); fs.rmSync(dir,{recursive:true,force:true}); }
+    }
+    git(['-C',mirror,'worktree','prune']);
+    const cache=path.join(caches,requestId);
+    if(fs.existsSync(cache)) void evictDir(cache).catch(error=>console.error(`cache cleanup failed for ${cache}: ${error.message}`));
+    this.forgetCheckout(requestId);
+  }
+  // What the Store remembers about a job's checkout, once its tree is gone.
+  forgetCheckout(requestId) {
+    fs.rmSync(this.ignoredWrittenFile(requestId),{force:true});
+    this.store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(requestId);
   }
   list(requestId,claimId,subject,p='',limit=200,worker='dot',cursor='') {
     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment,trackedAtHead(dir));
@@ -1645,8 +1671,7 @@ export class Workspace {
       if(row.path!==expectedPath) throw Object.assign(new Error('workspace cleanup path mismatch'),{request_id:requestId,cleanup_integrity:true});
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
       if(!treeAbsent&&pathExistsOrThrow(row.path)) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]);
-      fs.rmSync(this.ignoredWrittenFile(requestId),{force:true});
-      this.store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(requestId);
+      this.forgetCheckout(requestId);
       return 'removed';
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
@@ -2785,7 +2810,9 @@ export class Workspace {
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a,dir));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
-    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
+    // A check of an ended attempt ran on another worker's tree: it is not this job's evidence.
+    const attemptClaims=currentAttemptClaims(this.store.db,requestId);
+    const checks=this.store.db.prepare('SELECT j.claim_id job_claim,j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).filter(c=>!attemptClaims||attemptClaims.has(c.job_claim)).map(({job_claim,...c})=>c).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
       // The diff the check started from is the diff_sha256 column, the one finish's covered() reads. A check with an install or build
       // phase has no input_diff_sha256 in its evidence (its check phase began on the private copy), so the evidence only vetoes a match.
       const matches=check.status!=='busy'&&diff.sha256!==null&&check.diff_sha256===diff.sha256&&(check.evidence?.input_diff_sha256??diff.sha256)===diff.sha256;

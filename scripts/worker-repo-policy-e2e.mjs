@@ -126,8 +126,12 @@ try {
 
   const noTargetId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
   const noTarget=cli(['submit','--stdin','--json'],JSON.stringify(assignment(noTargetId,'acme/project')));
-  assert.notEqual(noTarget.status,0,'multi-worker submission without a target was admitted');assert.match(noTarget.stderr,/needs a target worker/);
-  assert.equal(assignmentCount(noTargetId),0);
+  assert.equal(noTarget.status,0,noTarget.stderr);
+  assert.equal(db.prepare('SELECT target_worker t FROM assignments WHERE request_id=?').get(noTargetId).t,'alpha','a job that names no worker goes to one allowed for its repository');
+  const nobodyId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
+  const nobody=cli(['submit','--stdin','--json'],JSON.stringify(assignment(nobodyId,'acme/secret')));
+  assert.notEqual(nobody.status,0,'a job no worker is allowed for was admitted');assert.match(nobody.stderr,/not allowed for any worker/);
+  assert.equal(assignmentCount(nobodyId),0);
 
   const allowedId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
   const allowed=cli(['submit','--worker','alpha','--stdin','--json'],JSON.stringify(assignment(allowedId,'acme/project')));

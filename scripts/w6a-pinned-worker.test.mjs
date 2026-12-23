@@ -83,8 +83,19 @@ test('R-15: a bound continuing successor to an unevidenced worker gets no pickup
     [['req_r15_bound_first', 'alpha', 'queued'], ['req_r15_bound_next', 'alpha', 'queued']]);
 });
 
-test('with two workers a job with no named worker is refused, and nothing is queued', async t => {
-  const { bridge } = await setup(t);
+test('with two workers a job with no named worker is queued for one of them; with carry_jobs off it is refused', async t => {
+  const carried = await setup(t);
+  const picked = carried.bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_picked'));
+  assert.equal(picked.code, 0, picked.stderr + picked.stdout);
+  assert.deepEqual(rows(carried.bridge).map(x => [x.request_id, x.status]), [['req_pin_picked', 'queued']]);
+  assert.ok(['alpha', 'beta'].includes(rows(carried.bridge)[0].target_worker));
+
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-off-'));
+  const bridge = new ClockedBridge(root, { alpha: {}, beta: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  fs.mkdirSync(bridge.config, { recursive: true });
+  fs.writeFileSync(path.join(bridge.config, 'limits.json'), JSON.stringify({ carry_jobs: false }), { mode: 0o600 });
+  await bridge.start();
   const r = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_none'));
   assert.notEqual(r.code, 0, r.stdout);
   assert.match(r.stderr + r.stdout, /needs a target worker: use --worker NAME/);

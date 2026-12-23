@@ -109,6 +109,7 @@ import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detache
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
+import {currentAttemptClaims,movedFinishReplay,allowedNow} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -132,7 +133,7 @@ import { buildTestSummary } from './build-test-summary.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun, settleOverdueVerifications, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { admittedW5, checkPreparation, readW5Admission } from './w5-admission-contribution.mjs';
-import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
+import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv, copyPinnedSource } from './projects.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
@@ -364,6 +365,7 @@ const store = new Store(bridgeDb,{
   ...(readEnv('DALAN_WORKSPACE_RECLAIM')==='1'?{workspaceReclaimGate:{enabled:true}}:{}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
+  copyRepositoryPin:copyPinnedSource,
   readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),
   publicationBar:(repo,effect)=>{try{return publicationBar({grant:readMaterializeGrant(path.join(configDir,'materialize.json')),repo,effect,standing:true});}catch(error){return {code:error.local_code,message:error.message};}},
   upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true}),managedUpdate:pendingUpdate(home)?.phase==='switched',backupMigration:pendingBackupMigration(home)},
@@ -1337,7 +1339,8 @@ function hostCheckSummary(requestId,report) {
     END AS checked_diff
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
-  const checks=rows.map(c=>{
+  const attemptClaims=currentAttemptClaims(store.db,requestId);
+  const checks=rows.filter(c=>!attemptClaims||attemptClaims.has(c.claim_id)).map(c=>{
     // The projection fails closed when the snapshot cannot name its base.
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
       publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;
@@ -2534,9 +2537,16 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   if(name==='finish'&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
     if(oauth)needScope(principal,scopeFor(name));
     store.assertWorkerFinishNotRevoked(a.request_id,a.claim_id,principal.subject,worker,principal.builtin?(principal.connection_id??''):null);
+    // Amendment 13: the exact report that moved a job gets the same answer again, before the job is hidden from its old worker.
+    const sent=repairArguments(name,a).args;
+    const moved=movedFinishReplay(store.db,a.request_id,a.claim_id,principal.subject,worker,
+      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type,artifactIds:sent.artifact_ids});
+    if(moved) return moved;
   }
+  // A release that handed the job on is repeated by a worker the job no longer names; its own receipt still answers it.
+  const releasedBefore=name==='release'&&typeof a?.request_id==='string'&&store.hasOwnRelease(a.request_id,a.claim_id,principal.subject,worker);
   if(a&&typeof a==='object') {
-    if(typeof a.request_id==='string'&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
+    if(typeof a.request_id==='string'&&!releasedBefore&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
     if(typeof a.message_id==='string'&&!store.mayAct(worker,a.message_id)) a={...a,message_id:absentId};
   }
   const repaired=repairArguments(name,a);
@@ -2772,8 +2782,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
       const receipt=store.releaseWorkerClaim(requestId,claimId,a.epoch,a.note,{subject,worker,connectionId,endContext:a.end_context});
-      if(!receipt.duplicate&&/^\s*(?:BLOCKED:|QUESTION:)/im.test(Store.clipBytes(a.note??'',NOTE_MAX)))
-        notifyAttachedWaiter(requestId);
+      // The release may carry the worker's own question, or be the point where Dalan has something to say or ends the job.
+      if(!receipt.duplicate) notifyAttachedWaiter(requestId);
       return receipt;
     }
     case 'ask_question': {
@@ -2917,7 +2927,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           receipt=storeFinish();
         }
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
-        if(receipt.deferred) return {...receipt,...repaired.marks};
+        if(receipt.deferred||receipt.moved) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
@@ -3678,7 +3688,26 @@ const adminServer=http.createServer(async(req,res)=>{
       const freshExplicit=!continuingSelection&&!retry&&body.worker!==undefined&&
         body.subagent_id===undefined&&subagentGrant===null&&follows===null&&revises===null&&supersedes===null&&
         body.relationship_id===undefined&&commandKey===null&&!Object.hasOwn(payload,'protocol');
-      const target=continuingSelection&&!legacyContinuing
+      // Amendment 13: a new job that names no worker goes to one Dalan picks among those allowed for it, and can pass on later.
+      // A follow-up, correction or replacement keeps the rule that the sender names it.
+      const unnamed=!continuingSelection&&redeliveryLimits.carryJobs&&body.worker===undefined&&body.relationship_id===undefined&&
+        body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
+        !Object.hasOwn(payload,'protocol')&&!workers.legacy&&workers.workers.size>1;
+      const pickWorker=()=>{
+        const marked=payload.execution_scope==='implementation'&&[...workers.workers.values()].some(w=>w.autoImplementation===true);
+        const names=[...workers.workers.keys()].filter(w=>!marked||workers.workers.get(w).autoImplementation===true);
+        const ranked=names.map(w=>candidate(w,true)).filter(Boolean);
+        if(ranked.length) return resolveContinuingWorker({candidates:ranked,refusals});
+        // Nothing is connected yet: queue for a worker that is allowed, as a named submit would.
+        const allowed=names.find(w=>!tooLongFor(redeliveryLimits.workerLongestStatedMinutes,w,statedMinutes)&&
+          allowedNow(store,w,payload,{execution:jobExecution,requiredCapabilities}));
+        if(allowed) return allowed;
+        const why=[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ');
+        throw new Error(`no worker is allowed for this job${why?` (${why})`:''}; allow one with dalan worker allow NAME OWNER/REPO, or name a worker with --worker NAME`);
+      };
+      const target=unnamed
+        ? (retry?storedTarget:pickWorker())
+        : continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
               autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
@@ -3754,7 +3783,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew&&dryRun) store.relationshipForSubmission(target,body.relationship_id??null);
       // Reject immutable retry conflicts using the persisted binding before any external destination inspection.
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
-      const exactRetry=store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
+      // A sender that named no worker is not held to the one the job is with now: it may have passed on since.
+      const namedTarget=unnamed||routed?undefined:target;
+      const exactRetry=store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,retry?namedTarget:target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
       validateSubmitWaiting(body,{exactReplay:commandKey!==null&&exactRetry?.duplicate===true});
       const assignedWorker=storedTarget??target??'dot';
       const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
@@ -3906,9 +3937,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // A concurrent exact submission may have committed while preflight ran.
       // Reuse that owner-authorized row; capacity is not immutable identity.
       let commitTarget=target;
-      if(routed&&store.hasAssignment(payload.request_id)){
+      if((routed||unnamed)&&store.hasAssignment(payload.request_id)){
         store.owner(payload.request_id,owner);
-        commitTarget=store.get(payload.request_id).target_worker;
+        commitTarget=undefined;
       }
       if(scopeApproval&&!store.hasAssignment(payload.request_id)) {
         const snapshot=scopePreview(submitted,commitTarget??'dot',scopeApproval.snapshot.exceeds);
@@ -3937,7 +3968,9 @@ const adminServer=http.createServer(async(req,res)=>{
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
             threadMessages.record(payload.request_id,requesterThread);
-            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
+            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null,
+              // A job with attached tools stays with its worker: the tools were granted to that one.
+              {named:!(unnamed||routed)||body.relationship_id!==undefined||attachPrepared!==null,minutes:statedMinutes});
             try {result=submitOnce();} catch(error) {
               // Local transactional insertion is the only fallback point. An
               // existing/uncertain row is never replaced or submitted again.

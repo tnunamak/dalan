@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-scope-'));process.env.HOME=home;process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/workspace.mjs'),{prepareGithubRepo}=await import('../src/projects.mjs');
 const run=(cmd,args,cwd)=>{const x=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(x.status!==0)throw new Error(x.stderr||x.stdout);return x.stdout.trim();};
@@ -244,6 +244,65 @@ try {
   const excluded=review({scope_excluded:[{path:'keys/id.pem',reason:'secret content in this change'}]});
   assert(excluded.includes('a changed')&&!excluded.includes('PRIV'+'ATE KEY')&&!/private key material/.test(excluded),'excluded key file leaves the rest of the diff shown: '+excluded.slice(0,200));
   assert(/private key material/.test(review({})),'an unexcluded key file still withholds the whole preview');
+ }
+ // T5/T6 (v3 Amendment 13): a job handed to another worker starts from the pinned commit. Nothing the earlier worker's checkout,
+ // upload or check held is carried over, also when the removal stops part way.
+ {
+  const {parseWorkers}=await import('../src/workers.mjs'),{copyPinnedSource,mirrorPath}=await import('../src/projects.mjs');
+  const names=['dot','muse'],conn={dot:'conn-dot',muse:'conn-muse'};
+  const workers=parseWorkers({workers:Object.fromEntries(names.map(n=>[n,{unmediated_effects:false,repos:['example-owner/fixture'],workspaceAllowed:true}]))},{builtin:true,builtinConnectionIds:()=>Object.values(conn)});
+  let now=Date.now();
+  const moving=new Store(path.join(home,'move.sqlite'),{capacity:8,now:()=>now,elapsedNow:()=>now,bootId:'move-boot',workers,destinationProfile:()=>workers,
+   connectionIsLive:id=>Object.values(conn).includes(id),copyRepositoryPin:copyPinnedSource});
+  Object.assign(moving.limits,{carryJobs:true,claimSilenceMs:600_000,handbackCap:5});
+  for(const n of names) moving.subscribe(`sub-${n}`,`https://inert-${n}.invalid/hook`,'synthetic-fixture-key',new Date(now+86_400_000).toISOString(),'subject',n,{builtin:true,issuer:'fixture',connection_id:conn[n],connection:{worker:n}});
+  prepareGithubRepo({github_repo:'example-owner/fixture',base_sha:base},{worker:'dot'});
+  const space=new Workspace(moving,false);
+  const bytes=Buffer.from(edit('allowed.txt','ok','from-upload')),digest=createHash('sha256').update(bytes).digest('hex');
+  const movedJob=(label,crash)=>{
+   const id=`req_${label}_${randomUUID().slice(0,8)}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};
+   moving.submit(assignment,{mode:'none'},null,'owner',false,null,'normal',null,assignment,null,'dot','worker','worker',null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,null,null,null,null,null,null,null,{named:false});
+   const first=moving.claim(id,'runner-dot','subject',8,null,'dot',`acq-${label}`,3_600_000,null,conn.dot).claim_id;
+   space.apply(id,first,'subject',edit('allowed.txt','ok','changed-by-dot'),'dot');
+   space.apply(id,first,'subject','diff --git a/created-by-dot.txt b/created-by-dot.txt\nnew file mode 100644\n--- /dev/null\n+++ b/created-by-dot.txt\n@@ -0,0 +1 @@\n+left behind\n','dot');
+   const upload=`art_${label}_upload1`;
+   space.chunk(id,first,'subject',upload,0,bytes.toString('base64'),true,digest,'dot');
+   moving.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at,stop_verified) VALUES(?,?,?,'default',?,'completed',?,?,1)")
+    .run(`check_${label}`,id,first,'0'.repeat(64),new Date(now).toISOString(),new Date(now).toISOString());
+   const tree=path.join(home,'work/worktrees',id);
+   now+=700_000;
+   assert(moving.sweepStaleLeases().includes(id)&&moving.get(id).target_worker==='muse',`${label}: the job moved to muse`);
+   const second=moving.claim(id,'runner-muse','subject',8,null,'muse',`acq2-${label}`,3_600_000,null,conn.muse).claim_id;
+   assert(fs.readFileSync(path.join(tree,'allowed.txt'),'utf8')==='changed-by-dot\n',`${label}: the old tree is still there until the next worker uses it`);
+   crash?.(tree);
+   const clean=()=>{
+    assert(space.read(id,second,'subject','allowed.txt',1,200,'muse').text==='ok\n',`${label}: the pinned content, not the earlier worker's`);
+    assert(!fs.existsSync(path.join(tree,'created-by-dot.txt')),`${label}: a file the earlier worker created is gone`);
+    const result=space.result(id,second,'subject','muse');
+    assert(result.diff_bytes===0&&result.checks.length===0&&result.artifacts.length===0,`${label}: no diff, check or upload of the earlier attempt: ${JSON.stringify([result.diff_bytes,result.checks.length,result.artifacts.length])}`);
+    assert(moving.sealedUploads(id).length===0,`${label}: the finish snapshot holds no sealed upload of the earlier attempt`);
+    assert(fs.realpathSync(fs.readFileSync(path.join(tree,'.git'),'utf8').slice(8).trim()).startsWith(fs.realpathSync(mirrorPath('example-owner/fixture',{worker:'muse'}))),`${label}: the checkout belongs to the next worker's own copy`);
+   };
+   return {id,second,clean};
+  };
+  movedJob('plain').clean();
+  // Stops after the tree is gone and before the row is: the next call finishes the removal.
+  {
+   const job=movedJob('rowkept'),forget=space.forgetCheckout.bind(space);
+   space.forgetCheckout=()=>{space.forgetCheckout=forget;throw new Error('stopped before the row was deleted');};
+   let stopped='';try{space.read(job.id,job.second,'subject','allowed.txt',1,200,'muse');}catch(e){stopped=e.message;}
+   assert(/stopped before the row/.test(stopped),'injected stop: '+stopped);
+   job.clean();
+  }
+  // Stops after the new tree is made and before its row is written: the leftover tree is remade, never adopted with changes.
+  {
+   const job=movedJob('norow');
+   job.clean();
+   const tree=path.join(home,'work/worktrees',job.id);
+   fs.writeFileSync(path.join(tree,'created-by-dot.txt'),'left behind\n');
+   moving.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(job.id);
+   job.clean();
+  }
  }
  console.log('PASS workspace list/read/apply honour scope_paths and output_paths');
 } finally { fs.rmSync(home,{recursive:true,force:true}); }
