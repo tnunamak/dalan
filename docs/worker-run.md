@@ -31,13 +31,19 @@ A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO
 2. It starts the command in that folder, with the job as its last argument. You see what the command says while it runs.
 3. It sends back the changes and the command's last words, removes the folder, and waits for the next job.
 
-The result line says `done` or `blocked`. A job that should change code and changed nothing is `blocked`. `not tested` means that the command reported no test run; `the worker says: tests passed` is what the command printed, not a check by Dalan.
+The result line says `done` or `blocked`. `not tested` means that the command reported no test run; `the worker says: tests passed` is what the command printed, not a check by Dalan.
+
+## When the command does not deliver
+
+A job is `blocked` when its command stopped with an error after 30 s or more, reached the time limit, ended without saying anything, or changed no file for a job that should change code. The report names the worker, says which of these happened and gives the command's last lines. A program cannot tell a used-up allowance from another error, so **Dalan does not give such a job to another worker by itself**. Send it again, to the same worker or to another allowed one, if you want that.
+
+The runner removes a job's folder when Dalan has the work, or when the job is over on purpose (you cancelled it, or stopped the runner). Otherwise it keeps the folder and says where it is: the changes could not be sent, Dalan would not take the result, or Dalan did not answer and you stopped the runner. After a result that Dalan would not take, the runner also stops.
 
 ## Stop, limits and failures
 
 - **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command.
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
-- **`--max 60m`** is the longest one job may take; `90s` and `2h` work too. The job is then `blocked`.
+- **`--max 60m`** is the longest one job may take; `90s` and `2h` work too.
 - **`--quiet`** keeps the command's output off the terminal.
 - **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.

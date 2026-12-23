@@ -359,20 +359,31 @@ export async function runWorker(options, deps = {}) {
     }
   };
 
-  let failures = 0, lastWords = '', brokeAtOnce = false;
+  let failures = 0, lastWords = '', halt = false;
   const lastLine = texts => terminalSafeLine(texts.find(Boolean)?.split('\n').filter(line => line.trim()).at(-1) ?? '').slice(0, 300);
   const declined = new Set(), granted = [];
-  // Sends the report. The exact call is saved first, so a run that is cut off here sends the same one again.
-  const finish = async (job, args) => {
-    save({ finish: { ...ids(job), ...args } });
-    try { return await answered('finish', state.finish); }
-    catch (error) {
-      if (!error.refused || !/owner_notes_pending/.test(error.message)) throw error;
-      await answered('get', { request_id: job.request_id });
-      return answered('finish', state.finish);
+  // Dalan can answer that it has not stored a report yet: a reminder that it gives once per job, or a note that just
+  // arrived. Reading the job and sending the report again stores it.
+  const deliver = async () => {
+    for (let tries = 1; ; tries++) {
+      const reply = await answered('finish', state.finish);
+      if (!reply.deferred) return reply;
+      if (tries === 5) throw Object.assign(new Error('it did not store it'), { refused: true });
+      await answered('get', { request_id: state.finish.request_id });
     }
   };
+  // The exact report is saved before it is sent, so a run that is cut off here sends the same one again.
+  const finish = (job, args) => { save({ finish: { ...ids(job), ...args } }); return deliver(); };
   const blocked = (code, why, output = '') => ({ outcome: 'blocked', summary: `reason: ${code}, ${why}`.slice(0, 4000), result: `${why}${output ? `\n\n${output}` : ''}` });
+  // The command ran and did not deliver. A program cannot tell whether another try would go better (a used-up allowance
+  // looks like any other error), so the sender decides: `needs_decision` says that, and it is never a reason for Dalan
+  // to give the job to another worker by itself.
+  const undone = (what, output, errors) => {
+    const last = [output, errors].flatMap(text => text.split('\n').filter(line => line.trim()).slice(-3)).map(line => terminalSafeLine(line).slice(0, 300));
+    return blocked('needs_decision', `the command of worker "${name}" ${what}. Sending the job again, to ${name} or to another allowed worker, is your choice.${last.length ? `\nIts last lines:\n${last.join('\n')}` : ''}`,
+      [output, errors].filter(Boolean).join('\n\n'));
+  };
+  const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
 
   // One job from the claim to the hand-back.
   const work = async job => {
@@ -390,7 +401,9 @@ export async function runWorker(options, deps = {}) {
     const secrets = () => [signIn.access_token, signIn.refresh_token, operator(), pathSecret];
     const folder = path.join(jobs, `${job.request_id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)}-${randomBytes(4).toString('hex')}`);
     save({ folder });
-    let keepFolder = false;
+    // From the start of the command the folder holds work, and it stays until Dalan has that work or the job is given up
+    // on purpose. Whatever goes wrong in between, nothing is deleted.
+    let keep = false;
     try {
       let tree, cause, exit = null, output = '', errors = '', elapsed = 0;
       try { tree = await prepareFolder(assignment, folder, commandEnv(yours, secrets())); }
@@ -406,6 +419,7 @@ export async function runWorker(options, deps = {}) {
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
         child.once('exit', (code, signal) => { exit = { code, signal }; ended.abort(); });
         let why = null, beat = began;
+        keep = true;
         try {
           while (!exit && !why) {
             await delay(Math.min(timing.tickMs, Math.max(1, maxMs - (Date.now() - began))), undefined, { signal: AbortSignal.any([stop, ended.signal]) }).catch(() => {});
@@ -431,9 +445,9 @@ export async function runWorker(options, deps = {}) {
         elapsed = Date.now() - began;
         output = redactOutput(stdout.text()); errors = redactOutput(stderr.text().slice(-4000));
         if (!why && !stop.aborted) { const status = await jobStatus(job); if (status) why = `over:${status}`; }
-        if (why?.startsWith('over:')) { over(why.slice(5)); return; }
-        if (why === 'stopped') { await stopping(); return; }
-        if (why === 'time') cause = blocked('other', `stopped at the time limit of ${max}`, output);
+        if (why?.startsWith('over:')) { keep = why !== 'over:cancelled'; over(why.slice(5)); return; }
+        if (why === 'stopped') { keep = false; await stopping(); return; }
+        if (why === 'time') cause = undone(`was stopped at the time limit of ${max}`, output, errors);
         else if ((exit.error || exit.code !== 0) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
@@ -441,52 +455,60 @@ export async function runWorker(options, deps = {}) {
           await handBack(job, 'The command ended at once with an error.', { end_kind: 'handed_back', detail: 'no_worker_started' });
           report('The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again. The command said:');
           say(`  ${said}`);
-          brokeAtOnce = true;
+          halt = true;
+          keep = false;
           return;
         }
         else if (exit.error) cause = blocked('other', `the command could not be started (${exit.error})`);
-        else if (exit.code !== 0) cause = blocked('other', `the command ended with ${exit.signal ?? `status ${exit.code}`}`, [output, errors].filter(Boolean).join('\n\n'));
+        else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
+        // A run that is cut off from here on keeps the folder, also at the next start, until the report is delivered.
+        save({ done: true });
       }
-      let files = [];
+      let files = [], unsent = false;
       if (tree && changesCode(assignment)) {
         try {
           const made = await changes(tree);
           files = made.files;
           if (made.patch) await sendPatch(job, made.patch);
         } catch (error) {
-          if (error.fatal || !(error.refused || error.blocked || error.code || error.stderr)) throw error;
-          keepFolder = true;
+          if (error.fatal || stop.aborted && !error.refused || !(error.refused || error.blocked || error.code || error.stderr)) throw error;
+          unsent = true;
+          save({ unsent });
           const why = firstLine(error.stderr || error.message);
           report(`The changes could not be sent back: ${why}`);
           cause = blocked('patch_does_not_apply', `the changes could not be sent back: ${why}`, output);
         }
       }
-      if (!cause && changesCode(assignment) && !files.length) cause = blocked('other', 'the command ended without changing any file', output);
-      if (!cause && !files.length && !output) cause = blocked('other', 'the command ended without saying anything', errors);
+      if (!cause && changesCode(assignment) && !files.length) cause = undone('ended without changing any file', output, errors);
+      if (!cause && !files.length && !output) cause = undone('ended without saying anything', output, errors);
       const args = cause ?? { outcome: 'completed', summary: output.split('\n').filter(line => line.trim()).at(-1)?.slice(0, 500) ?? `${files.length} files changed`, result: output || `${files.length} files changed.` };
       let reply;
       try { reply = await finish(job, args); }
       catch (error) {
         if (!error.refused) throw error;
         const status = await jobStatus(job);
-        if (status) { over(status); return; }
-        keepFolder = true;
+        if (status) { keep = status !== 'cancelled'; over(status); return; }
+        // Taking the same job again would run the command again for a result that may be refused again.
         report(`Dalan would not take the result: ${error.message}`);
         await handBack(job, 'The result could not be delivered.');
+        say('The job is back in the queue, and no job is taken until you start the runner again.');
+        halt = true;
         return;
       }
+      if (reply.cancelled) { keep = false; over('cancelled'); return; }
+      keep = unsent;
       // Dalan may hand the next job over with the answer.
       for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
       const test = parseTestSummary(output).test_count;
       const tests = test?.tests ? `the worker says: tests ${test.fail ? 'failed' : 'passed'}` : 'not tested';
-      if (cause) report(`blocked: ${cause.summary.replace(/^reason: \w+, /, '')}${reply.moved ? '; Dalan gave the job to another worker' : ''}`);
+      if (cause) report(`blocked: ${firstLine(cause.summary.replace(/^reason: \w+, /, ''))}`);
       else report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
       if (cause && Date.now() - started < timing.fastMs && elapsed < timing.fastMs) {
         failures++;
         lastWords = lastLine([errors, output, cause.result]);
       } else failures = 0;
     } finally {
-      if (keepFolder) report(`The work is kept in ${folder}`);
+      if (keep) report(`The work is kept in ${folder}`);
       else if (!state?.command || (await endCommand(state.command, { own: true, graceMs: 0 })).ended) remove(folder);
     }
   };
@@ -501,7 +523,7 @@ export async function runWorker(options, deps = {}) {
     if (left) {
       let sent = false;
       if (left.finish) {
-        try { await answered('finish', left.finish); report('The result of an earlier job was sent.'); sent = true; }
+        try { await deliver(); report('The result of an earlier job was sent.'); sent = true; }
         catch (error) { if (!error.refused) throw error; }
       }
       if (!sent && left.claim_id) {
@@ -510,7 +532,8 @@ export async function runWorker(options, deps = {}) {
         // The answer to taking a job was lost. Asking again gives the same job, never a second one.
         try { granted.push(await answered('claim', left.claim)); } catch (error) { if (!error.refused) throw error; }
       }
-      remove(left.folder);
+      if (left.done && (!sent || left.unsent)) report(`The work of that job is kept in ${left.folder}`);
+      else remove(left.folder);
       forget();
     }
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
@@ -543,7 +566,7 @@ export async function runWorker(options, deps = {}) {
       save({ claim_id: job.claim_id, request_id: job.request_id, epoch: job.epoch });
       await work(job);
       forget();
-      if (brokeAtOnce) return 1;
+      if (halt) return 1;
       if (failures >= 3) {
         say(`Stopped: three jobs in a row failed within ${Math.round(timing.fastMs / 1000)} s, so no more are taken. The last words were:\n  ${lastWords}\nCheck the command (a used-up quota can look like this), then start the runner again.`);
         return 1;
