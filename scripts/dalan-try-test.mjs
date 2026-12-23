@@ -895,7 +895,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     const url = await tryUrl(run);
     const jobId = (await run.until(/Job (req_[-\w]+) is queued for your worker/))[1];
     await run.until(/Waiting for your worker/);
-    assert.match(run.stdout, /Job req_[-\w]+ is queued for your worker\. When it is connected, send it:\n/);
+    assert.match(run.stdout, /Job req_[-\w]+ is queued for your worker\.[\s\S]*When it is connected, send it:\n/);
     // The prompt leads with the request ID and the one allowed action, then a short stop condition.
     const prompt = /send it:\n  "(.+)"\n/.exec(run.stdout)[1];
     assert.ok(prompt.startsWith(`Request ${jobId} is your only job: claim it with Dalan`), prompt);
@@ -1230,8 +1230,8 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
     const stdout = run.fullOut;
     const commands = commandLines(stdout).map(argvOf);
     assert.deepEqual(commands, [
-      [...cli, 'try', '--home', run.home, '--callback', 'PATTERN'],
       [home, ...cli, 'worker', 'run', 'local', '--', 'opencode', 'run', '--standalone', '--auto'],
+      [...cli, 'try', '--home', run.home, '--callback', 'PATTERN'],
       [home, ...cli, 'connect', 'approve', declined.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43161/callback', '--replace'],
       [home, ...cli, 'decide', jobId, 'accepted'],
     ]);

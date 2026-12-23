@@ -1,0 +1,54 @@
+# Let Dalan start your agent for each job
+
+`dalan worker run` waits for jobs, and starts a command of yours for each one. You leave a terminal open. You do not type anything into the second agent, and it needs no connection to Dalan.
+
+```sh
+dalan worker run NAME -- COMMAND...
+```
+
+`NAME` is a worker of your Dalan, and the command runs on the same computer as the Dalan service. It has been run with these two:
+
+```sh
+dalan worker run NAME -- claude -p --permission-mode acceptEdits
+dalan worker run NAME -- opencode run --standalone --auto
+```
+
+OpenCode 1.x does not know `--standalone`; leave it out there. On OpenCode 2 keep it: without it the work runs in OpenCode's background program, which the runner cannot stop.
+
+Read this before you start it: **the command runs with your own rights, without a sandbox.** The text of a job can come from outside, for example from a GitHub issue that your agent read. `opencode run --auto` approves every tool call that your OpenCode settings do not deny.
+
+## First start
+
+The first start for a worker asks you to type six characters, as every sign-in of a worker does. It is not asked again while the sign-in lasts.
+
+Beside `dalan try --local`, the trial prints the whole line for a second terminal, with its `DALAN_HOME`. Answer `y` in the trial's terminal. With a service of your own, no `DALAN_HOME` is needed.
+
+A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`.
+
+## What happens for each job
+
+1. Dalan makes a new folder with the exact commit of the job. It fetches with your own Git sign-in, so a private repository works when `git fetch` works for you. Files that Dalan withholds are not in the folder.
+2. It starts the command in that folder, with the job as its last argument. You see what the command says while it runs.
+3. It sends back the changes and the command's last words, removes the folder, and waits for the next job.
+
+The result line says `done` or `blocked`. A job that should change code and changed nothing is `blocked`. `not tested` means that the command reported no test run; `the worker says: tests passed` is what the command printed, not a check by Dalan.
+
+## Stop, limits and failures
+
+- **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command.
+- **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
+- **`--max 60m`** is the longest one job may take; `90s` and `2h` work too. The job is then `blocked`.
+- **`--quiet`** keeps the command's output off the terminal.
+- **A command that ends at once with an error** (a used-up quota, a missing sign-in) gives the job back. The runner waits a minute and tries again, and stops after three times with the command's last words.
+- **A runner that was killed** stops what its command left running when you start it again, then puts that job back. If it cannot prove that the command has stopped, it says so and takes no job.
+
+## Not covered
+
+- One job at a time for each worker name.
+- A command cannot ask you a question while it works.
+- The runner does not start by itself after a restart of the computer.
+- macOS has not been tried. There, a later start cannot prove that a command has stopped when its first process has ended, and a process that leaves the command's process group is not found.
+- On Linux, a process that leaves the group and also clears its environment is not found.
+- Inside a job, the Dalan plugin refuses to send jobs. The `dalan` command line is not refused.
+
+A worker on another computer cannot use `worker run`. [Waking a worker](pull-workers.md) shows the other ways.
