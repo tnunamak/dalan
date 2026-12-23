@@ -14,6 +14,11 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (job.moved_notice) lines.push(job.moved_notice);
+  // Dalan's own word on a job that waits or that it stopped. A message can fail to arrive; this stays with the job.
+  if (state === 'queued' || state === 'cancelled' && /^(safety_refusal|refusal|allowance_used_up):/.test(job.cancelled_reason ?? '')) {
+    const told = (job.progress ?? []).map(p => p?.note).findLast(n => typeof n === 'string' && n.startsWith('[bridge] BLOCKED: '));
+    if (told) lines.push(told.slice('[bridge] BLOCKED: '.length));
+  }
   if (job.runs?.length) {
     lines.push(`${job.runs.length} attempt${job.runs.length === 1 ? '' : 's'} so far:`);
     for (const [i, run] of job.runs.entries()) lines.push(`  ${i + 1}. ${run.worker}: ${run.words}`, ...(run.note ? [`     ${run.note}`] : []),

@@ -22,6 +22,7 @@ import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, pre
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, hasSecretContent, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
+import {leftOutFiles} from './implementation-patch-guidance.mjs';
 import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, classifyNpmDependencies, preparedNodeStore } from './prepared-node-modules.mjs';
 import { sweepStoreTombstones } from './prepared-store-prune.mjs';
@@ -1403,11 +1404,15 @@ export class Workspace {
       const request=this.store.assignmentMetadata(requestId);
       diff=this.diff(dir,row.base_sha,this.diffFilter(request.assignment),this.diffScope(request,dir));
     } catch {}
-    const whole=!!diff&&!diff.omissions.length;
+    // A patch with what looks like a token in it is one that the owner cannot download: then the files are what is kept.
+    const withheld=!!diff?.patch&&!!artifactSecretRule(Buffer.from(diff.patch)), left=diff&&leftOutFiles({diff_omissions:diff.omissions});
+    const whole=!!diff&&!diff.omissions.length&&!withheld;
     if(whole&&!diff.patch) return;
     const worker=this.store.db.prepare("SELECT worker FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' LIMIT 1").get(requestId,row.claim_id)?.worker??'the worker';
     const id=`art_${randomUUID()}`, kept=path.join(root,'set-aside',`${requestId}-${row.claim_id}`);
-    const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch`:`Its files are in ${kept}`;
+    const why=withheld?'. Dalan does not hand out a patch of them, because it holds something that looks like a password or token.'
+      :left?`. Dalan made no patch of them, because it would leave out: ${left}.`:'';
+    const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch`:`Its files are in ${kept}${why}`;
     const rollback=[];
     try {
       this.store.inTransaction(()=>{

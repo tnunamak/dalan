@@ -69,13 +69,18 @@ export function sealedPatchBlockedFinish(executionScope,outcome,reason,evidence)
 
 // The line that a result gets when changed files are not in its patch. Excluded folders are left out on purpose.
 export function patchLeftOutNote(evidence) {
+  const left=leftOutFiles(evidence);
+  return left?`Not in the patch, left out by Dalan: ${left}.`:null;
+}
+// The files that a diff leaves out, each with its reason, as one line of words; null when there is none.
+export function leftOutFiles(evidence) {
   const listed=Array.isArray(evidence?.diff_omissions)?evidence.diff_omissions:[];
   const left=listed.filter(entry=>entry.reason!=='excluded');
   if(!left.length)return null;
   const shown=left.slice(0,20),more=left.length-shown.length+Math.max(0,(evidence.diff_omissions_total??listed.length)-listed.length);
   // A name with a line break or another control sign is quoted, so that it cannot read as more of the note.
   const name=file=>/[\x00-\x1f\x7f]/.test(file)?JSON.stringify(file):file;
-  return `Not in the patch, left out by Dalan: ${shown.map(entry=>`${name(entry.path)} (${entry.reason})`).join(', ')}${more?` and ${more} more`:''}.`;
+  return `${shown.map(entry=>`${name(entry.path)} (${entry.reason})`).join(', ')}${more?` and ${more} more`:''}`;
 }
 
 export function implementationCompletionWarning(executionScope,outcome,evidence) {

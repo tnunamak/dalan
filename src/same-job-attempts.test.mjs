@@ -132,7 +132,12 @@ test('T2: a job whose sender named its worker stays with it when that worker goe
   assert.deepEqual(f.quiet(),['job_named_quiet']);
   assert.deepEqual([f.job('job_named_quiet').target_worker,f.job('job_named_quiet').status],['lark','queued']);
   assert.deepEqual(f.told('job_named_quiet'),['[bridge] BLOCKED: lark went quiet on this job. It waits for lark. You can run it yourself instead: dalan cancel job_named_quiet, then do the task.']);
-  f.claim('lark','job_named_quiet'); f.quiet();
+  // The message may reach nobody; the job keeps it, and the view that a person gets shows it.
+  const view=id=>formatGetSummary(f.job(id),{id,cli:'dalan'}).split('\n');
+  assert.ok(view('job_named_quiet').includes('lark went quiet on this job. It waits for lark. You can run it yourself instead: dalan cancel job_named_quiet, then do the task.'));
+  f.claim('lark','job_named_quiet');
+  assert.doesNotMatch(view('job_named_quiet').join('\n'),/It waits for lark/,'not while the worker has it again');
+  f.quiet();
   assert.equal(f.told('job_named_quiet').length,1,'told once');
 });
 
@@ -516,6 +521,7 @@ test('a late ending with no clear reason still says how to send the job again',t
   const f=bridge(t);
   f.submit('job_late_unclear'); const old=f.claim('lark','job_late_unclear'); f.quiet();
   assert.equal(f.store.lateRefusedFinish('job_late_unclear',old.claim_id,{outcome:'blocked',summary:'reason: other, not this one',result:'R'},{subject,worker:'lark'}).terminal,true);
+  assert.match(formatGetSummary(f.job('job_late_unclear'),{id:'job_late_unclear',cli:'dalan'}),/^lark did not do this job, from a run that had already ended: "not this one"\. Dalan stopped the job/m,'a stopped job says why');
   assert.deepEqual(f.told('job_late_unclear'),['[bridge] BLOCKED: lark did not do this job, from a run that had already ended: "not this one". Dalan stopped the job and passes it to no other worker. Change the task, do it yourself, or send it again to a worker you name: dalan submit --worker NAME --follows job_late_unclear, with your brief. That is a new job, so name job_late_unclear in the brief.']);
 });
 
@@ -1232,6 +1238,34 @@ test('what an ended attempt changed never reaches the next worker, however and w
     assert.match(String(space.artifact(artifact,id).bytes),/lark left this/,variant);
     assert.equal(f.store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='patch'").get(id).n,0,'it is not the job result');
     assert.equal(space.chunk(id,second.claim_id,subject,'art_shared_name1',0,upload.toString('base64'),true,digest,'heron').sealed,true,'the name is free');
+  }
+});
+
+test('a token or a left-out file in what an ended attempt changed keeps its folder, and the sender is told why',t=>{
+  const base=fixtureRepo(), inputs=[{github_repo:repo,base_sha:base}], token=['gh','p_'].join('')+'a1B2'.repeat(9);
+  const cases={
+    text:[dir=>fs.writeFileSync(path.join(dir,'notes.txt'),`token=${token}\n`),/Its files are in (\S+)\. Dalan does not hand out a patch of them, because it holds something that looks like a password or token\./,'notes.txt'],
+    binary:[dir=>fs.writeFileSync(path.join(dir,'key.bin'),Buffer.concat([Buffer.from([0,1,2,0]),Buffer.from(`${token}\n`)])),/Its files are in (\S+)\. Dalan made no patch of them, because it would leave out: key\.bin \(secret_in_file\)\./,'key.bin'],
+  };
+  for(const [kind,[change,told,name]] of Object.entries(cases)) {
+    const f=bridge(t,{worker:{lark:{workspaceAllowed:true},heron:{workspaceAllowed:true}},copyRepositoryPin:copyPinnedSource});
+    prepareGithubRepo(inputs[0],{worker:'lark'});
+    const space=new Workspace(f.store,false), id=`job_secret_${kind}`, dir=path.join(tmp,'work/worktrees',id);
+    f.submit(id,{inputs,execution_scope:'implementation'});
+    const a=f.claim('lark',id);
+    space.apply(id,a.claim_id,subject,newFile('left.txt','lark left this'),'lark');
+    change(dir);
+    f.quiet();
+    assert.equal(f.job(id).target_worker,'heron',kind);
+    // The attempts are listed once a second worker has taken the job.
+    const next=f.claim('heron',id);
+    const note=f.job(id).runs[0].note, kept=told.exec(note)?.[1];
+    assert.ok(kept,`${kind}: ${note}`);
+    assert.ok(fs.existsSync(path.join(kept,name))&&fs.existsSync(path.join(kept,'left.txt')),kind);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='set-aside-patch'").get(id).n,0,kind);
+    // The next worker is told that something was set aside, and nothing of what or where.
+    assert.doesNotMatch(JSON.stringify(f.store.forNextWorker(f.job(id)).progress),new RegExp(`${name.replace('.','\\.')}|Its files are in`),kind);
+    assert.equal(space.result(id,next.claim_id,subject,'heron').diff_bytes,0,kind);
   }
 });
 
