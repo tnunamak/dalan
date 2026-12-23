@@ -505,7 +505,8 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       routeGone = Promise.race([routeGone, expiry]);
     }
     const trialLeft = () => trialEndsAt === null ? '' : ` Local shutdown limit: ${timeLeft(trialEndsAt - clock.now())}. The temporary link can stop earlier.`;
-    const proofDeadline = AbortSignal.timeout(deps.readyMs ?? PUBLIC_READY_MS);
+    const proofMs = deps.readyMs ?? PUBLIC_READY_MS;
+    const proofDeadline = clock.timeout?.(proofMs) ?? AbortSignal.timeout(proofMs);
     const proofTimedOut = new Promise(resolve => proofDeadline.addEventListener('abort', resolve, { once: true }));
     while (!sdkPublished && !routeDied && !stopRequested() && !trialOver() && !proofDeadline.aborted) {
       await Promise.race([publication.promise, untilStopRequested(), proofTimedOut]);

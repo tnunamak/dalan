@@ -279,7 +279,7 @@ test('each optimized fixture rejects a regression to its former setup', () => {
     ['acp-e2e', 'existsSync(gitEntered)', 'Date.now() > 0', /observe repository preparation/],
     ['acp-review-test', 'await bounded(previewSent.promise);', '', /preview and Git barriers/],
     ['dalan-try-hosted-test', '    expire();', '    await sleepMs(6000);', /observe hosted trial output/],
-    ['dalan-try-hosted-test', 'reservedPort({ attempts: 3, start:', 'reservedPort({ attempts: 1, start:', /trial bind/],
+    ['src/test-support/try-hosted-world', 'reservedPort({ attempts: 3, start:', 'reservedPort({ attempts: 1, start:', /trial bind/],
     ['mcp-sse-idle-test', 'reservedPort({ start:', 'reservedPort({ unused:', /streaming fixture ports/],
     ['webhook-deadline-test', "server.listen(0,'127.0.0.1'", "server.listen(18001,'127.0.0.1'", /kernel-assigned ports/],
     ['submission-policy-e2e', 'hasStoredAssignment.get(a.request_id)', 'new Store(file).hasAssignment(a.request_id)', /read-only admission query/],
@@ -288,10 +288,10 @@ test('each optimized fixture rejects a regression to its former setup', () => {
     ['tool-registry-test', "new Store(':memory:')", 'new Store(dbPath)', /in-memory registry databases/],
   ];
   for (const [fixture, good, bad, expected] of cases) {
-    const file = fixture + '.mjs';
-    const source = readFileSync(new URL('./' + file, import.meta.url), 'utf8');
+    const file = fixture.includes('/') ? `${fixture}.mjs` : `scripts/${fixture}.mjs`;
+    const source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
     assert.ok(source.includes(good), `stale mutation for ${fixture}: ${good}`);
-    const errors = checkFixturePerformance({['scripts/' + file]:source.replace(good, bad)});
+    const errors = checkFixturePerformance({[file]:source.replace(good, bad)});
     assert.match(errors.join('\n'), expected);
   }
 });

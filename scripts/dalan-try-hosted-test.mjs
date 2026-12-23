@@ -22,9 +22,8 @@ import { mcpResponseText } from '../src/mcp-sse.mjs';
 import { runSelfCheck, SELFCHECK_REDIRECT } from '../src/try-selfcheck.mjs';
 import { authorizationServerMetadataUrl, verifyPublicReady, watchPublicIdentity } from '../src/try-exposure.mjs';
 import { registerChild, sweepChildren } from '../src/child-registry.mjs';
-import { writeRouteSetting } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
-import { listenFixtureLoopback, reservedPort } from '../src/test-support/port.mjs';
+import { fakeRoute, hostedRun, realFetch, repo, sleepMs, tmp, URL_LINE, withTrialPort } from '../src/test-support/try-hosted-world.mjs';
 
 // BEGIN isolated owner check error
 test('invalid owner check is an error while an absent check is not', () => {
@@ -47,12 +46,6 @@ test('invalid owner check is an error while an absent check is not', () => {
 
 
 const { chooseMode } = tryHostedInternals;
-const repo = path.resolve(import.meta.dirname, '..');
-const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
-fs.mkdirSync(tempRoot, { recursive: true });
-const tmp = fs.mkdtempSync(path.join(tempRoot, 'dhost-'));
-process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
-const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
 // The child finishing is the barrier; clear the losing deadline so a fast
 // transition does not keep the test process alive for the rest of the budget.
 async function withHostedDeadline(child, ms, message) {
@@ -66,96 +59,8 @@ async function withHostedDeadline(child, ms, message) {
 }
 const CHATGPT_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const CLAUDE_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
-const URL_LINE = /^(https:\/\/fake-\d+\.route\.invalid\/[0-9a-f]{64}\/mcp)$/m;
 const virtualClock = () => { let now = 0; return { now: () => now, sleep: async ms => { now += ms; } }; };
 
-// ---- fakes -------------------------------------------------------------------------------------------------------------
-// The fake Gozar hands out https://fake-N.route.invalid origins. A relay on its own port stands behind each one: the test process's
-// fetch sends that host to the relay, which sets the Host header and forwards to the gate port Dalan gave Gozar.
-const relays = new Map(); // host -> relay port
-const realFetch = globalThis.fetch;
-globalThis.fetch = (input, init = {}) => {
-  const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
-  const port = relays.get(url.host);
-  if (!port) return realFetch(input, init);
-  return realFetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, { ...init, headers: { ...(init.headers ?? {}), host: url.host } });
-};
-
-function fakeRoute({ legacyOnExpose } = {}) {
-  const gozar = createFakeGozar();
-  const record = { gatePort: null, origin: null, servers: [], hosts: [], get started() { return gozar.fake.state.effects.filter(e => e.type === 'expose' || e.type === 'ensure').length; },
-    get stopped() { return gozar.fake.state.effects.filter(e => e.type === 'close').length; }, id: null, die() { gozar.fake.change(record.id, { state: 'lost', published: null }); }, change(patch) { gozar.fake.change(record.id, patch); } };
-  const relayFor = async (origin, target) => {
-    const gatePort = Number(target.split(':').pop());
-    record.gatePort = gatePort; record.origin = origin;
-    const relay = http.createServer((req, res) => {
-      const forward = http.request({ host: '127.0.0.1', port: gatePort, method: req.method, path: req.url, headers: { ...req.headers, host: new URL(origin).host } }, answer => { res.writeHead(answer.statusCode, answer.headers); answer.pipe(res); });
-      forward.on('error', () => { res.writeHead(502); res.end(); });
-      req.pipe(forward);
-    });
-    const relayPort = await listenFixtureLoopback(relay);
-    record.servers.push(relay);
-    relays.set(new URL(origin).host, relayPort); record.hosts.push(new URL(origin).host);
-  };
-  for (const name of ['expose', 'ensureRoute']) {
-    const original = gozar[name];
-    gozar[name] = async request => {
-      const view = await original(request);
-      if (name === 'expose' || !relays.has(new URL(view.origin).host)) await relayFor(view.origin, request.target);
-      record.id = view.handle.id;
-      return view;
-    };
-  }
-  const closeAll = async () => { for (const host of record.hosts) relays.delete(host); for (const server of record.servers) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
-  return { gozar, record, closeAll };
-}
-
-// Retry a lost initial bind without changing an established trial home's identity.
-async function withTrialPort(home, start) {
-  const established = fs.existsSync(path.join(home, '.config/dot-bridge/as.json')) || fs.existsSync(path.join(home, '.config/dalan/as.json'));
-  return reservedPort({ attempts: 3, start: async port => {
-    try { return await start(port); }
-    catch (error) {
-      if (established || error.tryKind !== 'startup' || !/EADDRINUSE/.test(error.message)) throw error;
-      fs.rmSync(home, { recursive: true, force: true });
-      throw Object.assign(error, { code: 'EADDRINUSE' });
-    }
-  } });
-}
-
-// ---- a hosted run ------------------------------------------------------------------------------------------------------
-async function hostedRun(name, { argv = [], gozar, gozarFor, clock, fetchImpl, route: savedRoute, trialMs, noHome, consentAnswer = 'y\n', watchPublicIdentity: watchIdentity, revokeWorkerAccess, spawnServer, readyMs, probeMs, lookup } = {}) {
-  const home = path.join(tmp, name);
-  const route = fakeRoute();
-  if (savedRoute) writeRouteSetting(savedRoute, { XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`) });
-  const run = { out: '', input: new PassThrough(), controller: new AbortController(), home, route: route.record, errorContext: { started: false, shellCli: `'${path.join(repo, 'bin/dalan.mjs')}'` } };
-  const out = { write: text => {
-    run.out += text;
-    if (consentAnswer !== null && /Use this route\? \[y\/N\]/.test(text)) setImmediate(() => run.input.write(consentAnswer));
-  } };
-  run.finished = withTrialPort(home, port => runTry({
-    argv: ['--public', ...(noHome ? [] : ['--home', home]), '--port', String(port), ...argv], env: { PATH: process.env.PATH, XDG_CONFIG_HOME: path.join(tmp, `cfg-${name}`), XDG_STATE_HOME: path.join(tmp, `state-${name}`) },
-    out, input: run.input, signal: run.controller.signal, errorContext: run.errorContext, clock,
-    hosted: { interactive: true, gozar: gozar ?? gozarFor?.(route.gozar) ?? route.gozar, serverEnv: { DALAN_TEST_OAUTH: '1' }, fetchImpl, ...(watchIdentity ? { watchPublicIdentity: watchIdentity } : {}), ...(revokeWorkerAccess ? { revokeWorkerAccess } : {}), ...(spawnServer ? { spawnServer } : {}), ...(trialMs ? { trialMs } : {}), ...(readyMs ? { readyMs, probeMs, lookup } : {}) },
-  })).then(() => ({}), error => ({ error })).finally(() => route.closeAll());
-  run.gozar = route.gozar;
-  run.until = async (pattern, ms = 60_000) => {
-    for (let waited = 0; !pattern.test(run.out); waited += 50) {
-      if (waited > ms) throw new Error(`never saw ${pattern}\n${run.out.replace(/[0-9a-f]{64}/g, '<secret>')}`);
-      await sleepMs(50);
-    }
-    return run.out.match(pattern);
-  };
-  run.close = async () => { run.controller.abort(); return run.finished; };
-  // Sign-in needs only the URL; the job prompt becomes available after approval.
-  run.handoff = async () => ({ url: (await run.until(URL_LINE))[1] });
-  run.prompt = async () => {
-    const requestId = (await run.until(/claim only (req_[0-9a-f-]+),/))[1];
-    const phrase = (await run.until(/requested report \((bridge first report [0-9a-f]{8})\)/))[1];
-    return { requestId, phrase };
-  };
-  return run;
-}
 // The same run with the terminal answers and the raw output a few tests read directly.
 async function directRun(name, { argv = [], env = {}, hosted = {} } = {}) {
   const home = path.join(tmp, name);
@@ -1302,121 +1207,3 @@ async function failBeforeListening(t, name, { injectSpawn = false } = {}) {
 test('hosted startup keeps the configured path secret out of failure diagnostics', t => failBeforeListening(t, 'startup-secret'));
 test('hosted startup handles a fake child whose streams close before it listens', t =>
   failBeforeListening(t, 'startup-closed-streams', { injectSpawn: true }));
-
-// ---- the relay does not confirm the address in time --------------------------------------------------------------------
-// One behaviour per route Gozar starts. `ok` leaves the fake alone. `late` and `never` let the first confirmation through,
-// as the real relay does, and then the watch shows the address as not confirmed: for a moment, or for good.
-function unconfirmedRoutes(behaviours) {
-  const routes = [], seen = [], probed = Promise.withResolvers();
-  const gozarFor = base => ({ ...base, watchRoutes: async function* (request) {
-    if (!routes.includes(request.handle.id)) routes.push(request.handle.id);
-    const behaviour = behaviours[routes.indexOf(request.handle.id)] ?? 'ok';
-    let watches = 0;
-    for await (const event of base.watchRoutes(request)) {
-      // The first watch of a route is the wait for publication; the second is the one the handoff depends on.
-      watches = seen.filter(id => id === request.handle.id).length;
-      seen.push(request.handle.id);
-      if (behaviour === 'ok' || watches === 0) { yield event; continue; }
-      yield { ...event, route: { ...event.route, state: 'unverified', published: null, verification: { ...event.route.verification, status: 'unverified' } } };
-      // Late: confirmed only after Dalan has looked from outside once, so no timer is involved.
-      if (behaviour === 'late') { await probed.promise; yield { ...event, type: 'changed', sequence: event.sequence + 1 }; }
-    }
-  } });
-  const urls = [];
-  const fetchImpl = (input, init) => {
-    const url = String(input?.url ?? input);
-    urls.push(url);
-    const answer = fetch(input, init);
-    if (init?.headers?.connection === 'close') void answer.finally(probed.resolve).catch(() => {});
-    return answer;
-  };
-  const secrets = () => [...new Set(urls.flatMap(url => url.match(/[0-9a-f]{64}/g) ?? []))];
-  const lookup = async () => [{ address: '203.0.113.7', family: 4 }];
-  return { gozarFor, fetchImpl, lookup, secrets };
-}
-const unconfirmedRun = (name, behaviours, options = {}) => {
-  const fake = unconfirmedRoutes(behaviours);
-  return hostedRun(name, { readyMs: 5000, probeMs: 250, fetchImpl: fake.fetchImpl, lookup: fake.lookup, gozarFor: fake.gozarFor, ...options }).then(run => Object.assign(run, { secrets: fake.secrets }));
-};
-const count = (text, pattern) => text.match(new RegExp(pattern, 'g'))?.length ?? 0;
-const serverLog = run => fs.readFileSync(path.join(run.home, 'server.log'), 'utf8');
-function assertNoSecretPath(run) {
-  const secrets = run.secrets();
-  assert.ok(secrets.length, 'the trial used a secret path');
-  const log = serverLog(run);
-  for (const secret of secrets) {
-    assert.ok(!log.includes(secret), 'the server log never holds the secret path');
-    for (const line of run.out.split('\n').filter(line => line.includes(secret))) assert.match(line, URL_LINE, 'only the handoff line shows the secret path');
-  }
-}
-
-test('a late confirmation is waited for, and the server log says what the route check saw', async () => {
-  const run = await unconfirmedRun('late-proof', ['late']);
-  try {
-    await run.handoff();
-    assert.equal(run.route.started, 1);
-    assert.doesNotMatch(run.out, /trying once more/);
-    const log = serverLog(run);
-    assert.match(log, /route check \+[\d.]+s \S+: gozar state=unverified verification=unverified published=no/);
-    assert.match(log, /seen from this computer: DNS 1 addresses in \d+ ms; HTTPS HTTP \d+ in \d+ ms/);
-    assert.match(log, /gozar state=usable verification=verified published=yes/);
-    assertNoSecretPath(run);
-  } finally { await run.close(); }
-});
-
-test('an unconfirmed link is closed and tried once more without a second question, and the second try works', async () => {
-  const run = await unconfirmedRun('second-works', ['never', 'ok']);
-  try {
-    const { url } = await run.handoff();
-    assert.equal(count(run.out, 'did not confirm the link, so Dalan closed it and is trying once more'), 1);
-    assert.equal(run.route.started, 2);
-    assert.equal(run.route.stopped, 1, 'the first route is closed before the second is used');
-    assert.equal(count(run.out, 'Use this route\\?'), 1, 'consent is asked once');
-    assert.equal(new URL(url).host, run.route.hosts[1], 'the link is the second route');
-    assert.match(serverLog(run), /gozar did not confirm the same public address before the handoff deadline/, 'the first try stays in the log');
-    assertNoSecretPath(run);
-  } finally { await run.close(); }
-  assert.equal(run.route.stopped, 2);
-});
-
-test('when neither try is confirmed, one sentence says what happened and what to do', async () => {
-  const run = await unconfirmedRun('never-confirmed', ['never', 'never']);
-  const result = await run.finished;
-  assert.equal(result.error?.message, tryHostedInternals.relayFailure(`node ${run.errorContext.shellCli}`));
-  assert.equal(result.error.tryKind, 'route');
-  assert.doesNotMatch(run.out, /Connector name:/);
-  assert.equal(count(run.out, 'trying once more'), 1);
-  assert.equal(run.route.started, 2, 'there is no third try');
-  assert.equal(run.route.stopped, 2);
-});
-
-test('a second try that the relay refuses ends with the same sentence and no third try', async () => {
-  let exposes = 0;
-  const fake = unconfirmedRoutes(['never']);
-  const gozarFor = base => {
-    const wrapped = fake.gozarFor(base);
-    return { ...wrapped, expose: async request => {
-      const view = await wrapped.expose(request);
-      // As the real Gozar does it: the route exists, fails its check, and the error names it.
-      if (++exposes > 1) throw Object.assign(new Error('The route did not pass publication validation and was withdrawn'), { code: 'verification_failed', route: view });
-      return view;
-    } };
-  };
-  const run = await hostedRun('second-refused', { readyMs: 5000, probeMs: 250, fetchImpl: fake.fetchImpl, gozarFor });
-  const result = await run.finished;
-  assert.match(result.error?.message ?? '', /did not confirm the link, so no link was handed out; start the trial again later, or run `.+ try --local`/);
-  assert.equal(exposes, 2);
-  assert.doesNotMatch(run.out, /Connector name:/);
-});
-
-test('Ctrl-C during the second try stops it and removes its route', async () => {
-  const run = await unconfirmedRun('stop-second', ['never', 'never']);
-  await run.until(/trying once more/);
-  await run.until(/trying once more[\s\S]*metadata verified/);
-  const result = await run.close();
-  assert.equal(result.error, undefined, result.error?.message);
-  assert.doesNotMatch(run.out, /no link was handed out|Connector name:/);
-  assert.equal(run.route.started, 2);
-  assert.equal(run.route.stopped, 2);
-  assert.match(run.out, /Public route removed\. Bridge stopped\./);
-});
