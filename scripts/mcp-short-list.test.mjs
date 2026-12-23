@@ -175,6 +175,8 @@ test('dalan_more lists the names, says how to use one, and runs it as a direct c
   for (const name of ['dalan_work_use', 'dalan_work_offer', 'dalan_submit', 'dalan_cancel']) assert.doesNotMatch(listed, new RegExp(`^${name}:`, 'm'));
   assert.match(listed, /^dalan_accept: .*dalan accept REQUEST_ID/m);
 
+  for (const [tool, args] of [['', {}], ['', undefined], [undefined, {}]]) assert.equal(textOf(await more(tool, args)), listed, JSON.stringify([tool, args]));
+
   const how = (await more('dalan_tell')).result.structuredContent;
   assert.deepEqual(how.inputSchema.required, ['text']);
 
@@ -187,7 +189,7 @@ test('dalan_more lists the names, says how to use one, and runs it as a direct c
   assert.equal(ran.spawned[0].command[0], 'tell');
   assert.deepEqual(ran.worked, [{ name: 'dalan_work_recover', args: { request_id: ID } }]);
 
-  for (const [tool, args] of [['no_such_tool', {}], ['dalan_more', {}], [undefined, {}], ['dalan_tell', '{"text":"x"}']]) {
+  for (const [tool, args] of [['no_such_tool', {}], ['dalan_more', {}], [undefined, { text: 'x' }], ['dalan_tell', '{"text":"x"}']]) {
     assert.equal((await more(tool, args)).result.isError, true, String(tool));
   }
 });

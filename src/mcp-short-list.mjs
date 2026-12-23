@@ -83,7 +83,9 @@ export function shortListHandler(inner) {
     const { name: _door, arguments: given = {}, ...rest } = message.params;
     if (!isRecord(given)) return { result: badRequest('arguments must be an object') };
     if (Object.keys(given).some(key => key !== 'tool' && key !== 'arguments')) return { result: badRequest('dalan_more takes only tool and arguments; put the arguments of the other tool inside arguments') };
-    const { tool: name, arguments: args } = given;
+    // Small models ask for the names with tool "" or arguments {}.
+    const name = given.tool === '' ? undefined : given.tool;
+    const args = name === undefined && isRecord(given.arguments) && !Object.keys(given.arguments).length ? undefined : given.arguments;
     if (name === undefined && args !== undefined) return { result: badRequest('arguments needs tool') };
     const full = await fullList(message, options);
     if (name === undefined) {
