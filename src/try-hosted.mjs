@@ -146,7 +146,7 @@ export async function closeAbandonedTrialRoutes({ gozar, gozarHome, shareDir, ow
   return closed;
 }
 
-// A stable route keeps its home (and so its sign-in). A temporary route gets a new address, which needs a new home: a bare
+// A stable route keeps its home and address, but no sign-in between runs. A temporary route gets a new address, which needs a new home: a bare
 // command makes one, so a folder is named only when the user chose one and the next run must not reuse it.
 export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable, chosen }) => `${cli} try --public${route === undefined ? '' : ` --route ${shellQuote(route)}`}${stable || chosen ? ` --home ${shellQuote(stable ? home : freshHome)}` : ''}`;
 

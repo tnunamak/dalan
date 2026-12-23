@@ -745,7 +745,7 @@ test('a trial states its local shutdown limit and attempts route cleanup when th
 
 const savedSetting = name => ({ version: 2, requirements: {}, gozarHome: path.join(tmp, `gozar-${name}`), routeName: null, routeId: 'dalan-main', origin: 'https://fake-90.route.invalid', bridgeHome: null });
 
-test('a saved durable route reuses one home, so its address and sign-in survive a restart; a session trial gets a new home each run', async () => {
+test('a saved durable route reuses one home, so its address survives a restart (its sign-in does not); a session trial gets a new home each run', async () => {
   const oldHome = process.env.HOME;
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dfh-')); // short: the admin socket path has a length limit
   process.env.HOME = fakeHome;
