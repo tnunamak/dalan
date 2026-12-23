@@ -247,7 +247,9 @@ function walker({ spec, home, commands, account }) {
       const get = dalan(readme('dalan get REQUEST_ID --json').replace('REQUEST_ID', requestId));
       expect(await finish(get, 60_000) === 0, 'dalan get failed');
       const job = JSON.parse(get.text.slice(get.text.indexOf('{'), get.text.lastIndexOf('}') + 1));
-      expect(job.status === 'finished' && job.report?.result === REPORT, `dalan get shows ${job.status}, not the finished report`);
+      expect(job.status === 'finished' && job.report?.outcome === 'completed' && job.report.result === REPORT,
+        `dalan get shows the job ${job.status}, outcome ${job.report?.outcome ?? 'none'}, not completed with the worker's report`);
+      return `a worker signed in and finished the first job; dalan get shows it ${job.status}, outcome ${job.report.outcome}`;
     },
 
     async public() {
@@ -281,8 +283,8 @@ function walker({ spec, home, commands, account }) {
   walk.run = async name => {
     sessions.length = 0;
     walk.output = '';
-    let failure;
-    try { await steps[name](); }
+    let failure, proof;
+    try { proof = await steps[name](); }
     catch (error) { failure = error; }
     // What the step showed, before the walk's own Ctrl-C adds to it.
     walk.output = sessions.at(-1)?.text ?? '';
@@ -298,6 +300,7 @@ function walker({ spec, home, commands, account }) {
     for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch { /* it ended by itself */ }
     if (left.length) failure = new Error(`${failure ? `${failure.message}; ` : ''}${left.length} process(es) were left running`);
     if (failure) throw failure;
+    return proof;
   };
   return walk;
 }
@@ -331,8 +334,8 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
       const started = performance.now();
       const seconds = () => `${((performance.now() - started) / 1000).toFixed(1)} s`;
       try {
-        await walk.run(name);
-        say(`PASS ${name} ${seconds()}`);
+        const proof = await walk.run(name);
+        say(`PASS ${name} ${seconds()}${proof ? `: ${proof}` : ''}`);
       } catch (error) {
         failed++;
         say(`FAIL ${name} ${seconds()}: ${hideSecrets(error.message)}`);
