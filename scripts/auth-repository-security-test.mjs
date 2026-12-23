@@ -342,13 +342,19 @@ test('R2: diff display uses the redacted patch BEFORE truncation', () => {
   } finally { ws.diff = originalDiff; }
 });
 
-test('I2: binary patch displays are withheld rather than exposing encoded secret blobs', () => {
-  const a = open({ scope_paths: ['binary.mjs'] });
+test('I2: a binary file that holds a secret is left out of the patch and named, and no binary patch is displayed', () => {
+  const a = open({ scope_paths: ['binary.mjs', 'image.bin'] });
   assert(!ws.read(a.id, a.claim, 'fixture-subject', 'binary.mjs').text.includes(token));
+  // The file holds the secret already in the commit: a binary patch of any change to it would carry the secret, encoded.
   fs.appendFileSync(path.join(a.dir, 'binary.mjs'), 'safe change\n');
+  const held = ws.diff(a.dir, base);
+  assert.equal(held.patch, '');
+  assert.deepEqual(held.omissions, [{ path: 'binary.mjs', size: null, reason: 'secret_in_file' }]);
+  fs.writeFileSync(path.join(a.dir, 'binary.mjs'), Buffer.from(`before\0${token}\nafter\n`));
+  fs.writeFileSync(path.join(a.dir, 'image.bin'), Buffer.from([0x50, 0, 1, 2]));
   const raw = ws.diff(a.dir, base).patch;
   assert.match(raw, /GIT binary patch/);
-  fs.writeFileSync(path.join(a.dir, 'binary.mjs'), Buffer.from(`before\0${token}\nafter\n`));
+  fs.rmSync(path.join(a.dir, 'image.bin'));
   ws.apply(a.id, a.claim, 'fixture-subject', raw);
   const result = ws.result(a.id, a.claim, 'fixture-subject');
   assert.match(result.diff_preview, /binary diff withheld/); assert(!result.diff_preview.includes('GIT binary patch'));
