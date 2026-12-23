@@ -698,8 +698,9 @@ export function addWorker(file,name,settings={}) {
 }
 // Remove `name`; its repository grants go with it, and the audit line records them as the `before` list so a later add of the
 // same name starts from none. Removal never waits for the worker's claimed jobs: the service fences them when told (v3 W6.1).
-export function removeWorker(file,name,lenders=new Set()) {
+export function removeWorker(file,name,authDir) {
   if(!validWorkerName(name)) fail('invalid worker name');
+  const lenders=authDir?lenderNames(authDir):new Set();
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
@@ -898,6 +899,18 @@ export function lenderNames(authDir) {
     return new Set(db.prepare('SELECT worker FROM app_workers').all().map(row=>row.worker));
   } catch { return new Set(); }
   finally { try { db?.close(); } catch {} }
+}
+// The owner makes a worker of their own under a name that a click once used: it is no lender's from then on, and no approval of
+// it is accepted any more (app-approval.mjs). This only takes away; nothing here can let anyone in.
+export function forgetLenderName(authDir,name) {
+  const file=path.join(authDir,'as.sqlite');
+  if(!fs.existsSync(file)) return;
+  const db=new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_workers'").get())
+      db.prepare('DELETE FROM app_workers WHERE worker=?').run(name);
+  } finally { db.close(); }
 }
 // The workers a job that names none can go to: not one made for a lender (`lenders` of the profile).
 export const ownWorkers=profile=>[...profile.workers.keys()].filter(name=>!profile.lenders?.has(name));

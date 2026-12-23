@@ -84,6 +84,7 @@ Dalan makes the worker if it does not exist, without a restart. The worker has t
 - A new click ID for the same worker and circle ends the old approval, with its key, and makes a new one.
 - A new click with another key than the name's last one takes back the tools that the owner granted to the name. What every worker has stays, and a tool that the owner revoked stays revoked. A new click with the same key changes no tools.
 - A name that this feature did not make itself is refused (`name_in_use`). So a click never takes over a worker that the person already has.
+- The person on this computer can take such a name for a worker of their own (`dalan worker remove`, then `dalan worker add`). From then on it is theirs: no approval of it is accepted, and a click for it is refused (`name_in_use`).
 - A worker name belongs to the first circle that used it. A click for another circle is refused (`name_of_other_circle`), also after every approval of that name has ended, because jobs and notes sent to the name were meant for the first circle. The same circle may use its name again. So give each circle worker names of its own.
 
 ### 3. The end
@@ -94,7 +95,7 @@ Dalan makes the worker if it does not exist, without a restart. The worker has t
 {"id":"a3","ok":true,"ended":["<click ID>"]}
 ```
 
-`end` ends one approval. `end_circle` ends every approval of one circle. `ended` lists the approvals that this message ended. It is empty if nothing was standing. **Say "ended" to the person only after this answer.** From the answer on, every request of that lender is refused, also during a job. That includes a request that Dalan was still working on: its result is not sent. What such a call had already done is not taken back, for example a message that a tool from the owner was sending. The job then has no worker, and the app decides what happens to it. A job that the lender had taken keeps the name's place for its lease, up to an hour. So cancel the job (`dalan cancel`): until then, a new click for the same name takes no other job. (For a job with more than text, see [When the borrower stops a job](#when-the-borrower-stops-a-job).)
+`end` ends one approval. `end_circle` ends every approval of one circle. `ended` lists the approvals that this message ended. It is empty if nothing was standing. **Say "ended" to the person only after this answer.** From the answer on, every request of that lender is refused, also during a job. That includes a request that Dalan was still working on: its result is not sent. What such a call had already done is not taken back, for example a message that a tool from the owner was sending. The job then has no worker, and the app decides what happens to it. A job that the lender had taken keeps the name's place for its lease (an hour, unless `limits.json` sets `claim_lease_ms`). So cancel the job (`dalan cancel`): until then, a new click for the same name takes no other job. (For a job with more than text, see [When the borrower stops a job](#when-the-borrower-stops-a-job).)
 
 A click ID that was ended stays ended, also when `end` arrives before the click. To approve again, make a new click ID.
 

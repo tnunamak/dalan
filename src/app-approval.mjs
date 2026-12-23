@@ -46,8 +46,11 @@ function appRecords(store) {
   let open = false, shut = false;
   const byClick = click => db.prepare('SELECT * FROM app_clicks WHERE click=?').get(click);
   const byClient = clientId => typeof clientId === 'string' ? db.prepare('SELECT * FROM app_clicks WHERE client_id=?').get(clientId) : undefined;
-  // Standing: not ended by the app, and its connection not revoked by anything else (`dalan connect revoke`).
-  const stands = row => !!row && row.ended_at === null && store.connectionIsLive(row.connection_id);
+  // Names that a click made. The owner takes one away by adding a worker of their own under it (forgetLenderName, workers.mjs).
+  const madeWorker = worker => !!db.prepare('SELECT 1 FROM app_workers WHERE worker=?').get(worker);
+  // Standing: not ended by the app, its connection not revoked by anything else (`dalan connect revoke`), and its worker name
+  // still a lender's.
+  const stands = row => !!row && row.ended_at === null && store.connectionIsLive(row.connection_id) && madeWorker(row.worker);
   const unended = () => db.prepare('SELECT * FROM app_clicks WHERE ended_at IS NULL').all();
   const markEnded = (click, reason) => db.prepare('UPDATE app_clicks SET ended_at=?,ended_reason=? WHERE click=? AND ended_at IS NULL').run(store.now(), reason, click);
   return {
@@ -89,7 +92,7 @@ function appRecords(store) {
     lastKey: worker => db.prepare('SELECT k.key FROM app_clicks k JOIN connections c USING(connection_id) WHERE k.worker=? ORDER BY c.rowid DESC LIMIT 1').get(worker)?.key,
     // Ended approvals count: what was sent to the name, and what it kept, was meant for that circle.
     usedByOtherCircle: (worker, circle) => !!db.prepare('SELECT 1 FROM app_clicks WHERE worker=? AND circle<>? LIMIT 1').get(worker, circle),
-    madeWorker: worker => !!db.prepare('SELECT 1 FROM app_workers WHERE worker=?').get(worker),
+    madeWorker,
     madeWorkers: () => db.prepare('SELECT worker FROM app_workers').all().map(row => row.worker),
     rememberWorker(worker) { db.prepare('INSERT OR IGNORE INTO app_workers(worker) VALUES(?)').run(worker); },
   };

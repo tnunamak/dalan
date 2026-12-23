@@ -13,7 +13,7 @@ import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest 
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
-import { parseWorkers, addWorker, validWorkerName, lenderNames, NEW_WORKER } from './workers.mjs';
+import { parseWorkers, addWorker, validWorkerName, lenderNames, forgetLenderName, NEW_WORKER } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
@@ -424,7 +424,7 @@ function prepareHome(o, profile) {
   const config = defaultPath(o.home, '.config/dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
   if (!profile.existing) writePrivate(profile.file, `${JSON.stringify(profile.value, null, 2)}\n`);
-  for (const name of profile.added ?? []) addWorker(profile.file, name);
+  for (const name of profile.added ?? []) { addWorker(profile.file, name); forgetLenderName(config, name); }
   initAsFiles(config, { publicUrl: o.origin, loopback: o.local === true });
   const envFile = path.join(config, 'env');
   if (!fs.existsSync(envFile)) writePrivate(envFile, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`);

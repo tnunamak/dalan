@@ -4,9 +4,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { installService } from '../src/service.mjs';
-import { appWorld, job, lender, newClick, pairHostedWorker, pass, session, submitJob } from '../src/test-support/app-line-fixture.mjs';
+import { lenderNames } from '../src/workers.mjs';
+import { defaultPath } from '../src/paths.mjs';
+import { installBox, makeRoot } from '../src/test-support/service-install-box.mjs';
+import { appWorld, job, lender, newClick, pairHostedWorker, pass, passRequest, session, submitJob } from '../src/test-support/app-line-fixture.mjs';
 
 const configFile = (world, name) => path.join(world.home, '.config/dalan', name);
 async function start(t) {
@@ -123,4 +127,47 @@ test('another key under a lender\'s name starts with what every worker has; the 
 
   const holders = JSON.parse(world.must('tool', 'list', '--json')).tools.find(tool => tool.name === 'post_message').workers;
   assert.deepEqual(holders, ['local'], 'the grants of other workers are not touched');
+});
+
+test('a name that the owner removes and adds again is a worker of their own', { timeout: 120_000 }, async t => {
+  let { world, app } = await start(t);
+  const ended = await approved(app), standing = await approved(app, lender('lender-b1')), kept = await approved(app, lender('lender-c1'));
+  await app.ask('end', { click: ended.one.click });
+  const takeForOwn = name => { world.must('worker', 'remove', name); world.must('worker', 'add', name); };
+  const writeEntry = (name, fields) => {
+    const file = configFile(world, 'workers.json'), profile = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(profile.workers[name], fields);
+    fs.writeFileSync(file, JSON.stringify(profile));
+  };
+  takeForOwn(ended.one.worker);
+  await app.stop();
+  takeForOwn(standing.one.worker); // no service runs, so nothing revokes this approval
+  // What the owner or anyone writes into an entry does not decide whose it is: here each looks like the other's.
+  writeEntry(ended.one.worker, { workspaceAllowed: false });
+  writeEntry(kept.one.worker, { workspaceAllowed: true });
+  app = await world.start();
+  assert.deepEqual((await app.standing([standing.one.click, kept.one.click])).standing, [kept.one.click]);
+  assert.notEqual((await passRequest(world, standing.approval, standing.one)).status, 200, 'the old lender gets no pass under the owner\'s name');
+  assert.deepEqual(listed(world, standing.one.worker).map(row => row.signed_in), [false]);
+  const unnamed = world.cli('connect', 'signal-token');
+  assert.match(unnamed.stderr, /configured: local, lender-a1, lender-b1\s*$/, 'the two taken names count, the lender\'s does not');
+  for (const name of [ended.one.worker, standing.one.worker]) {
+    world.must('connect', 'signal-token', '--worker', name);
+    assert.equal((await app.approve(lender(name))).error, 'name_in_use', 'a later click leaves the owner\'s worker alone');
+  }
+  world.must('worker', 'remove', 'local'); // the owner has others
+});
+
+test('a service reinstall that adds a name which a click once used takes it for the owner', async t => {
+  const root = makeRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const box = installBox(root, 'owner'), config = defaultPath(box.home, '.config/dot-bridge');
+  await installService({ ...box.options(), gozar: true }, box.seams);
+  // What a click leaves behind for a name whose worker the owner has since removed: the record that a click made it.
+  const db = new DatabaseSync(path.join(config, 'as.sqlite'));
+  db.exec("CREATE TABLE IF NOT EXISTS app_workers(worker TEXT PRIMARY KEY) WITHOUT ROWID; INSERT INTO app_workers VALUES('lender-a1')");
+  db.close();
+  await installService({ ...box.options({ workers: ['muse', 'lender-a1'] }), gozar: true }, box.seams);
+  assert.ok(Object.hasOwn(JSON.parse(fs.readFileSync(path.join(config, 'workers.json'), 'utf8')).workers, 'lender-a1'));
+  assert.ok(!lenderNames(config).has('lender-a1'), 'the name is the owner\'s');
 });

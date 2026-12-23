@@ -79,7 +79,7 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, lenderNames, ownWorkers, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, lenderNames, forgetLenderName, ownWorkers, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -171,13 +171,14 @@ function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
 
 // Add or remove a worker name in workers.json. A running service reads the names once at start, so the reply names the one
 // restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
-async function workerAddRemove({action,name,file,root,request,operator}) {
+async function workerAddRemove({action,name,file,root,authDir,request,operator}) {
   const dbFile=path.join(root,'bridge.db');
   let revoked=false,fenced=[],held=[],fenceStatus='unconfirmed';
   if(action==='add') {
     const db=openBridgeDatabaseIfPresent(dbFile);
     try {
       if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      forgetLenderName(authDir,name); // the owner's now, also if a click once made the name
       if(db) {
         db.exec('PRAGMA busy_timeout=5000');
         if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
@@ -185,7 +186,7 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
     } finally { db?.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
-    removeWorker(file,name,lenderNames(defaultPath(home,'.config/dot-bridge')));
+    removeWorker(file,name,authDir);
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
     try {
@@ -990,7 +991,7 @@ async function main() {
       }
       if(action==='add'||action==='remove') {
         if(!name||repo!==undefined||extra.length) throw new Error(`usage: dalan worker ${action} NAME [--json]`);
-        const {text,...summary}=await workerAddRemove({action,name,file,root,request,operator});
+        const {text,...summary}=await workerAddRemove({action,name,file,root,authDir:defaultPath(home,'.config/dot-bridge'),request,operator});
         if(json) result=summary; else { result=text; plainOutput=true; }
         break;
       }
