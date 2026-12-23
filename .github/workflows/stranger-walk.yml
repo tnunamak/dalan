@@ -13,6 +13,8 @@ on:
       - README.md
       - 'src/try*.mjs'
       - 'src/service*.mjs'
+      - 'src/as*.mjs'
+      - src/connect-cli.mjs
       - src/setup.mjs
       - src/gozar-routes.mjs
       - package.json
@@ -37,7 +39,9 @@ jobs:
         name: [Local steps, Public trial]
         include:
           - name: Local steps
-            steps: install,local,agent
+            steps: install,local,agent,service
+            # The hosted runner is discarded after the job, so the walk may install a real service in its account.
+            account: --throwaway-account
           - name: Public trial
             steps: install,public
     runs-on: ${{ matrix.os }}
@@ -49,12 +53,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Start the user service manager
+        if: runner.os == 'Linux' && matrix.account
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Follow the README
         env:
           VERSION: ${{ inputs.version }}
           STEPS: ${{ matrix.steps }}
+          ACCOUNT: ${{ matrix.account }}
         run: |
           if [ -z "$VERSION" ]; then
             VERSION="$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
           fi
-          node scripts/stranger-walk.mjs --package "$VERSION" --steps "$STEPS"
+          node scripts/stranger-walk.mjs --package "$VERSION" --steps "$STEPS" $ACCOUNT

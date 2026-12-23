@@ -2,18 +2,21 @@
 // A machine that has never had Dalan follows README.md, as a new user would. Run before every release:
 //   node scripts/stranger-walk.mjs --package 0.9.106
 //   node scripts/stranger-walk.mjs --package ./tnunamak-dalan-X.Y.Z.tgz --steps install,local
+//   node scripts/stranger-walk.mjs --package 0.9.106 --throwaway-account   (a machine or account you will discard)
 // It installs into an empty temporary HOME and runs the README's own commands. It prints one line per step and exits 1
 // when any step fails. The `public` step opens a real public route through a relay on the internet.
+// The `service` step installs a real service, which the system's service manager only reads from the account's own home,
+// so it needs --throwaway-account and an account that has no Dalan data.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
-import { beginPairing, workJob } from '../src/demo-worker.mjs';
+import { DEMO_REDIRECT, beginPairing, workJob } from '../src/demo-worker.mjs';
 
 const PACKAGE = '@tnunamak/dalan';
-export const STEPS = ['install', 'local', 'agent', 'public'];
+export const STEPS = ['install', 'local', 'agent', 'service', 'public'];
 const REPORT = 'bridge first report';
 
 // Every command line inside the README's `sh` blocks.
@@ -21,6 +24,13 @@ export function readmeCommands(markdown) {
   return [...markdown.matchAll(/^```sh\r?\n([\s\S]*?)^```/gm)]
     .flatMap(block => block[1].split('\n').map(line => line.trim()))
     .filter(line => line && !line.startsWith('#'));
+}
+
+// A README command that takes a long argument is named by how it starts.
+export function readmeCommandStarting(commands, start) {
+  const found = commands.find(command => command.startsWith(start));
+  if (!found) throw new Error(`README.md no longer has a command that starts with: ${start}`);
+  return found;
 }
 
 export function readmeCommand(commands, command) {
@@ -114,16 +124,30 @@ function start(argv, { env, cwd, terminal = false }) {
   return session;
 }
 
-// Processes that still name this run's HOME. Only this run made that directory, so only this run started them.
-const leftIn = home => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n')
-  .filter(line => line.includes(`${home}${path.sep}`)).map(line => Number.parseInt(line, 10)).filter(pid => pid > 0 && pid !== process.pid);
+// Processes that still name a path only this run made, so only this run started them.
+const leftIn = marks => spawnSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n')
+  .filter(line => marks.some(mark => line.includes(mark))).map(line => Number.parseInt(line, 10)).filter(pid => pid > 0 && pid !== process.pid);
+
+// What an earlier Dalan left in an account. The walk neither counts such an account as new nor touches it.
+export function dalanTraces(home) {
+  const data = ['.local/lib/node_modules/@tnunamak/dalan', '.local/share/dalan-service', '.local/share/dalan-one', '.local/share/dalan-trial', '.local/share/dot-bridge', '.config/dot-bridge', '.config/dalan'];
+  const units = ['.config/systemd/user', 'Library/LaunchAgents'].flatMap(dir => {
+    try { return fs.readdirSync(path.join(home, dir)).filter(name => /dalan|dot-bridge/i.test(name)).map(name => `${dir}/${name}`); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  });
+  return [...data.filter(name => fs.existsSync(path.join(home, name))), ...units];
+}
 
 const expect = (condition, message) => { if (!condition) throw new Error(message); };
 const noStackTrace = text => expect(!/^\s+at .*(:\d+:\d+|node:)/m.test(text), 'a stack trace was printed');
 
-function walker({ spec, home, commands }) {
+function walker({ spec, home, commands, account }) {
+  // A real account also needs what names its service manager's session.
+  const kept = ['PATH', 'TMPDIR', 'LANG', 'LC_ALL', ...(account ? ['USER', 'LOGNAME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'] : [])];
+  // In a real account other processes name its home, so only what this walk installed is named there.
+  const marks = account ? [`${home}/.local/lib/node_modules/${PACKAGE}/`, `${home}/.local/share/dalan`] : [`${home}${path.sep}`];
   const env = {
-    ...Object.fromEntries(['PATH', 'TMPDIR', 'LANG', 'LC_ALL'].filter(name => process.env[name]).map(name => [name, process.env[name]])),
+    ...Object.fromEntries(kept.filter(name => process.env[name]).map(name => [name, process.env[name]])),
     HOME: home, TERM: 'xterm', WALK_PACKAGE: spec,
   };
   // The terminal output a failure is explained with.
@@ -188,6 +212,41 @@ function walker({ spec, home, commands }) {
       expect(code === 0, `exit status ${code}`);
     },
 
+    // The lasting setup: a service, one connected worker, the README's first job and its result.
+    async service() {
+      expect(account, 'the service step installs a real service: run it with --throwaway-account on a machine you will discard');
+      const readme = command => readmeCommand(commands, command);
+      const install = dalan(`${readme('dalan service install --worker assistant')} --accept-same-uid --local`, { terminal: true });
+      walk.installed = true;
+      expect(await finish(install, 180_000) === 0, 'the service install failed');
+      const [, urlFile] = await install.until(/Connector URL \(keep private\): in (.+)$/m, 1_000);
+      const open = dalan(readme('dalan connect start --worker assistant'), { terminal: true });
+      expect(await finish(open, 60_000) === 0, 'dalan connect start failed: no worker can be connected to this install');
+
+      const signal = AbortSignal.timeout(180_000);
+      const url = fs.readFileSync(urlFile.trim(), 'utf8').trim();
+      const pairing = await beginPairing(url, { clientName: 'stranger walk', signal });
+      const pending = dalan(readme('dalan connect pending'));
+      expect(await finish(pending, 60_000) === 0 && pending.text.includes(pairing.code), `dalan connect pending does not show the code ${pairing.code}`);
+      // A worker on this computer also needs its exact callback confirmed, as `connect pending` says.
+      const approve = dalan(`${readme('dalan connect approve CODE --worker assistant').replace('CODE', pairing.code)} --confirm-redirect '${DEMO_REDIRECT}'`, { terminal: true });
+      // The person at the terminal reads the digest and types its first characters.
+      const [, digest] = await approve.until(/type the first 6 characters of the digest shown above \(([0-9a-f]{6})\): /, 60_000);
+      approve.type(`${digest}\r`);
+      expect(await finish(approve, 60_000) === 0, 'dalan connect approve failed');
+      const token = await pairing.complete();
+
+      const submit = dalan(readmeCommandStarting(commands, 'dalan submit --worker assistant --execution none'), { terminal: true });
+      const [requestId] = await submit.until(/req_[0-9a-f]+(?:-[0-9a-f]+)*(?=\W)/, 60_000);
+      await workJob(url, token, requestId, { claimant: 'stranger-walk', report: REPORT, signal });
+      expect(await finish(submit, 120_000) === 0, 'dalan submit --wait did not end with the finished job');
+      expect(submit.text.includes(REPORT), 'dalan submit --wait did not print the report');
+      const get = dalan(readme('dalan get REQUEST_ID --json').replace('REQUEST_ID', requestId));
+      expect(await finish(get, 60_000) === 0, 'dalan get failed');
+      const job = JSON.parse(get.text.slice(get.text.indexOf('{'), get.text.lastIndexOf('}') + 1));
+      expect(job.status === 'finished' && job.report?.result === REPORT, `dalan get shows ${job.status}, not the finished report`);
+    },
+
     async public() {
       const run = dalan(readmeCommand(commands, 'dalan try --public'), { terminal: true });
       await run.until(/Use this route\? \[y\/N\]/, 120_000);
@@ -210,6 +269,12 @@ function walker({ spec, home, commands }) {
     },
   };
 
+  // The service outlives its step, so the walk removes it with the product's own command.
+  const removeService = async () => {
+    const uninstall = dalan('dalan service uninstall --revoke workers --revoke requesters', { terminal: true });
+    expect(await finish(uninstall, 120_000) === 0, `the walk could not remove its service: ${lastLines(uninstall.text, 3).join(' ')}`);
+  };
+
   walk.run = async name => {
     sessions.length = 0;
     walk.output = '';
@@ -219,7 +284,14 @@ function walker({ spec, home, commands }) {
     // What the step showed, before the walk's own Ctrl-C adds to it.
     walk.output = sessions.at(-1)?.text ?? '';
     for (const session of sessions) await session.close();
-    const left = leftIn(home);
+    if (walk.installed) {
+      walk.installed = false;
+      // A refused install leaves nothing to remove, so only a step that passed requires the removal to work.
+      try { await removeService(); }
+      catch (error) { failure ??= error; }
+      for (const session of sessions) await session.close();
+    }
+    const left = leftIn(marks);
     for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch { /* it ended by itself */ }
     if (left.length) failure = new Error(`${failure ? `${failure.message}; ` : ''}${left.length} process(es) were left running`);
     if (failure) throw failure;
@@ -228,18 +300,26 @@ function walker({ spec, home, commands }) {
 }
 
 export async function main(argv = process.argv.slice(2), say = line => process.stdout.write(`${line}\n`)) {
-  const { values } = parseArgs({ args: argv, options: { package: { type: 'string' }, steps: { type: 'string', default: STEPS.join(',') } } });
+  const { values } = parseArgs({ args: argv, options: { package: { type: 'string' }, steps: { type: 'string', default: STEPS.join(',') }, 'throwaway-account': { type: 'boolean', default: false } } });
+  const account = values['throwaway-account'];
   const asked = values.steps.split(',').map(step => step.trim()).filter(Boolean);
   if (!values.package || !asked.length || asked.some(step => !STEPS.includes(step))) {
-    process.stderr.write(`usage: node scripts/stranger-walk.mjs --package <version or tarball> [--steps ${STEPS.join(',')}]\n`);
+    process.stderr.write(`usage: node scripts/stranger-walk.mjs --package <version or tarball> [--steps ${STEPS.join(',')}] [--throwaway-account]\n`);
     return 2;
   }
   const spec = /^\d+\.\d+\.\d+/.test(values.package) && !fs.existsSync(values.package)
     ? `${PACKAGE}@${values.package}` : path.resolve(values.package);
   const commands = readmeCommands(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8'));
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'walk-')));
-  const walk = walker({ spec, home, commands });
-  const interrupted = () => { for (const child of running) child.kill('SIGTERM'); fs.rmSync(home, { recursive: true, force: true }); process.exit(130); };
+  const home = fs.realpathSync(account ? os.userInfo().homedir : fs.mkdtempSync(path.join(os.tmpdir(), 'walk-')));
+  const traces = account ? dalanTraces(home) : [];
+  if (traces.length) {
+    process.stderr.write(`--throwaway-account needs an account that has never had Dalan; this one has: ${traces.join(', ')}\n`);
+    return 2;
+  }
+  const walk = walker({ spec, home, commands, account });
+  // An account's home is never removed; the temporary one always is.
+  const discard = () => { if (!account) fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }); };
+  const interrupted = () => { for (const child of running) child.kill('SIGTERM'); discard(); process.exit(130); };
   process.once('SIGINT', interrupted).once('SIGTERM', interrupted);
   let failed = 0;
   try {
@@ -259,7 +339,7 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
     }
   } finally {
     process.off('SIGINT', interrupted).off('SIGTERM', interrupted);
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+    discard();
   }
   return failed ? 1 : 0;
 }

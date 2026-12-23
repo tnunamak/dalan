@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { hideSecrets, lastLines, readmeCommand, readmeCommands } from './stranger-walk.mjs';
+import { dalanTraces, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
 const heading = '## Give your connected agent a job';
@@ -60,7 +60,9 @@ test('the release walk reads its commands from the README shell blocks only', ()
 
 test('the published README still has every command the release walk runs', () => {
   const commands = readmeCommands(readme);
-  for (const command of ['npm install -g --prefix "$HOME/.local" @tnunamak/dalan', 'export PATH="$HOME/.local/bin:$PATH"', 'dalan --version', 'dalan try --local </dev/null', 'dalan try --local', 'dalan try --public']) readmeCommand(commands, command);
+  for (const command of ['npm install -g --prefix "$HOME/.local" @tnunamak/dalan', 'export PATH="$HOME/.local/bin:$PATH"', 'dalan --version', 'dalan try --local </dev/null', 'dalan try --local', 'dalan try --public',
+    'dalan service install --worker assistant', 'dalan connect start --worker assistant', 'dalan connect pending', 'dalan connect approve CODE --worker assistant', 'dalan get REQUEST_ID --json']) readmeCommand(commands, command);
+  readmeCommandStarting(commands, 'dalan submit --worker assistant --execution none');
 });
 
 test('the release walk hides a connector secret in what it prints', () => {
@@ -68,4 +70,15 @@ test('the release walk hides a connector secret in what it prints', () => {
   const shown = hideSecrets(`URL https://demo.example.test/${secret}/mcp and https://demo.example.test/short-password/mcp\nalone ${secret}\nhttp://127.0.0.1:8799/<secret>/mcp`);
   assert.equal(shown, 'URL https://demo.example.test/<secret>/mcp and https://demo.example.test/<secret>/mcp\nalone <secret>\nhttp://127.0.0.1:8799/<secret>/mcp');
   assert.deepEqual(lastLines(Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n') + '\n\n'), Array.from({ length: 20 }, (_, i) => `line ${i + 10}`));
+});
+
+test('the release walk refuses an account that has had Dalan', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-account-'));
+  try {
+    assert.deepEqual(dalanTraces(home), []);
+    fs.mkdirSync(path.join(home, '.config/systemd/user'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config/systemd/user/dalan-0123456789.service'), '');
+    fs.mkdirSync(path.join(home, '.local/share/dalan-one'), { recursive: true });
+    assert.deepEqual(dalanTraces(home), ['.local/share/dalan-one', '.config/systemd/user/dalan-0123456789.service']);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
