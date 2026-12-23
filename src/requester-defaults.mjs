@@ -30,48 +30,55 @@ const size = bytes => `${Math.max(1, Math.ceil(bytes / 1024))} KB`;
 const notSent = (code, message, extra = {}) => Object.assign(new Error(message), { code, request_certainty: 'not_sent', ...extra });
 
 const leftOut = work => [
-  ...(work.untracked?.length ? [`Not included: ${names(work.untracked)} (new; git add to include)`] : []),
+  ...(work.untracked?.length ? [`Not included: ${names(work.untracked)} (new; git does not track it, so it is never sent)`] : []),
   ...(work.binary?.length ? [`Not included: ${names(work.binary)} (not text)`] : []),
-  ...(work.submodules?.length ? [`Not included: ${names(work.submodules)} (submodule)`] : []),
+  ...(work.submodules?.length ? [`Not included: ${names(work.submodules)} (submodule; Dalan does not look inside)`] : []),
 ];
+// The files whose content leaves this computer are all named, so the user can see what was shared.
+const sentNames = files => files.slice(0, 200).map(fileName).join(', ') + (files.length > 200 ? ` and ${files.length - 200} more` : '');
+export const FOLDER_UNKNOWN = 'Dalan could not look at your folder, so it does not know whether something is missing';
 
 // The reply to a send that would have left work out: the folder that was looked at, what it holds, and the words that
-// choose. `say` is how this caller writes a revision: base "X" in a tool call, --base X on a command line.
-async function unpublishedRefusal(repo, work, { change, say, workingTree }) {
+// choose. `say` is how this caller writes a revision: base "X" in a tool call, --base X on a command line. An agent is told
+// to ask its user: which work leaves the computer is not the agent's to decide. Only names and counts are read for this.
+async function unpublishedRefusal(repo, work, { change, say, agent }) {
   const without = work.defaultBranch ?? 'HEAD';
   const choices = [[say(without), 'without that work']];
   if (work.pushedBranch && work.branch !== without) choices.push([say(work.branch), `what GitHub has on your branch ${work.branch}`]);
   const branch = work.branch && work.branch !== without ? work.branch : null;
   const push = text => [branch ? `push your branch, then ${say(branch)}` : `push your work to a new branch, then ${say('BRANCH')}`, text];
-  let diff = null;
-  if (change) choices.push(push('with your commits (commit your edits first)'));
-  else {
-    diff = await workingTree(repo);
-    if (diff.tooLarge || diff.notText || !diff.inspected) choices.push(push(diff.tooLarge ? 'with it (too large to send from here)' : 'with it'));
-    else if (diff.files.length) choices.push([say(WORKING_TREE), `with it: ${names(diff.files)} (${size(diff.bytes)})`]);
-    else choices.push(push('with it'));
+  const tracked = work.changed.length > 0 || work.commits > 0;
+  if (tracked && change) choices.push(push('with your commits (commit your edits first)'));
+  else if (tracked) {
+    const committed = await work.committed?.() ?? null;
+    const files = [...new Set([...work.changed, ...(committed ?? [])])];
+    choices.push([say(WORKING_TREE), committed === null ? 'with your tracked changes' : `with it: ${names(files)}`]);
   }
   const width = Math.max(...choices.map(([word]) => word.length));
-  const holds = [...(work.commits ? [count(work.commits, 'commit')] : []), ...(work.changed.length ? [`${count(work.changed.length, 'file')} with uncommitted changes`] : [])];
-  const message = [`Not sent. Your folder ${shownFolder(work.folder)} has work that GitHub does not have: ${holds.join(', ')}.`,
-    'Send again with one of these:', ...choices.map(([word, what]) => `  ${word.padEnd(width)}  ${what}`),
-    ...leftOut(diff?.inspected ? diff : work).map(text => `  ${text}`)].join('\n');
+  const holds = [...(work.commits ? [count(work.commits, 'commit')] : []), ...(work.changed.length ? [`${count(work.changed.length, 'file')} with uncommitted changes`] : []),
+    ...(work.untracked.length ? [count(work.untracked.length, 'new file')] : [])];
+  const message = [`Not sent. Your folder ${shownFolder(work.folder)} has work that the job would not include: ${holds.join(', ')}.`,
+    agent ? 'Ask your user which one they want, then send again with it:' : 'Send again with one of these:',
+    ...choices.map(([word, what]) => `  ${word.padEnd(width)}  ${what}`),
+    ...leftOut(work).map(text => `  ${text}`),
+    ...(work.untracked.length ? ['  To include a new file, add and commit it, or name what the job needs in the text.'] : [])].join('\n');
   return notSent('build_input_unpublished', message, { unpublished_counts: { changed: work.changed.length, commits: work.commits } });
 }
 
-// A send that names no revision takes the default branch. Say what that leaves behind before anything is sent.
-async function noticeUnspecifiedBase(repo, context, filled) {
+// A send that names no revision takes the default branch. Refused when that would leave work of the folder out; otherwise
+// the returned function says, once the commit is known, what there is to say about the folder.
+async function lookBeforeDefault(repo, context) {
   const work = await context.localWork(repo);
-  if (!work.inspected) {
-    filled.push(work.reason === 'other_folder' ? `base: no local folder was looked at (${shownFolder(work.folder)} is not a checkout of ${repo})`
-      : `base: no local folder was looked at (git could not read ${work.folder ? shownFolder(work.folder) : 'it'})`);
-    return;
-  }
-  if (work.changed.length || work.commits) throw await unpublishedRefusal(repo, work, context);
-  const other = work.branch && work.defaultBranch && work.branch !== work.defaultBranch && work.pushedBranch;
-  filled.push(`base: looked at ${shownFolder(work.folder)}, which has no work that GitHub lacks` +
-    (other ? `; its branch ${work.branch} was not used: ${context.say(work.branch)} uses it` : ''));
-  if (work.untracked.length) filled.push(...leftOut({ untracked: work.untracked }));
+  if (!work.inspected) return () => work.reason === 'other_folder' ? []
+    : [`base: ${FOLDER_UNKNOWN} (${work.reason === 'too_slow' ? 'it took too long' : 'git could not read it'})`];
+  if (work.changed.length || work.commits || work.untracked.length) throw await unpublishedRefusal(repo, work, context);
+  return async sha => {
+    const lines = work.submodules?.length ? [`base: ${names(work.submodules)} (submodule): Dalan does not look inside`] : [];
+    // Nothing is claimed about GitHub from this folder's old view of it: only the commit of the job and the folder are compared.
+    if (await work.sameTree(sha)) return lines;
+    const other = work.branch && work.branch !== work.defaultBranch && work.pushedBranch ? `; ${context.say(work.branch)} uses your branch` : '';
+    return [`base: The job uses ${work.defaultBranch ?? 'the default branch'} at ${sha.slice(0, 7)}; your folder is at ${work.head.slice(0, 7)}${other}`, ...lines];
+  };
 }
 
 // base "working-tree": the pushed commit under HEAD, and the tracked changes since as a diff the worker applies. A review
@@ -84,13 +91,13 @@ async function workingTreeInput(repo, context, filled) {
   const diff = await context.workingTree(repo);
   if (!diff.inspected) throw notSent('working_tree_unavailable', diff.reason === 'other_folder'
     ? `Not sent. ${context.say(WORKING_TREE)} needs a checkout of ${repo}, and ${shownFolder(diff.folder)} is not one. Run it there, or name a pushed branch.`
-    : diff.reason === 'nothing_pushed' ? `Not sent. No commit under HEAD in ${shownFolder(diff.folder)} is on an origin branch. Push a branch, then ${context.say('BRANCH')}.`
-      : `Not sent. git could not read ${shownFolder(diff.folder)}. Push a branch instead, then ${context.say('BRANCH')}.`);
+    : diff.reason === 'nothing_pushed' ? `Not sent. No commit under HEAD in ${shownFolder(diff.folder)} is on a branch of ${repo}. Push a branch, then ${context.say('BRANCH')}.`
+      : `Not sent. ${diff.reason === 'too_slow' ? `git was too slow in ${shownFolder(diff.folder)}` : `git could not read ${shownFolder(diff.folder)}`}. Push a branch instead, then ${context.say('BRANCH')}.`);
   if (diff.tooLarge) throw notSent('input_patch_too_large', `Not sent. The unpushed work in ${shownFolder(diff.folder)} is ${diff.bytes ? size(diff.bytes) : 'far over the limit'}; ` +
     `a job carries at most ${INPUT_PATCH_MAX_BYTES / 1024} KB. Push a branch instead, then ${context.say('BRANCH')}.`);
   if (diff.notText) throw notSent('working_tree_unavailable', `Not sent. The unpushed work in ${shownFolder(diff.folder)} holds text that is not UTF-8. Push a branch instead, then ${context.say('BRANCH')}.`);
   filled.push(`base: working-tree of ${shownFolder(diff.folder)} -> ${diff.base}` +
-    (diff.files.length ? ` plus your changes to ${names(diff.files)} (${size(diff.bytes)})` : ' (nothing tracked differs from it)'));
+    (diff.files.length ? `; sent your changes to ${sentNames(diff.files)} (${size(diff.bytes)})` : ' (nothing tracked differs from it)'));
   filled.push(...leftOut(diff));
   return { github_repo: repo, base_sha: diff.base, head_sha: diff.base, ...(diff.patch ? { input_patch: diff.patch } : {}) };
 }
@@ -198,8 +205,9 @@ export function repositoryAlias(input) {
 // The branch the requester named, kept beside the commit it resolved to (W3-11): the pull request for this job's patch goes to that
 // branch. Only a plain branch name is kept; a commit SHA, a pull request name or a full ref names no branch to publish to.
 const namedBranch = ref => typeof ref === 'string' && ref !== 'HEAD' && !/^[a-f0-9]{4,40}$/i.test(ref) && !/^(?:#|pull\/|refs\/)/.test(ref) && validPrBase(ref) ? { base_ref: ref } : {};
-const requesterContext = ({ localWork = inspectLocalWork, workingTree = workingTreeDiff, say = value => `base "${value}"`, change = false } = {}) =>
-  ({ localWork, workingTree, say, change });
+const requesterContext = ({ localWork = inspectLocalWork, workingTree = workingTreeDiff, say, change = false } = {}) =>
+  // A caller with its own wording is the command line; the default wording is a tool call, so an agent reads it.
+  ({ localWork, workingTree, say: say ?? (value => `base "${value}"`), agent: say === undefined, change });
 export async function pinRepositoryInputs(inputs, { resolve, allowRepository, ...local } = {}) {
   for (const name of inputs.map(inputRepo)) if(typeof name==='string') checkRepository(name,allowRepository);
   const filled = [];
@@ -217,8 +225,9 @@ export async function pinRepositoryInputs(inputs, { resolve, allowRepository, ..
   }
   const commit = async (repo, ref, label, inspect = true) => {
     if (fullShaAnyCase(ref)) return ref.toLowerCase();
-    if (ref === undefined && inspect) await noticeUnspecifiedBase(repo, requesterContext(local), filled);
+    const notes = ref === undefined && inspect ? await lookBeforeDefault(repo, requesterContext(local)) : null;
     const sha = await resolveRepositoryPin(repo,ref,{resolve,allowRepository});
+    if (notes) filled.push(...await notes(sha));
     filled.push(`${label}: ${ref ?? 'default branch'} -> ${sha}`);
     return sha;
   };
@@ -262,8 +271,9 @@ export async function completeRequest(args, { resolve, allowRepository=requester
   }
   if (out.repo !== undefined && !fullShaAnyCase(out.base)) {
     const ref = out.base;
-    if (ref === undefined) await noticeUnspecifiedBase(out.repo, context, filled);
+    const notes = ref === undefined ? await lookBeforeDefault(out.repo, context) : null;
     out.base = await resolveRepositoryPin(out.repo,ref,{resolve,allowRepository});
+    if (notes) filled.push(...await notes(out.base));
     // An explicit target branch (base_ref) is the requester's selection and wins over the branch the work starts from.
     if (out.base_ref === undefined) Object.assign(out, namedBranch(ref));
     filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}`);

@@ -121,12 +121,12 @@ test('a diff over the job limit is not read into a job', async t => {
   assert.equal(diff.patch, undefined);
 });
 
-test('a short commit name is completed only when it names one commit on an origin branch', async t => {
+test('a short commit name is completed only when it names one commit on a branch of the repository', async t => {
   const { root, shop, first } = fixture(t);
   assert.equal((await completeShortCommit('you/shop', first.slice(0, 7), { cwd: shop })).sha, first);
   write(shop, 'src/login.js', 'local\n');
   const local = commit(shop, 'local');
-  assert.match((await completeShortCommit('you/shop', local.slice(0, 8), { cwd: shop })).problem, /on no origin branch/);
+  assert.match((await completeShortCommit('you/shop', local.slice(0, 8), { cwd: shop })).problem, /on no branch of you\/shop there/);
   assert.match((await completeShortCommit('you/shop', 'ffffffffff', { cwd: shop })).problem, /names no commit/);
   assert.equal(await completeShortCommit('you/shop', first.slice(0, 7), { cwd: root }), null);
   // Two commits with the same first four characters: made by varying the message until one turns up.
@@ -138,4 +138,69 @@ test('a short commit name is completed only when it names one commit on an origi
   for (const sha of shas) { const short = sha.slice(0, 4); if (seen.has(short)) { prefix = short; break; } seen.set(short, sha); }
   assert.ok(prefix, 'among 1200 commits two share four characters');
   assert.match((await completeShortCommit('you/shop', prefix, { cwd: shop })).problem, /names \d+ commits/);
+});
+
+test('programs named by the repository\'s own config do not run', async t => {
+  const { root, shop } = fixture(t);
+  const ran = path.join(root, 'ran'), program = path.join(root, 'program.sh');
+  fs.writeFileSync(program, `#!/bin/sh\necho "$0 $*" >> ${ran}\ncat\n`, { mode: 0o755 });
+  write(shop, '.gitattributes', '*.js filter=own diff=own\n');
+  commit(shop, 'attributes');
+  git(shop, 'push', '-q');
+  for (const [key, value] of [['filter.own.clean', program], ['filter.own.smudge', program], ['filter.own.required', 'true'],
+    ['diff.own.textconv', program], ['diff.own.command', program], ['diff.external', program], ['core.fsmonitor', program],
+    ['core.pager', program], ['core.hooksPath', path.join(shop, 'hooks')]]) git(shop, 'config', key, value);
+  write(shop, 'hooks/post-index-change', `#!/bin/sh\necho hook >> ${ran}\n`);
+  fs.chmodSync(path.join(shop, 'hooks/post-index-change'), 0o755);
+  // Same length, so that git has to look into the file to know that it changed.
+  write(shop, 'src/login.js', 'export const login = 7;\n');
+  const outside = { GIT_DIR: path.join(root, 'nowhere'), GIT_INDEX_FILE: path.join(root, 'index'), GIT_EXTERNAL_DIFF: program };
+  Object.assign(process.env, outside);
+  t.after(() => { for (const name of Object.keys(outside)) delete process.env[name]; });
+  const work = await inspectLocalWork('you/shop', { cwd: shop });
+  assert.equal(work.inspected, true);
+  assert.ok(work.changed.includes('src/login.js'));
+  await work.committed();
+  const diff = await workingTreeDiff('you/shop', { cwd: shop });
+  assert.match(diff.patch, /\+export const login = 7;/);
+  assert.equal(fs.existsSync(ran), false, fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8') : '');
+});
+
+test('the repository may be any remote; a commit that only a fork has is not on it', async t => {
+  const { root, shop } = fixture(t);
+  const fork = path.join(root, 'fork.git');
+  git(root, 'init', '-q', '--bare', '-b', 'main', fork);
+  git(shop, 'remote', 'rename', 'origin', 'upstream');
+  git(shop, 'remote', 'add', 'origin', 'https://github.com/me/shop.git');
+  git(shop, 'config', `url.${fork}.insteadOf`, 'https://github.com/me/shop.git');
+  git(shop, 'switch', '-qc', 'feature');
+  write(shop, 'feature.js', 'one\n');
+  commit(shop, 'on the fork only');
+  git(shop, 'push', '-qu', 'origin', 'feature');
+  const upstream = await inspectLocalWork('you/shop', { cwd: shop });
+  assert.deepEqual([upstream.inspected, upstream.commits, upstream.pushedBranch], [true, 1, false]);
+  assert.deepEqual(await upstream.committed(), ['feature.js']);
+  const mine = await inspectLocalWork('me/shop', { cwd: shop });
+  assert.deepEqual([mine.commits, mine.pushedBranch], [0, true]);
+});
+
+test('same files or not: the commit of the job is compared with the folder', async t => {
+  const { shop, first } = fixture(t);
+  const work = await inspectLocalWork('you/shop', { cwd: shop });
+  assert.equal(await work.sameTree(first), true);
+  assert.equal(await work.sameTree('a'.repeat(40)), false, 'a commit that is not here');
+});
+
+test('a folder that cannot be looked at in time, or not at all, says so and is never called clean', async t => {
+  const { root, shop } = fixture(t);
+  const slow = await inspectLocalWork('you/shop', { cwd: shop, budgetMs: 1 });
+  assert.deepEqual([slow.inspected, ['too_slow', 'unreadable'].includes(slow.reason)], [false, true]);
+  write(shop, 'src/login.js', 'changed\n');
+  const diff = await workingTreeDiff('you/shop', { cwd: shop, budgetMs: 1 });
+  assert.equal(diff.inspected, false);
+  assert.equal(diff.tooLarge, undefined, 'too slow is not too large');
+  const pathBefore = process.env.PATH;
+  process.env.PATH = root;
+  try { assert.equal((await inspectLocalWork('you/shop', { cwd: shop })).reason, 'unreadable', 'no git'); }
+  finally { process.env.PATH = pathBefore; }
 });
