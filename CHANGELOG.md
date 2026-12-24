@@ -1,12 +1,29 @@
 # Changelog
 
+## 0.9.114
+
+You can send several jobs at once, your list of results opens faster, and a public trial tries again by itself when its link is not confirmed in time.
+
+### Changes
+
+- **You can send several jobs for one repository at the same time.** A second send no longer fails because the first is still fetching the repository; it waits its turn.
+- **`dalan inbox` in an agent session answers quickly on a computer that has sent many jobs.** It opens only that session's receipts, and lists as many results as before. The first call after the update can still be slow while Dalan prepares this in the background.
+- **`dalan try --public` tries once more by itself** when the public link works but is not confirmed in time. If that fails too, it says what to do next.
+- **Your agent is told how to record what you did with a result.** The suggested command has a blank for your choice, so running it as it stands records nothing.
+- **A draft pull request is found again when GitHub answers slowly,** and is no longer reported as "not confirmed". Dalan repeats only the reading, never the creating.
+- **`dalan worker run` does not hand your project's own programs to the second agent.** If you start it inside a project, that project's folders are left out of `PATH`, `PYTHONPATH` and `NODE_PATH`, and an active Python environment of that project is left out too. The agent then tests the copy made for the job, not your files.
+- **`dalan status` says when your agent's plugin is older than Dalan,** and how to update it.
+- **After each job, `dalan worker run` prints only lines that help.** The banner that many agents write is gone; a line that reads like a warning stays. The command it names works as it stands, also when you started Dalan with `npx`.
+- **`dalan worker run` says so when the folder you are in was deleted,** and does not start there.
+- **One stuck name lookup no longer spoils a public trial.** The check of the address asks a second time (Gozar 0.7.2), and the private log of the trial says why a check failed.
+
 ## 0.9.113
 
 When the worker that has a job disappears, Dalan can give the job to another worker you allowed. When a worker refuses a job, the decision is yours.
 
 ### Before you update
 
-- **Corrected on 23 December 2026:** this note said that the update writes `"unmediated_effects": true` into `workers.json` for each worker without that value. It does not: the update leaves the file as it is. A job can pass on from a worker only when the value is set. For a worker that you set up before, add `"unmediated_effects": true` yourself and restart Dalan, or `false` if the worker cannot act outside Dalan. `dalan status` names the workers without the value.
+- **Corrected on 23 December 2026:** this note said that the update writes `"unmediated_effects": true` into `workers.json` for each worker without that value. It does not: the update leaves the file as it is. Without the value, a job normally stays with its worker. For a worker that you set up before, add `"unmediated_effects": true` yourself and restart Dalan, or `false` if the worker cannot act outside Dalan. `dalan status` names the workers without the value.
 
 ### Changes
 
