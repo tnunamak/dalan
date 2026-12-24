@@ -1,7 +1,7 @@
 """Decide where a take plays faster: cuts.py TAKE_DIR. Writes cuts.json, rows of [real second, picture second, step].
 
 Steps: 1 the person asks, 2 the other agent works, 3 the result is used. Typing and the end play at normal speed.
-With --facts DEMO_MD DALAN CLAUDE AGENT AGENT_VERSION it writes the facts of the take into docs/demo.md instead.
+With --facts DEMO_MD DALAN CLAUDE AGENT AGENT_VERSION MODEL COMMAND it writes the facts of the take into docs/demo.md instead.
 """
 import datetime
 import json
@@ -19,7 +19,8 @@ begun, done = work[0], work[-1]
 if '--facts' in sys.argv:
     page = pathlib.Path(sys.argv[3])
     day = datetime.datetime.fromtimestamp(start).strftime('%-d %B %Y')
-    facts = (f'- **When:** {day}. **Versions:** Dalan {sys.argv[4].split()[-1]}, Claude Code {sys.argv[5].split()[0]}; the other agent: {sys.argv[6]} {re.search(r'[0-9][0-9.]+', sys.argv[7])[0]}.\n'
+    facts = (f'- **When:** {day}. **Versions:** Dalan {sys.argv[4].split()[-1]}, Claude Code {sys.argv[5].split()[0]}; the other agent: {sys.argv[6]} {re.search(r'[0-9][0-9.]+', sys.argv[7])[0]}'
+             f'{" with the model " + sys.argv[8] if sys.argv[8] else ""}, started by Dalan as `{sys.argv[9]}`.\n'
              f'- **Real time:** {end - sent:.0f} seconds from the question to the end; the other agent worked for {done - begun:.0f} of them.')
     text = re.sub(r'(<!-- facts:.*?-->\n).*?(\n<!-- /facts -->)', lambda m: m[1] + facts + m[2], page.read_text(), flags=re.S)
     page.write_text(text)

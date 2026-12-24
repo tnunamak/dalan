@@ -6,7 +6,7 @@ Dalan is a small open-source program on your own computer. You tell Claude Code 
 
 <picture>
   <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/demo-phone.gif">
-  <img src="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/demo.gif" width="100%" alt="Two terminals. In the first, a person asks Claude Code to have another agent fix a failing test. In the second, another Claude Code, which Dalan started, takes the job and sends back a patch. The first Claude Code applies the patch and all three tests pass.">
+  <img src="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/demo.gif" width="100%" alt="Two terminals. In the first, a person asks Claude Code to have another agent fix a failing test. In the second, opencode, which Dalan started, takes the job and sends back a patch. The first Claude Code applies the patch and all three tests pass.">
 </picture>
 
 <sub>A real run on a small example project. Waits are sped up; the clock shows the real time. <a href="docs/demo.md">How it was recorded</a></sub>
@@ -40,7 +40,7 @@ About five minutes. Keep `npx @tnunamak/dalan try --local` running in one termin
 DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- claude -p --permission-mode acceptEdits
 ```
 
-Both terminals now show a code. If it is the same, answer `y` in the first one to let this agent in. The agent then does a small first job, and the first terminal shows its report: answer `y` to accept it. From now on Dalan starts the agent by itself for each job, in a new folder, one job at a time. You can watch it work in the second terminal. [More about this command](docs/worker-run.md).
+Both terminals now show a code. If it is the same, answer `y` in the first one to let this agent in. The agent then does a small first job, and the first terminal shows its report: answer `y` to accept it. From now on Dalan starts the agent by itself for each job, in a new folder, one job at a time. The second terminal shows when each job starts and ends, and which files it changed. [More about this command](docs/worker-run.md).
 
 **2. Connect the agent you work in.** In a third terminal, in your project:
 
@@ -78,7 +78,13 @@ The other agent starts from what is on GitHub, so push first. Started as in step
 | Claude Code | `claude -p --permission-mode acceptEdits` |
 | opencode | `opencode run --auto`; with opencode 2, `opencode run --standalone --auto` |
 
-The agent uses its own account and limits. opencode's free models have a daily limit. If the agent stops at once with an error, such as a used-up limit, Dalan puts the job back, stops and shows you the error.
+So with opencode 2, as in the recording, step 1 is:
+
+```sh
+DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --standalone --auto
+```
+
+The agent uses its own account and limits. opencode's free models have a daily limit. If the agent stops at once with an error, such as a used-up limit, Dalan puts the job back, stops and shows you the error. Some agents go silent instead; after 2 minutes the second terminal says so.
 
 **In the cloud.** These sign in to Dalan over the internet, so Dalan needs a public address:
 
