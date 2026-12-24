@@ -174,6 +174,70 @@ try {
       resolve();
     });
   });
+  // Opens connections that send a part of a request and then nothing, one after the other, and says which are still open.
+  const slowStrangers = async (count, to) => {
+    const sockets = [];
+    for (let i = 0; i < count; i++) {
+      const socket = net.connect(to, '127.0.0.1');
+      socket.on('error', () => {}); socket.on('data', () => {});
+      await new Promise(resolve => { socket.once('connect', resolve); socket.once('close', resolve); });
+      socket.write('POST /guess HTTP/1.1\r\nHost: ');
+      sockets.push(socket);
+    }
+    return { closed: Promise.all(sockets.map(socket => socket.destroyed || new Promise(resolve => socket.once('close', resolve)))), end() { for (const socket of sockets) socket.destroy(); } };
+  };
+  await check('slow strangers do not keep a worker out of a real bridge, nor cut a sign-in that is under way', async () => {
+    start();
+    const body = JSON.stringify({ redirect_uris: [callback], token_endpoint_auth_method: 'none' });
+    const request = http.request(`${base}/reg`, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), expect: '100-continue' } });
+    const signIn = new Promise((resolve, reject) => { request.once('response', res => { res.resume(); resolve(res.statusCode); }); request.on('error', reject); });
+    signIn.catch(() => {});
+    // The bridge asks for the body once it has read the request line, so it knows this connection.
+    await new Promise((resolve, reject) => { request.once('continue', resolve); request.once('error', reject); });
+    request.write(body.slice(0, 1));
+    const strangers = await slowStrangers(140, port);
+    try {
+      const res = await fetch(resource, { method: 'POST', headers: { connection: 'close', 'content-type': 'application/json' }, body: '{}' });
+      assert.equal(res.status, 401, 'the bridge answers a new worker');
+      request.end(body.slice(1));
+      assert.equal(await signIn, 201, 'the sign-in that was open before the strangers ends well');
+    } finally { strangers.end(); request.destroy(); }
+  });
+  await check('only connections that did not show the secret make room: waits, streams and a tunnel stay', async () => {
+    const { createBuiltinHttpServer, keepConnection } = await import('../src/builtin-http.mjs');
+    const held = new Map(), arrivals = [];
+    const arrived = count => new Promise(resolve => { arrivals.push({ count, resolve }); if (held.size >= count) resolve(); });
+    const server = createBuiltinHttpServer((req, res) => {
+      if (req.url.startsWith('/secret/')) keepConnection(req);
+      if (req.url === '/secret/stream') { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.flushHeaders(); }
+      if (req.url === '/secret/quick') return res.end('ok');
+      held.set(req.url, res);
+      for (const { count, resolve } of arrivals) if (held.size >= count) resolve();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const to = server.address().port, at = `http://127.0.0.1:${to}`;
+    const ask = (url, agent = false) => new Promise((resolve, reject) => {
+      const req = http.get(at + url, { agent }, res => { let text = ''; res.on('data', part => { text += part; }); res.on('end', () => resolve(text)); res.on('error', reject); });
+      req.on('error', reject);
+    });
+    // One address and one connection for every client, as a tunnel or proxy does it.
+    const tunnel = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      const wait = ask('/secret/wait'), stream = ask('/secret/stream');
+      assert.equal(await ask('/secret/quick', tunnel), 'ok');
+      const passing = ask('/guess-through-the-tunnel', tunnel).then(() => 'answered', () => 'cut');
+      await arrived(3);
+      const first = await slowStrangers(140, to);
+      assert.equal(await passing, 'cut', 'a connection that showed the secret for an earlier request counts by its latest one');
+      assert.equal(await ask('/secret/quick'), 'ok');
+      first.end();
+      const known = Array.from({ length: 126 }, (_, i) => ask(`/secret/wait-${i}`));
+      await arrived(129);
+      await (await slowStrangers(5, to)).closed;
+      for (const [url, res] of held) if (url.startsWith('/secret/')) res.end('done');
+      assert.deepEqual(new Set(await Promise.all([wait, stream, ...known])), new Set(['done']), 'no wait and no stream was cut');
+    } finally { tunnel.destroy(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  });
   await check('P2-5 slow headers closed by deadline', async () => {
     await slow('header', 13000);
     // Exercise the same listener policy with a real, silent SSE response. Shorten only this socket's
@@ -193,7 +257,7 @@ try {
     });
     try {
       assert.equal(streaming.headersTimeout, 10000); assert.equal(streaming.requestTimeout, 30000);
-      assert.equal(streaming.keepAliveTimeout, 5000); assert.equal(streaming.maxConnections, 128); assert.equal(streaming.timeout, 180000);
+      assert.equal(streaming.keepAliveTimeout, 5000); assert.equal(streaming.timeout, 180000);
       await new Promise(resolve => streaming.listen(0, '127.0.0.1', resolve));
       const base = `http://127.0.0.1:${streaming.address().port}`;
       for (const suffix of ['/object', '/array', '/stored']) assert.equal(await (await fetch(base + suffix)).text(), 'data: alive\n\n', 'silent SSE was cut off');

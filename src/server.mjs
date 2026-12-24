@@ -67,7 +67,7 @@ import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createThreadMessages, THREAD_MESSAGE_RULES } from './thread-messages.mjs';
 import { isThreadId } from './requester-thread.mjs';
-import { createBuiltinHttpServer } from './builtin-http.mjs';
+import { createBuiltinHttpServer, keepConnection } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters, materializeProtocolWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
 import {requesterCancelReason} from './protocol-owner-mutations.mjs';
@@ -3301,6 +3301,7 @@ if(requesterRoute.code&&requesterRoute.code!=='a2a_requester_not_configured'){
 }
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
+  if(req.url.includes(`/${secret}/`)) keepConnection(req); // the MCP path, sign-in and discovery
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
     if(updateWindowOpen()) return refuseDuringUpdate(res);
@@ -3319,6 +3320,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       try{principal=await as.verifyBearer(req.headers.authorization,{});}
       catch{return res.writeHead(401,{'WWW-Authenticate':'Bearer'}).end();}
       if(!a2aRequester.allowed(principal))return res.writeHead(403).end();
+      keepConnection(req);
       principal.worker=principal.connection.worker;
       res.setHeader('Cache-Control','no-store');
       const version=req.headers['a2a-version'];
