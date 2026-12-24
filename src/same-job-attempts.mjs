@@ -319,6 +319,8 @@ function refusedOf(db,id) {
   const row=db.prepare("SELECT reason,worker FROM lifecycle_events WHERE request_id=? AND type='attempt_expired' AND reason GLOB 'refused:*' ORDER BY reason<>'refused:safety',id LIMIT 1").get(id);
   return row?{why:row.reason.slice('refused:'.length),worker:row.worker}:null;
 }
+// Whether any run of this job refused it, also one that had already ended, and whatever ended the job itself afterwards.
+export const wasRefused=(db,id)=>!!refusedOf(db,id)||lateOnes(db,id).length>0;
 // Why the job stays with the worker of this claim, or null. A refusal comes first and holds for the job. A used-up allowance
 // and a command that ended at once (failed) are of their claim.
 const keptBy=(db,ledger,id,claimId)=>refusedOf(db,id)?.why

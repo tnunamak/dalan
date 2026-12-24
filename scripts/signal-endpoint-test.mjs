@@ -350,7 +350,11 @@ try {
   });
   await check('the wake address of a removed worker ends at once, and a new worker of the same name does not answer at it', async () => {
     const old = tokenOf(bUrl), files = [tokenFile(pair, 'beta'), path.join(pair.config, 'signal-url.beta')];
+    // The shared file from before there was one for each worker is silent while there are two, and may not wake the one that is left.
+    const shared = path.join(pair.config, 'signal-token');
+    fs.writeFileSync(shared, `${'e'.repeat(64)}\n`, { mode: 0o600 });
     assert.equal(pair.cli(['worker', 'remove', 'beta']).code, 0);
+    assert.equal(fs.existsSync(shared), false, 'the shared address outlived the removal');
     assert.equal((await fetch(bUrl)).status, 404, 'the running service still answers for the removed worker');
     assert.deepEqual(files.filter(f => fs.existsSync(f)), []);
     await pair.stop();

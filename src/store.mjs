@@ -2858,7 +2858,7 @@ export class Store {
       // "Stop, then go on from here": a cancelled job may be continued. Not one that its worker refused: the owner decides first,
       // and a refusal is not to be sent on as if it were ordinary work (same-job-attempts.mjs ASK_THE_USER).
       if(!['finished','cancelled'].includes(prior?.status)) throw new Error('follows predecessor must be finished or cancelled');
-      if(prior.status==='cancelled'&&/^(?:safety_)?refusal:/.test(prior.cancelled_reason??''))
+      if(prior.status==='cancelled'&&(/^(?:safety_)?refusal:/.test(prior.cancelled_reason??'')||sameJobAttempts.wasRefused(this.db,follows.prior_id)))
         throw new Error('follows predecessor was refused by its worker: read the reason with dalan get, and decide with your user what to do');
     }
     const followsId=follows?.prior_id??null;

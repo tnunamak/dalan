@@ -1567,6 +1567,27 @@ test('a refusal for safety holds also when the call that carried it failed',t=>{
   assert.deepEqual([f.job('job_refused_failed').target_worker,f.listed('heron')],['lark',[]]);
 });
 
+test('a job that a worker refused is not continued by --follows, whatever ended it afterwards',t=>{
+  const f=bridge(t), next=(id,prior)=>f.submit(id,{to:'heron',follows:{prior_id:prior,prior_token:'owner'}});
+  // Refused in a call that failed; then the sender cancelled the job.
+  f.submit('job_refused_then_cancelled'); const c=f.claim('lark','job_refused_then_cancelled');
+  assert.throws(()=>f.store.finish(c.request_id,c.claim_id,'blocked','reason: other, unsafe','Result',subject,null,'lark',null,null,conn.lark,['art_never_stored'],[],'provider_refusal'));
+  f.store.cancel(c.request_id,'no longer needed');
+  assert.equal(f.job(c.request_id).status,'cancelled');
+  assert.throws(()=>next('job_after_refused',c.request_id),/follows predecessor was refused by its worker/);
+  // Handed back for a used-up allowance; then the ended run refused for safety.
+  f.submit('job_used_then_refused',{named:true}); const old=f.claim('lark','job_used_then_refused'); f.quiet();
+  const sent={outcome:'blocked',summary:'weekly limit reached',result:'R',failureType:'usage_cap'};
+  assert.equal(f.store.lateRefusedFinish(old.request_id,old.claim_id,sent,{subject,worker:'lark'}).terminal,true);
+  f.store.lateRefusedFinish(old.request_id,old.claim_id,{outcome:'blocked',summary:'reason: other, unsafe',result:'R',failureType:'provider_refusal'},{subject,worker:'lark'});
+  assert.match(f.told(old.request_id).at(-1),/refused this job for safety/);
+  assert.throws(()=>next('job_after_late_refusal',old.request_id),/follows predecessor was refused by its worker/);
+  // One that nobody refused can be continued.
+  f.submit('job_only_cancelled'); f.claim('lark','job_only_cancelled'); f.store.cancel('job_only_cancelled','stop');
+  next('job_after_cancelled','job_only_cancelled');
+  assert.equal(f.job('job_after_cancelled').follows.request_id,'job_only_cancelled');
+});
+
 test('a refusal that an older worker runtime states only in words is read as a refusal for safety',t=>{
   const f=bridge(t);
   f.submit('job_old_runtime'); const c=f.claim('lark','job_old_runtime'); f.quiet();

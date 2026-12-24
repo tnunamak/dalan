@@ -189,7 +189,7 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
     removeWorker(file,name,authDir);
-    forgetWakeAddress(authDir,name);
+    forgetWakeAddress(authDir,name,{removed:true});
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
     try {

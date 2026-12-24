@@ -16,8 +16,10 @@ const digest = value => createHash('sha256').update(value).digest();
 
 // The wake address of a worker name ends with the worker: a later worker of the same name must not answer at the old address.
 // Called when a name is removed, and when one is added, for a name that was removed before this rule or by hand.
-export function forgetWakeAddress(dir, worker) {
-  for (const name of [`signal-token.${worker}`, `signal-url.${worker}`]) fs.rmSync(path.join(dir, name), { force: true });
+// removed: the old shared signal-token file goes too. It answers only for a sole worker, so it was silent while there were two,
+// and it must not wake the one that is left at an address that may have been the removed one's.
+export function forgetWakeAddress(dir, worker, { removed = false } = {}) {
+  for (const name of [`signal-token.${worker}`, `signal-url.${worker}`, ...(removed ? ['signal-token'] : [])]) fs.rmSync(path.join(dir, name), { force: true });
 }
 
 export function createSignal({ dir, store, workerNames, publicUrl, log, now = Date.now }) {
@@ -117,7 +119,7 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
 
   // A running service still knows a removed name until it restarts, and holds its token in memory.
   function forget(worker) {
-    forgetWakeAddress(dir, worker);
+    forgetWakeAddress(dir, worker, { removed: true });
     tokens.set(worker, null);
   }
 
