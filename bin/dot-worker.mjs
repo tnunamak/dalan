@@ -55,14 +55,14 @@ import { sandboxRefusal } from '../src/host-sandbox-probe.mjs';
 import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
-import { connectCommand } from '../src/connect-cli.mjs';
+import { connectCommand, dalanCommand } from '../src/connect-cli.mjs';
 import { workerAllowNotice } from '../src/client-approval.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, ownStartLine, startLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
@@ -516,7 +516,21 @@ async function jobVerification(job,headers,{recordForge=false}={}) {
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
-  return request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  const result=await request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  const starts=result?.status==='timeout'?await howItStarts(id):null;
+  return starts?{...result,how_it_starts:starts}:result;
+}
+// A wait ended and the job still stands in the queue. `dalan worker run` calls every few seconds, so a worker that has not
+// called for two minutes is most likely not running: the line that starts it. A worker that gets a push never calls while it
+// is idle. Any doubt, or a read that fails, is null.
+async function howItStarts(id) {
+  try {
+    const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token});
+    if(job.status!=='queued'||!job.target_worker) return null;
+    const status=await request('/status'), view=status.by_worker?.[job.target_worker];
+    if(!view||status.paused||view.worker_break||view.wake_mode?.evidenced_mode==='push'||Date.now()-Date.parse(view.last_call_at)<120_000) return null;
+    return ownStartLine(startLine(job.target_worker),dalanCommand());
+  } catch { return null; }
 }
 // Records which request owns each artifact so `artifact ART_ID` can find the owner receipt. Called by get and wait.
 function indexArtifacts(requestId,result) {
@@ -536,6 +550,7 @@ function waitTimeoutNote(id,result) {
   if(result?.status!=='timeout') return;
   const seconds=option('--timeout')===null?300:Number(option('--timeout'));
   console.error(`dalan: wait timed out after ${seconds} s: job ${id} is not finished yet (a worker may not have claimed it). Wait longer with: ${cli} wait ${id} --timeout 3600, or check it with: ${cli} get ${id}`);
+  if(result.how_it_starts) console.error(`dalan: ${result.how_it_starts}`);
 }
 function waitExitCode(status) {
   if(!Object.hasOwn(requesterWaitExitCodes,status)) throw new Error(`unexpected wait status ${status}`);
@@ -1387,8 +1402,8 @@ async function main() {
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
       if(parsedArgs.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\n${handOff}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
-      const howItStarts=result?.how_it_starts;
-      if(parsedArgs.has('--wait')&&!json&&howItStarts) process.stderr.write(`dalan: ${howItStarts}\n`);
+      if(typeof result?.how_it_starts==='string') result.how_it_starts=ownStartLine(result.how_it_starts,dalanCommand());
+      if(parsedArgs.has('--wait')&&!json&&result?.how_it_starts) process.stderr.write(`dalan: ${result.how_it_starts}\n`);
       if(parsedArgs.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { const headers={'x-owner-capability':receipt(id).token}; result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),headers); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }

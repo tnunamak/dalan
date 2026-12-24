@@ -243,6 +243,7 @@ try {
     assert.doesNotMatch(text, /Public address|route service/);
     assert.match(text, /claude mcp add --transport http/);
     assert.match(text, /connect approve CODE --worker assistant --confirm-redirect URI/);
+    assert.match(text, /let Dalan start the agent for each job.*: dalan worker run assistant -- opencode run --standalone --auto/);
     // A rerun without the flag keeps the service local; a public address never replaces it silently.
     assert.equal((await install()).already_installed, true);
     assert.equal(receiptAt(local.home).origin, 'http://127.0.0.1:8789');

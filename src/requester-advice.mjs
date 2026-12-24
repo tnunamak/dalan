@@ -104,7 +104,7 @@ const facts = new Map(Object.entries({
   unknown_request:['response','No job with this ID exists on the bridge, so nothing was queued.','Resubmit the identical offer with the same request_id and subagent_id.'],
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
   owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then read the original request to learn whether anything was sent.'],
-  dalan_not_running:['response','Dalan is not running on this computer, so nothing was sent.','Look with `dalan service status`. Without an installed service, run `dalan service install --worker NAME`. Then try again.'],
+  dalan_not_running:['response','Dalan is not running on this computer, so nothing was sent.','If you use the trial, it was stopped: ask your user to start it again in its own terminal (`npx @tnunamak/dalan try --local`). For an installed service, look with `dalan service status`. Without either, run `dalan service install --worker NAME`. Then try again.'],
   owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity and read its state.'],
   owner_request_refused:['response','No supported refusal detail was returned.','Run `dalan get ID` (or dalan_result) for this job to read the original outcome from the same owner context.'],
   action_required:['admission','This job does not say what its consumer will do with the result.','Add a one-line action (top-level `action` in the tool call, or --action TEXT) and submit again.'],

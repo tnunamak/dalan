@@ -27,6 +27,7 @@ import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
+import { dalanCommand } from './connect-cli.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
@@ -763,7 +764,13 @@ const handlers = {
     if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
     return asResult({value,reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
-  async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true,reportNotice:true}); },
+  async dalan_result(args) {
+    const job=await readJob(args.request_id), id=job.value?.request_id;
+    // The command as it works here: under npx, or with a trial's home, a bare `dalan` does not exist or finds another bridge.
+    if(job.value?.report?.workspace_evidence?.patch_artifact&&id===args.request_id)
+      job.value={...job.value,apply_command:`${dalanCommand(process.env,CLI)} apply ${id}`};
+    return asResult({...job,allowOwnerExact:true,reportNotice:true});
+  },
   // The plain verb reads with the same owner authority as dalan_result: this home's saved receipt for the job, through
   // the CLI. `get` lists the artifact and indexes it for `artifact`; the bytes must match the listed size and sha256.
   async dalan_artifact(args) {

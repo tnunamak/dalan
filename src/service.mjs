@@ -605,6 +605,7 @@ export const localConnectLines = ({ worker, urlFile }) => [
   `  Codex CLI:   codex mcp add dalan-worker --url "$(cat ${urlFile})"`,
   `  opencode:    give the worker a folder of its own with this URL in it: ${docsUrl('docs/worker-clients.md', 'cli-worker-opencode')}`,
   `Approve it: dalan connect pending, then dalan connect approve CODE --worker ${worker} --confirm-redirect URI (the redirect that pending shows)`,
+  `Or let Dalan start the agent for each job, with nothing to add to it and no sign-in in it: dalan worker run ${worker} -- opencode run --standalone --auto (or another command: ${docsUrl('docs/worker-run.md')})`,
 ];
 
 async function installServiceLocked(o, seams) {

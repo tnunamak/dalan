@@ -196,14 +196,14 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   else if (late.length) {
     const names = late.map(w => w.name).join(', ');
     state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
-    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, connect one: ${cli} connect start --worker ${late[0].name}`;
+    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, start one: ${cli} worker run ${late[0].name} -- COMMAND, or connect one: ${cli} connect start --worker ${late[0].name}`;
   }
 
   // A call by `dalan doctor`, or by an agent whose access has ended, looks like a worker that was here. Only a job in its hands
   // proves that somebody works, so a job that waits for an idle worker is never "nothing to do".
   else if (waiting.some(w => w.claimed === 0)) {
     const { name } = waiting.find(w => w.claimed === 0);
-    todo = `wait for ${name} to take its job. If it does not, see if an agent is connected: ${cli} connect list`;
+    todo = `wait for ${name} to take its job. If it does not, start it: ${cli} worker run ${name} -- COMMAND. For an agent that you connected yourself, see: ${cli} connect list`;
   }
 
   const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};

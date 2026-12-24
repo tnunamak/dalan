@@ -190,6 +190,12 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.equal(job.status, 'finished');
   assert.match(JSON.stringify(job), /I added a line\./);
   assert.match(await w.patch(id), new RegExp(`\\+${PATCHED}`));
+  // The agent that asked reads how to put the change into a checkout, as a command that finds this bridge.
+  const frames = [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } }], ['tools/call', { name: 'dalan_result', arguments: { request_id: id } }]];
+  const read = execFileSync(node, [bin, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
+    input: frames.map(([method, params], i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method, params })}\n`).join('') });
+  const { apply_command: apply } = JSON.parse(read.split('\n').filter(Boolean).at(-1)).result.structuredContent;
+  assert.ok(apply.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), apply);
   const second = runner(t, w);
   assert.equal(await second.exited, 1);
   assert.match(second.err(), /already running/);
@@ -597,6 +603,12 @@ test('the runner goes on when the folder you started it in is deleted, and finds
   const done = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
   assert.equal(done.status, 0, done.stderr);
   assert.deepEqual(JSON.parse(done.stdout), ['/usr/bin', null, null, null, null, true]);
+});
+
+test('started before the trial is set up, the runner says to start the trial first', async () => {
+  const home = scratchDir('wr-none-');
+  await assert.rejects(runWorker({ name: 'local', command: [node], max: '60m', maxMs: 3_600_000 }, { env: { HOME: home, DALAN_HOME: home, PATH: process.env.PATH }, cli: 'npx @tnunamak/dalan' }),
+    /Dalan is not set up in \S+ yet\. For a trial, run "npx @tnunamak\/dalan try --local" in another terminal first/);
 });
 
 test('started in a folder that was deleted, the runner says so and starts nothing', () => {
