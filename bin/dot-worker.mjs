@@ -1997,7 +1997,8 @@ async function main() {
       const dryRun=args.includes('--dry-run');
       if(dryRun&&args.includes('--release')) throw new Error('--dry-run and --release cannot go together');
       const headers={'x-owner-capability':receipt(id).token};
-      const got=await request('/get?id='+encodeURIComponent(id),'GET',null,headers);
+      // A dry run only peeks: a normal read would mark the result as read.
+      const got=await request('/get?id='+encodeURIComponent(id)+(dryRun?'&peek=1':''),'GET',null,headers);
       const open=got.apply?.state==='applying';
       if(args.includes('--release')) {
         // Gives up an uncertain apply on purpose, without writing or restoring any file. The job stays not applied.
