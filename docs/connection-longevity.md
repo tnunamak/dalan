@@ -30,7 +30,7 @@ The bridge reports observations and labels, not diagnoses. `dalan status --json`
 
 **Recover a claim.** Run `dalan claims` to inspect active grants. Automatic abandonment happens after the persisted lease expires; a usage break does not extend it. Regrant still requires verified host stop and resolved delivery/admission gates. `dalan abandon ID` needs the operator key and does not shorten the old deadline or prove that remote compute stopped. See [Claims and leases](operations.md#claims-and-leases).
 
-**After a restart.** A claim last touched before startup is not swept until startup plus that claim's own lease duration. A claim touched since startup gets no restart grace. The first maintenance tick after the applicable deadline performs the sweep. Native protocol claims require explicit `renew_claim`; ordinary activity does not extend their fixed deadline.
+**After a restart.** A claim last touched before startup is not swept until startup plus that claim's own lease duration. A claim touched since startup gets no restart grace. After a computer restart, the bridge does not trust the clock for about a minute. In that time it reads no lease as ended: a job in progress stays reserved for one lease from startup (or its shorter `worker_post_start_hold_ms`), and its first worker can go on. The first maintenance tick after the applicable deadline performs the sweep. Native protocol claims require explicit `renew_claim`; ordinary activity does not extend their fixed deadline.
 
 **Queued work.** Preparation expiry and default-worker skip expiry continue during pause or a usage break. See [Jobs the worker never takes](pull-workers.md#jobs-the-worker-never-takes).
 
