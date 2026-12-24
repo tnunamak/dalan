@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "two independent reviews of the whole release (security, behaviour) at b3fd19b89; their blocking findings were repaired, and two further independent checks of the repairs up to 8a0d0bd5d found nothing that blocks; after it only one comment and two test messages changed",
-    "head_sha": "d16de1dcb1822475c336e0a92a8c495f487abefa",
+    "review_id": "two independent reviews of the whole release (security, behaviour) at b3fd19b89; their blocking findings were repaired, and two further independent checks of the repairs up to 8a0d0bd5d found nothing that blocks; the change after it (the moment of one clean-up at the start, and tests) has an independent check of its own, without which it is not merged",
+    "head_sha": "957f61a7bbabe83602140116654041d92f921f39",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.118",
     "release_id": "v0.9.118",
-    "commit": "d16de1dcb1822475c336e0a92a8c495f487abefa"
+    "commit": "957f61a7bbabe83602140116654041d92f921f39"
   },
   "rollback_proof": {
     "status": "not_observed",
