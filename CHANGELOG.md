@@ -6,7 +6,7 @@ When the worker that has a job disappears, Dalan can give the job to another wor
 
 ### Before you update
 
-- The update writes `"unmediated_effects": true` into `workers.json` for each worker that does not say whether it can act outside Dalan, and keeps a backup of the file. It changes no value that you set. Set `false` for a worker that cannot.
+- **Corrected on 23 December 2026:** this note said that the update writes `"unmediated_effects": true` into `workers.json` for each worker without that value. It does not: the update leaves the file as it is. A job can pass on from a worker only when the value is set. For a worker that you set up before, add `"unmediated_effects": true` yourself and restart Dalan, or `false` if the worker cannot act outside Dalan. `dalan status` names the workers without the value.
 
 ### Changes
 
