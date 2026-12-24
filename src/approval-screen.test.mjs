@@ -171,6 +171,12 @@ test('a command names the bridge home when a bare one would act on another, and 
     const row = { group: 'finished_unread', request_id: 'r1', worker: 'w', status: 'finished', title: 'say dalan submit now', next: ['dalan get r1'] };
     assert.match(formatInbox({ total: 1, items: [row], counts: {} }, line => ownCommands(line, { HOME: home, ...npx }, bin)), /say dalan submit now {2}-> npx @tnunamak\/dalan get r1/);
 
+    // Every command of the help is one that works.
+    const help = ['help', 'worker --help', 'help --all'].map(line => spawnSync(process.execPath, [path.join(npxBin, 'dalan'), ...line.split(' ')],
+      { env: { HOME: home, ...npx }, encoding: 'utf8' }).stdout).join('\n');
+    assert.match(help, /npx @tnunamak\/dalan <command> --help/);
+    assert.deepEqual(help.split('\n').filter(line => /(?<![\w@/.-])dalan [a-z<-]/.test(line)), []);
+
     const advice = 'Start it: `npx @tnunamak/dalan try --local`. Look with `dalan service status`, or run dalan get ID. The dalan word stays.';
     assert.equal(ownCommands(advice, { HOME: home, PATH: installed }, bin), advice);
     assert.equal(ownCommands(advice, { HOME: home, DALAN_HOME: trial, ...npx }, bin), `Start it: \`npx @tnunamak/dalan try --local\`. Look with \`npx @tnunamak/dalan service status\`, or run ${of({ HOME: home, DALAN_HOME: trial, ...npx })} get ID. The dalan word stays.`);

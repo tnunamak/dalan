@@ -157,6 +157,8 @@ describe('the agent changes while the trial runs', () => {
     assert.deepEqual([again.agent, again.signed_in_from], ['Muse', new URL(AGENTS.Muse).origin]);
     assert.match(again.note, /took the job\. Its sign-in has ended/);
     assert.equal(sentTo(await submit('in-capitals-1', 'Hosted')).agent, 'ChatGPT', 'a job that nobody took goes to the agent that is there now');
+    assert.equal((await cli(['cancel', 'in-capitals-1'])).code, 0);
+    assert.equal(sentTo(await submit('in-capitals-1', 'Hosted')), undefined, 'a job that ended before anybody took it went to nobody');
   });
 
   test('an agent that calls itself Muse at another address gets no job for Muse', async () => {

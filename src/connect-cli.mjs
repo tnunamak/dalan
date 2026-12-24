@@ -36,13 +36,14 @@ export function dalanCommand(env = process.env, argv1 = process.argv[1]) {
 }
 
 // Fixed advice names its commands as `dalan ...`. For a person who has Dalan through npx only, the same advice with commands that
-// they can run. `dalan service` is about the installed service, so it never names a trial's home. Only for text that Dalan wrote:
+// they can run. `dalan service` is about the installed service, and help is about no home, so these never name a trial's. Only for text that Dalan wrote:
 // what stands in single quotes, such as a folder or a word that the user typed, stays as it is.
-const commandNames = new Set(COMMANDS.map(command => command.name));
+const commandNames = new Set(COMMANDS.map(command => command.name)), homeless = new Set(['service', 'help', '--version', '<command>']);
 export function ownCommands(text, env = process.env, argv1 = process.argv[1]) {
   if (typeof text !== 'string' || !onlyThroughNpx(argv1, env)) return text;
   const command = dalanCommand(env, argv1);
-  return text.replace(/(?<!\w)'(?:[^'\n]|'\\'')*'|(?<![\w@/.-])dalan (?=([a-z][a-z-]*))/g, (all, word) => !commandNames.has(word) ? all : `${word === 'service' ? NPX_DALAN : command} `);
+  return text.replace(/(?<!\w)'(?:[^'\n]|'\\'')*'|(?<![\w@/.-])dalan (?=([a-z][a-z-]*|--version|<command>))/g,
+    (all, word) => homeless.has(word) ? `${NPX_DALAN} ` : commandNames.has(word) ? `${command} ` : all);
 }
 
 // Each waiting sign-in starts with what approval means (from the bridge's `approval` facts). The IDs follow with --verbose,
