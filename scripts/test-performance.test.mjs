@@ -9,6 +9,7 @@ import { planAffectedOrdinals, readTestChanges } from './test-affected.mjs';
 import { checkFixturePerformance, checkPerformance } from './check-test-performance.mjs';
 import { planHostedTestRunners } from './hosted-test-shards.mjs';
 import { parseHostedTimings } from './hosted-test-timings.mjs';
+import './hosted-test-shards-test.mjs';
 
 const a = 'scripts/a-test.mjs';
 const b = 'scripts/b-test.mjs';
@@ -301,11 +302,13 @@ test('the checkout enforces the performance decisions', () => {
 });
 
 test('hosted runners cover every original ordinal once and keep each isolation class in its lane', () => {
-  const commands = ['slow host', 'quick', 'quick', 'local', 'loop a', 'loop b', 'loop c', 'new unreviewed', 'unreviewed'];
+  const commands = ['slow host', 'quick-a', 'quick-b', 'local', 'loop a', 'loop b', 'loop c', 'new unreviewed', 'unreviewed'];
   const source = JSON.stringify(commands);
-  const timings = {'slow host': 100, quick: 1, local: 5, 'loop a': 40, 'loop b': 30, 'loop c': 20, unreviewed: 2};
-  const policy = {manifest_sha256: hash(source), local_lanes: 1, host: [1], local: [4], loopback: [2, 3, 5, 6, 7]};
-  const plan = planHostedTestRunners(source, timings, policy, {runners: 2, loopbackLanes: 2});
+  const timings = {'slow host': 100, 'quick-a': 1, 'quick-b': 1, local: 5, 'loop a': 40, 'loop b': 30, 'loop c': 20, unreviewed: 2};
+  const policy = {manifest_sha256: hash(source), local_lanes: 1, host: ['slow host'], local: ['local'], loopback: ['quick-a','quick-b','loop a','loop b','loop c']};
+  const locations = {'slow host':[1,0],local:[2,0],'loop a':[1,1],'loop b':[1,2],'loop c':[2,1],'quick-a':[2,2],'quick-b':[2,2],'new unreviewed':[2,'serial'],unreviewed:[2,'serial']};
+  const assignment = {manifest_sha256:hash(JSON.stringify(Object.keys(locations),null,2)+'\n'),commands:locations};
+  const plan = planHostedTestRunners(source, timings, policy, {runners: 2, loopbackLanes: 2, assignment});
   assert.equal(plan.manifestSha256, hash(source));
   const runners = plan.matrix.include.map(entry => ({...entry, plan: JSON.parse(entry.plan)}));
   assert.deepEqual(runners.map(runner => runner.shard), [1, 2]);
@@ -319,7 +322,7 @@ test('hosted runners cover every original ordinal once and keep each isolation c
   assert.deepEqual(covered.sort((x, y) => x - y), commands.map((_, index) => index + 1));
   assert.throws(() => planHostedTestRunners(source, timings, {...policy, manifest_sha256: hash('other')}),
     /isolation policy does not match/);
-  assert.throws(() => planHostedTestRunners(source, timings, {...policy, local: [1]}), /repeats an ordinal/);
+  assert.throws(() => planHostedTestRunners(source, timings, {...policy, local: ['slow host']}), /repeats a command/);
   assert.throws(() => planHostedTestRunners(source, timings, policy, {runners: 0}), /invalid hosted runner count/);
   assert.throws(() => planHostedTestRunners(source, timings, policy, {loopbackLanes: 0}), /invalid loopback lane count/);
 });
@@ -414,15 +417,14 @@ test('each main push tip has its own test slot without changing PR cancellation 
   assert.match(publish,/No completed Tests run on \$GITHUB_SHA after 45 minutes; no release/);
 });
 
-test('port race registration preserves preexisting manifest positions and leaves the new command unreviewed',()=>{
+test('port race registration leaves the new command unreviewed',()=>{
   const text=readFileSync(new URL('./test-segments.json',import.meta.url),'utf8');
   const manifest=JSON.parse(text);
   const policy=JSON.parse(readFileSync(new URL('./test-qualification-policy.json',import.meta.url),'utf8'));
-  const previousLast=manifest.indexOf('node --test src/t3-wait-transport.test.mjs');
-  const added=manifest.indexOf('node --test src/port-race.test.mjs');
-  assert.ok(previousLast>=0 && added>previousLast,'new fixture must follow the old manifest rather than shifting its ordinals');
+  const added='node --test src/port-race.test.mjs';
+  assert.ok(manifest.includes(added),'new fixture is registered');
   assert.equal(policy.manifest_sha256,hash(text));
-  assert.ok(![...policy.host,...policy.local,...policy.loopback].includes(added+1));
+  assert.ok(![...policy.host,...policy.local,...policy.loopback].includes(added));
 });
 
 test('the shared try lifecycle requires four portless attempts and one intentional changed route',()=>{

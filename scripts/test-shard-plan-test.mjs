@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 const cases = [
-  {ordinal:1, command:'repeat', measuredMs:10},
-  {ordinal:2, command:'repeat', measuredMs:10},
+  {ordinal:1, command:'repeat-a', measuredMs:10},
+  {ordinal:2, command:'repeat-b', measuredMs:10},
   {ordinal:3, command:'longest', measuredMs:30},
   {ordinal:4, command:'host-only', measuredMs:100, serial:true},
   {ordinal:5, command:'small', measuredMs:5},

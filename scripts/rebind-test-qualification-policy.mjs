@@ -18,24 +18,17 @@ for (const commands of [before, after]) {
   assert(Array.isArray(commands) && commands.length && commands.every(command => typeof command === 'string' && command.trim()),
     'test manifest must contain commands');
 }
-const ordinals = new Map();
-for (const [index, command] of after.entries()) {
-  ordinals.set(command, ordinals.has(command) ? null : index + 1);
-}
-
+const beforeNames = new Set(before), afterNames = new Set(after);
+assert.equal(beforeNames.size,before.length,'duplicate previous manifest command');
+assert.equal(afterNames.size,after.length,'duplicate current manifest command');
 const seen = new Set();
-const updated = new Set();
-for (const lane of ['host', 'local', 'loopback']) {
+for (const lane of ['host','local','loopback']) {
   assert(Array.isArray(policy[lane]), `invalid qualification lane: ${lane}`);
-  policy[lane] = policy[lane].map(ordinal => {
-    assert(Number.isInteger(ordinal) && ordinal >= 1 && ordinal <= before.length && !seen.has(ordinal),
-      `invalid or repeated previous ordinal ${ordinal}`);
-    seen.add(ordinal);
-    const next = ordinals.get(before[ordinal - 1]);
-    assert(next && !updated.has(next), `review removed, changed, or ambiguous ${lane} command at ordinal ${ordinal}: ${before[ordinal - 1]}`);
-    updated.add(next);
-    return next;
-  });
+  for (const command of policy[lane]) {
+    assert(beforeNames.has(command) && !seen.has(command), `invalid or repeated reviewed command: ${command}`);
+    assert(afterNames.has(command), `review removed or changed ${lane} command: ${command}`);
+    seen.add(command);
+  }
 }
 policy.manifest_sha256 = sha256(current);
-process.stdout.write(JSON.stringify(policy, null, 2) + '\n');
+process.stdout.write(JSON.stringify(policy,null,2) + '\n');

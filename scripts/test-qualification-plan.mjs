@@ -22,16 +22,18 @@ assert(baseline.every(row=>(row.exit_code===0 || row.exit_code===77) && !Object.
 
 const policy = JSON.parse(await readFile(policyFile,'utf8'));
 assert.equal(policy.manifest_sha256,manifestHash,'isolation policy does not match manifest');
+const positions = new Map(segments.map((command,index)=>[command,index+1]));
+assert.equal(positions.size,segments.length,'duplicate manifest command');
 const assigned = new Set();
 const group = (network, selected) => {
-  assert(Array.isArray(selected),'isolation policy requires ordinal arrays');
-  for (const ordinal of selected) {
-    assert(Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= segments.length,
-      'isolation policy ordinal is outside the manifest');
-    assert(!assigned.has(ordinal),'isolation policy repeats an ordinal');
-    assigned.add(ordinal);
-  }
-  return {network,ordinals:[...selected],wallMs:0};
+  assert(Array.isArray(selected),'isolation policy requires command arrays');
+  const ordinals = selected.map(command => {
+    assert(positions.has(command),'isolation policy contains a removed or renamed command');
+    assert(!assigned.has(command),'isolation policy repeats a command');
+    assigned.add(command);
+    return positions.get(command);
+  });
+  return {network,ordinals,wallMs:0};
 };
 
 const host = group('host',policy.host);
@@ -45,7 +47,7 @@ const byOrdinal = new Map(baseline.map(row=>[row.segment,row]));
 function balance(group, count) {
   assert(group.ordinals.length>=count,'not enough reviewed tests for requested lanes');
   const lanes = Array.from({length:count},()=>({network:group.network,ordinals:[],wallMs:0}));
-  group.ordinals.sort((a,b)=>byOrdinal.get(b).wall_ms-byOrdinal.get(a).wall_ms || a-b);
+  group.ordinals.sort((a,b)=>byOrdinal.get(b).wall_ms-byOrdinal.get(a).wall_ms || (segments[a-1]<segments[b-1]?-1:segments[a-1]>segments[b-1]?1:0));
   for (const ordinal of group.ordinals) {
     const lane = lanes.reduce((a,b)=>a.wallMs<=b.wallMs?a:b);
     lane.ordinals.push(ordinal);

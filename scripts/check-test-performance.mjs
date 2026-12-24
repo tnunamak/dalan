@@ -386,10 +386,10 @@ export function checkPerformance(dir = root) {
   const policy = json('scripts/test-qualification-policy.json');
   const digest = createHash('sha256').update(manifest).digest('hex');
   const reviewed = ['host','local','loopback'].flatMap(lane => policy[lane]);
-  check(policy.manifest_sha256 === digest, 'Bind qualification to the exact segment manifest. Review changed ordinals and regenerate the policy digest.');
+  check(policy.manifest_sha256 === digest, 'Bind qualification to the exact segment manifest. Review changed commands and regenerate the policy digest.');
   check(new Set(reviewed).size === reviewed.length &&
-    reviewed.every(ordinal => Number.isInteger(ordinal) && ordinal > 0 && ordinal <= segments.length),
-  'Keep reviewed qualification ordinals unique and in range. Unreviewed ordinals run serially.');
+    reviewed.every(command => segments.includes(command)) && new Set(segments).size === segments.length,
+  'Keep reviewed qualification commands unique and present. Unreviewed commands run serially.');
   check(Number.isInteger(policy.local_lanes) && policy.local_lanes >= 0 && policy.local_lanes < 11 &&
     Boolean(policy.local_lanes) === Boolean(policy.local.length),
   'Reserve a qualification lane for loopback and keep the configured local lanes tied to reviewed tests.');
@@ -398,13 +398,13 @@ export function checkPerformance(dir = root) {
     'timeout --kill-after=5s 110s node scripts/host-budget-reclaim-resource-test.mjs',
   ]) {
     const ordinal = segments.indexOf(command) + 1;
-    check(ordinal > 0 && segments.lastIndexOf(command) === ordinal - 1 && !reviewed.includes(ordinal),
+    check(ordinal > 0 && segments.lastIndexOf(command) === ordinal - 1 && !reviewed.includes(command),
       `Keep ${command} in the isolated serial resource lane, never in a concurrent test lane.`);
   }
   check(['scripts/request-log-ratio-test.mjs', 'scripts/db-read-volume-test.mjs']
     .every(file => segments.some(command => command.includes(file))),
   'Run the scaling and indexed-read performance tests during full qualification.');
-  check(policy.host.some(ordinal => segments[ordinal - 1]?.includes('scripts/prepared-pnpm-test.mjs')),
+  check(policy.host.some(command => command.includes('scripts/prepared-pnpm-test.mjs')),
     'Keep prepared pnpm checks in the host lane to preserve filesystem ownership and nested sandbox access.');
 
   const affected = json('scripts/test-affected.json');
