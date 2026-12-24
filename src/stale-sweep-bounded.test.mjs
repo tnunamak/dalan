@@ -39,16 +39,19 @@ test('ordinary stale sweep bounds examined active rows and reaches an eligible t
   assert.equal(examined[0],'active-000','a wrapped pass revisits the held prefix');
 });
 
-test('ordinary stale sweep page has two active-index seeks, not a history scan or sort',t=>{
-  const s=new Store(':memory:');t.after(()=>s.db.close());
-  const activity='COALESCE(last_claim_activity_at,claimed_at)';
-  for(const [condition,order] of [[`${activity}=? AND claim_id>?`,'claim_id'],[`${activity}>? AND ${activity}<=?`,`${activity},claim_id`]]){
-    const plan=s.db.prepare(`EXPLAIN QUERY PLAN SELECT *,${activity} AS activity
-      FROM claims INDEXED BY claims_active_sweep_order WHERE state='active' AND ${condition}
-      ORDER BY ${order} LIMIT ?`).all('2020','2021',64).map(row=>row.detail).join(' ');
-    assert.match(plan,/SEARCH claims USING INDEX claims_active_sweep_order/);
-    assert.doesNotMatch(plan,/SCAN |TEMP B-TREE/);
-  }
+// Seen live: 77,000 finished jobs, and a worker that had gone silent kept its place for up to 12 minutes.
+test('a run that ended is taken back at the next sweep, however many jobs have finished before',t=>{
+  const s=new Store(':memory:'); t.after(()=>s.db.close());
+  s.clockAllowsRelease=()=>true;
+  const job=s.db.prepare("INSERT INTO assignments(request_id,payload_hash,payload,created_at,status,thread_id,environment_id,target_worker) VALUES(?,?,'{}',?,?,'','','dot')");
+  const claim=s.db.prepare("INSERT INTO claims(request_id,claimant,claim_id,claimed_at,state,worker) VALUES(?,'fixture',?,?,'active','dot')");
+  s.transaction(()=>{
+    for(let i=0;i<1000;i++){ const id='finished-'+i; job.run(id,id,'2020-01-01T00:00:00.000Z','finished'); claim.run(id,id,'2020-01-01T00:00:00.000Z'); }
+    job.run('silent','silent','2020-01-02T00:00:00.000Z','claimed'); claim.run('silent','silent','2020-01-02T00:00:00.000Z');
+  });
+  s.heldAfterStart=()=>false; s.fenceReleases=()=>true; s.leaseExpired=()=>true;
+  s.abandon=id=>{s.db.prepare("UPDATE claims SET state='abandoned' WHERE request_id=?").run(id);return {};};
+  assert.deepEqual([...s.sweepStaleLeases()],['silent']);
 });
 
 // A finished job keeps its claim row in state 'active', so "active claims of this worker" grows with history. A question
@@ -70,6 +73,6 @@ test('every question about the jobs held now starts from the open jobs, not from
       if(open<0||claims<open) bad.push(`${file}: ${sql.replace(/\s+/g,' ').slice(0,160)}\n  ${plan.join('\n  ')}`);
     }
   // Exact, so that a statement this search no longer sees fails here. Added or removed one on purpose: change the number.
-  assert.equal(seen,24,'statements about the jobs held now');
+  assert.equal(seen,26,'statements about the jobs held now');
   assert.deepEqual(bad,[]);
 });
