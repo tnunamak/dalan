@@ -159,11 +159,11 @@ test('an alert about one job or one offer ends with a decision or a later claim,
   alert('alert:uncertain:evt_unseen_uncertain');
   const claimed=Date.parse(store.db.prepare("SELECT claimed_at FROM claims WHERE request_id='unseen-uncertain'").get().claimed_at);
   alert(`claim-offer-stalled:dot:${randomUUID()}`,claimed+1);
-  assert.equal(count(),before+2,'nobody decided the job, and dot has claimed nothing since');
+  assert.equal(count(),before+2,'nobody decided the job, and the worker has claimed nothing since');
   store.decide('unseen-uncertain','accepted');
   assert.equal(count(),before+1);
   alert(`claim-offer-stalled:dot:${randomUUID()}`,claimed-1);
-  assert.equal(count(),before+1,'dot has claimed a job since this offer');
+  assert.equal(count(),before+1,'the worker has claimed a job since this offer');
 });
 
 test('multiple held events and follow-up for one open-check job count once; settled check and held wake do not count as jobs',()=>{

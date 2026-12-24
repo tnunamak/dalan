@@ -57,7 +57,7 @@ export const UNSEEN_SQL=Object.freeze({
       UNION ALL SELECT request_id,min(unixepoch(created_at)*1000) FROM held_followups WHERE state='held' GROUP BY request_id
     ) GROUP BY request_id)`,
   // Alerts that could not be sent. The key of an alert names its condition and the start of the episode, for example
-  // alert:dispatch_deadline:dot:2026-01-01T00:00:00.000Z (a growth notice adds :growth:N). Only an episode recorded as ended, or a
+  // alert:dispatch_deadline:fern:2026-01-01T00:00:00.000Z (a growth notice adds :growth:N). Only an episode recorded as ended, or a
   // later one, proves that the alert is over. An alert about a message whose delivery is unknown is over when its job is decided or
   // cancelled; one about offered jobs, when that worker has claimed a job since. Every other alert stays; none leaves by age.
   unresolved_alerts:`WITH alert AS MATERIALIZED (SELECT e.reserved_ms,e.event_id,CASE WHEN instr(e.event_id,':growth:')>0 THEN substr(e.event_id,1,instr(e.event_id,':growth:')-1) ELSE e.event_id END key
