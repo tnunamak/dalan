@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.119
+
+A worker that gives up on a job says so, and cancelled jobs no longer take a worker's places.
+
+### Changes
+
+- **When a worker says that it cannot do a job, the job ends** and you read the worker's reason. Before, the job could stay open and keep one of the worker's places.
+- **A job that you cancel gives its place back.** Before, a worker could lose places to cancelled jobs until it took no new work. `dalan status` shows places that cancelled jobs still take, and what frees them.
+- **A worker can hand a job back right after it asked a question.** Before, that was refused.
+- **Sending and previewing a job no longer get slower with every finished job.**
+- **Reading a large inbox no longer makes other requests wait.**
+- **A text that you copied from T3 Code into a job stays in the job.** The list of folders that T3 Code adds by itself no longer goes along.
+- **The advice after an installation names a command that your shell finds,** also when Dalan is installed only in one project.
+
 ## 0.9.118
 
 `dalan status` counts only what still waits for somebody.
