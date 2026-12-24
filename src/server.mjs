@@ -81,7 +81,7 @@ import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
-import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
+import {resolveContinuingWorker,choosableWorkers,earlierWorkerRefusal} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
@@ -767,8 +767,6 @@ if(!t3ToolsEnabled)for(const [worker,profile] of workers.workers)if(profile.capa
   log({kind:'t3_tools_disabled',worker,setting:'DALAN_ENABLE_T3_TOOLS=1'});
   console.error(`dalan: startup WARNING: worker "${worker}" has t3 capability but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1`);
 }
-const workerSettingNotices=undeclaredWorkerNotices(workers,workersFile);
-for(const notice of workerSettingNotices) console.error(`dalan: startup NOTICE: ${notice}`);
 if(t3ToolsEnabled)for(const [worker,profile] of workers.workers)if(profile.capabilities.has('t3')) console.error(`dalan: startup NOTICE: worker "${worker}" holds the t3 capability: its T3 authority is limited by live job destinations and tool grants.`);
 const startupPolicy=currentRepoPolicy();
 for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?.repos.length===0) {
@@ -3515,8 +3513,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const lastCall=store.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?');
         workersSeen=[...workers.workers.keys()].sort().map(name=>{
           const at=Date.parse(lastCall.get(name).at??'');
-          const declared=workers.workers.get(name).unmediatedEffects;
-          return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null,unmediated_effects:typeof declared==='boolean'?declared:null};
+          return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null,unmediated_effects:workers.workers.get(name).unmediatedEffects};
         });
       } catch { /* Store busy or closing during a restart: workers were not observed. */ }
       let origin=null, pendingRestore=null, markerModeOk=null, clock=null, expiredGrants=null;
@@ -4463,7 +4460,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),...(workerSettingNotices.length?{worker_setting_notices:workerSettingNotices}:{}),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});

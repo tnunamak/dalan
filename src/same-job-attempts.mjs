@@ -778,14 +778,12 @@ function commandFailed(store,old,said) {
   tellOnce(store,old,`not_started_${old.epoch}`,`${old.worker}'s command ended at once with an error${words?`: ${quoted(words)}`:''}, so the job was not done. Dalan does not pass it on by itself: it waits for ${old.worker}, which takes it as usual once its runner is started again.${other}`);
 }
 
-// Why nothing shows that this run stopped, or cannot have acted outside Dalan: in words, with the line to add where one
-// frees it. Null when neither stands in the way.
+// Why nothing shows that this run stopped, or cannot have acted outside Dalan: in words. Null when neither stands in the way.
 function heldBecause(store,claim) {
   const worker=claim.worker, profile=profileOf(store);
   if(!profile.legacy&&!profile.workers.has(worker)) return `${worker} is no longer in workers.json`;
   const why=String(store.fenceRefusal(claim)??'');
   if(!why&&!store.outsideEffectTools(claim).length&&!store.exposureMark(claim)) return null;
-  if(why==='worker_unmediated_effects_undeclared') return `workers.json does not say whether ${worker} can act outside Dalan. To let Dalan pass such a job on, add "unmediated_effects": true inside "workers" -> "${worker}" and restart Dalan (false only if it has no access of its own)`;
   if(why.startsWith('worker_push')) return `${worker} was told it may push, so its run may still do that`;
   return `${worker} was lent a tool that acts outside Dalan, so its run may still use it`;
 }
@@ -820,9 +818,7 @@ function noOther(store,claim) {
     const kept=keptBy(store.db,ledger,claim.request_id,claim.claim_id);
     if(kept) return `, and Dalan does not pass it on: ${claim.worker} ${keptText(ledger,kept)}`;
     // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
-    // A worker that says nothing of what it can reach is barred from most others too: the line to add is what helps.
-    const undeclared=ledger.routes.length>1&&store.workers.workers.has(claim.worker)&&store.workerUnmediatedEffects(claim.worker)===undefined;
-    const because=undeclared||nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
+    const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
     if(because) return `, and Dalan cannot pass it on: ${because}`;
     const barred=ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker))
       .map(route=>whyNot(store,a,payload,claim.worker,route.worker)).find(Boolean);

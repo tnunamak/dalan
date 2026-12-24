@@ -4766,7 +4766,7 @@ export class Store {
       .all(...Store.FENCED_TOOL_KINDS,now,c.worker,'@'+c.worker,c.request_id,now).map(row=>row.name);
   }
   // Why the fence is not stop proof for this claim's job, or null when it is.
-  // The worker record must also declare unmediated_effects: an undeclared worker's expired jobs stay held.
+  // The worker must also still be in workers.json: nothing says what a removed worker can do, so its expired jobs stay held.
   fenceRefusal(c) {
     if(this.isProtocolJob(c.request_id)) return 'native_protocol_job';
     // Amendment 6 W1-19 (v3 line 69): a held legacy claim is never freed by this basis, on any release; it leaves
@@ -4893,7 +4893,8 @@ export class Store {
       return rows.length;
     });
   }
-  // The worker record's declaration: true (it can act outside Dalan with its own credentials), false, or undefined.
+  // The worker record's setting: true (it can act outside Dalan with its own credentials) or false. Undefined only for a
+  // worker that is no longer in workers.json.
   workerUnmediatedEffects(worker) { return this.workers.workers.get(worker)?.unmediatedEffects; }
   // Whether cancelling a job held for this reason frees its lane later with nothing else done (sweepCancelledHolds).
   static cancelFreesAtLeaseEnd(refusal) { return refusal==='worker_unmediated_effects_undeclared'; }
@@ -4902,8 +4903,7 @@ export class Store {
     :'Cancelling the job ends it but does not free this lane, because the run may still be working.'; }
   static UNMEDIATED_EFFECTS_TEXT={
     true:'this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub',
-    false:'this worker declares it cannot act outside Dalan; a fenced run can change nothing',
-    undeclared:'this worker has not declared whether it can act outside Dalan; its quiet jobs stay held until the worker record declares unmediated_effects'};
+    false:'this worker declares it cannot act outside Dalan; a fenced run can change nothing'};
   // Per worker: the declaration in plain words, open holds, and the fenced releases that carry a residual.
   leaseRecoveryStatus(stopsByWorker=null) {
     const since=new Date(this.nowMs()-7*86_400_000).toISOString();
@@ -4917,7 +4917,7 @@ export class Store {
       .map(r=>[JSON.stringify([r.worker,r.release_kind]),r.n]));
     const allPushLanes=this.heldWorkerPushLanes({claimedOnly:true});
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
-      const declared=this.workerUnmediatedEffects(worker), key=typeof declared==='boolean'?String(declared):'undeclared';
+      const declared=String(this.workerUnmediatedEffects(worker));
       // Claimed held lanes, plus jobs cancelled while held: chargesWithoutStopProof names those (an open hold on a cancelled job
       // keeps its lane charged), and each is then read by its request id.
       const listed=new Set(allPushLanes.filter(lane=>lane.worker===worker).map(lane=>lane.request_id));
@@ -4925,7 +4925,7 @@ export class Store {
       const cancelledHeld=[...new Set(stops.filter(row=>row.cancelled_held).map(row=>row.request_id))].filter(id=>!listed.has(id));
       const pushLanes=[...allPushLanes.filter(lane=>lane.worker===worker),...cancelledHeld.flatMap(id=>this.heldWorkerPushLanes({requestId:id}))]
         .filter(lane=>lane.worker===worker).sort((a,b)=>a.held_at.localeCompare(b.held_at)||a.request_id.localeCompare(b.request_id));
-      return [worker,{unmediated_effects:key,note:Store.UNMEDIATED_EFFECTS_TEXT[key],held_stop_unproved:held.get(worker)??0,
+      return [worker,{unmediated_effects:declared,note:Store.UNMEDIATED_EFFECTS_TEXT[declared],held_stop_unproved:held.get(worker)??0,
         handback_with_progress_7d:releases.get(JSON.stringify([worker,'handback_with_progress']))??0,
         handback_without_progress_7d:releases.get(JSON.stringify([worker,'handback_without_progress']))??0,
         held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
@@ -8420,7 +8420,7 @@ export class Store {
     return this.w1ConfigWitness.observe('startup','bridge',this.ownerIssuer,{
       scope:'store_local_only',capacity:this.capacity,laneScope:this.workers.laneScope,limits:this.limits,
       workers:[...this.workers.workers].sort(([a],[b])=>a.localeCompare(b)).map(([worker,item])=>
-        [worker,this.workerClaimLimit(worker),item.unmediatedEffects??null,[...(item.capabilities??[])].sort()]),
+        [worker,this.workerClaimLimit(worker),item.unmediatedEffects,[...(item.capabilities??[])].sort()]),
     });
   }
   // The server calls this after startup registrations. Legacy/offline Stores
@@ -8452,21 +8452,25 @@ export class Store {
       WHERE h.resolved_at IS NULL AND a.status='cancelled' AND c.worker=?`).all(worker,worker);
   }
   // A cancelled job never runs again, so its held charge protects only the worker's capacity. It ends with the claim's lease
-  // when the one thing against releasing it is that the worker declared nothing about outside effects; every other fence
-  // refusal keeps it. The record says the run may have acted. A job ended execution_unknown keeps its charge (v3 W1.2).
+  // when the one thing against releasing it is, or was when it was held, that nothing said whether the worker can act outside
+  // Dalan; every other fence refusal keeps it. Releases before 0.9.115 held a workers.json entry without
+  // unmediated_effects for that reason, so the reason stored on the hold is read too. The record says the run may have acted,
+  // unless the worker is set to false. A job ended execution_unknown keeps its charge (v3 W1.2).
   sweepCancelledHolds(limit) {
     // Open holds are few, and ones that never qualify must not hide the rest, so the limit counts releases.
-    const held=this.db.prepare(`SELECT c.* FROM stop_unproved_holds h CROSS JOIN claims c ON c.request_id=h.request_id AND c.claim_id=h.claim_id
+    const held=this.db.prepare(`SELECT c.*,h.fence_refused held_for FROM stop_unproved_holds h CROSS JOIN claims c ON c.request_id=h.request_id AND c.claim_id=h.claim_id
       CROSS JOIN assignments a ON a.request_id=h.request_id WHERE h.resolved_at IS NULL AND a.status='cancelled'
       AND a.cancelled_reason IS NOT 'execution_unknown'`).all();
     let left=limit;
     for(const c of held) {
       if(left<=0) break;
-      if(this.heldAfterStart(c)||!this.leaseExpired(c)||this.fenceRefusal(c)!=='worker_unmediated_effects_undeclared') continue;
+      if(this.heldAfterStart(c)||!this.leaseExpired(c)) continue;
+      const refusal=this.fenceRefusal(c);
+      if(!Store.cancelFreesAtLeaseEnd(refusal??c.held_for)) continue;
       this.transaction(()=>{
         if(!this.stopUnprovedHold(c.request_id,c.claim_id)) return;
         this.db.prepare('UPDATE stop_unproved_holds SET residual=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL')
-          .run('worker_unmediated_effects_possible',c.request_id,c.claim_id);
+          .run(this.workerUnmediatedEffects(c.worker)===false?null:'worker_unmediated_effects_possible',c.request_id,c.claim_id);
         this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'epoch_fenced_no_outside_effect',"bridge: the cancelled job's lease is over");
         this.laneFreed();
       });

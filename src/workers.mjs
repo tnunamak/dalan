@@ -146,11 +146,11 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     // auto_implementation: the owner lets the bridge pick this worker for implementation work that names no worker.
     if(config.auto_implementation!==undefined&&typeof config.auto_implementation!=='boolean') fail(`${name}.auto_implementation must be boolean`);
     // unmediated_effects: the owner declares whether this worker can act outside Dalan with its own credentials (for
-    // example push to GitHub). Absent means undeclared: its expired jobs stay held instead of being released by the fence.
+    // example push to GitHub). A missing entry counts as true: that is the cautious value, and the job's record says so.
     if(config.unmediated_effects!==undefined&&typeof config.unmediated_effects!=='boolean') fail(`${name}.unmediated_effects must be boolean`);
     const caps=config.capabilities??[];
     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
-    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),workerSelfPush:config.worker_push===true,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(pendingWait?{pendingWait}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
+    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),workerSelfPush:config.worker_push===true,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(pendingWait?{pendingWait}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),unmediatedEffects:config.unmediated_effects??true,...repoSettings,
       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
   }
   if(!workers.size) fail('workers must not be empty');
@@ -327,12 +327,6 @@ export function resolveWorker(profile,principal,authority) {
 }
 export const visibleTargets=(profile,worker)=>profile.workers.has(worker)?[worker]:[];
 export const canSee=(profile,worker,target)=>profile.workers.has(worker)&&worker===target;
-// A record with no unmediated_effects keeps quiet jobs on that worker and keeps the place of a cancelled job taken. Only the
-// owner may say what a worker can do, so Dalan writes nothing: it names the edit, and what the edit gives.
-export const undeclaredWorkerNotices=(profile,file)=>profile.legacy?[]:[...profile.workers].filter(([,worker])=>worker.unmediatedEffects===undefined)
-  .map(([name])=>`Worker ${name} does not say whether it can act outside Dalan. So a job it goes quiet on cannot move to another worker, `+
-    `and a job you cancel keeps its place until that run's time is up. To change both, add "unmediated_effects": true inside "workers" -> "${name}" `+
-    `in ${file} and restart Dalan. That is what Dalan writes for new workers; write false only if the worker has no access of its own, such as a GitHub login.`);
 // The workers Dalan may choose for a job whose sender named none, never one made for a lender. Once the owner marked any
 // worker auto_implementation, implementation work goes only to the marked ones, at the first choice and at every hand-over.
 export const choosableWorkers=(profile,scope)=>{
@@ -346,7 +340,7 @@ export function assertTarget(profile,worker) {
   return worker;
 }
 // What a new entry declares until the owner says otherwise: treat the worker as able to act outside Dalan with its own
-// credentials. Its quiet jobs can then be released and passed on, and the job says that it may have acted.
+// credentials, as a missing entry also counts. Written out so that the owner sees the setting.
 export const NEW_WORKER=Object.freeze({unmediated_effects:true});
 // One source of truth for a fresh generic host: one named worker, no t3 capability, no host execution. Never overwrites.
 export function writeGenericProfile(file,name,{workspaceAllowed=false}={}) {
