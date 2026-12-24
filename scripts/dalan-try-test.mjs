@@ -987,7 +987,10 @@ test('without python3 the repository step is skipped with the fix, and the first
 test('an unsupported Node version or platform stops the dalan command with one line, before any modern import', () => {
   // Preloads that pretend to be an old Node or Windows. The check must run before node:sqlite or the CLI loads.
   const fake = (name, source) => { const file = path.join(tmp, name); fs.writeFileSync(file, source); return file; };
-  const oldNode = fake('old-node.mjs', "Object.defineProperty(process.versions, 'node', { value: '22.4.0' });\n");
+  // Node 18 and 20 have no node:sqlite at all: a static import that reaches it fails before any line of the program runs.
+  const oldNode = fake('old-node.mjs', "import { registerHooks } from 'node:module';\n"
+    + "registerHooks({ resolve(name, context, next) { if (name === 'node:sqlite') throw new Error('No such built-in module: node:sqlite'); return next(name, context); } });\n"
+    + "Object.defineProperty(process.versions, 'node', { value: '22.4.0' });\n");
   const windows = fake('windows.mjs', "Object.defineProperty(process, 'platform', { value: 'win32' });\n");
   const run = (preload, args) => spawnSync(process.execPath, ['--import', preload, dalanBin, ...args], { env: cleanEnv({}), cwd: runCwd, encoding: 'utf8', timeout: 20_000 });
   for (const args of [['try', '--bogus'], ['status'], ['--help']]) {
@@ -1001,6 +1004,9 @@ test('an unsupported Node version or platform stops the dalan command with one l
     assert.match(win.stderr, /^dalan: dalan runs on Linux and macOS only/);
     assert.equal(win.stderr.trim().split('\n').length, 1);
   }
+  const version = run(oldNode, ['--version']);
+  assert.deepEqual([version.status, version.stderr], [0, ''], 'the version is still printed, for a problem report');
+  assert.match(version.stdout, /^\d+\.\d+\.\d+\n$/);
 });
 
 test('the local-filesystem refusal names the alternate trial command', { skip: process.platform !== 'linux' && 'the refusal reads statfs magic numbers on Linux only' }, async () => {
