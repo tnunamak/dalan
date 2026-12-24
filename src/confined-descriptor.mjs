@@ -109,8 +109,9 @@ export function sameFileAt(fd,parent,name) {
   return fileIdentity(fs.fstatSync(fd,{bigint:true}))===fileIdentity(fs.lstatSync(descriptorPath(parent,name),{bigint:true}));
 }
 export function readSealedArtifact(directory,row,cap) {
+  // The record does not fit this folder, for example after the folder moved. That says nothing about the bytes, so no code.
   if(!/^art_[A-Za-z0-9_-]{8,128}$/.test(row.id)||row.path!==path.join(directory,row.id)||
-    !Number.isSafeInteger(row.size)||row.size<0||row.size>cap)refuse('artifact integrity failure',ARTIFACT_INTEGRITY_FAILURE);
+    !Number.isSafeInteger(row.size)||row.size<0||row.size>cap)refuse('artifact integrity failure');
   const root=openAnchoredDirectory(directory);
   try {
     const fd=openAnchoredChild(root,row.id);

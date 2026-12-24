@@ -118,7 +118,7 @@ const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 // to this caller, with this file in its list.
 const ARTIFACT_UNAVAILABLE = {code:'work_artifact_unavailable',error:'This artifact is not available to this session, or Dalan could not check it.'};
 const ARTIFACT_SLOW = {code:'work_artifact_slow',error:'Dalan did not answer in time, so this artifact was not read. Nothing was found wrong with it.',
-  next_step:'Make the same call again. Reading an artifact changes nothing.'};
+  next_step:'Make the same call again. Reading an artifact changes nothing. After three failures stop and tell your user.'};
 const ARTIFACT_CHANGED = {code:'work_artifact_changed',error:'This artifact is no longer what was sealed for the job. No bytes were returned; do not use a copy of it.',
   next_step:'Ask for the job again with a new request ID.'};
 const artifactReadFailure = (failure, fallback) => failure?.code===ARTIFACT_INTEGRITY_FAILURE ? ARTIFACT_CHANGED
