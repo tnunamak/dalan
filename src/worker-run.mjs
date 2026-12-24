@@ -80,11 +80,31 @@ const PLACE = /^(?:PWD|OLDPWD|INIT_CWD|PROJECT_CWD|npm_config_local_prefix|npm_p
 // Of Git's own variables only the ones for sign-in, identity and the connection are passed on. Any other can name a
 // repository, a folder or a program of the place the runner was started in: GIT_DIR, or settings of a parent `git -c`.
 const GIT_KEPT = /^GIT_(?:SSH|SSH_COMMAND|SSH_VARIANT|ASKPASS|TERMINAL_PROMPT|(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)|CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)|EDITOR|PAGER|SSL_\w+|HTTP_\w+|PROXY_COMMAND|ALLOW_PROTOCOL)$/;
+// Whether a path belongs to the project the runner was started in: the Git repository around the start folder, else that
+// folder. Your home folder, and any folder above it, is never a project, so what you installed for yourself stays.
+function projectPath(home, from) {
+  const real = file => { try { return fs.realpathSync(file); } catch { return path.resolve(file); } };
+  const inside = (file, folder) => !path.relative(folder, file).split(path.sep).includes('..');
+  const you = real(home), start = real(from);
+  if (inside(you, start)) return () => false;
+  let project = start;
+  for (let folder = start; !inside(you, folder); folder = path.dirname(folder)) if (fs.existsSync(path.join(folder, '.git'))) { project = folder; break; }
+  return file => path.isAbsolute(file) && inside(real(file), project);
+}
+
 // The command gets your environment without Dalan's settings, without any value that holds one of Dalan's secrets, and
-// with `folder` as the only place it is told of.
-export function commandEnv(env, secrets = [], folder = null) {
+// with `folder` as the only place it is told of. The programs, libraries and Python environment of your project are left
+// out: they would run your copy of the code in place of the job's, and an install by the command would change yours.
+export function commandEnv(env, secrets = [], folder = null, from = process.cwd()) {
   const kept = Object.fromEntries(Object.entries(env).filter(([key, value]) =>
     !/^(?:DALAN_|DOT_BRIDGE_|DOT_ACP_|BRIDGE_PATH_SECRET$)/.test(key) && !PLACE.test(key) && (!key.startsWith('GIT_') || GIT_KEPT.test(key)) && !secrets.some(secret => secret && value.includes(secret))));
+  const yourProject = projectPath(env.HOME || os.homedir(), from);
+  for (const key of ['PATH', 'PYTHONPATH', 'NODE_PATH']) {
+    if (kept[key] === undefined) continue;
+    const rest = kept[key].split(path.delimiter).filter(entry => !yourProject(entry));
+    if (rest.length) kept[key] = rest.join(path.delimiter); else delete kept[key];
+  }
+  for (const key of ['VIRTUAL_ENV', 'CONDA_PREFIX']) if (kept[key] && yourProject(kept[key])) delete kept[key];
   return folder ? { ...kept, PWD: folder } : kept;
 }
 
@@ -172,11 +192,10 @@ export async function runWorker(options, deps = {}) {
   const yours = env.DALAN_CALLER_HOME ? { ...env, HOME: env.DALAN_CALLER_HOME } : env;
   const policy = sensitivePolicyPaths();
   if (policy.error) throw new Error(`Dalan cannot read which files to withhold, so it takes no job: ${policy.error}`);
-  const program = command[0].includes('/') ? path.resolve(command[0]) : command[0];
-  const found = (program.includes('/') ? [''] : (env.PATH ?? '').split(path.delimiter)).some(dir => {
-    try { const file = dir ? path.join(dir, program) : program; fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
-  });
-  if (!found) throw new Error(`Cannot find the program "${command[0]}".`);
+  // Found once, here, and started by its full path: the command's own PATH can be shorter than yours.
+  const program = (command[0].includes('/') ? [command[0]] : (env.PATH ?? '').split(path.delimiter).map(dir => path.join(dir, command[0])))
+    .map(file => path.resolve(file)).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } });
+  if (!program) throw new Error(`Cannot find the program "${command[0]}".`);
 
   const mine = path.join(root, 'worker-run', name), jobs = path.join(mine, 'jobs');
   fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });

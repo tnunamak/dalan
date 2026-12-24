@@ -199,14 +199,18 @@ test('each agent works in the job\'s folder, however it finds its folder, and th
   const w = await world(), yours = scratchDir('wr-yours-');
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', '-C', yours, ...args], { encoding: 'utf8' });
   git('init', '-q'); fs.writeFileSync(path.join(yours, 'README.md'), '# Mine\n'); git('add', '-A'); git('commit', '-qm', 'mine');
+  // An agent installed in the folder itself: it is still found, although the command is not given that folder's programs.
+  const tools = path.join(yours, 'node_modules/.bin');
+  fs.mkdirSync(tools, { recursive: true }); fs.writeFileSync(path.join(tools, 'agent'), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
   fs.appendFileSync(path.join(yours, 'README.md'), 'not committed\n');
   const bytes = () => fs.readdirSync(yours, { recursive: true }).sort().map(name => path.join(yours, name)).filter(name => fs.statSync(name).isFile()).map(name => [name, fs.readFileSync(name, 'base64')]);
   const before = bytes();
   // Your shell, npm and a Git hook leave these behind; each names the folder the runner is started in.
   const env = { PWD: yours, OLDPWD: yours, INIT_CWD: yours, npm_config_local_prefix: yours, GIT_DIR: path.join(yours, '.git'), GIT_WORK_TREE: yours,
     // Settings of a parent `git -c`: this one would turn Dalan's own fetch of the job, and the agent's, to your repository.
-    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${yours}/.git.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/ex/repo' };
-  const run = runner(t, w, { cwd: yours, env });
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${yours}/.git.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/ex/repo',
+    PATH: `${tools}${path.delimiter}${w.env.PATH ?? process.env.PATH}` };
+  const run = runner(t, { ...w, command: ['agent', ...w.command.slice(1)] }, { cwd: yours, env });
   let done = 0;
   // Claude Code and OpenCode 2 ask the system, OpenCode 1 reads PWD; tools started by npm or Git read the others.
   for (const how of ['cwd', 'PWD', 'INIT_CWD', 'npm_config_local_prefix', 'git']) {
@@ -535,6 +539,18 @@ test('the command line is read as written, and the command gets your environment
   assert.ok(jobText({ brief: '--rm', execution_scope: 'read-only' }).startsWith('A job from Dalan.'));
   assert.deepEqual(patchPieces('diff --git a/x b/x\n1\ndiff --git a/y b/y\n2\n', 30).length, 2);
   assert.throws(() => patchPieces('diff --git a/x b/x\n123456789\n', 10), /too large/);
+});
+
+test('the command does not get the programs and libraries of the project you start in', () => {
+  const home = fs.realpathSync(scratchDir('wr-home-')), project = path.join(home, 'code/shop'), at = path.join(project, 'web');
+  fs.mkdirSync(path.join(project, '.git'), { recursive: true }); fs.mkdirSync(at);
+  const list = (...entries) => entries.join(path.delimiter), mine = (...parts) => path.join(project, ...parts), yours = (...parts) => path.join(home, ...parts);
+  const usual = [yours('.local/bin'), yours('node_modules/.bin'), yours('.venv/bin'), '/usr/bin'];
+  const env = { HOME: home, PATH: list(mine('web/node_modules/.bin'), mine('node_modules/.bin'), mine('.venv/bin'), ...usual),
+    VIRTUAL_ENV: mine('.venv'), CONDA_PREFIX: yours('conda'), PYTHONPATH: list(mine('src'), yours('lib')), NODE_PATH: mine('node_modules') };
+  assert.deepEqual(commandEnv(env, [], '/job', at), { HOME: home, PATH: list(...usual), CONDA_PREFIX: yours('conda'), PYTHONPATH: yours('lib'), PWD: '/job' });
+  // Started in your home folder, or above it, nothing of yours is a project's: all of it stays.
+  for (const from of [home, path.dirname(home), '/']) assert.deepEqual(commandEnv(env, [], null, from), env, from);
 });
 
 // The sign-in window that `dalan try` holds open, and one that somebody else opened.
