@@ -557,20 +557,30 @@ test('the command does not get the programs and libraries of the project you sta
   for (const from of [at, home, null]) assert.deepEqual(commandEnv(loose, [], null, from), { HOME: home, PATH: '/usr/bin' }, String(from));
   // A folder that is not there yet belongs to the project also when a link leads to it.
   fs.symlinkSync(project, yours('link'));
-  assert.deepEqual(commandEnv({ HOME: home, PATH: list(yours('link/later/bin'), '/usr/bin') }, [], null, at), { HOME: home, PATH: '/usr/bin' });
+  fs.symlinkSync(mine('soon'), yours('early'));
+  fs.symlinkSync('round', yours('round'));
+  assert.deepEqual(commandEnv({ HOME: home, PATH: list(yours('link/later/bin'), yours('early/bin'), yours('round/bin'), '/usr/bin'), VIRTUAL_ENV: '', CONDA_PREFIX: '' }, [], null, at),
+    { HOME: home, PATH: list(yours('round/bin'), '/usr/bin') });
 });
 
 test('the runner goes on when the folder you started it in is deleted, and finds no program without a PATH', () => {
   const script = `import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
-    const gone = fs.mkdtempSync(path.join(os.tmpdir(), 'wr-gone-')); process.chdir(gone);
+    const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wr-gone-'))), gone = path.join(top, 'web');
+    fs.mkdirSync(path.join(top, '.git')); fs.mkdirSync(gone); process.chdir(gone);
     const { commandEnv, findProgram } = await import(${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'worker-run.mjs')).href)});
     fs.writeFileSync('agent', '#!/bin/sh', { mode: 0o755 });
-    const found = [findProgram('agent', undefined), findProgram('agent', ''), findProgram('./agent', undefined) !== undefined];
+    const found = [findProgram('agent', undefined), findProgram('agent', ''), findProgram('agent', '.:../web'), findProgram('./agent', undefined) !== undefined];
     fs.rmSync(gone, { recursive: true });
-    console.log(JSON.stringify([commandEnv({ HOME: os.homedir(), PATH: '/usr/bin' }, []).PATH, ...found.map(x => x ?? null)]));`;
+    const env = { HOME: os.homedir(), PATH: top + '/node_modules/.bin:/usr/bin', VIRTUAL_ENV: top + '/.venv' };
+    // Loaded again when the folder is gone already: the shell's PWD still says which project it was.
+    process.env.PWD = gone;
+    const late = await import(${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'worker-run.mjs')).href)} + '?late');
+    const seen = [commandEnv, late.commandEnv].map(given => { const { PATH, VIRTUAL_ENV } = given(env, []); return [PATH, VIRTUAL_ENV ?? null]; });
+    fs.rmSync(top, { recursive: true });
+    console.log(JSON.stringify([...seen, ...found.map(x => x ?? null)]));`;
   const done = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
   assert.equal(done.status, 0, done.stderr);
-  assert.deepEqual(JSON.parse(done.stdout), ['/usr/bin', null, null, true]);
+  assert.deepEqual(JSON.parse(done.stdout), [['/usr/bin', null], ['/usr/bin', null], null, null, null, true]);
 });
 
 // The sign-in window that `dalan try` holds open, and one that somebody else opened.

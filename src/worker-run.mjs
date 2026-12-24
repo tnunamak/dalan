@@ -83,8 +83,13 @@ const GIT_KEPT = /^GIT_(?:SSH|SSH_COMMAND|SSH_VARIANT|ASKPASS|TERMINAL_PROMPT|(?
 // Whether a path belongs to the project the runner was started in: the Git repository around the start folder, else that
 // folder. Your home folder, and any folder above it, is never a project, so what you installed for yourself stays.
 function projectPath(home, from) {
-  // A path that is not there yet is read through the part of it that is.
-  const real = file => { try { return fs.realpathSync(file); } catch { const up = path.dirname(file); return up === file ? file : path.join(real(up), path.basename(file)); } };
+  // A path that is not there yet is read through the part of it that is, also when that part is a link to nothing yet.
+  const real = (file, links = 40) => {
+    try { return fs.realpathSync(file); } catch {}
+    const up = path.dirname(file), here = up === file ? file : path.join(real(up, links), path.basename(file));
+    let to; try { to = links && fs.readlinkSync(here); } catch {}
+    return to ? real(path.resolve(path.dirname(here), to), links - 1) : here;
+  };
   const inside = (file, folder) => !path.relative(folder, file).split(path.sep).includes('..');
   const you = real(home), start = from && real(from);
   if (!start || inside(you, start)) return () => false;
@@ -93,12 +98,13 @@ function projectPath(home, from) {
   return file => inside(real(file), project);
 }
 
-// Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was.
-const STARTED_IN = (() => { try { return process.cwd(); } catch { return null; } })();
+// Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was. If
+// it is gone already, your shell still names it.
+const STARTED_IN = (() => { try { return process.cwd(); } catch { return path.isAbsolute(process.env.PWD ?? '') ? process.env.PWD : null; } })();
 
-// The program of the command by its full path. Without a PATH only a path finds one, never a file in the folder you are in.
+// The program of the command by its full path. Only a path finds a file in the folder you are in; no entry of PATH does.
 export function findProgram(name, PATH) {
-  return (name.includes('/') ? [name] : (PATH || '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, name)))
+  return (name.includes('/') ? [name] : (PATH || '').split(path.delimiter).filter(path.isAbsolute).map(dir => path.join(dir, name)))
     .map(file => path.resolve(file)).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } });
 }
 
@@ -115,7 +121,7 @@ export function commandEnv(env, secrets = [], folder = null, from = STARTED_IN) 
     const rest = kept[key].split(path.delimiter).filter(entry => !yourProject(entry));
     if (rest.length) kept[key] = rest.join(path.delimiter); else delete kept[key];
   }
-  for (const key of ['VIRTUAL_ENV', 'CONDA_PREFIX']) if (kept[key] && yourProject(kept[key])) delete kept[key];
+  for (const key of ['VIRTUAL_ENV', 'CONDA_PREFIX']) if (kept[key] !== undefined && yourProject(kept[key])) delete kept[key];
   return folder ? { ...kept, PWD: folder } : kept;
 }
 
