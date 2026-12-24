@@ -187,7 +187,9 @@ function absoluteNpx(profile, env, platform, tail) {
     : [nodeFolder, ...ownPathFolders(env)].map(dir => path.join(dir, NPX_COMMAND.command)).find(file => literalAbsolutePath(file) && runs(file));
   if (!command || !literalAbsolutePath(nodeFolder) || nodeFolder.includes(path.delimiter))
     throw new Error(`${profile.name} needs the absolute path of a program that stays in place, and setup found no npx that it can name. Install Dalan with "npm install -g @tnunamak/dalan", then run: dalan setup --client ${profile.id}`);
-  return { command, args: [...NPX_COMMAND.args, ...tail], path: [...new Set([nodeFolder, ...SYSTEM_PATH])].join(path.delimiter) };
+  // Dalan runs git and gh; the client's own PATH may hold them, but this entry replaces it.
+  const tools = ['git', 'gh'].map(name => ownPathFolders(env).find(dir => literalAbsolutePath(dir) && runs(path.join(dir, name)))).filter(Boolean);
+  return { command, args: [...NPX_COMMAND.args, ...tail], path: [...new Set([nodeFolder, ...tools, ...SYSTEM_PATH])].join(path.delimiter) };
 }
 
 // The Dalan server value for one client. `command` and `home` come from `--command` and `--home`. Without them the

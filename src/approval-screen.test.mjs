@@ -11,6 +11,8 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { approvalAccess, approvalSummary, approvalWho, describeClient, pendingSummary, shownName } from './client-approval.mjs';
+import { cliCommand } from './cli-name.mjs';
+import { formatInbox } from './inbox.mjs';
 import { connectCommand, dalanCommand, formatPending, ownCommands } from './connect-cli.mjs';
 import { describeAttempt, runTry } from './try.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
@@ -156,6 +158,18 @@ test('a command names the bridge home when a bare one would act on another, and 
     assert.equal(of({ HOME: home, ...npx, PATH: installed }), 'dalan', 'an installed Dalan in a program that npx started');
     // The service hands a run to its own package, which is not in npx's folder.
     assert.equal(of({ HOME: home, DALAN_HOME: trial, PATH: '', npm_command: 'exec', DALAN_FOLLOWED: '1' }).endsWith("' npx @tnunamak/dalan"), true);
+
+    // A checkout in a program that npx started, such as `npx concurrently`, is not npx's.
+    assert.equal(of({ HOME: home, PATH: '', npm_command: 'exec' }), 'dalan', 'a checkout');
+    assert.equal(cliCommand(bin, { PATH: installed, npm_command: 'exec' }), 'dalan', 'installed, started by a program that npx started');
+    assert.match(cliCommand(bin, { PATH: '', npm_command: 'exec' }), /^node '/);
+    // What the user typed stays: a quoted word, and a folder also when its name holds a quote.
+    const typed = "unknown decision 'say dalan submit'. Run dalan materialize r --dir '/tmp/it'\\''s dalan submit' --approve";
+    assert.equal(ownCommands(typed, { HOME: home, ...npx }, bin), typed.replace('Run dalan', 'Run npx @tnunamak/dalan'));
+
+    // The inbox: the command is Dalan's, the title is the user's.
+    const row = { group: 'finished_unread', request_id: 'r1', worker: 'w', status: 'finished', title: 'say dalan submit now', next: ['dalan get r1'] };
+    assert.match(formatInbox({ total: 1, items: [row], counts: {} }, line => ownCommands(line, { HOME: home, ...npx }, bin)), /say dalan submit now {2}-> npx @tnunamak\/dalan get r1/);
 
     const advice = 'Start it: `npx @tnunamak/dalan try --local`. Look with `dalan service status`, or run dalan get ID. The dalan word stays.';
     assert.equal(ownCommands(advice, { HOME: home, PATH: installed }, bin), advice);

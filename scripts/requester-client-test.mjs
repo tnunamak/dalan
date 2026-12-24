@@ -250,8 +250,8 @@ test('--write creates the file for a fresh home and honors --path', () => {
 });
 
 test('under npx the entry starts Dalan with npx, because npx leaves no `dalan` to start', () => {
-  const home = scratch(), npx = path.join(home, 'npx-bin');
-  fs.mkdirSync(npx);
+  const home = scratch(), npx = path.join(home, '.npm', '_npx', '0a1b', 'node_modules', '.bin');
+  fs.mkdirSync(npx, { recursive: true });
   fs.symlinkSync(bin, path.join(npx, 'dalan'));
   // What npx gives the program it runs: its own temporary folder on PATH, and npm_command=exec.
   const run = args => spawnSync(process.execPath, ['--import', guard, path.join(npx, 'dalan'), 'setup', ...args], {
@@ -275,7 +275,11 @@ test('under npx, a client that needs absolute paths gets npx by its path, which 
   const home = scratch(), npxBin = path.join(home, '.npm', '_npx', '0a1b', 'node_modules', '.bin');
   fs.mkdirSync(npxBin, { recursive: true });
   fs.symlinkSync(bin, path.join(npxBin, 'dalan'));
-  const env = { ...fixtureEnv(home), PATH: `${npxBin}${path.delimiter}${process.env.PATH}`, npm_command: 'exec' };
+  // gh in a folder of the user's own: the entry replaces the client's PATH, so it must name that folder.
+  const own = path.join(home, 'own-bin');
+  fs.mkdirSync(own);
+  fs.writeFileSync(path.join(own, 'gh'), '#!/bin/sh\n', { mode: 0o755 });
+  const env = { ...fixtureEnv(home), PATH: [npxBin, own, process.env.PATH].join(path.delimiter), npm_command: 'exec' };
   // The package that npx starts, as a folder that already has it finds it: no registry and no cache.
   const here = path.join(home, 'here'), dalan = path.join(here, 'node_modules', '@tnunamak', 'dalan');
   fs.mkdirSync(path.join(here, 'node_modules', '.bin'), { recursive: true });
@@ -291,6 +295,7 @@ test('under npx, a client that needs absolute paths gets npx by its path, which 
     const entry = JSON.parse(fs.readFileSync(file, 'utf8'))[profile.config.key[0]].dalan;
     assert.ok(path.isAbsolute(entry.command) && path.basename(entry.command) === 'npx', entry.command);
     assert.deepEqual(entry.args, ['-y', '@tnunamak/dalan', 'mcp', '--client', id]);
+    assert.ok(entry.env.PATH.split(path.delimiter).includes(own), entry.env.PATH);
     assert.doesNotMatch(JSON.stringify(entry), /_npx|bin\/dalan\.mjs/, 'nothing that a cleaned cache takes away');
     const started = spawnSync(entry.command, entry.args, { cwd: here, env: { HOME: home, PATH: '/usr/bin:/bin', ...entry.env }, encoding: 'utf8', timeout: 20_000 });
     assert.equal(started.stdout.trim().split('\n').at(-1), JSON.stringify(['mcp', '--client', id]), started.stderr);

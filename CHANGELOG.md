@@ -7,17 +7,17 @@ In a public trial you can name the agent you connected: "npm test fails. Have Mu
 ### Changes
 
 - **In a trial, the name you use for the connected agent works,** also for a follow-up or a correction. Dalan goes by the address that agent signed in from: a job for Muse reaches Muse or nobody, also when an unknown agent calls itself Muse. An installed Dalan takes worker names as before.
-- **A trial that you start with `npx` sets up your coding agent so that it finds Dalan.** Before, the setup wrote the command `dalan`, which does not exist without an installation. After the first job, the trial says what to do next. If you use Dalan only through `npx`, the commands it tells you to run now start with `npx @tnunamak/dalan`.
+- **A trial that you start with `npx` sets up your coding agent so that it finds Dalan.** Before, the setup wrote the command `dalan`, which does not exist without an installation. After the first job, the trial says what to do next. If you use Dalan only through `npx`, the commands it tells you to run now start with `npx @tnunamak/dalan`, also in the inbox and the help.
 - **After a crash or a restart, `dalan worker run` puts the job it had back in the queue at once.** Before, the job could wait for up to an hour. It does this only when the old run is proved to have ended.
 - **When you stop `dalan worker run`, it gives back a next job that it did not start,** and when an earlier job still holds the only place, it says how to end that job.
 - **When nobody takes your job, a wait says how to start the worker,** and the answer to a finished change says how to apply it.
 - **A job does not wait for a worker that is gone only because `workers.json` lacks `"unmediated_effects"`.** The 0.9.113 update announced that entry but did not write it. Now none is needed: a worker without it counts as able to act outside Dalan, for example to push to GitHub, and the job's record says that the old run may have acted. Jobs already held for this reason are freed after the update. Set `false` for a worker that cannot act outside Dalan; Dalan keeps a `true` or `false` that you set.
 - **An update leaves your finished database backups where they are.** It no longer copies them or asks for disk space for them, and going back keeps every one. This starts with the update after this one, because the installed version runs the update.
-- **An undo of a failed update that was cut off is finished at the next start.**
+- **An undo of a failed update that was cut off while it was putting files back is finished at the next start.**
 - **You can continue a cancelled job** with `--follows`, unless its worker refused it.
 - **While you have paused Dalan, it sends no warnings about waiting jobs.**
 - **Removing a worker also ends its wake address,** and only its own.
-- **An empty value (`null`) in `limits.json` is refused by name.** Before, Dalan used the default without telling you. If you have one, give it a value or remove the line before you update.
+- **An empty value (`null`) in `limits.json` is refused by name,** except for the few settings where it means "none". Before, Dalan used the default without telling you. If you have one, give it a value or remove the line before you update.
 - **`dalan connect approve` prints a text for Muse** that asks it to look for jobs every 15 minutes. This way of working ran on one account; it is not proved for every Muse plan.
 - **A chat with a worker says within seconds that Dalan is not answering.** Before, it could stay silent for up to two and a half minutes.
 - **A job you type in a new T3 chat reaches the worker without T3's own text.** T3 0.1.18 adds a line about feedback to it; Dalan now removes that line.

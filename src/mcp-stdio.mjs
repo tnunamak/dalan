@@ -427,9 +427,11 @@ const ownText = text => Array.isArray(text) ? text.map(ownText) : ownCommands(te
 function withOwnCommands(value, rows = true) {
   if (!isRecord(value)) return value;
   const out = { ...value };
-  for (const key of ['fix', 'next_step', 'next']) if (typeof out[key] === 'string' || Array.isArray(out[key])) out[key] = ownText(out[key]);
+  for (const key of ['fix', 'next_step', 'next', 'result_waits', 'how_it_starts']) if (typeof out[key] === 'string' || Array.isArray(out[key])) out[key] = ownText(out[key]);
   if (Array.isArray(out.requester_advice)) out.requester_advice = out.requester_advice.map(item => isRecord(item) ? { ...item, fix: ownText(item.fix) } : item);
-  if (isRecord(out.inbox_continuation)) out.inbox_continuation = { ...out.inbox_continuation, next: ownText(out.inbox_continuation.next) };
+  for (const key of ['inbox_continuation', 'older_unread_continuation']) if (isRecord(out[key])) out[key] = { ...out[key], next: ownText(out[key].next) };
+  if (Array.isArray(out.verification_evidence?.reasons)) out.verification_evidence = { ...out.verification_evidence,
+    reasons: out.verification_evidence.reasons.map(reason => isRecord(reason) && reason.fix ? { ...reason, fix: ownText(reason.fix) } : reason) };
   if (rows) for (const key of ['items', 'jobs', 'work']) if (Array.isArray(out[key])) out[key] = out[key].map(row => withOwnCommands(row, false));
   return out;
 }
@@ -1311,7 +1313,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');

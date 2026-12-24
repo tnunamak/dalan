@@ -189,7 +189,8 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
     } finally { db?.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
-    removeWorker(file,name,authDir);
+    // A lender's worker never owned the old shared wake address: it stays with the owner's own worker.
+    removeWorker(file,name,authDir,own=>keepWakeAddress(authDir,own));
     forgetWakeAddress(authDir,name,{removed:true});
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
@@ -1438,7 +1439,7 @@ async function main() {
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
       const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
         binding,wake:parsedArgs.has('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination',
-        ...(delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:w2ReturnStatement(result.return_record)}:{})};
+        ...(delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:ownCommands(w2ReturnStatement(result.return_record))}:{})};
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
@@ -1635,7 +1636,7 @@ async function main() {
     }
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
-      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?terminalSafe(formatUnread(result)):formatInbox(result); plainOutput=true; } break; }
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line)); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
       const forChecks=parsedArgs.has('--for-checks'), checkMs=option('--timeout-ms');
       if(forChecks&&parsedArgs.has('--drained') || checkMs!==null&&(!forChecks||!/^\d+$/.test(checkMs)||Number(checkMs)<1||Number(checkMs)>FORGE_FOLLOW_MAX_MS))

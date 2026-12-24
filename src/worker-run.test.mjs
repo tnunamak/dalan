@@ -324,6 +324,18 @@ test('a lost answer to taking a job, to sending its changes and to finishing giv
   assert.equal((await w.patch(id)).split(`+${PATCHED}`).length, 2, 'the change is there once');
 });
 
+test('a next job whose hand-over was lost with the answer to a report is started at once', async t => {
+  const w = await build({ finish_handoff: true }), readOnly = { inputs: [], execution_scope: 'read-only' };
+  await w.send(t, 'answer', readOnly);
+  const next = await w.send(t, 'echo', readOnly);
+  w.lose.add('finish');
+  const run = runner(t, w);
+  await run.says(/done: answer sent[^]*done: answer sent/);
+  assert.deepEqual(w.lost, ['finish']);
+  assert.doesNotMatch(run.out(), /A job waits/);
+  assert.equal((await w.job(next)).status, 'finished');
+});
+
 test('a sign-in older than an hour is renewed, by the clock or when Dalan refuses it', async t => {
   const w = await world(), file = path.join(w.runnerFiles, 'sign-in.json');
   for (const expires_at of [0, Date.now() + 3_000_000]) {

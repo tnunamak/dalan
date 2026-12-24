@@ -394,7 +394,7 @@ try {
     assert.match(chatgpt.text, /tell ChatGPT: "Take the next Dalan job\."/);
     assert.doesNotMatch(chatgpt.text, /Every 15 minutes/);
     const muse = await approveText('https://agent.meta.ai/api/hatch/oauth/callback', 'lark');
-    assert.match(muse.text, /paste this into Muse once:[\s\S]*Every 15 minutes[\s\S]*Stop checking for Dalan jobs/);
+    assert.match(muse.text, /When Muse is connected, paste it there once:[\s\S]*Every 15 minutes[\s\S]*Stop checking for Dalan jobs/);
     assert.match(muse.text, /worker prompt lark --for muse/);
     // One run of the pasted text, step by step. Every tool it names must be one that this client is offered.
     const named = (await bridge.rpc(muse.access, 'tools/list')).body.result.tools.map(tool => tool.name);

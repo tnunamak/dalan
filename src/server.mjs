@@ -588,7 +588,7 @@ const trialAgent=()=>{
 // it goes to the one that is signed in now. A job whose taker is not on record names nobody.
 const takerOfJob=(requestId,agent)=>{
   const job=store.db.prepare('SELECT a.status,c.claim_id,c.connection_id FROM assignments a LEFT JOIN claims c USING(request_id) WHERE a.request_id=?').get(requestId);
-  if(!job?.claim_id||job.status==='queued') return agent?shownAgent(agent):null;
+  if(!job?.claim_id||job.status==='queued') return agent&&job?.status==='queued'?shownAgent(agent):null;
   const taker=as.store.connections().find(row=>row.connection_id===job.connection_id);
   return taker?(taker.revoked_at===null?shownAgent:shownEarlierAgent)(agentAt(taker)):null;
 };

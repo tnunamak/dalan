@@ -437,8 +437,8 @@ export async function runWorker(options, deps = {}) {
     for (let tries = 1; ; tries++) {
       const reply = await answered('finish', state.finish);
       if (!reply.deferred) {
-        // Dalan may hand the next job over with the answer.
-        for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
+        // Dalan may hand the next job over with the answer, and names it again when the first answer was lost.
+        for (const next of [...(reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])), ...(reply.handoff_replays ?? [])]) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
         return reply;
       }
       if (tries === 5) throw Object.assign(new Error('it did not store it'), { refused: true });

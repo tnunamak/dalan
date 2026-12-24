@@ -706,7 +706,8 @@ export function addWorker(file,name,settings={},beforeWrite=()=>{}) {
 }
 // Remove `name`; its repository grants go with it, and the audit line records them as the `before` list so a later add of the
 // same name starts from none. Removal never waits for the worker's claimed jobs: the service fences them when told (v3 W6.1).
-export function removeWorker(file,name,authDir) {
+// `before` gets the owner's own workers, the named one included, just before the removal is written.
+export function removeWorker(file,name,authDir,before=()=>{}) {
   if(!validWorkerName(name)) fail('invalid worker name');
   const lenders=authDir?lenderNames(authDir):null;
   return withAuditLock(file,db=>{
@@ -716,11 +717,12 @@ export function removeWorker(file,name,authDir) {
     // A lender's name is not a worker of the owner's (app-approval.mjs), so it does not count as another one.
     const own=[...profile.workers.keys()].filter(other=>!lenders?.has(other));
     if(profile.workers.size===1||own.length===1&&own[0]===name) fail('cannot remove the only worker; add another first');
-    const before={mode:'exact',repos:profile.repoPolicy(name).repos};
+    const had={mode:'exact',repos:profile.repoPolicy(name).repos};
+    before(own);
     delete raw.workers[name];
     parseOwnerWorkers(raw);
     writeWorkersWithBackup(file,raw);
-    try { appendWorkerRepoAudit(auditFileOf(file),name,before,{mode:'exact',repos:[]},'worker-remove',db); }
+    try { appendWorkerRepoAudit(auditFileOf(file),name,had,{mode:'exact',repos:[]},'worker-remove',db); }
     catch(error) { throw new Error(`worker ${name} was removed, but ${error.message}`); }
     return true;
   });

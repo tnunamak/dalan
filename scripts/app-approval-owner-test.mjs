@@ -35,7 +35,7 @@ test('one click changes none of the owner\'s commands that choose or count worke
   fs.writeFileSync(configFile(world, 'signal-token'), `${legacy}\n`, { mode: 0o600 });
   const signal = async () => (await fetch(`${world.origin}/signal/${legacy}`)).status;
   assert.equal(await signal(), 200);
-  await approved(app);
+  const lent = await approved(app);
   assert.equal(await signal(), 200, 'the hook that already polls still gets an answer');
   const token = world.cli('connect', 'signal-token');
   assert.equal(token.status, 0, token.stderr);
@@ -49,6 +49,8 @@ test('one click changes none of the owner\'s commands that choose or count worke
   const removed = world.cli('worker', 'remove', 'local');
   assert.notEqual(removed.status, 0, removed.stdout);
   assert.match(removed.stderr, /cannot remove the only worker/);
+  world.must('worker', 'remove', lent.one.worker);
+  assert.equal(await signal(), 200, 'also after the lender is removed again');
 });
 
 test('one click does not make a service install ask for the lender\'s name', async t => {
