@@ -1,5 +1,6 @@
 // What a worker may read: ordinary source code and job texts come through; a secret in the same shapes does not.
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { maskText, redactOutput } from './redaction.mjs';
 
@@ -90,4 +91,25 @@ test('a very long word costs no more than its length', () => {
   const started = performance.now();
   for (const text of [`token: decode(${'a'.repeat(200000)})`, `const token = (${'a'.repeat(200000)}`]) maskText(text);
   assert.ok(performance.now() - started < 2000);
+});
+
+test('words such as "end-to-end" do not hide the lines around them', () => {
+  const lines = ['An end-to-end check of the front-end.', ...Array.from({ length: 60 }, (_, i) => `Line ${i} says nothing.`), 'The public key and the private part are named here.'];
+  for (const text of ['end-to-end success. Track durable private certificate storage', 'the front-end reads a public key', 'End-to-end key rotation - done', lines.join('\n')]) {
+    assert.equal(maskText(text), text);
+    assert.deepEqual(redactOutput({ text }), { text });
+  }
+  assert.deepEqual(redactOutput({ lines }), { lines });
+});
+
+test('a key block stays hidden, also a damaged one next to such words', () => {
+  const pem = generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).trim();
+  const rows = pem.split('\n'), body = rows[2];
+  const single = pem.replaceAll('-----', '-');
+  for (const value of [pem, single, single.toLowerCase().split('\n')[0] + '\n' + rows.slice(1).join('\n'), `an end-to-end key: ${pem}`, `front-end ${single}`,
+    pem.replace('BEGIN RSA', 'BEGIN  RSA'), rows.slice(1).join('\n'), `x-end rsa private key-\n${rows.slice(1, 4).join('\n')}`,
+    { a: rows.slice(0, 4).join('\n'), b: rows.slice(4).join('\n') }, rows, JSON.stringify({ key: pem })]) {
+    assert.ok(!JSON.stringify(redactOutput({ value })).includes(body), JSON.stringify(value).slice(0, 80));
+    if (typeof value === 'string') assert.ok(!maskText(value).includes(body), value.slice(0, 60));
+  }
 });
