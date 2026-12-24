@@ -320,17 +320,34 @@ function* legacyArmorMarkers(input) {
     hasKey ||= /KEY|PRIVATE/i.test(input.slice(cursor));
     return {close:first??(hasKey?{start:input.length,end:input.length,right:0}:null),resume:input.length};
   };
+  // Where the next match stands. The places asked for only move forward, so the text is searched once.
+  const next=(pattern,counts)=>{
+    let at=-1;
+    return from=>{
+      while(at<from) {
+        pattern.lastIndex=Math.max(from,pattern.lastIndex);
+        const match=pattern.exec(input);
+        if(!match) at=Infinity;
+        else if(counts(match[0])) at=match.index;
+      }
+      return at;
+    };
+  };
+  const keyText=next(/[A-Za-z0-9+/_=-]{32,}/g,run=>/\d/.test(run)&&/[A-Z]/.test(run)&&/[a-z]/.test(run));
+  const hexKey=next(/(?<![0-9a-f])[0-9a-f]{64}/gi,()=>true);
   let cursor=0;
   while(cursor<input.length) {
     const start=input.indexOf('-',cursor);
     if(start<0) return;
     const leftEnd=dashEnd(input,start),left=leftEnd-start,kind=controlAt(leftEnd);
     if(!kind||!(input[kind.end]==='-'||/\s/.test(input[kind.end]??''))) {cursor=leftEnd;continue;}
-    // "end-to-end", "front-end" and "back-end" are phrases, no markers, unless "private key" comes next or a row of key text follows.
+    // "end-to-end", "front-end" and "back-end" are phrases, no markers, unless "private key" comes next, a row of key text
+    // follows or a long hex key is on the line.
     const phrase=left===1&&kind.end-leftEnd===3&&input[kind.end]!=='-'&&/(?:^|[^A-Za-z0-9-])(?:end-to|front|back)$/i.test(input.slice(Math.max(0,start-7),start));
-    const rest=phrase?input.slice(kind.end,kind.end+4000):'';
-    if(phrase&&!/^\s+(?:\S+\s+){0,4}private[\s_-]*key/i.test(rest.slice(0,120))&&
-      !(rest.match(/[A-Za-z0-9+/_=-]{32,}/g)??[]).some(run=>/\d/.test(run)&&/[A-Z]/.test(run)&&/[a-z]/.test(run))) {cursor=leftEnd;continue;}
+    if(phrase&&!/^\s+(?:\S+\s+){0,4}private[\s_-]*key/i.test(input.slice(kind.end,kind.end+120))) {
+      const limit=kind.end+4000,hex=hexKey(kind.end);
+      if(keyText(kind.end)>=limit&&(hex>=limit||input.slice(kind.end,hex).includes('\n'))) {cursor=leftEnd;continue;}
+    }
     let parsed;
     if(input[kind.end]==='-') {
       const end=dashEnd(input,kind.end);
@@ -706,6 +723,133 @@ function maskMissedLabels(text) {
   }
   return out + text.slice(from);
 }
+// Values that stand after a credential name in another form than `name: value`: after a flag, in a command, in quotes one
+// step further on. These rules run on the result of all others and can only hide more. Every gap in a pattern has a
+// limit. What stands at the end of a name or a value is looked up from the end: a pattern such as /[,.]+$/ starts again at
+// every comma of a long row.
+const lastPart = key => key.slice(Math.max(key.lastIndexOf('.'), key.lastIndexOf('$')) + 1).replace(/^_+/, '');
+const withoutMarks = value => { let end = value.length; while (end > 0 && ',.;:)'.includes(value[end - 1])) end -= 1; return value.slice(0, end); };
+const names = key => isCredentialField(key) || isCredentialField(lastPart(key));
+// These names hold nothing but a secret. A "token", "session" or "pass" in code is often a word or a kind.
+const secretName = key => names(key) && /(?:pass(?:word|wd|phrase|code)|pwd|secret|(?:api|private|access|secret|signing|encryption)_?key)$/.test(fieldName(lastPart(key)));
+// Flags with such a word that take no secret: a count, an identifier or a kind, a reference, an action (--rotate-token).
+const plainFlag = /^(?:session|auth|refresh|signature)$|(?:tokens|secrets)$|^(?:no|with|without|reset|rotate|print|show|reject|ask|use|skip|require|allow|disable|enable|generate|create|list|delete|revoke)_/;
+const commonWord = /^(?:an?|and|any|are|argument|as|ascii|at|base64(?:url)?|basic|be|before|bigint|binary|boolean|but|by|can|does|email|empty|error|field|flag|flags|for|from|function|given|has|hashed|hex|hidden|if|in|input|instead|into|invalid|is|it|its|literal|may|missing|must|not|nullable|number|object|of|on|only|option|optional|or|parameter|required|should|so|string|symbol|text|than|that|the|then|this|to|undefined|unless|unsupported|updates|use|used|uses|using|utf-?8|value|via|was|when|where|which|will|with|without)$/i;
+// What is left of a value without the variables and templates in it. A "$" or "%" inside a word belongs to the word.
+const literalPart = value => value.replace(/^(?:Bearer|Basic|Token)\s+|\$\{[^{}]*(?:\}|$)|(?<![^\s:/="'}>-])(?:\${1,2}\([^()]*(?:\)|$)|\$?\{{1,2}[^{}]*(?:\}{1,2}|$)|\$[A-Za-z_]\w*|<[^<>]*>|%\(\w+\)s|%[A-Za-z]\b)/g, '');
+// What stands in for a value: a variable, a template, a file, a word such as TOKEN or your-password, a port, an ellipsis.
+const standIn = value => /^\s|\s$|^[,+)\]].*[,+([]$|^--[a-z]|\[redacted|(?:\.{3}|…)\W{0,3}$|^(?:file|env|fd|id|type):|^(?:id|type)=|^\w+=\$/.test(value) || /^\d[\d.:]*(?:\/\w+)?$/.test(value) ||
+  (/^(?:@|~?\/|\.{1,2}\/)[\w./@-]+$/.test(value) && !mixedRun(value)) || /^[\w./@~-]+\.(?:json|jsonl|txt|pem|key|env|ya?ml|toml|hex|crt)$/i.test(value) ||
+  credentialKeys.has(fieldName(value).replace(/^(?:(?:your|my|the|some|new|old)_)+/, '')) || (/^[A-Z]+(?:_[A-Z]+)*$/.test(value) && (/^(?:.*_)?(?:KEY|VALUE)$/.test(value) || isCredentialField(value))) ||
+  (/[$<{%]/.test(value) && !(value.match(/\$\{[^{}]*\}/g) ?? []).some(part => /[-=+]/.test(part)) && literalPart(value).replace(/\W/g, '').length < 3) ||
+  // Words around a variable, as in `run-${id}`.
+  (/\$\{[^{}]*\}/.test(value) && /^[A-Za-z_.:/-]*$/.test(literalPart(value)));
+const secretValue = value => realValue(value) && !standIn(value);
+// A value that looks like a made-up one wherever it stands: a part with letters and digits mixed, or letters in no order.
+const algorithm = /^(?:[a-z]|sha|md|utf|base|rs|es|hs|ps|aes|ed|rsa|oauth|http|ipv|secp|latin|iso)\d+\w{0,3}$/i;
+const likelyValue = value => value.length >= 8 && !/\s|:\/\/|^\d{4}-\d\d-\d\d|^[A-Z]+(?:_[A-Z\d]+)+$|^[a-z][\w-]*\.[a-z]{2,}\//.test(value) && secretValue(value) &&
+  (randomLetters(value) || value.split(/[-_./:,@]/).some(part => part.length >= 5 && mixed(part) && !algorithm.test(part)));
+const oneWord = value => !/\s/.test(value) && secretValue(value) && !commonWord.test(value) && !outcome.test(value);
+const inCode = (key, value) => names(key) && (secretName(key) ? oneWord(value) : likelyValue(value));
+
+// Only a name with one of these words is read at all, which keeps a text full of other names fast.
+const nameWord = String.raw`(?=[\w.$-]{0,120}?(?:pass|pwd|secret|token|key|credential|cookie|session|auth|refresh|signature|bearer|otp|jwt|code_verifier))`;
+// Where a word begins, also straight after a line break that is written as \n.
+const edge = String.raw`(?:(?<![\w.$-]|\\(?=[nrt]))|(?<=\\[nrt]))`;
+const nameAt = String.raw`${edge}${nameWord}(?<name>[A-Za-z_$][\w.$-]*)`;
+const newLine = String.raw`(?:\r?\n|(?:\\r)?\\n)`, openQuote = '(?=\\\\{0,3}["\'`])';
+const program = String.raw`(?:\\\r?\n|[^\n|]){0,300}?\s`;
+const assigned = String.raw`${nameAt}[ \t]{0,9}(?::[\w<>. \t|&']{1,49})?(?<![=!<>])[:=](?![=>])(?:\s{40}|\s{0,39}(?!\s))`;
+// Code between a name and the value one step further on, and a first text in quotes there.
+const glue = '[^\\n:;,{}"\'`]', given = String.raw`\\{0,3}["'][^"'\n]{0,80}["']`;
+const quoted = /(\\{0,3}["'`])((?:(?!\1)(?:\\[^\n]|[^\n\\]))*)\1/y, word = /(\\{0,3}["'`]?)((?:(?!\\n)\\[^\s]|[^\s"'`\\])+)/y;
+const valueShapes = [
+  // tool --password VALUE, --api-key=VALUE, -Ddb.password=VALUE, ["--password", "VALUE"]
+  { at: String.raw`${edge}--?${nameWord}(?:D(?=[a-z]))?(?<name>[A-Za-z][\w.-]*)(?<gap>=|[ \t]{1,40}|\\{0,3}["'],\s{0,40}${openQuote})(?!--?[A-Za-z]|[(|<>&;#])`,
+    hide: ({ name, gap }, value, open) => isCredentialField(name) && !plainFlag.test(fieldName(name)) && secretValue(value) &&
+      (gap === '=' || !commonWord.test(withoutMarks(value))) && (!/^\s{2}/.test(gap) || likelyValue(value)) && (!gap.includes(',') || (open && !/\s/.test(value))) },
+  { at: String.raw`${edge}(?:sshpass\s{1,9}-p\s{0,9}|machine[ \t]{1,9}\S{1,200}[ \t]{1,9}login[ \t]{1,9}\S{1,200}[ \t]{1,9}password[ \t]{1,9})`, hide: (_, value) => secretValue(value) },
+  { at: String.raw`${edge}(?:mysql|mariadb)(?:-?(?:dump|admin|import|check|show|sh))?\s${program}?-p(?=[^\s])`, hide: (_, value) => secretValue(value) },
+  { at: String.raw`${edge}(?:(?:docker|podman|nerdctl|buildah|helm registry)\s{1,9}login\s(?:${program})?-p|mongo(?:sh|dump|restore|export|import)?\s(?:${program})?-p|redis-cli\s(?:${program})?-a)\s{1,9}`,
+    hide: (_, value) => oneWord(value) },
+  // curl -u user:VALUE
+  { at: String.raw`${edge}curl\s(?:${program})?(?:-[A-Za-z]{0,6}[uU]|--(?:proxy-)?user)[ \t=]{0,9}(?=\S)`, afterColon: true, hide: (_, value) => secretValue(value) },
+  { at: String.raw`(?:^|\n|\\n)[ \t+>-]{0,40}ENV[ \t]{1,9}${nameWord}(?<name>[A-Za-z_][\w.-]*)[ \t]{1,40}`, word: /()((?:(?!\\n)[^\r\n])+)/y, hide: ({ name }, value) => isCredentialField(name) && secretValue(value) },
+  // name := "VALUE", name["key"] = "VALUE", const name string = "VALUE", string Name { get; } = "VALUE"
+  { at: String.raw`${nameAt}(?:[ \t]{0,9}:=|\\{0,3}["']\][ \t]{0,9}=|[ \t]{1,9}string[ \t]{0,9}=|[ \t]{0,9}\{[ \t]{0,9}get;[^{}\n]{0,30}\}[ \t]{0,9}=|[ \t]{0,9}[:][ \t]{0,9}(?:&(?:'static )?str|(?:Final\[)?str\]?|String\??|(?:Optional|Secret)[<\[]\w{1,20}[>\]])[ \t]{0,9}=)[ \t]{0,9}${openQuote}`,
+    hide: ({ name }, value) => names(name) && secretValue(value) },
+  // name => "VALUE", name === "VALUE", config.pass = "VALUE"
+  { at: String.raw`${nameAt}(?:\\{0,3}["'])?[ \t]{0,9}(?:=>|[=!]==?|\.equals\()[ \t]{0,9}${openQuote}`, hide: ({ name }, value) => inCode(name, value) },
+  { at: String.raw`${nameAt}[ \t]{0,9}[:=][ \t]{0,9}${openQuote}`, hide: ({ name }, value) => name.includes('.') && inCode(name, value) },
+  // app.pass=VALUE, //registry.example/:_authToken=VALUE
+  { at: String.raw`${edge}${nameWord}(?<name>[A-Za-z][\w-]*\.[\w.-]+|_[A-Za-z]+)=(?=[^\s=>])`, hide: ({ name }, value) => names(name) && likelyValue(value) },
+  // set("name", "VALUE")
+  { at: String.raw`(?<setter>(?:\.set|setItem|setProperty|setenv|putenv|define)\(\s{0,9})?\\{0,3}["']${nameAt}\\{0,3}["'],\s{0,40}${openQuote}`,
+    hide: ({ name, setter }, value) => names(name) && (setter ? inCode(name, value) : likelyValue(value)) },
+  // name = given ?? "VALUE", name = test ? "a" : "VALUE", name = os.getenv("X", "VALUE"), name = decode("VALUE"), name = ["VALUE"]
+  { at: String.raw`${assigned}${glue}{0,80}?(?:\?\??|\|\||\bor|\?${glue}{1,60}:)\s{0,40}${openQuote}`, hide: ({ name }, value) => inCode(name, value) },
+  { at: String.raw`${assigned}${glue}{0,80}?(?:\?\s{0,9}${given}\s{0,9}:|${given}\]?\s{0,9}(?:\+|\?\?|\|\||or\b))\s{0,40}${openQuote}`, hide: ({ name }, value) => inCode(name, value) },
+  { at: String.raw`${assigned}[\w.:$ ]{0,60}(?:get|getenv|env|fetch)\(\s{0,9}${given},\s{0,9}${openQuote}`, hide: ({ name }, value) => inCode(name, value) },
+  { at: String.raw`${assigned}[\w.:$ ]{0,60}[[(]\s{0,40}${openQuote}`, hide: ({ name }, value) => names(name) && likelyValue(value) },
+  // The first search took what stands before the quotes, as in `name = decode("VALUE")` without a declaration.
+  { at: String.raw`${nameAt}=\[redacted secret\](?<first>${given},\s{0,9})?${openQuote}`, hide: ({ name, first }, value) => first ? inCode(name, value) : names(name) && likelyValue(value) },
+  // The same after a value that the first search took too short, and a label on a line of a text inside JSON.
+  { at: String.raw`${nameAt}=\[redacted secret\][ \t]{2,40}`, hide: ({ name }, value) => names(name) && likelyValue(value) },
+  { at: String.raw`(?<=\\[nrt])[ \t]{0,40}${nameWord}(?<name>[A-Za-z][\w.-]*)(?<separator>[ \t]{0,9}[:=][ \t]{0,9})(?![|>&<])`, word: /()((?:(?!\\)[^\s"'`,;])+)/y,
+    hide: ({ name, separator }, value, open, after) => isCredentialField(name) && secretValue(value) && !commonWord.test(value) && (open || !readsAsCode(name, separator, value, '', after)) },
+  // - name: DB_PASSWORD        <add key="password" value="VALUE"/>        WITH PASSWORD 'VALUE'        <password>VALUE</password>
+  //   value: VALUE
+  { at: String.raw`${edge}(?:name|key)[ \t]{0,9}[:=][ \t]{0,9}\\{0,3}["']?${nameWord}(?<name>[A-Za-z_][\w.-]*)\\{0,3}["']?(?:[ \t]{0,9}${newLine})?[ \t]{0,60}\bvalue[ \t]{0,9}[:=][ \t]{0,9}`, hide: ({ name }, value) => names(name) && secretValue(value) },
+  { at: String.raw`\b(?:(?:WITH|ENCRYPTED|USER[ \t]{1,9}\S{1,80}|ROLE[ \t]{1,9}\S{1,80})[ \t]{1,9}PASSWORD|IDENTIFIED[ \t]{1,9}(?:BY|WITH[ \t]{1,9}\S{1,60}[ \t]{1,9}(?:BY|AS)))[ \t]{1,9}(?=\\{0,3}["'])`, hide: (_, value) => secretValue(value) },
+  { at: String.raw`<(?:\w{1,40}:)?${nameWord}(?<name>[A-Za-z_][\w.-]*)(?:[ \t][^<>\n]{0,200})?>(?=[^<\n]{1,4000}</)`, word: /()([^<\n]+)/y, hide: ({ name }, value) => names(name) && secretValue(value) && !commonWord.test(value) },
+].map(shape => ({ ...shape, at: new RegExp(shape.at, 'gi') }));
+
+function maskValueShape(text, { at, word: plain = word, afterColon, hide }) {
+  let out = '', from = 0;
+  at.lastIndex = 0;
+  for (let m; (m = at.exec(text));) {
+    quoted.lastIndex = plain.lastIndex = at.lastIndex;
+    const read = quoted.exec(text) ?? plain.exec(text);
+    if (!read) continue;
+    const closed = read[0].length > read[1].length + read[2].length, colon = afterColon ? read[2].indexOf(':') + 1 : 0;
+    const start = read.index + read[1].length + colon, end = read.index + read[1].length + read[2].length;
+    if ((!afterColon || colon) && hide(m.groups ?? {}, text.slice(start, end), closed, text.slice(end, end + 40))) {
+      out += `${text.slice(from, start)}[redacted secret]`;
+      from = at.lastIndex = end;
+    } else if (!closed) at.lastIndex = Math.max(at.lastIndex, end);
+  }
+  return out + text.slice(from);
+}
+// password: |
+//   VALUE
+const blockStart = new RegExp(String.raw`${nameAt}\\{0,3}["']?:[ \t]{1,9}[|>][-+\d]{0,2}[ \t]{0,9}(?:#[^\n\\]{0,200})?(?=${newLine}[ \t])`, 'gi');
+const blockLine = new RegExp(String.raw`(${newLine})([ \t]*)((?:(?!${newLine})[^\n])*)`, 'y');
+function maskBlocks(text) {
+  let out = '', from = 0;
+  blockStart.lastIndex = 0;
+  for (let m; (m = blockStart.exec(text));) {
+    let at = blockStart.lastIndex, indent;
+    const named = names(m.groups.name);
+    for (let line; (blockLine.lastIndex = at, line = blockLine.exec(text)); at = blockLine.lastIndex) {
+      const [, , space, value] = line;
+      if (value && !space.startsWith(indent ??= space)) break;
+      if (!named || !secretValue(value)) continue;
+      const end = blockLine.lastIndex;
+      out += `${text.slice(from, end - value.length)}[redacted secret]`;
+      from = end;
+    }
+    blockStart.lastIndex = at;
+  }
+  return out + text.slice(from);
+}
+// "back-end key: VALUE". The phrase is no edge of a private key, so the line stays, but not a value in it or in the next line.
+// A commit ID or the path of a source file stays readable.
+const afterPhrase = /(?<![A-Za-z0-9-])(?:front|back|end-to)-end(?=\s)[^\n]*(?:\n[^\n]*)?/gi;
+const maskAfterPhrase = part => !/key|private/i.test(part) ? part : part.replace(/[^\s"'`,;()<>[\]{}=]{12,}/g, value =>
+  !/^(?!\d+$)(?:[0-9a-f]{7,12}|[0-9a-f]{40})$|^(?:[\w@.~-]+\/)+[\w.-]+\.(?:[cm]?[jt]sx?|json|md|py|go|rs|css|html|sh)[.:]?$/i.test(value) && (likelyValue(value) || /\d{16}|[a-z]{24}|[A-Za-z]{32}/.test(value)) ? '[redacted secret]' : value);
+const maskOtherShapes = text => maskBlocks(valueShapes.reduce(maskValueShape, text.replace(afterPhrase, maskAfterPhrase)))
+  // "X-Auth-Token: [Bearer VALUE]": the first search took "[Bearer" for the value.
+  .replace(/(=\[redacted secret\][ \t]{1,9})([^\s[\]]{6,})(?=\])/g, (match, before, value) => /^[a-z]{1,15}$/.test(value) ? match : `${before}[redacted secret]`);
 // `code: false` also hides what reads as source code after a credential name.
 export function maskCredentialFields(text, { code = true } = {}) {
   const headers = String(text).replace(headerText, (match, key, _separator, value) => {
@@ -717,7 +861,7 @@ export function maskCredentialFields(text, { code = true } = {}) {
     !(code && readsAsCode(key, separator, value, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 40))) ? `${prefix}${key}=[redacted secret]` : match);
   const known = labels.replace(bearerText, '$1[redacted secret]').replace(basicText, '$1[redacted secret]');
   // Last, so that it can only add to what the rules before it hide.
-  return code ? maskMissedLabels(known) : known;
+  return code ? maskOtherShapes(maskMissedLabels(known)) : known;
 }
 // Medium-precision hits (labels, headers, Bearer) are masked at every sink; intake only warns about them.
 export function hasCredentialFieldText(text) {
@@ -914,21 +1058,34 @@ export const maskText = text => maskCore(splitSafeJson(text) ?? String(text));
 // Keep armor context when a header and its body occupy separate fields. The
 // ordinary sibling pass intentionally joins already-masked text, which otherwise
 // erases the header before a short/truncated body can be recognized.
-function maskArmorContinuations(raws, cleaned) {
+const keyRow = /^(?:[A-Za-z0-9+/]{4,}={0,2}|(?:Proc-Type|DEK-Info|Version|Comment):.*)?$/;
+// A block that ends in its rows, without an END line: its BEGIN line and the end of its rows, which is enough to know the next
+// field by. The whole block would be read again for every field after it.
+function cutKeyBlock(text) {
+  const lines = text.split(/\r?\n/), begin = lines.findLastIndex(line => /^\s*-+BEGIN\b.*-\s*$/.test(line));
+  const rows = lines.slice(begin + 1).map(row => row.trim());
+  return begin >= 0 && rows.some(Boolean) && rows.every(row => keyRow.test(row)) ? `${shortBegin(lines[begin])}\n${rows.join('\n').slice(-200)}` : null;
+}
+// The BEGIN line is read again for every field after it, so an endless one stands for an ordinary one.
+const shortBegin = line => line.length > 1000 ? `-----BEGIN ${'PRIVATE KEY'}-----` : line;
+function maskArmorContinuations(raws, cleaned, cut = false) {
   let header = null;
   for (let i = 0; i < raws.length; i++) {
     const raw = raws[i];
     if (typeof raw !== 'string') { header = null; continue; }
     // Only an isolated, recognized BEGIN banner starts cross-field context.
     // Complete secrets in one field must not absorb unrelated neighbours.
-    if (/^\s*[-]+BEGIN[^\r\n]+[-]+\s*$/.test(raw) &&
-        [...armorMaskRanges(raw, false)].length) {
-      header = raw;
+    // With `cut`, a block that ends in its rows goes on in the next field as well.
+    const open = /^\s*-+BEGIN[^\r\n]+-\s*$/.test(raw) ? shortBegin(raw) : cut ? cutKeyBlock(raw) : null;
+    if (open !== null && [...armorMaskRanges(raw, false)].length) {
+      header = open;
       continue;
     }
     if (header === null) continue;
+    // A commit identifier beside a cut block is no row of it.
+    if (cut && /^\s*(?:[0-9a-f]{40}|[0-9a-f]{64})\s*$/i.test(raw)) { header = null; continue; }
     const lines = raw.trim().split(/\r?\n/);
-    const footer = line => /^[-]+END[^\r\n]+[-]+$/.test(line);
+    const footer = line => /^-+END[^\r\n]+-$/.test(line);
     const payload = lines.filter(line => !footer(line));
     // Require actual multiline/base64 material, never arbitrary prose. A short
     // final line is accepted together with a footer or an earlier body line.
@@ -944,7 +1101,19 @@ function maskArmorContinuations(raws, cleaned) {
     if (lines.some(footer)) header = null;
   }
 }
+// A list of arguments: ["tool", "--password", "VALUE"].
+function maskFlagArguments(raws, cleaned) {
+  for (let i = 1; i < raws.length; i++) if (/^--?[A-Za-z][\w.-]*$/.test(raws[i - 1]) && typeof raws[i] === 'string' &&
+    maskValueShape(JSON.stringify([raws[i - 1], raws[i]]), valueShapes[0]).includes('[redacted secret]')) cleaned[i][1] = '[redacted secret]';
+}
 function splitSiblings(raws, cleaned) {
+  joinSiblings(raws, cleaned);
+  // After the search above, so that they can only add to what it hides.
+  maskArmorContinuations(raws, cleaned, true);
+  maskFlagArguments(raws, cleaned);
+  return cleaned;
+}
+function joinSiblings(raws, cleaned) {
   maskArmorContinuations(raws, cleaned);
   const at = raws.flatMap((item, i) => typeof item === 'string' && !cleaned[i][2] ? [i] : []);
   if (at.length < 2) return cleaned;
