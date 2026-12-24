@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { decideDrained } from '../src/drained.mjs';
+import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 
 const memo=()=>({baseline:new Map(),startTerminal:new Set(),lastHeld:undefined});
 const s=(request_id,status,blocker_count=0,last_blocker=null)=>({request_id,status,blocker_count,last_blocker});
@@ -114,3 +114,50 @@ assert.equal(decideDrained([s('a','claimed'),s('b','claimed')],{held:'throttle'}
 assert.equal(decideDrained([s('a','finished'),s('b','finished')],{held:'throttle'},m),null);
 assert.equal(decideDrained([s('a','finished'),s('b','finished')],free,m).status,'drained');
 console.log('PASS drained decision: low water, no-spin start, new attention only, break/pause transitions, throttle hold');
+
+// Drive the actual CLI loop with a monotonic stand-in time and no listener/process side effects.
+{
+  const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('async function waitDrained()'),end=source.indexOf('async function main()',start);
+  const expired=Symbol.for('dalan.drained_deadline');
+  async function waitWith(steps) {
+    let clock=0,index=0;
+    class FakeDate extends Date { static now(){return clock;} }
+    const wait=runInNewContext(source.slice(start,end)+'\nwaitDrained',{
+      producerId:()=> 'fixture-producer',option:name=>name==='--timeout'?'1':null,
+      process:{env:{DOT_DRAINED_INTERVAL_MS:'100'},pid:1,once:()=>{}},
+      fs:{mkdirSync:()=>{}},drainedDir:'fixture',drainedPidfile:()=> 'fixture',randomBytes:()=>Buffer.alloc(8),
+      takeSlot:()=>null,releaseSlot:()=>{},liveWaiter:()=>true,Date:FakeDate,
+      producerReceipts:()=>[],receipts:[],ownerStates:async()=>{
+        const step=steps[index++];assert.ok(step,'unexpected extra read');
+        if(step.error){clock=1000;throw step.error;}return step;
+      },transient:e=>e.kind==='transport',terminal,decideDrained,
+      setTimeout: (resolve,ms)=>{clock+=ms;resolve();},
+    });
+    return JSON.parse(JSON.stringify(await wait()));
+  }
+  const timedOut=Object.assign(new Error('fixture read deadline'),{kind:'transport',[expired]:true});
+  const unavailable=Object.assign(new Error('fixture bridge unavailable'),{kind:'transport'});
+  const successful={states:[s('a','queued'),s('b','claimed')],refill:free};
+  const lastRead=await waitWith([successful,{error:timedOut}]);
+  const noneRead=await waitWith([{error:timedOut}]);
+  const trueFailure=await waitWith([successful,{error:unavailable}]);
+  assert.deepEqual([lastRead,noneRead,trueFailure],[
+    {status:'timeout',producer:'fixture-producer',in_flight:{queued:1,claimed:1}},
+    {status:'timeout',producer:'fixture-producer',reason:'The waiting time was over before the jobs could be read.'},
+    {status:'timeout',producer:'fixture-producer',error:'bridge unreachable'},
+  ]);
+  for(const result of [lastRead,noneRead,trueFailure])assert.equal(drainedExitCodes[result.status],124);
+}
+// The same underlying request timeout is only the waiter's deadline when that budget limited the read.
+{
+  const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('async function ownerStates('),end=source.indexOf('const inboxStreamPageCap',start);
+  const timedOut=Symbol.for('dalan.admin_timed_out'),expired=Symbol.for('dalan.drained_deadline');
+  const makeRead=()=>runInNewContext(source.slice(start,end)+'\nownerStates',{
+    Date:{now:()=>0},performance:{now:()=>0},request:async()=>{throw Object.assign(new Error('fixture timer'),{kind:'transport',[timedOut]:true});},
+  });
+  await assert.rejects(makeRead()([],{on:false},1000),e=>e[expired]===true);
+  await assert.rejects(makeRead()([],{on:false},60000),e=>!e[expired]);
+}
+console.log('PASS drained timeout differentiates wait deadline, last counts and a genuine bridge failure');

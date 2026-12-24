@@ -639,12 +639,20 @@ const transient=e=>e.kind==='transport'||e.http_status>=500;
 // /owner-states is explicitly non-consuming. A bridge lacking it might also
 // silently ignore /get's peek parameter; do not probe it with an actual receipt.
 async function ownerStates(items,legacy,deadline=null,now=()=>performance.now()) {
-  const budget=deadline===null?30000:Math.min(30000,deadline-Date.now());
+  const remainingWait=deadline===null?Infinity:deadline-Date.now();
+  const budget=Math.min(30000,remainingWait), waitLimited=remainingWait<=30000;
   const expires=now()+budget;
-  const read=(route,method,payload)=>{
+  const read=async(route,method,payload)=>{
     const remaining=Math.ceil(expires-now());
-    if(remaining<=0) throw Object.assign(new Error('owner-state read deadline reached'),{kind:'transport',code:'ETIMEDOUT'});
-    return request(route,method,payload,{},remaining,true);
+    if(remaining<=0) throw Object.assign(new Error('owner-state read deadline reached'),{kind:'transport',code:'ETIMEDOUT',
+      ...(waitLimited?{[Symbol.for('dalan.drained_deadline')]:true}:{})});
+    try { return await request(route,method,payload,{},remaining,true); }
+    catch(error) {
+      // The local request timer is evidence of our deadline only when the
+      // waiter's shorter budget actually set it, not any remote transport error.
+      if(waitLimited&&error?.[Symbol.for('dalan.admin_timed_out')])error[Symbol.for('dalan.drained_deadline')]=true;
+      throw error;
+    }
   };
   if(!legacy.on) try {
     let out=null;
@@ -844,11 +852,13 @@ async function waitDrained() {
   for(const signal of ['SIGTERM','SIGINT','SIGHUP']) process.once(signal,()=>{ release(); process.exit(128+({SIGTERM:15,SIGINT:2,SIGHUP:1})[signal]); });
   const cache=new Map(), memo={baseline:new Map(),startTerminal:new Set(),lastHeld:undefined}, legacy={on:false}, done=new Map();
   const deadline=Date.now()+seconds*1000;
-  let failingSince=null;
+  let failingSince=null,lastRead=null;
+  const timeOver=()=>lastRead??{status:'timeout',producer,reason:'The waiting time was over before the jobs could be read.'};
   for(;;) {
     let read=null;
     try { read=await ownerStates(producerReceipts(receipts,producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
     catch(e) {
+      if(e?.[Symbol.for('dalan.drained_deadline')])return timeOver();
       // Keep waiting through a bridge restart; give up with a JSON line only after a sustained outage.
       if(!transient(e)) return {status:'error',producer,error:e.message};
       failingSince??=Date.now();
@@ -863,8 +873,9 @@ async function waitDrained() {
       // Nothing readable and nothing finished (e.g. the bridge lost these requests): not a refill signal; hold to the timeout.
       if(outcome?.status==='drained'&&unknown.length&&!outcome.finished.length&&!states.some(s=>!terminal.has(s.status))) outcome=null;
       const extra={producer,...(unknown.length?{unknown}:{}),...(legacy.on?{legacy_reads:true}:{})};
+      lastRead={status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
       if(outcome) return {...outcome,...extra};
-      if(Date.now()>=deadline) return {status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
+      if(Date.now()>=deadline) return timeOver();
     } else if(Date.now()>=deadline) return {status:'timeout',producer,error:'bridge unreachable'};
     await new Promise(r=>setTimeout(r,Math.min(intervalMs,Math.max(0,deadline-Date.now()))));
   }
