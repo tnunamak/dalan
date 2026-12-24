@@ -48,6 +48,21 @@ test('a result that went stale is named to its sender once, and another sender n
   assert.deepEqual(w.note('agent:other').went_stale_ids, [id(5)]);
 });
 
+test('a stale result is named however late the sweep filed it or its sender came back, but not one that was corrected', t => {
+  const w = world(t);
+  w.add(1, 8); w.add(2, 20); w.add(3, 9); w.add(4, 9); w.add(5, 1); w.add(6, 1);
+  const revise = (prior, next, status) => {
+    w.store.db.prepare('UPDATE assignments SET status=? WHERE request_id=?').run(status, id(next));
+    w.store.db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,?,?)').run(id(next), id(prior), 1, new Date(w.now).toISOString());
+  };
+  revise(3, 5, 'queued'); revise(4, 6, 'cancelled');
+  w.store.sweepStaleDecisions(7, { now: w.now });
+  assert.equal(decisionCounts(w.store.db, 7, w.now).filed_as_stale, 3, 'the corrected one is closed');
+  w.now += 10 * DAY;
+  assert.deepEqual(w.note().went_stale_ids.toSorted(), [id(1), id(2), id(4)]);
+  assert.equal(w.note(), null);
+});
+
 test('names that stand for no one in particular are told nothing', t => {
   const w = world(t);
   w.add(1, 2, 'owner-digest'); w.add(2, 2, 'unnamed-legacy');
