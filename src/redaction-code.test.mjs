@@ -298,3 +298,15 @@ test('a text of double length takes about double the time, for every rule', () =
   }
   assert.deepEqual(slow, []);
 });
+
+test('a list or record may hold anything beside its texts: nothing stops the filter, and the flag rule still works', () => {
+  const secret = ['hunter2', 'Zq9x'].join('');
+  const others = [() => null, () => undefined, () => 7, () => true, () => [], () => ({}), () => Object.create(null), () => ({ note: 'plain words' }), () => ['plain words']];
+  for (const other of others) {
+    for (const list of [[other(), other()], [other(), 'plain words'], ['plain words', other()], ['--password', other()]]) {
+      assert.doesNotThrow(() => redactOutput(list));
+      assert.doesNotThrow(() => redactOutput({ a: list[0], b: list[1], c: list }));
+    }
+    assert.ok(!JSON.stringify(redactOutput([other(), '--password', secret, other()])).includes(secret));
+  }
+});
