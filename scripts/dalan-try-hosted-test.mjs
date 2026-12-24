@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { ownerCheck } from '../src/projects.mjs';
 import { randomBytes } from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -893,6 +894,40 @@ test('a handoff cleanup error does not prevent trial shutdown or revocation repo
   } finally {
     mock.mock.restore();
   }
+});
+
+test('after a hard kill at a lasting address, the next start ends the old connection before it shows the link', async () => {
+  const connections = home => {
+    const file = ['.config/dalan/as.sqlite', '.config/dot-bridge/as.sqlite'].map(name => path.join(home, name)).find(name => fs.existsSync(name));
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare('SELECT connection_id, revoked_at FROM connections ORDER BY rowid').all(); } finally { db.close(); }
+  };
+  let bridge;
+  const start = () => hostedRun('hard-kill', { route: savedSetting('hard-kill'), spawnServer: (...args) => bridge = spawn(...args) });
+  const killed = await start();
+  let token, url;
+  try {
+    const opened = await approveAs(killed);
+    url = opened.url;
+    token = await opened.pairing.complete();
+    await killed.until(/Connection approved/);
+    bridge.kill('SIGKILL');
+    await killed.finished;
+  } finally { await killed.close(); }
+  assert.deepEqual(connections(killed.home).map(row => row.revoked_at), [null], 'the kill left the connection as it was');
+
+  const next = await start();
+  try {
+    assert.equal((await next.handoff()).url, url, 'the same address and the same secret');
+    const [old] = connections(next.home);
+    assert.notEqual(old.revoked_at, null, 'the old connection has ended');
+    const answer = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
+    assert.equal(answer.status, 401, 'the old app gets nothing');
+    const again = await approveAs(next);
+    await again.pairing.complete();
+    await next.until(/Connection approved/);
+  } finally { await next.close(); }
 });
 
 test('the notice of a full sign-in window comes once each time the window fills', () => {

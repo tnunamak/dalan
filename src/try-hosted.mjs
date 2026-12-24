@@ -473,6 +473,9 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     errorContext.started = true;
     const secret = readSecret();
     registerSecret(secret);
+    // A trial that was killed did not end its connection. With the same address the app of that run could go on without a new
+    // approval, so end it before anything else. A normal stop has done this already.
+    if (!freshHome) await dalan(['connect', 'revoke', HOSTED_WORKER]).catch(error => { if (!isTrialRevocationAbsent(error)) throw error; });
     const mcpUrl = `${origin}/${secret}/mcp`;
     const shownResource = `${origin}/<secret>/mcp`;
     const urlFile = path.join(home, 'resource-url');
