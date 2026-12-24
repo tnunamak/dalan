@@ -905,6 +905,8 @@ function splitSiblings(raws, cleaned) {
   // cannot absorb its neighbour, so only a secret that needs two pieces is found.
   const masked = texts.map(maskCore), remasked = masked.map(maskCore);
   const hides = (parts, clean, glue) => kept(maskCore(parts.join(glue))) < kept(clean.join(glue));
+  // Nothing to find in the pieces together: the usual case, and the end for a record such as { route: "token", method: "POST" }.
+  if (!['', ' ', '='].some(glue => hides(masked, remasked, glue))) return cleaned;
   // A name in one piece and its value in the next (empty pieces aside). A sentence that ends in a word such as "pass" or
   // "session" is no name for the sentence after it; a value is one word, starts with letters and digits mixed, or is up to
   // eight words without punctuation (a passphrase). An identifier such as a request_id neither names a value nor is one.
