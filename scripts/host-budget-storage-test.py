@@ -23,11 +23,15 @@ CONFIG = {
 
 def run(argv):
     out, err = io.StringIO(), io.StringIO()
-    with patch.object(sys, 'argv', [str(SUPERVISOR), *argv]), redirect_stdout(out), redirect_stderr(err):
+    # The supervisor believes that it is process 1 of its own process space and
+    # kills all others there. Here that would be the user's real processes.
+    with patch('os.kill', side_effect=AssertionError('the test must not signal a real process')) as kill, \
+         patch.object(sys, 'argv', [str(SUPERVISOR), *argv]), redirect_stdout(out), redirect_stderr(err):
         try:
             runpy.run_path(str(SUPERVISOR), run_name='__main__')
         except SystemExit as exit:
             code = exit.code
+    kill.assert_not_called()  # the supervisor turns the error above into a result
     return code, [json.loads(line) for line in out.getvalue().splitlines()], err.getvalue()
 
 

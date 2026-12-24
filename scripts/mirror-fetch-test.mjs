@@ -231,6 +231,60 @@ const timer=setInterval(()=>{
     assert(!live(cause.pid), 'index-pack can still write after cleanup');
   }
   delete process.env.FETCH_FAULT;
+  // Every signal to a process number below goes through signal(). The numbers come
+  // from a file or from a parent lookup: after a death the parent can be the user's
+  // service manager, and a signal to that ends or freezes the whole login. A number
+  // counts only after prove() has seen that its parent is a process of this test.
+  // The start time read then identifies it later, when that parent may be dead.
+  const parseStat = text => {
+    const fields = text.slice(text.lastIndexOf(')') + 2).split(' '); // the name before it may hold ') '
+    return { parent: Number(fields[1]), start: fields[19] };
+  };
+  const observe = pid => {
+    try {
+      if (process.platform === 'linux') return parseStat(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'));
+      const [, parent, start] = /^\s*(\d+)\s+(\S.*?)\s*$/.exec(execFileSync('ps', ['-o', 'ppid=,lstart=', '-p', String(pid)], { encoding: 'utf8' }));
+      return { parent: Number(parent), start };
+    } catch { return null; }
+  };
+  const refusal = (pid, seen, expected) => {
+    if (!Number.isInteger(pid) || pid <= 1) return 'not the number of one ordinary process';
+    if (pid === process.pid || pid === process.ppid) return 'it is this test or the program that runs it';
+    if (!seen?.start) return 'no such process';
+    if ('parent' in expected) return seen.parent === expected.parent ? null : `its parent is ${seen.parent}, not ${expected.parent}`;
+    return seen.start === expected.start ? null : 'the number now belongs to another process';
+  };
+  const check = (pid, expected) => {
+    const seen = observe(pid), reason = refusal(pid, seen, expected);
+    if (reason) throw new Error(`process ${pid} is not proven to belong to this test, no signal sent: ${reason}`);
+    return { pid, start: seen.start };
+  };
+  // Without a proven parent, the process must be a direct child of this test.
+  const prove = (pid, parent) => {
+    const proven = check(pid, { parent: parent ? parent.pid : process.pid });
+    if (parent) check(parent.pid, { start: parent.start }); // still the same parent, not a reused number
+    return proven;
+  };
+  const signal = (proven, name) => {
+    check(proven.pid, { start: proven.start });
+    process.kill(proven.pid, name);
+  };
+  // The started process runs the guardian, and the guardian runs the lock-owning Node.
+  const proveOwner = started => {
+    const owner = JSON.parse(fs.readFileSync(mirror + '.fetch-lock/owner.json', 'utf8'));
+    const guardian = prove(owner.guardian, prove(started.pid));
+    return { guardian, node: prove(owner.pid, guardian) };
+  };
+  {
+    const other = Math.max(process.pid, process.ppid) + 1;
+    const seen = parseStat(`${other} (a) S 1 (b) S 70 ${'0 '.repeat(17)}900 0`);
+    assert.deepEqual(seen, { parent: 70, start: '900' });
+    for (const pid of [undefined, NaN, '70', 1.5, -other, -1, 0, 1, process.pid, process.ppid]) assert(refusal(pid, seen, { parent: 70 }), 'accepted ' + pid);
+    assert.equal(refusal(other, seen, { parent: 70 }), null);
+    assert.equal(refusal(other, seen, { start: '900' }), null);
+    for (const expected of [{ parent: 71 }, { start: '901' }, { start: undefined }, {}]) assert(refusal(other, seen, expected));
+    for (const gone of [null, { parent: 70, start: undefined }]) assert(refusal(other, gone, { parent: 70 }));
+  }
   // Kill the actual lock-owning Node supervisor while real index-pack writes.
   process.env.FETCH_FAULT = 'timeout';
   const crashed = spawn(process.execPath, [new URL('../src/mirror-fetch.mjs', import.meta.url).pathname, '--fetch'], { env: gitEnv(), stdio: ['pipe', 'ignore', 'pipe'] });
@@ -245,15 +299,14 @@ const timer=setInterval(()=>{
     assert(performance.now() < crashDeadline, 'crash fixture never started writing');
     if (!writer) await delay(10);
   }
-  const owner = JSON.parse(fs.readFileSync(mirror + '.fetch-lock/owner.json', 'utf8'));
-  const guardian = owner.guardian;
+  const { guardian, node } = proveOwner(crashed);
   try {
-    process.kill(guardian, 'SIGSTOP');
-    process.kill(owner.pid, 'SIGKILL');
+    signal(guardian, 'SIGSTOP');
+    signal(node, 'SIGKILL');
     assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /already in progress/);
     assert(fs.existsSync(writer.dir), 'live orphan attempt deleted');
     // The independent anchor may already have settled the writer on either OS.
-    process.kill(guardian, 'SIGCONT');
+    signal(guardian, 'SIGCONT');
     delete process.env.FETCH_FAULT;
     // The guardian must settle the orphan without any test-assisted kill or
     // lock deletion. Baseline aa7 fails recovery even after child settlement.
@@ -264,7 +317,7 @@ const timer=setInterval(()=>{
     assert(!fs.existsSync(writer.dir), 'crashed attempt retained after automatic recovery');
     console.log('PASS killed supervisor with live index-pack recovers without removing lock');
   } finally {
-    try { process.kill(guardian, 'SIGCONT'); } catch {}
+    try { signal(guardian, 'SIGCONT'); } catch {} // usually gone already
     crashed.kill('SIGKILL');
   }
   // Killing the guardian alone must not release Node's inherited ownership.
@@ -277,8 +330,7 @@ const timer=setInterval(()=>{
   while (fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8').trim().split('\n').length === priorCount) {
     assert(performance.now() < guardianDeadline); await delay(10);
   }
-  const guardianPid = JSON.parse(fs.readFileSync(mirror + '.fetch-lock/owner.json')).guardian;
-  process.kill(guardianPid, 'SIGKILL');
+  signal(proveOwner(guardianCrash).guardian, 'SIGKILL');
   assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /already in progress/);
   await guardianExit;
   delete process.env.FETCH_FAULT;
@@ -299,32 +351,29 @@ const timer=setInterval(()=>{
       survivor=fs.readFileSync(path.join(home,'causal.jsonl'),'utf8').trim().split('\n').map(JSON.parse)[prior];
       assert(performance.now()<deadline); if(!survivor)await delay(10);
     }
-    const owner=JSON.parse(fs.readFileSync(mirror+'.fetch-lock/owner.json'));
-    // ps locates only fixture-owned processes for fault injection, never cleanup.
-    const parentOf = pid => Number(execFileSync('ps',['-o','ppid=','-p',String(pid)],{encoding:'utf8'}).trim());
-    const transport=parentOf(survivor.pid);
-    const anchor=parentOf(transport);
-    process.kill(transport,'SIGSTOP');
-    if(anchor)process.kill(anchor,'SIGSTOP');
-    process.kill(owner.guardian,'SIGSTOP');
+    const {guardian,node}=proveOwner(combined);
+    // The parent lookups only find candidates; each must link up to the proven Node.
+    const transportPid=observe(survivor.pid)?.parent;
+    const anchor=prove(observe(transportPid)?.parent,node);
+    const transport=prove(transportPid,anchor);
     try {
-      const deaths=order==='node-first'?[owner.pid,owner.guardian]:[owner.guardian,owner.pid];
-      process.kill(deaths[0],'SIGKILL');
+      for(const target of [transport,anchor,guardian])signal(target,'SIGSTOP');
+      const deaths=order==='node-first'?[node,guardian]:[guardian,node];
+      signal(deaths[0],'SIGKILL');
       if(order!=='near-simultaneous')await delay(30);
-      process.kill(deaths[1],'SIGKILL');
+      signal(deaths[1],'SIGKILL');
       assert(live(survivor.pid),'actual Git writer did not survive injected deaths');
       assert.throws(()=>prepareGithubRepo(input,{worker:'test'}),/already in progress/);
       assert(fs.existsSync(survivor.dir),'cleanup raced live writer');
-      console.log('PASS combined-death exclusion',JSON.stringify({order,survivor,transport,anchor,owner}));
+      console.log('PASS combined-death exclusion',JSON.stringify({order,survivor,transport,anchor,guardian,node}));
     } finally {
-      if(live(transport))process.kill(transport,'SIGCONT');
-      if(anchor&&live(anchor))process.kill(anchor,'SIGCONT');
-      try {process.kill(owner.guardian,'SIGCONT');} catch {}
+      // One that is gone needs no signal; one that stays stopped fails the wait below.
+      for(const target of [transport,anchor,guardian])try {signal(target,'SIGCONT');} catch {}
     }
     await combinedExit;
     delete process.env.FETCH_FAULT;
     const recoverUntil=performance.now()+5000;
-    while([survivor.pid,transport,...(anchor?[anchor]:[])].some(live)) {
+    while([survivor.pid,transport.pid,anchor.pid].some(live)) {
       assert(performance.now()<recoverUntil,'production lifecycle/transport EOF failed to settle'); await delay(10);
     }
     prepareGithubRepo(input,{worker:'test'}); assertRetained();
@@ -349,7 +398,7 @@ const timer=setInterval(()=>{
     try {
       assert.equal(git('-C', mirror, 'show', next + ':boundary'), phase, 'objects must precede refs');
       assert.equal(git('-C', mirror, 'rev-parse', 'refs/heads/main'), phase === 'publish-before' ? previous : next);
-      process.kill(JSON.parse(fs.readFileSync(mirror + '.fetch-lock/owner.json')).pid, 'SIGKILL');
+      signal(proveOwner(run).node, 'SIGKILL');
       await exited;
       delete process.env.FETCH_FAULT;
       fetchMirror(mirror, 'file://' + src, process.env, 10000);
