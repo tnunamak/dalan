@@ -669,7 +669,7 @@ function namesCredential(value, separator, before, after) {
   const callee = codeName.exec(value)?.[0];
   // After `name:` a value without quotes is usual, so only a plain call counts there, as in `token: readToken(body.token)`.
   if (callee && value[callee.length] === '(') return !bracketedValue(value.slice(callee.length)) && !bareWords(value.slice(callee.length), after) && !/^(?:&(?!&)|;)/.test(value.endsWith(')') ? '' : after) &&
-    (declared || (plainCall.test(value) && !bracketedValue(value) && (/\($|\)[)\]}]*$/.test(value) || /^[ \t]*[,"'`|?+]|^[ \t]+\S/.test(after))));
+    (declared || (plainCall.test(value) && !/[\d!@#$%^*~\\]/.test(/^\S*/.exec(after)[0]) && !bracketedValue(value) && (/\($|\)[)\]}]*$/.test(value) || /^[ \t]*[,"'`|?+]|^[ \t]+\S/.test(after))));
   const member = codeMember.exec(value);
   if (member && isCredentialField(member[1]) && !mixedRun(value)) return true;
   return declared && (value.startsWith('/') || !bareWords(value, after)) && ((expressionStart.test(value) && (value.startsWith('/') || !bracketedValue(value))) || plainName.test(value) ||
@@ -715,9 +715,9 @@ export function maskCredentialFields(text, { code = true } = {}) {
   // Header names were judged by the header rule, which reads the whole header value.
   const labels = headers.replace(labelText, (match, prefix, key, separator, value, at, whole) => isValue(key, value) &&
     !(code && readsAsCode(key, separator, value, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 40))) ? `${prefix}${key}=[redacted secret]` : match);
-  return (code ? maskMissedLabels(labels) : labels)
-    .replace(bearerText, '$1[redacted secret]')
-    .replace(basicText, '$1[redacted secret]');
+  const known = labels.replace(bearerText, '$1[redacted secret]').replace(basicText, '$1[redacted secret]');
+  // Last, so that it can only add to what the rules before it hide.
+  return code ? maskMissedLabels(known) : known;
 }
 // Medium-precision hits (labels, headers, Bearer) are masked at every sink; intake only warns about them.
 export function hasCredentialFieldText(text) {
@@ -971,19 +971,22 @@ function splitSiblings(raws, cleaned) {
   const mayBeValue = (label, next) => words(label).length <= 6 && /^\W*[a-z]/.test(next);
   const sentence = text => words(text).length > 1 && !mixedRun(words(text)[0]) && (/[.,:;?!]/.test(text) || words(text).length > 8);
   const prose = (label, next) => words(label).length > 1 && !plainLabel(label) && !mayBeValue(label, next) && sentence(next);
-  const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
-  const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);
+  const filled = masked.flatMap((text, i) => text.trim() ? [i] : []), name = i => String(cleaned[at[i]][0]);
+  const correlation = new Set(filled.filter(i => correlationFields.has(fieldName(cleaned[at[i]][0]))));
   const real = filled.filter(i => realValue(masked[i]));
-  const valueFields = real.filter(i => /^(?:value|val|default|example)$/i.test(String(cleaned[at[i]][0])));
-  // In a list without field names, one word of letters and digits may be the value, also after a note.
-  valueFields.push(...real.filter(i => /^\d+$/.test(String(cleaned[at[i]][0])) && words(masked[i]).length === 1 && mixedRun(masked[i])));
+  // The last field that says it holds a value. In a list without field names, one word of letters and digits may be the value.
+  // One is enough: whether a piece is a name does not depend on which value follows. So a long list costs no more than its length.
+  const valueField = real.findLast(i => /^(?:value|val|default|example)$/i.test(name(i)) ||
+    (/^\d+$/.test(name(i)) && words(masked[i]).length === 1 && mixedRun(masked[i])));
   const pair = (i, j) => hides([masked[i], masked[j]], [remasked[i], remasked[j]], '=');
+  const values = real.filter(i => !correlation.has(i));
+  let nextValue = 0;
   const named = filled.slice(0, -1).some(i => {
-    if (correlation(i)) return false;
+    if (correlation.has(i)) return false;
     // "true" or a very short piece between the two is no value. A field that is called "value" is one, also after a note.
-    const next = real.find(j => j > i && !correlation(j));
-    return (next !== undefined && !prose(masked[i], masked[next]) && pair(i, next)) ||
-      valueFields.some(j => j > i && pair(i, j));
+    while (values[nextValue] <= i) nextValue++;
+    const next = values[nextValue];
+    return (next !== undefined && !prose(masked[i], masked[next]) && pair(i, next)) || (valueField > i && pair(i, valueField));
   });
   if (!named && !['', ' '].some(glue => hides(masked, remasked, glue))) return cleaned;
   for (const i of at) cleaned[i][1] = '[redacted secret]';
