@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "mu-1071-last for the code, mu-1071-note2 for the note (at d17b0caca4d3c56651c55ad0eb308e64a9290646)",
-    "head_sha": "d17b0caca4d3c56651c55ad0eb308e64a9290646",
+    "review_id": "d12-115-end for the last lines (at 28e69d790f330835f72b47399195ea22e4f7f597); mu-115-last and four independent reviews of the parts before (at 066e3adbf, e225fc425 twice, 13b2dbf83)",
+    "head_sha": "28e69d790f330835f72b47399195ea22e4f7f597",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.115",
     "release_id": "v0.9.115",
-    "commit": "d17b0caca4d3c56651c55ad0eb308e64a9290646"
+    "commit": "28e69d790f330835f72b47399195ea22e4f7f597"
   },
   "rollback_proof": {
     "status": "not_observed",
