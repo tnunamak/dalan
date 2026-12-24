@@ -160,6 +160,11 @@ test('the index is never written or read through a link or a pipe', async t => {
   assert.equal(fs.readFileSync(elsewhere, 'utf8'), 'keep\n');
   assert.equal(fs.statSync(elsewhere).mode & 0o777, 0o644);
   fs.unlinkSync(h.index);
+  fs.linkSync(h.file('req_mine_one'), h.index);
+  const before = fs.readFileSync(h.index, 'utf8');
+  for (let i = 0; i < 2; i++) assert.deepEqual((await h.inbox()).ids, mine, 'a second name of a receipt is not written to');
+  assert.equal(fs.readFileSync(h.index, 'utf8'), before);
+  fs.unlinkSync(h.index);
   execFileSync('mkfifo', [h.index]);
   assert.deepEqual((await h.inbox()).ids, mine);
 });
@@ -176,6 +181,28 @@ test('a full disk gives the whole answer, and an index with wider rights becomes
   fs.writeFileSync(h.index, '', {mode: 0o644}); fs.chmodSync(h.index, 0o644);
   await h.inbox();
   assert.equal(fs.statSync(h.index).mode & 0o777, 0o600);
+  // Also when the index names every receipt already, so nothing is added to it.
+  fs.chmodSync(h.index, 0o644);
+  await h.inbox();
+  assert.equal(fs.statSync(h.index).mode & 0o777, 0o600);
+});
+
+test('where the file system counts whole seconds, a receipt is indexed only after its second is over', async t => {
+  const h = await filled(t);
+  const {producerReceipts} = await indexModule();
+  const lstat = fs.lstatSync;
+  let age = 1500;
+  const coarse = t.mock.method(fs, 'lstatSync', (file, options) => {
+    const s = lstat(file, options), second = BigInt(Math.floor((Date.now() - age) / 1000)) * 1_000_000_000n;
+    return Object.assign(Object.create(Object.getPrototypeOf(s)), s, {ctimeNs: second, ctimeMs: BigInt(Date.now() - age)});
+  });
+  try {
+    assert.equal(producerReceipts(h.receipts, MINE).length, 2);
+    assert.equal(fs.existsSync(h.index), false, 'too young');
+    age = 3500;
+    assert.equal(producerReceipts(h.receipts, MINE).length, 2);
+    assert.equal(fs.existsSync(h.index), true);
+  } finally { coarse.mock.restore(); }
 });
 
 test('the background build leaves nothing for the first command to read', async t => {

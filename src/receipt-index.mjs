@@ -16,14 +16,18 @@ const BATCH = 200;
 // Smaller for the service: with a cold disk the reads between two pauses are what a waiting request waits for.
 const BUILD_BATCH = 50;
 // A file changed a moment ago could change again without a new time stamp, so it is indexed only when it has settled.
-const SETTLED_MS = 100;
+// A stamp of whole seconds can come from a file system that counts in steps of one or two seconds.
+const settledMs = ctimeNs => ctimeNs % 1_000_000_000n === 0n ? 2100 : 100;
 
-// The index itself, never a link or a pipe that lies in its place.
+// The index itself, private, and never a pipe or a link of either kind that lies in its place.
 function openIndex(receiptsDir, flags) {
   const fd = fs.openSync(receiptIndexFile(receiptsDir), flags | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
-  if (fs.fstatSync(fd).isFile()) return fd;
-  fs.closeSync(fd);
-  throw new Error('not a regular file');
+  try {
+    const s = fs.fstatSync(fd);
+    if (!s.isFile() || s.nlink !== 1) throw new Error('not a file of its own');
+    if (s.mode & 0o077) fs.fchmodSync(fd, 0o600);
+    return fd;
+  } catch (error) { fs.closeSync(fd); throw error; }
 }
 
 // One write per batch, and a short write is never continued: the rest of the batch could land after another writer's
@@ -32,7 +36,7 @@ function append(receiptsDir, records) {
   const bytes = Buffer.from(records);
   try {
     const fd = openIndex(receiptsDir, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT);
-    try { fs.fchmodSync(fd, 0o600); return fs.writeSync(fd, bytes) === bytes.length; }
+    try { return fs.writeSync(fd, bytes) === bytes.length; }
     finally { fs.closeSync(fd); }
   } catch { return false; }
 }
@@ -64,7 +68,7 @@ function receiptKey(receiptsDir, name) {
   if (/[\t\n]/.test(name)) return null;
   try {
     const s = fs.lstatSync(path.join(receiptsDir, name), {bigint: true});
-    return s.isFile() && Date.now() - Number(s.ctimeMs) >= SETTLED_MS ? `${name}\t${s.ino}.${s.size}.${s.ctimeNs}` : null;
+    return s.isFile() && Date.now() - Number(s.ctimeMs) >= settledMs(s.ctimeNs) ? `${name}\t${s.ino}.${s.size}.${s.ctimeNs}` : null;
   } catch { return null; }
 }
 // A receipt still being written does not parse; it stays unnamed and is tried again next time.
