@@ -81,8 +81,9 @@ test('unused handoffs are returned at ordinary runner exits, and an unanswered r
 const node = process.execPath;
 // A process that ignores the polite signals, and says when it is ready to do so.
 const STUBBORN = "process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});console.log('ready '+process.pid);setInterval(()=>{},1000)";
-// A command that starts a stubborn process, and then stays or ends. `detached` takes the process out of the group.
-const startsOne = ({ stays, detached = false }) => `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(STUBBORN)}],{stdio:['ignore','inherit','inherit'],detached:${detached}});c.unref();${stays ? 'setInterval(()=>{},1000)' : ''}`;
+// A command that starts a stubborn process, and then stays or ends. `detached` takes the process out of the group,
+// `unmarked` starts it without the mark.
+const startsOne = ({ stays, detached = false, unmarked = false }) => `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(STUBBORN)}],{stdio:['ignore','inherit','inherit'],detached:${detached}${unmarked ? ",env:{PATH:'/usr/bin:/bin'}" : ''}});c.unref();${stays ? 'setInterval(()=>{},1000)' : ''}`;
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 // A killed process keeps its number until its parent has read its end.
@@ -100,6 +101,9 @@ async function started(t, script) {
   const [, pid] = await lineFrom(run.child, /ready (\d+)/);
   return { ...run, stubborn: Number(pid) };
 }
+const linuxOnly = process.platform !== 'linux' && 'this reads /proc';
+// How a Mac looks. The `ps` of Linux prints the environment with another flag.
+const asMac = { platform: 'darwin', ...(process.platform === 'linux' ? { ps: () => spawnSync('ps', ['axeww', '-o', 'pid=,pgid=,stat=,command='], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }) } : {}) };
 const quickly = { graceMs: 300, killMs: 10_000, everyMs: 20 };
 
 test('a process that ignores the signal is killed, and only then is the command said to be over', async t => {
@@ -118,11 +122,77 @@ test('a process that outlives the first one is still found and stopped, also by 
   await gone(run.stubborn);
 });
 
-test('a process that leaves the group is found by its mark', { skip: process.platform !== 'linux' && 'the mark is read on Linux only' }, async t => {
+test('a process that leaves the group is found by its mark', async t => {
   const run = await started(t, startsOne({ stays: true, detached: true }));
   assert.ok(whatIsLeft(run.record, { own: true }).pids.includes(run.stubborn));
   assert.deepEqual(await endCommand(run.record, { own: true, ...quickly }), { ended: true });
   await gone(run.stubborn);
+});
+
+// A starter that was cut off without collecting its command: it runs `script` as a command, says its record, and stands
+// still. SIGSTOP keeps it from collecting, so the command's first process stays listed after its end. Resolves once that
+// process has ended. The starter is stopped last, by its own number.
+async function uncollected(t, script) {
+  const starter = spawn(node, ['--input-type=module', '-e', `
+    import { startCommand } from ${JSON.stringify(new URL('./worker-command.mjs', import.meta.url).href)};
+    const run = startCommand([process.execPath, '-e', ${JSON.stringify(`${script};process.stdin.resume();process.once('SIGUSR2',()=>process.exit());setInterval(()=>{},1000);console.log('up')`)}], { cwd: process.cwd(), env: process.env, marker: '${randomUUID()}' });
+    let text = '';
+    run.child.stdout.on('data', chunk => { text += chunk; if (/up/.test(text) && ${/ready/.test(script)} === /ready/.test(text)) console.log('record ' + JSON.stringify([run.record, Number(/ready (\\d+)/.exec(text)?.[1])])); });
+  `], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const [record, stubborn] = JSON.parse((await lineFrom(starter, /record (.*)\n/))[1]);
+  t.after(async () => { if (stubborn && alive(stubborn)) process.kill(stubborn, 'SIGKILL'); starter.kill('SIGKILL'); await gone(starter.pid); });
+  const stat = pid => spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' }).stdout.trim();
+  starter.kill('SIGSTOP');
+  await until(() => stat(starter.pid).startsWith('T'), every(20), { timeoutMs: 10_000, label: 'the starter to stand still' });
+  process.kill(record.pid, 'SIGUSR2');
+  await until(() => stat(record.pid).startsWith('Z'), every(20), { timeoutMs: 10_000, label: 'the first process to end uncollected' });
+  return { record, stubborn };
+}
+
+test('an ended first process that nobody collected does not hide what lives below it, and alone it is over at once', async t => {
+  const below = await uncollected(t, startsOne({ stays: true, detached: true }));
+  for (const look of [{}, asMac]) assert.deepEqual(whatIsLeft(below.record, look).pids, [below.stubborn]);
+  assert.deepEqual(await endCommand(below.record, quickly), { ended: true });
+  await gone(below.stubborn);
+  const alone = await uncollected(t, '');
+  for (const look of [{}, asMac]) assert.deepEqual(whatIsLeft(alone.record, look), { state: 'ended' });
+});
+
+test('a chain in which each process starts the next one and ends is never said to be over while it goes on', { skip: linuxOnly }, async t => {
+  // Each link leaves the group, and the last one ends by itself.
+  const link = `const [left]=process.argv.slice(1),until=Date.now()+40;while(Date.now()<until);if(+left)require('node:child_process').spawn(process.execPath,['-e',process.env.LINK,String(left-1)],{stdio:'inherit',detached:true}).unref();`;
+  const run = startCommand([node, '-e', link, '40'], { cwd: process.cwd(), env: { ...process.env, LINK: link, NODE_OPTIONS: '' }, marker: randomUUID() });
+  t.after(async () => { await endCommand(run.record, { own: true, graceMs: 100 }); });
+  const over = new Promise(resolve => run.child.once('close', () => resolve(true)));
+  const looks = [];
+  // The last link holds the pipe until it ends, so every look that is over before that must find one.
+  while (!await Promise.race([over, new Promise(resolve => setImmediate(() => resolve(false)))])) looks.push(whatIsLeft(run.record).state);
+  looks.pop(); // the last look can fall together with the end
+  assert.ok(looks.length > 5, `${looks.length} looks`);
+  assert.ok(!looks.includes('ended'), looks.join(' '));
+});
+
+test('a living process that hides its mark holds the job after a crash, and is not signalled', { skip: linuxOnly }, async t => {
+  // The system hides the environment of a program that its user may start but not read; one started with an empty
+  // environment has nothing to show.
+  const hidden = path.join(scratchDir('wr-hidden-'), 'sleep');
+  fs.copyFileSync('/bin/sleep', hidden); fs.chmodSync(hidden, 0o111);
+  for (const [program, env] of [[hidden, 'process.env'], ['/bin/sleep', '{}']]) {
+    const run = startCommand([node, '-e', `const c=require('node:child_process').spawn(${JSON.stringify(program)},['120'],{stdio:'ignore',detached:true,env:${env}});c.unref();console.log('ready '+c.pid)`], { cwd: process.cwd(), env: process.env, marker: randomUUID() });
+    const pid = Number((await lineFrom(run.child, /ready (\d+)/))[1]);
+    t.after(() => { if (alive(pid)) process.kill(pid, 'SIGKILL'); });
+    await gone(run.record.pid);
+    if (program === hidden && process.getuid() === 0) { assert.equal(whatIsLeft(run.record).state, 'running'); continue; } // root reads all
+    const left = await endCommand(run.record, quickly);
+    assert.deepEqual([left.ended, left.pids], [false, [pid]]);
+    assert.equal(alive(pid), true, 'nothing was signalled');
+    // It is older than another start, or in another control group: then it is not that start's.
+    assert.equal(whatIsLeft({ ...run.record, start: String(Number(run.record.start) + 1e6) }).state, 'ended');
+    assert.equal(whatIsLeft({ ...run.record, cgroup: '0::/elsewhere\n' }).state, 'ended');
+    process.kill(pid, 'SIGKILL');
+    await gone(pid);
+    assert.deepEqual(whatIsLeft(run.record), { state: 'ended' });
+  }
 });
 
 test('a command whose starter was killed is stopped from the saved record alone', async t => {
@@ -146,18 +216,19 @@ test('the record is written before the command starts, and the command is found 
   t.after(async () => { await endCommand(run.record, { own: true, graceMs: 100 }); });
   await lineFrom(run.child, /ready (\d+)/);
   assert.deepEqual(noted.map(record => [record.pid, Boolean(record.start)]), [[null, false], [run.child.pid, false], [run.child.pid, true]]);
-  // Killed between the start and the first note after it: only the mark is known. Without /proc that proves nothing.
-  assert.equal(whatIsLeft(noted[0]).state, process.platform === 'linux' ? 'running' : 'unknown');
-  assert.equal(whatIsLeft(noted[0], { platform: 'darwin' }).state, 'unknown');
+  // Killed between the start and the first note after it: only the mark is known. macOS does not show every mark, so
+  // there finding none proves nothing.
+  assert.equal(whatIsLeft(noted[0]).state, 'running');
+  assert.equal(whatIsLeft({ ...noted[0], marker: randomUUID() }, asMac).state, 'unknown');
   assert.deepEqual(await endCommand(noted[process.platform === 'linux' ? 0 : 2], quickly), { ended: true });
   await gone(run.child.pid);
 });
 
 test('what cannot be matched to the saved record is left alone and reported', async t => {
-  const run = await started(t, startsOne({ stays: false }));
+  const run = await started(t, startsOne({ stays: false, unmarked: true }));
   await gone(run.record.pid);
-  // Where the mark cannot be read (macOS), a later run cannot prove that this process is the command's.
-  const left = await endCommand(run.record, { platform: 'darwin', ...quickly });
+  // Its first process has ended and this one has no mark, so a later run cannot prove that it is the command's.
+  const left = await endCommand(run.record, quickly);
   assert.equal(left.ended, false);
   assert.deepEqual(left.pids, [run.stubborn]);
   assert.equal(alive(run.stubborn), true, 'nothing was signalled');

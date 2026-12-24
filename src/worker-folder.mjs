@@ -294,8 +294,9 @@ export function folderKeeper({ mine, env, report }) {
   const settle = async (record, { have = null, delivered = false, cancelled = false, unconfirmed = false, withheld = false } = {}) => {
     const { folder } = record;
     if (!folder || !fs.existsSync(folder)) return;
-    // Only a look: nothing is signalled here. A command that is not proved to have ended keeps its folder.
-    if (record.command && whatIsLeft(record.command).state !== 'ended') { report(`The work is kept in ${folder}`); return; }
+    // Only a look: nothing is signalled here. A command that is not proved to have ended keeps its folder. `own`, because the
+    // runner has already asked the stricter question of a later process before it settles an earlier run's job.
+    if (record.command && whatIsLeft(record.command, { own: true }).state !== 'ended') { report(`The work is kept in ${folder}`); return; }
     // Without a start, the command never ran: nothing in the folder is its work.
     if (!record.start) { remove(folder); return; }
     // The one folder that goes with work in it, so that is said.

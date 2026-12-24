@@ -1,7 +1,7 @@
 // The command that `dalan worker run` starts, and the proof that it has ended. The command leads its own process group,
 // so one signal reaches everything it starts, and the proof is the kernel's: no process is left in that group. Each start
-// also carries a marker in its environment, so on Linux a process that left the group is found too (GitHub's runner does
-// the same with RUNNER_TRACKING_ID). A read that fails proves nothing.
+// also carries a marker in its environment, so a process that left the group is found too, also when its parent has ended
+// (GitHub's runner does the same with RUNNER_TRACKING_ID). A read that fails proves nothing.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { processCommand } from './process-inspection.mjs';
@@ -14,50 +14,85 @@ export function bootId(platform = process.platform) {
   try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; } catch { return null; }
 }
 
-// Every process as { pid, group, zombie }, or null when the list cannot be read.
-function processTable(platform) {
-  if (platform !== 'linux') {
-    const out = spawnSync('ps', ['-A', '-o', 'pid=,pgid=,stat='], { encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024 });
-    if (out.status !== 0) return null;
-    return out.stdout.trim().split('\n').map(line => {
-      const [pid, group, stat] = line.trim().split(/\s+/);
-      return { pid: Number(pid), group: Number(group), zombie: String(stat).startsWith('Z') };
-    });
-  }
-  let names;
-  try { names = fs.readdirSync('/proc'); } catch { return null; }
-  const rows = [];
-  for (const name of names) {
-    if (!/^\d+$/.test(name)) continue;
-    try {
-      const text = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
-      const fields = text.slice(text.lastIndexOf(')') + 2).split(' '); // state 0, parent 1, process group 2
-      // A main thread can end before its other threads; such a "zombie" still runs.
-      const zombie = fields[0] === 'X' || fields[0] === 'Z' && fs.readdirSync(`/proc/${name}/task`).length <= 1;
-      rows.push({ pid: Number(name), group: Number(fields[2]), zombie });
-    } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') return null; }
-  }
-  return rows;
+// Linux: what one environment says: 'ours', 'other', or 'hidden' when the system does not show it or it is empty. Throws
+// when the process is gone.
+function markOf(file, marker) {
+  try { const text = fs.readFileSync(file, 'utf8'); return !text ? 'hidden' : text.split('\0').includes(`${RUN_MARKER}=${marker}`) ? 'ours' : 'other'; }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') throw error; return 'hidden'; }
 }
 
-const carries = (pid, marker) => {
-  try { return fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').includes(`${RUN_MARKER}=${marker}`); }
-  catch { return false; } // another user's process, or one that just ended
-};
+// Every process as { pid, group, zombie, mark }, or null when the list cannot be read.
+function processTable(platform, marker, ps) {
+  if (platform !== 'linux') {
+    const out = ps();
+    if (out.status !== 0) return null;
+    // macOS prints the environment after the command, but only of this user's processes and never of Apple's own programs.
+    // There are always many of those, so there they count as 'other'.
+    return out.stdout.trim().split('\n').map(line => {
+      const [pid, group, stat] = line.trim().split(/\s+/, 3);
+      return { pid: Number(pid), group: Number(group), zombie: String(stat).startsWith('Z'), mark: `${line} `.includes(` ${RUN_MARKER}=${marker} `) ? 'ours' : 'other' };
+    });
+  }
+  const rows = [], seen = new Set();
+  // A process that ended between the list and the look at it can have started another one that is not in the list. So the
+  // list is read again until everything new in it was still there.
+  for (let turn = 0; turn < 100; turn++) {
+    let names, missed = false;
+    try { names = fs.readdirSync('/proc'); } catch { return null; }
+    for (const name of names) {
+      if (!/^\d+$/.test(name) || seen.has(name)) continue;
+      seen.add(name);
+      try {
+        // The mark first: when the process is alive after that, the mark was read from a living one.
+        let mark = markOf(`/proc/${name}/environ`, marker);
+        const text = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
+        const fields = text.slice(text.lastIndexOf(')') + 2).split(' '); // state 0, parent 1, process group 2
+        // A main thread can end before its other threads; such a "zombie" still runs, and only they still show the mark.
+        const thread = fields[0] === 'Z' ? fs.readdirSync(`/proc/${name}/task`).find(id => id !== name) : null;
+        const zombie = fields[0] === 'X' || fields[0] === 'Z' && !thread;
+        // One that is on its way out has given up its environment before it is a zombie. It starts nothing more.
+        const leaving = !thread && (Number(fields[6]) & 4) !== 0; // PF_EXITING
+        if (zombie || leaving) missed = true;
+        if (leaving && mark === 'hidden') mark = 'other';
+        if (thread) mark = markOf(`/proc/${name}/task/${thread}/environ`, marker);
+        rows.push({ pid: Number(name), group: Number(fields[2]), zombie, mark });
+      } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ESRCH') return null; missed = true; }
+    }
+    if (!missed) return rows;
+  }
+  return null;
+}
+
+const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; } };
+// Linux: whether a living process that hides its mark can be the start's: this user's, not older, and in the same control
+// group, which a process keeps when it leaves its parent and its process group.
+function canBeOf(record, pid) {
+  if (!record.cgroup || cgroupOf(pid) !== record.cgroup) return false;
+  try {
+    // A program that is just being started shows nothing for a moment, so it is read once more.
+    if (markOf(`/proc/${pid}/environ`, record.marker) === 'other') return false;
+    const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8'), stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return !/^State:\s+[ZX]/m.test(status) && Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) === process.getuid()
+      && Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]) >= Number(record.start);
+  } catch { return false; } // it just ended
+}
+// -E adds the environment, -ww keeps the whole line.
+const macProcesses = () => spawnSync('ps', ['-A', '-E', '-ww', '-o', 'pid=,pgid=,stat=,command='], { encoding: 'utf8', timeout: 5000, maxBuffer: 256 * 1024 * 1024 });
 const groupIsEmpty = group => { try { process.kill(-group, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
 
 // What is left of one start: { state: 'ended' } (proved), { state: 'running', pids } or { state: 'unknown', pids, why }.
-// `record` is { pid, start, boot, marker }. `own` is true while the process that started the command asks: a group keeps
-// its number while it has a member, so what is in it is still that start's. A later process must prove it.
-export function whatIsLeft(record, { own = false, platform = process.platform, inspect = processCommand } = {}) {
+// `record` is { pid, start, boot, marker, cgroup }. `own` is true while the process that started the command asks: a group
+// keeps its number while it has a member, so what is in it is still that start's. A later process must prove it, and must
+// also rule out what hides its mark.
+export function whatIsLeft(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses } = {}) {
   const boot = bootId(platform);
   if (record.boot && boot && record.boot !== boot) return { state: 'ended' }; // the computer restarted since
   // The group first, then the list: a process born in between is then in the list.
   const empty = !record.pid || groupIsEmpty(record.pid);
-  const table = processTable(platform);
+  const table = processTable(platform, record.marker, ps);
   if (!table) return { state: 'unknown', pids: [], why: 'the list of processes cannot be read' };
-  const marked = platform === 'linux'
-    ? table.filter(row => !row.zombie && row.pid !== process.pid && carries(row.pid, record.marker)).map(row => row.pid) : [];
+  const living = mark => table.filter(row => !row.zombie && row.pid !== process.pid && row.mark === mark).map(row => row.pid);
+  const marked = living('ours');
   let inGroup = [], group = false;
   if (!empty) {
     const rows = table.filter(row => row.group === record.pid);
@@ -76,8 +111,10 @@ export function whatIsLeft(record, { own = false, platform = process.platform, i
       }
     }
   }
+  if (group || marked.length) return { state: 'running', pids: [...new Set([...inGroup, ...marked])], group };
   if (record.pid == null && platform !== 'linux') return { state: 'unknown', pids: [], why: 'its process number was never saved' };
-  return group || marked.length ? { state: 'running', pids: [...new Set([...inGroup, ...marked])], group } : { state: 'ended' };
+  const hidden = own ? [] : living('hidden').filter(pid => canBeOf(record, pid));
+  return hidden.length ? { state: 'unknown', pids: hidden, why: 'the system does not show whether the command started it' } : { state: 'ended' };
 }
 
 // Stops what a start left: first the signal a program can act on, then the one it cannot ignore. Resolves { ended: true }
@@ -105,7 +142,7 @@ export async function endCommand(record, { graceMs = 10_000, killMs = 10_000, ev
 // needs to find it again. `note` gets it before the start and again as soon as each part is known, so a caller that is
 // killed in between still finds what it started.
 export function startCommand(argv, { cwd, env, marker, note = () => {} }) {
-  const record = { pid: null, start: null, boot: bootId(), marker };
+  const record = { pid: null, start: null, boot: bootId(), marker, cgroup: process.platform === 'linux' ? cgroupOf('self') : null };
   note(record);
   const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...env, [RUN_MARKER]: marker }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   record.pid = child.pid ?? null;
