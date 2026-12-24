@@ -11,6 +11,7 @@ import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-prob
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
+import { producerReceipts } from '../src/receipt-index.mjs';
 import { fixtureOAuthHttpAllowed, readEnv } from '../src/env.mjs';
 import { parseResumeAddress } from '../src/destinations/index.mjs';
 import { metricsClientTimeoutMs } from '../src/metrics-deadline.mjs';
@@ -38,7 +39,7 @@ import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
 import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -63,7 +64,7 @@ import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
-import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
+import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
 import {forgeObservationHttpErrorFields, readForgeChecksBounded, readJobVerificationWithRecovery, resolveOwnerJobVerification, verificationEvidence, forgeObservationRouteMissing} from '../src/forge-verification.mjs';
@@ -587,15 +588,6 @@ const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:r
 const readerQuery=()=>{ const names=readerNames({explicit:explicitConsumer(),thread:readerThread}); return '&reader='+encodeURIComponent((names.length?names:['owner-digest']).join(',')); };
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
-// Producer receipts. A parsed receipt never changes, so it is read once; one still being written is retried next time.
-function producerReceipts(producer,cache) {
-  let names=[]; try { names=fs.readdirSync(receipts); } catch {}
-  for(const name of names) if(!cache.has(name)) {
-    let r; try { r=JSON.parse(fs.readFileSync(path.join(receipts,name),'utf8')); } catch { continue; }
-    cache.set(name,r&&typeof r==='object'&&(producer===null||r.producer===producer||r.thread===producer)?{id:r.request_id,token:r.token}:null);
-  }
-  return [...cache.values()].filter(Boolean);
-}
 // Native sessions are a local discovery index, never proof of owner authority.
 function nativeInboxReceipts(producer) {
   const dir=process.env.DOT_ACP_STATE_DIR||defaultPath(home,'.local/state/dot-bridge/acp');
@@ -745,7 +737,7 @@ async function inbox() {
   // The start-of-session inbox: ask the bridge which requests changed inside the window, then read only those receipts.
   // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
   const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
-  const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(producer,new Map());
+  const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(receipts,producer);
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
@@ -838,7 +830,7 @@ async function waitDrained() {
   let failingSince=null;
   for(;;) {
     let read=null;
-    try { read=await ownerStates(producerReceipts(producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
+    try { read=await ownerStates(producerReceipts(receipts,producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
     catch(e) {
       // Keep waiting through a bridge restart; give up with a JSON line only after a sustained outage.
       if(!transient(e)) return {status:'error',producer,error:e.message};
@@ -1449,6 +1441,8 @@ async function main() {
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':'')+readerQuery(),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
       if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
+      // Only a read with the job's own capability may decide it.
+      if(!id.startsWith('msg_')&&headers['x-owner-capability']) { const command=decisionCommand(result,{id,cli}); if(command) result.decide_command=command; }
       // v3 W2b-32: a different session than the job recorded is reading it back; say the original did not resume.
       if(!id.startsWith('msg_')) { let reader=null; try { reader=currentSession({dataDir:root})?.session_id??null; } catch {}
         const notice=newSessionNotice(result?.delivery_mode,reader);
@@ -1458,7 +1452,7 @@ async function main() {
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }
       // On a terminal, a person reads the output: show the short human view. Piped output stays the JSON document.
       if(!json&&!id.startsWith('msg_')&&process.stdout.isTTY) { result=formatGetSummary(result,{id,cli}); plainOutput=true; }
-      else if(!json&&!id.startsWith('msg_')) endNote=formatGetEndNote(result,{id,cli,decideWords});
+      else if(!json&&!id.startsWith('msg_')) endNote=formatGetEndNote(result,{id,cli});
       break; }
     case 'acknowledge-result': {
       const id=refuseUnknownOptions('acknowledge-result',{flags:['--json'],values:['--event','--receipt'],requestId:true}),
@@ -1783,8 +1777,8 @@ async function main() {
     case 'accept': case 'reject': { refuseParsedUnknown(command); const [id]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.positionals.length!==1||!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(parsedArgs.has('--note')&&!option('--note')) throw new Error('--note requires text');
       if(parsedArgs.has('--actor-kind')&&!option('--actor-kind')) throw new Error('--actor-kind requires a value'); if(parsedArgs.has('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest'); result=await request(`/${command}`,'POST',{id,...(parsedArgs.has('--note')?{note:option('--note')}:{}),...(parsedArgs.has('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(parsedArgs.has('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token}); break; }
     case 'decide': {
-      refuseParsedUnknown(command); const [id,decision]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.tokens[1]!==decision||parsedArgs.positionals.length!==2||!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWords}`);
-      if(!decideWords.split('|').includes(decision)) throw new Error(`unknown decision '${decision}': use ${decideWords}`);
+      refuseParsedUnknown(command); const [id,decision]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.tokens[1]!==decision||parsedArgs.positionals.length!==2||!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWordList}`);
+      if(!decideWords.split('|').includes(decision)) throw new Error(`unknown decision '${decision}': use ${decideWordList}`);
       if(parsedArgs.has('--note')&&!option('--note')) throw new Error('--note requires text');
       if(parsedArgs.has('--actor-kind')&&!option('--actor-kind')) throw new Error('--actor-kind requires a value');
       if(parsedArgs.has('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest');

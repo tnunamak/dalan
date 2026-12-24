@@ -289,8 +289,8 @@ try {
   // 10. Read but undecided: the inbox asks for one word; decide (any word) removes it; the old accept alias does too.
   box=await rawInbox('--all','--since','all'); const und=box.items.filter(i=>i.group==='undecided');
   assert.ok(und.some(i=>i.request_id===a.request_id)&&und.some(i=>i.request_id===foreign.request_id),'read results are asked for a decision');
-  assert.ok(und.every(i=>i.next.length===1&&i.next[0]===`dalan decide ${i.request_id} accepted|applied|useful_no_change|useful_negative|not_useful`));
-  const humanUndecided=(await cli('inbox','--all','--since','all')).stdout; assert.match(humanUndecided,new RegExp(`undecided {2}${a.request_id}.*dalan decide ${a.request_id} accepted\\|applied`));
+  assert.ok(und.every(i=>i.next.length===1&&i.next[0]===`dalan decide ${i.request_id} WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful`));
+  const humanUndecided=(await cli('inbox','--all','--since','all')).stdout; assert.match(humanUndecided,new RegExp(`undecided {2}${a.request_id}.*dalan decide ${a.request_id} WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful`));
   assert.ok(humanUndecided.indexOf('finished_unread')<humanUndecided.indexOf('undecided  '),'undecided is listed after finished_unread');
   const consumedBefore=consumed();
   assert.equal((await cli('decide',a.request_id,'useful_no_change','--note','confirmed')).code,0);

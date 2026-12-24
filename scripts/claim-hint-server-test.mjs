@@ -25,8 +25,8 @@ function test_H0338() {
     assert.equal(formatGetEndNote(job,opts),null);
   }
   const done={status:'finished',report:{outcome:'completed'}};
-  assert.match(formatGetSummary(done,opts),/decide fixture accepted/);
-  assert.match(formatGetEndNote(done,opts),/decide fixture accepted/);
+  assert.match(formatGetSummary(done,opts),/decide fixture WORD /);
+  assert.match(formatGetEndNote(done,opts),/decide fixture WORD  # /);
   const revised={status:'finished',report:{outcome:'failed'},revised_by:{request_id:'fixed'}};
   assert.equal(formatGetEndNote(revised,opts),'Next: dalan get fixed');
 }

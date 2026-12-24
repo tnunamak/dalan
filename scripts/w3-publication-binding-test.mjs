@@ -89,7 +89,7 @@ function fixture(root) {
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
   const remoteBranches = () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, routeQualified: () => true, ...extra }, patch); };
+    wait: async () => {}, recheck: async () => { steps[n++]?.(); return row; }, routeQualified: () => true, ...extra }, patch); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);

@@ -13,6 +13,10 @@ export const OLDER_UNREAD_CONTINUATION=Object.freeze({checked:false,next:'dalan 
     note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'});
 export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall','running'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
+export const decideWordList=decideWords.replaceAll('|',', ').replace(/, (\w+)$/,' or $1');
+// The command Dalan shows for a decision. WORD is the reader's own choice, and the line run as it is records nothing:
+// a list such as a|b pasted into a shell is a pipe, which records the first word.
+export const decideLine=(id,cli='dalan')=>`${cli} decide ${id} WORD  # WORD: ${decideWordList}`;
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
 
 // One owner-states row to an inbox item, or null when the owner has nothing to do for it. A wake held because the parent
@@ -47,7 +51,7 @@ function ownerItem(state,v) {
   // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.
   if(state.status==='finished'&&v.consumed!==true&&!(v.delivered_t3===true&&v.decision!=null)) return {group:'finished_unread',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[get]};
   // Only observed consumption may advance to a decision prompt. An already known decision does not re-enter review.
-  if(state.status==='finished'&&v.consumed===true&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[`dalan decide ${state.request_id} ${decideWords}`]};
+  if(state.status==='finished'&&v.consumed===true&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[decideLine(state.request_id)]};
   if(state.status==='cancelled'&&!v.read&&!v.cancelled_by_owner) return {group:'cancelled_unread',...base,...failure,...(v.failure_type==='expired'?{expired:true}:{}),status:state.status,reason:v.cancelled_reason,updated_at:v.cancelled_at,next:[get]};
   if (v.waiting_on_answer) {
     const q=v.waiting_on_answer, waiting=v.waiting_on_answers??[q];

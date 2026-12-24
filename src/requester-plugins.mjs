@@ -213,12 +213,19 @@ function installedVersion(home,h,name) {
   const seen=manifestAt(rows[0]?.installPath);
   return seen===rows[0]?.version?seen:null;
 }
+function olderVersion(installed,bridge) {
+  if(!versionOK(installed)||!versionOK(bridge)) return false;
+  const a=installed.split('.').map(Number), b=bridge.split('.').map(Number);
+  for(let i=0;i<a.length;i++) if(a[i]!==b[i]) return a[i]<b[i];
+  return false;
+}
 export function requesterPluginStatus(home,bridgeVersion) {
   return Object.fromEntries(Object.keys(manifests).map(h=>{
     const rows=registered(home,h), row=rows.length===1?rows[0]:null;
     const offered=row?parse(readSmall(path.join(row.source,row.market.plugin,pluginManifest[h])))?.version:null;
     const installed=row?installedVersion(home,h,row.name):null;
     return [h,{marketplace_version:versionOK(offered)?offered:null,installed_version:installed,
-      matches_bridge:installed===null?null:installed===bridgeVersion}];
+      matches_bridge:installed===null?null:installed===bridgeVersion,
+      ...(olderVersion(installed,bridgeVersion)?{installed_older_than_bridge:true}:{})}];
   }));
 }

@@ -164,7 +164,7 @@ export function publicationFailureText(error) {
   if(error?.publicationCode==='authority') return 'publication authority changed';
   if(error?.publicationCode==='selection') return 'sealed publication inputs changed';
   if(error?.publicationCode==='content_unqualified') return 'prepared file types could not be verified for publication';
-  if(error?.publicationCode==='draft_unconfirmed') return 'draft pull request not confirmed';
+  if(error?.publicationCode==='draft_unconfirmed') return 'draft pull request not confirmed; look on GitHub for a draft of this branch before publishing again';
   if(error?.publicationCode==='attribution') return 'a pull request for this branch was not opened by the publisher login; not adopted, no second one opened';
   return 'could not verify publication';
 }
@@ -238,7 +238,7 @@ export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
+  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)), routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
   // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
   // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
   if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
@@ -396,7 +396,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
       Object.assign(result,await materializePatch({got,publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
-        qualification:startRoute,newOperation,budget,recordPrepared,verifyW4,
+        qualification:startRoute,newOperation,budget,wait,recordPrepared,verifyW4,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -654,7 +654,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
     sha256:createHash('sha256').update(read.stdout).digest('hex')};
 }
 
-async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, verifyW4=null, rememberCleanup, recordPrepared}) {
+async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, wait, verifyW4=null, rememberCleanup, recordPrepared}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -1152,10 +1152,25 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         return author.toLowerCase()===adoptAs.toLowerCase();
       });
       if(mine.length!==1) {
-        throw publicationError('attribution',mine.length?'more than one pull request for this branch was opened by the publisher login; none is adopted and no second one is opened'
-          :'a pull request for this branch exists but the publisher login ('+target.login+') did not open it; it is not adopted and no second one is opened',cause);
+        throw Object.assign(publicationError('attribution',mine.length?'more than one pull request for this branch was opened by the publisher login; none is adopted and no second one is opened'
+          :'a pull request for this branch exists but the publisher login ('+target.login+') did not open it; it is not adopted and no second one is opened',cause),{noneOfOurs:mine.length===0});
       }
       return mine[0];
+    };
+    // After a lost create reply GitHub may be slow to answer, or to list what it just made. Read again with growing pauses
+    // while the publication's time lasts. Reads only: nothing here creates.
+    const readLostDraft=async cause=>{
+      for(const pause of [1000,2000,4000,8000]) {
+        try { return findDraft(cause); }
+        catch(error) {
+          let left=0;
+          try { left=budget.remaining(); } catch { /* out of time: report the last reading */ }
+          // The list can already hold somebody else's pull request and not yet ours. Leave time for the reading after the pause.
+          if(error.publicationCode!=='draft_unconfirmed'&&!error.noneOfOurs||left<=pause+2000) throw error;
+          await wait(pause);
+        }
+      }
+      return findDraft(cause);
     };
     let pr_url=null;
     try {
@@ -1220,7 +1235,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           // A lost create reply is evidence only: look up, never repeat the create.
           if(!createStarted) throw error;
           if(ledger) await evidence('settle',{claim,outcome:'unknown'});
-          pr_url=findDraft(error);
+          pr_url=await readLostDraft(error);
         }
         if(!pr_url) pr_url=findDraft();
       }
@@ -1253,7 +1268,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       }
       }
     } catch(error) {
-      throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
+      const next=error.publicationCode==='draft_unconfirmed'?'. Look on GitHub for a draft of this branch. Run the same command again to read it: it does not open a second one':'';
+      throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message+next,
         {cause:error}),{publicationCode:error.publicationCode,...(error.local_code?{local_code:error.local_code}:{})});
     }
     // The existing scoped branch must identify the exact prepared commit.

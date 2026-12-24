@@ -1002,5 +1002,8 @@
   "node --test scripts/app-approval-end-test.mjs",
   "node --test scripts/app-approval-only-the-click-test.mjs",
   "node --test scripts/app-approval-held-test.mjs",
-  "node --test scripts/app-approval-owner-test.mjs"
+  "node --test scripts/app-approval-owner-test.mjs",
+  "node --test src/receipt-index.test.mjs",
+  "node --test scripts/dalan-try-hosted-retry-test.mjs",
+  "node --test scripts/dalan-try-hosted-retry-terms-test.mjs"
 ]

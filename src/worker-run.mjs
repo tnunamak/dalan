@@ -23,6 +23,7 @@ import { COMMAND_SAID } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
+import { cliCommand } from './cli-name.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
@@ -80,11 +81,47 @@ const PLACE = /^(?:PWD|OLDPWD|INIT_CWD|PROJECT_CWD|npm_config_local_prefix|npm_p
 // Of Git's own variables only the ones for sign-in, identity and the connection are passed on. Any other can name a
 // repository, a folder or a program of the place the runner was started in: GIT_DIR, or settings of a parent `git -c`.
 const GIT_KEPT = /^GIT_(?:SSH|SSH_COMMAND|SSH_VARIANT|ASKPASS|TERMINAL_PROMPT|(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)|CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)|EDITOR|PAGER|SSL_\w+|HTTP_\w+|PROXY_COMMAND|ALLOW_PROTOCOL)$/;
+// Whether a path belongs to the project the runner was started in: the Git repository around the start folder, else that
+// folder. Your home folder, and any folder above it, is never a project, so what you installed for yourself stays.
+function projectPath(home, from) {
+  // A path that is not there yet is read through the part of it that is, also when that part is a link to nothing yet.
+  const real = (file, links = 40) => {
+    try { return fs.realpathSync(file); } catch {}
+    const up = path.dirname(file), here = up === file ? file : path.join(real(up, links), path.basename(file));
+    let to; try { to = links && fs.readlinkSync(here); } catch {}
+    return to ? real(path.resolve(path.dirname(here), to), links - 1) : here;
+  };
+  const inside = (file, folder) => !path.relative(folder, file).split(path.sep).includes('..');
+  const you = real(home), start = from && real(from);
+  if (!start || inside(you, start)) return () => false;
+  let project = start;
+  for (let folder = start; !inside(you, folder); folder = path.dirname(folder)) if (fs.existsSync(path.join(folder, '.git'))) { project = folder; break; }
+  return file => inside(real(file), project);
+}
+
+// Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was.
+const STARTED_IN = (() => { try { return process.cwd(); } catch { return null; } })();
+
+// The program of the command by its full path. Only a path finds a file in the folder you are in; no entry of PATH does.
+export function findProgram(name, PATH) {
+  return (name.includes('/') ? [name] : (PATH || '').split(path.delimiter).filter(path.isAbsolute).map(dir => path.join(dir, name)))
+    .map(file => path.resolve(file)).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } });
+}
+
 // The command gets your environment without Dalan's settings, without any value that holds one of Dalan's secrets, and
-// with `folder` as the only place it is told of.
-export function commandEnv(env, secrets = [], folder = null) {
+// with `folder` as the only place it is told of. The programs, libraries and Python environment of your project are left
+// out: they would run your copy of the code in place of the job's, and an install by the command would change yours. So is
+// an empty or relative entry: it names a place in whatever folder the command is in, and there it could be anything.
+export function commandEnv(env, secrets = [], folder = null, from = STARTED_IN) {
   const kept = Object.fromEntries(Object.entries(env).filter(([key, value]) =>
     !/^(?:DALAN_|DOT_BRIDGE_|DOT_ACP_|BRIDGE_PATH_SECRET$)/.test(key) && !PLACE.test(key) && (!key.startsWith('GIT_') || GIT_KEPT.test(key)) && !secrets.some(secret => secret && value.includes(secret))));
+  const inProject = projectPath(env.HOME || os.homedir(), from), yourProject = file => !path.isAbsolute(file) || inProject(file);
+  for (const key of ['PATH', 'PYTHONPATH', 'NODE_PATH']) {
+    if (kept[key] === undefined) continue;
+    const rest = kept[key].split(path.delimiter).filter(entry => !yourProject(entry));
+    if (rest.length) kept[key] = rest.join(path.delimiter); else delete kept[key];
+  }
+  for (const key of ['VIRTUAL_ENV', 'CONDA_PREFIX']) if (kept[key] !== undefined && yourProject(kept[key])) delete kept[key];
   return folder ? { ...kept, PWD: folder } : kept;
 }
 
@@ -129,6 +166,8 @@ export function middleCut(text, limit = RESULT_BYTES) {
 }
 
 export async function runWorker(options, deps = {}) {
+  // Without it Dalan cannot tell which programs are your project's, and keep them from the command.
+  if (STARTED_IN === null) throw new Error('The folder you are in was deleted. Go to another folder and run the command again.');
   const { name, command, quiet, showOutput, max, maxMs } = options;
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
@@ -146,7 +185,7 @@ export async function runWorker(options, deps = {}) {
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : os.homedir();
   const configDir = defaultPath(home, '.config/dot-bridge'), root = defaultPath(home, '.local/share/dot-bridge');
   const workersFile = readEnv('DALAN_WORKERS_FILE', env) || path.join(configDir, 'workers.json');
-  const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan`;
+  const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}${deps.cli ?? 'dalan'}`;
   // Without repository tools Dalan takes no change back from this worker. Read each time: they can be turned on meanwhile.
   const toolsOff = () => {
     let service = {};
@@ -172,11 +211,9 @@ export async function runWorker(options, deps = {}) {
   const yours = env.DALAN_CALLER_HOME ? { ...env, HOME: env.DALAN_CALLER_HOME } : env;
   const policy = sensitivePolicyPaths();
   if (policy.error) throw new Error(`Dalan cannot read which files to withhold, so it takes no job: ${policy.error}`);
-  const program = command[0].includes('/') ? path.resolve(command[0]) : command[0];
-  const found = (program.includes('/') ? [''] : (env.PATH ?? '').split(path.delimiter)).some(dir => {
-    try { const file = dir ? path.join(dir, program) : program; fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
-  });
-  if (!found) throw new Error(`Cannot find the program "${command[0]}".`);
+  // Found once, here, and started by its full path: the command's own PATH can be shorter than yours.
+  const program = findProgram(command[0], env.PATH);
+  if (!program) throw new Error(`Cannot find the program "${command[0]}".`);
 
   const mine = path.join(root, 'worker-run', name), jobs = path.join(mine, 'jobs');
   fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
@@ -580,8 +617,10 @@ export async function runWorker(options, deps = {}) {
       }
       else {
         report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
-        // A command that succeeds can still warn there. It is for the person here, not part of the answer.
-        if (errors && !quiet && !showOutput) say(`  It also wrote to stderr, last line: ${lastLine([errors])}`);
+        // A command that succeeds can still warn there. It is for the person here, not part of the answer. Many agents
+        // also write their name or progress there, which says nothing.
+        const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line)).join('\n')]);
+        if (warning && !quiet && !showOutput) say(`  It also warned: ${warning}`);
       }
       if (files.length) say(`  ${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`);
       say(`  Full text: ${dalan} get ${job.request_id}`);
@@ -695,7 +734,7 @@ export async function main(argv) {
   for (const signal of signals) process.on(signal, onSignal);
   // A closed terminal must not end the runner before it has stopped the command.
   for (const stream of [process.stdout, process.stderr]) stream.on('error', () => stop.abort());
-  try { process.exitCode = await runWorker(parseRunArgs(argv), { stop: stop.signal, force: force.signal }); }
+  try { process.exitCode = await runWorker(parseRunArgs(argv), { stop: stop.signal, force: force.signal, cli: cliCommand(process.argv[1]) }); }
   catch (error) { process.stderr.write(`dalan: ${error.message}\n`); process.exitCode = /\nusage: /.test(error.message) ? 2 : 1; }
   finally { for (const signal of signals) process.off(signal, onSignal); }
 }

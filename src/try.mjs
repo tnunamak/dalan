@@ -89,6 +89,9 @@ function formatTryError(error, context, alternate = null) {
   const flags = context.tryFlags ?? ''; // a public trial restarts as a public trial
   if (error?.tryKind === 'shared_folder') return cause; // it already holds the commands to run
   const newHome = label => alternate && commandBlock(label, `${cli} try${flags} --home ${shellQuote(alternate.home)}${alternate.port ? ` --port ${alternate.port}` : ''}`);
+  // Two tries, no link handed out: nothing old to remove, and no log to read before starting again.
+  if (error?.tryKind === 'unconfirmed') return [cause, commandBlock('Start again with:', context.freshTrialCommand ?? `${cli} try${flags}`),
+    commandBlock('Or try on this computer only:', `${cli} try --local`)].join('\n');
   if (error?.tryKind === 'route_lost') {
     const command = context.freshTrialCommand ?? `${cli} try${flags}`;
     return `${cause}\nThe old connector URL cannot be used. Remove that connector, add the new URL from the fresh trial, then sign in and approve it again. Start fresh with:\n${commandBlock('', command).trimStart()}`;

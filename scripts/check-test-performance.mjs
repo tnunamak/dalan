@@ -317,7 +317,7 @@ const fixtureContracts = [
     'completion messages and the virtual deadline let the fixture finish promptly',
     source => source.includes('await run.until(/not as the demo asked') &&
       /finally\s*\{\s*clearTimeout\(timer\)/.test(source) && source.includes('trialClock') && /await run\.until\([^\n]+\n\s+expire\(\);/.test(source)],
-  ['dalan-try-hosted-test', 'retry the initial trial bind',
+  ['src/test-support/try-hosted-world', 'retry the initial trial bind',
     'use a successful bind rather than trusting a released candidate port',
     source => /reservedPort\(\{\s*attempts: 3, start:/.test(source)],
   ['mcp-sse-idle-test', 'reserve streaming fixture ports through bind',
@@ -346,6 +346,9 @@ const fixtureContracts = [
     source => (source.match(/\bnew Store\((?!['"]:memory:['"])/g)?.length ?? 0) <= 9],
 ];
 
+// A check names a script by its name alone, and a shared fixture by its path.
+const fixtureFile = fixture => `${fixture.includes('/') ? fixture : `scripts/${fixture}`}.mjs`;
+
 export function checkFixturePerformance(files, waitBudgets = {}) {
   const violations = [];
   for (const [file, source] of Object.entries(files)) {
@@ -360,7 +363,7 @@ export function checkFixturePerformance(files, waitBudgets = {}) {
     }
   }
   for (const [fixture, decision, why, holds] of fixtureContracts) {
-    const file = `scripts/${fixture}.mjs`;
+    const file = fixtureFile(fixture);
     if (Object.hasOwn(files, file) && !holds(files[file])) violations.push(`${file}: keep ${decision}. ${why}.`);
   }
   return violations;
@@ -375,7 +378,7 @@ export function checkPerformance(dir = root) {
   const errors = checkFixturePerformance(files, waitBudgets);
   const check = (pass, reason) => { if (!pass) errors.push(reason); };
   for (const [fixture] of fixtureContracts) {
-    check(Object.hasOwn(files, `scripts/${fixture}.mjs`), `Keep the performance fixture ${fixture} registered, or move its check with it.`);
+    check(Object.hasOwn(files, fixtureFile(fixture)), `Keep the performance fixture ${fixture} registered, or move its check with it.`);
   }
 
   const manifest = read('scripts/test-segments.json');

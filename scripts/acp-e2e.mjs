@@ -313,7 +313,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     '  output 2 (quoted worker data): "one failed"',
     'worker run limit (worker_reported): No network needed',
   ].join('\n'));
-  assert.match(a.rawText('agent_message_chunk'), /\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
+  assert.match(a.rawText('agent_message_chunk'), /\n\ndecide: dalan decide dec_roundtrip_1 WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful$/, 'a plain result ends with the decide line');
   assert.equal(JSON.parse(readFileSync(stateFile,'utf8')).completed[0].work_id,root1,'terminal identity is retained');
   assert.deepEqual(lifecycle(root1), [], 'the adapter did not consume its delivered assignment');
   const consumer1 = assertWaitingReachable(root1);
@@ -694,7 +694,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.match(buildText, new RegExp(`base: acme/packer@${buildBase}`));
   assert.match(buildText, /dalan accept dec_build_1, or dalan reject dec_build_1 --note/);
   assert.match(buildText, /Or apply it for you: dalan apply dec_build_1 \[--dir <checkout>\]/);
-  assert.match(buildText, /decide: dalan decide dec_build_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful/);
+  assert.match(buildText, /decide: dalan decide dec_build_1 WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful/);
   const accepted = operator('accept', 'dec_build_1');
   assert.equal(accepted.status, 0, accepted.stderr);
   { const d = db(); try { assert.equal(d.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='dec_build_1' AND type='accepted'").get().n, 1); } finally { d.close(); } }

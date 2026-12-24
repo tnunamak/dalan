@@ -29,6 +29,7 @@ try {
   process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME);
   const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
   const targetFile = path.join(root, 'target.json'), prsFile = path.join(root, 'prs.json'), createFile = path.join(root, 'create-mode');
+  const hiddenFile = path.join(root, 'hidden-lists'); // how many coming `pr list` calls a slow GitHub answers without the new pull request
   process.env.DALAN_FIXTURE_TARGET = targetFile;
   git(root, 'init', '--bare', '-b', 'main', bare);
   git(root, 'init', '-b', 'main', work);
@@ -60,10 +61,13 @@ try {
     if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') { console.log('main'); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='list'){ const state=a[a.indexOf('--state')+1]; const head=a[a.indexOf('--head')+1];
+      let hidden=0; try{hidden=Number(fs.readFileSync(${JSON.stringify(hiddenFile)},'utf8'))}catch{}
+      if(hidden>0){ fs.writeFileSync(${JSON.stringify(hiddenFile)},String(hidden-1)); process.exit(0); }
       for(const p of prs()) if(p.head===head&&(state==='all'||state===p.state)) console.log('https://github.com/${REPO}/pull/'+p.n); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='create'){ const mode=fs.existsSync(${JSON.stringify(createFile)})?fs.readFileSync(${JSON.stringify(createFile)},'utf8'):'ok';
       const all=prs(); const n=100+all.length;
       if(mode!=='fail') fs.writeFileSync(${JSON.stringify(prsFile)},JSON.stringify([...all,{n,head:a[a.indexOf('--head')+1],author:mode==='foreign'?'intruder':'fixture',state:'open'}]));
+      const slow=/^slow:(\\d+)$/.exec(mode); if(slow) fs.writeFileSync(${JSON.stringify(hiddenFile)},slow[1]);
       if(mode==='ok') console.log('https://github.com/${REPO}/pull/'+n); else console.error('HTTP 502'); process.exit(mode==='ok'?0:1); }
     process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
@@ -80,11 +84,12 @@ try {
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
   const setTarget = value => fs.writeFileSync(targetFile, JSON.stringify(value));
   const setPrs = value => fs.writeFileSync(prsFile, JSON.stringify(value));
+  const pauses = []; // the pauses between readings, recorded instead of slept
   const remoteBranches = () => git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const reset = (target = { visibility: 'public' }, mode = 'ok') => { setTarget(target); setPrs([]); fs.writeFileSync(createFile, mode); };
   // `recheck` hands the same row back, and lets a test change the world between two reads: steps[n] runs on the nth recheck.
   const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, ledger: testLedger(), ...extra }, patch); };
+    recheck: async () => { steps[n++]?.(); return row; }, ledger: testLedger(), wait: async ms => { pauses.push(ms); }, ...extra }, patch); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);
@@ -158,6 +163,29 @@ try {
     assert.ok(calls(/"user"/).length >= 3, 'the publisher login is read again at each recheck');
   });
 
+  // The create reply is lost and GitHub does not list the new pull request at once: read again, never create again.
+  await named('slow-github', async () => {
+    reset({ visibility: 'public' }, 'slow:2');
+    let made = creates(), lists = calls(/"pr","list"/).length;
+    pauses.length = 0;
+    const found = await publish(makeRow(nextId('slow')));
+    assert.match(found.pr_url, /\/pull\/100$/, 'the repeated reading finds the pull request');
+    assert.equal(creates(), made + 1, 'exactly one create');
+    assert.equal(calls(/"pr","list"/).length - lists, 4, 'one reading before the create, then three after it');
+    assert.deepEqual(pauses, [1000, 2000]);
+    // Slower than every reading: say what to do, and doing it reads the same pull request without a second create.
+    reset({ visibility: 'public' }, 'slow:5');
+    made = creates(); lists = calls(/"pr","list"/).length; pauses.length = 0;
+    const row = makeRow(nextId('slow')), ledger = testLedger();
+    const unconfirmed = await publish(row, { ledger }).then(() => assert.fail('a pull request that was never read is not reported as made'), e => e);
+    assert.equal(unconfirmed.publicationCode, 'draft_unconfirmed');
+    assert.match(unconfirmed.message, /Run the same command again/);
+    assert.equal(creates(), made + 1, 'one create'); assert.equal(calls(/"pr","list"/).length - lists, 6);
+    assert.deepEqual(pauses, [1000, 2000, 4000, 8000]);
+    const again = await publish(row, { ledger });
+    assert.match(again.pr_url, /\/pull\/100$/); assert.equal(creates(), made + 1, 'the same command does not create again');
+  });
+
   // W3-38: after a failed or lost create, read every state, adopt only a pull request the publisher login opened, and never create twice.
   await named('W3-38', async () => {
     // A create that fails while another account already has a pull request for this head: not adopted, no second create.
@@ -181,10 +209,11 @@ try {
     assert.equal(foreign.publicationCode, 'attribution'); assert.equal(creates(), madeAfterFail, 'no create when the branch already existed');
     // A create that fails on a fresh branch while someone else's pull request now exists for that head: not adopted, and the create is not repeated.
     reset({ visibility: 'public' }, 'foreign');
-    const raced = creates();
+    const raced = creates(); pauses.length = 0;
     const lostToOther = await publish(makeRow(nextId('pr'))).then(() => assert.fail('a pull request by another account must not be adopted'), e => e);
     assert.equal(lostToOther.publicationCode, 'attribution'); assert.equal(creates(), raced + 1, 'one create, never a second');
     assert.match(lostToOther.message, /did not open it/);
+    assert.deepEqual(pauses, [1000, 2000, 4000, 8000], 'the list can hold the other one before ours: it is read again');
     // A create reply that is lost after the pull request was made: the publisher's own pull request is adopted, and only one create was sent.
     reset({ visibility: 'public' }, 'lose');
     id = nextId('pr');

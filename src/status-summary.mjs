@@ -138,8 +138,13 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
       lines.push(`Requester plugin ${label}: can't tell whether it is up to date. If you use Dalan in ${label}, open its plugin settings, ${available?`update Dalan to ${available} if it is older`:'update Dalan if an update is offered'}, then start a new session.`);
       continue;
     }
-    const match=plugin.matches_bridge?'matches bridge':'does not match bridge';
-    lines.push(`Requester plugin ${label}: installed ${version(plugin.installed_version)??'unknown'} (${match}); ${available?`marketplace ${available}`:'available version not readable'}`);
+    const older=plugin.matches_bridge===false&&plugin.installed_older_than_bridge===true&&version(plugin.installed_version)!==null;
+    const match=plugin.matches_bridge?'matches bridge':older?'older than bridge':'does not match bridge';
+    // An update helps only when the folder it installs from offers another version; one set up by hand can stay old.
+    const advice=!older?'':!available||available!==version(plugin.installed_version)
+      ?`. Update the Dalan plugin in ${label}, then start a new session.${available?'':` If the update finds nothing newer, point ${label}'s Dalan marketplace at this version's plugin folder and update again.`}`
+      :`. An update there finds nothing newer: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session.`;
+    lines.push(`Requester plugin ${label}: installed ${version(plugin.installed_version)??'unknown'} (${match}); ${available?`marketplace ${available}`:'available version not readable'}${advice}`);
   }
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;

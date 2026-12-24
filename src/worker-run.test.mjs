@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
 import { beginPairing, openSession } from './demo-worker.mjs';
@@ -169,9 +170,11 @@ test('a change job that a worker without repository tools cannot take passes to 
 });
 
 test('on a legacy profile the runner does not ask for a setting of the worker', async t => {
-  const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot' });
+  const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot', env: { npm_command: 'exec' } });
   await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' }, 'dot');
   await run.says(/done: answer sent/);
+  // Someone who started it with npx has no command `dalan`.
+  await run.says(/Full text: DALAN_HOME=\S+ npx @tnunamak\/dalan get req_/);
   assert.doesNotMatch(run.out(), /Repository tools are off/);
 });
 
@@ -199,14 +202,18 @@ test('each agent works in the job\'s folder, however it finds its folder, and th
   const w = await world(), yours = scratchDir('wr-yours-');
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', '-C', yours, ...args], { encoding: 'utf8' });
   git('init', '-q'); fs.writeFileSync(path.join(yours, 'README.md'), '# Mine\n'); git('add', '-A'); git('commit', '-qm', 'mine');
+  // An agent installed in the folder itself: it is still found, although the command is not given that folder's programs.
+  const tools = path.join(yours, 'node_modules/.bin');
+  fs.mkdirSync(tools, { recursive: true }); fs.writeFileSync(path.join(tools, 'agent'), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
   fs.appendFileSync(path.join(yours, 'README.md'), 'not committed\n');
   const bytes = () => fs.readdirSync(yours, { recursive: true }).sort().map(name => path.join(yours, name)).filter(name => fs.statSync(name).isFile()).map(name => [name, fs.readFileSync(name, 'base64')]);
   const before = bytes();
   // Your shell, npm and a Git hook leave these behind; each names the folder the runner is started in.
   const env = { PWD: yours, OLDPWD: yours, INIT_CWD: yours, npm_config_local_prefix: yours, GIT_DIR: path.join(yours, '.git'), GIT_WORK_TREE: yours,
     // Settings of a parent `git -c`: this one would turn Dalan's own fetch of the job, and the agent's, to your repository.
-    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${yours}/.git.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/ex/repo' };
-  const run = runner(t, w, { cwd: yours, env });
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `url.${yours}/.git.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/ex/repo',
+    PATH: `${tools}${path.delimiter}${w.env.PATH ?? process.env.PATH}` };
+  const run = runner(t, { ...w, command: ['agent', ...w.command.slice(1)] }, { cwd: yours, env });
   let done = 0;
   // Claude Code and OpenCode 2 ask the system, OpenCode 1 reads PWD; tools started by npm or Git read the others.
   for (const how of ['cwd', 'PWD', 'INIT_CWD', 'npm_config_local_prefix', 'git']) {
@@ -537,6 +544,55 @@ test('the command line is read as written, and the command gets your environment
   assert.throws(() => patchPieces('diff --git a/x b/x\n123456789\n', 10), /too large/);
 });
 
+test('the command does not get the programs and libraries of the project you start in', () => {
+  const home = fs.realpathSync(scratchDir('wr-home-')), project = path.join(home, 'code/shop'), at = path.join(project, 'web');
+  fs.mkdirSync(path.join(project, '.git'), { recursive: true }); fs.mkdirSync(at);
+  const list = (...entries) => entries.join(path.delimiter), mine = (...parts) => path.join(project, ...parts), yours = (...parts) => path.join(home, ...parts);
+  const usual = [yours('.local/bin'), yours('node_modules/.bin'), yours('.venv/bin'), '/usr/bin'];
+  const env = { HOME: home, PATH: list(mine('web/node_modules/.bin'), mine('node_modules/.bin'), mine('.venv/bin'), ...usual),
+    VIRTUAL_ENV: mine('.venv'), CONDA_PREFIX: yours('conda'), PYTHONPATH: list(mine('src'), yours('lib')), NODE_PATH: mine('node_modules') };
+  assert.deepEqual(commandEnv(env, [], '/job', at), { HOME: home, PATH: list(...usual), CONDA_PREFIX: yours('conda'), PYTHONPATH: yours('lib'), PWD: '/job' });
+  // Started in your home folder, or above it, nothing of yours is a project's: all of it stays.
+  for (const from of [home, path.dirname(home), '/']) assert.deepEqual(commandEnv(env, [], null, from), env, from);
+  // An entry that is empty or relative means the folder of whoever reads it: for the command that is the job's folder.
+  const loose = { HOME: home, PATH: list('', '.', 'node_modules/.bin', '../shop/bin', '/usr/bin'), PYTHONPATH: '.', NODE_PATH: '', VIRTUAL_ENV: '.venv', CONDA_PREFIX: '../shop/conda' };
+  for (const from of [at, home, null]) assert.deepEqual(commandEnv(loose, [], null, from), { HOME: home, PATH: '/usr/bin' }, String(from));
+  // A folder that is not there yet belongs to the project also when a link leads to it.
+  fs.symlinkSync(project, yours('link'));
+  fs.symlinkSync(mine('soon'), yours('early'));
+  fs.symlinkSync('round', yours('round'));
+  assert.deepEqual(commandEnv({ HOME: home, PATH: list(yours('link/later/bin'), yours('early/bin'), yours('round/bin'), '/usr/bin'), VIRTUAL_ENV: '', CONDA_PREFIX: '' }, [], null, at),
+    { HOME: home, PATH: list(yours('round/bin'), '/usr/bin') });
+});
+
+test('the runner goes on when the folder you started it in is deleted, and finds no program without a PATH', () => {
+  const script = `import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+    const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wr-gone-'))), gone = path.join(top, 'web');
+    fs.mkdirSync(path.join(top, '.git')); fs.mkdirSync(gone); process.chdir(gone);
+    const { commandEnv, findProgram } = await import(${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'worker-run.mjs')).href)});
+    fs.writeFileSync('agent', '#!/bin/sh', { mode: 0o755 });
+    const found = [findProgram('agent', undefined), findProgram('agent', ''), findProgram('agent', '.:../web'), findProgram('./agent', undefined) !== undefined];
+    fs.rmSync(gone, { recursive: true });
+    const { PATH, VIRTUAL_ENV } = commandEnv({ HOME: os.homedir(), PATH: top + '/node_modules/.bin:/usr/bin', VIRTUAL_ENV: top + '/.venv' }, []);
+    fs.rmSync(top, { recursive: true });
+    console.log(JSON.stringify([PATH, VIRTUAL_ENV ?? null, ...found.map(x => x ?? null)]));`;
+  const done = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(JSON.parse(done.stdout), ['/usr/bin', null, null, null, null, true]);
+});
+
+test('started in a folder that was deleted, the runner says so and starts nothing', () => {
+  const gone = scratchDir('wr-gone-'), home = scratchDir('wr-home-');
+  // The process in between loses its folder, and the runner starts in what is left of it.
+  const script = `import fs from 'node:fs'; import { spawnSync } from 'node:child_process';
+    process.chdir(process.argv[1]); fs.rmdirSync(process.argv[1]);
+    const { status, stderr } = spawnSync(process.execPath, [process.argv[2], 'worker', 'run', 'w1', '--', 'true'], { encoding: 'utf8' });
+    console.log(JSON.stringify({ status, stderr }));`;
+  const { status, stderr } = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script, gone, bin], { encoding: 'utf8', env: { ...process.env, HOME: home, DALAN_HOME: home } }));
+  assert.match(stderr, /The folder you are in was deleted\. Go to another folder and run the command again\./);
+  assert.notEqual(status, 0);
+});
+
 // The sign-in window that `dalan try` holds open, and one that somebody else opened.
 async function signedOut(t, w) {
   const file = path.join(w.runnerFiles, 'sign-in.json'), kept = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
@@ -849,8 +905,8 @@ test('a terminal shows the title, that the job runs, what came out and which fil
   // A command that fails still shows its last lines.
   await w.send(t, 'crash');
   await saying(/blocked: the command of worker "w1" stopped with an error \(status 3\)[^\n]*\n(?: {2}[^\n]*\n)*? {2}It broke half way\.\n/);
-  const warned = await w.send(t, 'script', { brief: 'mode:script\nBEGIN\necho first >&2; echo DEPRECATED-FLAG >&2; echo The answer is 5.\nEND', inputs: [], execution_scope: 'read-only' });
-  await saying(/done: answer sent[^\n]*\n {2}It also wrote to stderr, last line: DEPRECATED-FLAG\n {2}Full text: /);
+  const warned = await w.send(t, 'script', { brief: 'mode:script\nBEGIN\necho first >&2; echo DEPRECATED-FLAG >&2; echo "> build · some-model" >&2; echo The answer is 5.\nEND', inputs: [], execution_scope: 'read-only' });
+  await saying(/done: answer sent[^\n]*\n {2}It also warned: DEPRECATED-FLAG\n {2}Full text: /);
   assert.doesNotMatch(JSON.stringify((await w.job(warned)).report), /DEPRECATED-FLAG/);
   stop.abort();
   assert.equal(await ended, 0, shown());

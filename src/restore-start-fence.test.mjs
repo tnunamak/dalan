@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {test} from 'node:test';
+import {after,test} from 'node:test';
 import {Store} from './store.mjs';
 const fileName='bridge.db';
+// A home of this file's own, never that of whoever runs it: a Store may create and migrate the database in a home.
+const ownHome=fs.mkdtempSync(path.join(os.tmpdir(),'restore-fence-home-'));
+process.env.HOME=ownHome;
+after(()=>fs.rmSync(ownHome,{recursive:true,force:true}));
 const makeRoot=t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'restore-fence-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -116,7 +120,8 @@ test('only explicit first provisioning opens an empty canonical slot',t=>{
   assert.equal(fs.statSync(clean).size,0);
   assert.equal(fs.statSync(clean).mode&0o7777,0o600);
   assert.equal(assertBridgeDatabaseOpen(clean),true);
-  const homeDb=path.join(os.homedir(),'.local','share','dalan','bridge.db');
+  assert.equal(os.homedir(),ownHome);
+  const homeDb=path.join(ownHome,'.local','share','dalan','bridge.db');
   assert.throws(()=>new Store(homeDb,{allowDefaultHomeMigration:true}),{code:'restore_recovery_required'});
   assert(!fs.existsSync(homeDb));
 });
