@@ -15,8 +15,9 @@ export function canonicalFinishAttachments(ids) {
 // exact result bytes and the canonical attachment set. The display summary,
 // runs and session are not part of it. null means the finish cannot replay.
 // The typed blocked reason is a hash input; the display summary is not.
+// A blocked report without a code is stored as `other`, so both compare equal.
 export function finishReplayIdentity({outcome,summary,result,attachmentSet}) {
-  const reason=outcome==='blocked'?blockedReportReason(summary):null;
+  const reason=outcome==='blocked'?blockedReportReason(summary)??'other':null;
   return typeof attachmentSet==='string'?JSON.stringify([outcome,reason,result,attachmentSet]):null;
 }
 

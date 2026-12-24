@@ -7,6 +7,7 @@ test('retirement guidance says it ends the held job rather than requeueing it', 
     const projected = Store.prototype.stopUnprovedView.call({
       stopUnprovedHold: () => ({ epoch: 1, reason }),
       isProtocolJob: () => false,
+      heldLaneFreesAlone: () => false,
     }, { state: 'active', request_id: 'fixture', claim_id: 'fixture' });
     assert.match(projected.stop_unproved.remedy, /ends the job and frees only its lane/);
     assert.match(projected.stop_unproved.remedy, /submit a new job for any further work/);
