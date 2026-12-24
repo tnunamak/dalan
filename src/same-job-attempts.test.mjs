@@ -1263,9 +1263,9 @@ test('the status says how many places cancelled jobs take, and the command that 
   const free=f.store.fenceRefusal;
   f.store.fenceRefusal=c=>c.worker==='lark'?'exposed_unproven: call_tool_write':free.call(f.store,c);
   assert.deepEqual(places('lark'),[{request_id:'job_mine',taken:'until the stop of its run is proved',freed_by:'dalan retire list'}]);
-  for(const text of texts()) assert.match(text,/^2 places are taken by cancelled jobs \(heron 1, lark 1\)\. 1 stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\.$/m);
+  for(const text of texts()) assert.match(text,/^2 places are taken by cancelled jobs \(heron 1, lark 1\)\. 1 stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\. If retirement is off for the worker, turn it on first: dalan retire policy set --pool WORKER --generation N --enabled true\.$/m);
   f.store.sweepStaleLeases();
-  for(const text of texts()) assert.match(text,/^1 place is taken by a cancelled job \(lark 1\)\. It stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\.$/m);
+  for(const text of texts()) assert.match(text,/^1 place is taken by a cancelled job \(lark 1\)\. It stays taken because nothing proves that its run stopped; to free it: dalan retire list, then dalan retire decide REVIEW_ID --generation N\. If retirement is off for the worker, turn it on first: dalan retire policy set --pool WORKER --generation N --enabled true\.$/m);
   // The command it names does free that place.
   f.store.sweepDebtReviews();
   const {reviews}=f.store.debtReviews({state:'open'});
