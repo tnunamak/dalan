@@ -64,7 +64,7 @@ dalan offer --file investigate.json --context-file notes.md --worker assistant -
 dalan follow SUBAGENT_ID FIRST_REQUEST_ID --file fix-job.json --json
 ```
 
-The predecessor must be a finished job from this bridge home. `--follows` records the link only. Put what the next job needs in its brief, or use `--after` with `--pass-result` to have Dalan add it. `dalan get` on the new job shows the link under `follows`.
+The predecessor must be a finished job from this bridge home. When the new job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB), marked as reference. Otherwise only the link is recorded, so put what the next job needs in its brief. `dalan get` on the new job shows the link under `follows`.
 
 
 

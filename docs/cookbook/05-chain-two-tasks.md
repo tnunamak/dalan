@@ -30,7 +30,7 @@ What happens when the first job ends:
 
 `dalan cancel SECOND_REQUEST_ID` cancels a held job. Rules: the second job must be a new request ID, the first job must come from this bridge home, a chain holds at most 16 jobs after the first, and `--after` cannot be combined with `--follows`, `--revises`, routing, `--tool` or `--dry-run`. `--pass-result` needs a literal `brief` in the assignment.
 
-## Only record the link: `--follows`
+## Submit the second job yourself: `--follows`
 
 When you want to submit the second job yourself after reading the first report, use `--follows` with a finished predecessor:
 
@@ -39,7 +39,7 @@ dalan get FIRST_REQUEST_ID --json
 dalan submit --worker WORKER --execution none --consumer owner-digest --follows FIRST_REQUEST_ID --file second-job.json --json
 ```
 
-`--follows` refuses a predecessor that is not finished. It records the link and copies nothing: put what the second job needs into its brief yourself. It cannot be combined with routing (`--eligible`, `--policy`) or with `--revises`.
+`--follows` refuses a predecessor that is not finished. When the second job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB). Otherwise only the link is recorded, so put what the second job needs into its brief yourself. It cannot be combined with routing (`--eligible`, `--policy`) or with `--revises`.
 
 ## Chain by hand: read the exact report first
 
@@ -81,11 +81,11 @@ Only once the result is useful, the needed input is available, and the follow-up
 dalan submit --worker WORKER --execution none --consumer owner-digest --follows "$first_id" --file second-job.json --json
 ```
 
-`--follows` requires a finished predecessor from this bridge home and cannot be combined with `--eligible`, `--policy`, or `--revises`. The link records the history; it does not copy a result, widen permissions, record acceptance, or apply changes.
+`--follows` requires a finished predecessor from this bridge home and cannot be combined with `--eligible`, `--policy`, or `--revises`. The link records the history. The first result is added to a plain-text brief when there is room; the link does not widen permissions, record acceptance, or apply changes.
 
 If the second submit's reply is lost, read its own saved ID with `dalan get SECOND_REQUEST_ID --peek --json` in the same home before considering a retry. If that ID already exists, use it. If you still cannot establish whether it was queued, stop rather than sending again under either the same or a new ID.
 
-In a local MCP client, use `dalan_result` to read the first report. In the next `dalan_submit` call, pass the first ID in the top-level `follows` field and use a fresh `assignment.request_id`. Copy only the approved details the next worker needs into `assignment.brief`.
+In a local MCP client, use `dalan_result` to read the first report. In the next `dalan_submit` call, pass the first ID in the top-level `follows` field and use a fresh `assignment.request_id`. Dalan adds the first result to a plain-text brief when there is room, so say in `assignment.brief` which part of it you approved. If the next worker must not see the first result, submit without `follows`.
 
 ## Correcting instead of continuing: `--revises`
 
