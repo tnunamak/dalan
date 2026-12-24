@@ -76,7 +76,7 @@ test('status counts results without a decision and results filed as stale apart'
   const w = world(t);
   w.add(1, 2); w.add(2, 8); w.add(3, 9); w.add(4, 0.05);
   w.store.sweepStaleDecisions(7, { now: w.now });
-  assert.deepEqual(decisionCounts(w.store.db, 7, w.now), { undecided: 1, unread: 1, oldest_finished_at: new Date(t0 - 2 * DAY).toISOString(), filed_as_stale: 2, window_days: 7 });
+  assert.deepEqual(decisionCounts(w.store.db, 7, w.now), { undecided: 1, unread: 1, fresh_unread: 1, oldest_finished_at: new Date(t0 - 2 * DAY).toISOString(), filed_as_stale: 2, window_days: 7 });
   const status = { workers: [], ...w.store.statusUnreadStatus() };
   assert.equal(status.result_decisions.filed_as_stale, 2);
   const words = /1 result without a decision, 1 of them unread \(and 2 filed as stale in 7 days\)/, at = { home: '/h', now: w.now };
@@ -132,9 +132,13 @@ test('a result of the last three hours is shown as unread before it counts as un
   assert.match(formatStatusSummary(status, at), /Unread results by reader/);
   w.add(3, 2);
   const mixed = { workers: [], ...w.store.statusUnreadStatus() };
-  mixed.unconsumed_results = { agent: { count: 3 } };
+  mixed.unconsumed_results = { agent: { count: 99 } }; // older cache may have many more results
   mixed.result_decisions = decisionCounts(w.store.db, 7, w.now);
-  for (const text of [formatStatusScreen(mixed, at), formatStatusSummary(mixed, at)]) assert.match(text, /1 result without a decision, 1 of them unread; 2 newer unread/);
+  assert.equal(mixed.result_decisions.fresh_unread,2);
+  for (const text of [formatStatusScreen(mixed, at), formatStatusSummary(mixed, at)]) {
+    assert.match(text, /1 result without a decision, 1 of them unread; 2 other unread/);
+    assert.doesNotMatch(text, /newer unread|98 other unread/);
+  }
 });
 
 test('a corrected result that nobody read is not unread: its correction counts', t => {

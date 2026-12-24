@@ -26,6 +26,8 @@ export function inboxItem(state) {
   const v=state.inbox;
   if(!v||state.error) return null;
   if(state.status==='cancelled'&&v.cancelled_by_owner===true)return null;
+  // A known correction closes a finished result even if it was never read or its notice was held.
+  if(state.status==='finished'&&typeof v.superseded_by==='string') return null;
   const item=ownerItem(state,v), held=v.held_wake;
   // Additive JSON: independent observations; null means the owner-state source did not supply that fact.
   const evidence=state.status==='finished'?{
@@ -101,7 +103,7 @@ const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&item.group!==
 export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const all=states.map(inboxItem).filter(Boolean).sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
   const items=all.filter(i=>streamIds.has(i.request_id)||!stale(i,cutoff)), hidden_older=all.length-items.length;
-  const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
+  const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&typeof s.inbox.superseded_by!=='string'&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
   const verification_pending=states.filter(s=>!s.error&&s.status==='checking'&&s.verification_evidence)

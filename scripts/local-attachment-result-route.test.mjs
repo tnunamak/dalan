@@ -20,9 +20,10 @@ const owner='fixture owner capability';
 const recipient={relationship_side:'worker',principal:'builtin:fixture',route:'bridge-workspace',adapter_binding:'dalan-workspace/1',address:'fixture'};
 
 // A published base, a caller edit sent as an attachment, and a workspace where the worker edits the line that edit introduced.
-function fixture(t) {
+function fixture(t, names=[]) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'attachment-result-route-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
   const mirror=path.join(root,'mirror');fs.mkdirSync(mirror);
+  for(const name of names) fs.writeFileSync(path.join(mirror,name),'base\n');
   git(mirror,'init','-q');git(mirror,'config','user.name','Fixture');git(mirror,'config','user.email','fixture@example.invalid');
   fs.writeFileSync(path.join(mirror,'note.txt'),'base\n');git(mirror,'add','.');git(mirror,'commit','-qm','published');
   const base=get(mirror,'rev-parse','HEAD');
@@ -34,6 +35,7 @@ function fixture(t) {
   git(work,'-c','user.name=b','-c','user.email=b@example.invalid','commit','-qam','input');
   const inputCommit=get(work,'rev-parse','HEAD');
   fs.writeFileSync(path.join(work,'note.txt'),'base\nworker rewrote attached line\n');
+  for(const name of names) fs.writeFileSync(path.join(work,name),'changed\n');
   const delta=git(work,'diff','--no-ext-diff','--no-textconv','--binary',inputCommit);
   return {root,mirror,caller,work,base,captured,delta,inputCommit};
 }
@@ -160,7 +162,8 @@ test('a bound job is refused publication even with a standing grant and --approv
 
 test('local apply writes only onto the sealed input; a changed caller line is a typed conflict that records nothing', async t=>{
   const {applyLocalAttachmentResult}=await import('../src/local-attachment-result-apply.mjs');
-  const f=fixture(t), h=harness(t,f);h.finish();
+  const names=['quoted"name.txt','tab\tname.txt'];
+  const f=fixture(t,names), h=harness(t,f);h.finish();
   h.s.transaction(()=>h.results.recordVerification(h.results.verify({work:h.work,evidence:h.evidence()})));
   const calls=[];
   const request=async(route,method,payload)=>{
@@ -182,7 +185,8 @@ test('local apply writes only onto the sealed input; a changed caller line is a 
   assert.equal(h.results.verify({work:h.work,evidence:h.evidence()}).output_tree,h.evidence().local_attachment.output_tree);
   fs.writeFileSync(note,'base\nattached line\n');
   const applied=await applyLocalAttachmentResult({id:h.work,dir:f.caller,request,now:()=>1000});
-  assert.equal(applied.decision,'applied');assert.deepEqual(applied.files,['note.txt']);
+  assert.equal(applied.decision,'applied');assert.deepEqual([...applied.files].sort(),['note.txt',...names].sort());
+  for(const name of names) assert.equal(fs.readFileSync(path.join(f.caller,name),'utf8'),'changed\n');
   assert.equal(fs.readFileSync(note,'utf8'),'base\nworker rewrote attached line\n');
   assert.equal(localAttachmentCounters(h.s.db).used,1);
 });

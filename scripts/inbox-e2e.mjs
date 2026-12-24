@@ -26,6 +26,7 @@ import { startAdapter } from './acp-client.mjs';
     row('consumed-only',{delivered_t3:false,consumed:true}),
     row('notice-and-consumed',{delivered_t3:true,consumed:true}),
     row('legacy-without-observations'),
+    row('corrected-unread',{delivered_t3:true,consumed:false,superseded_by:'correction',held_wake:{kind:'notice',reason:'fixture held',since:at}}),
     row('already-decided',{delivered_t3:true,consumed:false,decision:'expired'}),
     row('consumed-and-decided',{delivered_t3:false,consumed:true,decision:'accepted'}),
     row('older-never-notified-decision',{delivered_t3:false,consumed:false,decision:'expired'},old),
@@ -48,6 +49,7 @@ import { startAdapter } from './acp-client.mjs';
     assert.deepEqual({group:observed.group,notice_delivered:observed.notice_delivered,result_consumed:observed.result_consumed},
       {group,notice_delivered,result_consumed},id);
   }
+  assert.equal(lookup('corrected-unread'),undefined,'a correction closes a never-read result even with a held wake');
   assert.equal(projected.items.length,4);
   assert.equal(lookup('already-decided'),undefined);
   assert.equal(lookup('consumed-and-decided'),undefined);

@@ -1,6 +1,7 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
 import { decidedSql } from './consumption.mjs';
+import { correctedSql } from './open-results.mjs';
 import { progressType } from './lifecycle.mjs';
 import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
@@ -46,7 +47,8 @@ export const UNSEEN_SQL=Object.freeze({
     WHERE r.outcome='blocked' AND a.status='finished'
       AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
-      AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)`,
+      AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
+      AND NOT ${correctedSql('a.request_id')}`,
   open_questions:`SELECT count(*) n,min(q.asked_at) oldest FROM job_questions q JOIN assignments a USING(request_id)
     WHERE q.answer IS NULL AND a.status NOT IN ('finished','cancelled')`,
   // Held jobs only: the current owner inbox's unsettled result-check jobs, plus held follow-ups, each job once.
