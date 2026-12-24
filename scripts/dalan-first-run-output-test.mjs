@@ -367,6 +367,42 @@ test('a submit to a worker that is listening does not ask you to send it the job
   } finally { await bridge.close(); }
 });
 
+test('submit --wait on a terminal prints the answer, or what stands in its way, and never the JSON', async () => {
+  const home = fresh('submit-wait-terminal');
+  const seen = {};
+  const bridge = await standIn(home, sent => [200, { request_id: sent.request_id, status: 'queued', duplicate: false, execution: 'none' }], {
+    status: () => ({ ...sampleStatus, by_worker: { local: { wake_mode: { evidenced_mode: 'unknown', runner: 'stopped' }, subscriptions_active: 0, last_call_at: new Date().toISOString() } } }),
+    get: () => ({ status: 'queued', target_worker: 'local', ...seen.job }),
+    wait: () => ({ status: seen.status }),
+  });
+  const send = terminal => run(['submit', '--brief', 'Report hi.', '--wait', '--timeout', '1'], fresh('submit-real'), { DALAN_HOME: home, ...onPath,
+    ...(terminal ? { NODE_OPTIONS: '--import=data:text/javascript,process.stdout.isTTY=true' } : {}) });
+  const stopped = /^The runner of local \(dalan worker run\) is not running, so nobody takes this job now\./m;
+  try {
+    Object.assign(seen, { status: 'finished', job: { status: 'finished', report: { outcome: 'completed', summary: 'said hi', result: 'hi from the worker' } } });
+    const answered = await send(true);
+    assert.equal(answered.code, 0, answered.stderr);
+    assert.match(answered.stdout, /^Job req_\S+: finished$/m);
+    assert.match(answered.stdout, /^ {2}\| hi from the worker$/m);
+    assert.doesNotMatch(answered.stdout, /^\{/m);
+    assert.equal(JSON.parse((await send(false)).stdout).status, 'finished', 'a program still gets the JSON');
+
+    Object.assign(seen, { status: 'blocker', job: { dalan_notice: "local's command ended at once with an error." } });
+    const failed = await send(true);
+    assert.match(failed.stdout, /^local's command ended at once with an error\.$/m);
+    assert.doesNotMatch(failed.stdout + failed.stderr, /^\{|read the result with/m);
+
+    Object.assign(seen, { status: 'timeout', job: {} });
+    const open = await send(true);
+    assert.equal(open.code, 124);
+    assert.match(open.stdout, /^Job req_\S+: still open after 1 s\. Wait longer with: dalan wait req_\S+ --timeout 3600$/m);
+    assert.match(open.stdout, stopped);
+    const piped = await send(false);
+    assert.equal(JSON.parse(piped.stdout).status, 'timeout');
+    assert.match(piped.stderr, /^Next: see where the job stands with: dalan get req_/m, 'there is no result to read');
+  } finally { await bridge.close(); }
+});
+
 test('a wait that ends while no worker calls says how to start the worker, with a command that works for a trial under npx', async () => {
   const home = fresh('wait-nobody'), id = 'req_first_run_nobody_01';
   const ago = seconds => new Date(Date.now() - seconds * 1000).toISOString();

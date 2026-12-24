@@ -178,7 +178,7 @@ export function formatGetEndNote(job, { id, cli }) {
 export function formatWaitLine(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
-  if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600`;
+  if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600${result.how_it_starts ? `\n${result.how_it_starts}` : ''}`;
   // Who had the job before, in a line of its own.
   const moved = result?.moved_notice ? `\n${result.moved_notice}` : '';
   if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}${moved}`;

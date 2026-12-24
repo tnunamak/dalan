@@ -1443,7 +1443,11 @@ async function main() {
       if(parsedArgs.has('--wait')&&!json&&result?.how_it_starts&&!pickup?.stopped) process.stderr.write(`dalan: ${result.how_it_starts}\n`);
       if(parsedArgs.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
-      if(result?.status==='finished') { try { const headers={'x-owner-capability':receipt(id).token}; result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),headers); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
+      // On a terminal the same read gives the person the answer itself; a timeout has none.
+      const shown=!json&&!activeW2&&process.stdout.isTTY; let job=null;
+      if(result?.status==='finished'||shown&&result?.status!=='timeout') { try { const headers={'x-owner-capability':receipt(id).token}; job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers); if(result.status==='finished') job.verification_evidence=result.verification_evidence=await jobVerification(job,headers); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status);
+      if(shown) { result=job?formatGetSummary(job,{id,cli}):formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; break; }
+      if(!json) waitTimeoutNote(id,result); }
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
@@ -1453,7 +1457,7 @@ async function main() {
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
-      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\n${handOff}\n`:pickup&&!earlyId?`${handOff}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`${pickup?'wait for the result with:':'send your worker the job, then run:'} ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
+      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\n${handOff}\n`:pickup&&!earlyId?`${handOff}\n`:''}Next: ${recovery.wake==='wait_returned'?`${result?.status==='finished'?'read the result':'see where the job stands'} with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`${pickup?'wait for the result with:':'send your worker the job, then run:'} ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
       // A retry, or a worker seen polling or subscribed, gets no line.
       if(!json&&!activeW2&&result?.how_it_starts&&!waitOutput&&!pickup?.stopped) endNote=`${result.how_it_starts}\n${endNote}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
