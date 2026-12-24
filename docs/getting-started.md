@@ -105,7 +105,15 @@ The install writes the private connector URL to a file and prints the file's pat
 cat ~/.local/share/dalan-service/resource-url
 ```
 
-Compare the code your agent's browser page shows with the code here:
+**The shortest way for an agent on this computer** needs none of the rest of this step: let Dalan start the agent for each job. Leave this running in a terminal, and type the six characters it asks for once:
+
+```sh
+dalan worker run assistant -- opencode run --standalone --auto
+```
+
+For Claude Code the command after `--` is `claude -p --permission-mode acceptEdits`. The command runs with your own rights; read [Let Dalan start your agent for each job](worker-run.md) first.
+
+Otherwise, compare the code your agent's browser page shows with the code here:
 
 ```sh
 dalan connect pending
@@ -151,7 +159,7 @@ dalan submit --worker assistant --execution none --consumer owner-digest --wait 
 
 `--execution none` lets the job run no commands on your computer. `--consumer owner-digest` says you read the result yourself; inside a Claude Code or Codex session leave it out and that session is the consumer, because every job names who takes its result in and a job with no consumer is refused (until 0.9.84, a job in the older format is still sent, with a warning). `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
 
-Paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
+If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
 ### 5. Get the result
 
