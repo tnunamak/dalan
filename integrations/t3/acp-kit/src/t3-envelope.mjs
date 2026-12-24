@@ -11,6 +11,17 @@ export const CONTINUE_PROMPT = 'Continue where you left off.'; // T3's restart c
 // Keep the user request separate from generated runtime instructions to preserve the task context budget.
 const INSTRUCTIONS = /^<t3_code_instructions>\n## T3 Code interaction mode: [^\n]*\n[\s\S]*?\n<\/t3_code_instructions>\n+/;
 const TRAILING_T3_BLOCKS = /^(?:\s*<(runtime_info|pull_request_linking)>[\s\S]*?<\/\1>)*\s*$/;
+// T3's Agent feedback setting adds one of these lines (on-request, auto) directly after its last trailing block, on a line of
+// its own and without a tag. Only that exact text in that place is T3's: a copy anywhere else is the user's.
+const FEEDBACK_LINES = [
+  'Use `t3_feedback` only when the user asks you to send T3 feedback.',
+  "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools.",
+].flatMap(line => ['</runtime_info>\n', '</pull_request_linking>\n'].map(before => ({ line, end: before + line })));
+function withoutFeedbackLine(text) {
+  const trimmed = text.trimEnd(), found = FEEDBACK_LINES.find(({ end }) => trimmed.endsWith(end));
+  return found ? trimmed.slice(0, -found.line.length - 1) : text;
+}
+const isTrailingT3 = text => TRAILING_T3_BLOCKS.test(withoutFeedbackLine(text));
 const CLOSE = '</user_request>';
 export function unwrapUserRequest(prompt) {
   const head = INSTRUCTIONS.exec(prompt);
@@ -20,15 +31,15 @@ export function unwrapUserRequest(prompt) {
   if (!rest.startsWith(open)) return stripTrailingT3Blocks(rest);
   const body = rest.slice(open.length);
   // The opening newline also separates the tags when the request is empty.
-  if (body.startsWith(CLOSE) && TRAILING_T3_BLOCKS.test(body.slice(CLOSE.length))) return '';
+  if (body.startsWith(CLOSE) && isTrailingT3(body.slice(CLOSE.length))) return '';
   for (let at = body.lastIndexOf(CLOSE); at > 0; at = body.lastIndexOf(CLOSE, at - 1)) {
-    if (body[at - 1] === '\n' && TRAILING_T3_BLOCKS.test(body.slice(at + CLOSE.length))) return body.slice(0, at - 1);
+    if (body[at - 1] === '\n' && isTrailingT3(body.slice(at + CLOSE.length))) return body.slice(0, at - 1);
   }
   return stripTrailingT3Blocks(body); // the closing tag is missing
 }
 function stripTrailingT3Blocks(text) {
   for (let at = text.search(/<(?:runtime_info|pull_request_linking)>/); at >= 0;) {
-    if (TRAILING_T3_BLOCKS.test(text.slice(at))) return text.slice(0, at).replace(/\s+$/, '');
+    if (isTrailingT3(text.slice(at))) return text.slice(0, at).replace(/\s+$/, '');
     const next = text.slice(at + 1).search(/<(?:runtime_info|pull_request_linking)>/);
     at = next < 0 ? -1 : at + 1 + next;
   }
@@ -42,7 +53,8 @@ const PR_LINKING = /^<pull_request_linking>\nWhen the t3-code MCP server exposes
 const CURRENT_RUNTIME_INFO = /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\r\n]+ harness(?:(?:, as | with )[^<>\r\n]+)?\. No need to mention this otherwise\. You can embed images, video, and audio(?: in your response)? using Markdown image syntax with absolute file paths\. (?:Link any other file you produce using its absolute path|Link every other file you cite or produce by its absolute path, as in \[http\.ts:42\]\(\/abs\/path\/http\.ts:42\),) so the user can open it in T3 Code's files viewer\.<\/runtime_info>$/;
 // The newer footer uses literal placeholders in its example and adds a second line.
 const CURRENT_PR_LINKING = /^<pull_request_linking>\n?Link each PR you create, take over, or push to:(?:[^<>\r\n]|<full URL>|<SHA>|<state>)* Before handback, call unwatch_pull_request on any PR you watch\.(?: When pull_request_\* tools are listed,[^<>\r\n]* pull_request_create links for you\.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read\.)?\n?<\/pull_request_linking>$/;
-export function isT3RuntimeBlock(text) {
+export function isT3RuntimeBlock(block) {
+  const text = withoutFeedbackLine(block);
   const split = text.indexOf('\n\n');
   const finalInfo = split < 0 ? text : text.slice(0, split);
   const info = RUNTIME_INFO.exec(finalInfo);

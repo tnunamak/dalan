@@ -133,6 +133,41 @@ test('t3 envelope: current generated suffix is removed only at final block bound
   assert.equal(promptText([b(request), b(cited), b(altered)]), request + '\n' + cited + '\n' + altered);
 });
 
+// Copied from T3 0.1.18-nightly.20261223.6701 (buildRuntimeInstructions). 0.1.16 has the same texts, but its setting was off by default.
+const info0118 = "<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as example-worker. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>";
+const linking0118 = "<pull_request_linking>\nLink each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background. Call watch_pull_request when asked to monitor or babysit, or when work you were asked to do, such as a merge, still waits on checks or reviews, even after an earlier unwatch. Finish any needed branch update and push first, then watch and end your turn. Otherwise act now or hand back. Delegated children never watch, even if the brief says babysit. After PR work, a child's last line is: PR <full URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. When pull_request_* tools are listed, use them, ci_logs and ci_rerun for PRs and checks, not forge CLIs, unless the user asks. pull_request_create links for you.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.\n</pull_request_linking>";
+const feedback0118 = {
+  'on-request': 'Use `t3_feedback` only when the user asks you to send T3 feedback.',
+  auto: "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools.",
+};
+
+test('t3 envelope: the Agent feedback line that T3 0.1.18 adds is removed with its runtime block', () => {
+  const linked = `${info0118}\n\n${linking0118}`;
+  assert.equal(promptText([b(envelope('the task')), b(linked)]), 'the task', 'setting off, and the 0.1.16 default');
+  for (const [mode, line] of Object.entries(feedback0118)) for (const blocks of [linked, info0118]) {
+    const tail = `${blocks}\n${line}`;
+    assert.equal(promptText([b(envelope('the task')), b(tail)]), 'the task', `${mode}: first message`);
+    assert.equal(promptText([b(`${envelope('the task')}\n${tail}`)]), 'the task', `${mode}: one block`);
+    assert.equal(promptText([b('and now this'), b(tail)]), 'and now this', `${mode}: follow-up with the block`);
+  }
+  assert.equal(promptText([b('and now this')]), 'and now this', 'follow-up without the block');
+});
+
+test('t3 envelope: a feedback line that the user wrote, or an unknown line, never loses the user\'s words', () => {
+  const linked = `${info0118}\n\n${linking0118}`;
+  for (const line of Object.values(feedback0118)) {
+    const tail = `${linked}\n${line}`, quoted = `Why does T3 say this?\n${line}`;
+    assert.equal(promptText([b(quoted)]), quoted, 'bare');
+    assert.equal(promptText([b(line), b(tail)]), line, 'the line alone is the request');
+    assert.equal(promptText([b(envelope(quoted)), b(tail)]), quoted, 'wrapped');
+    assert.equal(promptText([b('keep'), b(line)]), `keep\n${line}`, 'a block of its own is not where T3 writes it');
+    assert.equal(promptText([b('keep'), b(`${tail} And more.`)]), `keep\n${tail} And more.`, 'changed line');
+    const pasted = `Explain this:\n${tail}\nand fix it`;
+    assert.equal(promptText([b(envelope(pasted)), b(tail)]), pasted, 'a pasted copy of the whole block');
+  }
+  assert.ok(promptText([b(envelope('the task')), b(`${linked}\nA future line.`)]).startsWith('the task\n'), 'unknown line');
+});
+
 test('t3 envelope: user-written tags and unknown trailing text are kept', () => {
   const quoted = 'Explain this:\n<user_request>\nq\n</user_request>\nand <runtime_info>x</runtime_info> too';
   assert.equal(unwrapUserRequest(envelope(quoted)), quoted);

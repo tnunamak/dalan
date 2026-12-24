@@ -20,7 +20,7 @@ import { readOrCreateSecret, ownerToken, acquireLock, promptText, parseIdentity,
 | | `assertPrivate(file)`, `removePrivate(file)` | Mode check; delete. |
 | `lock` | `acquireLock(file, opts)` | Portable single-owner lock. Resolves `{ token, release }`, rejects `LockBusyError` (`code: 'session_busy'`). |
 | | `ownerAlive(record)` | Staleness rule (pid alive and same start time). |
-| `t3-envelope` | `promptText(blocks)` | User text from prompt blocks. Drops T3's runtime block and unwraps the instruction envelope, including `<runtime_info>` and `<pull_request_linking>` blocks that follow `</user_request>` in the same text. |
+| `t3-envelope` | `promptText(blocks)` | User text from prompt blocks. Drops T3's runtime block and unwraps the instruction envelope, including `<runtime_info>` and `<pull_request_linking>` blocks that follow `</user_request>` in the same text, and T3's Agent feedback line after them. |
 | | `unwrapUserRequest`, `isT3RuntimeBlock`, `stripRolePreamble` | The pieces of the above. |
 | | `parseIdentity(text, { prefix, idPattern })` | First-line token `[<prefix>:<id>]` (for example, `dot-decision`). Returns `{ id, text, brief }`. |
 | | `CONTINUE_PROMPT` | T3's restart continuation prompt. |
