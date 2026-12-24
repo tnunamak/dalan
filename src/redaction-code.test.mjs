@@ -13,7 +13,7 @@ test('source code that names a credential without holding one is readable', () =
     '+  const token = (issued: typeof candidate, name: string) =>',
     '+  const refreshToken = text(candidate.body.refresh_token);',
     'let session = await readAccountSession(request);',
-    'const token = auth.bearerToken;',
+    'const token = auth.bearerToken;', 'const token = current as string;', 'const token = (async () => read())();', 'const session = (current ?? next);',
     'export function verifyToken(token: string, purpose: Purpose) {',
     '  readonly ownerToken: string;',
     '  secrets: readonly string[],',
@@ -36,8 +36,11 @@ test('a secret in the same places is still hidden', () => {
     `Authorization: Bearer ${secret}`, 'Authorization: `Bearer ' + secret + '`', `Authorization: Basic ${secret}`,
     'Authorization: Bearer ${prefix}' + secret, `Authorization: Bearer \${API_TOKEN:-${secret}}`, `Authorization: Basic \${user:=${secret}}`,
     `const api_key = ${secret}`, `let password = ${secret.replaceAll('-', '')};`, `password: string|${secret}`,
+    'const password = correcthorsebatterystaple;', 'const token = (correcthorsebatterystaple)', 'const token = [correcthorsebatterystaple]',
+    'let passphrase = correct horse battery staple', 'const password = (correct horse battery staple)',
+    'token: decode(a1b2.c3d4.e5f6.g7h8)', 'const token = decode(a1b2:c3d4:e5f6)', 'const token = (ab12~cd34~ef56~gh78)',
     `api_key: decode(${secret})`, `const token = decode(${secret});`, `const token = (${secret})`,
-  ]) assert.ok(!maskText(line).includes(secret), line);
+  ]) assert.ok(maskText(line).includes('[redacted secret]') && !maskText(line).includes(secret), line);
 });
 
 test('the form of a settings file is never taken for code', () => {
@@ -60,7 +63,10 @@ test('a name in one field and its value in the next is still hidden', () => {
     { label: 'password', value: 'correct horse battery staple' }, { first: 'password=', second: secret },
     { a: 'pass', b: 'word=', c: secret }, { label: 'api token', value: `${secret} (production)` },
     { msg: 'the auth token', detail: `${secret} rotated weekly by hand` }, { kind: 'api_key', value: secret },
-    { label: 'Database password', value: 'correct horse battery staple' }, ['api_token', '', secret],
+    { label: 'Database password', value: 'correct horse battery staple' }, { label: 'Database password', value: 'correct horse battery staple.' },
+    { label: 'Database password', value: 'correct horse battery staple, rotated' }, { label: 'Vault passphrase', value: 'one two correct horse five six seven eight nine' },
+    { label: 'Database password', note: 'See the runbook for rotation.', value: 'correct horse battery staple' }, ['Database password', 'See runbook.', 'correct horse battery staple'],
+    { title: 'We rotated the api token', note: 'See the runbook for the rest.', value: secret }, ['api_token', '', secret],
     { title: 'Reset the staging admin password', body: 'correct horse battery staple' }, { field: 'password', required: 'true', example: secret },
     ['the staging database password', 'correct horse battery staple extra'], { status: 'Bearer', detail: secret + secret },
   ]) {
