@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 
 const { O_RDONLY,O_NOFOLLOW,O_DIRECTORY,O_NONBLOCK }=fs.constants;
 const flags=O_NOFOLLOW|O_NONBLOCK;
@@ -109,17 +110,17 @@ export function sameFileAt(fd,parent,name) {
 }
 export function readSealedArtifact(directory,row,cap) {
   if(!/^art_[A-Za-z0-9_-]{8,128}$/.test(row.id)||row.path!==path.join(directory,row.id)||
-    !Number.isSafeInteger(row.size)||row.size<0||row.size>cap)refuse('artifact integrity failure');
+    !Number.isSafeInteger(row.size)||row.size<0||row.size>cap)refuse('artifact integrity failure',ARTIFACT_INTEGRITY_FAILURE);
   const root=openAnchoredDirectory(directory);
   try {
     const fd=openAnchoredChild(root,row.id);
     try {
       const before=fs.fstatSync(fd,{bigint:true});
-      if(!before.isFile()||before.size!==BigInt(row.size)||!sameFileAt(fd,root,row.id))refuse('artifact integrity failure');
+      if(!before.isFile()||before.size!==BigInt(row.size)||!sameFileAt(fd,root,row.id))refuse('artifact integrity failure',ARTIFACT_INTEGRITY_FAILURE);
       const bytes=readExactAt(fd,row.size);
       const after=fs.fstatSync(fd,{bigint:true});
       if(after.size!==before.size||after.ctimeNs!==before.ctimeNs||after.mtimeNs!==before.mtimeNs||
-        !sameFileAt(fd,root,row.id)||createHash('sha256').update(bytes).digest('hex')!==row.sha256)refuse('artifact integrity failure');
+        !sameFileAt(fd,root,row.id)||createHash('sha256').update(bytes).digest('hex')!==row.sha256)refuse('artifact integrity failure',ARTIFACT_INTEGRITY_FAILURE);
       return bytes;
     } finally {fs.closeSync(fd);}
   } finally {fs.closeSync(root);}

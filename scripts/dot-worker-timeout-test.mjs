@@ -141,6 +141,19 @@ test('download with an empty or non-JSON 502 rejects without output',async()=>{
   }
 });
 
+test('download says by code that the file is not the sealed one, and passes no other code on',async()=>{
+  for(const [code,local_code] of [['artifact_integrity_failure','artifact_integrity_failure'],['bridge_quiescing','bridge_quiescing'],['some_other_code',undefined]]){
+    const fake=fakeSocket(),pending=fake.download('art_fixture_123','unused',{});
+    fake.reply({code,error:'synthetic refusal'},{status:400});
+    const error=await pending.then(()=>assert.fail('no file'),e=>e);
+    assert.equal(error.message,'synthetic refusal');assert.equal(error.local_code,local_code);
+  }
+  const fake=fakeSocket(),pending=fake.download('art_fixture_123','unused',{});
+  fake.reply(Buffer.from('other bytes'),{raw:true,headers:{'x-artifact-sha256':'0'.repeat(64)}});
+  await assert.rejects(pending,{message:'artifact digest mismatch',local_code:'artifact_integrity_failure'});
+  assert.equal(fake.writes(),0);
+});
+
 test('explicit positive admin timeout is preserved',async()=>{
   const fake=fakeSocket();
   const pending=fake.request('/status','GET',null,{},15);
@@ -197,7 +210,7 @@ test('download response error or abort rejects once without output, 200 and non-
     const failure=Object.assign(new Error('synthetic stream failure'),{code:'ECONNRESET'});
     const res=fake.start(Buffer.from('partial'),{status,raw:true});
     assert.doesNotThrow(()=>res.emit(event,event==='error'?failure:undefined));
-    await assert.rejects(settleWithin(pending),event==='error'?{code:'ECONNRESET'}:/aborted/);
+    await assert.rejects(settleWithin(pending),event==='error'?{code:'ECONNRESET',kind:'transport'}:{message:/aborted/,kind:'transport'});
     assert.doesNotThrow(()=>res.emit('end'));
     await Promise.resolve();
     assert.equal(settled(),1);
@@ -214,7 +227,7 @@ test('stalled download stream times out once without output, 200 and non-200',as
     const res=fake.start(Buffer.from('partial'),{status,raw:true});
     assert.equal(fake.timer()?.ms,30000);
     fake.timer().expire();
-    await assert.rejects(settleWithin(pending),{code:'ETIMEDOUT'});
+    await assert.rejects(settleWithin(pending),{code:'ETIMEDOUT',kind:'transport'});
     assert.doesNotThrow(()=>res.emit('end'));
     await Promise.resolve();
     assert.equal(settled(),1);

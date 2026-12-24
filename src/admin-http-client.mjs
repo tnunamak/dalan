@@ -1,5 +1,5 @@
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
-import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
+import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
 import { ownerAccessConcealed, ownerActionProblem } from './owner-http-problems.mjs';
@@ -145,7 +145,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&res.statusCode===409&&certainty==='declined'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
             ((value.code==='unknown_request'&&res.statusCode===404)||(value.code==='owner_unattributable'&&res.statusCode===400)||
               url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code)||
-              url.pathname==='/artifact'&&[ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(value.code)||
+              url.pathname==='/artifact'&&[ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE].includes(value.code)||
               url.pathname==='/cancel-if-queued'&&res.statusCode===409&&value.code==='withdrawal_key_conflict')?{code:value.code}:{},
             responseType==='w2-report'&&url.pathname==='/artifact'&&res.statusCode===501&&value.code==='w2_archive_platform_unsupported'
               ?{code:value.code,retryable:false}:{},

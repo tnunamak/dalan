@@ -1,6 +1,6 @@
 import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import { MAX_STATED_MINUTES } from './stated-minutes.mjs';
-import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
+import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import {assignmentAttemptsSchema,validateAssignmentAttempts,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
@@ -113,6 +113,16 @@ const flatJobProperties = { ...jobProperties, ...Object.fromEntries(flatAssignme
 // Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
 const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
+// Why a file was not returned. An unknown job, another's job and a file that the job does not list all give ARTIFACT_UNAVAILABLE,
+// so the answer says nothing about a job that is not the caller's. The other two need a job that the bridge has just returned
+// to this caller, with this file in its list.
+const ARTIFACT_UNAVAILABLE = {code:'work_artifact_unavailable',error:'This artifact is not available to this session, or Dalan could not check it.'};
+const ARTIFACT_SLOW = {code:'work_artifact_slow',error:'Dalan did not answer in time, so this artifact was not read. Nothing was found wrong with it.',
+  next_step:'Make the same call again. Reading an artifact changes nothing.'};
+const ARTIFACT_CHANGED = {code:'work_artifact_changed',error:'This artifact is no longer what was sealed for the job. No bytes were returned; do not use a copy of it.',
+  next_step:'Ask for the job again with a new request ID.'};
+const artifactReadFailure = (failure, fallback) => failure?.code===ARTIFACT_INTEGRITY_FAILURE ? ARTIFACT_CHANGED
+  : failure?.kind==='transport'||failure?.code==='bridge_quiescing' ? ARTIFACT_SLOW : fallback;
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
     description: 'The tool for one ordinary job: queue a bounded job for a Dalan worker (same checks as `dalan submit`). For a repository, repo and brief are enough for a reading job (a report, no patch); when the worker must change files, also set execution_scope to implementation. For code that is in no GitHub repository, leave both out: put the error, the code and the tests in brief, ask for the whole fixed file back, and put it in yourself. Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
@@ -806,12 +816,13 @@ const handlers = {
   // the CLI. `get` lists the artifact and indexes it for `artifact`; the bytes must match the listed size and sha256.
   async dalan_artifact(args) {
     const {request_id:work,artifact_id:id}=args;
-    const unavailable=()=>asResult({isError:true,value:{code:'work_artifact_unavailable',
-      error:'This sealed artifact could not be verified for the requested work.',
-      next_step:'dalan_result names the files of this job. To put a returned change into a checkout, run '+applyCommand(work)+' there.'}});
+    const refused=value=>asResult({isError:true,value});
+    const folded={...ARTIFACT_UNAVAILABLE,next_step:'Read the job with dalan_result: it names the files of the job, or says why the job cannot be read. '+
+      'To put a returned change into a checkout, run '+applyCommand('REQUEST_ID')+' there.'};
+    const unavailable=()=>refused(folded);
     const job=await readJob(work,{peek:true});
-    if(job.value===undefined) return asResult(job);
-    if(job.value?.request_id!==work) return unavailable();
+    // A failed read can carry the asked ID too, and proves nothing about whose job it is.
+    if(job.isError||job.value?.request_id!==work) return unavailable();
     // The returned change is named in the report and not in the list of files.
     const patch=job.value.report?.workspace_evidence?.patch_artifact;
     // What an earlier worker changed before the job moved is listed apart from the job's files.
@@ -829,9 +840,9 @@ const handlers = {
     try {
       const file=path.join(dir,'artifact');
       const run=await runCli(['artifact',id,'--output',file]);
-      if(run.code!==0) return unavailable();
+      if(run.code!==0) return refused(artifactReadFailure(run.termination==='deadline'?{kind:'transport'}:lastJsonLine(run.stderr??''),folded));
       const bytes=fs.readFileSync(file);
-      if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return unavailable();
+      if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return refused(ARTIFACT_CHANGED);
       return {structuredContent:{request_id:work,artifact_id:id,sha256,size},content:[{type:'resource',resource:{
         uri:'dalan://work/'+encodeURIComponent(work)+'/artifact/'+encodeURIComponent(id),mimeType:'application/octet-stream',
         blob:bytes.toString('base64')}}]};
@@ -1043,7 +1054,9 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
   // One bounded, verified read of a sealed artifact listed on the job, for the continuing-work subagent handle.
   async function readArtifact(work,id,token,handle,holder) {
     const suffix='?id='+esc(work);
-    const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
+    const folded={...ARTIFACT_UNAVAILABLE,error:ARTIFACT_UNAVAILABLE.error+' Read the work with dalan_work_recover: it names the files of the work, or says why the work cannot be read.'};
+    const refusal=({code,error,...detail})=>unavailable(code,error,detail);
+    const reject = () => refusal(folded);
     let view;
     try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
     catch { throw reject(); }
@@ -1066,10 +1079,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     const wrongIdentity=()=>unavailable(NATIVE_HTTP_IDENTITY_MISMATCH,artifactProjectionRefusal(NATIVE_HTTP_IDENTITY_MISMATCH).message);
     try {body=await call('/artifact?id='+esc(id)+'&work='+esc(work),{method:'GET',token:holder.token,
       responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
-    catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():reject();}
+    catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():refusal(artifactReadFailure(error,folded));}
     if(!matchesArtifactProjection(body,work,id))throw wrongIdentity();
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
-      createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
+      createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw refusal(ARTIFACT_CHANGED);
     const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',

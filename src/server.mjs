@@ -107,7 +107,7 @@ import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {buildReceiptIndex} from './receipt-index.mjs';
-import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
+import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detachedQuestionRouteChange } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
@@ -4377,12 +4377,14 @@ const adminServer=http.createServer(async(req,res)=>{
       const ownerRow=store.get(row.request_id);
       if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       if(!workspaceHost.available)throw confinedWorkspaceUnavailable();
-      const artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
+      let artifact;
       try {
+        artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
         if(!isExactOwnerArtifact(artifact.row,ownerRow.report,artifact.bytes))
           guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
       } catch(error) {
         if(error.code==='artifact_secret_content') return json(res,422,{code:error.code,error:error.message});
+        if(error.code===ARTIFACT_INTEGRITY_FAILURE) return json(res,400,{code:error.code,error:error.message});
         throw error;
       }
       res.writeHead(200,{'content-type':'application/octet-stream','content-length':artifact.bytes.length,'x-artifact-sha256':artifact.row.sha256,

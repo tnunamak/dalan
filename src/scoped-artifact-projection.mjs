@@ -2,6 +2,8 @@
 // v1 recipient, credential forwarding, or onward grant on this projection.
 export const ONWARD_PROJECTION_UNQUALIFIED='onward_projection_unqualified';
 export const NATIVE_HTTP_IDENTITY_MISMATCH='native_http_identity_mismatch';
+// The bytes are not the ones that were sealed. Sent only to a caller that has proved the job is its own.
+export const ARTIFACT_INTEGRITY_FAILURE='artifact_integrity_failure';
 const outwardKeys=new Set(['onward','recipient','receiver','audience','destination','credential',
   'onward_recipient','onward_credential','recipient_id','recipient_credential','receiver_id',
   'destination_id','export_to','reexport','re_export',
