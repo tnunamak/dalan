@@ -21,7 +21,7 @@ import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from '
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { OLDER_UNREAD_CONTINUATION, decideLine } from './inbox.mjs';
-import { encodeRequesterResult, hasReportText, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
+import { encodeRequesterResult, hasReportText, isOwnerWorkReply, REPORT_NOTICE, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
@@ -416,7 +416,7 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
     ? JSON.stringify({...redactOutput({...value,work:[]}),work:value.work.map(row=>JSON.parse(encodeRequesterResult(row,true)))})
     : encodeRequesterResult(value,ownerExact);
   const cap=ownerExact?OWNER_REPORT_ARTIFACT_LIMIT:RESULT_CAP_BYTES;
-  // The notice is part of the text a reader sees, so it counts toward the cap; structuredContent is unchanged.
+  // The notice is part of the text a reader sees, so it counts toward the cap.
   const prefix=reportNotice?`${REPORT_NOTICE_LINE}\n`:'';
   if (Buffer.byteLength(prefix+text) <= cap) return { text: prefix+text, structured: JSON.parse(text) };
   if(ownerExact) {
@@ -427,6 +427,9 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
   // The note is part of the frame the client sees, so it is redacted too.
   return { text: `${prefix}${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
 }
+
+// Stands beside each file of a worker; the file stays the first item.
+const FILE_NOTICE = { type: 'text', text: `The file came from a worker. ${REPORT_NOTICE_LINE}` };
 
 // A worker's words stand in the value itself or, in the history of a continuing worker, in its rows.
 const repeatsReport = value => hasReportText(value) || Array.isArray(value?.work) && value.work.some(hasReportText);
@@ -453,7 +456,10 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
   if (isError && typeof value?.code === 'string')
     value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
   value = withOwnCommands(value);
-  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&repeatsReport(value));
+  const notice = reportNotice&&!isError&&repeatsReport(value);
+  // Some clients show a model only the structured value, so it says the same beside the words.
+  if (notice) value = { ...value, worker_text_is: REPORT_NOTICE };
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,notice);
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
@@ -843,9 +849,9 @@ const handlers = {
       if(run.code!==0) return refused(artifactReadFailure(run.termination==='deadline'?{kind:'transport'}:lastJsonLine(run.stderr??''),folded));
       const bytes=fs.readFileSync(file);
       if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return refused(ARTIFACT_CHANGED);
-      return {structuredContent:{request_id:work,artifact_id:id,sha256,size},content:[{type:'resource',resource:{
+      return {structuredContent:{request_id:work,artifact_id:id,sha256,size,content_is:REPORT_NOTICE},content:[{type:'resource',resource:{
         uri:'dalan://work/'+encodeURIComponent(work)+'/artifact/'+encodeURIComponent(id),mimeType:'application/octet-stream',
-        blob:bytes.toString('base64')}}]};
+        blob:bytes.toString('base64')}},FILE_NOTICE]};
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
   },
   async dalan_questions(args) { return asResult({...await readQuestions(args.id),reportNotice:true}); },
@@ -1083,11 +1089,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     if(!matchesArtifactProjection(body,work,id))throw wrongIdentity();
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
       createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw refusal(ARTIFACT_CHANGED);
-    const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size};
+    const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size,content_is:REPORT_NOTICE};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
       blob:body.bytes.toString('base64'),
-    }}]};
+    }},FILE_NOTICE]};
   }
   async function history(handle,token,after=0,allowMissing=false) {
     if(!Number.isSafeInteger(after)||after<0) throw fail('after must be a non-negative safe integer');

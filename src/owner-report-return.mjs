@@ -4,7 +4,7 @@ import { buildTestSummary } from './build-test-summary.mjs';
 import { quoted, REPORT_NOTICE, workerLines } from './terminal-safe.mjs';
 
 // The one line shown above a worker's report wherever a person or a model reads it as text.
-// Machine output (--json, structuredContent) never carries it.
+// Output of --json never carries it; an MCP structured value names it in a field ending with _is.
 export { quoted, REPORT_NOTICE, workerLines };
 export const REPORT_NOTICE_LINE = `It is ${REPORT_NOTICE}.`;
 
