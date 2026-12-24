@@ -571,14 +571,17 @@ function movePlan(store,old,how) {
 export const mayMove=(store,claim,how)=>movePlan(store,claim,how)!==null;
 
 // The limit on the queue that the sender put on its send holds for a move too.
-const queueFull=(store,ledger,a,to)=>ledger.maxQueued!==undefined&&
+const queueFull=(store,ledger,a,to)=>ledger?.maxQueued!==undefined&&
   store.admissionQueueCounts(to,a.priority,a.caller_waiting===1,a.request_id).queued_same_priority>=ledger.maxQueued;
+// Both actual moves and free-worker suggestions use the same current eligibility checks.
+// A job without a route plan still has eligible workers; it simply has no attempt ledger.
+const eligibleNow=(store,ledger,a,payload,from,to)=>!ledger?.attempts.some(x=>x.route.worker===to)&&
+  mayReceive(store,a,payload,from,to)&&!queueFull(store,ledger,a,to);
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
   const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
   if(refusedOf(store.db,a.request_id)) return [];
-  return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker)&&
-      !queueFull(store,ledger,a,route.worker))
+  return ledger.routes.filter(route=>eligibleNow(store,ledger,a,payload,from,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));
 }
 
@@ -1057,7 +1060,8 @@ function freeNow(store,id,except) {
   const a=assignmentRow(store.db,id), profile=profileOf(store);
   if(!a||profile.legacy) return [];
   const payload=JSON.parse(a.payload), subject=store.db.prepare('SELECT subject FROM claims WHERE request_id=?').get(id)?.subject;
-  return [...profile.workers.keys()].filter(worker=>worker!==except&&mayReceive(store,a,payload,except,worker)&&store.freeLanes(subject,worker)>0);
+  const ledger=readRow(store.db,id)?.ledger;
+  return [...profile.workers.keys()].filter(worker=>worker!==except&&eligibleNow(store,ledger,a,payload,except,worker)&&store.freeLanes(subject,worker)>0);
 }
 // What follows the worker's name in a `dalan submit` that makes a job of the same kind as this one.
 function sendWith(store,id) {

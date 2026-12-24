@@ -694,6 +694,32 @@ test('a used-up allowance hands the job back to its sender: it never moves and n
   f.store.finish('job_used_up_alone',c.claim_id,'failed','',"Result",subject,null,'lark',null,null,conn.lark,[],[],'usage_cap');
   assert.match(f.job('job_used_up_alone').report.refusal_notice,/^lark's allowance at its provider is used up, so Dalan does not pass the job on; no other worker you allowed is free now\./);
 });
+test('free now excludes a worker that already tried this job while keeping the eligible worker',t=>{
+  const f=bridge(t,{names:['lark','heron','kite']}),id='job_tried_suggestion';
+  f.submit(id);f.claim('lark',id);f.quiet();
+  assert.equal(f.job(id).target_worker,'heron');
+  const c=f.claim('heron',id);
+  f.store.finish(id,c.claim_id,'blocked','weekly limit reached','Result',subject,null,'heron',null,null,conn.heron,[],[],'usage_cap');
+  assert.match(f.job(id).report.refusal_notice,/allowed and free now: kite\./);
+});
+
+test('free now excludes a worker whose sender queue is full, even with free places',t=>{
+  const f=bridge(t,{names:['lark','heron','kite']}),id='job_limited_suggestion';
+  f.submit('job_ahead_suggestion',{to:'heron',named:true});
+  f.submit(id,{maxQueued:1});const c=f.claim('lark',id);
+  assert.ok(f.store.freeLanes(subject,'heron')>0);
+  f.store.finish(id,c.claim_id,'blocked','weekly limit reached','Result',subject,null,'lark',null,null,conn.lark,[],[],'usage_cap');
+  assert.match(f.job(id).report.refusal_notice,/allowed and free now: kite\./);
+});
+
+test('free now retains a permitted worker for a named job without a route plan',t=>{
+  const f=bridge(t),id='job_named_suggestion';
+  f.submit(id,{named:true});const c=f.claim('lark',id);
+  assert.equal(f.ledger(id),undefined);
+  f.store.finish(id,c.claim_id,'blocked','weekly limit reached','Result',subject,null,'lark',null,null,conn.lark,[],[],'usage_cap');
+  assert.match(f.job(id).report.refusal_notice,/allowed and free now: heron\./);
+});
+
 test('the reason code decides a used-up allowance, never the words',t=>{
   const f=bridge(t);
   const send=(id,type,summary)=>{ f.submit(id); const c=f.claim('lark',id);
