@@ -326,8 +326,8 @@ function* legacyArmorMarkers(input) {
     if(start<0) return;
     const leftEnd=dashEnd(input,start),left=leftEnd-start,kind=controlAt(leftEnd);
     if(!kind||!(input[kind.end]==='-'||/\s/.test(input[kind.end]??''))) {cursor=leftEnd;continue;}
-    // "end-to-end" is a phrase, no marker, unless "private key" comes next or a row of key text follows.
-    const phrase=left===1&&kind.end-leftEnd===3&&input[kind.end]!=='-'&&/(?:^|[^A-Za-z0-9-])end-to$/i.test(input.slice(Math.max(0,start-7),start));
+    // "end-to-end", "front-end" and "back-end" are phrases, no markers, unless "private key" comes next or a row of key text follows.
+    const phrase=left===1&&kind.end-leftEnd===3&&input[kind.end]!=='-'&&/(?:^|[^A-Za-z0-9-])(?:end-to|front|back)$/i.test(input.slice(Math.max(0,start-7),start));
     const rest=phrase?input.slice(kind.end,kind.end+4000):'';
     if(phrase&&!/^\s+(?:\S+\s+){0,4}private[\s_-]*key/i.test(rest.slice(0,120))&&
       !(rest.match(/[A-Za-z0-9+/_=-]{32,}/g)??[]).some(run=>/\d/.test(run)&&/[A-Z]/.test(run)&&/[a-z]/.test(run))) {cursor=leftEnd;continue;}
