@@ -624,9 +624,10 @@ for (const [name, value] of Object.entries(process.env)) {
 // Credential labels and headers in free text, matched by the same anchored field-name rule, plus the Bearer and Basic
 // header shapes (Sentry Relay, GIT_TRACE_REDACT). A placeholder value is left alone.
 const headerText = /((?:^|[^A-Za-z0-9_.-])(?:proxy-authorization|authorization|set-cookie|cookie))(["']?\s*:\s*)([^\r\n]*)/ig;
-// The separator may hold a type, as in `password: string = "..."`.
-const labelStart = /(^|[^A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(\\*["']?\s*(?::[ \t]*[\w$<>[\]|&. ]{1,60}=[ \t]*(?=["'`])|[:=]\s*))/g;
-const labelValue = /(\\+"[^"\n]*"|"[^"\n]*"|'[^'\n]*'|<[^<>\n]*>|(?:Bearer|Basic|Token)\s+[^\s,;"'&]+|[^\s,;"'&]+)/y;
+const labelText = /(^|[^A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|<[^<>\n]*>|(?:Bearer|Basic|Token)\s+[^\s,;"'&]+|[^\s,;"'&]+)/g;
+// The same in two steps for the second look, with a type or an escaped quote allowed between name and value.
+const labelStart = /(^|[^A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(\\*["']?\s*(?::[ \t]*&?(?:string|str|bytes)(?:[ \t]*\|[ \t]*(?:null|undefined|None))?[ \t]*=[ \t]*(?=["'`])|[:=]\s*))/gi;
+const labelValue = /\\+"[^"\n]*"|"[^"\n]*"|'[^'\n]*'|<[^<>\n]*>|(?:Bearer|Basic|Token)\s+[^\s,;"'&]+|[^\s,;"'&]+/y;
 const headerName = /^(?:proxy-authorization|authorization|set-cookie|cookie)$/i;
 const bearerText = /\b(Bearer\s+)(?!\[redacted)([A-Za-z0-9._~+/=-]{16,})/gi;
 const basicText = /\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])/g;
@@ -655,6 +656,7 @@ const plainName = /^(?:[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+|[A-Za-z_$]+(?=[)\]}]))[)
 // No name in code: a very long word without a capital, or a word that another word follows (a passphrase without quotes).
 const bareWords = (value, after) => /[a-z]{16,}/.test(value) || (/[A-Za-z]$/.test(value) && !/^[({[!]*(?:await|async|new|typeof|function|void|yield)$/.test(value) &&
   /^[ \t]+(?!(?:as|satisfies|in|of|instanceof)\b)[A-Za-z0-9]/.test(after));
+const plainCall = /^[a-z][A-Za-z]{2,}(?:\??\.[A-Za-z_]+)*\((?:[A-Za-z_][A-Za-z_.]*)?[)\]}]*$/;
 const declaration = /(?:^|[^\w$.])(?:const|let|var)\s+$/;
 // `Bearer ${token}` in a template: a name only. A shell default, as in ${TOKEN:-value}, holds a value.
 const templatedHeader = /^["'`]?(?:Bearer|Basic|Token)\s+\$\{[A-Za-z_$][\w$.]*\}["'`]?[\s,;)}\]]*$/i;
@@ -665,33 +667,40 @@ function namesCredential(value, separator, before, after) {
   if (/^\\*["'`]/.test(value) || (!declared && /^["']?=$/.test(separator))) return false;
   if (codeWord.test(value)) return true;
   const callee = codeName.exec(value)?.[0];
-  if (callee && value[callee.length] === '(') return !bracketedValue(value.slice(callee.length)) && !bareWords(value.slice(callee.length), after) && !/^&\w/.test(after);
+  // After `name:` a value without quotes is usual, so only a plain call counts there, as in `token: readToken(body.token)`.
+  if (callee && value[callee.length] === '(') return !bracketedValue(value.slice(callee.length)) && !bareWords(value.slice(callee.length), after) && !/^(?:&(?!&)|;)/.test(value.endsWith(')') ? '' : after) &&
+    (declared || (plainCall.test(value) && !bracketedValue(value) && (/\($|\)[)\]}]*$/.test(value) || /^[ \t]*[,"'`|?+]|^[ \t]+\S/.test(after))));
   const member = codeMember.exec(value);
-  if (member && isCredentialField(member[1])) return true;
+  if (member && isCredentialField(member[1]) && !mixedRun(value)) return true;
   return declared && (value.startsWith('/') || !bareWords(value, after)) && ((expressionStart.test(value) && (value.startsWith('/') || !bracketedValue(value))) || plainName.test(value) ||
     (/^[A-Za-z_$]+$/.test(value) && /^(?:[ \t]+(?:as|satisfies)\s|\s+(?:[?|&=<>]|!=|\.[A-Za-z_$]))/.test(after)));
 }
-// Replace the value after each credential name. An ordinary label gives its value back to the search: in "See:\npassword=..."
-// the password line is the value of "See". On the same line only a quoted value or KEY=value counts then: in
-// `{ options: { token: current } }` the rest is code. Each value is read once, so a long text costs no more than its length.
-function maskLabels(text, code) {
-  const label = new RegExp(labelStart.source, 'g'), valueAt = at => { labelValue.lastIndex = at; return labelValue.exec(text)?.[0]; };
-  let out = '', from = 0, inner = 0;
+const isValue = (key, value) => !headerName.test(key) && isCredentialField(key) && realValue(value);
+// True when the value reads as code. The text on both sides of the match says whether it is a declaration or goes on.
+// A block such as "auth:\n  password: ...": the value is the next name.
+const nextName = value => isCredentialField(/^["']?([A-Za-z][\w.-]*)["']?:$/.exec(value)?.[1] ?? '');
+const readsAsCode = (key, separator, value, before, after) => nextName(value) || (fieldName(key) === 'pass' && outcome.test(value)) || namesCredential(value, separator, before, after);
+// A second look for values the first search jumps over, because an ordinary label stands before the name: in
+// "See:\npassword=..." the password line is the value of "See". It only adds to what is hidden. Inside a bracket, as in
+// `{ options: { token: current } }`, the rest is code: only a quoted value or KEY=value counts there. Each value is read
+// once, so a long text costs no more than its length.
+function maskMissedLabels(text) {
+  const label = new RegExp(labelStart.source, 'gi'), valueAt = at => { labelValue.lastIndex = at; return labelValue.exec(text)?.[0]; };
+  let out = '', from = 0, read = 0, inner = 0;
   for (let m; (m = label.exec(text));) {
-    const [match, prefix, key, separator] = m, at = m.index + match.length, named = isCredentialField(key);
+    const [match, prefix, key, separator] = m, at = m.index + match.length;
     // The last character of the separator can be the one before the next name.
-    if (code && !named) {
-      if (at > inner && !separator.includes('\n')) inner = at + (valueAt(at)?.length ?? 0);
-      label.lastIndex = at - 1;
+    label.lastIndex = at - 1;
+    if (!isCredentialField(key)) {
+      if (at > read) { const value = valueAt(at) ?? ''; read = at + value.length; if (/^[({[]/.test(value)) inner = text.indexOf('\n', at) < 0 ? text.length : text.indexOf('\n', at); }
       continue;
     }
     const value = valueAt(at);
-    if (value === undefined) { label.lastIndex = at - 1; continue; }
-    const end = label.lastIndex = at + value.length;
-    if (!named || headerName.test(key) || !realValue(value)) continue;
-    if (code && m.index < inner && !/^\\*["'`]/.test(value) && separator !== '=') continue;
-    if (code && (fieldName(key) === 'pass' && outcome.test(value) ||
-      namesCredential(value, separator, text.slice(Math.max(0, m.index - 12), m.index) + prefix, text.slice(end, end + 40)))) continue;
+    if (value === undefined) continue;
+    const end = at + value.length;
+    if (!nextName(value)) label.lastIndex = Math.max(at - 1, end - 1);
+    if (!isValue(key, value) || (m.index < inner && !/^\\*["'`]/.test(value) && separator !== '=') ||
+      readsAsCode(key, separator, value, text.slice(Math.max(0, m.index - 12), m.index) + prefix, text.slice(end, end + 40))) continue;
     out += `${text.slice(from, m.index)}${prefix}${key}=[redacted secret]`;
     from = end;
   }
@@ -704,7 +713,9 @@ export function maskCredentialFields(text, { code = true } = {}) {
     return (cookie ? realCookie(value) : realValue(value, 1) && !(code && templatedHeader.test(value))) ? `${key}=[redacted secret]` : match;
   });
   // Header names were judged by the header rule, which reads the whole header value.
-  return maskLabels(headers, code)
+  const labels = headers.replace(labelText, (match, prefix, key, separator, value, at, whole) => isValue(key, value) &&
+    !(code && readsAsCode(key, separator, value, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 40))) ? `${prefix}${key}=[redacted secret]` : match);
+  return (code ? maskMissedLabels(labels) : labels)
     .replace(bearerText, '$1[redacted secret]')
     .replace(basicText, '$1[redacted secret]');
 }
@@ -964,6 +975,8 @@ function splitSiblings(raws, cleaned) {
   const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);
   const real = filled.filter(i => realValue(masked[i]));
   const valueFields = real.filter(i => /^(?:value|val|default|example)$/i.test(String(cleaned[at[i]][0])));
+  // In a list without field names, one word of letters and digits may be the value, also after a note.
+  valueFields.push(...real.filter(i => /^\d+$/.test(String(cleaned[at[i]][0])) && words(masked[i]).length === 1 && mixedRun(masked[i])));
   const pair = (i, j) => hides([masked[i], masked[j]], [remasked[i], remasked[j]], '=');
   const named = filled.slice(0, -1).some(i => {
     if (correlation(i)) return false;
