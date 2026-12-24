@@ -23,14 +23,19 @@ import { TOOLS_ENV } from './mcp-short-list.mjs';
 //   toolLimit     the client's documented ceiling on tools it will load, or null when none was verified.
 //   shell         false when the agent inside the client has no terminal, so installing Dalan, choosing a bridge home and
 //                 checking status are steps the person runs. Default true.
-//   launch        'path'     the entry runs `dalan` and relies on the client's PATH (override with `--command`).
+//   launch        'path'     the entry runs `dalan`, or npx when setup itself runs under npx, and relies on the client's
+//                            PATH (override with `--command`).
 //                 'absolute' the client starts the command without a shell or a useful PATH, so the entry names this
 //                 Node and this Dalan launcher by absolute path (override with `--command`).
 //   config        where the entry goes: `format` json|toml, `key` the object path that holds the servers, `file`
 //                 the user-level file, and `entry` the builder for the Dalan server value.
+//   reload        words that end the sentence "Restart NAME to load it", for a client that needs more than that.
 //   source        the primary documentation the row was checked against, with its check date.
 
 const DEFAULT_COMMAND = 'dalan';
+// For a person who runs Dalan with npx: npx leaves no `dalan` on PATH, so the client starts it the same way. -y: nobody can
+// answer npx's question there.
+const NPX_COMMAND = { command: 'npx', args: ['-y', '@tnunamak/dalan'] };
 // What a new entry asks of `dalan mcp`: the short tool list. An older Dalan ignores it, which an option would not be.
 const entryEnv = home => ({ [TOOLS_ENV]: 'short', ...(home ? { DALAN_HOME: home } : {}) });
 const dalanLauncher = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
@@ -131,6 +136,8 @@ export const REQUESTER_CLIENTS = Object.freeze([
     // The packaged `@dalan` agent (integrations/harnesses/opencode).
     agentFile: ({ env }) => path.join(xdgConfig(env), 'opencode', 'agents', 'dalan.md'),
     toolTimeoutSec: WAIT_SECONDS + 5,
+    // OpenCode 2 reads its settings in a background program that goes on when its window closes.
+    reload: ' (OpenCode 2 also keeps running in the background: run "opencode service restart")',
     config: {
       // v2.5 reads servers from mcp.servers.<name>; the schema marks the older direct mcp.<name> shape deprecated
       // (https://opencode.ai/config.json), so setup also removes a stale mcp.dalan it wrote earlier.
@@ -168,17 +175,17 @@ export function literalAbsolutePath(value) {
 }
 
 // The Dalan server value for one client. `command` and `home` come from `--command` and `--home`. Without them the
-// command is `dalan` (or this Node and launcher by absolute path for a `launch: 'absolute'` row) and the home is the
-// caller's DALAN_HOME, made absolute.
-export function serverEntry(profile, { env = process.env, command, home } = {}) {
+// command is `dalan`, or npx with `npx: true` (or this Node and launcher by absolute path for a `launch: 'absolute'` row), and
+// the home is the caller's DALAN_HOME, made absolute.
+export function serverEntry(profile, { env = process.env, command, home, npx = false } = {}) {
   let launchHome = home, source = '--home';
   if (launchHome === undefined && env.DALAN_HOME) { launchHome = path.resolve(env.DALAN_HOME); source = 'DALAN_HOME'; }
   // Every source of the home is checked the same way: a passed or detected home is written into the client config too.
   if (launchHome !== undefined && !literalAbsolutePath(launchHome))
     throw new Error(`${source} ${JSON.stringify(String(launchHome).slice(0, 80))} needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home ABSOLUTE_BRIDGE_HOME`);
   const tail = ['mcp', '--client', profile.id];
-  const launch = command !== undefined || profile.launch === 'path'
-    ? { command: command ?? DEFAULT_COMMAND, args: tail }
+  const launch = command !== undefined ? { command, args: tail }
+    : profile.launch === 'path' ? npx ? { command: NPX_COMMAND.command, args: [...NPX_COMMAND.args, ...tail] } : { command: DEFAULT_COMMAND, args: tail }
     : { command: process.execPath, args: [dalanLauncher, ...tail] };
   const entry = profile.config.entry({ ...launch, home: launchHome });
   return profile.config.entryDefaults ? { ...entry, ...structuredClone(profile.config.entryDefaults) } : entry;

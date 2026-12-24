@@ -249,6 +249,28 @@ test('--write creates the file for a fresh home and honors --path', () => {
   assert.equal(fs.existsSync(path.join(home, '.config', 'opencode', 'opencode.json')), false, '--path replaces the default file');
 });
 
+test('under npx the entry starts Dalan with npx, because npx leaves no `dalan` to start', () => {
+  const home = scratch(), npx = path.join(home, 'npx-bin');
+  fs.mkdirSync(npx);
+  fs.symlinkSync(bin, path.join(npx, 'dalan'));
+  // What npx gives the program it runs: its own temporary folder on PATH, and npm_command=exec.
+  const run = args => spawnSync(process.execPath, ['--import', guard, path.join(npx, 'dalan'), 'setup', ...args], {
+    env: { ...fixtureEnv(home), PATH: `${npx}${path.delimiter}${process.env.PATH}`, npm_command: 'exec' }, encoding: 'utf8', timeout: 20_000,
+  });
+  const written = run(['--client', 'opencode', '--write']);
+  assert.equal(written.status, 0, written.stderr);
+  const file = path.join(home, '.config', 'opencode', 'opencode.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcp.servers.dalan.command, ['npx', '-y', '@tnunamak/dalan', 'mcp', '--client', 'opencode']);
+  assert.match(written.stdout, /Restart OpenCode to load it \(OpenCode 2 .*"opencode service restart"\)\./);
+  const cursor = JSON.parse(run(['--client', 'cursor']).stdout).mcpServers.dalan;
+  assert.deepEqual([cursor.command, cursor.args], ['npx', ['-y', '@tnunamak/dalan', 'mcp', '--client', 'cursor']]);
+  const toml = run(['--client', 'codex-cli']).stdout;
+  assert.match(toml, /^command = "npx"\nargs = \["-y", "@tnunamak\/dalan", "mcp", "--client", "codex-cli"\]$/m);
+  assert.doesNotMatch(toml, /Replace "dalan"/);
+  assert.match(run(['--client', 'codex-cli', '--write']).stderr, /`npx @tnunamak\/dalan setup --client codex-cli`/);
+  assert.equal(JSON.parse(run(['--client', 'cursor', '--command', '/opt/dalan']).stdout).mcpServers.dalan.command, '/opt/dalan', '--command still wins');
+});
+
 test('--write refuses a file it cannot merge and leaves it untouched', () => {
   const home = scratch();
   const env = fixtureEnv(home);
