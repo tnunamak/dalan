@@ -12,13 +12,15 @@ import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.m
 import { tryCommand } from '../src/try-command.mjs';
 import { startLine } from '../src/worker-prompt.mjs';
 import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';
+import { npxLayout } from '../src/test-support/npx-layout.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-first-run-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 const env = (home, extra = {}) => { const e = { ...process.env, HOME: home, NO_COLOR: '1', DALAN_CONSUMER: 'owner-digest', ...extra }; for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'DALAN_ENABLE_T3_TOOLS', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
-const dalan = (args, home, extra) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args], { env: env(home, extra), encoding: 'utf8' });
+const launcher = extra => extra === undefined ? 'bin/dalan.mjs' : extra.PATH?.split(path.delimiter)[0] === npxBin ? path.join(npxBin, 'dalan') : 'bin/dalan.mjs';
+const dalan = (args, home, extra) => spawnSync(process.execPath, [launcher(extra), ...args], { env: env(home, extra), encoding: 'utf8' });
 const run = (args, home, extra, input) => new Promise(resolve => {
-  const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { env: env(home, extra) });
+  const child = spawn(process.execPath, [launcher(extra), ...args], { env: env(home, extra) });
   let stdout = '', stderr = '';
   child.stdout.on('data', b => { stdout += b; });
   child.stderr.on('data', b => { stderr += b; });
@@ -32,7 +34,8 @@ const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const binDir = fresh('bin');
 fs.symlinkSync(path.resolve('bin/dalan.mjs'), path.join(binDir, 'dalan'));
 const onPath = { PATH: `${binDir}${path.delimiter}${process.env.PATH}` };
-const underNpx = { ...onPath, npm_command: 'exec' };
+const { bin: npxBin } = npxLayout(tmp, path.resolve('bin/dalan.mjs'));
+const underNpx = { PATH: `${npxBin}${path.delimiter}${process.env.PATH}`, npm_command: 'exec' };
 const byPath = `node '${fs.realpathSync('bin/dalan.mjs')}'`;
 
 test('the job example link points at the first-job JSON, and that anchor exists', () => {
@@ -405,12 +408,11 @@ test('get and wait fixes name the CLI the way the user ran it; --json keeps plai
 
 test('a person who has Dalan through npx only reads npx commands in advice, on the terminal and from the MCP server', () => {
   // The folders that npx really makes: nothing here is on the person's own PATH.
-  const npxBin = fresh('.npm/_npx/0a1b/node_modules/.bin');
-  fs.symlinkSync(path.resolve('bin/dalan.mjs'), path.join(npxBin, 'dalan'));
+  // The shared fixture launcher is the actual cached file, not a symlink out of it.
   const npx = { PATH: `${npxBin}${path.delimiter}/usr/bin${path.delimiter}/bin`, npm_command: 'exec' };
   const home = fresh('npx-only');
   assert.match(dalan(['submit', '--brief', 'x'], home, npx).stderr, /run npx @tnunamak\/dalan service install --worker NAME, or npx @tnunamak\/dalan init /);
-  const ask = env => spawnSync(process.execPath, ['bin/dalan.mjs', 'mcp'], { env: { ...process.env, HOME: home, DALAN_HOME: '', ...env }, encoding: 'utf8', timeout: 20_000,
+  const ask = env => spawnSync(process.execPath, [launcher(env), 'mcp'], { env: { ...process.env, HOME: home, DALAN_HOME: '', ...env }, encoding: 'utf8', timeout: 20_000,
     input: [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } }], ['tools/call', { name: 'dalan_status', arguments: {} }]]
       .map(([method, params], id) => `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`).join('') }).stdout;
   const fix = env => JSON.parse(ask(env).split('\n').find(line => JSON.parse(line).id === 1)).result.structuredContent.requester_advice[0].fix;
