@@ -102,6 +102,16 @@ try {
   assert.match(removedRefusal.error,/Nothing was queued\. Cut the job/);
   assert.doesNotMatch(removedRefusal.error,/\(steady\)/);assert.equal(stored(afterRemoval.assignment.request_id),0);
 
+  // Muse, and a job without a time: the reply says that a longer one belongs elsewhere, and names only who was here today and may take it.
+  await a.killServer();
+  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:Object.fromEntries([['muse','W1'],['steady','W2'],['away','W3']].map(([name,subject])=>[name,{connections:[{issuer,subject,client_id:'pull-test'}],repos:[]}]))}),{mode:0o600});
+  await a.startServer();await a.mcp('W2','list_pending',{});
+  const lengthNote=async more=>{const answer=await a.admin('POST','/submit',job(more));assert(answer.value,JSON.stringify(answer));return answer.value.job_length_note;};
+  assert.match(await lengthNote({worker:'muse'}),/^Muse works in short stretches .* give it to another worker \(steady\) or split it\.$/);
+  assert.deepEqual([await lengthNote({worker:'muse',minutes:5}),await lengthNote({worker:'steady'})],[undefined,undefined]);
+  const offered=await agent('dalan_submit',{...plain,worker:'muse'});
+  assert.match(offered.out,/Muse works in short stretches/,offered.out);
+
   // One worker, and the job names none: also a job that is held for an earlier one.
   await a.killServer();
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{brief:{connections:[{issuer,subject:'W1',client_id:'pull-test'}],repos:[]}}}),{mode:0o600});

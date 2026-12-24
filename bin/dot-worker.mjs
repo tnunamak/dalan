@@ -1421,6 +1421,7 @@ async function main() {
       for(const line of shared) process.stderr.write(line);
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w?.message??w}`);
       if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
+      if(result?.job_length_note) console.error(`dalan: ${result.job_length_note}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // Only the human lines change, so only they ask: a worker that is listening takes the job with nothing to pass on.

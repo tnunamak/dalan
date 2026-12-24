@@ -61,6 +61,8 @@ Operators can set a per-worker ceiling in `limits.json` with `worker_max_claims`
 
 For a worker whose runs are short, set the longest job it is given in `limits.json` with `worker_longest_stated_minutes`, for example `{"worker_longest_stated_minutes":{"hosted_worker":5}}` (1 to 1440). It applies when a job is sent, and only to jobs whose sender states a time with `--minutes`; see [Submit options](usage.md#submit-options). A worker without an entry has no longest time.
 
+When a job goes to Muse and states no time, the reply to the sender says that Muse works in short stretches, and that a longer job belongs with another worker or should be split. This is a note: the job is sent.
+
 To estimate a ceiling, group completed claim-to-completion intervals into clock hours and add their overlap within each hour. Compare hours with enough eligible queued demand to exercise capacity (for example, 30 minutes). Exclude abandoned and cancelled claims; use rounded-up p90 only for a sufficient sample, and retain the existing configured capacity for sparse samples. This estimates concurrency observed completing, not a safe maximum or proof of idle time. Verify throughput and tail pickup after a change before expanding it.
 
 Older profiles and single-request calls are unchanged. Only enable the opt-in catalog after coordinating the deployment pin and refreshing the connector's tool schema. Until both advertise `next`, continue using `request_id`.

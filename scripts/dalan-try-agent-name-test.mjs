@@ -35,7 +35,7 @@ const commandsOf = current => {
 
 for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) describe(`only ${signedIn} is signed in`, () => {
   let run, call;
-  const { submit } = commandsOf(() => run);
+  const { cli, submit } = commandsOf(() => run);
   const waiting = async () => (await call('list_pending', {})).assignments.map(job => job.request_id);
   before(async () => {
     run = await hostedRun(`name-${signedIn}`);
@@ -57,6 +57,15 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
     assert.deepEqual(reply.sent_to, { agent: signedIn, worker: 'hosted', signed_in_from: new URL(AGENTS[signedIn]).origin,
       note: `In this trial "hosted" is the worker name of ${signedIn}, not another agent.` });
     assert.ok((await waiting()).includes('for-the-agent-1'));
+  });
+
+  test('a job for Muse that states no time says that Muse works in short stretches; no other job does', async () => {
+    const note = 'Muse works in short stretches of about ten minutes, so a longer job often comes back unfinished. If this one takes longer, split it.';
+    const sent = [await submit('length-1', 'hosted'), await submit('length-2', 'hosted', { flags: ['--minutes', '5'] }), await submit('length-1', 'hosted')].map(reply => { assert.equal(reply.code, 0, reply.all); return JSON.parse(reply.stdout).job_length_note; });
+    assert.deepEqual(sent, [signedIn === 'Muse' ? note : undefined, undefined, undefined], 'no time, a time, the same job again');
+    const person = await cli(['submit', '--worker', 'hosted', '--brief', 'Say hello.']);
+    assert.equal(person.code, 0, person.all);
+    assert.equal(person.stderr.includes(note), signedIn === 'Muse', person.stderr);
   });
 
   test('the other name is refused, by a dry run, a send and a held send, and no job is made', async () => {
