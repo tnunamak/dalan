@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { terminalSafe, workerLines } from './terminal-safe.mjs';
+import { REPORT_NOTICE, terminalSafe, workerLines } from './terminal-safe.mjs';
 import { TRIAL_CONNECTOR_NAME } from './worker-prompt.mjs';
 import { ownCommands } from './connect-cli.mjs';
 import { waitForChildExit } from './child-exit.mjs';
@@ -39,6 +39,7 @@ const STEPS = [
   `Name it "${CONNECTOR_NAME}", paste the URL above, choose OAuth (automatic client registration if asked) and create it.`,
   `Open a chat, enable "${CONNECTOR_NAME}", start sign-in, and approve the matching code in this terminal.`,
 ];
+const WORKER_WROTE = `The lines below that start with "|" are ${REPORT_NOTICE}.`;
 export const hostedPrompt = (requestId, requestPhrase) =>
   `Use ${CONNECTOR_NAME} to list pending jobs, claim only ${requestId}, read its brief, and finish it with the requested report (${requestPhrase}). Stop if the job is missing or cancelled. Do not read files, run commands, or call other services.`;
 // `url` is a credential, so the caller writes this text to the owner's terminal only, never to a log.
@@ -615,13 +616,13 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
         const connection = JSON.parse(await dalan(['connect', 'list', '--json'])).connections?.find(c => c.worker === HOSTED_WORKER && c.revoked_at === null);
         const proven = current.report?.outcome === 'completed' && result.includes(phrase) && approvedConnection !== null && connection?.connection_id === approvedConnection;
         if (!proven) {
-          say(`\nThe hosted client finished ${requestId}, but not as the demo asked (outcome ${terminalSafe(String(current.report?.outcome ?? 'unknown'))}). Not counting this as a confirmed run. Report:\n${workerLines(result || '(empty)')}`);
+          say(`\nThe hosted client finished ${requestId}, but not as the demo asked (outcome ${terminalSafe(String(current.report?.outcome ?? 'unknown'))}). Not counting this as a confirmed run. ${result ? `${WORKER_WROTE} ` : ''}Report:\n${workerLines(result || '(empty)')}`);
           say('Ctrl-C stops the trial.');
           await untilStopRequested();
           break;
         }
         say('Hosted worker completed the demo.');
-        say(`Report:\n${workerLines(result)}`);
+        say(`${WORKER_WROTE} Report:\n${workerLines(result)}`);
         if (trialEndsAt !== null) say(nextStep('This address is temporary (3 hours at most). To keep using Dalan: dalan service install. It starts fresh: save results you need, stop the trial and connect your hosted agent again.'));
         const answer = await askOnce('Accept this result? [y/N] ');
         if (answer?.trim().toLowerCase() === 'y') { await dalan(['decide', requestId, 'accepted']); say(`Recorded as accepted. The trial stays available until you press Ctrl-C.`); }

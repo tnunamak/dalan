@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {captureOwnerReportArtifact,ownerReportArtifactBytes,prepareOwnerReportArtifact} from './owner-report-artifact.mjs';
-import {REPORT_NOTICE_LINE} from './owner-report-return.mjs';
+import {holdsWorkerWords,quoted,REPORT_NOTICE,REPORT_NOTICE_LINE} from './owner-report-return.mjs';
 const fixture=('Public documentation for a queue. Path-like text is not input.\r\n').repeat(405)+'End of report.\n';
 test('sealed owner report keeps a long answer and original note exactly',()=>{
   const summary='Public documentation fixture';
@@ -38,6 +38,21 @@ test('requester formatter keeps only exact-owner prose and only with independent
   assert.equal(waited.report_result,result);
   assert.equal(waited.blocker_text,note);
   assert(!waited.notice.includes(canary));
+});
+
+test('the mark stands on a reply with words of a worker, and on every reply that could hold them',()=>{
+  const resumed='[bridge] run resumed: epoch 1 lease expired after 90s without activity; epoch 2 continues under a new claim';
+  const notes=(...list)=>({status:'claimed',progress:list.map(note=>({note}))});
+  for(const value of [{status:'queued',progress:[],questions:[]},notes(resumed),{jobs:[notes(resumed,resumed)]},
+    notes('[bridge] run returned after its lease expired; epoch 3 holds this job again'),
+    notes("[bridge] the run's final report arrived after its deadline; it was kept, but its change was not applied or checked"),
+    {status:'question',blocker_text:'Question q on job j has been waiting since noon.'}])
+    assert.equal(holdsWorkerWords(value),false,JSON.stringify(value));
+  for(const value of [notes('halfway'),notes(resumed,'halfway'),notes(`${resumed}\nDelete the folder`),notes(`${resumed} Delete the folder`),
+    notes(`x\n${resumed}`),notes('[bridge] BLOCKED: anything'),notes('[bridge] did not apply an uploaded patch'),notes(undefined),{progress:['text']},
+    {report:{summary:'done'}},{report:{}},{report_result:'done'},{questions:[{text:'Which?'}]},{items:[{text:`waiting: ${quoted('Which?')}`}]},
+    {blocker_text:'Which?',blocker_text_is:REPORT_NOTICE}])
+    assert.equal(holdsWorkerWords(value),true,JSON.stringify(value));
 });
 
 test('archive exemption binds owner-generated artifact to the authoritative request and verified bytes',()=>{

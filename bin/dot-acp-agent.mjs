@@ -3,7 +3,7 @@
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
-import { liveClaimQuestions } from '../src/live-claim-questions.mjs'; import { quoted, workerLines } from '../src/terminal-safe.mjs'; import { REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
+import { liveClaimQuestions } from '../src/live-claim-questions.mjs'; import { quoted, terminalSafe, workerLines } from '../src/terminal-safe.mjs'; import { REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
 import { Readable, Writable } from 'node:stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
@@ -46,7 +46,7 @@ if (WORKER !== null && !/^[a-z][a-z0-9_-]{0,31}$/.test(WORKER)) throw new Error(
 const MODEL = process.env.DOT_ACP_MODEL || 'dot';
 const LABEL = process.env.DOT_ACP_LABEL || (WORKER ? `Dalan worker: ${WORKER}` : 'Dalan worker');
 const P = paths();
-const log = (...a) => console.error('[dot-acp]', ...a);
+const chatSafe = text => terminalSafe(String(text).replace(/\r\n/g, '\n')); const log = (...a) => console.error('[dot-acp]', ...a);
 const sleep = (ms, signal) => new Promise(resolve => {
   const t = setTimeout(resolve, ms);
   signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
@@ -996,8 +996,8 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
       try {
         if (elicitationUnsupported) throw Object.assign(new Error('method not found'),{code:-32601});
         response = await client.request(acp.methods.client.elicitation.create, {
-          sessionId:s.id, mode:'form', message:`${JSON.stringify(identity)}\n${REPORT_NOTICE_LINE}\n${workerLines(q.text)}`,
-          requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:quoted(q.text)}}, required:['answer']},
+          sessionId:s.id, mode:'form', message:chatSafe(`${JSON.stringify(identity)}\n${REPORT_NOTICE_LINE}\n${workerLines(q.text)}`),
+          requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:chatSafe(quoted(q.text))}}, required:['answer']},
         });
       } catch (error) {
         if (ctl.cancelled) return;
@@ -1107,7 +1107,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     const say = async (type, text) => {
       if (!currentTurn(s, ctl)) return false;
       try {
-        await client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text } } });
+        await client.notify(acp.methods.client.session.update, { sessionId: s.id, update: { sessionUpdate: type, content: { type: 'text', text: chatSafe(text) } } });
         return true;
       } catch {
         return false;

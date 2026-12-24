@@ -1,7 +1,7 @@
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
 import { checkRunOutcome } from './delegated-result-fields.mjs';
 import { redactOutput } from './redaction.mjs';
-import { terminalSafeLine, quoted } from './terminal-safe.mjs';
+import { excerpt, terminalSafeLine, quoted } from './terminal-safe.mjs';
 
 const code = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : null;
 const checkName = value => typeof value === 'string' && /^[A-Za-z0-9_./-]{1,128}$/.test(value) ? value : 'owner check';
@@ -37,8 +37,7 @@ function partialQuote(report) {
     }
     if(marker){fence=marker[1];continue;}
     if(!saysPartial(line))continue;
-    const clipped=line.length>160?line.slice(0,159).replace(/[\ud800-\udbff]$/u,'')+'…':line;
-    return terminalSafeLine(quoted(clipped));
+    return terminalSafeLine(quoted(excerpt(line,160)));
   }
   return null;
 }

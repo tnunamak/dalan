@@ -416,14 +416,14 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
     ? JSON.stringify({...redactOutput({...value,work:[]}),work:value.work.map(row=>JSON.parse(encodeRequesterResult(row,true)))})
     : encodeRequesterResult(value,ownerExact);
   const cap=ownerExact?OWNER_REPORT_ARTIFACT_LIMIT:RESULT_CAP_BYTES;
-  // The notice is part of the text a reader sees, so it counts toward the cap; structuredContent is unchanged.
+  // The notice stands outside the cap, as the note on a cut text does: a report that fits stays whole.
   const prefix=reportNotice?`${REPORT_NOTICE_LINE}\n`:'';
-  if (Buffer.byteLength(prefix+text) <= cap) return { text: prefix+text, structured: JSON.parse(text) };
+  if (Buffer.byteLength(text) <= cap) return { text: prefix+text, structured: JSON.parse(text) };
   if(ownerExact) {
     const hint={error:'Owner report exceeds the MCP frame limit. Use the verified owner CLI or the sealed owner report artifact.'};
     return {text:JSON.stringify(hint),structured:hint};
   }
-  const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES-Buffer.byteLength(prefix)).toString('utf8').replace(/�$/, '');
+  const cut = Buffer.from(text).subarray(0, RESULT_CAP_BYTES).toString('utf8').replace(/�$/, '');
   // The note is part of the frame the client sees, so it is redacted too.
   return { text: `${prefix}${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
 }

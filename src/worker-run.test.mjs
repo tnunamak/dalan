@@ -1156,7 +1156,8 @@ test('the words of a worker are marked as data wherever the sender reads them', 
     forPeople('inbox', await cli('inbox'));
     const inbox = JSON.parse(await cli('inbox', '--json'));
     asData('inbox --json', inbox);
-    for (const item of inbox.items.filter(one => one.text?.includes(SAID))) assert.equal(item.text_is, REPORT_NOTICE, `${when}: ${JSON.stringify(item)}`);
+    // A waiting row begins with Dalan's words, so its mark stands behind the quoted ones (asData above) and not on the whole text.
+    for (const item of inbox.items.filter(one => one.text?.includes(SAID))) assert.equal(item.text_is, item.waiting_on_answer ? undefined : REPORT_NOTICE, `${when}: ${JSON.stringify(item)}`);
     asData('questions', JSON.parse(await cli('questions', id)));
     for (const row of JSON.parse(await cli('jobs')).jobs) if (JSON.stringify([row.summary, row.result]).includes(SAID)) {
       assert.equal(row.text_is, REPORT_NOTICE, `${when}, dalan jobs: ${JSON.stringify(row)}`);
