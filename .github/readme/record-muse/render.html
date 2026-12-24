@@ -1,0 +1,147 @@
+<!doctype html>
+<meta charset="utf8">
+<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
+<script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #0b0e14; color: #e6e9ef; font: 16px Inter, "Noto Sans", "Helvetica Neue", Arial, sans-serif }
+#c { position: relative; overflow: hidden; display: flex; flex-direction: column; padding: 12px; gap: 8px }
+#top { display: flex; justify-content: flex-end; height: 22px; font: 15px "JetBrains Mono", "JetBrainsMono Nerd Font Mono", monospace; color: #aab2c5; white-space: nowrap }
+#fast { color: #ffd166; margin-right: 14px }
+#w { flex: 1; display: flex; gap: 12px; min-height: 0 }
+.phone #w { flex-direction: column; gap: 8px }
+.win { display: flex; flex-direction: column; border: 2px solid #2a3142; border-radius: 10px; overflow: hidden; background: #10141d; min-height: 0; min-width: 0 }
+.wide .win { flex: 1 }
+.phone .win { flex: 2 1 0 }
+.phone .win.live { flex: 3 1 0 }
+.win.live { border-color: #ffd166 }
+.phone .win:not(.live) { opacity: .45 }
+/* The end frame has to work as a still: nothing is dimmed. */
+.phone.still .win:not(.live) { opacity: 1 }
+.phone.still .win, .phone.still .win.live { flex: 1 1 0 }
+/* Room for the line the person typed: the bottom of the page, where one types, is left out. */
+.phone.still #right img { bottom: var(--cut) }
+#end { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: #10141d }
+#end .part { overflow: hidden; position: relative }
+#end .part > div { position: absolute; left: 0 }
+#end .cut { color: #8d96ab; text-align: center; font: 700 18px sans-serif }
+.t { padding: 6px 12px; font-size: 17px; font-weight: 600; background: #171c29; color: #dfe4ee; white-space: nowrap }
+.x { flex: 1; position: relative; overflow: hidden; margin: 6px 8px; min-height: 0 }
+#right { margin: 0 }
+#term { position: absolute; left: 0; top: 0 }
+#right img { position: absolute; left: 0; width: 100% }
+.wide #right img { top: 0 }
+.phone #right img { bottom: 0 }
+.xterm-viewport { overflow: hidden !important }
+.xterm .scrollbar { display: none !important }
+/* A take that is not Muse's own work says so across the whole picture. */
+#mark { display: none; position: absolute; inset: 0; z-index: 20; pointer-events: none; align-items: center; justify-content: center }
+#mark b { transform: rotate(-12deg); border: 4px solid #ff5d5d; border-radius: 12px; padding: 8px 20px; color: #ff5d5d; background: #0b0e1499; font-size: 30px; letter-spacing: 2px; text-align: center; white-space: pre-line }
+#bar { display: none; padding: 4px; border-radius: 8px; background: #ff5d5d; color: #0b0e14; font-weight: 800; text-align: center; font-size: 14px }
+.fake #mark { display: flex }
+.fake #bar { display: block }
+</style>
+<body>
+<div id="c">
+  <div id="top"><span id="fast"></span><span id="clock"></span></div>
+  <div id="w">
+    <div class="win" id="wl"><div class="t" id="lt"></div><div class="x" id="l"><div id="term"></div></div></div>
+    <div class="win" id="wr"><div class="t" id="rt"></div><div class="x" id="right"></div></div>
+  </div>
+  <div id="bar">REHEARSAL · the worker and the page are stand-ins, not Muse</div>
+  <div id="mark"><b>REHEARSAL
+STAND-IN, NOT MUSE</b></div>
+</div>
+<script>
+const theme = { background: '#10141d', foreground: '#d7dce7', cursor: '#10141d', cursorAccent: '#10141d', green: '#7ee787', red: '#ff7b72', yellow: '#ffd166', blue: '#79c0ff', brightBlack: '#8d96ab' };
+let term, request;
+const byId = id => document.getElementById(id);
+window.init = o => {
+  const c = byId('c');
+  c.style.width = `${o.width}px`; c.style.height = `${o.height}px`;
+  // Marked unless the records say otherwise.
+  c.className = `${o.phone ? 'phone' : 'wide'}${o.real === true ? '' : ' fake'}`;
+  byId('lt').textContent = o.left; byId('rt').textContent = o.right;
+  request = o.request;
+  c.style.setProperty('--cut', `-${o.cutBottom}px`);
+  const fontSize = Math.floor(byId('l').clientWidth / (o.cols * 0.6) * 2) / 2;
+  term = new Terminal({ cols: o.cols, rows: o.rows, theme, fontSize, lineHeight: 1.1, scrollback: 0, cursorBlink: false, cursorInactiveStyle: 'none', fontFamily: '"JetBrains Mono", "JetBrainsMono Nerd Font Mono", "DejaVu Sans Mono", monospace' });
+  term.open(byId('term'));
+};
+window.put = base64 => new Promise(done => term.write(Uint8Array.from(atob(base64), ch => ch.charCodeAt(0)), done));
+window.frame = (src, crop) => new Promise(done => {
+  const box = byId('right');
+  let img = box.querySelector('img');
+  if (!img) { img = document.createElement('img'); box.appendChild(img); }
+  if (img.getAttribute('src') === src) return done();
+  img.onload = () => {
+    // Show only the chosen part of the page. The pictures are twice the page's size.
+    if (crop) { const [x, y, w, h] = crop.map(n => n * 2); img.style.objectViewBox = `inset(${y}px ${img.naturalWidth - x - w}px ${img.naturalHeight - y - h}px ${x}px)`; }
+    done();
+  };
+  img.onerror = () => done();
+  img.src = src;
+});
+const line = i => term.buffer.active.getLine(i).translateToString(true);
+// The last row with something to read in it.
+function lastRow() {
+  const rows = term.rows;
+  let last = rows - 1;
+  while (last > 0 && !line(last).trim()) last--;
+  // While nothing is being typed, the input box at the bottom says nothing: stop above it.
+  const rules = [...Array(last + 1).keys()].filter(i => /^─{10,}/.test(line(i)));
+  if (rules.length >= 2) { const [top, bottom] = rules.slice(-2); if (bottom - top === 2 && /^❯\s*$/.test(line(top + 1))) last = top - 1; }
+  while (last > 0 && !line(last).trim()) last--;
+  return last;
+}
+const rowHeight = () => byId('l').querySelector('.xterm-screen').clientHeight / term.rows;
+// The terminal is taller than its window: show the part where the newest words are.
+function follow() {
+  byId('term').style.top = `${-Math.max(0, (lastRow() + 1) * rowHeight() - byId('l').clientHeight)}px`;
+}
+const words = (from, count) => Array.from({ length: count }, (_, i) => line(from + i).trim()).filter(Boolean).join(' ');
+// The end frame: the request and the newest rows. When both do not fit, the rows between them are left out,
+// and a mark says so. The newest rows are never fewer than TAIL; then both parts are drawn smaller.
+const TAIL = 4;
+function still() {
+  const box = byId('l'), height = rowHeight(), room = Math.floor(box.clientHeight / height), last = lastRow();
+  let first = last;
+  while (first >= 0 && !line(first).startsWith(`❯ ${request}`)) first--;
+  if (first < 0 || last - first + 1 <= room) {
+    follow();
+    const shown = Math.min(room, last + 1);
+    return { scale: 1, text: words(last - shown + 1, shown) };
+  }
+  let head = 1;
+  while (line(first + head).startsWith('  ') && line(first + head).trim()) head++;
+  const tail = Math.min(last - first - head, Math.max(TAIL, room - head - 1));
+  const end = document.createElement('div');
+  end.id = 'end';
+  end.style.width = `${box.querySelector('.xterm-screen').clientWidth}px`;
+  const part = (from, count) => {
+    const div = document.createElement('div'), copy = byId('term').cloneNode(true);
+    div.className = 'part'; div.style.height = `${count * height}px`;
+    copy.removeAttribute('id'); copy.style.top = `${-from * height}px`;
+    div.appendChild(copy);
+    return div;
+  };
+  const cut = document.createElement('div');
+  cut.className = 'cut'; cut.style.height = `${height}px`; cut.style.lineHeight = `${height}px`; cut.textContent = '⋯';
+  end.append(part(first, head), cut, part(last - tail + 1, tail));
+  byId('term').style.visibility = 'hidden';
+  box.appendChild(end);
+  const scale = Math.min(1, box.clientHeight / end.offsetHeight);
+  end.style.transform = `scale(${scale})`;
+  return { scale, text: `${words(first, head)} ⋯ ${words(last - tail + 1, tail)}` };
+}
+window.state = (side, clock, fast, hold) => {
+  byId('clock').textContent = clock;
+  byId('fast').textContent = fast;
+  byId('wl').className = `win${side === 'l' ? ' live' : ''}`;
+  byId('wr').className = `win${side === 'r' ? ' live' : ''}`;
+  byId('c').classList.toggle('still', hold);
+  byId('end')?.remove();
+  byId('term').style.visibility = '';
+  return hold ? still() : follow();
+};
+</script>

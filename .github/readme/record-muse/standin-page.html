@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf8">
+<title>Stand-in page</title>
+<style>
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 18px Inter, "Noto Sans", Arial, sans-serif; background: #fff; color: #1b1f27 }
+header { padding: 14px 20px; border-bottom: 1px solid #d9dde5; font-weight: 700; color: #b42318 }
+#log { flex: 1; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; padding: 16px 20px }
+#log p { margin: 0; padding: 10px 14px; border-radius: 14px; background: #f0f2f6; white-space: pre-wrap; align-self: flex-start; max-width: 90% }
+#log p.me { align-self: flex-end; background: #dbe8ff }
+textarea { margin: 0 20px 18px; padding: 12px 14px; border-radius: 14px; border: 1px solid #c3c9d4; font: inherit; resize: none; outline: none }
+</style>
+<header>STAND-IN PAGE · this is not Muse</header>
+<div id="log"></div>
+<textarea id="box" rows="1" placeholder="Message the stand-in" autofocus></textarea>
+<script>
+function show(text, mine) {
+  const p = document.createElement('p');
+  p.textContent = text; if (mine) p.className = 'me';
+  document.getElementById('log').appendChild(p);
+}
+const box = document.getElementById('box');
+box.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); if (box.value) show(box.value, true); box.value = ''; } });
+box.focus();
+</script>
