@@ -793,13 +793,18 @@ function heldBecause(store,claim) {
   return `${worker} was lent a tool that acts outside Dalan, so its run may still use it`;
 }
 
+// What a job that stays with this worker waits for. A computer approved from an app takes no job once its approval has ended,
+// also one that it had, until a new click approves it again under the same name.
+const approvalEnded=(store,worker)=>{ try { return store.approvalEnded?.(worker)===true; } catch { return false; } };
+const endedText=worker=>`The approval of ${worker} has ended, so it can no longer take this job unless that computer is approved again in the app.`;
+
 // The expired run keeps the job, because nothing shows that it stopped. No worker will say so, so the bridge does, when
 // the hold is made: why, and what frees it.
 export function afterHold(store,old,capped) {
   if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return;
   // Of a refused job nothing says what would let it pass on.
   const worker=old.worker, because=refusedOf(store.db,old.request_id)?'':`: ${heldBecause(store,old)??`${worker} may still be running`}`;
-  tellOnce(store,old,'held',`${worker} ${capped?'did not finish this job within its time limit':'went quiet on this job'}, and Dalan cannot tell that its run stopped${because}. The job stays with ${worker}.`);
+  tellOnce(store,old,'held',`${worker} ${capped?'did not finish this job within its time limit':'went quiet on this job'}, and Dalan cannot tell that its run stopped${because}. ${approvalEnded(store,worker)?endedText(worker):`The job stays with ${worker}.`}`);
 }
 
 // Runs after an expired run (silence, lease, or never started) requeued the job.
@@ -807,6 +812,7 @@ export function afterExpiry(store,old) {
   if(!carrying(store)||!ordinary(store,assignmentRow(store.db,old.request_id))) return null;
   const moved=tryMove(store,old,'worker_dark');
   if(moved) return {moved};
+  if(approvalEnded(store,old.worker)) { tellOnce(store,old,'ended',`${old.worker} went quiet on this job. ${endedText(old.worker)}`); return null; }
   const later=awaitCheck(store,old), copy=later?null:awaitCopy(store,old);
   if(copy==='making') return null;
   tellOnce(store,old,'wait',`${old.worker} went quiet on this job${later||copy?'':noOther(store,old)}. It waits for ${old.worker}.${later==='running'?CHECK.running:later?CHECK.unproved(old.request_id):copy?COPY_FAILED:''}`);
@@ -947,6 +953,10 @@ const UNCLAIMED_PASS_MS=10_000;
 const MOVED_AT="COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),'')";
 // Of a lifecycle event `e` of assignment `a`: it is later than the job's last change of worker.
 const SINCE_MOVE="e.id>COALESCE((SELECT max(m.id) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),0)";
+// Whether the sender has read, since that change, that the job waits for its worker. That stops being true when the approval of
+// the worker ends, which is told once more.
+const TOLD=reasons=>`EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN (${reasons}) AND ${SINCE_MOVE})`;
+const TOLD_WAITS=TOLD("'owner_told:wait','owner_told:unclaimed'"), TOLD_ENDED=TOLD("'owner_told:ended'");
 export function noticeUnclaimed(store,limit=20) {
   const ms=store.limits?.claimSilenceMs;
   if(!carrying(store)||!(ms>0)) return;
@@ -965,34 +975,35 @@ export function noticeUnclaimed(store,limit=20) {
     if(passUnclaimed(store,row.request_id,row.since,ms)) passed++;
   }
   passAbandoned(store,before,ms,limit);
-  const query=store.db.prepare(`SELECT c.*,max(c.abandoned_at,${MOVED_AT}) waiting_since FROM assignments a JOIN claims c USING(request_id)
+  const query=store.db.prepare(`SELECT c.*,max(c.abandoned_at,${MOVED_AT}) waiting_since,${TOLD_WAITS} told FROM assignments a JOIN claims c USING(request_id)
     WHERE a.status='queued' AND c.state='abandoned' AND c.abandoned_at<=? AND ${MOVED_AT}<=?
-    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN ('owner_told:wait','owner_told:unclaimed') AND ${SINCE_MOVE})
+    AND NOT ${TOLD_ENDED}
     AND NOT EXISTS(SELECT 1 FROM question_parks p WHERE p.request_id=a.request_id AND p.state='parked')
     AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
     ORDER BY c.abandoned_at`);
   // Counted after the rows that are never told, so old ones of those cannot take up every place.
-  const rows=[];
+  const rows=[], news=job=>!job.told||approvalEnded(store,job.worker);
   for(const claim of query.iterate(before,before)) {
-    if(ordinary(store,assignmentRow(store.db,claim.request_id))) rows.push(claim);
+    if(news(claim)&&ordinary(store,assignmentRow(store.db,claim.request_id))) rows.push(claim);
     if(rows.length>=limit) break;
   }
   // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody.
-  const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker,max(a.created_at,${MOVED_AT}) waiting_since FROM assignments a
+  const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker,max(a.created_at,${MOVED_AT}) waiting_since,${TOLD_WAITS} told FROM assignments a
     WHERE a.status='queued' AND a.created_at<=? AND ${MOVED_AT}<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
-    AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason='owner_told:unclaimed' AND ${SINCE_MOVE})
+    AND NOT ${TOLD_ENDED}
     AND NOT EXISTS(SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=a.request_id)
     ORDER BY a.created_at`);
   for(const job of untaken.iterate(before,before)) {
     if(rows.length>=limit) break;
-    if(ordinary(store,assignmentRow(store.db,job.request_id))&&!called(store,job.worker,ms)) rows.push(job);
+    if(news(job)&&ordinary(store,assignmentRow(store.db,job.request_id))&&!called(store,job.worker,ms)) rows.push(job);
   }
   if(!rows.length) return;
   store.inTransaction(()=>{
     for(const claim of rows) {
       const {worker}=claim, ledger=readRow(store.db,claim.request_id)?.ledger;
+      if(approvalEnded(store,worker)) { tellOnce(store,claim,'ended',endedText(worker)); continue; }
       // A worker that had the job and gave it up has taken it: say that it has not taken it again.
       const had=claim.claim_id&&store.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='claimed' AND worker=? LIMIT 1").get(claim.request_id,worker);
       const kept=had&&ledger?.handOver===true&&keptBy(store.db,ledger,claim.request_id,claim.claim_id);

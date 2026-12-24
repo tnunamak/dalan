@@ -808,6 +808,7 @@ if(builtinMode) {
     clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
+  store.approvalEnded=worker=>as.store.approvalEnded(worker);
 }
 // Workers made for lenders. A job that names no worker never goes to one, also in a run without the line or without the
 // built-in sign-in.

@@ -6,10 +6,13 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { AsStore } from '../src/as-store.mjs';
 import { APP_LINE_ERRORS } from '../src/app-line-messages.mjs';
 import { serveAppLine } from '../src/app-approval.mjs';
 import { claimQueued } from '../src/demo-worker.mjs';
-import { appWorld, job, lender, pass, passRequest, rpc, session, submitJob } from '../src/test-support/app-line-fixture.mjs';
+import { every, until } from '../src/test-support/until.mjs';
+import { appWorld, job, lender, pairHostedWorker, pass, passRequest, rpc, session, submitJob } from '../src/test-support/app-line-fixture.mjs';
 
 const cleanups = [];
 const hooks = { after: fn => cleanups.push(fn) };
@@ -153,6 +156,50 @@ describe('the app ends an approval', () => {
     assert.deepEqual(answer.standing, [who.one.click]);
     assert.deepEqual(answer.unknown, [strange]);
     assert.equal((await ask(world, who)).status, 200);
+  });
+});
+
+describe('the sender reads that the approval ended', () => {
+  after(cleanUp);
+
+  test('a computer counts as ended by the app, the command and the list, and not once it is approved again', async () => {
+    const { world, app } = await inWorld();
+    const auth = new AsStore(path.join(world.home, '.config/dalan/as.sqlite'));
+    cleanups.push(() => auth.close());
+    const who = await approved(app);
+    assert.deepEqual([auth.approvalEnded(who.one.worker), auth.approvalEnded('local')], [false, false]);
+    await app.ask('end', { click: who.one.click });
+    assert.equal(auth.approvalEnded(who.one.worker), true);
+    await approved(app, lender(who.one.worker));
+    assert.equal(auth.approvalEnded(who.one.worker), false);
+    world.must('connect', 'revoke', who.one.worker);
+    assert.equal(auth.approvalEnded(who.one.worker), true);
+    await approved(app, lender(who.one.worker));
+    await app.standing([]);
+    assert.equal(auth.approvalEnded(who.one.worker), true);
+    // A worker of the owner's own whose sign-in is revoked had no approval from an app.
+    await pairHostedWorker(world, 'local');
+    world.must('connect', 'revoke', 'local');
+    assert.equal(auth.approvalEnded('local'), false);
+  });
+
+  test('a job whose lender was removed says so once its run has expired', async () => {
+    let { world, app } = await inWorld();
+    const who = await approved(app), id = submitJob(world, who.one.worker);
+    const call = await session(world, who.approval, await pass(world, who.approval, who.one));
+    await claimQueued(call, id, 'lender');
+    await app.ask('end', { click: who.one.click });
+    await app.stop();
+    // The hour of the lease passes while Dalan is off.
+    const file = path.join(world.home, '.local/share/dalan/bridge.db'), db = new DatabaseSync(file);
+    const past = new Date(Date.now() - 7_200_000).toISOString();
+    db.prepare('UPDATE claims SET claimed_at=?,last_claim_activity_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(past, past, past, id);
+    db.close();
+    app = await world.start();
+    let read;
+    await until(() => (read = job(world, id)).status === 'queued', every(250), { timeoutMs: 30_000, label: 'the run to expire' });
+    assert.match(read.dalan_notice ?? '', /^lender-a1 went quiet on this job\. The approval of lender-a1 has ended, so it can no longer take this job unless that computer is approved again in the app\./);
+    assert.doesNotMatch(read.dalan_notice, /waits for/);
   });
 });
 
