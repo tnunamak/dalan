@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "pending",
-    "head_sha": "6984df58584247894a38fde088de8754741ebc24",
+    "review_id": "mu-1059f-last (at 3df59508d262441b0b1f0064f0b10fed46a3ccc7)",
+    "head_sha": "3df59508d262441b0b1f0064f0b10fed46a3ccc7",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.113",
     "release_id": "v0.9.113",
-    "commit": "6984df58584247894a38fde088de8754741ebc24"
+    "commit": "3df59508d262441b0b1f0064f0b10fed46a3ccc7"
   },
   "rollback_proof": {
     "status": "not_observed",
