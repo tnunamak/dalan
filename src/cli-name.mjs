@@ -31,24 +31,15 @@ function firstDalan(folders) {
   return null;
 }
 
-const everyFolder = env => env.PATH == null ? [] : env.PATH.split(path.delimiter);
-// Whether npx started this very Dalan, or handed over to the service's package. A checkout, or an installed Dalan, in a program that
-// npx started also sees npm_command=exec: the first is no package, and the second is on the person's own PATH.
-function startedByNpx(self, env) {
-  if (inNpxCache(self)) return true;
-  return env.npm_command === 'exec' && firstDalan(ownPathFolders(env)) !== self
-    && (env.DALAN_FOLLOWED === '1' || /[\\/]node_modules[\\/]/.test(self ?? '') || firstDalan(everyFolder(env)) === self);
-}
-
-// Whether this person has Dalan through npx only: npx started it, and no `dalan` is installed. A bare `dalan` is then a command that
-// their shell does not find.
+// Whether this person has Dalan through npx only: npx started it (or started the program that started it, such as the MCP server
+// of a coding agent), and no `dalan` is installed. A bare `dalan` is then a command that their shell does not find.
 export function onlyThroughNpx(argv1, env = process.env) {
-  return startedByNpx(real(path.resolve(argv1 ?? defaultBin)), env) && firstDalan(ownPathFolders(env)) === null;
+  return (env.npm_command === 'exec' || inNpxCache(real(path.resolve(argv1 ?? defaultBin)))) && firstDalan(ownPathFolders(env)) === null;
 }
 
 export function cliCommand(argv1, env = process.env) {
   const self = real(path.resolve(argv1 ?? defaultBin));
-  if (self && firstDalan(everyFolder(env)) === self) return startedByNpx(self, env) ? NPX_DALAN : 'dalan';
+  if (self && firstDalan(env.PATH == null ? [] : env.PATH.split(path.delimiter)) === self) return env.npm_command === 'exec' ? NPX_DALAN : 'dalan';
   // A path inside npx's cache ends when that cache is cleaned. And where an installed service handed this run to its own
   // package (follow-current.mjs), that package is not what the person typed.
   if (inNpxCache(self) || (env.DALAN_FOLLOWED === '1' && onlyThroughNpx(argv1, env))) return NPX_DALAN;
