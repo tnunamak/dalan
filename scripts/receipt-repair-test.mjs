@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import './require-host-checks.mjs';
+import './require-host-sandbox.mjs';
 // Receipts must identify what ran (repair round 1). Regressions: an ignored program the digest used to skip; tracked files under
-// node_modules; excluded directories reported as incomplete coverage; an install that rewrites a tracked file before the check;
+// node_modules; excluded directories reported as incomplete coverage; an install that rewrites a tracked file in the private copy;
 // pid reuse in the stop cleanup; 350 untracked files and the complete omission list in an artifact.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,7 +23,6 @@ const { hostGitEnv } = await import('../src/projects.mjs');
 const run = (cmd, args, cwd) => { const x = spawnSync(cmd, args, { cwd, encoding: 'utf8' }); if (x.status !== 0) throw new Error(x.stderr || x.stdout); return x.stdout.trim(); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const NODE = '/runtime/node';
-const def = spec => JSON.stringify({ checks: { default: { timeout_ms: 30000, output_bytes: 65536, ...spec } } });
 
 fs.mkdirSync(path.join(home, '.config/git'), { recursive: true });
 fs.writeFileSync(path.join(home, '.config/git/ignore'), 'CLAUDE.md\nsecret-*.cjs\n**/hidden/\n');
@@ -36,30 +35,16 @@ fs.mkdirSync(path.join(repo, 'node_modules'));
 fs.writeFileSync(path.join(repo, 'node_modules/tracked.cjs'), 'console.log("TRACKED_V1");\n');
 fs.mkdirSync(path.join(repo, 'locked')); fs.writeFileSync(path.join(repo, 'locked/data.txt'), 'tracked\n');
 fs.mkdirSync(path.join(repo, 'libdir')); fs.writeFileSync(path.join(repo, 'libdir/data.txt'), 'tracked\n');
-fs.writeFileSync(path.join(repo, '.dot-bridge.json'), def({ argv: [NODE, 'run.cjs'] }));
 run('git', ['add', '-A', '-f'], repo); run('git', ['commit', '-qm', 'base'], repo);
 const base = run('git', ['rev-parse', 'HEAD'], repo);
 process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 const store = new Store(path.join(home, 'db.sqlite'));
 const ws = new Workspace(store);
-// Enabling the backend alone does not authorize this legacy fixture. Probe the
-// real policy before expecting a check receipt, and prove refusal writes none.
-const { hostCheckRefusal } = await import('../src/host-execution-policy.mjs');
-const fixtureRefusal = hostCheckRefusal({}, 'example-owner/fixture', 'default');
-if (fixtureRefusal) {
-  try {
-    const id = 'req_' + randomUUID();
-    store.submit({ schema_version: 1, request_id: id, brief: 'fixture', inputs: [{ github_repo: 'example-owner/fixture', base_sha: base }], expected_output: 'patch', execution_scope: 'implementation' }, 'thread', 'environment', 'owner');
-    const claim = store.claim(id, 'dot', 'subject', 99).claim_id;
-    const refused = await ws.check(id, claim, 'subject', 'default');
-    assert.equal(refused.status, 'capability_not_available');
-    assert.equal(refused.reason, fixtureRefusal);
-    assert.equal(store.db.prepare('SELECT count(*) AS n FROM check_runs').get().n, 0);
-    console.log('SKIP receipt execution journeys: ' + fixtureRefusal + ' (refusal and absent receipt verified)');
-    process.exitCode = 77;
-  } finally { store.db.close(); fs.rmSync(home, { recursive: true, force: true }); }
-  process.exit(process.exitCode);
-}
+// The commands are the owner's. A section that needs another command plays the owner again.
+const { writeOwnerHostChecks } = await import('./lib/owner-host-checks.mjs');
+const plain = { argv: [NODE, 'run.cjs'] };
+const ownerRuns = spec => writeOwnerHostChecks(home, 'example-owner/fixture', { default: { timeout_ms: 30000, output_bytes: 65536, ...spec } });
+ownerRuns(plain);
 
 function assignment() {
   const id = `req_${randomUUID()}`, payload = { schema_version: 1, request_id: id, brief: 'fixture', inputs: [{ github_repo: 'example-owner/fixture', base_sha: base }], expected_output: 'patch', execution_scope: 'implementation' };
@@ -76,10 +61,19 @@ async function check(a) {
   return { row, ev: JSON.parse(row.evidence), text: ws.artifact(row.output_artifact_id, a.id).bytes.toString() };
 }
 const tree = ev => ev.input_tree_sha256 ?? ev.candidate_tree_sha256;
+const untracked = (a, folder, count) => {
+  fs.mkdirSync(path.join(a.dir, folder));
+  for (let i = 0; i < count; i++) fs.writeFileSync(path.join(a.dir, folder, `file-${String(i).padStart(6, '0')}.txt`), 'x\n');
+};
+// The real run, with only its stop record replaced: what a receipt says when the bridge could not prove that everything ended.
+const withUnprovenStop = async fn => {
+  ws.runConfined = async (...args) => ({ ...await Workspace.prototype.runConfined.apply(ws, args), stop: { verified: false, reason: 'test_forced_unverified', remaining_pids: [] } });
+  try { return await fn(); } finally { delete ws.runConfined; }
+};
 const names = x => (Array.isArray(x) ? x : x?.preview ?? []);
 
 const results = [];
-const section = async (name, fn) => { try { await fn(); results.push([name, 'PASS']); } catch (e) { results.push([name, `FAIL: ${String(e.message).split('\n')[0].slice(0, 160)}`]); } };
+const section = async (name, fn) => { ownerRuns(plain); try { await fn(); results.push([name, 'PASS']); } catch (e) { results.push([name, `FAIL: ${String(e.message).split('\n')[0].slice(0, 160)}`]); } };
 try {
   const noEquality = ev => {
     assert(ev.not_identified.startsWith('Ignored files, generated or dependency directories'), 'not_identified is present');
@@ -87,7 +81,7 @@ try {
     assert.match(ev.observed, /candidate source/);
     for (const key of ['coverage', 'complete', 'identical', 'differs_from_base', 'applies_to_current_tree']) assert(!(key in ev), `no ${key} field`);
     assert.doesNotMatch(ev.observed, /identical|exact executed|same program|covered files|every file/i, 'no wording that implies equality or full coverage');
-    assert.match(ev.claims.source_observation, /not proof of the executed bytes and not an immutable snapshot/);
+    assert.match(ev.claims.source_observation, /observed before copying\. .*not exported or hashed by this receipt/);
   };
   // 1. A committed definition runs an ignored program. The receipt does not claim to identify it: the candidate source is the same for both runs.
   await section('1 ignored program is not claimed', async () => {
@@ -120,19 +114,19 @@ try {
     assert(names(after.ev.changed_paths).includes('node_modules/tracked.cjs'));
   });
 
-  // 3. Install rewrites a tracked file; the check receipt names the check input, which differs from the install input.
+  // 3. Install rewrites a tracked file in the private copy: the check sees it, the job's folder does not, and the receipt does not
+  // pass the install input off as the check input.
   await section('3 install rewrites tracked file', async () => {
     const a = assignment();
-    fs.writeFileSync(path.join(a.dir, '.dot-bridge.json'), def({ install_argv: [NODE, '-e', 'require("fs").writeFileSync("run.cjs","console.log(\\"AFTER\\");\\n")'], argv: [NODE, 'run.cjs'] }));
+    ownerRuns({ install_argv: [NODE, '-e', 'require("fs").writeFileSync("run.cjs","console.log(\\"AFTER\\");\\n")'], argv: [NODE, 'run.cjs'] });
+    const before = fs.readFileSync(path.join(a.dir, 'run.cjs'), 'utf8');
     const r = await check(a);
-    assert.equal(r.ev.phase, 'check'); assert(r.text.includes('AFTER'));
-    assert(r.ev.install_input_tree_sha256, 'the install input has its own digest');
-    assert.notEqual(r.ev.install_input_tree_sha256, tree(r.ev), 'the check input is not the install input');
-    assert.equal(r.ev.check_input_differs_from_install_input, true);
-    assert.deepEqual(r.ev.install_changed_paths.preview, ['run.cjs']);
-    assert(names(r.ev.install_changed_paths).includes('run.cjs'));
-    assert(names(r.ev.changed_paths).includes('run.cjs'), 'the diff in the receipt is taken after the install');
-    assert.match(r.ev.observed, /install phase changed the candidate source before the check ran: run\.cjs/);
+    assert.equal(r.ev.phase, 'check'); assert(r.text.includes('AFTER') && !r.text.includes('BEFORE'), 'the check ran what the install wrote');
+    assert.equal(fs.readFileSync(path.join(a.dir, 'run.cjs'), 'utf8'), before, 'the job\'s folder is unchanged');
+    assert.match(r.ev.install_input_tree_sha256, /^[0-9a-f]{40}$/, 'the install input has its own digest');
+    assert.equal(tree(r.ev), null); assert.equal(r.ev.input_tree_unavailable, 'private_execution_copy_after_install');
+    assert.equal(r.ev.input_diff_sha256, null);
+    assert.equal(r.ev.check_input_differs_from_install_input, 'unknown', 'not claimed to be equal');
     assert.equal(r.ev.tree_mutated_by_check, null, 'private execution copy mutations are not exported');
     assert.equal(ws.result(a.id, a.claim, 'subject').checks[0].applies_to_current_diff, true);
     // a later edit makes the receipt stale: its diff digest no longer matches
@@ -173,7 +167,7 @@ try {
       const a = assignment();
       fs.rmSync(path.join(a.dir, 'libdir'), { recursive: true }); fs.symlinkSync(outside, path.join(a.dir, 'libdir'));
       const r = await check(a);
-      assert.equal(r.ev.source_observation, 'observed'); digests.push([tree(r.ev), JSON.stringify(r.ev.changed_paths.preview)]);
+      assert.match(tree(r.ev), /^[0-9a-f]{40}$/); digests.push([tree(r.ev), JSON.stringify(r.ev.changed_paths.preview)]);
       assert(names(r.ev.changed_paths).includes('libdir/data.txt'), 'the tracked file is gone from git\'s view of the path');
     }
     assert.deepEqual(digests[0], digests[1], 'the observation does not depend on what the outside directory holds');
@@ -188,21 +182,21 @@ try {
     } finally {
       clearTimeout(fifoTimer);
     }
-    assert.equal(r.ev.source_observation, 'observed');
+    assert.match(tree(r.ev), /^[0-9a-f]{40}$/);
   });
 
   // 4. 350 untracked files: 150 are left out of the diff. The receipt counts them all, previews 100, and the artifact lists every one.
   await section('4 350 files, omission artifact', async () => {
     const a = assignment();
-    fs.writeFileSync(path.join(a.dir, '.dot-bridge.json'), def({ argv: [NODE, '-e', 'const fs=require("fs");fs.mkdirSync("many");for(let i=0;i<350;i++)fs.writeFileSync("many/f"+String(i).padStart(3,"0")+".txt","x"+i+"\\n")'] }));
+    untracked(a, 'many', 350);
     const r = await check(a);
-    const om = r.ev.post_run_diff_omissions;
+    const om = r.ev.diff_omissions;
     assert.equal(om.total, 150, JSON.stringify(om).slice(0, 200)); assert.equal(om.preview.length, 100); assert.equal(om.truncated, true);
     assert(r.ev.detail_artifact_id, 'the receipt names the artifact');
     const detail = JSON.parse(ws.artifact(r.ev.detail_artifact_id, a.id).bytes.toString());
-    assert.equal(detail.lists.post_run_diff_omissions.length, 150, 'the artifact holds the complete list');
-    assert.equal(new Set(detail.lists.post_run_diff_omissions.map(x => x.path)).size, 150);
-    assert(detail.lists.post_run_diff_omissions.every(x => x.reason === 'too_many_untracked_files'));
+    assert.equal(detail.lists.input_diff_omissions.length, 150, 'the artifact holds the complete list');
+    assert.equal(new Set(detail.lists.input_diff_omissions.map(x => x.path)).size, 150);
+    assert(detail.lists.input_diff_omissions.every(x => x.reason === 'too_many_untracked_files'));
     assert.deepEqual(detail.truncated, {}); assert.equal(r.ev.detail_artifact_truncated, undefined);
     assert.match(r.ev.observed, new RegExp(`left out of the diff; the complete list is in artifact ${r.ev.detail_artifact_id}`));
   });
@@ -226,7 +220,7 @@ try {
   // 7. The receipt sentence about the detail artifact is true when the artifact is cut (12,000 untracked files).
   await section('7 truncated artifact sentence', async () => {
     const a = assignment();
-    fs.writeFileSync(path.join(a.dir, '.dot-bridge.json'), def({ argv: [NODE, '-e', 'const fs=require("fs");fs.mkdirSync("bulk");for(let i=0;i<12000;i++)fs.writeFileSync("bulk/file-"+String(i).padStart(6,"0")+".txt","x\\n")'] }));
+    untracked(a, 'bulk', 12000);
     const r = await check(a);
     const detail = JSON.parse(ws.artifact(r.ev.detail_artifact_id, a.id).bytes.toString());
     assert.equal(detail.complete, false); assert.match(detail.note, /^PARTIAL/);
@@ -249,19 +243,14 @@ try {
     assert(ws.diff(a.dir, base).patch.includes('secret-evil.cjs'), 'and in the diff');
     assert.equal(after.ev.candidate_differs_from_base, true);
   });
-  // 9 and 10. The stop text follows the recorded stops; an unverified install stop means the check input is not recorded as observed.
-  await section('9 stop text; 10 install stop unverified', async () => {
-    const withInstall = () => { const a = assignment(); fs.writeFileSync(path.join(a.dir, '.dot-bridge.json'), def({ install_argv: [NODE, '-e', '0'], argv: [NODE, 'run.cjs'] })); return a; };
-    const good = await check(withInstall());
-    assert.match(good.ev.claims.trusted_bridge_execution, /Stop verified for every phase\./); assert.equal(good.ev.source_observation, 'observed');
-    process.env.DOT_BRIDGE_TEST_STOP = 'unverified';
-    try {
-      const bad = await check(withInstall());
-      assert(bad.row, 'the check row is kept');
-      assert.match(bad.ev.claims.trusted_bridge_execution, /Stop NOT verified: install \(test_forced_unverified\)/); assert.doesNotMatch(bad.ev.claims.trusted_bridge_execution, /Stop verified/);
-      assert.equal(bad.ev.source_observation, 'unavailable'); assert.equal(bad.ev.input_tree_sha256, null); assert.equal(bad.ev.input_tree_unavailable, 'install_stop_unverified');
-      assert.equal(bad.ev.input_diff_sha256, null); assert.notEqual(bad.ev.candidate_differs_from_base, false);
-    } finally { delete process.env.DOT_BRIDGE_TEST_STOP; }
+  // 9. The stop text follows the recorded stops.
+  await section('9 stop text', async () => {
+    ownerRuns({ install_argv: [NODE, '-e', '0'], argv: [NODE, 'run.cjs'] });
+    const good = await check(assignment());
+    assert.match(good.ev.claims.trusted_bridge_execution, /Stop verified for every phase\./);
+    const bad = await withUnprovenStop(() => check(assignment()));
+    assert.match(bad.ev.claims.trusted_bridge_execution, /Stop NOT verified: install \(test_forced_unverified\); check \(test_forced_unverified\)/);
+    assert.doesNotMatch(bad.ev.claims.trusted_bridge_execution, /Stop verified/);
   });
   // 11. matches_current_diff survives as a deprecated alias.
   await section('11 matches_current_diff alias', async () => {
@@ -335,21 +324,14 @@ try {
       assert.equal(r.status, 0, 'the lookup succeeded'); assert.equal(r.stdout.trim().length, secret.length, 'and returned a token of the expected length');
     } finally { if (saved.x === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved.x; process.env.PATH = saved.p; }
   });
-  // 16. The stop hook runs the real verification (and sweep) first; an unverified check stop makes the post-run observation unavailable;
-  // a failed check-ignore is recorded, not read as "none ignored".
-  await section('16 stop hook, check-phase stop, check-ignore failure', async () => {
-    const a = assignment();
-    fs.writeFileSync(path.join(a.dir, '.dot-bridge.json'), def({ install_argv: [NODE, '-e', '0'], argv: [NODE, '-e', 'const {spawn}=require("child_process");spawn(process.execPath,["-e","setTimeout(()=>{},30000)"],{detached:true,stdio:"ignore"}).unref();'] }));
-    process.env.DOT_BRIDGE_TEST_STOP = 'check-unverified';
-    try {
-      const r = await check(a);
-      assert.equal(r.ev.sandbox_stop.check.verified, false); assert.equal(r.ev.sandbox_stop.check.reason, 'test_forced_unverified');
-      assert.equal(r.ev.sandbox_stop.install.verified, true);
-      const leftover = spawnSync('ps', ['-eo', 'pid=,args=']).stdout.toString().split('\n').filter(l => l.includes('setTimeout(()=>{},30000)') && !l.includes('ps -eo'));
-      assert.deepEqual(leftover, [], 'the real verification ran: the leftover process was not left alive');
-      assert.equal(r.ev.source_observation, 'unavailable'); assert.equal(r.ev.post_run_tree_unavailable, 'private_execution_copy_not_exported'); assert.equal(r.ev.post_run_diff_error, undefined);
-      assert.equal(r.ev.tree_mutated_by_check, null); assert.match(r.ev.claims.trusted_bridge_execution, /Stop NOT verified: check \(test_forced_unverified\)/);
-    } finally { delete process.env.DOT_BRIDGE_TEST_STOP; }
+  // 16. A program that a check leaves behind is ended with the check; a failed check-ignore is recorded, not read as "none ignored".
+  await section('16 leftover program, check-ignore failure', async () => {
+    ownerRuns({ argv: [NODE, '-e', 'const {spawn}=require("child_process");spawn(process.execPath,["-e","setTimeout(()=>{},30016)"],{detached:true,stdio:"ignore"}).unref();'] });
+    const a = await check(assignment());
+    assert.equal(a.ev.exit_code, 0); assert.equal(a.ev.sandbox_stop.check.verified, true);
+    const leftover = spawnSync('ps', ['-eo', 'pid=,args=']).stdout.toString().split('\n').filter(l => l.includes('setTimeout(()=>{},30016)') && !l.includes('ps -eo'));
+    assert.deepEqual(leftover, [], 'the leftover program is gone');
+    ownerRuns(plain);
     const b = assignment();
     ws.noteIgnoredWritten(b.id, b.dir, ['../outside-the-repository']);
     const c = await check(b);

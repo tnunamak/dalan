@@ -58,14 +58,16 @@ test('a job left open by an earlier start does not stop the next one: the demo j
   const name = 'left-open';
   const start = async () => { const run = await liveTry(name); try { await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]); } catch (error) { await run.close(); throw error; } return run; };
   // A worker takes the job of the first start, and everything stops before it has finished.
-  let run = await start(), jobId;
-  try {
-    jobId = /Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut)[1];
+  const takenHalfway = async run => {
+    const jobId = /Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut)[1];
     const url = await tryUrl(run), pairing = await beginPairing(url, { redirect: 'http://localhost:43191/callback', clientName: 'stops halfway' });
     await run.until(/Approve this connection for worker "local"\? /);
     run.input.write('y\n');
     await (await openSession(url, await pairing.complete()))('claim', { request_id: jobId, claimant: 'stops halfway' });
-  } finally { await run.close(); }
+    return jobId;
+  };
+  let run = await start(), jobId;
+  try { jobId = await takenHalfway(run); } finally { await run.close(); }
 
   run = await start();
   try {
@@ -77,6 +79,16 @@ test('a job left open by an earlier start does not stop the next one: the demo j
   fs.writeFileSync(path.join(run.home, '.demo-job'), jobId);
   run = await start();
   try { assert.match(run.fullOut, /Self-check passed/); assert.equal(fs.existsSync(path.join(run.home, '.demo-job')), false); } finally { await run.close(); }
+
+  // The owner cancels a job whose worker died, stops the trial and starts it again: it starts, whether or not the place is free yet.
+  run = await start();
+  try {
+    jobId = await takenHalfway(run);
+    const cancelled = spawnSync(process.execPath, [dalanBin, 'cancel', jobId], { env: { PATH: process.env.PATH, HOME: run.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' });
+    assert.equal(cancelled.status, 0, cancelled.stderr);
+  } finally { await run.close(); }
+  run = await start();
+  try { assert.match(run.fullOut, /Self-check (?:passed|skipped)/); assert.doesNotMatch(run.fullOut, /capacity_full/); } finally { await run.close(); }
 });
 
 
