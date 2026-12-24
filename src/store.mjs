@@ -9729,7 +9729,7 @@ export class Store {
       if(releaseReservations&&this.db.prepare('DELETE FROM admission_reservations').run().changes>0) this.laneFreed();
     });
   }
-  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
+  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); for(const worker of this.workers.workers.keys()) this.updatePickupClock(worker); return {paused:!!reason,reason:reason||null}; }); }
   w2CancellationActor(id) {
     return this.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type='cancelled' ORDER BY id DESC LIMIT 1").get(id)?.actor??null;
   }
@@ -10558,8 +10558,10 @@ export class Store {
   }
   updatePickupClock(worker,at=this.stamp()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
-    this.deadlines.clock(worker,at,this.allDeadlineLanesStarted(worker));
+    this.deadlines.clock(worker,at,this.pickupClockStopped(worker));
   }
+  // Nobody can take a job while the owner has paused handing them out, so that time is no wait for the worker.
+  pickupClockStopped(worker) { return this.paused()||this.allDeadlineLanesStarted(worker); }
   dotLivenessSnapshot(eligible,policy) {
     const worker='dot',empty={state:'unknown'};
     if(!policy||this.paused()||!this.workers.workers.has(worker)||this.holdingBreak(worker)||
@@ -10590,13 +10592,14 @@ export class Store {
   sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder) { return this.inTransaction(()=>{
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
-      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
+      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.pickupClockStopped(worker)});
     this.scanPickupNotices();
     const {ready,capacity}=this.dotLivenessSnapshot(eligible,policy);
     return observeDotLiveness(this,{policy,ready,capacity,recheck:id=>this.dotLivenessRecheck(id,eligible('dot').has(id))});
   }); }
   // Why a waiting job's pickup clock is or is not running now. Only 'eligible' can count toward a pickup notice.
   pickupStageState(row,capacityOf) {
+    if(this.paused()) return 'held';
     const capacity=capacityOf(row.worker);
     if(capacity.state!=='known') return 'unknown';
     if(!(capacity.free_lanes>0)) return this.allDeadlineLanesStarted(row.worker)?'held':'full';
