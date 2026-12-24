@@ -34,6 +34,7 @@ import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_WAITING } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
+import { bridgeKnowsName } from '../src/trial-agent.mjs';
 import { formatStatusScreen, formatStatusSummary, ownerAttentionLine, statusVerdict, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
@@ -1312,8 +1313,8 @@ async function main() {
           try { had=(await request('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})).target_worker; } catch {}
           if(policy.workers.has(had)&&(repoAsked===undefined||policy.allowsRepo(had,repoAsked))) throw earlierWorkerRefusal(policy,had,earlier);
         }
-        // In a trial the user may name the connected agent. Only the bridge knows which one that is, so it decides.
-        const agentName=freshExplicit&&!policy.legacy&&ownWorkers(policy).length===1&&fs.existsSync(path.join(home,'.dalan-trial'))&&!policy.workers.has(worker);
+        // In a trial the user may name the connected agent, for any kind of job; the bridge decides (trial-agent.mjs).
+        const agentName=!routing&&bridgeKnowsName(home,policy,worker);
         const targets=routing?.allowed_workers??(unnamed
           ?(repoAsked===undefined?ownWorkers(policy):ownWorkers(policy).filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
           :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;

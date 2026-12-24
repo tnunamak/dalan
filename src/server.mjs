@@ -78,7 +78,7 @@ import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
 import { startLine } from './worker-prompt.mjs';
-import { agentOf, agentStartLine, shownAgent, trialWorkerFor } from './trial-agent.mjs';
+import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor } from './trial-agent.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
@@ -577,10 +577,20 @@ const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionSti
 const askedTrialWorker=builtinMode?readEnv('DALAN_TRIAL_WORKER'):undefined;
 const trialWorker=askedTrialWorker&&fs.existsSync(path.join(home,'.dalan-trial'))?askedTrialWorker:undefined;
 if(askedTrialWorker&&!trialWorker) log({kind:'trial_setting_ignored',setting:'DALAN_TRIAL_WORKER',reason:'this home is not a trial home'});
-// The agent signed in to a trial's one worker, or null: also on every bridge that is not a trial.
+// The agent signed in to a trial's one worker, or null: also on every bridge that is not a trial. An approved agent that never
+// fetched its token cannot take a job, so it is not signed in; one with only a renewable sign-in left is.
+const agentAt=connection=>agentOf(connection,as.store.clientRows().find(row=>row.client_id===connection.client_id)?.metadata.client_name);
 const trialAgent=()=>{
   const connection=trialWorker&&as?.store.activeConnection(trialWorker);
-  return connection?agentOf(connection,as.store.clientRows().find(row=>row.client_id===connection.client_id)?.metadata.client_name):null;
+  return connection&&as.store.signedIn(connection)?agentAt(connection):null;
+};
+// `sent_to` for a job that is already here: the agent that took it, which may have been replaced since. While nobody has it,
+// it goes to the one that is signed in now. A job whose taker is not on record names nobody.
+const takerOfJob=(requestId,agent)=>{
+  const job=store.db.prepare('SELECT a.status,c.claim_id,c.connection_id FROM assignments a LEFT JOIN claims c USING(request_id) WHERE a.request_id=?').get(requestId);
+  if(!job?.claim_id||job.status==='queued') return agent?shownAgent(agent):null;
+  const taker=as.store.connections().find(row=>row.connection_id===job.connection_id);
+  return taker?(taker.revoked_at===null?shownAgent:shownEarlierAgent)(agentAt(taker)):null;
 };
 const workerOfTrial=(asked,agent)=>trialWorkerFor(asked,{worker:trialWorker,agent,configured:name=>workers.workers.has(name)});
 const endTrialSignIn=done=>{ if(!as.store.activeConnection(trialWorker)) return; as.ops.revoke({worker:trialWorker}); console.log(done); };
@@ -3672,7 +3682,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment: inputs must be an array (use [] when the assignment has no repository input)');
       // Bind the original owner wire offer, not the payload after server normalization.
       const offerFingerprint=body.continuing_worker_selection===true?workOfferFingerprint(body,owner):null;
-      const agent=trialAgent();
+      let agent=trialAgent();
+      const askedAgent=body.worker;
       // A job that is already here goes to nobody new when it is sent again.
       if(trialWorker&&body.worker!==undefined) body.worker=retry?trialWorker:workerOfTrial(body.worker,agent);
       for(const input of body.assignment.inputs) if(typeof input?.github_repo==='string') input.github_repo=canonicalGithubRepo(input.github_repo);
@@ -4128,6 +4139,8 @@ const adminServer=http.createServer(async(req,res)=>{
       let result;
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
+            // Another agent may have been connected since the name was checked. Nothing waits between this and the storing.
+            if(trialWorker&&!store.hasAssignment(payload.request_id)) { agent=trialAgent(); workerOfTrial(askedAgent,agent); }
             threadMessages.record(payload.request_id,requesterThread);
             const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null,
               // A job with attached tools stays with its worker: the tools were granted to that one.
@@ -4167,7 +4180,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // Information only: nothing is refused or re-routed here.
       const workerRecordNote=sameJobWorkerRecord(store,{worker:store.db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(payload.request_id)?.target_worker,
         consumer:stamped?.consumer??consumer,named:body.worker!==undefined,payload:stored});
-            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(agent?{sent_to:shownAgent(agent)}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+            const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
