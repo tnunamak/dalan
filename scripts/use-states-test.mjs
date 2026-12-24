@@ -162,7 +162,7 @@ try {
   assert.equal(beforeDel.ap.landed,true);
   assert.deepEqual({finished:countsAfter.finished,fetched:countsAfter.fetched,landed:countsAfter.landed,deleted:countsAfter.deleted},
     {finished:countsBefore.finished,fetched:countsBefore.fetched,landed:countsBefore.landed,deleted:countsBefore.deleted},'real counts survive the delete');
-  assert.equal(waiting(),waitingBeforeDel-2,'a deleted job can never be receipted, so it no longer waits for its reader');
+  assert.equal(waiting(),waitingBeforeDel-1,'the read job leaves the count when it is deleted; the applied one left it when it was decided');
   pass('a job read or applied and then deleted keeps its real fetched and landed counts');
 
   // the receipt table refuses UPDATE and DELETE

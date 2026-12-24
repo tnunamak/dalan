@@ -65,7 +65,7 @@ export function ownerAttentionLine(attention) {
   const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
 }
-const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['held','held'],refused_notes:['refused note','refused notes']};
+const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['job on hold','jobs on hold'],unresolved_alerts:['alert that could not be sent','alerts that could not be sent'],parked_effects:['automatic step that could not start','automatic steps that could not start'],refused_notes:['refused note','refused notes']};
 const UNSEEN_WHY={no_owner_thread:'no alert channel set',suppressed:'alerts were suppressed',unread:'not yet read'};
 // One short line when the owner has alerts they have not seen, whether or not anything was sent. Null when there are none.
 export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
@@ -81,7 +81,7 @@ export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
 }
 const shortAge=age=>age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d';
 // Results that nobody has decided, and apart from them those Dalan filed as stale because nobody did.
-const undecidedWords=d=>`${d.undecided} result${d.undecided===1?'':'s'} without a decision${d.filed_as_stale>0?` (and ${d.filed_as_stale} filed as stale in ${d.window_days} days)`:''}`;
+const undecidedWords=d=>`${d.undecided} result${d.undecided===1?'':'s'} without a decision${d.undecided>0&&d.unread>0?`, ${d.unread} of them unread`:''}${d.filed_as_stale>0?` (and ${d.filed_as_stale} filed as stale in ${d.window_days} days)`:''}`;
 // One line naming whose finished results nobody has taken in yet, most first. Null when every result was taken in.
 export function unreadByReaderLine(byReader) {
   const readers=byReader?.readers??[];
@@ -151,9 +151,9 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued_gross ?? offer.ready_queued} ready (gross, all generations), last hint ${hint ?? 'unknown'}`);
   }
-  const unreadLine=unreadByReaderLine(status?.unconsumed_by_reader);
-  if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
   const decisions=status?.result_decisions;
+  const unreadLine=decisions ? null : unreadByReaderLine(status?.unconsumed_by_reader);
+  if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
   if(decisions?.undecided>0||decisions?.filed_as_stale>0) lines.push(undecidedWords(decisions));
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
@@ -219,9 +219,9 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const decisions = status?.result_decisions;
   const forYou = [
     ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
-      ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
+      ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold'], ['unresolved_alerts', 'alert that could not be sent', 'alerts that could not be sent'], ['parked_effects', 'automatic step that could not start', 'automatic steps that could not start']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
-    ...(unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
+    ...(!decisions && unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
     ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),
     ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' held because the asking thread stopped'] : []),
   ];

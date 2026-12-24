@@ -4,7 +4,7 @@ import { progressType } from './lifecycle.mjs';
 import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
-export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','refused_notes']);
+export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','unresolved_alerts','parked_effects','refused_notes']);
 
 /** v3 is silent on how long a refused notify_owner call stays unseen: it has no read marker (its text is never stored). */
 export const REFUSED_NOTE_WINDOW_MS=7*24*3600*1000;
@@ -44,16 +44,31 @@ export const UNSEEN_SQL=Object.freeze({
   blocked_results:`SELECT count(*) n,min(r.created_at) oldest FROM reports r CROSS JOIN assignments a ON a.request_id=r.request_id
     WHERE r.outcome='blocked' AND a.status='finished'
       AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
+      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)`,
   open_questions:`SELECT count(*) n,min(q.asked_at) oldest FROM job_questions q JOIN assignments a USING(request_id)
     WHERE q.answer IS NULL AND a.status NOT IN ('finished','cancelled')`,
-  // Wakes held for a stopped parent, inbox events held or parked in the active owner-inbox scope only (once per event;
-  // old-generation scopes after a re-pair and non-inbox scopes never count), effects parked in the states the inbox
-  // shows as parked, and follow-ups held for a result. The ? is the JSON active-scope list from activeInboxScopes.
-  held:`SELECT count(*) n,min(created_at) oldest FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
-    UNION ALL SELECT count(*),min(f) FROM (SELECT MIN(first_at) f FROM w2_inbox_dispositions WHERE disposition IN ('held','parked') AND owner_ref='bridge-local-admin' AND filter='*' AND scope_request='' AND (installation_ref||char(0)||stream_ref) IN (SELECT value FROM json_each(?)) GROUP BY event_id)
-    UNION ALL SELECT count(*),min(reserved_ms) FROM w2_effects e WHERE e.owner_ref='owner' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}
-    UNION ALL SELECT count(*),min(created_at) FROM held_followups WHERE state='held'`,
+  // Held jobs only: the current owner inbox's unsettled result-check jobs, plus held follow-ups, each job once.
+  held:`SELECT count(*) n,min(f) oldest FROM (SELECT request_id,min(f) f FROM (
+      SELECT request_id,min(first_at) f FROM w2_inbox_dispositions d
+      WHERE disposition IN ('held','parked') AND owner_ref='bridge-local-admin' AND filter='*' AND scope_request='' AND (installation_ref||char(0)||stream_ref) IN (SELECT value FROM json_each(?))
+        AND EXISTS(SELECT 1 FROM reports r CROSS JOIN delegated_result_obligations o ON o.report_id=r.receipt_id WHERE r.request_id=d.request_id AND (o.kind='verification' AND o.state='open' OR o.kind='landing' AND o.state='unresolved')) GROUP BY request_id
+      UNION ALL SELECT request_id,min(unixepoch(created_at)*1000) FROM held_followups WHERE state='held' GROUP BY request_id
+    ) GROUP BY request_id)`,
+  // Alerts that could not be sent. The key of an alert names its condition and the start of the episode, for example
+  // alert:dispatch_deadline:dot:2026-01-01T00:00:00.000Z (a growth notice adds :growth:N). Only an episode recorded as ended, or a
+  // later one, proves that the alert is over. An alert about a message whose delivery is unknown is over when its job is decided or
+  // cancelled; one about offered jobs, when that worker has claimed a job since. Every other alert stays; none leaves by age.
+  unresolved_alerts:`WITH alert AS MATERIALIZED (SELECT e.reserved_ms,e.event_id,CASE WHEN instr(e.event_id,':growth:')>0 THEN substr(e.event_id,1,instr(e.event_id,':growth:')-1) ELSE e.event_id END key
+      FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind='attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}),
+    episode AS (SELECT reserved_ms,event_id,substr(key,-24) started,CASE WHEN julianday(substr(key,-24)) IS NULL THEN NULL
+      WHEN key GLOB 'alert:attention:*' THEN substr(key,17,length(key)-41) WHEN key GLOB 'alert:dispatch_deadline:*' THEN substr(key,7,length(key)-31) END condition FROM alert)
+    SELECT count(*) n,min(reserved_ms) oldest FROM episode p WHERE NOT EXISTS(SELECT 1 FROM alert_episodes a WHERE a.condition=p.condition AND (a.active=0 OR a.started_at>p.started))
+      AND NOT (p.event_id GLOB 'alert:uncertain:*' AND EXISTS(SELECT 1 FROM notifications n JOIN assignments a ON a.request_id=n.request_id
+        WHERE n.id=substr(p.event_id,17) AND (a.status='cancelled' OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=n.request_id))))
+      AND NOT (p.event_id GLOB 'claim-offer-stalled:*:*' AND COALESCE((SELECT c.claimed_at FROM claims c
+        WHERE CAST(c.worker AS TEXT)=substr(p.event_id,21,length(p.event_id)-57) ORDER BY c.claimed_at DESC LIMIT 1),'')>strftime('%Y-%m-%dT%H:%M:%fZ',p.reserved_ms/1000.0,'unixepoch'))`,
+  parked_effects:`SELECT count(*) n,min(reserved_ms) oldest FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind<>'attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}`,
   // notify_owner calls that reached no channel. The audit row is the typed disposition (result_status says why).
   refused_notes:`SELECT count(*) n,min(at) oldest FROM t3_audit WHERE tool='notify_owner' AND result_status LIKE 'error:%' AND at>=?`,
 });
@@ -106,7 +121,7 @@ export function unseenCounts(db,now=Date.now(),kinds=OWNER_UNSEEN_KINDS) {
 
 /** The status view of a counts read: ages as of `now`, and why the owner has not seen them. */
 export function unseenView({counts,oldest_ms,unknown},now=Date.now(),{channel='none',suppressed=0}={}) {
-  const oldest=Object.fromEntries(OWNER_UNSEEN_KINDS.map(kind=>[kind,oldest_ms[kind]===null?null:Math.max(0,Math.round((now-oldest_ms[kind])/1000))]));
+  const oldest=Object.fromEntries(OWNER_UNSEEN_KINDS.map(kind=>[kind,!Number.isFinite(oldest_ms[kind])?null:Math.max(0,Math.round((now-oldest_ms[kind])/1000))]));
   const total=OWNER_UNSEEN_KINDS.reduce((sum,kind)=>sum+(counts[kind]??0),0);
   const ages=Object.values(oldest).filter(age=>age!==null);
   // Counted whatever the channel is. With no channel, or an alert that was suppressed, nothing was sent: the owner has not seen it.
