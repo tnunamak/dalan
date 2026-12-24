@@ -72,6 +72,23 @@ export function hideSecrets(text, known = []) {
 
 export const lastLines = (text, count = 20) => hideSecrets(text).replace(/\s+$/, '').split('\n').slice(-count);
 
+// What a trial's route check saw, from its private log: those notes and nothing else of the log. CI logs are public, so
+// no path of a URL, no long hex run and no home folder gets through, though a note should never hold one.
+export function routeCheckNotes(home, count = 60) {
+  const share = path.join(home, '.local/share');
+  const read = file => { try { return fs.readFileSync(file, 'utf8'); } catch { return ''; } };
+  let trials = [];
+  try { trials = fs.readdirSync(share).filter(name => name.startsWith('dalan-hosted')); } catch { /* no trial got that far */ }
+  return trials.flatMap(name => read(path.join(share, name, 'server.log')).split('\n').filter(line => line.startsWith('route check +')))
+    .slice(-count)
+    .map(line => hideSecrets(line.replaceAll(home, '~'))
+      .replace(/(https?:\/\/[^\s/"']+)\/[^\s"'<>]*(<secret>[^\s"'<>]*)*/g, '$1/<path>')
+      .replace(/[0-9a-f]{24,}/gi, '<secret>'));
+}
+
+// What Dalan says when it closes a link and tries again. A step that then passes still has a first try to explain.
+const SECOND_TRY = 'is trying once more with a new link';
+
 const readable = raw => stripVTControlCharacters(raw).replace(/\r+\n/g, '\n').replace(/\r/g, '\n');
 
 // Gives the command a real pseudo-terminal, so it behaves as it does for a person. What the walk writes here is typed
@@ -527,10 +544,12 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
       try {
         const proof = await Promise.race([walk.run(name, { keep: name === 'service' && planned.includes('change') }), stopped]);
         print(`PASS ${name} ${seconds()}${proof ? `: ${proof}` : ''}`);
+        if (name === 'public' && walk.output.includes(SECOND_TRY)) for (const line of routeCheckNotes(home)) print(`  log | ${line}`);
       } catch (error) {
         failed++;
         print(`FAIL ${name} ${seconds()}: ${error.message}`);
         for (const line of lastLines(walk.output)) print(`  | ${line}`);
+        if (name === 'public') for (const line of routeCheckNotes(home)) print(`  log | ${line}`);
         if (name === 'install' || signalled) break;
       }
     }

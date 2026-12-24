@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands } from './stranger-walk.mjs';
+import { RETRY_NOTICE } from '../src/try-hosted.mjs';
+import { dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands, routeCheckNotes } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../docs/getting-started.md', import.meta.url), 'utf8');
 const heading = '## Give your connected agent a job';
@@ -138,6 +139,94 @@ test('a walk that fails during a sign-in prints neither the pairing code nor the
     assert.equal(hideSecrets(`${CODE} ${CODE.replace('-', '')}`, [CODE]), '<secret> <secret>');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// A trial's private log, with its route check notes among lines that must never reach a CI log.
+const PATH_SECRET = 'cd'.repeat(32);
+const trialLog = home => [
+  `MCP listening https://demo.example.test/${PATH_SECRET}/mcp`,
+  'owner token made-up-owner-token',
+  'route check +1.0s 2026-01-01T00:00:00.000Z: gozar state=unverified verification=unverified published=no checkedAt=never',
+  `route check +2.0s x: asked https://demo.example.test/${PATH_SECRET}/mcp and https://demo.example.test/.gozar-${'ef'.repeat(24)}/identity`,
+  `route check +3.0s x: https://demo.example.test/short-password/mcp alone ${PATH_SECRET} short ${'ab'.repeat(16)} at ${home}/trial`,
+  '',
+].join('\n');
+
+test('a public step that fails prints the route check notes, and nothing else of the private log', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-notes-'));
+  try {
+    assert.deepEqual(routeCheckNotes(home), []);
+    const trial = path.join(home, '.local/share/dalan-hosted-abc123');
+    fs.mkdirSync(trial, { recursive: true });
+    fs.writeFileSync(path.join(trial, 'server.log'), trialLog(home));
+    const shown = routeCheckNotes(home).join('\n');
+    assert.equal(shown.split('\n').length, 3, shown);
+    assert.match(shown, /gozar state=unverified/);
+    assert.match(shown, /at ~\/trial/);
+    assert.doesNotMatch(shown, /cdcd|efef|abab|short-password|owner-token|MCP listening/);
+    assert.ok(!shown.includes(home));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+const FAKE_TRIAL = `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path');
+const [command] = process.argv.slice(2);
+if (command === '--version') console.log('9.9.9');
+else if (command === 'status') { console.log('cannot reach the bridge\\nNo worker is configured in this bridge home'); process.exit(1); }
+else {
+  const trial = path.join(process.env.HOME, '.local/share/dalan-hosted-abc123');
+  fs.mkdirSync(trial, { recursive: true });
+  fs.writeFileSync(path.join(trial, 'server.log'), 'owner token made-up-owner-token\\nroute check +9.9s x: gozar did not open the route\\n');
+  process.stdout.write('Use this route? [y/N]');
+  process.stdin.once('data', () => { console.log('\\ndalan: made-up failure'); process.exit(1); });
+}
+`;
+
+test('the walk prints those notes when the public trial does not reach sign-in', { skip: spawnSync('python3', ['--version']).status !== 0 && 'python3 not installed' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-public-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '9.9.9', bin: { dalan: 'dalan.js' } }));
+    fs.writeFileSync(path.join(dir, 'dalan.js'), FAKE_TRIAL, { mode: 0o755 });
+    const packed = spawnSync('npm', ['pack', '--silent'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(packed.status, 0, packed.stderr);
+    const lines = [];
+    assert.equal(await main(['--package', path.join(dir, packed.stdout.trim()), '--steps', 'public'], line => lines.push(line)), 1);
+    const shown = lines.join('\n');
+    assert.match(shown, /FAIL public [\s\S]*  log \| route check \+9\.9s x: gozar did not open the route/);
+    assert.doesNotMatch(shown, /owner-token/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+const PASSING_TRIAL = said => `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path');
+const [command] = process.argv.slice(2);
+if (command === '--version') console.log('9.9.9');
+else if (command === 'status') { console.log('cannot reach the bridge\\nNo worker is configured in this bridge home'); process.exit(1); }
+else {
+  const trial = path.join(process.env.HOME, '.local/share/dalan-hosted-abc123');
+  fs.mkdirSync(trial, { recursive: true });
+  fs.writeFileSync(path.join(trial, 'server.log'), 'route check +9.9s x: try 1: what the first try saw\\n');
+  process.stdout.write('Use this route? [y/N]');
+  process.stdin.once('data', () => {
+    console.log('\\n' + ${JSON.stringify(said)} + '\\nWaiting for sign-in');
+    process.on('SIGINT', () => { console.log('Public route removed'); process.exit(0); });
+  });
+}
+`;
+
+for (const [name, said, shows] of [['after a second try', RETRY_NOTICE, true], ['at the first try', 'all is well', false]]) {
+  test(`a public step that passes ${name} ${shows ? 'prints' : 'does not print'} the route check notes`, { skip: spawnSync('python3', ['--version']).status !== 0 && 'python3 not installed' }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-passed-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '9.9.9', bin: { dalan: 'dalan.js' } }));
+      fs.writeFileSync(path.join(dir, 'dalan.js'), PASSING_TRIAL(said), { mode: 0o755 });
+      const packed = spawnSync('npm', ['pack', '--silent'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+      assert.equal(packed.status, 0, packed.stderr);
+      const lines = [];
+      assert.equal(await main(['--package', path.join(dir, packed.stdout.trim()), '--steps', 'public'], line => lines.push(line)), 0, lines.join('\n'));
+      assert.equal(/PASS public [\s\S]*  log \| route check \+9\.9s x: try 1: what the first try saw/.test(lines.join('\n')), shows, lines.join('\n'));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}
 
 test('the release walk stops only the units of the service folder it installed', () => {
   const unit = unitOf('/home/x/.local/share/dalan-service');

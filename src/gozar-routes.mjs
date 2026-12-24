@@ -208,6 +208,13 @@ export async function startSessionRoute({ gozar, query, consent, signal, wait = 
 export const isPublished = view => view?.state === 'usable' && typeof view.published === 'string' &&
   view.origin === view.published && view.verification?.status === 'verified';
 
+// The one state a second route may follow: this route is alive at this address, nothing about its consent changed, nothing
+// of it waits for cleanup, and Gozar has simply not confirmed it. Every field must say so; anything else, known or not, is not it.
+// Gozar leaves `consentChange` out of a view when nothing changed, so missing is its normal form for unchanged.
+export const onlyUnconfirmed = (view, handle, origin) => Boolean(view) && sameRouteHandle(view.handle, handle) && view.origin === origin &&
+  view.state === 'unverified' && view.routeState === 'detected' && view.published === null && view.verification?.status === 'unverified' &&
+  !view.consentChange && view.cleanup?.state === 'none';
+
 export function routeFailure(view, message) {
   return new RouteError('verification_failed', message, { nextAction: view?.binding?.remedy ?? null });
 }
@@ -220,17 +227,18 @@ function routeEnding(route, type, origin) {
   return null;
 }
 
-export async function waitForPublication({ gozar, home, handle, origin, signal, timeoutMs }) {
-  const deadline = AbortSignal.timeout(timeoutMs);
+export async function waitForPublication({ gozar, home, handle, origin, signal, deadline, onRoute = () => {} }) {
   const watchSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  let latest;
+  let latest, ended = false;
   for await (const { route, type } of gozar.watchRoutes({ home, handle, signal: watchSignal })) {
     latest = route;
-    if (routeEnding(route, type, origin) || route.state === 'uncertain' || route.consentChange) break;
+    onRoute(route);
+    if (routeEnding(route, type, origin) || route.state === 'uncertain' || route.consentChange) { ended = true; break; }
     if (isPublished(route) && route.published === origin) return route;
   }
   signal?.throwIfAborted();
-  throw routeFailure(latest, 'Gozar could not prove that the route reaches this bridge.');
+  // `late`: nothing but the deadline ended the wait.
+  throw Object.assign(routeFailure(latest, 'Gozar could not prove that the route reaches this bridge.'), { late: !ended && deadline.aborted });
 }
 
 // Only a durable host write before the dispatch fence proves the SDK was never called.
@@ -342,11 +350,12 @@ export function monitorRoute({ gozar, home, view, candidate, remove = true }) {
   const exited = new Promise(resolve => { resolveEnded = resolve; });
   const end = why => { if (reason === null) reason = why; resolveEnded(reason); };
   let watcher;
-  const watchPublished = (onProof = () => {}) => watcher ??= (async () => {
+  const watchPublished = (onProof = () => {}, onRoute = () => {}) => watcher ??= (async () => {
     let published;
     try {
       for await (const { route, type } of gozar.watchRoutes({ home, handle, signal: watch.signal })) {
         if (watch.signal.aborted) return;
+        onRoute(route);
         const ending = routeEnding(route, type, origin);
         if (ending) { end(ending); return; }
         const next = isPublished(route);
