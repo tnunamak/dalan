@@ -79,6 +79,7 @@ test('the settings default to on, parse and reject bad values; same_job_attempts
   const file=path.join(tmp,'limits.json');
   const load=value=>{fs.writeFileSync(file,JSON.stringify(value),{mode:0o600});return loadRedeliveryLimits(file);};
   const read=value=>{const l=load(value);return [l.carryJobs,l.claimSilenceMs,l.handbackCap];};
+  assert.deepEqual([load({}).handbackMove,load({handback_move:4}).handbackMove],[2,4]);
   assert.deepEqual([load({}).claimSilenceDefault,load({claim_silence_ms:1_800_000}).claimSilenceDefault],[true,false]);
   assert.deepEqual(read({}),[true,1_800_000,5]);
   assert.deepEqual(read({carry_jobs:false,claim_silence_ms:0,handback_cap:2}),[false,0,2]);
@@ -89,8 +90,8 @@ test('the settings default to on, parse and reject bad values; same_job_attempts
   const missing=loadRedeliveryLimits(path.join(tmp,'absent.json'));
   assert.deepEqual([missing.carryJobs,missing.claimSilenceMs,missing.handbackCap],[true,1_800_000,5]);
   assert.deepEqual(load({same_job_attempts:{enabled:true,cap:2,workers:['heron']}}).sameJobAttempts,{enabled:true,cap:2,workers:['heron']});
-  for(const bad of [{carry_jobs:'yes'},{claim_silence_ms:1000},{claim_silence_ms:-1},{handback_cap:0},{handback_cap:101}])
-    assert.throws(()=>load(bad),/invalid (carry_jobs|claim_silence_ms|handback_cap)/,JSON.stringify(bad));
+  for(const bad of [{carry_jobs:'yes'},{claim_silence_ms:1000},{claim_silence_ms:-1},{handback_cap:0},{handback_cap:101},{handback_move:0},{handback_move:101}])
+    assert.throws(()=>load(bad),/invalid (carry_jobs|claim_silence_ms|handback_cap|handback_move)/,JSON.stringify(bad));
   for(const bad of [null,[],{},{enabled:'yes'},{enabled:true,cap:0},{enabled:true,cap:11},{enabled:true,workers:['A B']},{enabled:true,extra:1}])
     assert.throws(()=>load({same_job_attempts:bad}),/invalid same_job_attempts/,JSON.stringify(bad));
 });
@@ -257,7 +258,7 @@ test('a sender is woken once for a job besides its result; what comes later is i
   // Passing it on at the limit wakes the sender. The new worker's silence is news too, once.
   const g=bridge(t);
   g.submit('job_cap_then_held');
-  for(let i=0;i<3;i++) g.release('lark',g.claim('lark','job_cap_then_held'),'again');
+  for(let i=0;i<2;i++) g.release('lark',g.claim('lark','job_cap_then_held'),'again');
   g.claim('heron','job_cap_then_held'); g.store.outsideEffectTools=()=>['deploy']; g.quiet();
   for(let i=0;i<3;i++) g.quiet();
   assert.equal(g.told('job_cap_then_held').length,2);
@@ -308,15 +309,15 @@ test('a worker whose job has passed on is not told to claim it again',t=>{
   assert.throws(()=>f.finish('lark',old,'completed','done'),e=>/passed to another worker, so nothing more is needed/.test(e.message)&&!/Claim the job again/.test(e.message));
 });
 
-test('T7: the hand-back cap moves a job once, and the next worker cap ends it with a report that says what to do',t=>{
+test('T7: the second hand-back moves a job once, and the next worker cap ends it with a report that says what to do',t=>{
   const f=bridge(t);
   f.submit('job_back');
-  for(let i=1;i<=2;i++) { f.release('lark',f.claim('lark','job_back'),`not finished ${i}`); assert.equal(f.job('job_back').target_worker,'lark'); }
+  f.release('lark',f.claim('lark','job_back'),'not finished'); assert.equal(f.job('job_back').target_worker,'lark');
   assert.equal(f.told('job_back').length,0);
-  f.release('lark',f.claim('lark','job_back'),'third try');
+  f.release('lark',f.claim('lark','job_back'),'second try');
   assert.equal(f.job('job_back').target_worker,'heron');
   assert.deepEqual(attempts(f.job('job_back')),[[1,'lark','ended','handed_back'],[2,'heron','queued',null]]);
-  assert.match(f.told('job_back')[0],/lark handed this job back 3 times in 0 min without finishing it\. Dalan moved it to heron.*If heron hands it back 3 times too, Dalan moves it again only if another allowed worker is left and fewer than 3 workers have had it; otherwise the job ends\./);
+  assert.match(f.told('job_back')[0],/lark handed this job back 2 times in 0 min without finishing it\. Dalan moved it to heron.*If heron keeps handing it back too, Dalan moves it again only if another allowed worker is left and fewer than 3 workers have had it; otherwise the job ends after 3 hand-backs by heron\./);
   assert.equal(f.store.handbackReserved('job_back','other','other'),false,'a moved job is not held for the worker that left it');
   for(let i=1;i<=2;i++) f.release('heron',f.claim('heron','job_back'),'still not');
   assert.equal(f.job('job_back').status,'queued');
@@ -324,14 +325,14 @@ test('T7: the hand-back cap moves a job once, and the next worker cap ends it wi
   assert.equal(last.released,true);
   const done=f.job('job_back');
   assert.deepEqual([done.status,done.report.outcome],['finished','failed']);
-  assert.equal(done.report.summary,'attempts_exhausted: Dalan stopped after 6 attempts by 2 workers; none finished.');
-  assert.match(done.report.result,/1\. lark: handed back after 0 min[\s\S]*6\. heron: handed back[\s\S]*Last progress notes:[\s\S]*giving it back[\s\S]*Dalan did not apply any of these attempts/);
+  assert.equal(done.report.summary,'attempts_exhausted: Dalan stopped after 5 attempts by 2 workers; none finished.');
+  assert.match(done.report.result,/1\. lark: handed back after 0 min[\s\S]*5\. heron: handed back[\s\S]*Last progress notes:[\s\S]*giving it back[\s\S]*Dalan did not apply any of these attempts/);
   assert.equal(f.told('job_back').length,1,'one message at the cap; the end is the result itself');
 });
 
 // Seen in use: one worker claimed a job ten times, gave it back nine times within minutes and finished it on the tenth.
-for(const names of [['lark'],['lark','heron']]) test(`nine hand-backs and then a finish, with ${names.length} allowed worker${names.length>1?'s':''}: told once at the cap, and the late success is delivered`,t=>{
-  const f=bridge(t,{names,limits:{handbackCap:5}});
+for(const names of [['lark'],['lark','heron']]) test(`nine hand-backs and then a finish, with ${names.length} allowed worker${names.length>1?'s':''}: told once after two, and the late success is delivered`,t=>{
+  const f=bridge(t,{names,limits:{handbackCap:8}});
   f.submit('job_round',{execution_scope:'implementation'});
   const back=(n,from=1)=>{ for(let i=from;i<=n;i++) {
     const worker=f.job('job_round').target_worker, claim=f.claim(worker,'job_round');
@@ -339,18 +340,36 @@ for(const names of [['lark'],['lark','heron']]) test(`nine hand-backs and then a
     f.release(worker,claim,`not now ${i}`);
     assert.equal(f.job('job_round').status,'queued',`hand-back ${i} must not end the job`);
   } };
-  back(4);
+  back(1);
   assert.equal(f.told('job_round').length,0);
-  back(5,5);
-  assert.equal(f.job('job_round').target_worker,names.at(-1),'an allowed second worker takes the job at the cap');
+  back(2,2);
+  assert.equal(f.job('job_round').target_worker,names.at(-1),'an allowed second worker takes the job after two hand-backs');
   assert.equal(f.told('job_round').length,1);
-  assert.match(f.told('job_round')[0],/lark handed this job back 5 times in 15 min without finishing it/);
-  back(9,6);
+  assert.match(f.told('job_round')[0],/lark handed this job back 2 times in 12 min without finishing it/);
+  back(9,3);
   const worker=names.at(-1), last=f.claim(worker,'job_round');
   f.finish(worker,last,'completed','Done on the tenth claim.');
   const done=f.job('job_round');
   assert.deepEqual([done.status,done.report.outcome,done.report.summary],['finished','completed','Done on the tenth claim.']);
   assert.equal(f.told('job_round').length,1,'one message in all');
+});
+
+test('a job that names its worker stays with it after two hand-backs, and its sender hears why; a job that names none moves on',t=>{
+  const f=bridge(t,{limits:{handbackCap:5}});
+  f.submit('job_pinned',{named:true}); f.submit('job_open');
+  for(const id of ['job_pinned','job_open']) {
+    f.release('lark',f.claim('lark',id),'my run is ending');
+    assert.deepEqual([f.job(id).target_worker,f.told(id)],['lark',[]],'one hand-back is no news');
+    f.tick(420_000); f.release('lark',f.claim('lark',id),'my run is ending');
+  }
+  assert.equal(f.job('job_open').target_worker,'heron');
+  assert.match(f.told('job_open')[0],/lark handed this job back 2 times in 7 min without finishing it\. Dalan moved it to heron/);
+  assert.deepEqual([f.job('job_pinned').target_worker,f.job('job_pinned').status],['lark','queued']);
+  assert.match(f.told('job_pinned')[0],/lark handed this job back 2 times in 7 min without finishing it\. It stays with lark, because the job was sent to lark only; sent again without a worker name, another one may take it\. Dalan stops after 10\./);
+  // It goes on waiting for that worker, with no second message, and can still be finished.
+  f.release('lark',f.claim('lark','job_pinned'),'again');
+  f.finish('lark',f.claim('lark','job_pinned'),'completed','Done at last.');
+  assert.deepEqual([f.told('job_pinned').length,f.job('job_pinned').report.outcome],[1,'completed']);
 });
 
 test('the tenth hand-back ends the job, not the tenth claim',t=>{
@@ -363,7 +382,7 @@ test('the tenth hand-back ends the job, not the tenth claim',t=>{
   assert.deepEqual([f.job('job_ten').status,f.job('job_ten').report.outcome],['finished','failed']);
 });
 
-test('with no other worker the sender is told once at the cap and the job ends at twice the cap',t=>{
+test('with no other worker the sender is told once after two hand-backs and the job ends at twice the cap',t=>{
   const f=bridge(t,{names:['lark']});
   f.submit('job_alone');
   const listed=()=>buildInbox([{request_id:'job_alone',status:f.job('job_alone').status,inbox:f.store.ownerInbox('job_alone')}],'all',{cutoff:start+86_400_000});
@@ -373,7 +392,7 @@ test('with no other worker the sender is told once at the cap and the job ends a
   assert.match(formatInbox(listed()),/^running  job_alone  lark  3 attempts so far  A fixture job\.  -> dalan get job_alone\n1 item: /,'an open job is listed however old it is');
   for(let i=4;i<=5;i++) f.release('lark',f.claim('lark','job_alone'),'again');
   assert.equal(f.job('job_alone').status,'queued');
-  assert.deepEqual(f.told('job_alone'),['[bridge] BLOCKED: lark handed this job back 3 times in 0 min without finishing it, and no other worker can take it. Dalan stops after 6. You can run it yourself instead: dalan cancel job_alone, then do the task.']);
+  assert.deepEqual(f.told('job_alone'),['[bridge] BLOCKED: lark handed this job back 2 times in 0 min without finishing it, and no other worker can take it. Dalan stops after 6. You can run it yourself instead: dalan cancel job_alone, then do the task.']);
   f.release('lark',f.claim('lark','job_alone'),'again');
   assert.deepEqual([f.job('job_alone').status,f.job('job_alone').report.outcome],['finished','failed']);
 });
@@ -457,7 +476,7 @@ test('T8: a safety refusal also ends a job that another worker already had',t=>{
   f.release('lark',f.claim('lark','job_after_back'),'no',refused);
   endedFor(f,'job_after_back','lark','after its own hand-back');
   f.submit('job_after_cap');
-  for(let i=0;i<3;i++) f.release('lark',f.claim('lark','job_after_cap'),'pausing');
+  for(let i=0;i<2;i++) f.release('lark',f.claim('lark','job_after_cap'),'pausing');
   assert.equal(f.finish('heron',f.claim('heron','job_after_cap'),'refused_by_provider','No').moved,undefined);
   endedFor(f,'job_after_cap','heron','after a move');
   // A job that named its worker, and a bridge with hand-over off: no second try there either.
@@ -1650,7 +1669,7 @@ test('the hint names only workers that a move from the chosen one would accept, 
 test('a message about an earlier move is not sent any more once the job has moved again',t=>{
   const f=bridge(t,{names:['lark','heron','kite']});
   f.submit('job_twice');
-  for(let i=1;i<=3;i++) f.release('lark',f.claim('lark','job_twice'),`not finished ${i}`);
+  for(let i=1;i<=2;i++) f.release('lark',f.claim('lark','job_twice'),`not finished ${i}`);
   const second=f.job('job_twice').target_worker, moved=()=>f.store.db.prepare("SELECT state,body FROM notifications WHERE request_id='job_twice' AND id GLOB 'evt_told_cap_moved_*' ORDER BY rowid").all()
     .map(row=>[row.state,/Dalan moved it to (\w+)/.exec(JSON.parse(row.body).note)[1]]);
   assert.deepEqual(moved().map(([state,to])=>[state==='suppressed',to]),[[false,second]]);
