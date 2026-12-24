@@ -302,6 +302,7 @@ for(const item of armorEvasionCases) {
         assert(!out.text.includes(body));assert(!structured.includes(body));
       }
     } else assert.deepEqual(out,legacyRedactArmor(text));
+    if(item.hides) assert(![out.text,structured].some(shown=>shown.toLowerCase().includes(item.hides)));
     if(item.name==='offset-normalization-removes-invisibles') {
       assert(out.text.startsWith('before 🐟\n'));assert(out.text.endsWith('AFTER_CORPUS'));
     }
