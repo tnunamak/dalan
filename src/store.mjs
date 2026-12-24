@@ -9340,6 +9340,15 @@ export class Store {
     this.db.prepare('DELETE FROM facade_withdrawals WHERE request_id=?').run(id);
     return !!withdrew;
   }
+  // Whether the sender cancelled this job while it was with this worker, from the recorded actor of the cancellation and
+  // never from the words of its reason. A job that Dalan stopped, that another job replaced, whose relationship ended or that
+  // had passed on answers false: a runner deletes a job's folder only on a true.
+  cancelledBySender(id,subject,worker) {
+    return !!this.db.prepare(`SELECT 1 FROM assignments a JOIN claims c USING(request_id)
+      WHERE a.request_id=? AND a.status='cancelled' AND a.target_worker=? AND c.worker=? AND c.subject=?
+      AND COALESCE(a.cancelled_reason,'') NOT IN ('revised','superseded','requester_authority_revoked')
+      AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='cancelled' AND e.actor='owner')`).get(id,worker,worker,subject);
+  }
   cancel(id,reason=null,ctx=null,ownerToken=null) {
     const workCancelled=this.pullQueue.cancel(id,reason)??cancelHeld(this,id,reason);if(workCancelled)return workCancelled;
     return this.isProtocolJob(id)?cancelProtocolJob(this,id,reason,ownerToken,ctx):this.transaction(()=>this.cancelInTransaction(id,reason));

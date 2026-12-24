@@ -2843,7 +2843,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(projected.holds_your_slot===true)return projected;
       const slot=store.workerSlotFacts(status,worker,subject);
       // Slot ownership is a status fact about the caller's own live claim; it carries no claim data and no private response.
-      return {...projected,holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,
+      return {...projected,...(store.cancelledBySender(requestId,subject,worker)?{cancelled_by_sender:true}:{}),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,
         claim_lease:a.claim_id?{mode:'not_current',renewed:false}:{mode:'request_only'},guidance:slot.holds_your_slot?
           'Status only: this read does not prove a current grant. Do not use another claim ID.':slot.slot_note};
     }

@@ -325,7 +325,9 @@ export async function runWorker(options, deps = {}) {
     try {
       const now = await call('get', { request_id: job.request_id });
       if (job.given && newNote(now.owner_notes, job.given)) job.unread = true;
-      return now.status !== 'claimed' || now.cancellation_requested === true || now.holds_your_slot === false ? now.status : null;
+      if (now.status === 'claimed' && now.cancellation_requested !== true && now.holds_your_slot !== false) return null;
+      // 'cancelled' means here that the sender cancelled, which removes the folder. Any other stop keeps it, also when in doubt.
+      return now.status === 'cancelled' && now.cancelled_by_sender !== true ? 'stopped' : now.status;
     } catch (error) {
       if (error.fatal) throw error;
       // A job that passed to another worker is no longer shown to this one. A read that fails once must stop nothing, so
@@ -335,8 +337,8 @@ export async function runWorker(options, deps = {}) {
         .then(() => null, refusal => { if (refusal.fatal) throw refusal; return refusal.refused ? 'gone' : null; });
     }
   };
-  // The job is no longer this runner's (cancelled by the sender, or given to another worker), so there is nothing to hand back.
-  const over = (status, stoppedNow) => report(`${status === 'cancelled' ? 'cancelled by the sender' : 'Dalan took this job back'}; ${stoppedNow ? 'the command is stopped' : 'nothing is sent'}`);
+  // The job is no longer this runner's (cancelled, stopped, or given to another worker), so there is nothing to hand back.
+  const over = (status, stoppedNow) => report(`${status === 'cancelled' ? 'cancelled by the sender' : status === 'stopped' ? 'Dalan stopped this job' : 'Dalan took this job back'}; ${stoppedNow ? 'the command is stopped' : 'nothing is sent'}`);
   // Said on the job before it is given back, so that its sender can find what stays on this computer.
   const tellSender = async (job, record) => {
     if (!record.folder || !record.start) return;
@@ -562,7 +564,8 @@ export async function runWorker(options, deps = {}) {
         halt = true;
         return;
       }
-      if (reply.cancelled) { fate = { cancelled: true }; over('cancelled', false); return; }
+      // A finish of a cancelled job does not say who cancelled it.
+      if (reply.cancelled) { const status = await jobStatus(job) ?? 'stopped'; fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
       fate = { have, delivered: passing, withheld };
       // Dalan may hand the next job over with the answer.
       for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
@@ -601,14 +604,18 @@ export async function runWorker(options, deps = {}) {
     // A sign-in that has ended is asked for again here. Any other trouble is met by the calls below.
     else await renew().catch(async error => { if (error.fatal) await doSignIn(); });
     if (left) {
-      let sent = false, cancelled = false;
+      let sent = false, cancelled = false, ended = false;
       if (left.finish) {
         try {
-          if ((await deliver()).cancelled) { cancelled = true; report('An earlier job was cancelled by the sender; its result is not sent.'); }
+          if ((await deliver()).cancelled) {
+            ended = true;
+            cancelled = await jobStatus(left) === 'cancelled';
+            report(`${cancelled ? 'An earlier job was cancelled by the sender' : 'Dalan stopped an earlier job'}; its result is not sent.`);
+          }
           else { sent = true; report('The result of an earlier job was sent.'); }
         } catch (error) { if (!error.refused) throw error; }
       }
-      if (!sent && !cancelled && left.claim_id) {
+      if (!sent && !ended && left.claim_id) {
         cancelled = await jobStatus(left) === 'cancelled';
         if (!cancelled) {
           await tellSender(left, left);

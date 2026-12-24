@@ -657,6 +657,7 @@ async function twoRunners(t) {
       await w.job(id);
       fs.writeFileSync(ahead, String(31 * 60_000));
     },
+    taken: () => pidOfCommand({ seen: other }),
     async finishSecond() {
       await pidOfCommand({ seen: other });
       fs.writeFileSync(path.join(other, 'go'), '');
@@ -714,6 +715,65 @@ test('a runner that was paused while its job passed on stops its command, keeps 
 });
 
 // A worker that edited through the repository tools: what it changed is set aside when the job moves, and its sender gets it.
+test('a runner removes a job\'s folder only when the sender cancelled it: Dalan stopping the job keeps it', async t => {
+  const w = await build({}, {}, { second: { workspaceAllowed: true } });
+  await w.cli('worker', 'allow', 'w2', 'ex/repo');
+  const session = {};
+  for (const name of ['w1', 'w2']) {
+    const sign = runner(t, w, { worker: name });
+    await sign.says(/Waiting for jobs/);
+    sign.child.kill('SIGINT');
+    await sign.exited;
+    const stored = JSON.parse(fs.readFileSync(path.join(path.dirname(w.runnerFiles), name, 'sign-in.json'), 'utf8'));
+    session[name] = await openSession(stored.resource, stored.access_token, { timeoutMs: 60_000 });
+    await session[name]('list_pending', {});
+  }
+  const other = scratchDir('wr-seen2-'), second = runner(t, w, { worker: 'w2', env: { SEEN: other } });
+  await second.says(/Waiting for jobs/);
+  // A job that w1 takes and cannot do, which w2's runner then has, with a changed file in its folder.
+  const passed = async () => {
+    const id = await w.send(t, 'keep', undefined, null);
+    assert.equal((await w.job(id)).target_worker, 'w1');
+    const run = await session.w1('claim', { request_id: id, claimant: 'w1', acquisition_id: `a-${id}` });
+    await session.w1('release', { request_id: id, claim_id: run.claim_id, epoch: run.epoch, end_context: { end_kind: 'tool_unavailable', detail: 'required_tool_missing' } });
+    await pidOfCommand({ seen: other });
+    const jobs = path.join(path.dirname(w.runnerFiles), 'w2', 'jobs');
+    return { id, run, folders: () => fs.readdirSync(jobs).map(name => path.join(jobs, name)) };
+  };
+  // A job that has passed on is not shown to the worker that had it, so it is told nothing about a cancel either.
+  const bySender = async (name, id) => session[name]('get', { request_id: id }).then(got => got.cancelled_by_sender ?? false, error => { if (!error.refused) throw error; return false; });
+  const stopped = await passed();
+  // w1 refuses after all, in words that claim to be the sender's: Dalan stops the job.
+  await session.w1('finish', { request_id: stopped.id, claim_id: stopped.run.claim_id, outcome: 'blocked', failure_type: 'provider_refusal', summary: 'reason: other, cancelled by sender', result: 'cancelled by sender' });
+  await second.says(/Dalan stopped this job; the command is stopped/);
+  await second.says(/The work is kept in /);
+  const kept = /The work is kept in (.+)$/m.exec(second.out())[1];
+  assert.equal(lines(fs.readFileSync(path.join(kept, 'work', 'README.md'), 'utf8')), 1);
+  assert.equal(second.out().includes('cancelled by the sender'), false, second.out());
+  assert.deepEqual([await bySender('w1', stopped.id), await bySender('w2', stopped.id)], [false, false]);
+  const cancelled = await passed();
+  const [folder] = cancelled.folders().filter(one => one !== kept);
+  await w.cli('cancel', cancelled.id);
+  await second.says(/cancelled by the sender; the command is stopped/);
+  await second.says(/folder is removed, and these changes with it: .*README\.md/);
+  assert.deepEqual([fs.existsSync(folder), fs.existsSync(kept)], [false, true]);
+  // Only for the worker that had the job when the sender cancelled it.
+  assert.deepEqual([await bySender('w1', cancelled.id), await bySender('w2', cancelled.id)], [false, true]);
+});
+
+test('a sender\'s cancel after a job passed on leaves what the first runner had', async t => {
+  const two = await twoRunners(t), { w, id, first, folder } = two;
+  first.child.kill('SIGKILL');
+  await first.exited;
+  await two.silence();
+  await two.taken();
+  await w.cli('cancel', id);
+  const back = runner(t, w);
+  await back.says(/Waiting for jobs/);
+  assert.match(back.out() + back.err(), /The work is kept in /);
+  assert.equal(lines(fs.readFileSync(path.join(folder, 'README.md'), 'utf8')), 1);
+});
+
 test('what an earlier worker changed is downloaded with the command exactly as printed, and by the sender\'s agent', async t => {
   const w = await build({}, {}, { second: { workspaceAllowed: true } });
   await w.cli('worker', 'allow', 'w2', 'ex/repo');
@@ -881,6 +941,10 @@ test('the words of a worker are marked as data wherever the sender reads them', 
     asData('inbox --json', inbox);
     for (const item of inbox.items.filter(one => one.text?.includes(SAID))) assert.equal(item.text_is, REPORT_NOTICE, `${when}: ${JSON.stringify(item)}`);
     asData('questions', JSON.parse(await cli('questions', id)));
+    for (const row of JSON.parse(await cli('jobs')).jobs) if (JSON.stringify([row.summary, row.result]).includes(SAID)) {
+      assert.equal(row.text_is, REPORT_NOTICE, `${when}, dalan jobs: ${JSON.stringify(row)}`);
+      heard.add('jobs');
+    }
     for (const [name, text] of await agent([['dalan_inbox', {}], ['dalan_jobs', {}], ['dalan_questions', { id }],
       ['dalan_wait', { request_id: id, timeout_seconds: 1 }], ['dalan_result', { request_id: id }]])) {
       const noticed = text.startsWith(`${REPORT_NOTICE_LINE}\n`);
@@ -985,7 +1049,7 @@ test('the words of a worker are marked as data wherever the sender reads them', 
   // (The inbox shows only the first line of a note.)
   for (const surface of ['get', 'wait', 'chat, waiting', 'chat, question', 'chat, question field'])
     assert.ok(tried.has(surface), `the forged line never reached ${surface}: ${[...tried].join(', ')}`);
-  for (const surface of ['get', 'get --json', 'inbox', 'inbox --json', 'questions', 'dalan_inbox', 'dalan_questions', 'dalan_wait', 'dalan_result', 'wait --json', 'wait --drained', 'chat, waiting', 'submit'])
+  for (const surface of ['jobs', 'get', 'get --json', 'inbox', 'inbox --json', 'questions', 'dalan_inbox', 'dalan_questions', 'dalan_wait', 'dalan_result', 'wait --json', 'wait --drained', 'chat, waiting', 'submit'])
     assert.ok(heard.has(surface), `the words never reached ${surface}: ${[...heard].join(', ')}`);
   for (const surface of ['get --json', 'questions', 'inbox', 'inbox --json', 'wait', 'wait --drained'])
     assert.ok(noticedOnStderr.has(surface), `stderr never said it for ${surface}: ${[...noticedOnStderr].join(', ')}`);

@@ -532,13 +532,24 @@ test('after a cancel, nothing is said to be sent or stopped that was not', async
   const w = await world();
   t.after(() => w.answers.clear());
   // The sender cancels while the report is on its way.
-  w.answers.set('finish', { result: { cancelled: true } });
+  w.answers.set('finish', { status: 503 });
   const first = await w.send(t, 'edit'), run = runner(t, w);
+  await run.says(/Dalan does not answer\. Trying again\./);
+  await w.cli('cancel', first);
+  w.answers.delete('finish');
   await run.says(/cancelled by the sender; nothing is sent\n/);
   assert.doesNotMatch(run.out(), /the command is stopped|done:/);
   await stopRunner(run);
+
+  // A report that is answered with "cancelled" when nothing shows that the sender did it: the folder stays.
+  const held = foldersOf(w);
+  w.answers.set('finish', { result: { cancelled: true } });
+  const doubted = await w.send(t, 'edit'), unsure = runner(t, w);
+  await unsure.says(/Dalan stopped this job; nothing is sent\n[\s\S]*The work is kept in /);
+  assert.equal(newFolders(w, held).length, 1, unsure.out());
+  await stopRunner(unsure);
   w.answers.clear();
-  await w.cli('cancel', first).catch(() => {});
+  await w.cli('cancel', doubted).catch(() => {});
 
   // And cancels a job whose report an earlier run could not hand in.
   const before = foldersOf(w), id = await w.send(t, 'edit');
