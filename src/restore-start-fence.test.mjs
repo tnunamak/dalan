@@ -459,7 +459,7 @@ test('forward custody establishes typed durable intent before moving either name
   const refusal={code:'rollback_unverified',message:'rollback refused'};
   const deps={
     fs:{realpathSync:()=>tx.candidate,readFileSync:()=>'{"version":"next"}'},
-    path,readJournal:()=>journal,KEPT_FORWARD:new Set([refusal.code]),restoreRecoveryRequired:()=>err('restore_recovery_required'),
+    path,readJournal:()=>journal,KEPT_FORWARD:new Set([refusal.code]),backupsParked:()=>false,restoreRecoveryRequired:()=>err('restore_recovery_required'),
     atomic(file,body){assert.equal(file,journal.file);journal={file,tx:JSON.parse(body)};steps.push('intent');},
     adoptCandidate(){assert.equal(journal.tx.phase,'forward_retaining');steps.push('adopt');return '';},
     archiveQualifiedUpdateFallback(_home,record){assert.equal(record.forward_refusal,refusal.code);steps.push('retain');throw err('EIO');},

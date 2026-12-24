@@ -9,7 +9,7 @@
     "worker_host_ref": "hosted worker A (worker-a)",
     "protocol": "acp",
     "sdk": null,
-    "catalog_fingerprint": "08d889285ab493b7edc5707c4cf1d70b8643fda45ec7d0e532d6c3d6bf521932"
+    "catalog_fingerprint": "cb10b57f5494fef81552e2652d0bed9759d5e1fbd58104acb3f650f39bb91628"
   },
   "roles": [
     "requester"
@@ -23,7 +23,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:360#9da7ae727b25",
+        "bin/dot-acp-agent.mjs:362#9da7ae727b25",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -33,7 +33,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1398#985045f1c057",
+        "bin/dot-acp-agent.mjs:1402#985045f1c057",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -43,7 +43,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:785#56282e4cce61",
+        "bin/dot-acp-agent.mjs:787#56282e4cce61",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -53,7 +53,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:990#3f55e4a05d29",
+        "bin/dot-acp-agent.mjs:992#3f55e4a05d29",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -63,7 +63,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1444#c04d1fa52ccb",
+        "bin/dot-acp-agent.mjs:1448#c04d1fa52ccb",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -73,7 +73,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1074#e863f6c78c8f",
+        "bin/dot-acp-agent.mjs:1076#e863f6c78c8f",
         "scripts/acp-e2e.mjs"
       ]
     }
@@ -102,7 +102,7 @@
   "limits": [
     "Qualified by the 2026-12-18 live wave on 0.9.90 candidate facade on bridge 0.9.89 (commit 5576cb05) with worker A as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs. The pin was renewed on 2026-12-23 for 0.9.113: since the facade that was run in T3 (sha256 4a5b9012b5a4), the only change is how it shows a worker's words (progress notes, question texts and the waiting line are quoted or prefixed and say that they are the worker's). This version was not run in T3 again: every observation and date in this record is of the earlier version. Any further edit to the facade changes the hash and reads unqualified (src/caller-route-status.mjs) until a live wave records it.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
-    "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:982-991#6ad7ae76dbc9)."
+    "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:984-993#6ad7ae76dbc9)."
   ],
   "route": {
     "route_id": "t3-child-worker-a",

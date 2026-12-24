@@ -66,11 +66,10 @@ test('ending the requester relationship cancels its queued job, fences its claim
   assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM reports WHERE request_id=?', 'req_end_held')[0].n, 0, 'the late finish kept no report');
   assert.equal(row('req_end_queued').status, 'cancelled', 'a cancelled queued job was not claimed by the refused claim');
 
-  // Amendment 6: the fence is not stop evidence. This worker has not declared whether it can act outside Dalan, so the run stays held.
-  const holds = bridge.sql('SELECT resolution,resolved_at FROM stop_unproved_holds WHERE request_id=?', 'req_end_held').map(r => ({ ...r }));
-  assert.equal(holds.length, 1);
-  assert.notEqual(holds[0].resolution, 'stop_proved');
-  assert.equal(holds[0].resolved_at, null, 'the held run keeps charging its lane');
+  // Amendment 6: the fence is not stop evidence. This worker's entry says nothing, so it counts as able to act outside Dalan:
+  // the run is released on the fence basis, and the record says it may have acted.
+  const holds = bridge.sql('SELECT resolution,residual FROM stop_unproved_holds WHERE request_id=?', 'req_end_held').map(r => ({ ...r }));
+  assert.deepEqual(holds, [{ resolution: 'epoch_fenced_no_outside_effect', residual: 'worker_unmediated_effects_possible' }]);
 
   // A new job on the ended relationship is refused before anything is queued.
   const again = bridge.cli(['submit', '--stdin', '--json', '--worker', 'lark'], JSON.stringify(job('req_end_after')));

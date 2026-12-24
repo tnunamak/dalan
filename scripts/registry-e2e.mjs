@@ -37,7 +37,7 @@ process.stdin.on('end', () => {
   let ready = false;
   child.stdout.on('data', c => { const text=String(c); out.push(text); port=portFromListeningBanner(out.join('')); if (port) ready = true; });
   child.stderr.on('data', c => out.push(String(c)));
-  for (let i = 0; i < 400 && !ready && child.exitCode === null; i++) await new Promise(r => setTimeout(r, 50));
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && child.exitCode===null && child.signalCode===null;) await new Promise(r => setTimeout(r, 50));
   assert(ready, `server startup: ${out.join('')}`);
   const secret = fs.readFileSync(path.join(home, '.config/dot-bridge/env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const rpc = async (method, params = {}) => (await (await fetch(`http://127.0.0.1:${port}/${secret}/mcp`, {

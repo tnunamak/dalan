@@ -210,3 +210,37 @@ test('a route check line that cannot be written neither ends the route nor start
   finally { fs.appendFileSync = real; await run.close(); }
 });
 
+// A never-settling DNS stub is not allowed to keep the diagnostic loop alive.
+const within=(promise,ms=5000)=>{
+  let timer;
+  return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('fixture diagnostic did not settle')),ms);})]).finally(()=>clearTimeout(timer));
+};
+test('stopping a diagnostic immediately settles its pending lookup and writes nothing later',async()=>{
+  const began=Promise.withResolvers(),lines=[];let calls=0;
+  const log=routeCheckLog({write:line=>lines.push(line),intervalMs:5,timeoutMs:5000,
+    lookup:()=>{calls++;began.resolve();return new Promise(()=>{});},fetchImpl:async()=>({status:200})});
+  try{
+    log.watch('https://fixture.invalid');await within(began.promise);
+    const stopped=log.stop();
+    assert.equal(typeof stopped?.then,'function','completion of the in-flight check is observable');
+    await within(stopped);
+    log.note('late note');log.route({state:'later'});log.watch('https://fixture.invalid');
+    // A second log with the same interval has looked three times by then, so the stopped one had its chance too.
+    const looked=Promise.withResolvers();let looks=0;
+    const other=routeCheckLog({write:()=>{},intervalMs:5,timeoutMs:5000,lookup:async()=>{if(++looks===3)looked.resolve();return [];},fetchImpl:async()=>({status:503})});
+    try{other.watch('https://fixture.invalid');await within(looked.promise,5000);}finally{await other.stop();}
+    assert.equal(calls,1);assert.deepEqual(lines,[]);
+  }finally{log.stop();}
+});
+
+test('a lookup that never answers logs its deadline and permits the next diagnostic',async()=>{
+  const second=Promise.withResolvers(),firstLine=Promise.withResolvers(),lines=[];let calls=0;
+  const log=routeCheckLog({write:line=>{lines.push(line);firstLine.resolve(line);},intervalMs:5,timeoutMs:20,
+    lookup:()=>{if(++calls===2)second.resolve();return new Promise(()=>{});},fetchImpl:async()=>({status:200})});
+  try{
+    log.watch('https://fixture.invalid');
+    const line=await within(firstLine.promise);
+    assert.match(line,/DNS failed \(DNS lookup timed out\) after \d+ ms; HTTPS HTTP 200/);
+    await within(second.promise);assert.ok(calls>=2);
+  }finally{await log.stop();}
+});

@@ -11,7 +11,9 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { approvalAccess, approvalSummary, approvalWho, describeClient, pendingSummary, shownName } from './client-approval.mjs';
-import { connectCommand, dalanCommand, formatPending } from './connect-cli.mjs';
+import { COMMANDS, resolveHelp } from './cli-help.mjs';
+import { formatInbox } from './inbox.mjs';
+import { connectCommand, dalanCommand, formatPending, ownCommands } from './connect-cli.mjs';
 import { describeAttempt, runTry } from './try.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
 import { reservedPort } from './test-support/port.mjs';
@@ -145,6 +147,39 @@ test('a command names the bridge home when a bare one would act on another, and 
     fs.mkdirSync(path.join(home, '.config/dalan'), { recursive: true });
     fs.writeFileSync(path.join(home, '.config/dalan/home'), `${service}\n`);
     assert.equal(of({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home }), 'dalan');
+
+    // A person who has Dalan through npx only has no `dalan`, also when a coding agent started the MCP server that prints the command.
+    const npxBin = path.join(home, '.npm/_npx/0a1b/node_modules/.bin'), installed = path.join(home, 'installed');
+    for (const dir of [npxBin, installed]) { fs.mkdirSync(dir, { recursive: true }); fs.symlinkSync(bin, path.join(dir, 'dalan')); }
+    const npx = { PATH: npxBin, npm_command: 'exec' }, trial = path.join(home, 'trial');
+    assert.equal(of({ HOME: home, ...npx }), 'npx @tnunamak/dalan');
+    assert.equal(of({ HOME: service, DALAN_HOME: service, DALAN_CALLER_HOME: home, ...npx }), 'npx @tnunamak/dalan', 'the recorded default');
+    assert.equal(of({ HOME: home, DALAN_HOME: trial, ...npx }), `DALAN_HOME='${trial.replaceAll("'", "'\\''")}' npx @tnunamak/dalan`);
+    assert.equal(of({ HOME: home, ...npx, PATH: installed }), 'dalan', 'an installed Dalan in a program that npx started');
+    // The service hands a run to its own package, which is not in npx's folder.
+    assert.equal(of({ HOME: home, DALAN_HOME: trial, PATH: '', npm_command: 'exec', DALAN_FOLLOWED: '1' }).endsWith("' npx @tnunamak/dalan"), true);
+
+    // What the user typed stays: a quoted word, and a folder also when its name holds a quote.
+    const typed = "unknown decision 'say dalan submit'. Run dalan materialize r --dir '/tmp/it'\\''s dalan submit' --approve";
+    assert.equal(ownCommands(typed, { HOME: home, ...npx }, bin), typed.replace('Run dalan', 'Run npx @tnunamak/dalan'));
+
+    // The inbox: the command is Dalan's, the title is the user's.
+    const row = { group: 'finished_unread', request_id: 'r1', worker: 'w', status: 'finished', title: 'say dalan submit now', next: ['dalan get r1'] };
+    assert.match(formatInbox({ total: 1, items: [row], counts: {} }, line => ownCommands(line, { HOME: home, ...npx }, bin)), /say dalan submit now {2}-> npx @tnunamak\/dalan get r1/);
+
+    // Every command that any help page names is one that works. ("the dalan program" is no command.)
+    const pages = [['help'], ['help', '--all'], ['help', '--internal'], ...COMMANDS.map(({ name }) => [name, '--help'])].map(args => resolveHelp(args, { freeTextCommandHelp: true }).text);
+    const under = pages.map(page => ownCommands(page, { HOME: home, DALAN_HOME: trial, ...npx }, bin));
+    assert.deepEqual(under.flatMap(page => page.split('\n')).filter(line => /(?<![\w@/.-])(?<!\bthe )dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
+    assert.match(under[0], /\n.*npx @tnunamak\/dalan <command> --help/);
+    assert.doesNotMatch(under[0], /DALAN_HOME='[^']*' npx @tnunamak\/dalan (help|--version|<command>)/);
+    assert.equal(ownCommands('dalan --versions, dalan help2', { HOME: home, ...npx }, bin), 'dalan --versions, dalan help2');
+    const typedHelp = spawnSync(process.execPath, [path.join(npxBin, 'dalan'), 'help'], { env: { HOME: home, ...npx }, encoding: 'utf8' }).stdout;
+    assert.match(typedHelp, /npx @tnunamak\/dalan <command> --help/);
+
+    const advice = 'Start it: `npx @tnunamak/dalan try --local`. Look with `dalan service status`, or run dalan get ID. The dalan word stays.';
+    assert.equal(ownCommands(advice, { HOME: home, PATH: installed }, bin), advice);
+    assert.equal(ownCommands(advice, { HOME: home, DALAN_HOME: trial, ...npx }, bin), `Start it: \`npx @tnunamak/dalan try --local\`. Look with \`npx @tnunamak/dalan service status\`, or run ${of({ HOME: home, DALAN_HOME: trial, ...npx })} get ID. The dalan word stays.`);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 

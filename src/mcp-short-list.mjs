@@ -16,7 +16,7 @@ export const SHORT_INSTRUCTIONS = 'Local requester tools for a Dalan bridge. To 
 // One flat form. Each name is a top-level argument that the full dalan_submit accepts; the server checks the values.
 const text = description => ({ type: 'string', description });
 const submitForm = {
-  description: 'Give one job to a Dalan worker. With repo and brief it is a reading job (a report, no patch); if files must change, set execution_scope to implementation. Returns the request_id for dalan_wait. A refusal gives the reasons: change the job and send again.',
+  description: 'Give one job to a Dalan worker. With repo and brief it is a reading job (a report, no patch); if files must change, set execution_scope to implementation. Code in no GitHub repository: put it in brief. Returns the request_id for dalan_wait. A refusal gives the reasons: change the job and send again.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
     brief: text('The job, used exactly as written.'),
     repo: text('GitHub owner/repo, if the job is about one.'),
@@ -25,8 +25,8 @@ const submitForm = {
     publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'Set draft, with base_ref, when the user asks for a pull request; dalan_publish opens it later. Left out: nothing is published.' },
     base_ref: text('The target branch of the pull request, such as main. Needs repo.'),
     execution: { type: 'string', enum: ['host'], description: 'Only when asked.' },
-    worker: text('Leave out unless the job needs one certain worker.'),
-    follows: text('request_id of a finished job this one continues.'),
+    worker: text('The agent your user named, such as Muse. Else leave out.'),
+    follows: text('request_id of a finished or cancelled job this one continues.'),
     after: text('request_id of a job that must end before this one is sent.'),
     consumer: text('Who takes the result in. Leave out for your session; else a real name (t3 thread, steward, owner-digest, session id).'),
     tools: { type: 'array', items: { type: 'string' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. See dalan_more, tool dalan_tools.' },

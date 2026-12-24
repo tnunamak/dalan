@@ -173,10 +173,10 @@ try {
   fs.writeFileSync(join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=https://dot-bridge.test\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=worker-subject\n`,{mode:0o600});
   const repoRoot=path.dirname(path.dirname(new URL(import.meta.url).pathname));let service,serviceOutput='';
   const start=async()=>{
-    serviceOutput='';service=spawn(process.execPath,['src/server.mjs'],{cwd:repoRoot,env,stdio:['ignore','pipe','pipe']});
-    service.stdout.on('data',chunk=>{serviceOutput+=String(chunk);});service.stderr.on('data',chunk=>{serviceOutput+=String(chunk);});
-    for(let i=0;i<200&&!serviceOutput.includes('MCP listening');i++) await new Promise(resolve=>setTimeout(resolve,25));
-    portServer=portFromListeningBanner(serviceOutput); assert(portServer,`HTTP bridge startup failed or omitted bound port: ${serviceOutput.slice(-300)}`);
+    serviceOutput='';let serviceErrors='';service=spawn(process.execPath,['src/server.mjs'],{cwd:repoRoot,env,stdio:['ignore','pipe','pipe']});
+    service.stdout.on('data',chunk=>{serviceOutput+=String(chunk);});service.stderr.on('data',chunk=>{serviceErrors+=String(chunk);serviceOutput+=String(chunk);});
+    for (const deadline=performance.now()+60_000; performance.now()<deadline && !serviceOutput.includes('MCP listening') && service.exitCode===null && service.signalCode===null;) await new Promise(resolve=>setTimeout(resolve,25));
+    portServer=portFromListeningBanner(serviceOutput); assert(portServer,`HTTP bridge startup failed or omitted bound port: ${serviceErrors||serviceOutput.slice(-300)}`);
   };
   const stop=async()=>{if(service&&service.exitCode===null){const exited=new Promise(resolve=>service.once('exit',resolve));service.kill('SIGTERM');await exited;}};
   const jwt=()=>{const header=Buffer.from(JSON.stringify({alg:'RS256',kid:'owner-report-test'})).toString('base64url'),claims=Buffer.from(JSON.stringify({iss:issuer,aud:'https://dot-bridge.test',exp:Math.floor(Date.now()/1000)+300,sub:'worker-subject',scope:'dot-bridge.read dot-bridge.work'})).toString('base64url'),input=`${header}.${claims}`;return `${input}.${sign('RSA-SHA256',Buffer.from(input),privateKey).toString('base64url')}`;};

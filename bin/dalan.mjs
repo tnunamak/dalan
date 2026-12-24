@@ -11,6 +11,7 @@ import { followTarget, handOver } from '../src/follow-current.mjs';
 import { readDefaultHome } from '../src/default-home.mjs';
 import { contractDiscovery, workContractVersionRefusal } from '../src/contract-versions.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
+import { onlyThroughNpx } from '../src/cli-name.mjs';
 import { INSIDE_JOB, refusedInsideJob } from '../src/inside-job.mjs';
 // An explicit version fence is a leading global option, never part of a job brief or child tool payload.
 const versionFlag='--work-contract-version';
@@ -53,7 +54,9 @@ if (help) {
   const pathHelp = help.code === 0 && (process.argv[2] === 'paths' ||
     (process.argv[2] === 'help' && process.argv[3] === 'paths'));
   const extra = pathHelp ? '\n  dalan paths --backup-inputs [--json]   List selected workers, journal, audit log and checkpoint locations.' : '';
-  (help.stream === 'stdout' ? process.stdout : process.stderr).write(`${help.text}${extra}\n`);
+  // Somebody who has Dalan through npx only gets help with commands that they can run. An error may repeat the user's words.
+  const own = help.code === 0 && onlyThroughNpx(process.argv[1]) ? (await import('../src/connect-cli.mjs')).ownCommands : text => text;
+  (help.stream === 'stdout' ? process.stdout : process.stderr).write(own(`${help.text}${extra}\n`));
   process.exitCode = help.code;
 } else if (refusedInsideJob(process.argv.slice(2))) {
   process.stderr.write(process.argv.includes('--json') ? `${JSON.stringify(INSIDE_JOB)}\n` : `dalan: ${INSIDE_JOB.error}\n`);
@@ -106,7 +109,8 @@ if (help) {
   catch (error) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
     const { fix } = explainRouteError(error);
-    process.stderr.write(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`);
+    const { ownCommands } = await import('../src/connect-cli.mjs');
+    process.stderr.write(ownCommands(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`));
     process.exitCode = automaticRecovery ? RECOVERY_FAILED_EXIT : 1;
   }
 } else if (process.argv[2] === 'try') {

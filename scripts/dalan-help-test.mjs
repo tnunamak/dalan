@@ -164,7 +164,7 @@ test('mcp help matches both tools/list profiles and documents the delegation req
 test('submit help explains what follows does and which other options it excludes', () => {
   const run = dalan('submit', '--help', '--all');
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /--follows REQUEST_ID[^\n]*finished job[^\n]*this bridge home/);
+  assert.match(run.stdout, /--follows REQUEST_ID[^\n]*finished or cancelled job[^\n]*this bridge home/);
   assert.match(run.stdout, /its result is added to a plain-text brief/i);
   assert.match(run.stdout, /cannot combine with --eligible, --policy, or --revises/i);
 });

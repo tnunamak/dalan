@@ -2,6 +2,7 @@ import {openBridgeDatabase} from './restore-start-fence.mjs';
 import { validStatedMinutes } from './stated-minutes.mjs';
 import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
 import {assertNamedFinishPatch,assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
+import { refuseEmptyLimits } from './limits.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -269,6 +270,37 @@ function canonical(value) {
   if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
   return value;
 }
+// Retry-only equality: a repository pinned to its base has the same meaning
+// with an omitted head or an explicit head equal to base. Preserve the original
+// identity and stored hashes. Align mixed inputs to the saved spelling in O(n),
+// rather than enumerating every combination or normalizing unrelated fields.
+function repositoryRetryIdentities(intent,storedInputs,wrapped) {
+  const assignment=wrapped?intent.assignment:intent;
+  if(!Array.isArray(assignment?.inputs))return [intent];
+  const variant=spelling=>{
+    let changed=false;
+    const inputs=assignment.inputs.map((input,i)=>{
+      if(!input||typeof input.github_repo!=='string'||!input.github_repo||typeof input.base_sha!=='string'||!input.base_sha)return input;
+      const has=Object.hasOwn(input,'head_sha');
+      if(has&&input.head_sha!==input.base_sha)return input;
+      let explicit=spelling==='explicit';
+      if(spelling==='stored'){
+        const saved=storedInputs?.[i];
+        if(!saved||saved.github_repo!==input.github_repo||saved.base_sha!==input.base_sha||
+          (Object.hasOwn(saved,'head_sha')&&saved.head_sha!==saved.base_sha))return input;
+        explicit=Object.hasOwn(saved,'head_sha');
+      }
+      if(explicit===has)return input;
+      changed=true;
+      if(explicit)return {...input,head_sha:input.base_sha};
+      const {head_sha,...rest}=input;return rest;
+    });
+    if(!changed)return intent;
+    const updated={...assignment,inputs};
+    return wrapped?{...intent,assignment:updated}:updated;
+  };
+  return [intent,variant('omitted'),variant('explicit'),variant('stored')];
+}
 // Only successful live claim/progress receipts may use this guidance. request_action is about this
 // request; next_action stays the queued-work hint from nextQueued.
 export function nonterminalOutcome(id,receipt) {
@@ -423,6 +455,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(!fs.existsSync(file)) return {...defaultRedeliveryLimits,...sameJobAttempts.parseCarrySettings({})};
   if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('limits policy must be mode 0600');
   const value=JSON.parse(fs.readFileSync(file,'utf8'));
+  refuseEmptyLimits(value);
   // Legacy keys, still validated so existing files load. Neither drives re-wake any more: the interval only sets the
   // alive_not_claiming status threshold (2x interval); max_count is ignored.
   const intervalMs=value.assignment_reannounce_interval_ms??defaultRedeliveryLimits.intervalMs;
@@ -2822,9 +2855,12 @@ export class Store {
       if(follows.prior_id===payload.request_id) throw new Error('follows cycle');
       this.owner(follows.prior_id,follows.prior_token);
       const prior=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(follows.prior_id);
-      // A job handed back for a used-up allowance ended too: the message about it says to send it again with --follows.
-      if(prior?.status!=='finished'&&!(prior?.status==='cancelled'&&prior.cancelled_reason?.startsWith('allowance_used_up:')))
-        throw new Error('follows predecessor must be finished');
+      // "Stop, then go on from here": a cancelled job may be continued. Not one that its worker refused: the owner decides first,
+      // and a refusal is not to be sent on as if it were ordinary work (same-job-attempts.mjs ASK_THE_USER). A finished job can be
+      // continued after any report: its sender has read it. A job that is stored already is not judged again.
+      if(!['finished','cancelled'].includes(prior?.status)) throw new Error('follows predecessor must be finished or cancelled');
+      if(!old&&prior.status==='cancelled'&&(/^(?:safety_)?refusal:/.test(prior.cancelled_reason??'')||sameJobAttempts.wasRefused(this.db,follows.prior_id)))
+        throw new Error('follows predecessor was refused by its worker: read the reason with dalan get, and decide with your user what to do');
     }
     const followsId=follows?.prior_id??null;
     const previousFollow=this.db.prepare('SELECT prior_id FROM job_follows WHERE request_id=?').get(payload.request_id);
@@ -2852,9 +2888,12 @@ export class Store {
       identity={...identity,protocol:validateProtocol(payload.protocol)};
       if(legacyIdentity) legacyIdentity={...legacyIdentity,protocol:identity.protocol};
     }
-    const payloadHash=hash(JSON.stringify(canonical(identity))),ownerHash=hash(ownerToken);
-    const legacyPayloadHash=legacyIdentity?hash(JSON.stringify(canonical(legacyIdentity))):null;
-    const sameHash=stored=>stored===payloadHash||(legacyPayloadHash!==null&&stored===legacyPayloadHash);
+    let storedInputs;
+    try {storedInputs=JSON.parse(old.payload)?.inputs;} catch {} // Exact hashes still decide a historical unreadable payload.
+    const variants=[...repositoryRetryIdentities(identity,storedInputs,!!w2Horizon),
+      ...(legacyIdentity?repositoryRetryIdentities(legacyIdentity,storedInputs,true):[])];
+    const payloadHashes=new Set(variants.map(value=>hash(JSON.stringify(canonical(value))))),ownerHash=hash(ownerToken);
+    const sameHash=stored=>payloadHashes.has(stored);
     const approval=this.destinationApproval(payload.request_id);
     // A retry is compared with the worker the job was admitted to, not one it has since been handed to.
     const admitted=sameJobAttempts.admittedWorker(this.db,payload.request_id)??old.target_worker;
@@ -2868,7 +2907,7 @@ export class Store {
     if(commandKey!==null) {
       if(!command||command.key_digest!==hash(commandKey)) throw new Error('EXISTS: assignment already submitted under another command');
       const intentOf=id=>submitIntentDigest(id,deliveryValue,environmentId,review,priority,m,targetWorker??admitted,execution??old.execution,requiredCapabilities,destinationRevision,this.legacyFixNames);
-      const intent=intentOf(identity), sameIntent=stored=>stored===intent||(legacyIdentity!==null&&stored===intentOf(legacyIdentity));
+      const intents=new Set(variants.map(intentOf)),sameIntent=stored=>intents.has(stored);
       const receipt=JSON.parse(command.receipt);
       delete receipt.offer_fingerprint; // Private recovery evidence, not part of the submit reply.
       if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||!!receipt.require_active_prior!==!!revises?.require_active_prior||command.owner_hash!==ownerHash||!sameIntent(command.intent_digest)) throw new Error('KEY_CONFLICT: command intent changed');
@@ -4766,7 +4805,7 @@ export class Store {
       .all(...Store.FENCED_TOOL_KINDS,now,c.worker,'@'+c.worker,c.request_id,now).map(row=>row.name);
   }
   // Why the fence is not stop proof for this claim's job, or null when it is.
-  // The worker record must also declare unmediated_effects: an undeclared worker's expired jobs stay held.
+  // The worker must also still be in workers.json: nothing says what a removed worker can do, so its expired jobs stay held.
   fenceRefusal(c) {
     if(this.isProtocolJob(c.request_id)) return 'native_protocol_job';
     // Amendment 6 W1-19 (v3 line 69): a held legacy claim is never freed by this basis, on any release; it leaves
@@ -4893,7 +4932,8 @@ export class Store {
       return rows.length;
     });
   }
-  // The worker record's declaration: true (it can act outside Dalan with its own credentials), false, or undefined.
+  // The worker record's setting: true (it can act outside Dalan with its own credentials) or false. Undefined only for a
+  // worker that is no longer in workers.json.
   workerUnmediatedEffects(worker) { return this.workers.workers.get(worker)?.unmediatedEffects; }
   // Whether cancelling a job held for this reason frees its lane later with nothing else done (sweepCancelledHolds).
   static cancelFreesAtLeaseEnd(refusal) { return refusal==='worker_unmediated_effects_undeclared'; }
@@ -4902,8 +4942,7 @@ export class Store {
     :'Cancelling the job ends it but does not free this lane, because the run may still be working.'; }
   static UNMEDIATED_EFFECTS_TEXT={
     true:'this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub',
-    false:'this worker declares it cannot act outside Dalan; a fenced run can change nothing',
-    undeclared:'this worker has not declared whether it can act outside Dalan; its quiet jobs stay held until the worker record declares unmediated_effects'};
+    false:'this worker declares it cannot act outside Dalan; a fenced run can change nothing'};
   // Per worker: the declaration in plain words, open holds, and the fenced releases that carry a residual.
   leaseRecoveryStatus(stopsByWorker=null) {
     const since=new Date(this.nowMs()-7*86_400_000).toISOString();
@@ -4917,7 +4956,7 @@ export class Store {
       .map(r=>[JSON.stringify([r.worker,r.release_kind]),r.n]));
     const allPushLanes=this.heldWorkerPushLanes({claimedOnly:true});
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
-      const declared=this.workerUnmediatedEffects(worker), key=typeof declared==='boolean'?String(declared):'undeclared';
+      const declared=String(this.workerUnmediatedEffects(worker));
       // Claimed held lanes, plus jobs cancelled while held: chargesWithoutStopProof names those (an open hold on a cancelled job
       // keeps its lane charged), and each is then read by its request id.
       const listed=new Set(allPushLanes.filter(lane=>lane.worker===worker).map(lane=>lane.request_id));
@@ -4925,7 +4964,7 @@ export class Store {
       const cancelledHeld=[...new Set(stops.filter(row=>row.cancelled_held).map(row=>row.request_id))].filter(id=>!listed.has(id));
       const pushLanes=[...allPushLanes.filter(lane=>lane.worker===worker),...cancelledHeld.flatMap(id=>this.heldWorkerPushLanes({requestId:id}))]
         .filter(lane=>lane.worker===worker).sort((a,b)=>a.held_at.localeCompare(b.held_at)||a.request_id.localeCompare(b.request_id));
-      return [worker,{unmediated_effects:key,note:Store.UNMEDIATED_EFFECTS_TEXT[key],held_stop_unproved:held.get(worker)??0,
+      return [worker,{unmediated_effects:declared,note:Store.UNMEDIATED_EFFECTS_TEXT[declared],held_stop_unproved:held.get(worker)??0,
         handback_with_progress_7d:releases.get(JSON.stringify([worker,'handback_with_progress']))??0,
         handback_without_progress_7d:releases.get(JSON.stringify([worker,'handback_without_progress']))??0,
         held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
@@ -7921,12 +7960,16 @@ export class Store {
     catch(error) { journalRetirementRefusal(this,error); throw error; }
   }
   // requeued: what a worker's own release or finish does with the job once it is queued again (hand it on, or end it).
-  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null}={}) {
+  // stopped: the exact run {claim_id,epoch} whose command the owner's own program on this computer has proved ended (`dalan worker
+  // run`, after a cut). Its deadline then protects nothing, so it ends with the claim, as at a voluntary release. A job that has
+  // passed to another run is refused.
+  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null,stopped=null}={}) {
     if(!this.db.isTransaction) throw new Error('claim abandonment requires a transaction');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
     if(a.status==='finished'||a.status==='cancelled') throw new Error('assignment is terminal');
     if(!old||a.status!=='claimed') throw new Error('no active claim');
+    if(stopped&&(old.claim_id!==stopped.claim_id||old.epoch!==stopped.epoch)) throw new Error('claim_superseded: another run holds this job now');
     if(fence && (a.status!=='claimed'||!old||old.claim_id!==fence.claim_id||old.epoch!==fence.epoch||
       old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
       old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
@@ -7996,6 +8039,7 @@ export class Store {
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
     if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
       .run(at,this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,old.claim_id);
+    if(stopped) this.endLeaseNowInTransaction(id,old.claim_id);
     this.db.prepare("UPDATE assignments SET status='queued',reserve_hold=0 WHERE request_id=?").run(id);
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
@@ -8420,7 +8464,7 @@ export class Store {
     return this.w1ConfigWitness.observe('startup','bridge',this.ownerIssuer,{
       scope:'store_local_only',capacity:this.capacity,laneScope:this.workers.laneScope,limits:this.limits,
       workers:[...this.workers.workers].sort(([a],[b])=>a.localeCompare(b)).map(([worker,item])=>
-        [worker,this.workerClaimLimit(worker),item.unmediatedEffects??null,[...(item.capabilities??[])].sort()]),
+        [worker,this.workerClaimLimit(worker),item.unmediatedEffects,[...(item.capabilities??[])].sort()]),
     });
   }
   // The server calls this after startup registrations. Legacy/offline Stores
@@ -8452,21 +8496,25 @@ export class Store {
       WHERE h.resolved_at IS NULL AND a.status='cancelled' AND c.worker=?`).all(worker,worker);
   }
   // A cancelled job never runs again, so its held charge protects only the worker's capacity. It ends with the claim's lease
-  // when the one thing against releasing it is that the worker declared nothing about outside effects; every other fence
-  // refusal keeps it. The record says the run may have acted. A job ended execution_unknown keeps its charge (v3 W1.2).
+  // when the one thing against releasing it is, or was when it was held, that nothing said whether the worker can act outside
+  // Dalan; every other fence refusal keeps it. Releases before 0.9.115 held a workers.json entry without
+  // unmediated_effects for that reason, so the reason stored on the hold is read too. The record says the run may have acted,
+  // unless the worker is set to false. A job ended execution_unknown keeps its charge (v3 W1.2).
   sweepCancelledHolds(limit) {
     // Open holds are few, and ones that never qualify must not hide the rest, so the limit counts releases.
-    const held=this.db.prepare(`SELECT c.* FROM stop_unproved_holds h CROSS JOIN claims c ON c.request_id=h.request_id AND c.claim_id=h.claim_id
+    const held=this.db.prepare(`SELECT c.*,h.fence_refused held_for FROM stop_unproved_holds h CROSS JOIN claims c ON c.request_id=h.request_id AND c.claim_id=h.claim_id
       CROSS JOIN assignments a ON a.request_id=h.request_id WHERE h.resolved_at IS NULL AND a.status='cancelled'
       AND a.cancelled_reason IS NOT 'execution_unknown'`).all();
     let left=limit;
     for(const c of held) {
       if(left<=0) break;
-      if(this.heldAfterStart(c)||!this.leaseExpired(c)||this.fenceRefusal(c)!=='worker_unmediated_effects_undeclared') continue;
+      if(this.heldAfterStart(c)||!this.leaseExpired(c)) continue;
+      const refusal=this.fenceRefusal(c);
+      if(!Store.cancelFreesAtLeaseEnd(refusal??c.held_for)) continue;
       this.transaction(()=>{
         if(!this.stopUnprovedHold(c.request_id,c.claim_id)) return;
         this.db.prepare('UPDATE stop_unproved_holds SET residual=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL')
-          .run('worker_unmediated_effects_possible',c.request_id,c.claim_id);
+          .run(this.workerUnmediatedEffects(c.worker)===false?null:'worker_unmediated_effects_possible',c.request_id,c.claim_id);
         this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'epoch_fenced_no_outside_effect',"bridge: the cancelled job's lease is over");
         this.laneFreed();
       });
@@ -9729,7 +9777,7 @@ export class Store {
       if(releaseReservations&&this.db.prepare('DELETE FROM admission_reservations').run().changes>0) this.laneFreed();
     });
   }
-  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
+  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); for(const worker of this.workers.workers.keys()) this.updatePickupClock(worker); return {paused:!!reason,reason:reason||null}; }); }
   w2CancellationActor(id) {
     return this.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type='cancelled' ORDER BY id DESC LIMIT 1").get(id)?.actor??null;
   }
@@ -10558,8 +10606,10 @@ export class Store {
   }
   updatePickupClock(worker,at=this.stamp()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
-    this.deadlines.clock(worker,at,this.allDeadlineLanesStarted(worker));
+    this.deadlines.clock(worker,at,this.pickupClockStopped(worker));
   }
+  // Nobody can take a job while the owner has paused handing them out, so that time is no wait for the worker.
+  pickupClockStopped(worker) { return this.paused()||this.allDeadlineLanesStarted(worker); }
   dotLivenessSnapshot(eligible,policy) {
     const worker='dot',empty={state:'unknown'};
     if(!policy||this.paused()||!this.workers.workers.has(worker)||this.holdingBreak(worker)||
@@ -10590,13 +10640,14 @@ export class Store {
   sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder) { return this.inTransaction(()=>{
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
-      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
+      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.pickupClockStopped(worker)});
     this.scanPickupNotices();
     const {ready,capacity}=this.dotLivenessSnapshot(eligible,policy);
     return observeDotLiveness(this,{policy,ready,capacity,recheck:id=>this.dotLivenessRecheck(id,eligible('dot').has(id))});
   }); }
   // Why a waiting job's pickup clock is or is not running now. Only 'eligible' can count toward a pickup notice.
   pickupStageState(row,capacityOf) {
+    if(this.paused()) return 'held';
     const capacity=capacityOf(row.worker);
     if(capacity.state!=='known') return 'unknown';
     if(!(capacity.free_lanes>0)) return this.allDeadlineLanesStarted(row.worker)?'held':'full';

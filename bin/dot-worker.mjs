@@ -34,6 +34,7 @@ import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_WAITING } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
+import { bridgeKnowsName } from '../src/trial-agent.mjs';
 import { formatStatusScreen, formatStatusSummary, ownerAttentionLine, statusVerdict, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
@@ -55,14 +56,14 @@ import { sandboxRefusal } from '../src/host-sandbox-probe.mjs';
 import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
-import { connectCommand } from '../src/connect-cli.mjs';
+import { connectCommand, dalanCommand, ownCommands } from '../src/connect-cli.mjs';
 import { workerAllowNotice } from '../src/client-approval.mjs';
 import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
@@ -80,7 +81,8 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, ownWorkers } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
+import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -179,7 +181,7 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
     const db=openBridgeDatabaseIfPresent(dbFile);
     try {
       // The name is the owner's from here, also if a click once made it.
-      if(!addWorker(file,name,{},()=>forgetLenderName(authDir,name))) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      if(!addWorker(file,name,{},names=>{ const lent=lenderNames(authDir); keepWakeAddress(authDir,names.filter(other=>!lent?.has(other))); forgetLenderName(authDir,name); forgetWakeAddress(authDir,name); })) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
       if(db) {
         db.exec('PRAGMA busy_timeout=5000');
         if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
@@ -187,7 +189,9 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
     } finally { db?.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
-    removeWorker(file,name,authDir);
+    // A lender's worker never owned the old shared wake address: it stays with the owner's own worker.
+    removeWorker(file,name,authDir,own=>keepWakeAddress(authDir,own));
+    forgetWakeAddress(authDir,name,{removed:true});
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
     try {
@@ -206,7 +210,7 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
   const fence=action==='remove'&&(fenced.length||held.length)?`${fenced.length?`\nFenced ${fenced.length} claimed job${fenced.length===1?'':'s'} (${fenced.join(', ')}): the worker can no longer report on ${fenced.length===1?'it':'them'}. Withdrawing the worker's authority is not proof that its work stopped.`:''}${held.length?`\n${held.length} job${held.length===1?'':'s'} could not be settled yet and stay${held.length===1?'s':''} as ${held.length===1?'it was':'they were'} (${held.map(h=>h.request_id).join(', ')}); a service restart retries ${held.length===1?'it':'them'}.`:''}`:'';
   const unconfirmed=action==='remove'&&fenceStatus==='unconfirmed'?'\nDurable job fencing was not confirmed. Keep this worker out of the roster until the service has reconciled its old grants. This does not prove any run stopped.':'';
   const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}${unconfirmed}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}\nTo let it change code with an installed service, turn on repository tools: dalan service workspace on`:''}`;
-  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fence_status:fenceStatus,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text};
+  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fence_status:fenceStatus,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text:ownCommands(text)};
 }
 
 function workerSetup() {
@@ -516,7 +520,21 @@ async function jobVerification(job,headers,{recordForge=false}={}) {
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
-  return request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  const result=await request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  const starts=result?.status==='timeout'?await howItStarts(id):null;
+  return starts?{...result,how_it_starts:starts}:result;
+}
+// A wait ended and the job still stands in the queue. `dalan worker run` calls every few seconds, so a worker that has not
+// called for two minutes is most likely not running: the line that starts it. A worker that gets a push never calls while it
+// is idle. Any doubt, or a read that fails, is null.
+async function howItStarts(id) {
+  try {
+    const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token});
+    if(job.status!=='queued'||!job.target_worker) return null;
+    const status=await request('/status'), view=status.by_worker?.[job.target_worker];
+    if(!view||status.paused||view.worker_break||view.wake_mode?.evidenced_mode==='push'||Date.now()-Date.parse(view.last_call_at)<120_000) return null;
+    return ownStartLine(startLine(job.target_worker),dalanCommand());
+  } catch { return null; }
 }
 // Records which request owns each artifact so `artifact ART_ID` can find the owner receipt. Called by get and wait.
 function indexArtifacts(requestId,result) {
@@ -536,6 +554,7 @@ function waitTimeoutNote(id,result) {
   if(result?.status!=='timeout') return;
   const seconds=option('--timeout')===null?300:Number(option('--timeout'));
   console.error(`dalan: wait timed out after ${seconds} s: job ${id} is not finished yet (a worker may not have claimed it). Wait longer with: ${cli} wait ${id} --timeout 3600, or check it with: ${cli} get ${id}`);
+  if(result.how_it_starts) console.error(`dalan: ${result.how_it_starts}`);
 }
 function waitExitCode(status) {
   if(!Object.hasOwn(requesterWaitExitCodes,status)) throw new Error(`unexpected wait status ${status}`);
@@ -622,12 +641,20 @@ const transient=e=>e.kind==='transport'||e.http_status>=500;
 // /owner-states is explicitly non-consuming. A bridge lacking it might also
 // silently ignore /get's peek parameter; do not probe it with an actual receipt.
 async function ownerStates(items,legacy,deadline=null,now=()=>performance.now()) {
-  const budget=deadline===null?30000:Math.min(30000,deadline-Date.now());
+  const remainingWait=deadline===null?Infinity:deadline-Date.now();
+  const budget=Math.min(30000,remainingWait), waitLimited=remainingWait<=30000;
   const expires=now()+budget;
-  const read=(route,method,payload)=>{
+  const read=async(route,method,payload)=>{
     const remaining=Math.ceil(expires-now());
-    if(remaining<=0) throw Object.assign(new Error('owner-state read deadline reached'),{kind:'transport',code:'ETIMEDOUT'});
-    return request(route,method,payload,{},remaining,true);
+    if(remaining<=0) throw Object.assign(new Error('owner-state read deadline reached'),{kind:'transport',code:'ETIMEDOUT',
+      ...(waitLimited?{[Symbol.for('dalan.drained_deadline')]:true}:{})});
+    try { return await request(route,method,payload,{},remaining,true); }
+    catch(error) {
+      // The local request timer is evidence of our deadline only when the
+      // waiter's shorter budget actually set it, not any remote transport error.
+      if(waitLimited&&error?.[Symbol.for('dalan.admin_timed_out')])error[Symbol.for('dalan.drained_deadline')]=true;
+      throw error;
+    }
   };
   if(!legacy.on) try {
     let out=null;
@@ -827,11 +854,15 @@ async function waitDrained() {
   for(const signal of ['SIGTERM','SIGINT','SIGHUP']) process.once(signal,()=>{ release(); process.exit(128+({SIGTERM:15,SIGINT:2,SIGHUP:1})[signal]); });
   const cache=new Map(), memo={baseline:new Map(),startTerminal:new Set(),lastHeld:undefined}, legacy={on:false}, done=new Map();
   const deadline=Date.now()+seconds*1000;
-  let failingSince=null;
+  let failingSince=null,lastRead=null;
+  // Counts from before an outage are not shown as if they were of now.
+  const timeOver=()=>failingSince!==null?{status:'timeout',producer,error:'bridge unreachable'}
+    :lastRead??{status:'timeout',producer,reason:'The waiting time was over before the jobs could be read.'};
   for(;;) {
     let read=null;
     try { read=await ownerStates(producerReceipts(receipts,producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
     catch(e) {
+      if(e?.[Symbol.for('dalan.drained_deadline')])return timeOver();
       // Keep waiting through a bridge restart; give up with a JSON line only after a sustained outage.
       if(!transient(e)) return {status:'error',producer,error:e.message};
       failingSince??=Date.now();
@@ -846,9 +877,10 @@ async function waitDrained() {
       // Nothing readable and nothing finished (e.g. the bridge lost these requests): not a refill signal; hold to the timeout.
       if(outcome?.status==='drained'&&unknown.length&&!outcome.finished.length&&!states.some(s=>!terminal.has(s.status))) outcome=null;
       const extra={producer,...(unknown.length?{unknown}:{}),...(legacy.on?{legacy_reads:true}:{})};
+      lastRead={status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
       if(outcome) return {...outcome,...extra};
-      if(Date.now()>=deadline) return {status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
-    } else if(Date.now()>=deadline) return {status:'timeout',producer,error:'bridge unreachable'};
+      if(Date.now()>=deadline) return timeOver();
+    } else if(Date.now()>=deadline) return timeOver();
     await new Promise(r=>setTimeout(r,Math.min(intervalMs,Math.max(0,deadline-Date.now()))));
   }
 }
@@ -942,10 +974,18 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json] | worker list [NAME] [--json] | worker prompt NAME [--for muse|chatgpt] [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
       if(action==='prompt') {
-        if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
+        // --for APP prints what to paste into that app once, so that it checks for jobs by itself.
+        if(repo==='--for'&&name&&extra.length===1) {
+          configuredStandingWorkerPrompt(loadOwnerWorkers(file),name); // refuses an unknown worker
+          const where={trial:isTrialHome(home)};
+          result=json?{worker:name,...pickupPrompt(extra[0],where)}:pickupLines(extra[0],where);
+          plainOutput=!json;
+          break;
+        }
+        if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--for muse|chatgpt] [--json]');
         result=configuredStandingWorkerPrompt(loadOwnerWorkers(file),name);
         if(!json) { result=result.prompt; plainOutput=true; }
         break;
@@ -1180,7 +1220,7 @@ async function main() {
       const revisesGiven=option('--revises')??null;
       if(revisesGiven&&routing) throw new Error('--revises needs one worker: it cannot be combined with --eligible or --policy');
       const followsGiven=option('--follows')??null;
-      if(parsedArgs.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
+      if(parsedArgs.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires the request ID of a finished or cancelled job');
       if(followsGiven&&(routing||revisesGiven)) throw new Error('--follows cannot be combined with routing or --revises');
       // --after PRIOR_ID: hold this job until a job from this home ends, then submit it (--pass-result adds that job's result to the brief).
       const afterGiven=option('--after')??null;
@@ -1275,9 +1315,11 @@ async function main() {
           try { had=(await request('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})).target_worker; } catch {}
           if(policy.workers.has(had)&&(repoAsked===undefined||policy.allowsRepo(had,repoAsked))) throw earlierWorkerRefusal(policy,had,earlier);
         }
+        // In a trial the user may name the connected agent, for any kind of job; the bridge decides (trial-agent.mjs).
+        const agentName=!routing&&bridgeKnowsName(home,policy,worker);
         const targets=routing?.allowed_workers??(unnamed
           ?(repoAsked===undefined?ownWorkers(policy):ownWorkers(policy).filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
-          :[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
+          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
         if(unnamed&&!targets.length) throw new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`);
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
@@ -1387,8 +1429,8 @@ async function main() {
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
       if(parsedArgs.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\n${handOff}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
-      const howItStarts=result?.how_it_starts;
-      if(parsedArgs.has('--wait')&&!json&&howItStarts) process.stderr.write(`dalan: ${howItStarts}\n`);
+      if(typeof result?.how_it_starts==='string') result.how_it_starts=ownStartLine(result.how_it_starts,dalanCommand());
+      if(parsedArgs.has('--wait')&&!json&&result?.how_it_starts) process.stderr.write(`dalan: ${result.how_it_starts}\n`);
       if(parsedArgs.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { const headers={'x-owner-capability':receipt(id).token}; result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),headers); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
@@ -1397,7 +1439,7 @@ async function main() {
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
       const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
         binding,wake:parsedArgs.has('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination',
-        ...(delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:w2ReturnStatement(result.return_record)}:{})};
+        ...(delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:ownCommands(w2ReturnStatement(result.return_record))}:{})};
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
@@ -1544,7 +1586,7 @@ async function main() {
         const explanation = explainStatus(result) + '\n' + (metrics ? explainMetrics(metrics) : 'metrics=unavailable');
         if (json) result = { ...result, explanation, ...(metrics ? { metrics } : {}) };
         else { result = explanation+recoveryLine; plainOutput = true; }
-      } else if (!json) { result = (args.includes('--all') ? formatStatusSummary : formatStatusScreen)(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
+      } else if (!json) { result = (args.includes('--all') ? formatStatusSummary : formatStatusScreen)(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, elsewhere: dalanCommand(), envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
       break;
     }
     case 'run': {
@@ -1594,7 +1636,7 @@ async function main() {
     }
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
-      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?terminalSafe(formatUnread(result)):formatInbox(result); plainOutput=true; } break; }
+      if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line)); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
       const forChecks=parsedArgs.has('--for-checks'), checkMs=option('--timeout-ms');
       if(forChecks&&parsedArgs.has('--drained') || checkMs!==null&&(!forChecks||!/^\d+$/.test(checkMs)||Number(checkMs)<1||Number(checkMs)>FORGE_FOLLOW_MAX_MS))
@@ -2273,7 +2315,7 @@ async function main() {
       } catch { /* Unknown origin is not a failed sign-in. */ }
       const workersObserved=Array.isArray(snapshot?.workers)?snapshot.workers.filter(row=>/^[a-z][a-z0-9_-]{0,31}$/.test(row?.name??''))
         .map(({name,last_activity_age_ms:age,unmediated_effects:declared})=>({name,last_activity_age_ms:Number.isSafeInteger(age)&&age>=0?age:null,
-          ...(declared===undefined?{}:{unmediated_effects:typeof declared==='boolean'?declared:null})})):null;
+          ...(typeof declared==='boolean'?{unmediated_effects:declared}:{})})):null;
       let homeStorage=null, homeStorageReason=null;
       if(homeSelected) try {
         const {observeServiceHome,storageObservationRecord}=await import('../src/home-storage.mjs');
@@ -2383,4 +2425,4 @@ function humanError(e) {
   }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

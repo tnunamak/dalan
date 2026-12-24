@@ -6,7 +6,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { shellWord } from './patch-apply.mjs';
 import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
 import { beginPairing, openSession } from './demo-worker.mjs';
@@ -24,6 +27,56 @@ import { bootId, endCommand, startCommand, whatIsLeft } from './worker-command.m
 import { patchPieces } from './worker-folder.mjs';
 import { commandEnv, jobText, parseRunArgs, runWorker } from './worker-run.mjs';
 
+// Exercise the actual no-room polling loop with deterministic replies and no socket or worker process.
+test('room notice gives actionable namespaced commands once per changed state and preserves paused wording',async()=>{
+  const source=fs.readFileSync(new URL('./worker-run.mjs',import.meta.url),'utf8');
+  const prefix=source.match(/^  const dalan = .*$/m)?.[0];
+  const start=source.indexOf("    let told = '';");
+  const end=source.indexOf('        const claim =',start);
+  assert.ok(prefix&&start>=0&&end>start);
+  const room={assignments:[{kind:'assignment',request_id:'fixture'}],free_lanes:0,claims_accepted:true};
+  const paused={...room,free_lanes:1,claims_accepted:false};
+  async function poll(home,cli){
+    const lines=[],replies=[room,room,paused,paused,room,room];let reads=0;
+    const stop={aborted:false};
+    const run=runInNewContext(`(async()=>{${prefix}\n${source.slice(start,end)}\nthrow new Error('unexpected claim'); } } })`,{
+      env:home?{DALAN_HOME:home}:{},home,deps:{cli},shellWord,granted:[],stop,timing:{pollMs:1},
+      report:line=>lines.push(line),answered:async()=>replies[reads++],pause:async()=>{if(reads===replies.length)stop.aborted=true;},
+    });
+    await run();return lines;
+  }
+  for(const [home,cli] of [[null,'dalan'],['/fixture trial','npx @tnunamak/dalan']]) {
+    const command=(home?`DALAN_HOME=${shellWord(home)} `:'')+cli;
+    const line=`A job waits. Dalan still counts an earlier job against this worker; use ${command} jobs --json --status claimed and ${command} cancel ID to end it. If the list is empty, a cancelled job still holds the place; ${command} status says more.`;
+    assert.deepEqual(await poll(home,cli),[line,'A job waits, but Dalan is not handing out jobs now.',line]);
+  }
+});
+
+// Exercise the actual loop and its finalizer with a finish reply that hands over a second job.
+test('unused handoffs are returned at ordinary runner exits, and an unanswered return does not hang',async()=>{
+  const source=fs.readFileSync(new URL('./worker-run.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('    say(`Waiting for jobs for'),end=source.indexOf('// The first Ctrl-C stops',start);
+  assert.ok(start>=0&&end>start);
+  const cases=[['Ctrl-C',0,true],['fast failures',1,true],['unanswered release',1,false],['already gone',0,false]];
+  for(const [kind,wantStatus,returned] of cases) {
+    const initial={request_id:'fixture-first',claim_id:'claim-first',epoch:1,assignment:{}},next={request_id:'fixture-next',claim_id:'claim-next',epoch:1};
+    const reads=[],started=[],released=[],lines=[];let unlocked=false;
+    const stop={aborted:false},granted=[initial];
+    const ctx={name:'fixture',stop,granted,halt:false,failures:0,quiet:true,showOutput:false,lastWords:'',state:{},timing:{fastMs:1},
+      fs:{existsSync:()=>false},toolsOff:()=>false,say:line=>lines.push(line),report:line=>lines.push(line),forget:()=>{},save:()=>{},unlock:()=>{unlocked=true;},
+      answered:async tool=>{reads.push(tool);throw new Error('unexpected bridge read');},
+      work:async job=>{started.push(job.request_id);granted.push(next);if(kind==='Ctrl-C'||kind==='already gone')stop.aborted=true;else ctx.failures=3;},
+      releaseOnExit:()=>{},handBack:async(job,note,context,send)=>{released.push(job.request_id);if(kind==='unanswered release')throw new Error('offline');return returned;},
+    };
+    const run=runInNewContext('async function fixture(){try{'+source.slice(start,end)+'\nfixture',ctx);
+    const status=await run();assert.deepEqual([status,started,released,unlocked,reads],[wantStatus,['fixture-first'],['fixture-next'],true,[]],kind);
+    assert.equal(granted.length,0,kind);
+    if(kind==='unanswered release')assert.ok(lines.some(line=>/returns by itself when its time is up/.test(line)),kind);
+    else if(kind==='already gone')assert.ok(lines.some(line=>/no longer held/.test(line)),kind);
+    else assert.ok(lines.some(line=>/back in the queue/.test(line)),kind);
+  }
+});
+
 const node = process.execPath;
 // A process that ignores the polite signals, and says when it is ready to do so.
 const STUBBORN = "process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});console.log('ready '+process.pid);setInterval(()=>{},1000)";
@@ -31,6 +84,7 @@ const STUBBORN = "process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});conso
 const startsOne = ({ stays, detached = false }) => `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(STUBBORN)}],{stdio:['ignore','inherit','inherit'],detached:${detached}});c.unref();${stays ? 'setInterval(()=>{},1000)' : ''}`;
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A killed process keeps its number until its parent has read its end.
 const gone = pid => until(() => !alive(pid), every(20), { timeoutMs: 10_000, label: `process ${pid} to end` });
 const lineFrom = async (child, pattern) => {
   let text = '', found;
@@ -51,7 +105,7 @@ test('a process that ignores the signal is killed, and only then is the command 
   const run = await started(t, startsOne({ stays: true }));
   assert.equal(whatIsLeft(run.record, { own: true }).state, 'running');
   assert.deepEqual(await endCommand(run.record, { own: true, ...quickly }), { ended: true });
-  assert.equal(alive(run.stubborn), false);
+  await gone(run.stubborn);
 });
 
 test('a process that outlives the first one is still found and stopped, also by a later run', async t => {
@@ -60,14 +114,14 @@ test('a process that outlives the first one is still found and stopped, also by 
   const left = whatIsLeft(run.record, { own: process.platform !== 'linux' });
   assert.deepEqual(left.pids, [run.stubborn]);
   assert.deepEqual(await endCommand(run.record, { own: process.platform !== 'linux', ...quickly }), { ended: true });
-  assert.equal(alive(run.stubborn), false);
+  await gone(run.stubborn);
 });
 
 test('a process that leaves the group is found by its mark', { skip: process.platform !== 'linux' && 'the mark is read on Linux only' }, async t => {
   const run = await started(t, startsOne({ stays: true, detached: true }));
   assert.ok(whatIsLeft(run.record, { own: true }).pids.includes(run.stubborn));
   assert.deepEqual(await endCommand(run.record, { own: true, ...quickly }), { ended: true });
-  assert.equal(alive(run.stubborn), false);
+  await gone(run.stubborn);
 });
 
 test('a command whose starter was killed is stopped from the saved record alone', async t => {
@@ -82,7 +136,7 @@ test('a command whose starter was killed is stopped from the saved record alone'
   await gone(starter.pid);
   assert.equal(alive(record.pid), true, 'the command goes on without its starter');
   assert.deepEqual(await endCommand(record, quickly), { ended: true });
-  assert.equal(alive(record.pid), false);
+  await gone(record.pid);
 });
 
 test('the record is written before the command starts, and the command is found from each form of it', async t => {
@@ -95,7 +149,7 @@ test('the record is written before the command starts, and the command is found 
   assert.equal(whatIsLeft(noted[0]).state, process.platform === 'linux' ? 'running' : 'unknown');
   assert.equal(whatIsLeft(noted[0], { platform: 'darwin' }).state, 'unknown');
   assert.deepEqual(await endCommand(noted[process.platform === 'linux' ? 0 : 2], quickly), { ended: true });
-  assert.equal(alive(run.child.pid), false);
+  await gone(run.child.pid);
 });
 
 test('what cannot be matched to the saved record is left alone and reported', async t => {
@@ -190,6 +244,21 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.equal(job.status, 'finished');
   assert.match(JSON.stringify(job), /I added a line\./);
   assert.match(await w.patch(id), new RegExp(`\\+${PATCHED}`));
+  // The agent that asked reads how to put the change into a checkout, as a command that finds this bridge.
+  const frames = [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } }],
+    ...['dalan_wait', 'dalan_result'].map(name => ['tools/call', { name, arguments: { request_id: id } }])];
+  const ask = env => execFileSync(node, [bin, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user, ...env }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
+    input: frames.map(([method, params], i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method, params })}\n`).join('') })
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(reply => reply.id > 0);
+  const replies = ask({});
+  assert.equal(replies.length, 2);
+  for (const { result } of replies) {
+    const { apply_command: apply } = result.structuredContent;
+    assert.ok(apply?.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), JSON.stringify(result.structuredContent));
+  }
+  // The same bridge is this person's own, and they have Dalan through npx only: a bare `dalan` would not be found.
+  const systemPath = '/usr/bin:/bin';
+  for (const { result } of ask({ HOME: w.home, PATH: systemPath, npm_command: 'exec' })) assert.equal(result.structuredContent.apply_command, `npx @tnunamak/dalan apply ${id}`);
   const second = runner(t, w);
   assert.equal(await second.exited, 1);
   assert.match(second.err(), /already running/);
@@ -255,6 +324,18 @@ test('a lost answer to taking a job, to sending its changes and to finishing giv
   assert.equal((await w.patch(id)).split(`+${PATCHED}`).length, 2, 'the change is there once');
 });
 
+test('a next job whose hand-over was lost with the answer to a report is started at once', async t => {
+  const w = await build({ finish_handoff: true }), readOnly = { inputs: [], execution_scope: 'read-only' };
+  await w.send(t, 'answer', readOnly);
+  const next = await w.send(t, 'echo', readOnly);
+  w.lose.add('finish');
+  const run = runner(t, w);
+  await run.says(/done: answer sent[^]*done: answer sent/);
+  assert.deepEqual(w.lost, ['finish']);
+  assert.doesNotMatch(run.out(), /A job waits/);
+  assert.equal((await w.job(next)).status, 'finished');
+});
+
 test('a sign-in older than an hour is renewed, by the clock or when Dalan refuses it', async t => {
   const w = await world(), file = path.join(w.runnerFiles, 'sign-in.json');
   for (const expires_at of [0, Date.now() + 3_000_000]) {
@@ -293,6 +374,44 @@ test('Ctrl-C stops the command and hands the job back; after the runner is kille
   assert.equal(await third.exited, 0);
   assert.equal(alive(again), false);
   assert.deepEqual(jobFolders(w), []);
+});
+
+test('a job that was cut off is done again at once when the sign-in that took it has ended too', async t => {
+  const w = await world(), id = await w.send(t, 'wait');
+  const first = runner(t, w), orphan = await pidOfCommand(w);
+  t.after(() => { try { process.kill(orphan, 'SIGKILL'); } catch {} });
+  first.child.kill('SIGKILL');
+  await first.exited;
+  // What `dalan try` does to its worker's sign-in when it starts again.
+  await w.cli('connect', 'revoke', 'w1');
+  const second = runner(t, w);
+  await second.says(/An earlier run was cut off\. Its job is back in the queue\./);
+  assert.notEqual(await pidOfCommand(w), orphan);
+  assert.equal(alive(orphan), false, 'the old command is stopped before the job goes back');
+  assert.equal((await w.job(id)).status, 'claimed');
+  assert.doesNotMatch(second.out() + second.err(), /passed to another worker/);
+  second.child.kill('SIGINT');
+  assert.equal(await second.exited, 0);
+});
+
+test('a job that was cut off and may have acted outside Dalan is held, and the runner says so', async t => {
+  const w = await build(), id = await w.send(t, 'wait');
+  const first = runner(t, w), orphan = await pidOfCommand(w);
+  t.after(() => { try { process.kill(orphan, 'SIGKILL'); } catch {} });
+  first.child.kill('SIGKILL');
+  await first.exited;
+  await w.cli('connect', 'revoke', 'w1');
+  // The mark that Dalan writes when a job gets a tool that acts outside it.
+  const db = new DatabaseSync(path.join(defaultPath(w.home, '.local/share/dot-bridge'), 'bridge.db'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    for (const fn of ['w1_store_witness', 'w1_store_witness_mode', 'w1_store_witness_at']) db.function(fn, { varargs: true }, () => 1);
+    db.prepare("UPDATE claims SET effect_exposed_at=exposed_at, effect_exposed_basis='{\"edge\":\"tool\",\"tools\":[\"post\"]}' WHERE request_id=?").run(id);
+  } finally { db.close(); }
+  const second = runner(t, w);
+  await second.says(new RegExp(`An earlier run was cut off\\. It may have acted outside Dalan, so Dalan does not start its job again by itself\\. .* get ${id} says more\\.`));
+  await gone(orphan);
+  assert.equal((await w.job(id)).status, 'claimed');
 });
 
 test('a time limit, a late error and a command that changes nothing leave the job to its sender', async t => {
@@ -357,16 +476,44 @@ test('a quick failure keeps the changed files and names them again at the next s
 test('three jobs in a row that fail at once, without an error, stop the runner, which shows the last words', async t => {
   const w = await world(), ids = [];
   for (let i = 0; i < 4; i++) ids.push(await w.send(t, 'nothing'));
-  const run = runner(t, w);
+  // A longer limit for "failed at once", as below: a slow computer must not count a job as a slow failure.
+  const env = { DALAN_TEST_WORKER_RUN_MS: '1000' }, run = runner(t, w, { env });
   assert.equal(await run.exited, 1);
   assert.equal(run.out().match(/blocked: the command of worker "w1" ended without changing any file/g).length, 3);
   assert.match(run.out(), /Stopped: three jobs in a row failed.*\n {2}I looked and did nothing\./);
   assert.equal((await w.job(ids[3])).status, 'queued');
   for (let i = 0; i < 2; i++) await w.send(t, 'nothing');
-  const quiet = runner(t, w, { options: ['--quiet'] });
+  const quiet = runner(t, w, { env, options: ['--quiet'] });
   assert.equal(await quiet.exited, 1, quiet.out() + quiet.err());
   assert.match(quiet.out(), /Stopped: three jobs in a row failed/);
   assert.doesNotMatch(quiet.out(), /I looked|The last words/);
+});
+
+test('a job handed over to a runner that then stops by itself is in the queue again', async t => {
+  const w = await build({ finish_handoff: true }), ids = [];
+  for (let i = 0; i < 4; i++) ids.push(await w.send(t, 'nothing'));
+  // A longer limit for "failed at once", so that a slow computer does not count a job as a slow failure and wait for more.
+  const run = runner(t, w, { env: { DALAN_TEST_WORKER_RUN_MS: '1000' } });
+  assert.equal(await run.exited, 1);
+  assert.match(run.out(), /Stopped: three jobs in a row failed/);
+  assert.match(run.out(), new RegExp(`Unused work ${ids[3]} is back in the queue\\.`));
+  assert.equal((await w.job(ids[3])).status, 'queued');
+});
+
+test('a job handed over with a report that is sent again at the next start is done too', async t => {
+  const w = await build({ finish_handoff: true }), readOnly = { inputs: [], execution_scope: 'read-only' };
+  const id = await w.send(t, 'answer', readOnly), next = await w.send(t, 'echo', readOnly);
+  // Dalan does not get the report, and the runner is killed.
+  w.unsent.add('finish');
+  const first = runner(t, w);
+  await first.says(/Dalan does not answer\. Trying again\./);
+  first.child.kill('SIGKILL');
+  await first.exited;
+  assert.equal((await w.job(id)).status, 'claimed');
+  w.unsent.clear();
+  const second = runner(t, w);
+  await second.says(/The result of an earlier job was sent\.[^]*done: answer sent/);
+  assert.equal((await w.job(next)).status, 'finished');
 });
 
 test('the stop after three failures keeps the record of a folder that stays, and the next start names it again', async t => {
@@ -579,6 +726,12 @@ test('the runner goes on when the folder you started it in is deleted, and finds
   const done = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
   assert.equal(done.status, 0, done.stderr);
   assert.deepEqual(JSON.parse(done.stdout), ['/usr/bin', null, null, null, null, true]);
+});
+
+test('started before the trial is set up, the runner says to start the trial first', async () => {
+  const home = scratchDir('wr-none-');
+  await assert.rejects(runWorker({ name: 'local', command: [node], max: '60m', maxMs: 3_600_000 }, { env: { HOME: home, DALAN_HOME: home, PATH: process.env.PATH }, cli: 'npx @tnunamak/dalan' }),
+    /Dalan is not set up in \S+ yet\. For a trial, run "npx @tnunamak\/dalan try --local" in another terminal first/);
 });
 
 test('started in a folder that was deleted, the runner says so and starts nothing', () => {

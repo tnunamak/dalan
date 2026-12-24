@@ -1,6 +1,6 @@
 # ChatGPT cloud worker: manual first connection
 
-This recipe is for a ChatGPT-hosted worker using a remote MCP connector with the bridge's built-in authorization server. Dalan's flow is generic: any MCP client that supports OAuth with Dynamic Client Registration (DCR) and PKCE can connect, and the owner approves it by matching the code. The ChatGPT steps here are optional vendor notes. It is not a Codex CLI requester setup, an API integration, or a claim that every paid account can run an unattended worker. The first acceptance test is **one repository-free text assignment, execution none, triggered manually**. No schedule or signal hook is part of onboarding.
+This recipe is for a ChatGPT-hosted worker using a remote MCP connector with the bridge's built-in authorization server. Dalan's flow is generic: any MCP client that supports OAuth with Dynamic Client Registration (DCR) and PKCE can connect, and the owner approves it by matching the code. The ChatGPT steps here are optional vendor notes. It is not a Codex CLI requester setup, an API integration, or a claim that every paid account can run an unattended worker. The first acceptance test is **one repository-free text assignment, execution none, triggered manually**. No schedule or signal hook is part of onboarding, and a ChatGPT scheduled task is not a reliable way to take jobs ([why](workers/chatgpt.md#what-to-expect)).
 
 The owner completes the setup and first-job checks below on the intended account and computer. The commands below are for a separately authorized operator.
 

@@ -80,7 +80,7 @@ class Bridge {
       child.stdout.on('data', chunk => { stdout += chunk; if(localJourney) assert.doesNotMatch(stdout, /MCP listening on 0\.0\.0\.0/); if (stdout.includes(`MCP listening on ${localJourney ? '127.0.0.1' : '0.0.0.0'}:${this.port}\n`) || stdout.includes(`MCP listening on 127.0.0.1:${this.port}\n`)) ready = true; });
       child.stderr.on('data', chunk => { this.stderr += String(chunk); });
       child.once('exit', code => { this.exitCode = code; });
-      for (let i = 0; i < 300 && !ready && this.exitCode === undefined; i++) await sleep(50);
+      for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && this.exitCode === undefined && child.exitCode===null && child.signalCode===null;) await sleep(50);
       if (!ready) {
         await this.stop();
         const error = new Error(`bridge did not start: exit=${this.exitCode} signal=${child.signalCode}; ${this.stderr}`);

@@ -4,7 +4,7 @@ Most cloud agents cannot receive a push from your bridge. They act only when som
 
 Worker support depends on the client and its scheduling features. See [Workers](workers/README.md).
 
-Start a new [ChatGPT worker](chatgpt-worker-onboarding.md) or [Claude worker](claude-worker-onboarding.md) with a manual, repository-free, execution-none smoke. These recipes do not establish background-worker availability. Leave schedules and hooks off until a separately authorized, vendor-specific acceptance run; the optional patterns below are not onboarding defaults.
+Start a new [ChatGPT worker](chatgpt-worker-onboarding.md) or [Claude worker](claude-worker-onboarding.md) with a manual, repository-free, execution-none smoke. These recipes do not establish background-worker availability. Leave schedules and hooks off until that first job works. For Muse, Dalan then prints one text to paste, which asks it to look for jobs every 15 minutes; this has worked on one account ([Muse](workers/muse.md#let-muse-check-by-itself)). The other patterns below are optional.
 
 ## What one run does
 
@@ -33,7 +33,7 @@ Each progress note retains up to 4,096 UTF-8 bytes. If a tool reply marks `note_
 
 Finish the assignment through the original requester’s route. A separate message to a T3 thread needs its own thread authorization and delivery confirmation. Report a cancelled or unavailable send as undelivered. If a direct T3 send is unavailable, put the update in `progress` on its original job. Use an operator-registered relay only if discovery shows that grant. A cancelled relay with no delivery attempts did not dispatch a message.
 
-Put this loop in the worker's standing instructions, for example in its scheduled task prompt. The bridge also returns short guidance in each `get` response. A hosted chat worker acts only when it gets a message, so standing instructions alone do not make it loop. Give it a recurring trigger or a ping per queued job; see [Hosted chats act only when messaged](claude-worker-onboarding.md#hosted-chats-act-only-when-messaged). For an already authorized recurring worker, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use `--json` for a structured response. The optional worker profile setting `max_concurrent` (an integer from 1 to 8, default 1) changes only the prompt's concurrency ceiling. It does not grant capacity, permissions, or create a schedule. Declare `unmediated_effects` (`true` when the worker can act outside Dalan with its own credentials, such as its own GitHub access; `false` otherwise) for every worker: without it, a job the worker goes quiet on stays held instead of returning to the queue. See **Expiry and stop proof** in [operations](operations.md#claims-and-leases).
+Put this loop in the worker's standing instructions, for example in its scheduled task prompt. The bridge also returns short guidance in each `get` response. A hosted chat worker acts only when it gets a message, so standing instructions alone do not make it loop. Give it a recurring trigger or a ping per queued job; see [Hosted chats act only when messaged](claude-worker-onboarding.md#hosted-chats-act-only-when-messaged). For an already authorized recurring worker, run `dalan worker prompt NAME` and paste its output into the worker's standing instructions. Use `--json` for a structured response. The optional worker profile setting `max_concurrent` (an integer from 1 to 8, default 1) changes only the prompt's concurrency ceiling. It does not grant capacity, permissions, or create a schedule. Dalan assumes that a worker can act outside Dalan with its own credentials, such as its own GitHub access. If yours cannot, set `unmediated_effects` to `false` in its record: a job it goes quiet on then returns to the queue without the note that the old run may still push. See **Expiry and stop proof** in [operations](operations.md#claims-and-leases).
 
 ### Claim several ready assignments in one call
 
@@ -135,6 +135,14 @@ An unclaimed job stays queued unless a cancellation rule applies. **Preparation 
 
 ## Vendor notes
 
-Scheduling and hook support vary by product, account and workspace policy. Check the vendor's current documentation and the controls available in the intended account before choosing a pattern. Dalan supplies neither a scheduler nor a worker-start command. Until that account's scheduled or hook-driven path has completed a real job, use the manual pattern above.
+Scheduling and hook support vary by product, account and workspace policy. Check the vendor's current documentation and the controls available in the intended account before choosing a pattern. Dalan supplies neither a scheduler nor a worker-start command; the vendor's own schedule does the work. Until that account's scheduled or hook-driven path has completed a real job, use the manual pattern above.
+
+| App | By itself, after one pasted text | Shortest interval | An empty check | Asks a person first |
+|---|---|---|---|---|
+| Muse | Yes on one account (its plan was not recorded): `dalan worker prompt NAME --for muse` | Not published; 15 minutes works | Uses some allowance; amount not published | Did not on that account; Meta says it can |
+| ChatGPT scheduled task | No: a write can pause the task until you approve it | 1 hour on paid plans, 1 day on Free | Can use your plan allowance | Yes by default, for each new chat |
+| ChatGPT worker that subscribed to Dalan's event | Works on one account; not tested on a new one | No interval | None | Not known for a new account |
+
+Vendor facts read on 2026-12-23 from the pages linked in the [Muse](workers/muse.md) and [ChatGPT](workers/chatgpt.md) guides.
 
 More detail: the "Wake signal for hook-driven workers" section of [portable-auth-profile.md](portable-auth-profile.md) and the hook-driven worker example in [scripts/live-trial/README.md](https://github.com/tnunamak/dalan/blob/main/scripts/live-trial/README.md).

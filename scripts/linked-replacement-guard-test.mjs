@@ -93,6 +93,17 @@ try {
   assert.equal(submit(s,'lr_e_follow_0002','of',{follows:link('lr_b_prior_0001','ob')}).status,'queued');
   pass('follows: refuses a predecessor that has not ended; follow-up of a job with a patch is unchanged');
 
+  // ---- A cancelled job may be continued, unless its worker refused it: that stays the owner's decision.
+  for(const [n,reason] of ['owner asked for it','expired','allowance_used_up: W1 said its allowance is used up'].entries()) {
+    submit(s,`lr_go_on_prior_${n}`,'og'); s.cancel(`lr_go_on_prior_${n}`,reason);
+    assert.equal(submit(s,`lr_go_on_next_${n}`,'oh',{follows:link(`lr_go_on_prior_${n}`,'og')}).status,'queued');
+  }
+  for(const [n,reason] of ['safety_refusal: W1 refused it','refusal: W1 refused it'].entries()) {
+    submit(s,`lr_refused_prior_${n}`,'oi'); s.cancel(`lr_refused_prior_${n}`,reason);
+    refused(()=>submit(s,`lr_refused_next_${n}`,'oj',{follows:link(`lr_refused_prior_${n}`,'oi')}),/follows predecessor was refused by its worker/,'follows a refused job');
+  }
+  pass('follows: a cancelled job may be continued, a job that its worker refused may not');
+
   // ---- An ended (cancelled) job with no patch also gets one replacement.
   submit(s,'lr_f_prior_0001','oe',{m:meta('r1','ctx:f')}); s.cancel('lr_f_prior_0001','withdrawn');
   assert.equal(submit(s,'lr_f_repl_0001','nf',{m:meta('r2','ctx:f'),revises:link('lr_f_prior_0001','oe')}).status,'queued');

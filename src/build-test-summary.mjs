@@ -19,10 +19,28 @@ function checkText(label,exit,count) {
   return `${label} reported ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped (${count.tests} test${count.tests===1?'':'s'}; exit ${exit})`;
 }
 
-// The worker's own first words say it did not finish. A quote for the reader, not Dalan's verdict: the outcome stays as filed.
+// The word as a statement about the work: alone, in capitals, before a colon or a dash, or with a word for the work. "Partial
+// refunds are now supported" is a finished change.
+const PARTIAL_WORK=/^partial(?:ly)?\**(?:\s*(?:$|[:;,.(–—]|-\s)|\s+(?:slice|patch|result|work|change|implementation|delivery|review|report|answer|solution|fix|progress|completion|success|coverage|only|done|complete|completed|implemented|finished|reviewed|tested|verified|fixed|still)\b)/i;
+const saysPartial=line=>{ const text=line.replace(/^[-+*# \t]+/,''); return /^PARTIAL(?:LY)?\b/.test(text)||PARTIAL_WORK.test(text); };
+
+// A worker may summarize completed parts before naming the part still missing.
+// Quote its first explicit marker outside code, not infer an outcome from prose.
 function partialQuote(report) {
-  if(!['completed','done'].includes(report?.outcome)||!/^\s*partial/i.test(report.summary??'')) return null;
-  return terminalSafeLine(quoted(String(redactOutput(report.summary)).trim().split(/[\r\n\u0085\u2028\u2029]/)[0].slice(0,160)));
+  if(!['completed','done'].includes(report?.outcome)) return null;
+  let fence=null;
+  for(const raw of String(redactOutput(report.summary??'')).split(/[\r\n\u000b\u000c\u0085\u2028\u2029]/)) {
+    const line=raw.trim(),marker=/^(`{3,}|~{3,})(.*)$/.exec(line);
+    if(fence){
+      if(marker&&marker[1][0]===fence[0]&&marker[1].length>=fence.length&&!marker[2].trim())fence=null;
+      continue;
+    }
+    if(marker){fence=marker[1];continue;}
+    if(!saysPartial(line))continue;
+    const clipped=line.length>160?line.slice(0,159).replace(/[\ud800-\udbff]$/u,'')+'…':line;
+    return terminalSafeLine(quoted(clipped));
+  }
+  return null;
 }
 
 // The one checks line `get`, the MCP result and ACP show: what Dalan itself saw of the tests, then, apart from it, the quote.

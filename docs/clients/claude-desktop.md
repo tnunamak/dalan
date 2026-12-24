@@ -47,6 +47,9 @@ executable: that override prints just the MCP arguments, without the launcher
 script. The `--client claude-desktop` arguments select the plain-tool profile
 without MCP Tasks.
 
+When you run setup with `npx @tnunamak/dalan`, the entry names `npx` by absolute path instead, with
+`-y @tnunamak/dalan` before `mcp` and a `PATH` in `env` that lets `npx` find Node.
+
 ```json
 {
   "mcpServers": {

@@ -54,8 +54,18 @@ try {
   assert.deepEqual([loadRedeliveryLimits(file).maxResponseBytesPerHour, loadRedeliveryLimits(file).maxResponseBytesPer24h], [100000, 1000000], 'lower response-byte bounds accepted');
   write({ max_response_bytes_per_hour: 1000000000, max_response_bytes_per_24h: 10000000000, max_tool_calls_per_hour: 330 });
   assert.deepEqual([loadRedeliveryLimits(file).maxResponseBytesPerHour, loadRedeliveryLimits(file).maxResponseBytesPer24h], [1000000000, 10000000000], 'upper response-byte bounds accepted');
-  for (const bad of [99999, 1000000001, 1.5, '2500000', null, [2500000]]) { write({ max_response_bytes_per_hour: bad }); if (bad === null) { assert.equal(loadRedeliveryLimits(file).maxResponseBytesPerHour, 8000000, 'null takes the default'); continue; } assert.throws(() => loadRedeliveryLimits(file), /invalid max_response_bytes_per_hour/, JSON.stringify(bad)); }
+  for (const bad of [99999, 1000000001, 1.5, '2500000', null, [2500000]]) { write({ max_response_bytes_per_hour: bad }); assert.throws(() => loadRedeliveryLimits(file), /invalid max_response_bytes_per_hour/, JSON.stringify(bad)); }
   for (const bad of [999999, 10000000001, 1.5, '100000000', [1]]) { write({ max_response_bytes_per_24h: bad }); assert.throws(() => loadRedeliveryLimits(file), /invalid max_response_bytes_per_24h/, JSON.stringify(bad)); }
+  // An empty value is named, not taken as "not set": that would switch a limit off without a word.
+  for (const key of ['question_limit', 'max_unstarted_claims', 'claim_lease_ms', 'claim_silence_ms', 'carry_jobs', 'max_claimed_outer_assignments', 'requester_allowance']) {
+    write({ [key]: null });
+    assert.throws(() => loadRedeliveryLimits(file), new RegExp(`invalid ${key}: it is empty \\(null\\).*remove it from limits.json`), key);
+  }
+  write({ requester_allowance: { max_live: null } }); assert.throws(() => loadRedeliveryLimits(file), /invalid requester_allowance\.max_live: it is empty/);
+  write({ same_job_attempts: { enabled: true, cap: null } }); assert.throws(() => loadRedeliveryLimits(file), /invalid same_job_attempts\.cap: it is empty/);
+  // Where "none" is a choice of its own, an empty value still says so.
+  write({ max_claim_expiries_per_job: null, owner_thread_id: null, detached_question_route: null });
+  assert.deepEqual([loadRedeliveryLimits(file).maxClaimExpiriesPerJob, loadRedeliveryLimits(file).ownerThreadId], [undefined, null]);
   // Rolling 24 h tool-call budget (default 10000, 10..10000000) next to the hourly ceiling (default 1000).
   write({ max_tool_calls_per_24h: 10 }); assert.equal(loadRedeliveryLimits(file).maxToolCallsPer24h, 10, 'lower 24 h call bound accepted');
   write({ max_tool_calls_per_24h: 10000000 }); assert.equal(loadRedeliveryLimits(file).maxToolCallsPer24h, 10000000, 'upper 24 h call bound accepted');

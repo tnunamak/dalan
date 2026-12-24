@@ -207,8 +207,8 @@ else {
   fs.writeFileSync(path.join(trial, 'server.log'), 'route check +9.9s x: try 1: what the first try saw\\n');
   process.stdout.write('Use this route? [y/N]');
   process.stdin.once('data', () => {
-    console.log('\\n' + ${JSON.stringify(said)} + '\\nWaiting for sign-in');
     process.on('SIGINT', () => { console.log('Public route removed'); process.exit(0); });
+    console.log('\\n' + ${JSON.stringify(said)} + '\\nWaiting for sign-in');
   });
 }
 `;

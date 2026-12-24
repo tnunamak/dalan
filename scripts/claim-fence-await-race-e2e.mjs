@@ -104,7 +104,7 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     execFileSync(process.execPath,['bin/dalan.mjs','as-init','--public-url',`http://127.0.0.1:${port}`],{cwd:code,env,stdio:'pipe'});
     child=spawn(process.execPath,['--import',preload,'src/server.mjs'],{cwd:code,env,stdio:['ignore','pipe','pipe']});
     child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);
-    for(let i=0;i<400&&!stdout.includes('MCP listening on')&&child.exitCode===null;i++)await delay(25);
+    for (const deadline=performance.now()+60_000; performance.now()<deadline && !stdout.includes('MCP listening on') && child.exitCode===null && child.signalCode===null;)await delay(25);
     if(!stdout.includes('MCP listening on')) {
       if(child.exitCode===null&&child.signalCode===null){const stopped=once(child,'exit');child.kill('SIGTERM');await stopped;}
       const error=new Error('bridge did not start: '+stderr);if(/EADDRINUSE/.test(stderr)&&stderr.includes(':'+port))error.code='EADDRINUSE';throw error;

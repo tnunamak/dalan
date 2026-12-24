@@ -204,7 +204,7 @@ export async function runWorker(options, deps = {}) {
     registerSecret(fs.readFileSync(path.join(configDir, 'operator.key'), 'utf8').trim());
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    throw new Error(`No Dalan service is set up in ${home}. Set one up first: ${dalan} service install --worker ${name}`);
+    throw new Error(`Dalan is not set up in ${home} yet. For a trial, run "${deps.cli ?? 'dalan'} try --local" in another terminal first, and wait until it shows the line that starts a worker. To set up a service that stays: ${dalan} service install --worker ${name}`);
   }
   if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: ${dalan} worker add ${name}`);
   // Dalan's side reads the Dalan home, like every `dalan` command. Your command and your git get your own HOME back.
@@ -354,9 +354,30 @@ export async function runWorker(options, deps = {}) {
   };
 
   const ids = job => ({ request_id: job.request_id, claim_id: job.claim_id });
-  const handBack = async (job, note, endContext = { end_kind: 'handed_back', detail: 'run_ending' }) => {
-    try { await answered('release', { ...ids(job), epoch: job.epoch, note, end_context: endContext }); return true; }
+  const handBack = async (job, note, endContext = { end_kind: 'handed_back', detail: 'run_ending' }, send = answered) => {
+    try { await send('release', { ...ids(job), epoch: job.epoch, note, end_context: endContext }); return true; }
     catch (error) { if (!error.refused) throw error; return false; }
+  };
+  // The sign-in that took the job can have ended with the trial or with the computer, and Dalan takes a job back only from the
+  // sign-in that took it. This program has proved that the command stopped, so it gives the job back with the owner's key:
+  // 'queued', 'held' when the job may have acted outside Dalan (the end of the command does not undo that), or null when the
+  // job has passed to another worker or has ended.
+  const giveBackAsOwner = async job => {
+    try {
+      const { status } = await owner('/abandon', 'POST', { id: job.request_id, reason: 'The runner was cut off, and its command is proved stopped.', stopped: { claim_id: job.claim_id, epoch: job.epoch } },
+        { 'x-operator-key': operator() });
+      return status === 'queued' ? 'queued' : 'held';
+    } catch (error) {
+      if (!(error.http_status >= 400 && error.http_status < 500)) throw error;
+      return /stop_unproved/.test(error.message) ? 'held' : null;
+    }
+  };
+  // Stopping must not wait on repeated sign-in or request retries. Use the
+  // existing sign-in and a short cancellable session for each unused grant.
+  const releaseOnExit = async (tool,args) => {
+    const signal=AbortSignal.any([AbortSignal.timeout(timing.stopMs),force]);
+    const ending=await openSession(address, signIn.access_token, {signal,clientInfo:{name:'dalan-worker-run',version:'1'}});
+    return ending(tool,args);
   };
   const jobStatus = async job => {
     try {
@@ -415,7 +436,11 @@ export async function runWorker(options, deps = {}) {
   const deliver = async () => {
     for (let tries = 1; ; tries++) {
       const reply = await answered('finish', state.finish);
-      if (!reply.deferred) return reply;
+      if (!reply.deferred) {
+        // Dalan may hand the next job over with the answer, and names it again when the first answer was lost.
+        for (const next of [...(reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])), ...(reply.handoff_replays ?? [])]) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
+        return reply;
+      }
       if (tries === 5) throw Object.assign(new Error('it did not store it'), { refused: true });
       if (reply.owner_notes) save({ finish: withUnreadNote(state.finish) });
       await answered('get', { request_id: state.finish.request_id });
@@ -604,8 +629,6 @@ export async function runWorker(options, deps = {}) {
       // A finish of a cancelled job does not say who cancelled it.
       if (reply.cancelled) { const status = await jobStatus(job) ?? 'stopped'; fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
       fate = { have, delivered: passing, withheld };
-      // Dalan may hand the next job over with the answer.
-      for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
       const test = parseTestSummary(output).test_count;
       const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'not tested by Dalan';
       if (cause) {
@@ -658,8 +681,10 @@ export async function runWorker(options, deps = {}) {
         cancelled = await jobStatus(left) === 'cancelled';
         if (!cancelled) {
           await tellSender(left, left);
-          report(await handBack(left, 'An earlier run of the runner was cut off.') ? 'An earlier run was cut off. Its job is back in the queue.'
-            : 'An earlier run was cut off. Its job has since passed to another worker or ended, so nothing is sent.');
+          const back = await handBack(left, 'An earlier run of the runner was cut off.') ? 'queued' : await giveBackAsOwner(left);
+          report('An earlier run was cut off. ' + (back === 'queued' ? 'Its job is back in the queue.'
+            : back === 'held' ? `It may have acted outside Dalan, so Dalan does not start its job again by itself. ${dalan} get ${left.request_id} says more.`
+              : 'Its job has since passed to another worker or ended, so nothing is sent.'));
         }
       } else if (left.claim && !left.claim_id) {
         // The answer to taking a job was lost. Asking again gives the same job, never a second one.
@@ -673,7 +698,7 @@ export async function runWorker(options, deps = {}) {
     let told = '';
     const tell = line => { if (line !== told) report(line); told = line; };
     while (!stop.aborted) {
-      let job = granted.shift();
+      let job = granted[0];
       // A job handed over with a finish reply comes without its text and the sender's notes.
       if (job && !job.assignment) {
         const got = await answered('get', { request_id: job.request_id });
@@ -683,7 +708,7 @@ export async function runWorker(options, deps = {}) {
         const list = await answered('list_pending', {});
         const next = list.assignments.find(item => item.kind === 'assignment');
         if (!next || list.claims_accepted === false || list.free_lanes === 0) {
-          if (next) tell(list.free_lanes === 0 ? 'A job waits. Dalan still counts an earlier job against this worker.' : 'A job waits, but Dalan is not handing out jobs now.');
+          if (next) tell(list.free_lanes === 0 ? `A job waits. Dalan still counts an earlier job against this worker; use ${dalan} jobs --json --status claimed and ${dalan} cancel ID to end it. If the list is empty, a cancelled job still holds the place; ${dalan} status says more.` : 'A job waits, but Dalan is not handing out jobs now.');
           await pause(timing.pollMs);
           continue;
         }
@@ -698,6 +723,10 @@ export async function runWorker(options, deps = {}) {
           await pause(timing.pollMs);
           continue;
         }
+      }
+      if(granted[0]===job) {
+        if(stop.aborted) break;
+        granted.shift();
       }
       told = '';
       save({ claim_id: job.claim_id, request_id: job.request_id, epoch: job.epoch });
@@ -720,7 +749,18 @@ export async function runWorker(options, deps = {}) {
       return 0;
     }
     throw error;
-  } finally { unlock(); }
+  } finally {
+    try {
+      await Promise.all(granted.splice(0).map(async job=>{
+        try {
+          const returned=await handBack(job,'The runner stopped before this job started.',undefined,releaseOnExit);
+          report(returned?`Unused work ${job.request_id} is back in the queue.`:`Unused work ${job.request_id} is no longer held by this runner; nothing to return.`);
+        } catch {
+          report(`Dalan did not confirm the return of unused work ${job.request_id}; it returns by itself when its time is up.`);
+        }
+      }));
+    } finally { unlock(); }
+  }
 }
 
 // The first Ctrl-C stops the command and hands the job back; a second one does not wait for the command.

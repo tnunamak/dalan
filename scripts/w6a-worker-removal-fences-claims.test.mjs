@@ -72,16 +72,17 @@ function assertNothingWritten(bridge, id) {
   assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM job_questions WHERE request_id=?', id)[0].n, 0, 'no question was recorded for the fenced claim');
   assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM progress WHERE request_id=?', id)[0].n, 0, 'no progress was recorded for the fenced claim');
 }
-// Amendment 6: the fence is never stop evidence. A worker that has not declared whether it can act outside Dalan has its run
-// held: the hold stays open and keeps charging the lane until stop proof or retirement. A worker that declared it cannot is
-// released on the fence basis, recorded as that basis and never as `stop_proved`. Either way the job is not offered again.
-function assertFenceIsNotStopEvidence(bridge, id, { held }) {
-  const holds = bridge.sql('SELECT resolution,resolved_at,reason FROM stop_unproved_holds WHERE request_id=?', id).map(r => ({ ...r }));
+// Amendment 6: the fence is never stop evidence. A run is released on the fence basis, recorded as that basis and never as
+// `stop_proved`, with a residual when the worker may act outside Dalan (a workers.json entry that says nothing counts as
+// that). The run of a worker the service no longer has is held until stop proof or retirement. Either way the job is not
+// offered again.
+function assertFenceIsNotStopEvidence(bridge, id, { held, residual = null }) {
+  const holds = bridge.sql('SELECT resolution,resolved_at,reason,residual FROM stop_unproved_holds WHERE request_id=?', id).map(r => ({ ...r }));
   assert.equal(holds.length, 1, 'the fence recorded one decision about the run');
   assert.notEqual(holds[0].resolution, 'stop_proved', 'a fence is not stop evidence');
   assert.match(holds[0].reason, /worker_authority_revoked/);
   if (held) assert.equal(holds[0].resolved_at, null, 'the run stays held, so its lane is not freed');
-  else assert.equal(holds[0].resolution, 'epoch_fenced_no_outside_effect', 'released only on the recorded fence basis');
+  else assert.deepEqual([holds[0].resolution, holds[0].residual], ['epoch_fenced_no_outside_effect', residual], 'released only on the recorded fence basis');
   assert.equal(assignment(bridge, id).status, 'cancelled', 'a cancelled job is not offered to another worker');
   assert.doesNotMatch(JSON.stringify(bridge.cli(['get', id, '--json']).json()), /"compute_stopped":true/);
 }
@@ -110,7 +111,7 @@ test('owner removes a worker: its queued job settles, its claimed job is fenced,
   assert.equal(assignment(bridge, 'req_other').status, 'queued', 'another worker\'s job is untouched');
   await assertEveryCallRefused(bridge, access, 'req_held', heldClaim);
   assertNothingWritten(bridge, 'req_held');
-  assertFenceIsNotStopEvidence(bridge, 'req_held', { held: true });
+  assertFenceIsNotStopEvidence(bridge, 'req_held', { held: false, residual: 'worker_unmediated_effects_possible' });
 });
 
 test('the fence alone refuses the claim: removed from the roster, connection left live', async t => {
@@ -143,7 +144,7 @@ test('the fence alone refuses the claim: removed from the roster, connection lef
   }
   assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM progress WHERE request_id=?', 'req_held')[0].n, progressBefore, 'no write after the removal');
   assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM reports WHERE request_id=?', 'req_held')[0].n, 0);
-  assertFenceIsNotStopEvidence(bridge, 'req_held', { held: true });
+  assertFenceIsNotStopEvidence(bridge, 'req_held', { held: false, residual: 'worker_unmediated_effects_possible' });
   assert.ok(bridge.sql("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='cancelled' AND reason=? AND actor='system'", 'req_held', 'worker_authority_revoked').length, 'the lifecycle records the typed reason');
   // Telling the service again changes nothing and does not fence the job a second time.
   const again = await adminPost(bridge, '/worker/removed', { worker: 'lark' });

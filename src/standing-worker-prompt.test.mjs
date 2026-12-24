@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { configuredStandingWorkerPrompt, standingWorkerPrompt } from './worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, pickupAppFor, pickupLines, pickupPrompt, standingWorkerPrompt } from './worker-prompt.mjs';
+import { displayFor } from './client-convenience.mjs';
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 
 test('standing prompt keeps the work loop short and ordered with bounded grants', () => {
@@ -56,9 +57,49 @@ test('dalan worker prompt prints a configured worker and rejects an unknown one'
     const structured=run('ordinary','--json');
     assert.equal(structured.status,0,structured.stderr);
     assert.deepEqual(JSON.parse(structured.stdout),{worker:'ordinary',max_concurrent:1,prompt:standingWorkerPrompt()});
+    const pasted=run('ordinary','--for','muse');
+    assert.equal(pasted.status,0,pasted.stderr);
+    assert.equal(pasted.stdout.trimEnd(),pickupLines('muse'));
+    const pastedJson=run('ordinary','--for','muse','--json');
+    assert.deepEqual(JSON.parse(pastedJson.stdout),{worker:'ordinary',...pickupPrompt('muse')});
+    // In a trial the connector has another name, and somebody can have both.
+    writeFileSync(join(dir,'.dalan-trial'),'');
+    assert.match(run('ordinary','--for','muse').stdout,/use the Dalan Trial connector and do this/);
+    assert.match(JSON.parse(run('ordinary','--for','muse','--json').stdout).prompt,/use the Dalan Trial connector and do this/);
+    for(const bad of [['ordinary','--for'],['ordinary','--for','other'],['unknown','--for','muse']]) assert.notEqual(run(...bad).status,0,bad.join(' '));
     const missing=run('unknown');
     assert.notEqual(missing.status,0);
     assert.equal(missing.stdout,'');
     assert.match(missing.stderr,/unknown worker/);
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('the text to paste once says how often it checks, takes one job and says how to stop; an app that cannot gets one sentence', () => {
+  const { prompt, every_minutes: every }=pickupPrompt('muse');
+  assert.equal(every,15);
+  let at=0;
+  for(const term of ['Every 15 minutes','list_pending','If no job is ready, stop there','claim one job','get','progress','finish','one job in each run','Stop checking for Dalan jobs']) {
+    const next=prompt.indexOf(term,at);
+    assert.ok(next>=at,term);
+    at=next+term.length;
+  }
+  const muse=pickupLines('muse');
+  assert.match(muse,/use the Dalan connector and do this/);
+  // It worked on one account, so the words ask and do not promise.
+  assert.match(muse,/^This text asks Muse to look for Dalan jobs every 15 minutes\./);
+  assert.doesNotMatch(muse,/by itself/);
+  assert.match(muse,/has worked on one Muse account/);
+  assert.match(muse,/also uses some of your Muse allowance when there is no job/);
+  assert.match(muse,/To stop it, tell Muse/);
+  assert.equal(pickupPrompt('chatgpt').prompt,null);
+  assert.doesNotMatch(pickupLines('chatgpt'),/\n|minutes/);
+  assert.match(pickupLines('chatgpt'),/tell ChatGPT: "Take the next Dalan job\."/);
+  assert.throws(()=>pickupPrompt('constructor'),/unknown app/);
+});
+
+test('the app is recognised by its exact redirect origin, not by the name it gives itself', () => {
+  assert.equal(pickupAppFor(displayFor('https://agent.meta.ai/api/hatch/oauth/callback')?.name),'muse');
+  assert.equal(pickupAppFor(displayFor('https://chatgpt.com/connector_platform_oauth_redirect')?.name),'chatgpt');
+  assert.equal(pickupAppFor(displayFor('https://agent.meta.ai.example/cb')?.name),null);
+  assert.equal(pickupAppFor(null),null);
 });

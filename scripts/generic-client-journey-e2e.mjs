@@ -374,6 +374,50 @@ try {
     assert.equal((await a.finish(older)).stage, 'callback');
   });
 
+  await check('G14', 'approving Muse prints the text to paste once, ChatGPT gets one sentence, another app gets neither; a client that follows the text takes one job per run', async () => {
+    const approveText = async (redirect, worker) => {
+      const vendor = new Vendor(bridge, redirect);
+      bridge.start_window(worker);
+      assert.equal((await vendor.register()).status, 201);
+      const flow = await vendor.begin({});
+      const approved = bridge.cli(['connect', 'approve', flow.code, '--worker', worker, '--replace']);
+      assert.equal(approved.code, 0, approved.stderr + approved.stdout);
+      const callback = await vendor.finish(flow);
+      const tokens = await vendor.exchange(callback.code, flow.pkce.verifier);
+      return { text: approved.stdout, access: tokens.body.access_token };
+    };
+    const other = await approveText('https://unseen-client.example/oauth/cb', 'duet');
+    assert.match(other.text, /Approved "[^"]+" for worker "duet"\./);
+    assert.doesNotMatch(other.text, /Take the next Dalan job|worker prompt/);
+    const chatgpt = await approveText('https://chatgpt.com/connector_platform_oauth_redirect', 'duet');
+    assert.match(chatgpt.text, /A ChatGPT chat does not take Dalan jobs by itself\./);
+    assert.match(chatgpt.text, /tell ChatGPT: "Take the next Dalan job\."/);
+    assert.doesNotMatch(chatgpt.text, /Every 15 minutes/);
+    const muse = await approveText('https://agent.meta.ai/api/hatch/oauth/callback', 'lark');
+    assert.match(muse.text, /When Muse is connected, paste it there once:[\s\S]*Every 15 minutes[\s\S]*Stop checking for Dalan jobs/);
+    assert.match(muse.text, /worker prompt lark --for muse/);
+    // One run of the pasted text, step by step. Every tool it names must be one that this client is offered.
+    const named = (await bridge.rpc(muse.access, 'tools/list')).body.result.tools.map(tool => tool.name);
+    for (const tool of ['list_pending', 'claim', 'get', 'progress', 'finish']) assert.ok(named.includes(tool), tool);
+    const run = async () => {
+      const ready = ((await bridge.tool(muse.access, 'list_pending')).value.assignments ?? []).filter(item => item.request_id);
+      if (!ready.length) return null;
+      const id = ready[0].request_id;
+      const claim = await bridge.tool(muse.access, 'claim', { request_id: id, claimant: 'pasted-text', acquisition_id: randomUUID() });
+      assert.equal(claim.ok, true, JSON.stringify(claim));
+      assert.equal((await bridge.tool(muse.access, 'get', { request_id: id })).ok, true);
+      assert.equal((await bridge.tool(muse.access, 'progress', { request_id: id, claim_id: claim.value.claim_id, note: 'started' })).ok, true);
+      const done = await bridge.tool(muse.access, 'finish', { request_id: id, claim_id: claim.value.claim_id, outcome: 'completed', summary: 'pasted text', result: `answer ${id}` });
+      assert.equal(done.ok, true, JSON.stringify(done));
+      return id;
+    };
+    while (await run()); // jobs that earlier checks left behind
+    const ids = [1, 2].map(n => `req_pickup_${n}_${randomUUID().slice(0, 8)}`);
+    for (const id of ids) assert.equal(bridge.submit(id, 'lark').code, 0);
+    assert.deepEqual([await run(), await run(), await run()], [...ids, null]);
+    for (const id of ids) assert.equal(bridge.cli(['get', id, '--json']).json().report.result, `answer ${id}`);
+  });
+
   await check('G12', 'a legacy owner pattern still works but adds nothing: allow-callback with a wildcard keeps older registrations valid', async () => {
     assert.equal(bridge.cli(['connect', 'allow-callback', 'https://legacy.example/oauth/*']).code, 0);
     const vendor = new Vendor(bridge, 'https://legacy.example/oauth/abc123');

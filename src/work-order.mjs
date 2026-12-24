@@ -75,7 +75,7 @@ const rules = [
   [/^output_paths: (.+)$/s, m => ({ verdict: 'clarify', code: 'output_path_taken', field: 'output_paths', message: m[1], fix: 'choose output paths that do not exist at the pinned revision; to change an existing file list it in scope_paths' })],
   [/^unknown repository scope; scope_paths required$/, () => ({ verdict: 'clarify', code: 'missing_scope', field: 'scope_paths', message: 'repository work needs scope_paths', fix: 'list the files or directories the worker may read (and change)' })],
   [/^structured repository assignment requires scope_paths$/, () => ({ verdict: 'clarify', code: 'missing_scope', field: 'scope_paths', message: 'a structured repository assignment needs scope_paths', fix: 'add scope_paths' })],
-  [/^one pinned GitHub input required$/, () => ({ verdict: 'clarify', code: 'missing_inputs', field: 'inputs', message: 'implementation work needs exactly one pinned repository', fix: 'send repo as a top-level owner/name argument with assignment.inputs [], or put one {github_repo, base_sha} entry in assignment.inputs' })],
+  [/^one pinned GitHub input required$/, () => ({ verdict: 'clarify', code: 'missing_inputs', field: 'inputs', message: 'a change job needs exactly one GitHub repository, and this one names none', fix: 'if the code is in no GitHub repository, send the job again as text: call dalan_submit without execution_scope and repo, put the error, the code and the tests in brief, and ask for the whole fixed file back; then put it in and run the tests yourself. For a GitHub repository, send repo as a top-level owner/name argument with assignment.inputs []' })],
   [/^github_repo and full base_sha required$/, () => ({ verdict: 'clarify', code: 'missing_inputs', field: 'inputs', message: 'the repository input needs an owner/name repository and a full 40-character base commit SHA', fix: 'pin inputs: [{github_repo: "owner/name", base_sha: "<full 40-character SHA>"}]' })],
   [/^scope_paths require pinned repository input$/, () => ({ verdict: 'clarify', code: 'missing_inputs', field: 'inputs', message: 'scope_paths are set but the assignment pins no repository', fix: 'add inputs: [{github_repo, base_sha}], or remove scope_paths' })],
   [/^contradictory (read_paths|read_list|brief read-list) and scope_paths: (.+)$/s, m => ({ verdict: 'clarify', code: 'contradictory_scope', field: m[1], message: m.input, fix: `make ${m[1]} equal scope_paths, or drop ${m[1]}` })],
@@ -133,6 +133,8 @@ export function reasonsFromError(error) {
   if(['worker_push_invalid','worker_push_not_requester','worker_push_not_owner','worker_push_changed','worker_push_misplaced','worker_push_route_unsupported'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'worker_push',message,
       fix:'Set worker_push to true or false on your own job when you submit it, or leave it unset to get the sealed patch back.'}];
+  if(error?.code==='agent_not_connected')
+    return [{verdict:'clarify',code:error.code,field:'worker',message,fix:error.fix}];
   // A pin the repository or this worker's mirror cannot provide is the requester's input to fix, whichever check found it.
   if(error?.pinnedSourceUnavailable===true)
     return [{verdict:'clarify',code:'pinned_source_unavailable',field:'inputs',message,

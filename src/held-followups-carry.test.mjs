@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { followCarry, isLiteralBrief, submitAfter, withPriorResult, PRIOR_RESULT_MAX_BYTES } from './held-followups.mjs';
@@ -39,4 +40,12 @@ test('a literal brief with a stray stop rule is refused at submit, before any ho
   assert.throws(() => withPriorResult(assignment, 'prior_job_1', null, 'completed'), /pass_result_requires_brief/);
   // validateAfter runs before the store is touched, so a refusal here proves no hold was written.
   assert.throws(() => submitAfter({}, { assignment, owner_token: 'owner-token', after: { prior_id: 'prior_job_1', prior_token: 'token', pass_result: true } }), /pass_result_requires_brief/);
+});
+
+test('the pages about --follows say that the earlier result is added', () => {
+  for (const page of ['features/chaining.md', 'cookbook/05-chain-two-tasks.md', 'local-agent-mcp.md']) {
+    const text = readFileSync(new URL(`../docs/${page}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(text, /records the link only|copies nothing|does not copy (?:a|the) (?:result|report)/, page);
+    assert.match(text, /adds the (?:first job's|earlier) summary and result/, page);
+  }
 });

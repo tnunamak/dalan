@@ -73,9 +73,9 @@ try {
   git(['init', fixture]); git(['-C', fixture, 'config', 'user.name', 'F']); git(['-C', fixture, 'config', 'user.email', 'f@example.test']); git(['-C', fixture, 'add', '.']); git(['-C', fixture, 'commit', '-m', 'fixture']);
   fixtureSha = git(['-C', fixture, 'rev-parse', 'HEAD']);
   service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let out = ''; service.stdout.on('data', b => out += b); service.stderr.on('data', b => process.stderr.write(b));
-  for (let i = 0; i < 100 && !(out.includes('MCP listening') && out.includes('admin socket')); i++) await sleep(100);
-  port = portFromListeningBanner(out); assert.ok(port && out.includes('admin socket'), 'server did not start or report its bound port'); env.DOT_BRIDGE_PORT = String(port);
+  let out = '', startupErrors = ''; service.stdout.on('data', b => out += b); service.stderr.on('data', b => { startupErrors += String(b); process.stderr.write(b); });
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !(out.includes('MCP listening') && out.includes('admin socket')) && service.exitCode===null && service.signalCode===null;) await sleep(100);
+  port = portFromListeningBanner(out); assert.ok(port && out.includes('admin socket'), `server did not start or report its bound port: ${startupErrors}`); env.DOT_BRIDGE_PORT = String(port);
   const owner = 'o'.repeat(64), submit = (assignment, extra = {}) => admin('/submit', 'POST', { delivery: 'none', consumer: 'owner-digest', assignment, owner_token: owner, ...extra });
 
   // declared fields: refused with the reason, in the assignment, the meta and the request body

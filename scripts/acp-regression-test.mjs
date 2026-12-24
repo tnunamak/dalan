@@ -255,6 +255,7 @@ try {
       promptText:value=>value, saveSession:()=>{saves++;},
       reportPresentPatches:async()=>{}, runTurn:async(s,ctl)=>{newTurns++;ctl.pending={notes:[], terminal:{text:'new'}};return {text:'new'};},
       publishPending:()=>{}, takeIn:async()=>{ taken++; }, log(){},
+      restartNotice:{run:(_notice,fn)=>fn()}, createRestartNotice:()=>()=>{},
     });
     handlers.get('load')({params:{sessionId:state.id,cwd:join(work,'new-location')}});
     const reply = await handlers.get('prompt')({params:{sessionId:state.id,prompt:continuation},requestId:'second',

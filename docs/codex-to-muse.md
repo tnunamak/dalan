@@ -64,7 +64,7 @@ dalan connect list
 
 Complete the sign-in in the browser and return to Muse. Do not add `--replace` to resolve a conflict casually: it transfers this worker's queued and future jobs to the new connection.
 
-**Check:** approval prints `Approved "CODE" for worker "muse".` with your actual code. The connection list contains worker `muse` with `revoked_at: null`. Ask Muse to list pending Dalan jobs; a successful reply, even an empty list, confirms tool access.
+**Check:** approval prints `Approved "CODE" for worker "muse".` with your actual code, then a text that asks Muse to look for jobs every 15 minutes, which has worked on one account. The connection list contains worker `muse` with `revoked_at: null`. Ask Muse to list pending Dalan jobs; a successful reply, even an empty list, confirms tool access.
 
 ## 3. Add the local requester to Codex
 
@@ -110,11 +110,11 @@ Ask Codex to call `dalan_submit` with this object. Replace the request ID with a
 }
 ```
 
-Read the returned verdict and request ID. If the tool returns an error with reasons, fix the submission before proceeding. A queued job does not launch Muse. In your Muse conversation, send this instruction with the returned ID:
+Read the returned verdict and request ID. If the tool returns an error with reasons, fix the submission before proceeding. A queued job does not launch Muse. For this first job, in your Muse conversation, send this instruction with the returned ID:
 
 > Request REQUEST_ID is your only job: claim it with Dalan, do what its brief asks, report progress and finish it with the claim_id. Stop if it is missing or cancelled. Claim no other job.
 
-Allow the job tool calls in Muse. Back in Codex, ask it to call `dalan_wait` with `{"request_id":"REQUEST_ID","timeout_seconds":120}`, then `dalan_result` with `{"request_id":"REQUEST_ID"}`.
+Allow the job tool calls in Muse. When this first job works, you can [let Muse check by itself](workers/muse.md#let-muse-check-by-itself). Back in Codex, ask it to call `dalan_wait` with `{"request_id":"REQUEST_ID","timeout_seconds":120}`, then `dalan_result` with `{"request_id":"REQUEST_ID"}`.
 
 A wait can stop for a question, blocker or cancellation as well as a result. Read the state. If it reports `timeout`, the job remains open; inspect it and wait again. The local tool defaults to 120 seconds and caps each wait at 1,800 seconds (the MCP client can time out earlier). This route defaults to no external result delivery, so read the result here.
 

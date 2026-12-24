@@ -348,6 +348,24 @@ try {
     assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
     assert.equal(await (await valid(fresh)).text(), '{"work":false,"ready_queued":0}');
   });
+  await check('the wake address of a removed worker ends at once, and a new worker of the same name does not answer at it', async () => {
+    const old = tokenOf(bUrl), files = [tokenFile(pair, 'beta'), path.join(pair.config, 'signal-url.beta')];
+    // The shared file from before there was one for each worker is silent while there are two, and may not wake the one that is left.
+    const shared = path.join(pair.config, 'signal-token');
+    fs.writeFileSync(shared, `${'e'.repeat(64)}\n`, { mode: 0o600 });
+    assert.equal(pair.cli(['worker', 'remove', 'beta']).code, 0);
+    assert.equal(fs.existsSync(shared), false, 'the shared address outlived the removal');
+    assert.equal((await fetch(bUrl)).status, 404, 'the running service still answers for the removed worker');
+    assert.deepEqual(files.filter(f => fs.existsSync(f)), []);
+    await pair.stop();
+    // What a removal by an earlier version, or an edit of workers.json by hand, left behind.
+    for (const f of files) fs.writeFileSync(f, `${old}\n`, { mode: 0o600 });
+    assert.equal(pair.cli(['worker', 'add', 'beta']).code, 0);
+    await pair.start();
+    assert.equal((await fetch(signalUrl(pair.pub, old))).status, 404, 'the old address works again');
+    assert.equal(pair.cli(['connect', 'signal-token', '--worker', 'beta']).code, 0);
+    assert.notEqual(tokenOf(fs.readFileSync(files[1], 'utf8').trim()), old);
+  });
   await pair.stop();
 
   // Migration: the live single-worker host has one legacy signal-token file and a hook already polling its URL.
@@ -366,6 +384,16 @@ try {
       assert.equal(fs.readFileSync(privateUrl, 'utf8').trim(), signalUrl(solo.pub, legacyToken), 'legacy URL changed');
       assert.equal(fs.existsSync(tokenFile(solo, 'muse')), false);
       assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false,"ready_queued":0}');
+      // A second worker comes and goes: the hook of the first one still gets its answer, before and after a restart.
+      const stillAnswers = async when => assert.equal((await valid(signalUrl(solo.pub, legacyToken))).status, 200, when);
+      assert.equal(solo.cli(['worker', 'add', 'other']).code, 0);
+      await stillAnswers('the first worker lost its wake address when a second one was added');
+      await solo.stop(); await solo.start();
+      await stillAnswers('the first worker lost its wake address at the next start');
+      assert.equal(solo.cli(['worker', 'remove', 'other']).code, 0);
+      await stillAnswers('the first worker lost its wake address when the second one was removed');
+      await solo.stop(); await solo.start();
+      await stillAnswers('the first worker lost its wake address at the start after that');
       assert.equal(solo.cli(['connect', 'signal-token', '--rotate']).stdout.trim(), privateUrl);
       const rotated = fs.readFileSync(privateUrl, 'utf8').trim();
       assert.notEqual(tokenOf(rotated), legacyToken);

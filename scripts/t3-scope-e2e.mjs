@@ -63,11 +63,11 @@ async function call(scope, secret, name, args) {
 }
 try {
   child = spawn(process.execPath, ['src/server.mjs'], {cwd: root, env, stdio: ['ignore', 'pipe', 'pipe']});
-  let ready = false, output='';
+  let ready = false, output='', startupErrors='';
   child.stdout.on('data', chunk => {output+=String(chunk);port=portFromListeningBanner(output);if(port)ready=true;});
-  child.stderr.on('data', chunk => process.stderr.write(chunk));
-  for (let i=0; i<100 && !ready; i++) await new Promise(resolve => setTimeout(resolve, 50));
-  assert(ready, 'server did not start');
+  child.stderr.on('data', chunk => {startupErrors+=String(chunk);process.stderr.write(chunk);});
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && child.exitCode===null && child.signalCode===null;) await new Promise(resolve => setTimeout(resolve, 50));
+  assert(ready, `server did not start: ${startupErrors}`);
   const secret = fs.readFileSync(path.join(configDir, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));
   // A T3 send needs the owner's exact standing approval (row r091-doc-lend-scope): this request, thread, environment and arguments.

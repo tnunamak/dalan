@@ -57,7 +57,7 @@ export function priorOutcome(db, id) {
   if (a.status !== 'finished') return null;
   return db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome ?? 'finished';
 }
-// A cancelled predecessor never runs its follow-up: the follows link needs a finished job.
+// A cancelled predecessor never starts its held follow-up: the owner stopped the chain. They can continue it with a new --follows job.
 export const mayRun = (r, outcome) => outcome === 'completed' || (r.on_failure === 'run' && outcome !== 'cancelled');
 export const notCompleted = (priorId, outcome) => `predecessor_not_completed: ${priorId} ended ${outcome}`;
 

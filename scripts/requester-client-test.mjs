@@ -249,6 +249,64 @@ test('--write creates the file for a fresh home and honors --path', () => {
   assert.equal(fs.existsSync(path.join(home, '.config', 'opencode', 'opencode.json')), false, '--path replaces the default file');
 });
 
+test('under npx the entry starts Dalan with npx, because npx leaves no `dalan` to start', () => {
+  const home = scratch(), npx = path.join(home, '.npm', '_npx', '0a1b', 'node_modules', '.bin');
+  fs.mkdirSync(npx, { recursive: true });
+  fs.symlinkSync(bin, path.join(npx, 'dalan'));
+  // What npx gives the program it runs: its own temporary folder on PATH, and npm_command=exec.
+  const run = args => spawnSync(process.execPath, ['--import', guard, path.join(npx, 'dalan'), 'setup', ...args], {
+    env: { ...fixtureEnv(home), PATH: `${npx}${path.delimiter}${process.env.PATH}`, npm_command: 'exec' }, encoding: 'utf8', timeout: 20_000,
+  });
+  const written = run(['--client', 'opencode', '--write']);
+  assert.equal(written.status, 0, written.stderr);
+  const file = path.join(home, '.config', 'opencode', 'opencode.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcp.servers.dalan.command, ['npx', '-y', '@tnunamak/dalan', 'mcp', '--client', 'opencode']);
+  assert.match(written.stdout, /Restart OpenCode to load it \(OpenCode 2 .*"opencode service restart"\)\./);
+  const cursor = JSON.parse(run(['--client', 'cursor']).stdout).mcpServers.dalan;
+  assert.deepEqual([cursor.command, cursor.args], ['npx', ['-y', '@tnunamak/dalan', 'mcp', '--client', 'cursor']]);
+  const toml = run(['--client', 'codex-cli']).stdout;
+  assert.match(toml, /^command = "npx"\nargs = \["-y", "@tnunamak\/dalan", "mcp", "--client", "codex-cli"\]$/m);
+  assert.doesNotMatch(toml, /Replace "dalan"/);
+  assert.match(run(['--client', 'codex-cli', '--write']).stderr, /`npx @tnunamak\/dalan setup --client codex-cli`/);
+  assert.equal(JSON.parse(run(['--client', 'cursor', '--command', '/opt/dalan']).stdout).mcpServers.dalan.command, '/opt/dalan', '--command still wins');
+});
+
+test('under npx, a client that needs absolute paths gets npx by its path, which starts with a short PATH', () => {
+  const home = scratch(), npxBin = path.join(home, '.npm', '_npx', '0a1b', 'node_modules', '.bin');
+  fs.mkdirSync(npxBin, { recursive: true });
+  fs.symlinkSync(bin, path.join(npxBin, 'dalan'));
+  // gh in a folder of the user's own: the entry replaces the client's PATH, so it must name that folder.
+  const own = path.join(home, 'own-bin');
+  fs.mkdirSync(own);
+  fs.writeFileSync(path.join(own, 'gh'), '#!/bin/sh\n', { mode: 0o755 });
+  const env = { ...fixtureEnv(home), PATH: [npxBin, own, process.env.PATH].join(path.delimiter), npm_command: 'exec' };
+  // The package that npx starts, as a folder that already has it finds it: no registry and no cache.
+  const here = path.join(home, 'here'), dalan = path.join(here, 'node_modules', '@tnunamak', 'dalan');
+  fs.mkdirSync(path.join(here, 'node_modules', '.bin'), { recursive: true });
+  fs.mkdirSync(dalan, { recursive: true });
+  fs.writeFileSync(path.join(here, 'package.json'), JSON.stringify({ name: 'here', version: '1.0.0', dependencies: { '@tnunamak/dalan': '1.0.0' } }));
+  fs.writeFileSync(path.join(dalan, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '1.0.0', bin: { dalan: 'dalan.mjs' } }));
+  fs.writeFileSync(path.join(dalan, 'dalan.mjs'), '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n', { mode: 0o755 });
+  fs.symlinkSync('../@tnunamak/dalan/dalan.mjs', path.join(here, 'node_modules', '.bin', 'dalan'));
+  for (const id of ['zed', 'claude-desktop']) {
+    const written = spawnSync(process.execPath, ['--import', guard, path.join(npxBin, 'dalan'), 'setup', '--client', id, '--write'], { env, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(written.status, 0, written.stderr);
+    const profile = requesterClientProfile(id), file = path.join(home, ...EXPECTED[id].file);
+    const entry = JSON.parse(fs.readFileSync(file, 'utf8'))[profile.config.key[0]].dalan;
+    assert.ok(path.isAbsolute(entry.command) && path.basename(entry.command) === 'npx', entry.command);
+    assert.deepEqual(entry.args, ['-y', '@tnunamak/dalan', 'mcp', '--client', id]);
+    assert.ok(entry.env.PATH.split(path.delimiter).includes(own), entry.env.PATH);
+    assert.doesNotMatch(JSON.stringify(entry), /_npx|bin\/dalan\.mjs/, 'nothing that a cleaned cache takes away');
+    const started = spawnSync(entry.command, entry.args, { cwd: here, env: { HOME: home, PATH: '/usr/bin:/bin', ...entry.env }, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(started.stdout.trim().split('\n').at(-1), JSON.stringify(['mcp', '--client', id]), started.stderr);
+  }
+  // Without an npx to name, setup says what to do and gives no entry.
+  assert.throws(() => serverEntry(requesterClientProfile('zed'), { env: {}, npx: true, platform: 'win32' }), /Zed needs the absolute path .*npm install -g @tnunamak\/dalan.*dalan setup --client zed/);
+  // Run from a checkout, the command to repeat is one that works.
+  const checkout = cli(home, ['setup', '--client', 'codex-cli', '--write'], { ...fixtureEnv(home), PATH: '/usr/bin:/bin' });
+  assert.ok(checkout.stderr.includes(`Run \`node '${fs.realpathSync(bin)}' setup --client codex-cli\``), checkout.stderr);
+});
+
 test('--write refuses a file it cannot merge and leaves it untouched', () => {
   const home = scratch();
   const env = fixtureEnv(home);

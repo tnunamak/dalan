@@ -127,28 +127,21 @@ try {
     await multi.stop();
   });
 
-  const undeclared = await host('undeclared', 'builtin');
-  await check('a worker that says nothing about acting outside Dalan: start and status give the edit, and Dalan changes nothing', async () => {
-    assert.equal(undeclared.cli(['init', '--worker', 'lark', '--public-url', undeclared.pub, '--json']).code, 0);
-    const write = lark => fs.writeFileSync(undeclared.workersFile, JSON.stringify({ workers: { lark, heron: { unmediated_effects: false } }, default_execution: 'none' }), { mode: 0o600 });
-    write({});
-    const before = fs.readFileSync(undeclared.workersFile, 'utf8');
-    await undeclared.start();
-    const edit = `add "unmediated_effects": true inside "workers" -> "lark" in ${undeclared.workersFile} and restart Dalan`;
-    assert.ok(undeclared.stderr.includes(edit), undeclared.stderr);
+  const silent = await host('silent', 'builtin');
+  await check('a worker entry without unmediated_effects needs no edit: no notice, and Dalan changes nothing', async () => {
+    assert.equal(silent.cli(['init', '--worker', 'lark', '--public-url', silent.pub, '--json']).code, 0);
+    fs.writeFileSync(silent.workersFile, JSON.stringify({ workers: { lark: {} }, default_execution: 'none' }), { mode: 0o600 });
+    const before = fs.readFileSync(silent.workersFile, 'utf8');
+    await silent.start();
+    let seen = silent.stderr;
     for (const args of [['status'], ['status', '--all']]) {
-      const r = undeclared.cli(args);
+      const r = silent.cli(args);
       assert.equal(r.code, 0, r.stderr);
-      assert.ok(r.stdout.includes(edit), r.stdout);
-      assert.doesNotMatch(r.stdout, /Worker heron does not say/);
+      seen += r.stdout;
     }
-    assert.equal(fs.readFileSync(undeclared.workersFile, 'utf8'), before);
-    await undeclared.stop();
-    write({ unmediated_effects: false });
-    undeclared.stderr = '';
-    await undeclared.start();
-    assert.doesNotMatch(undeclared.stderr + undeclared.cli(['status']).stdout, /does not say whether it can act outside Dalan/);
-    await undeclared.stop();
+    assert.doesNotMatch(seen, /unmediated_effects|can act outside Dalan/);
+    assert.equal(fs.readFileSync(silent.workersFile, 'utf8'), before);
+    await silent.stop();
   });
   const legacy = await host('legacy-submit', '');
   await check('legacy mode (no workers.json): submit without --worker still defaults to worker', async () => {

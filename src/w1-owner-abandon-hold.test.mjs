@@ -152,14 +152,15 @@ test('with retirement on but the run still holding an outside-effect tool, the r
   s.db.close();
 });
 
-test('a worker that has not declared unmediated_effects is held, and the reply names the declaration route', () => {
-  const { s, submit, claim, status } = fixture('undeclared', {}, { unmediatedEffects: undefined });
+// A record that says nothing is what a worker removed from workers.json has.
+test('a run of a worker no longer in workers.json is held, and the reply offers no setting', () => {
+  const { s, submit, claim, status } = fixture('removed', {}, { unmediatedEffects: undefined });
   submit('a');
   claim('a');
   const first = s.abandon('a', { actor: 'operator', reason: 'stuck' });
   assert.equal(first.lane, 'held');
   assert.equal(status('a'), 'claimed');
-  assert.match(first.note, /declaring unmediated_effects: false/);
+  assert.doesNotMatch(first.note, /unmediated_effects/);
   s.db.close();
 });
 
@@ -220,6 +221,20 @@ test('an owner abandon whose fence is a release basis records that basis and req
   assert.equal(row.resolution, 'epoch_fenced_no_outside_effect');
   const acct = s.chargeAccounting();
   assert.deepEqual([acct.safely_released, acct.owner_abandoned, acct.unaccounted], [['a@1'], [], []]);
+  s.db.close();
+});
+
+test('an owner abandon with the proof that this run stopped ends its deadline; without the proof, or for another run, nothing is given early', () => {
+  const { s, submit, claim, status } = fixture('stopped-run');
+  submit('a'); submit('b');
+  const a = claim('a'), b = claim('b');
+  assert.throws(() => s.abandon('a', { actor: 'operator', stopped: { claim_id: b.claim_id, epoch: a.epoch } }), /claim_superseded/);
+  assert.throws(() => s.abandon('a', { actor: 'operator', stopped: { claim_id: a.claim_id, epoch: a.epoch + 1 } }), /claim_superseded/);
+  assert.equal(status('a'), 'claimed', 'a proof about another run changes nothing');
+  assert.equal(s.abandon('a', { actor: 'operator', stopped: { claim_id: a.claim_id, epoch: a.epoch } }).status, 'queued');
+  assert.equal(claim('a').epoch, a.epoch + 1, 'the next run starts at once');
+  assert.equal(s.abandon('b', { actor: 'operator' }).status, 'queued');
+  assert.throws(() => claim('b'), /claim_busy: prior lease has not expired/);
   s.db.close();
 });
 

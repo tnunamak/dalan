@@ -927,7 +927,10 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
     await run.until(/Accept this result\? \[y\/N\]/);
     run.child.stdin.write('y\n');
-    await run.until(/Recorded as accepted\.\nThe bridge stays up/);
+    await run.until(/Recorded as accepted\.\nThe bridge stays up[\s\S]*Leave this terminal and the worker's terminal open\./);
+    // Nobody has to find out alone how the agent they work in, and a repository of theirs, come in.
+    assert.match(run.stdout, /^ {2}DALAN_HOME=\S+ .*setup --client opencode --write$/m);
+    assert.match(run.stdout, /^ {2}DALAN_HOME=\S+ .*worker allow local OWNER\/REPO$/m);
 
     // Input ending is enough to stop it: no signal is sent here.
     run.child.stdin.end();
@@ -1222,6 +1225,8 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
       [...cli, 'try', '--home', run.home, '--callback', 'PATTERN'],
       [home, ...cli, 'connect', 'approve', declined.code, '--worker', 'local', '--confirm-redirect', 'http://localhost:43161/callback'],
       [home, ...cli, 'decide', jobId, 'accepted'],
+      [home, ...cli, 'setup', '--client', 'opencode', '--write'],
+      [home, ...cli, 'worker', 'allow', 'local', 'OWNER/REPO'],
     ]);
     assertNoLooseCommands(stdout);
   } finally { await run.close(); }

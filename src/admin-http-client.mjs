@@ -179,10 +179,11 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
 // listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
 // A read (GET) is also retried after a deadline or a typed quiescing response without a decline. A write that timed out after it was
 // sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
-export async function adminRequestThroughRestart(socket, route, options = {}, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), request = adminRequest } = {}) {
+export async function adminRequestThroughRestart(socket, route, options = {}, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), request = adminRequest, onRetry } = {}) {
   const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
   const stepMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS) : 2000;
-  const until = now() + budgetMs;
+  const started = now(), until = started + budgetMs;
+  let notified = false;
   const read = (options.method ?? 'GET') === 'GET';
   for (;;) {
     try { return await request(socket, route, options); }
@@ -190,6 +191,11 @@ export async function adminRequestThroughRestart(socket, route, options = {}, { 
       const retry = retryableAdminMutationRefusal(e) || (read && e.retryable !== false &&
         (e.kind === 'transport' || (e.kind === 'http' && quiescingReply(e.http_status, e))));
       if (!retry || options.signal?.aborted || now() + stepMs > until) throw e;
+      if (!notified && typeof onRetry === 'function' && now() - started >= 5000) {
+        notified = true;
+        // A chat notification cannot change retry or error semantics, even if its host disconnects.
+        try { void Promise.resolve(onRetry()).catch(() => {}); } catch {}
+      }
       await sleep(stepMs);
     }
   }

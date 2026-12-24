@@ -54,7 +54,7 @@ const token = () => {
 };
 
 try {
-  for (let i = 0; i < 160 && !ready; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && service.exitCode===null && service.signalCode===null;) await new Promise(resolve => setTimeout(resolve, 25));
   assert(ready, `server did not start: ${stderr}`);
   const secret = fs.readFileSync(path.join(config, 'env'), 'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];
   const auth = token();

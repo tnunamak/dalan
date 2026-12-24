@@ -105,7 +105,6 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     lines.push(terminalSafeLine(`Backup check: not yet verified (report only; new work is not held): ${point.reason??'No backup has been verified yet.'}`));
   else if(point?.code==='recovery_point_unverified') lines.push(terminalSafeLine(point.message));
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
-  for(const notice of status?.worker_setting_notices??[]) lines.push(terminalSafeLine(notice));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
     const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(value==='undeclared'?value:JSON.stringify(value))}`);
@@ -175,11 +174,13 @@ const WAITING_TOO_LONG_MS = 15 * 60_000;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // `dalan status` on a terminal: one screen that answers three questions. Is it working? What is waiting? What must I do?
 // Everything else is in `dalan status --all`. Pure, and no contract for scripts.
-export function formatStatusScreen(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
+// `elsewhere` is the command for another terminal, where a worker runs: it carries the home that this shell may only have in its environment.
+export function formatStatusScreen(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', elsewhere = cli, envHome = null } = {}) {
   const workers = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, w]) => {
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
     return { name: terminalSafeLine(name), queued: countOf(w.counts, 'queued'), claimed: countOf(w.counts, 'claimed'), finished: countOf(w.counts, 'finished'),
-      sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled' };
+      sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
+      push: w.wake_mode?.evidenced_mode === 'push' };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
   const oldestMs = status?.oldest_queue_age_ms ?? null;
@@ -196,14 +197,16 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   else if (late.length) {
     const names = late.map(w => w.name).join(', ');
     state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
-    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, connect one: ${cli} connect start --worker ${late[0].name}`;
+    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, ${late[0].push ? '' : `start one: ${elsewhere} worker run ${late[0].name} -- COMMAND, or `}connect one: ${cli} connect start --worker ${late[0].name}`;
   }
 
   // A call by `dalan doctor`, or by an agent whose access has ended, looks like a worker that was here. Only a job in its hands
   // proves that somebody works, so a job that waits for an idle worker is never "nothing to do".
   else if (waiting.some(w => w.claimed === 0)) {
-    const { name } = waiting.find(w => w.claimed === 0);
-    todo = `wait for ${name} to take its job. If it does not, see if an agent is connected: ${cli} connect list`;
+    // A worker that Dalan wakes with a push has an agent already: a second one under its name would only compete for its jobs.
+    const { name, push } = waiting.find(w => w.claimed === 0);
+    todo = `wait for ${name} to take its job. ${push ? `If it does not, see if its agent is connected: ${cli} connect list`
+      : `If it does not, start it: ${elsewhere} worker run ${name} -- COMMAND. For an agent that you connected yourself, see: ${cli} connect list`}`;
   }
 
   const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};
@@ -223,7 +226,6 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
-  if (status?.worker_setting_notices?.length) lines.push('', ...status.worker_setting_notices.map(notice => terminalSafeLine(notice)));
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
   const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
@@ -237,15 +239,18 @@ const CONNECTED_WITHIN_MS = 10 * 60_000;
 // connected, and what to do next. Pure; it adds a reading, never a field the bridge does not already report.
 export function statusVerdict(status, { now = Date.now(), cli = 'dalan' } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
-  const connected = byWorker.filter(([, w]) => {
+  const agent = status?.trial_agent;
+  const connected = byWorker.filter(([name, w]) => {
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
-    return (w.subscriptions_active ?? 0) > 0 || w.event_subscription?.state === 'signal_poll' || (Number.isFinite(last) && now - last <= CONNECTED_WITHIN_MS);
+    // The agent of a trial works when its user tells it to, so between jobs its sign-in is what shows that it is there.
+    return name === agent?.worker || (w.subscriptions_active ?? 0) > 0 || w.event_subscription?.state === 'signal_poll' || (Number.isFinite(last) && now - last <= CONNECTED_WITHIN_MS);
   }).map(([name]) => name);
   const paused = status?.paused === true;
   const healthy = !paused && connected.length > 0;
   const summary = paused ? `Not healthy: the bridge is paused, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
     : !byWorker.length ? 'Not healthy: the bridge is running, but no worker is set up, so a job you queue will wait.'
       : !connected.length ? `Not healthy: the bridge is running, but no worker is connected (${byWorker.map(([name]) => name).join(', ')} has not called in the last 10 minutes), so a job you queue will wait.`
+        : agent ? `Healthy: the bridge is running and ${agent.agent} is connected, signed in from ${agent.signed_in_from}. In this trial its worker name is "${agent.worker}"${agent.name_not_accepted ? `. ${agent.name_not_accepted}` : ", and dalan_submit also takes the agent's own name."}`
         : `Healthy: the bridge is running and ${connected.join(', ')} ${connected.length === 1 ? 'is' : 'are'} connected.`;
   const next = paused ? `resume handing out jobs: ${cli} resume`
     : healthy ? 'submit a job with dalan_submit, then dalan_wait'

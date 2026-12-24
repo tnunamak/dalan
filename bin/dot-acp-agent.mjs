@@ -5,6 +5,7 @@
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs'; import { quoted, workerLines } from '../src/terminal-safe.mjs'; import { REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
 import { Readable, Writable } from 'node:stream';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
@@ -16,7 +17,7 @@ import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import {
-  buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
+  buildExecution, paths, createRestartNotice, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
   prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
@@ -127,7 +128,8 @@ const refuse = createRefuse(acp.RequestError); // T3 records a prompt error as a
 // ---------------------------------------------------------------- bridge operations
 let secret = null;
 const tokenFor = rid => ownerToken(secret ??= readOrCreateSecret(P.secretFile), rid);
-const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined });
+const restartNotice = new AsyncLocalStorage();
+const call = (route, rid, opts = {}) => adminRequestThroughRestart(P.socket, route, { ...opts, token: rid ? tokenFor(rid) : undefined }, {onRetry: restartNotice.getStore()});
 
 const SECRET_MISMATCH='The bridge does not recognize this adapter\'s owner secret, so it refuses every new offer from it. '+
   'Set DOT_ACP_SECRET_FILE for this provider to the acp-secret file the bridge reads (the bridge\'s DOT_ACP_SECRET_FILE, '+
@@ -1111,6 +1113,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         return false;
       }
     };
+    return restartNotice.run(createRestartNotice((type,text) => ctl.cancelled ? false : say(type,text)), async () => {
     // The notice a cancelled prompt ends with; a lost chunk or a caught error still carries withdrawal_confirmed in _meta (R-208, R-209).
     const cancelledOutcome = async () => {
       await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]);
@@ -1307,6 +1310,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       }
       lock?.release();
     }
+    });
   })
   // ACP cancel is a local interruption; a prompt in the grace window is steering.
   // Without a follow-up prompt, withdraw the bound work after the grace window.

@@ -14,10 +14,12 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
 import { parseWorkers, addWorker, validWorkerName, lenderNames, forgetLenderName, NEW_WORKER } from './workers.mjs';
+import { forgetWakeAddress, keepWakeAddress } from './signal.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
 import { cliCommand, typedCommand } from './cli-name.mjs';
+import { ownCommands } from './connect-cli.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
@@ -428,7 +430,7 @@ function prepareHome(o, profile) {
     for (const name of profile.workers) forgetLenderName(config, name);
     writePrivate(profile.file, `${JSON.stringify(profile.value, null, 2)}\n`);
   }
-  for (const name of profile.added ?? []) addWorker(profile.file, name, {}, () => forgetLenderName(config, name));
+  for (const name of profile.added ?? []) addWorker(profile.file, name, {}, names => { const lent = lenderNames(config); keepWakeAddress(config, names.filter(other => !lent?.has(other))); forgetLenderName(config, name); forgetWakeAddress(config, name); });
   initAsFiles(config, { publicUrl: o.origin, loopback: o.local === true });
   const envFile = path.join(config, 'env');
   if (!fs.existsSync(envFile)) writePrivate(envFile, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`);
@@ -605,6 +607,7 @@ export const localConnectLines = ({ worker, urlFile }) => [
   `  Codex CLI:   codex mcp add dalan-worker --url "$(cat ${urlFile})"`,
   `  opencode:    give the worker a folder of its own with this URL in it: ${docsUrl('docs/worker-clients.md', 'cli-worker-opencode')}`,
   `Approve it: dalan connect pending, then dalan connect approve CODE --worker ${worker} --confirm-redirect URI (the redirect that pending shows)`,
+  `Or let Dalan start the agent for each job, with nothing to add to it and no sign-in in it: dalan worker run ${worker} -- opencode run --standalone --auto (or another command: ${docsUrl('docs/worker-run.md')})`,
 ];
 
 async function installServiceLocked(o, seams) {
@@ -1222,7 +1225,7 @@ export async function serviceMain(argv, seams = {}) {
   }
   if (o.json) (seams.out ?? console.log)(JSON.stringify(result));
   else {
-    const out = seams.out ?? console.log;
+    const print = seams.out ?? console.log, out = line => print(ownCommands(line, seams.env ?? process.env));
     if(result.started)out('Local setup recorded. Managed readiness is unqualified; the serving artifact and both MCP roles still need verification. Run dalan doctor.');
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);

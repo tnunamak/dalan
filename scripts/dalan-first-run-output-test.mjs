@@ -10,6 +10,7 @@ import path from 'node:path';
 import { COMMANDS } from '../src/cli-help.mjs';
 import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.mjs';
 import { tryCommand } from '../src/try-command.mjs';
+import { startLine } from '../src/worker-prompt.mjs';
 import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-first-run-'));
@@ -183,8 +184,14 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   assert.match(doNow({ ...queued, oldest_queue_age_ms: 20 * 60_000 }), /connect list.*dalan worker prompt assistant.*connect start --worker assistant/);
   // `dalan doctor --auth` calls as the worker, so "last seen" alone never proves that an agent is there.
   const checked = { by_worker: { assistant: worker(ago(1), { queued: 1 }) }, oldest_queue_age_ms: 60_000 };
-  assert.match(doNow(checked), /^wait for assistant to take its job\. If it does not, see if an agent is connected: dalan connect list$/);
+  assert.match(doNow(checked), /^wait for assistant to take its job\. If it does not, start it: dalan worker run assistant -- COMMAND\. For an agent that you connected yourself, see: dalan connect list$/);
   assert.match(doNow({ by_worker: { assistant: worker(ago(1), { queued: 2, claimed: 1 }) } }), /^nothing/, 'a job in its hands proves that it works');
+  // Dalan wakes this worker with a push, so a silent one needs no second agent under its name.
+  const pushed = (last, status) => ({ by_worker: { assistant: { ...worker(last, { queued: 1 }), wake_mode: { evidenced_mode: 'push' } } }, ...status });
+  const woken = doNow(pushed(ago(300), { oldest_queue_age_ms: 20 * 60_000 }));
+  assert.match(woken, /connect list.*dalan worker prompt assistant.*If not, connect one: dalan connect start --worker assistant$/);
+  assert.doesNotMatch(woken, /worker run/);
+  assert.equal(doNow(pushed(ago(1), { oldest_queue_age_ms: 60_000 })), 'wait for assistant to take its job. If it does not, see if its agent is connected: dalan connect list');
   const uncounted = { ...idle, owner_attention: { unseen: { total: 0, counts: { open_questions: null }, unknown: ['open_questions'] } } };
   assert.match(screen(uncounted), /^Waiting for you: some things could not be counted$/m);
   assert.match(doNow(uncounted), /dalan inbox --all$/);
@@ -344,6 +351,33 @@ test('a submit to a worker that is listening does not ask you to send it the job
   } finally { await bridge.close(); }
 });
 
+test('a wait that ends while no worker calls says how to start the worker, with a command that works for a trial under npx', async () => {
+  const home = fresh('wait-nobody'), id = 'req_first_run_nobody_01';
+  const ago = seconds => new Date(Date.now() - seconds * 1000).toISOString();
+  const seen = {};
+  const bridge = await standIn(home, () => [200, { request_id: id, status: 'queued', duplicate: false, execution: 'none', how_it_starts: startLine('local') }], {
+    status: () => ({ ...sampleStatus, by_worker: { local: { wake_mode: { evidenced_mode: seen.mode }, last_call_at: ago(seen.last), counts: [{ status: 'queued', count: 1 }] } } }),
+    get: () => ({ request_id: id, status: seen.status, target_worker: 'local' }),
+    wait: () => ({ status: 'timeout', request_id: id }),
+  });
+  const start = `Start it: DALAN_HOME='${home}' npx @tnunamak/dalan worker run local -- COMMAND `;
+  const at = { DALAN_HOME: home, ...underNpx };
+  try {
+    const job = JSON.stringify({ schema_version: 1, request_id: id, brief: 'Report hi.', inputs: [], expected_output: 'hi', execution_scope: 'read-only' });
+    const sent = await run(['submit', '--stdin', '--json'], fresh('submit-real'), at, job);
+    assert.ok(JSON.parse(sent.stdout).how_it_starts.includes(start), sent.stdout + sent.stderr);
+    const wait = async (change, args = ['--json']) => { Object.assign(seen, { mode: 'poll', last: 180, status: 'queued' }, change); return run(['wait', id, '--timeout', '1', ...args], fresh('submit-real'), at); };
+    const nobody = await wait({});
+    assert.equal(nobody.code, 124);
+    assert.ok(JSON.parse(nobody.stdout).how_it_starts.includes(start), nobody.stdout);
+    assert.ok((await wait({}, [])).stderr.includes(start));
+    const status = await run(['status'], fresh('submit-real'), at);
+    assert.ok(status.stdout.includes(`start it: ${start.slice('Start it: '.length).trimEnd()}`), status.stdout + status.stderr);
+    for (const [name, change] of Object.entries({ 'the worker calls': { last: 20 }, 'it has the job': { status: 'claimed' }, 'it gets a push': { mode: 'push' } }))
+      assert.equal(JSON.parse((await wait(change)).stdout).how_it_starts, undefined, name);
+  } finally { await bridge.close(); }
+});
+
 test('the try approval warning speaks to someone working alone as well as with a teammate', async () => {
   const { describeAttempt } = await import('../src/try.mjs');
   const { text } = describeAttempt({ code: 'ABCD-1234', client_id: 'c', client_name: 'n', redirect_uri: 'http://127.0.0.1/callback', resource: '', scopes: ['mcp'], native: true }, 'http://127.0.0.1:8799/s/mcp');
@@ -367,6 +401,21 @@ test('get and wait fixes name the CLI the way the user ran it; --json keeps plai
   const wait = dalan(['wait'], fresh('get-real'), { DALAN_HOME: home, ...onPath });
   assert.match(wait.stderr, /\(list your jobs with: dalan inbox --all\)/);
   assert.match(wait.stderr, /^dalan: fix: find active or earlier jobs in this home with: dalan recent-jobs$/m);
+});
+
+test('a person who has Dalan through npx only reads npx commands in advice, on the terminal and from the MCP server', () => {
+  // The folders that npx really makes: nothing here is on the person's own PATH.
+  const npxBin = fresh('.npm/_npx/0a1b/node_modules/.bin');
+  fs.symlinkSync(path.resolve('bin/dalan.mjs'), path.join(npxBin, 'dalan'));
+  const npx = { PATH: `${npxBin}${path.delimiter}/usr/bin${path.delimiter}/bin`, npm_command: 'exec' };
+  const home = fresh('npx-only');
+  assert.match(dalan(['submit', '--brief', 'x'], home, npx).stderr, /run npx @tnunamak\/dalan service install --worker NAME, or npx @tnunamak\/dalan init /);
+  const ask = env => spawnSync(process.execPath, ['bin/dalan.mjs', 'mcp'], { env: { ...process.env, HOME: home, DALAN_HOME: '', ...env }, encoding: 'utf8', timeout: 20_000,
+    input: [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } }], ['tools/call', { name: 'dalan_status', arguments: {} }]]
+      .map(([method, params], id) => `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`).join('') }).stdout;
+  const fix = env => JSON.parse(ask(env).split('\n').find(line => JSON.parse(line).id === 1)).result.structuredContent.requester_advice[0].fix;
+  assert.match(fix(npx), /`npx @tnunamak\/dalan service status`.*`npx @tnunamak\/dalan service install --worker NAME`/);
+  assert.match(fix(onPath), /`dalan service status`.*`dalan service install --worker NAME`/, 'an installed Dalan keeps the plain command');
 });
 
 test('help --all marks accept and reject as decide shorthands; command help points to --all and --internal', () => {

@@ -41,6 +41,47 @@ if(process.argv[2]==='--race-child') {
     assert.throws(()=>submit(s,p,null),/^Error: EXISTS:/,'keyed jobs require their original key');
     assert.deepEqual(counts(p.request_id),[1,1,1]);
 
+    // Equivalent simple and nested repository spellings, including stored jobs that predate this comparison.
+    const base='a'.repeat(40),different='b'.repeat(40);
+    const pinned={github_repo:'fixture/repo',base_sha:base};
+    const aliasFailures=[];
+    for(const keyed of [false,true])for(const simpleFirst of [false,true]) {
+      const id=`req_head_spelling_${keyed}_${simpleFirst}`,key=keyed?`head-spelling-${simpleFirst}`:null;
+      const simple={...assignment(id),inputs:[{...pinned,head_sha:base}]};
+      const nested={...assignment(id),inputs:[pinned]};
+      const firstJob=simpleFirst?simple:nested,retryJob=simpleFirst?nested:simple;
+      const saved=submit(s,firstJob,key);
+      const persisted=()=>({job:s.db.prepare('SELECT payload,payload_hash FROM assignments WHERE request_id=?').get(id),command:s.db.prepare('SELECT intent_digest,receipt FROM owner_submit_commands WHERE request_id=?').get(id)});
+      const original=persisted(),before=counts(id);
+      s.settlement.drain();s.db.close();s=new Store(file);
+      try {assert.deepEqual(submit(s,retryJob,key),{...saved,duplicate:true});}
+      catch(e){aliasFailures.push(`${id}: ${e.message}`);}
+      assert.deepEqual(persisted(),original,'retry only changes comparison, not stored representation');
+      assert.deepEqual(counts(id),before);
+      const conflicts=keyed?/KEY_CONFLICT:/:/request_id conflict/;
+      assert.throws(()=>submit(s,{...retryJob,inputs:[{...pinned,head_sha:different}]},key),conflicts);
+      assert.throws(()=>submit(s,{...retryJob,brief:'another intent'},key),conflicts);
+      assert.throws(()=>submit(s,{...retryJob,inputs:[{...pinned,base_ref:'another-ref'}]},key),conflicts);
+      assert.deepEqual(persisted(),original);
+      assert.deepEqual(counts(id),before);
+    }
+    assert.deepEqual(aliasFailures,[],'all four equal-head replay directions must be accepted');
+    for(const keyed of [false,true]){
+      const key=keyed?'distinct-pinned-head':null;
+      const id=`req_distinct_head_${keyed}`;
+      const first={...assignment(id),inputs:[{...pinned,head_sha:different}]};
+      submit(s,first,key);
+      assert.throws(()=>submit(s,{...first,inputs:[pinned]},key),keyed?/KEY_CONFLICT:/:/request_id conflict/);
+      const mixedId=`req_mixed_heads_${keyed}`,mixedKey=keyed?'mixed-head-key':null;
+      const otherPinned={github_repo:'fixture/other',base_sha:different};
+      const mixed={...assignment(mixedId),inputs:[{...pinned,head_sha:base},otherPinned]};
+      const mixedFirst=submit(s,mixed,mixedKey);
+      const mixedRetry={...mixed,inputs:[pinned,{...otherPinned,head_sha:different}]};
+      assert.deepEqual(submit(s,mixedRetry,mixedKey),{...mixedFirst,duplicate:true});
+      assert.deepEqual(counts(mixedId),[1,1,keyed?1:0]);
+    }
+
+
     // Original decision survives later job transitions and a process-independent reopen.
     const claim=s.claim(p.request_id,'holder');
     s.finish(p.request_id,claim.claim_id,'completed','done','result');

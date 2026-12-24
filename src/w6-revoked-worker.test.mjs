@@ -162,7 +162,7 @@ test('worker remove CLI distinguishes a durable fence receipt from a failed or m
   const fn=source.slice(source.indexOf('async function workerAddRemove('),source.indexOf('function workerSetup()'));
   // Replace only the unrelated presentation import; all actions and paths below are inert.
   const run=runInNewContext(fn.replace("await import('../src/service.mjs')","fixtureService")+'\nworkerAddRemove',
-    {path:{join:()=>'/unused'},fs:{existsSync:()=>false},home:'/fixture',removeWorker:()=>{},
+    {path:{join:()=>'/unused'},fs:{existsSync:()=>false},home:'/fixture',removeWorker:()=>{},forgetWakeAddress:()=>{},ownCommands:text=>text,
       fixtureService:{serviceRestartCommand:()=>null}});
   const input=reply=>({action:'remove',name:worker,file:'/unused',root:'/unused',operator:()=>null,
     request:async url=>{if(url==='/worker/removed'){if(reply instanceof Error)throw reply;return reply;}throw new Error('fixture no connection');}});

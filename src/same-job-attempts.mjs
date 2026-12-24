@@ -319,6 +319,8 @@ function refusedOf(db,id) {
   const row=db.prepare("SELECT reason,worker FROM lifecycle_events WHERE request_id=? AND type='attempt_expired' AND reason GLOB 'refused:*' ORDER BY reason<>'refused:safety',id LIMIT 1").get(id);
   return row?{why:row.reason.slice('refused:'.length),worker:row.worker}:null;
 }
+// Whether any run of this job refused it, also one that had already ended, and whatever ended the job itself afterwards.
+export const wasRefused=(db,id)=>!!refusedOf(db,id)||lateOnes(db,id).length>0;
 // Why the job stays with the worker of this claim, or null. A refusal comes first and holds for the job. A used-up allowance
 // and a command that ended at once (failed) are of their claim.
 const keptBy=(db,ledger,id,claimId)=>refusedOf(db,id)?.why
@@ -571,14 +573,17 @@ function movePlan(store,old,how) {
 export const mayMove=(store,claim,how)=>movePlan(store,claim,how)!==null;
 
 // The limit on the queue that the sender put on its send holds for a move too.
-const queueFull=(store,ledger,a,to)=>ledger.maxQueued!==undefined&&
+const queueFull=(store,ledger,a,to)=>ledger?.maxQueued!==undefined&&
   store.admissionQueueCounts(to,a.priority,a.caller_waiting===1,a.request_id).queued_same_priority>=ledger.maxQueued;
+// Both actual moves and free-worker suggestions use the same current eligibility checks.
+// A job without a route plan still has eligible workers; it simply has no attempt ledger.
+const eligibleNow=(store,ledger,a,payload,from,to)=>!ledger?.attempts.some(x=>x.route.worker===to)&&
+  mayReceive(store,a,payload,from,to)&&!queueFull(store,ledger,a,to);
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
   const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
   if(refusedOf(store.db,a.request_id)) return [];
-  return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker)&&
-      !queueFull(store,ledger,a,route.worker))
+  return ledger.routes.filter(route=>eligibleNow(store,ledger,a,payload,from,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));
 }
 
@@ -778,14 +783,12 @@ function commandFailed(store,old,said) {
   tellOnce(store,old,`not_started_${old.epoch}`,`${old.worker}'s command ended at once with an error${words?`: ${quoted(words)}`:''}, so the job was not done. Dalan does not pass it on by itself: it waits for ${old.worker}, which takes it as usual once its runner is started again.${other}`);
 }
 
-// Why nothing shows that this run stopped, or cannot have acted outside Dalan: in words, with the line to add where one
-// frees it. Null when neither stands in the way.
+// Why nothing shows that this run stopped, or cannot have acted outside Dalan: in words. Null when neither stands in the way.
 function heldBecause(store,claim) {
   const worker=claim.worker, profile=profileOf(store);
   if(!profile.legacy&&!profile.workers.has(worker)) return `${worker} is no longer in workers.json`;
   const why=String(store.fenceRefusal(claim)??'');
   if(!why&&!store.outsideEffectTools(claim).length&&!store.exposureMark(claim)) return null;
-  if(why==='worker_unmediated_effects_undeclared') return `workers.json does not say whether ${worker} can act outside Dalan. To let Dalan pass such a job on, add "unmediated_effects": true inside "workers" -> "${worker}" and restart Dalan (false only if it has no access of its own)`;
   if(why.startsWith('worker_push')) return `${worker} was told it may push, so its run may still do that`;
   return `${worker} was lent a tool that acts outside Dalan, so its run may still use it`;
 }
@@ -820,9 +823,7 @@ function noOther(store,claim) {
     const kept=keptBy(store.db,ledger,claim.request_id,claim.claim_id);
     if(kept) return `, and Dalan does not pass it on: ${claim.worker} ${keptText(ledger,kept)}`;
     // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
-    // A worker that says nothing of what it can reach is barred from most others too: the line to add is what helps.
-    const undeclared=ledger.routes.length>1&&store.workers.workers.has(claim.worker)&&store.workerUnmediatedEffects(claim.worker)===undefined;
-    const because=undeclared||nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
+    const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
     if(because) return `, and Dalan cannot pass it on: ${because}`;
     const barred=ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker))
       .map(route=>whyNot(store,a,payload,claim.worker,route.worker)).find(Boolean);
@@ -1061,7 +1062,8 @@ function freeNow(store,id,except) {
   const a=assignmentRow(store.db,id), profile=profileOf(store);
   if(!a||profile.legacy) return [];
   const payload=JSON.parse(a.payload), subject=store.db.prepare('SELECT subject FROM claims WHERE request_id=?').get(id)?.subject;
-  return [...profile.workers.keys()].filter(worker=>worker!==except&&mayReceive(store,a,payload,except,worker)&&store.freeLanes(subject,worker)>0);
+  const ledger=readRow(store.db,id)?.ledger;
+  return [...profile.workers.keys()].filter(worker=>worker!==except&&eligibleNow(store,ledger,a,payload,except,worker)&&store.freeLanes(subject,worker)>0);
 }
 // What follows the worker's name in a `dalan submit` that makes a job of the same kind as this one.
 function sendWith(store,id) {

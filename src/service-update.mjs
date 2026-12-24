@@ -21,6 +21,7 @@ import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
+import { COMPLETE_BUT_BACKUPS, backupsParked, bytesOf, finishedBackups, leavesBackupsInPlace, notInSavedCopy, parkBackups, putBackupsBack, validLeftOut } from './finished-backups.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
@@ -138,13 +139,14 @@ function readFailed(home, active) {
     return v;
   } catch { return null; }
 }
-function copyTree(src, dst) {
+function copyTree(src, dst, leaveOut = () => false) {
+  if (leaveOut(src)) return;
   const st = fs.lstatSync(src);
   if (st.isSymbolicLink()) { fs.symlinkSync(fs.readlinkSync(src), dst); return; }
   if (!st.isDirectory() && !st.isFile()) return;
   if (st.isDirectory()) {
     fs.mkdirSync(dst, { recursive: true, mode: st.mode & 0o777 });
-    for (const name of fs.readdirSync(src)) copyTree(path.join(src, name), path.join(dst, name));
+    for (const name of fs.readdirSync(src)) copyTree(path.join(src, name), path.join(dst, name), leaveOut);
     fs.chmodSync(dst, st.mode & 0o777);
   } else { fs.copyFileSync(src, dst); fs.chmodSync(dst, st.mode & 0o777); }
 }
@@ -179,10 +181,10 @@ function replaceTreeUnderNamespace(src,dst,copy,beforeAside,allowResidue,retainR
   }
 }
 const SNAPSHOT_ROOTS = ['.config', '.local'];
-function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,excluded=null,leafRoots=false,special=true}={}) {
+function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,excluded=null,leafRoots=false,special=true,leaveOut=()=>false}={}) {
   const entries = [], buffer = Buffer.alloc(128 * 1024);
   const visit = (rel,file) => {
-    if(rel===excluded)return;
+    if(rel===excluded||leaveOut(rel))return;
     const stat = fs.lstatSync(file), mode = stat.mode & 0o777;
     if (stat.isSymbolicLink()) { entries.push({ path: rel, type: 'link', target: fs.readlinkSync(file) }); return; }
     if (stat.isDirectory()) {
@@ -214,7 +216,9 @@ function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,exclude
   }
   return entries;
 }
-function snapshot(home, txn) {
+// `backups` (finishedBackups, looked up after the service stopped) stay beside the database; without them the copy is full.
+function snapshot(home, txn, backups = null) {
+  const stays = file => !!backups && path.dirname(file) === path.join(home, backups.dir) && backups.files.has(path.basename(file));
   const target = path.join(txn, 'snapshot.pending'); fs.rmSync(target, { recursive: true, force: true }); privateDir(target);
   const roots = {};
   for (const item of SNAPSHOT_ROOTS) {
@@ -222,19 +226,19 @@ function snapshot(home, txn) {
     if (fs.existsSync(src)) {
       const st = fs.lstatSync(src);
       if (!st.isDirectory() || st.isSymbolicLink()) fail(`cannot snapshot non-directory service state: ${src}`);
-      roots[item] = true; copyTree(src, path.join(target, item));
+      roots[item] = true; copyTree(src, path.join(target, item), stays);
     } else roots[item] = false;
   }
-  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(target, roots)));
+  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(target, roots, backups)));
   const ready = path.join(txn, 'snapshot'); fs.rmSync(ready, { recursive: true, force: true }); fs.renameSync(target, ready); return ready;
 }
 /** The integrity marker of a finished snapshot: every entry under the copied roots, read now. Tests build interrupted updates with it. */
-export const snapshotMarker = (root, roots) => ({ complete: true, version: 1, roots, entries: snapshotInventory(root, roots) });
+export const snapshotMarker = (root, roots, backups = null) => ({ ...(backups ? { complete: COMPLETE_BUT_BACKUPS, version: 2, backups: { dir: backups.dir, left_out: [...backups.files.keys()].sort() } } : { complete: true, version: 1 }),
+  roots, entries: snapshotInventory(root, roots) });
 // Before a change of the data format: read the stopped service's folders again and require the saved copy to hold exactly those files.
 function requireExactSavedCopy(home, tx) {
-  validateSnapshot(tx);
-  const marker = JSON.parse(fs.readFileSync(path.join(tx.snapshot, '.snapshot-complete.json'), 'utf8'));
-  if (canonical(snapshotInventory(home, marker.roots, undefined, { special: false })) !== canonical(marker.entries)) fail('the saved copy does not match the stopped service; nothing was switched');
+  const marker = validateSnapshot(tx);
+  if (canonical(snapshotInventory(home, marker.roots, undefined, { special: false, ...(marker.backups ? { leaveOut: notInSavedCopy(marker) } : {}) })) !== canonical(marker.entries)) fail('the saved copy does not match the stopped service; nothing was switched');
   // On disk, not only in memory, before the new release may change the data: a power cut must not leave a half-written way back.
   syncRollbackTree(path.dirname(tx.snapshot));
 }
@@ -248,10 +252,11 @@ function treeBytes(dir) {
 }
 const gigabytes = bytes => (bytes / 1e9).toFixed(1) + ' GB';
 // An update saves the settings and data folders once, and writes them once more beside the current ones if it goes back. A change of the
-// database adds that release's own safety copy and its work file. The last part covers the package and small files.
+// database adds that release's own safety copy and its work file. The last part covers the package and small files. Finished backups that stay
+// where they are need no space.
 const freeBytesOn = dir => { const s = fs.statfsSync(dir); return s.bavail * s.bsize; };
-function requireUpdateDiskSpace(home, freeBytes) {
-  const saved = SNAPSHOT_ROOTS.reduce((sum, item) => sum + treeBytes(path.join(home, item)), 0);
+function requireUpdateDiskSpace(home, freeBytes, backups) {
+  const saved = Math.max(0, SNAPSHOT_ROOTS.reduce((sum, item) => sum + treeBytes(path.join(home, item)), 0) - bytesOf(backups));
   const database = treeBytes(defaultPath(home, '.local/share/dot-bridge/bridge.db'));
   requireFreeSpace(home, 2 * saved + 2 * database + 256e6, freeBytes, `It saves your settings and data (${gigabytes(saved)}) before it switches, and needs the same space again if it has to go back.`);
 }
@@ -276,9 +281,12 @@ function validateSnapshot(tx) {
   if (marker?.complete === true && marker.version === undefined && marker.entries === undefined) {
     fail('transaction snapshot integrity is unverified: the legacy inventory did not seal its contents; refusing to restore service state. Keep the journal and both copies. To inspect the saved database without replacing live data, use `dalan restore SAVED_DB --archive OUT` (OUT must be a new path outside the bridge data folder). Explicit recovery will not restore this snapshot; use a reviewed complete verified backup or repair forward with the live data preserved.');
   }
-  if (marker?.complete !== true || marker.version !== 1 || !marker.roots || !Array.isArray(marker.entries) ||
+  const known = marker?.complete === true ? marker.version === 1 && marker.backups === undefined
+    : marker?.complete === COMPLETE_BUT_BACKUPS && marker.version === 2 && validLeftOut(marker.backups);
+  if (!known || !marker.roots || !Array.isArray(marker.entries) ||
       SNAPSHOT_ROOTS.some(item => typeof marker.roots[item] !== 'boolean')) fail('transaction snapshot integrity manifest is missing or invalid; refusing to restore service state');
   if (canonical(snapshotInventory(root, marker.roots)) !== canonical(marker.entries)) fail('transaction snapshot integrity check failed; refusing to restore service state');
+  return marker;
 }
 function unitPath(receipt, home) {
   if (!/^[A-Za-z0-9_.@-]+$/.test(String(receipt.unit ?? ''))) fail('invalid service unit name in receipt');
@@ -639,7 +647,9 @@ function preserveRollbackConfig(home,tx,aside,witness) {
     try { displaced=configInventory(aside,excluded); changed=changedRollbackConfig(configInventory(path.join(tx.snapshot,'.config'),excluded),displaced,tx.config_postimages); }
     catch { changed=null; }
     if(changed?.length===0&&canonical(displaced)===canonical(configInventory(aside,excluded))) {
-      fs.rmSync(aside,{recursive:true,force:true});return null;
+      // Under the name of a half-written folder first: a half-deleted one must not look like the replaced settings.
+      const going=path.join(home,'.config.restore-'+process.pid);
+      fs.renameSync(aside,going);fs.rmSync(going,{recursive:true,force:true});return null;
     }
     const identity=rollbackConfigIdentity(aside);
     const selective=changed?.length&&changed.every(row=>row.type==='file')?rollbackConfigDigest(changed):null;
@@ -772,6 +782,8 @@ function forwardCandidateVersion(home,tx) {
 }
 function finishForwardRetention(home,tx,refusal,state='') {
   forwardCandidateVersion(home,tx);
+  // An undo that was cut off can have moved the backups out of the way before it was refused.
+  if(backupsParked(tx))putBackupsBack(home,tx,validateSnapshot(tx));
   const adoption=adoptCandidate(home,tx);
   const kept=archiveQualifiedUpdateFallback(home,tx);
   refusal.message+=`${state?` ${state}`:''}${adoption} The pending update was closed; its saved copy is kept in ${path.join(kept,'update-backup')}.`;
@@ -824,9 +836,29 @@ function syncUpTo(home, dir) {
   for (let at = canonicalPath(dir); at.startsWith(home + path.sep); at = path.dirname(at)) if (fs.existsSync(at)) syncDir(at);
   syncDir(home);
 }
+// A restore that was cut off can leave its half-written and its replaced folders beside the live ones. They are its own only when its journal says that it
+// had begun (`restore_started`, written after the check that no such folder was here). Then both folders go back to what they were before it, or to the saved
+// state, and the restore starts over. The replaced settings return to their place, because they can hold edits that the owner gets back at the end.
+// A stop at any step here leaves again one of the states that this handles.
+function clearOwnHalfRestore(home) {
+  for(const item of SNAPSHOT_ROOTS) {
+    const live=path.join(home,item), written=live+'.restore-'+process.pid;
+    withRestoreTreeNamespace(live,()=>{
+      const left=restoreTreeResidue(live), replaced=left.filter(file=>path.basename(file).startsWith(item+'.previous-'));
+      if(replaced.length>1)throw restoreRecoveryRequired();
+      for(const file of left)if(!replaced.includes(file))fs.rmSync(file,{recursive:true,force:true});
+      if(!replaced.length)return;
+      if(item==='.local'&&present(live)) { fs.rmSync(replaced[0],{recursive:true,force:true});return; } // the saved data is in place; the other may be half deleted
+      if(present(live))fs.renameSync(live,written);
+      fs.renameSync(replaced[0],live);
+      syncDir(home);
+      fs.rmSync(written,{recursive:true,force:true});
+    });
+  }
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
-  validateSnapshot(tx);
+  const marker=validateSnapshot(tx);
   // Infer a legacy config target from the prior candidate/fence before switching
   // the fence. Persist both decisions together, before selecting the old release.
   const target=tx.owner_go_back?null:assertRollbackConfig(home,tx);
@@ -838,10 +870,10 @@ function restoreFiles(home, tx) {
   if(tx.owner_go_back)for(const item of SNAPSHOT_ROOTS)for(const left of restoreTreeResidue(path.join(home,item)))fs.rmSync(left,{recursive:true,force:true});
   // An interrupted config rollback's own verified aside is the one parked tree this recovery may proceed past.
   const parkedConfig=tx.owner_go_back?undefined:interruptedConfigDir(home,tx), allowConfigResidue=parkedConfig?[path.basename(path.dirname(parkedConfig)),'.config.restore-'+process.pid]:[];
-  for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item),fs,{allow:item==='.config'?allowConfigResidue:[]});
+  if(tx.restore_started!==true)for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item),fs,{allow:item==='.config'?allowConfigResidue:[]});
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
-  const rollback={...tx,fence_release:tx.oldVersion,...(inferred?{config_migration_target:target}:{})};
+  const rollback={...tx,restore_started:true,fence_release:tx.oldVersion,...(inferred?{config_migration_target:target}:{})};
   atomic(path.join(home,'update-transaction.json'),JSON.stringify(rollback));
   Object.assign(tx,rollback);
   // The fence now names the old release. Look again after it is down: a database that turned unreadable or newer
@@ -861,14 +893,25 @@ function restoreFiles(home, tx) {
     if (!leftover) fs.renameSync(witness, parked);
     syncDir(path.dirname(parked)); syncUpTo(home, path.dirname(witness));
   }
-  let displacedConfig;
+  // A saved copy without the finished backups: they leave the data folder before it is replaced. The failed release's own copy from before its change
+  // of the data format goes with the data it belongs to, as ever: the saved copy holds the same state.
+  if(marker.backups) {
+    const failed=!tx.owner_go_back&&validBackupMigration(tx.backup_migration)?`-u${tx.backup_migration.update_id}.bak`:null;
+    parkBackups(home,tx,marker,name=>failed!==null&&name.endsWith(failed));
+  }
+  // Not before the checkpoints and the backups are out of the way: a run that failed may have put them back into a folder that goes now.
+  clearOwnHalfRestore(home);
+  let displacedConfig, replaced=false;
   try {
     displacedConfig=replaceTree(path.join(tx.snapshot,'.config'),path.join(home,'.config'),
       {allowResidue:allowConfigResidue,retainReplaced:true,...(tx.config_migration_target?{beforeAside:(live,aside,stat)=>rememberConfigAside(home,tx,live,aside,stat)}:{})});
     replaceTree(path.join(tx.snapshot,'.local'),path.join(home,'.local'));
+    replaced=true;
   }
   finally {
-    if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); syncUpTo(home, path.dirname(witness)); syncDir(path.dirname(parked)); }
+    // After a failure too, unless the data folder is away just now: then they stay parked, and the next run finds them.
+    try { if(marker.backups&&(replaced||present(path.join(home,marker.backups.dir))))putBackupsBack(home,tx,marker); }
+    finally { if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); syncUpTo(home, path.dirname(witness)); syncDir(path.dirname(parked)); } }
   }
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
   if(tx.owner_go_back) { // the owner said yes to losing later settings
@@ -982,8 +1025,9 @@ export function recoverService({ home, automatic = false }) {
     // Writing the attempt marker would recreate the active path after a
     // custody move and obscure the exact retained-name restart proof.
     const archiveOnly=candidate?.tx.rollback_retention||candidate?.tx.phase==='forward_retaining'||candidate?.tx.phase==='committed'&&Object.hasOwn(candidate.tx,'backup_migration');
-    // A go-back may try again at every start: it always begins from the same saved copy, and a start that cannot finish it serves nothing.
-    if(automatic&&hasJournal&&!candidate?.tx.owner_go_back&&!candidate?.tx.cleanup_confirmed&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
+    // A go-back, and an undo that has begun to replace files, may try again at every start: each always begins from the same saved copy, and a start
+    // that cannot finish it serves nothing.
+    if(automatic&&hasJournal&&!candidate?.tx.owner_go_back&&candidate?.tx.restore_started!==true&&!candidate?.tx.cleanup_confirmed&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
     removeStaleSavedReads(home);
     if(!hasJournal) {
       if(activeFallbackHoldsData(home))throw restoreRecoveryRequired();
@@ -1294,7 +1338,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
     phase = 'preflight_limits';
     checkManagedLimitsBeforeSwitch(home);
     phase = 'check_disk_space';
-    requireUpdateDiskSpace(home, seams.freeBytes);
+    let backups = leavesBackupsInPlace(oldRepo) ? finishedBackups(home) : null;
+    requireUpdateDiskSpace(home, seams.freeBytes, backups);
     attempted = r;
     phase = 'install';
     const installed = await install(home, r);
@@ -1376,7 +1421,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     const beforeDrain = (liveAgain.restart_drain === true ? drainCapMs() : 0) + CONTROL_STEP_MS + switchReserve(healthWindow, healthTimeoutMs);
     if (deadline - now() < beforeDrain) throw outOfTime(deadline - now(), beforeDrain, 'Nothing was changed.');
-    requireUpdateDiskSpace(home, seams.freeBytes); // hours of work or the staged package may have used the space since the first look
+    // Either release may have to finish going back after a crash, so both must know a saved copy without the backups.
+    backups = backups && leavesBackupsInPlace(candidate) ? finishedBackups(home, backups) : null;
+    requireUpdateDiskSpace(home, seams.freeBytes, backups); // hours of work or the staged package may have used the space since the first look
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
@@ -1403,7 +1450,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
       try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       const snapshotStarted = now();
       if(verifyUpgradeCustody()!==recoverySchema)fail('Store schema changed during update; nothing was switched');
-      snapshot(home, txDir);
+      if (backups) { // only a file that is new or changed since the last look is read again
+        const planned = bytesOf(backups);
+        backups = finishedBackups(home, backups);
+        // One that cannot be told as finished any more goes into the copy, so it needs space that nobody asked for yet.
+        if (bytesOf(backups) < planned) requireUpdateDiskSpace(home, seams.freeBytes, backups);
+      }
+      snapshot(home, txDir, backups);
       if (formatChange) requireExactSavedCopy(home, tx);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.

@@ -51,10 +51,10 @@ process.stdin.on('end', () => {
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let ready = false, output='';
   child.stdout.on('data', c => { output+=String(c);port=portFromListeningBanner(output);if(port)ready=true; });
-  child.stderr.on('data', () => {});
-  for (let i = 0; i < 400 && !ready && child.exitCode === null; i++) await new Promise(r => setTimeout(r, 50));
+  let startupErrors = ''; child.stderr.on('data', chunk => { startupErrors += String(chunk); });
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && child.exitCode===null && child.signalCode===null;) await new Promise(r => setTimeout(r, 50));
   if(!ready) descriptor.close();
-  assert(ready, 'server startup');
+  assert(ready, `server startup: ${startupErrors}`);
   const secret = fs.readFileSync(path.join(home, '.config/dot-bridge/env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const rpc = async (method, params = {}) => (await (await fetch(`http://127.0.0.1:${port}/${secret}/mcp`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result;

@@ -21,9 +21,9 @@ let service,side,logs='';
 async function start() {
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
   let output='',errors='';service.stdout.on('data',b=>{output+=b;logs+=b;});service.stderr.on('data',b=>{errors+=b;logs+=b;});
-  for(let i=0;i<400&&!output.includes('MCP listening')&&service.exitCode===null;i++) await sleep(25);
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !(output.includes('MCP listening') && output.includes('admin socket')) && service.exitCode===null && service.signalCode===null;) await sleep(25);
   assert.equal(service.exitCode,null,errors);
-  assert(output.includes('MCP listening')&&output.includes('admin socket'),'server did not become ready');
+  assert(output.includes('MCP listening')&&output.includes('admin socket'),`server did not become ready: ${errors}`);
 }
 async function stop(signal='SIGTERM') {
   await stopChild(service,{signal});
