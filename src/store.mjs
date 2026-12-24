@@ -913,6 +913,8 @@ export class Store {
       this.inputs=createInputs(this,{repoObject:options.inputRepoObject??defaultInputRepoObject()});
       this.inputAuthority=createInputAuthority(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
+      // Old held notices for already decided jobs are retired once on open, not marked read.
+      this.transaction(()=>settleDecidedHeldNotices(this.db));
       // A parked question ends its job its own way (question_unanswered or input_ready_deadline); register it first.
       registerParkSettlement(this);
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
@@ -1814,8 +1816,6 @@ export class Store {
       migrateDotLiveness(this.db);
       // The backfill of notices left pending by earlier versions runs once, when the consumer column is first added.
       if(migrateConsumption(this.db)) settleConsumedWaitNotices(this.db,new Date().toISOString());
-      // Old held notices for already decided jobs are retired once on open, not marked read.
-      settleDecidedHeldNotices(this.db);
       // Which entry point admitted the job (src/requester-route.mjs). Nullable: rows from before it are reported as unrecorded.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='requester_route'").get())this.db.exec('ALTER TABLE assignments ADD COLUMN requester_route TEXT');
       // R-19 work-renewed lease: stamped only by changed substantive progress; an older binary ignores it.

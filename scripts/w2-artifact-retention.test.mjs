@@ -152,7 +152,7 @@ test('artifact sweep uses Store time and retains newly held or uncertain retirem
   const source=readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
   const start=source.indexOf('  async sweepExpired(log)'), end=source.indexOf('    const terminal=',start);
   assert(start>=0&&end>start);
-  const sweep=Function('fs','artifacts','yieldLoop','observeArtifactCleanup','retireArtifactGeneration','pendingArtifactDeletion',
+  const sweep=Function('fs','artifacts','givesWay','observeArtifactCleanup','retireArtifactGeneration','pendingArtifactDeletion',
     'retireAgedArtifactStage','path','ARTIFACT_STAGING_HORIZON_MS','UPLOAD_STAGE_OWNER',
     'ORPHAN_RETIREMENT_RESERVE','isArtifactStagingName','Date','EXPIRED_ARTIFACT_CONDITION','expiredArtifactParams',
     source.slice(start,end).replace('  async sweepExpired(log)','async function sweepExpired(log)')+
@@ -202,7 +202,7 @@ test('artifact sweep uses Store time and retains newly held or uncertain retirem
       return true;
     };
     const observe=(_dir,id,file)=>identity(id,file)?{size:1n,generation:id,modifiedNs:0n}:null;
-    const fn=sweep(fakeFs,'/fixture',yieldLoop,observe,retireGeneration,()=>({get:()=>null}),()=>false,
+    const fn=sweep(fakeFs,'/fixture',()=>yieldLoop,observe,retireGeneration,()=>({get:()=>null}),()=>false,
       {join:(...parts)=>parts.join('/')},24*60*60*1000,{bytes:1<<20},{count:10,bytes:1<<20},()=>false,WrongLocalDate,EXPIRED_ARTIFACT_CONDITION,expiredArtifactParams);
     const store={db,nowMs:()=>storeTime,stamp:()=>new Date(storeTime).toISOString(),transaction:fn=>{
       db.exec('BEGIN IMMEDIATE');

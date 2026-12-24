@@ -38,7 +38,7 @@ test('mixed standing and newly discovered poison shares one 64-item budget witho
   assert.equal(page.parked_truncated,true);
   s.acknowledgeOwnerInboxPage(ACK(page));
   assert.equal(s.db.prepare("SELECT count(*) n FROM w2_inbox_dispositions WHERE disposition='parked'").get().n,65);
-  assert.equal(unseenCounts(s.db,EPOCH).counts.held,65);
+  assert.equal(unseenCounts(s.db,EPOCH).counts.held,0,'these events name no job, so no job is on hold; the page above lists them');
   assert.equal(s.db.prepare("SELECT count(*) n FROM w2_effects").get().n,0,'read and ACK never dispatch');
 });
 
