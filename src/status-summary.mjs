@@ -237,15 +237,18 @@ const CONNECTED_WITHIN_MS = 10 * 60_000;
 // connected, and what to do next. Pure; it adds a reading, never a field the bridge does not already report.
 export function statusVerdict(status, { now = Date.now(), cli = 'dalan' } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
-  const connected = byWorker.filter(([, w]) => {
+  const agent = status?.trial_agent;
+  const connected = byWorker.filter(([name, w]) => {
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
-    return (w.subscriptions_active ?? 0) > 0 || w.event_subscription?.state === 'signal_poll' || (Number.isFinite(last) && now - last <= CONNECTED_WITHIN_MS);
+    // The agent of a trial works when its user tells it to, so between jobs its sign-in is what shows that it is there.
+    return name === agent?.worker || (w.subscriptions_active ?? 0) > 0 || w.event_subscription?.state === 'signal_poll' || (Number.isFinite(last) && now - last <= CONNECTED_WITHIN_MS);
   }).map(([name]) => name);
   const paused = status?.paused === true;
   const healthy = !paused && connected.length > 0;
   const summary = paused ? `Not healthy: the bridge is paused, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
     : !byWorker.length ? 'Not healthy: the bridge is running, but no worker is set up, so a job you queue will wait.'
       : !connected.length ? `Not healthy: the bridge is running, but no worker is connected (${byWorker.map(([name]) => name).join(', ')} has not called in the last 10 minutes), so a job you queue will wait.`
+        : agent ? `Healthy: the bridge is running and ${agent.agent} is connected, signed in from ${agent.signed_in_from}. In this trial its worker name is "${agent.worker}", and dalan_submit also takes the agent's own name.`
         : `Healthy: the bridge is running and ${connected.join(', ')} ${connected.length === 1 ? 'is' : 'are'} connected.`;
   const next = paused ? `resume handing out jobs: ${cli} resume`
     : healthy ? 'submit a job with dalan_submit, then dalan_wait'

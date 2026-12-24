@@ -7,7 +7,7 @@ const classes = {
   yes_after_fix: ['admission_deferred','implementation_untested','t3_metadata_timeout','missing_scope','missing_inputs','pinned_source_unavailable','invalid_field','invalid_schema','invalid_acceptance_checks','invalid_path','invalid_output_paths',
     'unknown_scope_path','ambiguous_path','unknown_path','undeclared_path','contradictory_scope','diff_outside_scope','sensitive_path','authority_claim',
     'scope_too_wide','brief_too_large','expected_output_too_large','instructions_too_large','missing_test_scope','invalid_valid_until',
-    'head_sha_unsupported','validity_expired','expired','worker_pin_required','no_eligible_worker','continuing_worker_conflict','worker_paused',
+    'head_sha_unsupported','validity_expired','expired','worker_pin_required','no_eligible_worker','agent_not_connected','continuing_worker_conflict','worker_paused',
     'worker_break','usage_break','usage_cap','queue_depth','queue_full','background_capacity_full','capacity_full','capability_unsupported','capability_unavailable',
     'host_checks_unrunnable','check_prerequisites_unmet','check_metadata_unreadable','unknown_request','relationship_not_found','relationship_ended',
     'capability_not_enabled','dalan_not_running','sensitive_policy_unavailable','rate_limited','requester_rate_limit','requester_live_text_job','systemd_unavailable',

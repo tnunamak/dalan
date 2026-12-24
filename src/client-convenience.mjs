@@ -1,9 +1,10 @@
-// Display-only client conveniences: curated name, icon, setup hints and install links.
+// Client conveniences for display: curated name, icon, setup hints and install links.
 //
 // This module is pure presentation. It imports no auth code and exports nothing that
 // answers "may this client connect?". Callers must validate a redirect and make every
 // approval decision first, then ask this module only how to label the result. Adding or
-// deleting a data entry changes labels and nothing else.
+// deleting a data entry changes labels, and one thing more: in a trial, the label is the
+// name by which its user may send a job to the agent that is signed in (trial-agent.mjs).
 //
 // A deep link carries the owner's endpoint, which can contain a private path. The caller
 // must show it behind an explicit Open action and must never log it or send it anywhere.
