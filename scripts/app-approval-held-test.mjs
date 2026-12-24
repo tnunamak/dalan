@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// An end reaches a lender's request that is already under way: one held open with its body unsent, and a call that waits for
-// work. Against real Dalan processes.
+// The end of a sign-in reaches a request that is already under way: one held open with its body unsent, and a call that waits
+// for work or for a program. For a lender and for an ordinary worker, against real Dalan processes.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { after, describe } from 'node:test';
+import { openSession } from '../src/demo-worker.mjs';
 import { scratchDir } from '../src/test-support/scratch.mjs';
 import { every, until } from '../src/test-support/until.mjs';
 import { appWorld, heldRequest, job, lender, pairHostedWorker, pass, rpc, session, submitJob, toolBody } from '../src/test-support/app-line-fixture.mjs';
@@ -73,9 +74,8 @@ describe('a request held open while its sign-in ends', () => {
     await allRefused(world, held, 'job-while-refused');
   });
 
-  // Only a lender's requests are checked again. Every other connection is answered as before, also in a Dalan that an app
-  // started: here the claim is taken up, and refuses the revoked connection itself.
-  test('an ordinary paired worker whose sign-in is revoked gets the answer it got before', async () => {
+  // The claim is taken up, and the store refuses the revoked connection itself.
+  test('an ordinary paired worker whose sign-in is revoked claims nothing', async () => {
     const { world } = await inWorld();
     const token = await pairHostedWorker(world, 'local');
     const id = submitJob(world, 'local');
@@ -144,31 +144,40 @@ describe('a call that waits for work while its sign-in ends', () => {
   });
 });
 
+// A tool that the owner gave the worker runs a program on this computer. The stand-in here blocks on a named pipe until the
+// test writes to it.
+function blockedProgram() {
+  const bin = scratchDir('app-held-bin-'), started = path.join(bin, 'started'), release = path.join(bin, 'release');
+  assert.equal(spawnSync('mkfifo', [release]).status, 0);
+  fs.writeFileSync(path.join(bin, 't3-post'), `#!/bin/sh\ncat >/dev/null\n: > '${started}'\nread -r _ < '${release}'\n`, { mode: 0o755 });
+  return { env: { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` },
+    running: () => until(() => fs.existsSync(started), every(20), { timeoutMs: 10_000, label: 'the program to start' }),
+    release: () => fs.writeFileSync(release, 'go\n') };
+}
+async function postMessage(world, worker, token) {
+  const spec = path.join(world.home, 'posts-a-message.json');
+  fs.writeFileSync(spec, JSON.stringify({ name: 'post_message', description: 'Post a message to a thread.', class: 'write',
+    inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['question'] }, text: { type: 'string', maxLength: 200 } }, required: ['kind', 'text'] }, handler: { kind: 't3_post', thread_id: 'thread-fixed' } }));
+  world.must('tool', 'add', '--file', spec);
+  world.must('tool', 'grant', 'post_message', worker);
+  const { tools } = await openSession(world.origin + workPath(world), token).then(call => call('list_tools', {}));
+  return { reply: rpc(world, workPath(world), token, 'tools/call', { name: 'call_tool_write',
+    arguments: { tool: 'post_message', arguments: { kind: 'question', text: 'Which colour?' }, schema_hash: tools.find(tool => tool.name === 'post_message').schema_hash, idempotency_key: 'ask-once' } }) };
+}
+
 describe('a call that takes long for another reason while its sign-in ends', () => {
   after(cleanUp);
 
-  // A tool that the owner gave the lender runs a program on this computer. The stand-in here blocks on a named pipe until the
-  // test writes to it.
   async function refusedWhileAProgramRuns(env) {
-    const bin = scratchDir('app-held-bin-'), started = path.join(bin, 'started'), release = path.join(bin, 'release');
-    assert.equal(spawnSync('mkfifo', [release]).status, 0);
-    fs.writeFileSync(path.join(bin, 't3-post'), `#!/bin/sh\ncat >/dev/null\n: > '${started}'\nread -r _ < '${release}'\n`, { mode: 0o755 });
-    const { world, app } = await inWorld({ env: { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, ...env } });
+    const program = blockedProgram();
+    const { world, app } = await inWorld({ env: { ...program.env, ...env } });
     const who = await approved(app);
-    const spec = path.join(world.home, 'posts-a-message.json');
-    fs.writeFileSync(spec, JSON.stringify({ name: 'post_message', description: 'Post a message to a thread.', class: 'write',
-      inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['question'] }, text: { type: 'string', maxLength: 200 } }, required: ['kind', 'text'] }, handler: { kind: 't3_post', thread_id: 'thread-fixed' } }));
-    world.must('tool', 'add', '--file', spec);
-    world.must('tool', 'grant', 'post_message', who.one.worker);
     const token = await pass(world, who.approval, who.one);
-    const call = await session(world, who.approval, token);
-    const { tools } = await call('list_tools', {});
-    const posting = rpc(world, workPath(world), token, 'tools/call', { name: 'call_tool_write',
-      arguments: { tool: 'post_message', arguments: { kind: 'question', text: 'Which colour?' }, schema_hash: tools.find(tool => tool.name === 'post_message').schema_hash, idempotency_key: 'ask-once' } });
-    await until(() => fs.existsSync(started), every(20), { timeoutMs: 10_000, label: 'the program to start' });
+    const posting = await postMessage(world, who.one.worker, token);
+    await program.running();
     await refuseEveryone(app);
-    fs.writeFileSync(release, 'go\n');
-    return posting;
+    program.release();
+    return posting.reply;
   }
   test('it is not answered when the lender is refused while the program runs', async () => {
     const reply = await refusedWhileAProgramRuns();
@@ -180,5 +189,91 @@ describe('a call that takes long for another reason while its sign-in ends', () 
     assert.equal(reply.status, 200);
     assert.match(reply.text, /connection inactive/);
     assert.doesNotMatch(reply.text, /queued|sent/);
+  });
+});
+
+// `dalan connect revoke` for a worker that signed in the ordinary way. Its call gets connection_not_live, not 401.
+describe('an ordinary worker whose sign-in is revoked during a call', () => {
+  after(cleanUp);
+  const refusal = reply => {
+    assert.equal(reply.status, 200, reply.text.slice(0, 300));
+    for (const secret of [BRIEF, NOTE]) assert.ok(!reply.text.includes(secret), reply.text.slice(0, 600));
+    const { result } = JSON.parse(reply.text);
+    assert.equal(result?.isError, true, reply.text.slice(0, 300));
+    const { error, message } = JSON.parse(result.content[0].text);
+    assert.equal(error, 'connection_not_live');
+    return message;
+  };
+  async function waitingWorker(setting, env = {}) {
+    const world = await appWorld(hooks, { env });
+    const file = world.workersFile(), config = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(config.workers.local, setting);
+    fs.writeFileSync(file, JSON.stringify(config));
+    await world.start({ line: false });
+    return { world, token: await pairHostedWorker(world, 'local') };
+  }
+
+  test('a request held open is refused, and nothing is done for it', async () => {
+    const { world, token } = await waitingWorker({});
+    const message = await noteFor(world, { one: { worker: 'local' } }, token);
+    const held = await holdCalls(world, token, 'job-after-the-end', message);
+    world.must('connect', 'revoke', 'local');
+    submitJob(world, 'local', BRIEF, 'job-after-the-end');
+    for (const [name, request] of Object.entries(held)) {
+      const text = refusal(await request.finish());
+      if (name !== 'claim') assert.match(text, /was not carried out/, name);
+    }
+    assert.equal(job(world, 'job-after-the-end').status, 'queued', 'nobody took the job');
+    const again = await pairHostedWorker(world, 'local');
+    assert.ok((await rpc(world, workPath(world), again, 'tools/call', { name: 'list_pending', arguments: {} })).text.includes(NOTE), 'the note is still unread');
+  });
+
+  test('a request held open while the sign-in stands is answered', async () => {
+    const { world, token } = await waitingWorker({});
+    const held = await heldRequest(world, workPath(world), { token, body: toolBody('get', { request_id: 'job-while-let-in' }) });
+    submitJob(world, 'local', BRIEF, 'job-while-let-in');
+    const reply = await held.finish();
+    assert.equal(reply.status, 200);
+    assert.ok(reply.text.includes(BRIEF), reply.text.slice(0, 600));
+  });
+
+  test('a stored finish stays stored: the worker reads that, and the job is not offered again', async () => {
+    const { world, token } = await waitingWorker({ finish_handoff: { wait_ms: 20_000 } });
+    const first = submitJob(world, 'local');
+    const { claim_id } = await openSession(world.origin + workPath(world), token).then(call => call('claim', { request_id: first, claimant: 'me' }));
+    const finish = { request_id: first, claim_id, outcome: 'completed', summary: 'Green.', result: 'Green.' };
+    const finishing = rpc(world, workPath(world), token, 'tools/call', { name: 'finish', arguments: finish });
+    await until(() => job(world, first).status === 'finished', every(20), { timeoutMs: 10_000, label: 'the finish to be stored' });
+    world.must('connect', 'revoke', 'local');
+    const next = submitJob(world, 'local', BRIEF);
+    assert.match(refusal(await finishing), /was carried out: do not send it again, and do not do its work again/);
+    assert.equal(job(world, next).status, 'queued', 'the next job was not taken for the ended sign-in');
+    // What the worker does next: it signs in again, looks, and finds the job finished.
+    const call = await openSession(world.origin + workPath(world), await pairHostedWorker(world, 'local'));
+    const seen = await call('get', { request_id: first });
+    assert.equal(seen.status, 'finished');
+    assert.equal(seen.report_exists, true);
+    const offered = (await call('list_pending', {})).assignments.map(item => item.request_id);
+    assert.deepEqual(offered, [next]);
+  });
+
+  test('a list that waits for work shows none', async () => {
+    const { world, token } = await waitingWorker({ pending_wait: { max_wait_ms: 20_000 } }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    const seen = world.log().length;
+    const listing = rpc(world, workPath(world), token, 'tools/call', { name: 'list_pending', arguments: { wait_ms: 20_000, free_slots: 1 } });
+    await until(() => world.log().slice(seen).includes('"tool":"list_pending"'), every(20), { timeoutMs: 10_000, label: 'the list to reach Dalan' });
+    world.must('connect', 'revoke', 'local');
+    submitJob(world, 'local', BRIEF);
+    refusal(await listing);
+  });
+
+  test('a program that ran to its end is said to have run', async () => {
+    const program = blockedProgram();
+    const { world, token } = await waitingWorker({}, program.env);
+    const posting = await postMessage(world, 'local', token);
+    await program.running();
+    world.must('connect', 'revoke', 'local');
+    program.release();
+    assert.match(refusal(await posting.reply), /was carried out: do not send it again/);
   });
 });

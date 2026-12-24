@@ -22,6 +22,8 @@ Refused for any caller but the live holding connection:
 
 Still allowed to any authenticated worker connection: `get`, `list_pending`, `ack_message`, and `claim` of other work. An eligible reader of an unclaimed, ready job and its current holder receive assignment details; a replaced holder and other workers without a qualifying grant receive status only. `get` moves the claim's note-seen cursor (`last_seen_note_seq`) only for the live holding connection, in one transaction.
 
+A sign-in can also end after this check, or during a call that acts on no claim. The server therefore looks at the sign-in again before a reply leaves. If it has ended, a worker's tool call gets `connection_not_live` instead of its reply, with no text of a job. This refusal is the one case where the call can already have been carried out, and its `message` says so: a stored `finish` stays stored, and the worker must not do that job again. After a new sign-in, `get` shows the status of the job. A call that names no claim and arrives complete only after the end is refused before anything is done.
+
 Limits, stated exactly:
 
 - The auth store and the bridge database are separate databases and cannot commit together. The linearization point is the liveness read inside the writing transaction: a revocation committed before that read refuses the call, and one committed after it does not.

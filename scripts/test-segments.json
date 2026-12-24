@@ -1013,5 +1013,6 @@
   "node --test src/redaction-code.test.mjs",
   "node --test src/patch-mode.test.mjs",
   "node scripts/forecast-history-test.mjs",
-  "node scripts/owner-states-give-way-test.mjs"
+  "node scripts/owner-states-give-way-test.mjs",
+  "node --test src/ended-sign-in.test.mjs"
 ]
