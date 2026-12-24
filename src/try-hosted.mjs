@@ -402,7 +402,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     const consent = async candidate => {
       if (!await agreed(candidate)) return false;
       outOfTime = attempt.number === 2 && attempt.endsAt - clock.now() < SECOND_TRY_MIN_MS;
-      if (!outOfTime) checks.note(`try ${attempt.number}: route approved, asking gozar to open it`);
+      if (!outOfTime) checks.note(`try ${attempt.number}: route approved`);
       return !outOfTime;
     };
     const setup = candidate => runRouteSetup({ gozar, candidate, home: routeHome, env, say, ask: askRoute,
@@ -430,7 +430,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     catch (error) {
       if (error && typeof error === 'object' && !signal?.aborted) {
         if (error.code === 'verification_failed') refused = attempt.number === 2;
-        checks.note(`try ${attempt.number}: gozar did not open the route: ${describeRouteError(error)}`);
+        checks.note(`try ${attempt.number}: the route did not open: ${describeRouteError(error)}`);
         if (error.tryKind !== 'consent') {
           const known = explainRouteError(error);
           if (known.code && !(error instanceof RouteError && error.tryKind)) error.message = `${known.line}${known.fix ? `\nNext: ${known.fix}` : ''}`;

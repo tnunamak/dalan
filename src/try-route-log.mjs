@@ -28,8 +28,8 @@ export function describeRouteError(error) {
   return parts.join(' ');
 }
 
-const get = (url, options = {}) => new Promise((resolve, reject) => {
-  const request = https.get(url, { ...options, agent: false, signal: AbortSignal.timeout(5000) }, response => {
+const get = (url, { signal, ...options } = {}) => new Promise((resolve, reject) => {
+  const request = https.get(url, { ...options, agent: false, signal: withLimit(signal) }, response => {
     let body = '';
     response.setEncoding('utf8').on('data', chunk => { if (body.length < 32_768) body += chunk; })
       .on('end', () => resolve({ status: response.statusCode, body })).on('error', reject);
@@ -37,19 +37,22 @@ const get = (url, options = {}) => new Promise((resolve, reject) => {
   request.on('error', reject);
 });
 
+// Every request ends after 5 s, and at once when the watch ends.
+const withLimit = signal => AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])]);
+
 // Gozar proves an address as an outsider would reach it: it asks the public resolver at 1.1.1.1 over HTTPS and connects
 // to the answer, not to what this computer's own resolver says. This asks the same way and says where it stopped.
-export async function asGozarSees(origin, getImpl = get) {
+export async function asGozarSees(origin, getImpl = get, signal = undefined) {
   const url = new URL('/.well-known/oauth-authorization-server', origin);
   let said = 'public DNS at 1.1.1.1';
   try {
-    const answer = await getImpl(`https://1.1.1.1/dns-query?name=${encodeURIComponent(url.hostname)}&type=A`, { headers: { accept: 'application/dns-json' } });
+    const answer = await getImpl(`https://1.1.1.1/dns-query?name=${encodeURIComponent(url.hostname)}&type=A`, { signal, headers: { accept: 'application/dns-json' } });
     const document = JSON.parse(answer.body);
     const addresses = (document.Answer ?? []).filter(item => item.type === 1 && isIP(item.data) === 4).map(item => item.data);
     said += ` HTTP ${answer.status}, status ${document.Status}, ${addresses.length} addresses`;
     if (!addresses.length) return said;
     said += '; HTTPS to that address';
-    const response = await getImpl(url, { lookup: (_name, options, done) => options.all ? done(null, [{ address: addresses[0], family: 4 }]) : done(null, addresses[0], 4) });
+    const response = await getImpl(url, { signal, lookup: (_name, options, done) => options.all ? done(null, [{ address: addresses[0], family: 4 }]) : done(null, addresses[0], 4) });
     return `${said}: HTTP ${response.status}`;
   } catch (error) { return `${said}: failed (${reason(error)})`; }
 }
@@ -62,6 +65,7 @@ export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup,
     try { write(`route check +${((now() - started) / 1000).toFixed(1)}s ${new Date().toISOString()}: ${line}\n`); } catch { /* the trial goes on */ }
   };
   let timer = null, confirmed = false, last = null, probing = false;
+  const ended = new AbortController();
   const timed = async run => {
     const from = now();
     try { return `${await run()} in ${Math.round(now() - from)} ms`; } catch (error) { return `failed (${reason(error)}) after ${Math.round(now() - from)} ms`; }
@@ -71,11 +75,11 @@ export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup,
     const [dns, http, outside] = await Promise.all([
       timed(async () => `${(await lookup(name, { all: true })).length} addresses`),
       timed(async () => {
-        const response = await fetchImpl(`${origin}/.well-known/oauth-authorization-server`, { headers: { connection: 'close' }, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+        const response = await fetchImpl(`${origin}/.well-known/oauth-authorization-server`, { headers: { connection: 'close' }, redirect: 'manual', signal: withLimit(ended.signal) });
         void response.body?.cancel().catch(() => {});
         return `HTTP ${response.status}`;
       }),
-      publicCheck ? timed(() => publicCheck(origin)) : null,
+      publicCheck ? timed(() => publicCheck(origin, undefined, ended.signal)) : null,
     ]);
     if (timer !== null) note(`seen from this computer: DNS ${dns}; HTTPS ${http}${outside ? `; ${outside}` : ''}`);
   };
@@ -99,6 +103,6 @@ export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup,
       }, intervalMs);
       timer.unref();
     },
-    stop() { clearInterval(timer); timer = null; },
+    stop() { clearInterval(timer); timer = null; ended.abort(); },
   };
 }

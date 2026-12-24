@@ -23,6 +23,7 @@ import { COMMAND_SAID } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
+import { cliCommand } from './cli-name.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
@@ -98,9 +99,8 @@ function projectPath(home, from) {
   return file => inside(real(file), project);
 }
 
-// Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was. If
-// it is gone already, your shell still names it.
-const STARTED_IN = (() => { try { return process.cwd(); } catch { return path.isAbsolute(process.env.PWD ?? '') ? process.env.PWD : null; } })();
+// Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was.
+const STARTED_IN = (() => { try { return process.cwd(); } catch { return null; } })();
 
 // The program of the command by its full path. Only a path finds a file in the folder you are in; no entry of PATH does.
 export function findProgram(name, PATH) {
@@ -166,6 +166,8 @@ export function middleCut(text, limit = RESULT_BYTES) {
 }
 
 export async function runWorker(options, deps = {}) {
+  // Without it Dalan cannot tell which programs are your project's, and keep them from the command.
+  if (STARTED_IN === null) throw new Error('The folder you are in was deleted. Go to another folder and run the command again.');
   const { name, command, quiet, showOutput, max, maxMs } = options;
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
@@ -183,7 +185,7 @@ export async function runWorker(options, deps = {}) {
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : os.homedir();
   const configDir = defaultPath(home, '.config/dot-bridge'), root = defaultPath(home, '.local/share/dot-bridge');
   const workersFile = readEnv('DALAN_WORKERS_FILE', env) || path.join(configDir, 'workers.json');
-  const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}dalan`;
+  const dalan = `${env.DALAN_HOME ? `DALAN_HOME=${shellWord(home)} ` : ''}${deps.cli ?? 'dalan'}`;
   // Without repository tools Dalan takes no change back from this worker. Read each time: they can be turned on meanwhile.
   const toolsOff = () => {
     let service = {};
@@ -615,8 +617,10 @@ export async function runWorker(options, deps = {}) {
       }
       else {
         report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
-        // A command that succeeds can still warn there. It is for the person here, not part of the answer.
-        if (errors && !quiet && !showOutput) say(`  It also wrote to stderr, last line: ${lastLine([errors])}`);
+        // A command that succeeds can still warn there. It is for the person here, not part of the answer. Many agents
+        // also write their name or progress there, which says nothing.
+        const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line)).join('\n')]);
+        if (warning && !quiet && !showOutput) say(`  It also warned: ${warning}`);
       }
       if (files.length) say(`  ${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`);
       say(`  Full text: ${dalan} get ${job.request_id}`);
@@ -730,7 +734,7 @@ export async function main(argv) {
   for (const signal of signals) process.on(signal, onSignal);
   // A closed terminal must not end the runner before it has stopped the command.
   for (const stream of [process.stdout, process.stderr]) stream.on('error', () => stop.abort());
-  try { process.exitCode = await runWorker(parseRunArgs(argv), { stop: stop.signal, force: force.signal }); }
+  try { process.exitCode = await runWorker(parseRunArgs(argv), { stop: stop.signal, force: force.signal, cli: cliCommand(process.argv[1]) }); }
   catch (error) { process.stderr.write(`dalan: ${error.message}\n`); process.exitCode = /\nusage: /.test(error.message) ? 2 : 1; }
   finally { for (const signal of signals) process.off(signal, onSignal); }
 }

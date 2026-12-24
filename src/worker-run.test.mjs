@@ -170,9 +170,11 @@ test('a change job that a worker without repository tools cannot take passes to 
 });
 
 test('on a legacy profile the runner does not ask for a setting of the worker', async t => {
-  const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot' });
+  const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot', env: { npm_command: 'exec' } });
   await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' }, 'dot');
   await run.says(/done: answer sent/);
+  // Someone who started it with npx has no command `dalan`.
+  await run.says(/Full text: DALAN_HOME=\S+ npx @tnunamak\/dalan get req_/);
   assert.doesNotMatch(run.out(), /Repository tools are off/);
 });
 
@@ -571,16 +573,24 @@ test('the runner goes on when the folder you started it in is deleted, and finds
     fs.writeFileSync('agent', '#!/bin/sh', { mode: 0o755 });
     const found = [findProgram('agent', undefined), findProgram('agent', ''), findProgram('agent', '.:../web'), findProgram('./agent', undefined) !== undefined];
     fs.rmSync(gone, { recursive: true });
-    const env = { HOME: os.homedir(), PATH: top + '/node_modules/.bin:/usr/bin', VIRTUAL_ENV: top + '/.venv' };
-    // Loaded again when the folder is gone already: the shell's PWD still says which project it was.
-    process.env.PWD = gone;
-    const late = await import(${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'worker-run.mjs')).href)} + '?late');
-    const seen = [commandEnv, late.commandEnv].map(given => { const { PATH, VIRTUAL_ENV } = given(env, []); return [PATH, VIRTUAL_ENV ?? null]; });
+    const { PATH, VIRTUAL_ENV } = commandEnv({ HOME: os.homedir(), PATH: top + '/node_modules/.bin:/usr/bin', VIRTUAL_ENV: top + '/.venv' }, []);
     fs.rmSync(top, { recursive: true });
-    console.log(JSON.stringify([...seen, ...found.map(x => x ?? null)]));`;
+    console.log(JSON.stringify([PATH, VIRTUAL_ENV ?? null, ...found.map(x => x ?? null)]));`;
   const done = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
   assert.equal(done.status, 0, done.stderr);
-  assert.deepEqual(JSON.parse(done.stdout), [['/usr/bin', null], ['/usr/bin', null], null, null, null, true]);
+  assert.deepEqual(JSON.parse(done.stdout), ['/usr/bin', null, null, null, null, true]);
+});
+
+test('started in a folder that was deleted, the runner says so and starts nothing', () => {
+  const gone = scratchDir('wr-gone-'), home = scratchDir('wr-home-');
+  // The process in between loses its folder, and the runner starts in what is left of it.
+  const script = `import fs from 'node:fs'; import { spawnSync } from 'node:child_process';
+    process.chdir(process.argv[1]); fs.rmdirSync(process.argv[1]);
+    const { status, stderr } = spawnSync(process.execPath, [process.argv[2], 'worker', 'run', 'w1', '--', 'true'], { encoding: 'utf8' });
+    console.log(JSON.stringify({ status, stderr }));`;
+  const { status, stderr } = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script, gone, bin], { encoding: 'utf8', env: { ...process.env, HOME: home, DALAN_HOME: home } }));
+  assert.match(stderr, /The folder you are in was deleted\. Go to another folder and run the command again\./);
+  assert.notEqual(status, 0);
 });
 
 // The sign-in window that `dalan try` holds open, and one that somebody else opened.
@@ -895,8 +905,8 @@ test('a terminal shows the title, that the job runs, what came out and which fil
   // A command that fails still shows its last lines.
   await w.send(t, 'crash');
   await saying(/blocked: the command of worker "w1" stopped with an error \(status 3\)[^\n]*\n(?: {2}[^\n]*\n)*? {2}It broke half way\.\n/);
-  const warned = await w.send(t, 'script', { brief: 'mode:script\nBEGIN\necho first >&2; echo DEPRECATED-FLAG >&2; echo The answer is 5.\nEND', inputs: [], execution_scope: 'read-only' });
-  await saying(/done: answer sent[^\n]*\n {2}It also wrote to stderr, last line: DEPRECATED-FLAG\n {2}Full text: /);
+  const warned = await w.send(t, 'script', { brief: 'mode:script\nBEGIN\necho first >&2; echo DEPRECATED-FLAG >&2; echo "> build · some-model" >&2; echo The answer is 5.\nEND', inputs: [], execution_scope: 'read-only' });
+  await saying(/done: answer sent[^\n]*\n {2}It also warned: DEPRECATED-FLAG\n {2}Full text: /);
   assert.doesNotMatch(JSON.stringify((await w.job(warned)).report), /DEPRECATED-FLAG/);
   stop.abort();
   assert.equal(await ended, 0, shown());
