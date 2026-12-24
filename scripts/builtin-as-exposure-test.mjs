@@ -11,6 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
 import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
+import { defaultPath } from '../src/paths.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'as-exposure-'));
@@ -237,6 +238,11 @@ try {
       for (const [url, res] of held) if (url.startsWith('/secret/')) res.end('done');
       assert.deepEqual(new Set(await Promise.all([wait, stream, ...known])), new Set(['done']), 'no wait and no stream was cut');
     } finally { tunnel.destroy(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  });
+  await check('a flood of wrong addresses writes at most a hundred lines a minute', async () => {
+    const lines = () => fs.readFileSync(path.join(defaultPath(root, '.local/state/dot-bridge'), 'requests.jsonl'), 'utf8').split('\n').filter(line => /"kind":"mcp_inbound"/.test(line) && /"status":404/.test(line)).length;
+    for (let i = 0; i < 260; i++) assert.equal((await fetch(`${pub}/guess-${'x'.repeat(i % 50)}`, { headers: { 'user-agent': `client-${i}` } })).status, 404);
+    assert.ok(lines() > 0 && lines() <= 200, `${lines()} lines`); // two minutes can meet in this test
   });
   await check('P2-5 slow headers closed by deadline', async () => {
     await slow('header', 13000);
