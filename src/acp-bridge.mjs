@@ -1,4 +1,5 @@
 import { buildTestSummary } from './build-test-summary.mjs';
+import { decideLine } from './inbox.mjs';
 import { requesterVerification, verificationLines } from './forge-verification.mjs';
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { checkEvidenceLines } from './get-summary.mjs';
@@ -770,7 +771,7 @@ function diffstat(patch) {
   return [...files].map(([f, n]) => `  ${f} +${n.add} -${n.del}`);
 }
 // One line that asks the requester for the one word that records what the result was worth.
-export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|useful_no_change|useful_negative|not_useful`;
+export const decideHint = rid => `decide: ${decideLine(rid)}`;
 // A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
 // Publication is best effort: keep all build evidence and the patch on every failure.

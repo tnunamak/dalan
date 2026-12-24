@@ -244,7 +244,7 @@ const stateFiles = async () => (await readdir(stateDir)).filter(f => f.endsWith(
 const stateFile = id => join(stateDir, `${id}.json`);
 const frames = (a, id, type) => a.notifications.filter(n => n.sessionId === id && n.update.sessionUpdate === type);
 // The closing 'decide:' line (asserted in acp-e2e) is stripped so these checks compare the worker's result.
-const messages = (a, id) => frames(a, id, 'agent_message_chunk').filter(n => !/^(?:Work |requester_interrupted:)/.test(n.update.content.text)).map(n => n.update.content.text.replace(/\n\ndecide: (?:dalan|dot-worker) decide \S+ accepted\|applied\|useful_no_change\|useful_negative\|not_useful/, ''));
+const messages = (a, id) => frames(a, id, 'agent_message_chunk').filter(n => !/^(?:Work |requester_interrupted:)/.test(n.update.content.text)).map(n => n.update.content.text.replace(/\n\ndecide: (?:dalan|dot-worker) decide \S+ WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful/, ''));
 const thoughts = (a, id) => frames(a, id, 'agent_thought_chunk').map(n => n.update.content.text).join('');
 async function adapter(cap) {
   const a = startAdapter({ ...env, DOT_ACP_SOCKET: socket, DOT_ACP_SECRET_FILE: secretFile,

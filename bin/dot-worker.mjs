@@ -38,7 +38,7 @@ import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
 import { formatUnread, isRepository, repositoryOf, takeDailyTurn, turnTaken, unreadLine } from '../src/unread-in-repository.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, decideWordList, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -1460,7 +1460,7 @@ async function main() {
         console.error(`worker activity: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${a.last_tool_at.slice(11,19)}Z (${age<90?age+'s':age<5400?Math.round(age/60)+'m':Math.round(age/3600)+'h'} ago)`:''}${a.first_workspace_tool_at?'':', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error}`:''}`); }
       // On a terminal, a person reads the output: show the short human view. Piped output stays the JSON document.
       if(!json&&!id.startsWith('msg_')&&process.stdout.isTTY) { result=formatGetSummary(result,{id,cli}); plainOutput=true; }
-      else if(!json&&!id.startsWith('msg_')) endNote=formatGetEndNote(result,{id,cli,decideWords});
+      else if(!json&&!id.startsWith('msg_')) endNote=formatGetEndNote(result,{id,cli});
       break; }
     case 'acknowledge-result': {
       const id=refuseUnknownOptions('acknowledge-result',{flags:['--json'],values:['--event','--receipt'],requestId:true}),
@@ -1785,8 +1785,8 @@ async function main() {
     case 'accept': case 'reject': { refuseParsedUnknown(command); const [id]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.positionals.length!==1||!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(parsedArgs.has('--note')&&!option('--note')) throw new Error('--note requires text');
       if(parsedArgs.has('--actor-kind')&&!option('--actor-kind')) throw new Error('--actor-kind requires a value'); if(parsedArgs.has('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest'); result=await request(`/${command}`,'POST',{id,...(parsedArgs.has('--note')?{note:option('--note')}:{}),...(parsedArgs.has('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(parsedArgs.has('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token}); break; }
     case 'decide': {
-      refuseParsedUnknown(command); const [id,decision]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.tokens[1]!==decision||parsedArgs.positionals.length!==2||!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWords}`);
-      if(!decideWords.split('|').includes(decision)) throw new Error(`unknown decision '${decision}': use ${decideWords}`);
+      refuseParsedUnknown(command); const [id,decision]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.tokens[1]!==decision||parsedArgs.positionals.length!==2||!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWordList}`);
+      if(!decideWords.split('|').includes(decision)) throw new Error(`unknown decision '${decision}': use ${decideWordList}`);
       if(parsedArgs.has('--note')&&!option('--note')) throw new Error('--note requires text');
       if(parsedArgs.has('--actor-kind')&&!option('--actor-kind')) throw new Error('--actor-kind requires a value');
       if(parsedArgs.has('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest');

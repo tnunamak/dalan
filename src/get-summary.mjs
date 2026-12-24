@@ -4,7 +4,7 @@ import { verificationLines, verificationSummary } from './forge-verification.mjs
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 import { quoted, REPORT_NOTICE_LINE, workerLines } from './owner-report-return.mjs';
 import { shellId } from './answer-owner-receipt.mjs';
-import { decideWords as DECISIONS } from './inbox.mjs';
+import { decideLine } from './inbox.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -160,15 +160,15 @@ function completedUnappliedPatch(job) {
 // no decision is suggested, and the line run as it is records nothing.
 export function decisionCommand(job, { id, cli }) {
   if (job?.status !== 'finished' || !hasSuccessfulReport(job) || job.decision || job.superseded_by || job.revised_by) return null;
-  return `${cli} decide ${shellId(id)} WORD  # WORD: ${DECISIONS.split('|').slice(0, -1).join(', ')} or ${DECISIONS.split('|').at(-1)}`;
+  return decideLine(shellId(id), cli);
 }
 
 // Piped human output retains the full JSON record and adds only this stderr guidance.
-export function formatGetEndNote(job, { id, cli, decideWords }) {
+export function formatGetEndNote(job, { id, cli }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
   if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
-  const decide = job?.decision ? null : `decide: ${cli} decide ${id} ${decideWords}`;
+  const decide = job?.decision ? null : `decide: ${decideLine(shellId(id), cli)}`;
   if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
   return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : null;
 }

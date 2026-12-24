@@ -62,7 +62,7 @@ assert.throws(() => store.decide('req_queued_aaaa', 'accepted'), /only a finishe
 const state = n => ({ request_id: rid(n), status: 'finished', inbox: store.ownerInbox(rid(n)) });
 db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason) VALUES(?,'consumed','2026-10-01T00:00:00.000Z','owner','live','get')").run(rid(10));
 const item10 = inboxItem(state(10));
-assert.equal(item10.group, 'undecided'); assert.deepEqual(item10.next, [`dalan decide ${rid(10)} accepted|applied|useful_no_change|useful_negative|not_useful`]);
+assert.equal(item10.group, 'undecided'); assert.deepEqual(item10.next, [`dalan decide ${rid(10)} WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful`]);
 assert.equal(inboxItem(state(11)).group, 'finished_unread', 'an unread result is still finished_unread');
 assert.equal(inboxItem(state(1)), null, 'a decided result is not listed');
 db.prepare("INSERT INTO notifications(id,request_id,kind,state,created_at) VALUES('n12',?,'t3','delivered',?)").run(rid(12), new Date(t0).toISOString());
@@ -70,7 +70,7 @@ assert.equal(inboxItem(state(12)).group, 'finished_unread', 'a delivered T3 noti
 assert.equal(inboxItem({ ...state(10), inbox: { ...state(10).inbox, decision: undefined } }), null, 'an older bridge without the field is not asked');
 const box = buildInbox([state(10), state(11), state(12), state(1)], 'all');
 assert.deepEqual(box.counts, { finished_unread: 2, question: 0, undecided: 1, cancelled_unread: 0, held_wake: 0, dot_pickup_stall: 0, running: 0 });
-assert.match(formatInbox(box), /undecided  req_10_aaaaaaaa.*dalan decide req_10_aaaaaaaa accepted\|applied/);
+assert.match(formatInbox(box), /undecided  req_10_aaaaaaaa.*dalan decide req_10_aaaaaaaa WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful/);
 assert.ok(formatInbox(box).indexOf('finished_unread') < formatInbox(box).indexOf('undecided'));
 
 // ---- stale sweep: only old, undecided results; owner decisions override; system actor; no read recorded

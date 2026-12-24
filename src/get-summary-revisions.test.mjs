@@ -116,7 +116,7 @@ test('unrevised completed report offers a decision', () => {
   const job = { status: 'finished', report: { outcome: 'completed' } };
   assert.equal(formatGetSummary(job, options),
     'Job job-original: finished\nOutcome: completed\n\nNext: dalan decide job-original WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful\nFull record: dalan get job-original --json');
-  assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
+  assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful');
 });
 test('completed report with an unapplied sealed workspace patch offers apply', () => {
   for (const outcome of ['completed', 'done']) {
@@ -125,7 +125,7 @@ test('completed report with an unapplied sealed workspace patch offers apply', (
     } }, use_states: { landed: { value: false }, used: { value: false } } };
     assert.match(formatGetSummary(job, options), /Next: dalan apply job-original/);
     assert.doesNotMatch(formatGetSummary(job, options), /Next: dalan decide/);
-    assert.equal(formatGetEndNote(job, options), 'Next: dalan apply job-original\nor decide: dalan decide job-original accepted|rejected|applied');
+    assert.equal(formatGetEndNote(job, options), 'Next: dalan apply job-original\nor decide: dalan decide job-original WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful');
     const revised = { ...job, revised_by: { request_id: 'job-correction' } };
     assert.match(formatGetSummary(revised, options), /Next: dalan get job-correction/);
     assert.equal(formatGetEndNote(revised, options), 'Next: dalan get job-correction');
@@ -142,7 +142,7 @@ test('an empty patch or unrelated artifact never offers apply', () => {
     const job = { status: 'finished', report: { outcome: 'completed', workspace_evidence: { patch_artifact } },
       artifacts: [{ id: 'other-artifact', size: 42 }] };
     assert.match(formatGetSummary(job, options), /Next: dalan decide job-original WORD /);
-    assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original accepted|rejected|applied');
+    assert.equal(formatGetEndNote(job, options), 'decide: dalan decide job-original WORD  # WORD: accepted, applied, useful_no_change, useful_negative or not_useful');
   }
 });
 for (const outcome of ['failed', 'blocked', 'refused_by_provider', undefined]) {
