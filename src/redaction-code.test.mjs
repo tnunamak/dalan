@@ -72,3 +72,9 @@ test('a name in one field and its value in the next is still hidden', () => {
   const claim = { request_id: 'review-refresh-token', claim_id: 'claim_c5f89281b4754ed7', worker: 'dot', status: 'claimed' };
   assert.deepEqual(redactOutput(claim), claim);
 });
+
+test('a very long word costs no more than its length', () => {
+  const started = performance.now();
+  for (const text of [`token: decode(${'a'.repeat(200000)})`, `const token = (${'a'.repeat(200000)}`]) maskText(text);
+  assert.ok(performance.now() - started < 2000);
+});

@@ -33,7 +33,7 @@ If a hosted client stops each run after a fixed time, set its worker key and dur
 
 An unfinished claim loses authority at the deadline and returns to the queue on the next sweep, with its progress preserved. Existing checks for unsettled delivery or unverified host effects still apply. A lent command can continue under its own limits: reclaim the assignment in a new run and use `run_follow` rather than launching it again. Leave the setting absent for workers without a fixed cap. Set it before the next acquisition; it does not guess deadlines for work already claimed.
 
-Muse's hosted run cap is 600 seconds. On December 12 at 22:38 and 23:12 UTC, the coordinator hit that cap without recording the end, leaving lanes held for roughly another nine minutes until the silence sweep. This timer does not depend on a final call from the coordinator.
+This timer does not depend on a final call from the client. Leave it unset for Muse: Meta states no time limit for a run, and jobs that took longer than 10 minutes have finished there.
 
 
 ## Job format versions

@@ -138,6 +138,7 @@
   "node scripts/request-log-test.mjs",
   "node --test scripts/secret-sinks-redaction-test.mjs",
   "node --test scripts/redaction-matrix-test.mjs",
+  "node --test src/redaction-code.test.mjs",
   "node --test scripts/redaction-json-decoded-test.mjs",
   "node --test scripts/request-log-ratio-test.mjs",
   "node scripts/install-gate-test.mjs",

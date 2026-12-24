@@ -630,7 +630,8 @@ const typeWord = 'string|number|boolean|unknown|any|never|void|object|str|bytes|
 const codeWord = new RegExp(`^(?:${typeWord}|await|async|new|typeof|function|readonly)(?:\\[\\]|\\|(?:${typeWord})|[)\\]}>|?:])*$`);
 const codeName = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*/;
 const codeMember = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\??\.([A-Za-z_$][\w$]*)[)\]}]*$/;
-const mixedRun = /(?=[\w+/=-]*\d)(?=[\w+/=-]*[A-Za-z])[\w+/=-]{6,}/; // letters and digits: may be a value
+// Letters and digits in one run: may be a value. Each run is read once, so a long one costs no more than its length.
+const mixedRun = text => (text.match(/[\w+/=-]{6,}/g) ?? []).some(run => /\d/.test(run) && /[A-Za-z]/.test(run));
 const expressionStart = /^(?:[({[!]|\/[(\[\\^])/;
 const plainName = /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)*[)\]}]*$/;
 const declaration = /(?:^|[^\w$.])(?:const|let|var)\s+$/;
@@ -643,10 +644,10 @@ function namesCredential(value, separator, before) {
   if (/^["'`]/.test(value) || (!declared && /^["']?=$/.test(separator))) return false;
   if (codeWord.test(value)) return true;
   const callee = codeName.exec(value)?.[0];
-  if (callee && value[callee.length] === '(') return !mixedRun.test(value.slice(callee.length));
+  if (callee && value[callee.length] === '(') return !mixedRun(value.slice(callee.length));
   const member = codeMember.exec(value);
   if (member && isCredentialField(member[1])) return true;
-  return declared && ((expressionStart.test(value) && !(mixedRun.test(value) && !value.startsWith('/'))) || plainName.test(value));
+  return declared && ((expressionStart.test(value) && !(mixedRun(value) && !value.startsWith('/'))) || plainName.test(value));
 }
 export function maskCredentialFields(text) {
   return String(text)
@@ -900,7 +901,7 @@ function splitSiblings(raws, cleaned) {
   // "session" is no name for the sentence after it; a value is one word, starts with letters and digits mixed, or is up to
   // eight words without punctuation (a passphrase). An identifier such as a request_id neither names a value nor is one.
   const words = text => text.trim().split(/\s+/);
-  const prose = (label, next) => words(label).length > 1 && words(next).length > 1 && !mixedRun.test(words(next)[0]) &&
+  const prose = (label, next) => words(label).length > 1 && words(next).length > 1 && !mixedRun(words(next)[0]) &&
     (/[.,:;?!\n]/.test(next.trim()) || words(next).length > 8);
   const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
   const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);
