@@ -1008,5 +1008,6 @@
   "node --test scripts/dalan-try-hosted-retry-terms-test.mjs",
   "node --test scripts/update-backups-in-place.test.mjs",
   "node --test src/trial-agent.test.mjs",
+  "node --test src/open-results.test.mjs",
   "node --test scripts/dalan-try-agent-name-test.mjs"
 ]
