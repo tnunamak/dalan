@@ -26,7 +26,7 @@ import { startAdapter } from './acp-client.mjs';
     row('consumed-only',{delivered_t3:false,consumed:true}),
     row('notice-and-consumed',{delivered_t3:true,consumed:true}),
     row('legacy-without-observations'),
-    row('corrected-unread',{delivered_t3:true,consumed:false,superseded_by:'correction',held_wake:{kind:'notice',reason:'fixture held',since:at}}),
+    row('corrected-unread',{delivered_t3:false,consumed:false,superseded_by:'correction',held_wake:{kind:'notice',reason:'fixture held',since:at}}),
     row('already-decided',{delivered_t3:true,consumed:false,decision:'expired'}),
     row('consumed-and-decided',{delivered_t3:false,consumed:true,decision:'accepted'}),
     row('older-never-notified-decision',{delivered_t3:false,consumed:false,decision:'expired'},old),
