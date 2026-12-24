@@ -150,6 +150,22 @@ test('whatever is not surely a finished backup is copied as before, and comes ba
   for (const name of OLD) assert.equal(sha(path.join(f.data, name)), f.digests[name]);
 });
 
+test('a backup that is damaged after the space was checked goes into the copy only when there is space for it', async t => {
+  for (const damaged of [true, false]) {
+    const f = fixture(t), { controlService } = f.seams, file = path.join(f.data, OLD[0]); let stopped = false;
+    f.seams.freeBytes = () => stopped ? 1e6 : 1e12;
+    f.seams.controlService = async (receipt, action) => {
+      if (action === 'stop' && !stopped) { stopped = true; if (damaged) { fs.truncateSync(file, fs.statSync(file).size - 1); f.digests[OLD[0]] = sha(file); } }
+      // The refused update starts the old service again, so the seam must not count that as the new one.
+      if (!(damaged && action === 'restart')) return controlService(receipt, action);
+    };
+    if (!damaged) { assert.equal((await f.update()).outcome, 'updated', 'nothing changed, so nothing more is asked for'); continue; }
+    await assert.rejects(f.update(), /Free some space/);
+    isBack(f, 'refused for space');
+    for (const name of OLD) assert.equal(sha(path.join(f.data, name)), f.digests[name]);
+  }
+});
+
 test('a backup that appears or is cleaned up while the update makes its copy', async t => {
   for (const format of [true, false]) {
     const f = fixture(t, { format }), copy = fs.copyFileSync; let made;

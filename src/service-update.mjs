@@ -216,9 +216,8 @@ function snapshotInventory(root, roots, paths, {rootNames=SNAPSHOT_ROOTS,exclude
   }
   return entries;
 }
-// `backups` (finishedBackups) stay beside the database; without them, or when they cannot be told now, the copy is full.
+// `backups` (finishedBackups, looked up after the service stopped) stay beside the database; without them the copy is full.
 function snapshot(home, txn, backups = null) {
-  if (backups) backups = finishedBackups(home, backups); // the service has stopped: only a file that is new or changed since the last look is read again
   const stays = file => !!backups && path.dirname(file) === path.join(home, backups.dir) && backups.files.has(path.basename(file));
   const target = path.join(txn, 'snapshot.pending'); fs.rmSync(target, { recursive: true, force: true }); privateDir(target);
   const roots = {};
@@ -1451,6 +1450,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
       try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       const snapshotStarted = now();
       if(verifyUpgradeCustody()!==recoverySchema)fail('Store schema changed during update; nothing was switched');
+      if (backups) { // only a file that is new or changed since the last look is read again
+        const planned = bytesOf(backups);
+        backups = finishedBackups(home, backups);
+        // One that cannot be told as finished any more goes into the copy, so it needs space that nobody asked for yet.
+        if (bytesOf(backups) < planned) requireUpdateDiskSpace(home, seams.freeBytes, backups);
+      }
       snapshot(home, txDir, backups);
       if (formatChange) requireExactSavedCopy(home, tx);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
