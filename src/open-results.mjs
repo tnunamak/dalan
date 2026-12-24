@@ -8,7 +8,7 @@ const FRESH_MS=3*HOUR;
 const NAMED=3;
 const iso=ms=>new Date(ms).toISOString();
 // A corrected result is closed: what counts is the correction. A cancelled correction never carried the work.
-const CLOSED=id=>`EXISTS(SELECT 1 FROM job_revisions v JOIN assignments n ON n.request_id=v.request_id WHERE v.prior_id=${id} AND n.status<>'cancelled')`;
+export const correctedSql=id=>`EXISTS(SELECT 1 FROM job_revisions v JOIN assignments n ON n.request_id=v.request_id WHERE v.prior_id=${id} AND n.status<>'cancelled')`;
 // A sender that comes back after a longer time than this is not told of older jobs.
 const TOLD_DAYS=30;
 // One sender's finished jobs since ? that have no decision, or whose last one is a filing by the sweep after ?. It starts from
@@ -17,7 +17,7 @@ const MINE=`SELECT a.request_id,r.created_at,d.id decision_id FROM assignments a
   LEFT JOIN decisions d ON d.id=(SELECT max(e.id) FROM decisions e WHERE e.request_id=a.request_id)
   CROSS JOIN reports r ON r.request_id=a.request_id
   WHERE a.status='finished' AND a.cancelled_at IS NULL AND a.consumer=? AND a.created_at>=?
-    AND (d.id IS NULL AND r.created_at<? OR d.id>? AND d.decision='stale' AND d.via='sweep') AND NOT ${CLOSED('a.request_id')}
+    AND (d.id IS NULL AND r.created_at<? OR d.id>? AND d.decision='stale' AND d.via='sweep') AND NOT ${correctedSql('a.request_id')}
   ORDER BY r.created_at,a.request_id`;
 
 const toldKey=consumer=>`stale_told:${consumer}`;
@@ -37,7 +37,7 @@ export function openResultsNote(store,consumer,staleDays) {
   const ids=stale.slice(0,NAMED).map(row=>row.request_id), more=stale.length-ids.length;
   const note=[
     ...(waiting.length?[`${plural(waiting.length,'earlier result')} of yours still ${waiting.length===1?'waits':'wait'} for you to read it or to say what became of it; the oldest is ${waiting[0].request_id}. The Dalan inbox lists ${waiting.length===1?'it':'them'}.`]:[]),
-    ...(stale.length?[`${plural(stale.length,'result')} of yours went ${staleDays} days without a decision, so Dalan filed ${stale.length===1?'it':'them'} as stale: ${ids.join(', ')}${more?` and ${more} more`:''}. You can still decide ${stale.length===1?'it':'them'}; this is said once.`]:[]),
+    ...(stale.length?[`${plural(stale.length,'result')} of yours went more than ${staleDays} days without a decision, so Dalan filed ${stale.length===1?'it':'them'} as stale: ${ids.join(', ')}${more?` and ${more} more`:''}. You can still decide ${stale.length===1?'it':'them'}; this is said once.`]:[]),
   ].join(' ');
   return {waiting:waiting.length,...(waiting.length?{oldest:waiting[0].request_id,oldest_finished_at:waiting[0].created_at}:{}),went_stale:stale.length,...(stale.length?{went_stale_ids:ids}:{}),note};
 }
@@ -48,9 +48,9 @@ export function decisionCounts(db,staleDays,now=Date.now()) {
   const open=db.prepare(`WITH recent AS MATERIALIZED (SELECT r.request_id,r.created_at FROM reports r
       WHERE r.created_at>=? AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id))
     SELECT count(*) n,min(x.created_at) oldest FROM recent x CROSS JOIN assignments a ON a.request_id=x.request_id
-    WHERE a.status='finished' AND x.created_at<? AND NOT ${CLOSED('x.request_id')}`).get(iso(now-2*staleDays*DAY),iso(now-FRESH_MS));
+    WHERE a.status='finished' AND x.created_at<? AND NOT ${correctedSql('x.request_id')}`).get(iso(now-2*staleDays*DAY),iso(now-FRESH_MS));
   // By the time of the filing: the result itself can be much older.
   const stale=db.prepare(`SELECT count(*) n FROM decisions f WHERE f.at>=? AND f.decision='stale' AND f.via='sweep'
-    AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=f.request_id AND d.id>f.id) AND NOT ${CLOSED('f.request_id')}`).get(iso(now-staleDays*DAY)).n;
+    AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=f.request_id AND d.id>f.id) AND NOT ${correctedSql('f.request_id')}`).get(iso(now-staleDays*DAY)).n;
   return {undecided:open.n,oldest_finished_at:open.oldest,filed_as_stale:stale,window_days:staleDays};
 }

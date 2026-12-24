@@ -41,7 +41,7 @@ test('a result that went stale is named to its sender once, and another sender n
   assert.equal(w.store.sweepStaleDecisions(7, { now: w.now }).length, 5);
   const said = w.note();
   assert.deepEqual([said.waiting, said.went_stale, said.went_stale_ids], [0, 4, [id(1), id(2), id(3)]]);
-  assert.match(said.note, /^4 results of yours went 7 days without a decision, so Dalan filed them as stale: .* and 1 more\. You can still decide them/);
+  assert.match(said.note, /^4 results of yours went more than 7 days without a decision, so Dalan filed them as stale: .* and 1 more\. You can still decide them/);
   assert.equal(w.note(), null, 'said once');
   w.add(6, 7.5); w.store.sweepStaleDecisions(7, { now: w.now });
   assert.deepEqual(w.note().went_stale_ids, [id(6)], 'only what is new');
@@ -61,6 +61,9 @@ test('a stale result is named however late the sweep filed it or its sender came
   w.now += 10 * DAY;
   assert.deepEqual(w.note().went_stale_ids.toSorted(), [id(1), id(2), id(4)]);
   assert.equal(w.note(), null);
+  w.store.db.prepare("UPDATE assignments SET status='cancelled' WHERE request_id=?").run(id(5));
+  w.store.sweepStaleDecisions(7, { now: w.now });
+  assert.deepEqual(w.note().went_stale_ids, [id(3)], 'its correction was cancelled, so it counts again');
 });
 
 test('names that stand for no one in particular are told nothing', t => {
