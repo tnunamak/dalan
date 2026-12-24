@@ -9,7 +9,7 @@
     "worker_host_ref": "Muse hosted worker (muse)",
     "protocol": "acp",
     "sdk": null,
-    "catalog_fingerprint": "08d889285ab493b7edc5707c4cf1d70b8643fda45ec7d0e532d6c3d6bf521932"
+    "catalog_fingerprint": "cb10b57f5494fef81552e2652d0bed9759d5e1fbd58104acb3f650f39bb91628"
   },
   "roles": [
     "requester"
