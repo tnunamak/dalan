@@ -364,9 +364,10 @@ function download(id,output,ownerHeaders) {
     const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
       const fail=error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(error); };
       const done=value=>{ if(settled) return; settled=true; req.setTimeout(0); resolve(value); };
-      res.on('error',error=>{ fail(error); req.destroy(); });
-      res.on('aborted',()=>{ fail(new Error('artifact download aborted')); req.destroy(); });
-      res.once('close',()=>{ if(!settled) fail(new Error('artifact download interrupted before the response ended')); });
+      const cut=error=>fail(Object.assign(error,{kind:'transport'}));
+      res.on('error',error=>{ cut(error); req.destroy(); });
+      res.on('aborted',()=>{ cut(new Error('artifact download aborted')); req.destroy(); });
+      res.once('close',()=>{ if(!settled) cut(new Error('artifact download interrupted before the response ended')); });
       if(res.statusCode!==200){
         let body='', tooLarge=false;
         res.on('data',chunk=>{
@@ -375,9 +376,10 @@ function download(id,output,ownerHeaders) {
           if(body.length>8192){ body=''; tooLarge=true; }
         });
         res.on('end',()=>{
-          let error;
-          try { error=JSON.parse(body)?.error; } catch { /* status fallback */ }
-          fail(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`));
+          let error, code;
+          try { ({error,code}=JSON.parse(body)); } catch { /* status fallback */ }
+          fail(Object.assign(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`),
+            ['artifact_integrity_failure','bridge_quiescing'].includes(code)?{local_code:code}:{}));
         });
         return;
       }
@@ -386,14 +388,14 @@ function download(id,output,ownerHeaders) {
       res.on('end',()=>{
         if(settled) return;
         const data=Buffer.concat(bytes),digest=createHash('sha256').update(data).digest('hex');
-        if(digest!==res.headers['x-artifact-sha256']) return fail(new Error('artifact digest mismatch'));
+        if(digest!==res.headers['x-artifact-sha256']) return fail(Object.assign(new Error('artifact digest mismatch'),{local_code:'artifact_integrity_failure'}));
         try { fs.writeFileSync(output,data,{flag:'wx',mode:0o600}); }
         catch (error) { return fail(error); }
         done({artifact_id:id,output,bytes:data.length,sha256:digest});
       });
     });
     req.setTimeout(30000,()=>{ const error=Object.assign(new Error('artifact download timed out after 30000 ms'),{code:'ETIMEDOUT',kind:'transport'}); if(!settled){ settled=true; req.setTimeout(0); reject(error); } req.destroy(); });
-    req.on('error',error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(error); });
+    req.on('error',error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(Object.assign(error,{kind:'transport'})); });
     req.end();
   });
 }
