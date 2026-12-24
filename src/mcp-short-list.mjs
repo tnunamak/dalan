@@ -26,7 +26,7 @@ const submitForm = {
     base_ref: text('The target branch of the pull request, such as main. Needs repo.'),
     execution: { type: 'string', enum: ['host'], description: 'Only when asked.' },
     worker: text('Leave out unless the job needs one certain worker.'),
-    follows: text('request_id of a finished job this one continues.'),
+    follows: text('request_id of a finished or cancelled job this one continues.'),
     after: text('request_id of a job that must end before this one is sent.'),
     consumer: text('Who takes the result in. Leave out for your session; else a real name (t3 thread, steward, owner-digest, session id).'),
     tools: { type: 'array', items: { type: 'string' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. See dalan_more, tool dalan_tools.' },

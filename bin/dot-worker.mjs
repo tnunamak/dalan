@@ -81,6 +81,7 @@ import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperat
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, ownWorkers } from '../src/workers.mjs';
+import { forgetWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -179,7 +180,7 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
     const db=openBridgeDatabaseIfPresent(dbFile);
     try {
       // The name is the owner's from here, also if a click once made it.
-      if(!addWorker(file,name,{},()=>forgetLenderName(authDir,name))) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      if(!addWorker(file,name,{},()=>{ forgetLenderName(authDir,name); forgetWakeAddress(authDir,name); })) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
       if(db) {
         db.exec('PRAGMA busy_timeout=5000');
         if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
@@ -188,6 +189,7 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
     removeWorker(file,name,authDir);
+    forgetWakeAddress(authDir,name);
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
     try {
@@ -1180,7 +1182,7 @@ async function main() {
       const revisesGiven=option('--revises')??null;
       if(revisesGiven&&routing) throw new Error('--revises needs one worker: it cannot be combined with --eligible or --policy');
       const followsGiven=option('--follows')??null;
-      if(parsedArgs.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
+      if(parsedArgs.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires the request ID of a finished or cancelled job');
       if(followsGiven&&(routing||revisesGiven)) throw new Error('--follows cannot be combined with routing or --revises');
       // --after PRIOR_ID: hold this job until a job from this home ends, then submit it (--pass-result adds that job's result to the brief).
       const afterGiven=option('--after')??null;

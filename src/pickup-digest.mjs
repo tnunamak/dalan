@@ -159,6 +159,8 @@ class Digests {
   async run() {
     const now=this.now();
     this.db.prepare("DELETE FROM pickup_digest_attempts WHERE state!='pending' AND settled_at<?").run(new Date(now-RETENTION_MS).toISOString());
+    // While the owner has paused handing out jobs nobody can take one: a notice opened before the pause waits for its end.
+    if(this.store.paused()) return;
     for(const attempt of this.db.prepare("SELECT * FROM pickup_digest_attempts WHERE state='pending' ORDER BY id").all()) {
       try { await this.deliver(attempt); }
       catch(error) { this.log({kind:'pickup_digest_error',attempt:attempt.id,reason:String(error?.message??error)}); }

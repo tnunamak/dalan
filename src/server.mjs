@@ -4709,6 +4709,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(typeof body.worker!=='string'||!body.worker) throw new Error('worker name required');
       if(loadWorkers(workersFile,{builtin:builtinMode}).workers.has(body.worker)) throw new Error('worker is still in workers.json; remove it with dalan worker remove');
+      signal?.forget(body.worker);
       const outcome=settleRevokedWorkerJobs({worker:body.worker});
       // The worker is already removed; a job that cannot be settled now is the owner's to act on, so tell the owner.
       if(outcome.held.length) {

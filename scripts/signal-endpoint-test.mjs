@@ -348,6 +348,20 @@ try {
     assert.equal(await (await valid(bUrl)).text(), '{"work":true,"ready_queued":1}');
     assert.equal(await (await valid(fresh)).text(), '{"work":false,"ready_queued":0}');
   });
+  await check('the wake address of a removed worker ends at once, and a new worker of the same name does not answer at it', async () => {
+    const old = tokenOf(bUrl), files = [tokenFile(pair, 'beta'), path.join(pair.config, 'signal-url.beta')];
+    assert.equal(pair.cli(['worker', 'remove', 'beta']).code, 0);
+    assert.equal((await fetch(bUrl)).status, 404, 'the running service still answers for the removed worker');
+    assert.deepEqual(files.filter(f => fs.existsSync(f)), []);
+    await pair.stop();
+    // What a removal by an earlier version, or an edit of workers.json by hand, left behind.
+    for (const f of files) fs.writeFileSync(f, `${old}\n`, { mode: 0o600 });
+    assert.equal(pair.cli(['worker', 'add', 'beta']).code, 0);
+    await pair.start();
+    assert.equal((await fetch(signalUrl(pair.pub, old))).status, 404, 'the old address works again');
+    assert.equal(pair.cli(['connect', 'signal-token', '--worker', 'beta']).code, 0);
+    assert.notEqual(tokenOf(fs.readFileSync(files[1], 'utf8').trim()), old);
+  });
   await pair.stop();
 
   // Migration: the live single-worker host has one legacy signal-token file and a hook already polling its URL.

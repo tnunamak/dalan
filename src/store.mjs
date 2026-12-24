@@ -2,6 +2,7 @@ import {openBridgeDatabase} from './restore-start-fence.mjs';
 import { validStatedMinutes } from './stated-minutes.mjs';
 import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
 import {assertNamedFinishPatch,assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
+import { refuseEmptyLimits } from './limits.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -423,6 +424,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(!fs.existsSync(file)) return {...defaultRedeliveryLimits,...sameJobAttempts.parseCarrySettings({})};
   if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('limits policy must be mode 0600');
   const value=JSON.parse(fs.readFileSync(file,'utf8'));
+  refuseEmptyLimits(value);
   // Legacy keys, still validated so existing files load. Neither drives re-wake any more: the interval only sets the
   // alive_not_claiming status threshold (2x interval); max_count is ignored.
   const intervalMs=value.assignment_reannounce_interval_ms??defaultRedeliveryLimits.intervalMs;
@@ -2822,9 +2824,11 @@ export class Store {
       if(follows.prior_id===payload.request_id) throw new Error('follows cycle');
       this.owner(follows.prior_id,follows.prior_token);
       const prior=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(follows.prior_id);
-      // A job handed back for a used-up allowance ended too: the message about it says to send it again with --follows.
-      if(prior?.status!=='finished'&&!(prior?.status==='cancelled'&&prior.cancelled_reason?.startsWith('allowance_used_up:')))
-        throw new Error('follows predecessor must be finished');
+      // "Stop, then go on from here": a cancelled job may be continued. Not one that its worker refused: the owner decides first,
+      // and a refusal is not to be sent on as if it were ordinary work (same-job-attempts.mjs ASK_THE_USER).
+      if(!['finished','cancelled'].includes(prior?.status)) throw new Error('follows predecessor must be finished or cancelled');
+      if(prior.status==='cancelled'&&/^(?:safety_)?refusal:/.test(prior.cancelled_reason??''))
+        throw new Error('follows predecessor was refused by its worker: read the reason with dalan get, and decide with your user what to do');
     }
     const followsId=follows?.prior_id??null;
     const previousFollow=this.db.prepare('SELECT prior_id FROM job_follows WHERE request_id=?').get(payload.request_id);
@@ -9733,7 +9737,7 @@ export class Store {
       if(releaseReservations&&this.db.prepare('DELETE FROM admission_reservations').run().changes>0) this.laneFreed();
     });
   }
-  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
+  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); for(const worker of this.workers.workers.keys()) this.updatePickupClock(worker); return {paused:!!reason,reason:reason||null}; }); }
   w2CancellationActor(id) {
     return this.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type='cancelled' ORDER BY id DESC LIMIT 1").get(id)?.actor??null;
   }
@@ -10562,8 +10566,10 @@ export class Store {
   }
   updatePickupClock(worker,at=this.stamp()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
-    this.deadlines.clock(worker,at,this.allDeadlineLanesStarted(worker));
+    this.deadlines.clock(worker,at,this.pickupClockStopped(worker));
   }
+  // Nobody can take a job while the owner has paused handing them out, so that time is no wait for the worker.
+  pickupClockStopped(worker) { return this.paused()||this.allDeadlineLanesStarted(worker); }
   dotLivenessSnapshot(eligible,policy) {
     const worker='dot',empty={state:'unknown'};
     if(!policy||this.paused()||!this.workers.workers.has(worker)||this.holdingBreak(worker)||
@@ -10594,13 +10600,14 @@ export class Store {
   sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder) { return this.inTransaction(()=>{
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
-      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
+      claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.pickupClockStopped(worker)});
     this.scanPickupNotices();
     const {ready,capacity}=this.dotLivenessSnapshot(eligible,policy);
     return observeDotLiveness(this,{policy,ready,capacity,recheck:id=>this.dotLivenessRecheck(id,eligible('dot').has(id))});
   }); }
   // Why a waiting job's pickup clock is or is not running now. Only 'eligible' can count toward a pickup notice.
   pickupStageState(row,capacityOf) {
+    if(this.paused()) return 'held';
     const capacity=capacityOf(row.worker);
     if(capacity.state!=='known') return 'unknown';
     if(!(capacity.free_lanes>0)) return this.allDeadlineLanesStarted(row.worker)?'held':'full';

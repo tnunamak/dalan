@@ -301,6 +301,43 @@ test('Store: a poll-only worker (no subscription, no wake) gets pickup rows and 
   assert.equal(writes,0,'an idle poll stays read-only');
 });
 
+test('Store: while the owner has paused handing out jobs, a waiting job is no missed pickup and nothing is paged',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'dalan-pickup-paused-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  let now=origin;
+  const store=new Store(join(root,'bridge.db'),{now:()=>now});t.after(()=>store.db.close());
+  store.deadlineCapacity=()=>({state:'known',free_lanes:2});
+  const submit=id=>{const job={schema_version:1,request_id:id,brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+    store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,'dot');store.recordPickupPoll({worker:'dot',freeSlots:2});};
+  const pages=[],alerts=()=>checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(/^alert:(pickup-digest|dispatch_deadline):/.test(key))pages.push(message);return true;}});
+  const pass=async minutes=>{for(let i=0;i<minutes;i++){now+=60*S;store.recordPickupPoll({worker:'dot',freeSlots:2});store.sweepDispatchDeadlines();await alerts();}};
+  const item=id=>store.status().by_worker.dot.pickup.items.find(row=>row.request_id===id);
+  submit('job-early');now+=100*S;
+  store.setPause('maintenance');
+  submit('job-late');store.sweepDispatchDeadlines();
+  await pass(40); // longer than the 180 s and 360 s notices and the 20 min pickup bound
+  assert.deepEqual(pages,[],'nobody could take a job, on purpose');
+  assert.equal(item('job-early').state,'open');
+  assert.equal(item('job-early').stage_state,'held');
+  assert.equal(item('job-early').eligible_wait_ms,100*S,'the wait stops at the pause');
+  assert.equal(item('job-late').eligible_wait_ms,0);
+  // After the pause the clock goes on where it stopped, so a job that nobody takes then is reported.
+  store.setPause(null);
+  await pass(1);
+  assert.equal(item('job-early').eligible_wait_ms,160*S);
+  assert.deepEqual(pages,[]);
+  await pass(1);
+  assert.equal(pages.length,1);
+  assert.match(pages[0],/^pickup_stall 180s: 1 job waiting on worker \S+ .*job-early\./);
+  // A notice that was open but not sent when the owner paused waits for the end of the pause.
+  now+=120*S;store.recordPickupPoll({worker:'dot',freeSlots:2});store.sweepDispatchDeadlines();
+  store.setPause('maintenance');
+  await pass(15);
+  assert.equal(pages.length,1,'no page during the pause');
+  store.setPause(null);
+  await pass(1);
+  assert.ok(pages.length>1,'the held notice is sent after the pause');
+});
+
 const callbackSub={id:'fixture-sub',url:'https://fixture.invalid/callback',worker:'dot',principal:'fixture-principal'};
 function callbackFixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'dalan-callback-evidence-'));
