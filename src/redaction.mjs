@@ -623,14 +623,32 @@ const labelText = /(^|[^A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(["']?\s*[:=]\s*)
 const headerName = /^(?:proxy-authorization|authorization|set-cookie|cookie)$/i;
 const bearerText = /\b(Bearer\s+)(?!\[redacted)([A-Za-z0-9._~+/=-]{16,})/gi;
 const basicText = /\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])/g;
+// Source code names credentials without holding one: `const token = plainObject(body)`, `token: string`, `token: grant.token`.
+// Three shapes are never a secret value. A quoted or backquoted literal is none of them and stays masked.
+const codeWord = /^(?:string|number|boolean|unknown|any|never|void|object|str|bytes|bool|int|await|async|new|typeof|function|readonly)(?:\[\]|\|\w+|[)\]}>|?:])*$/;
+const codeCall = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\(/;
+const codeMember = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\??\.([A-Za-z_$][\w$]*)[)\]}]*$/;
+// `Bearer ${token}` in a template, and the outcome of a check named "pass".
+const templatedHeader = /^["'`]?(?:Bearer|Basic|Token)\s+\$\{[^{}"'`]*\}["'`]?[\s,;)}\]]*$/i;
+const outcome = /^["'`]?(?:fail(?:ed|ure)?|not-run|skip(?:ped)?|warn(?:ing)?)["'`]?[)\]}]*$/i;
+const declaration = /(?:^|[^\w$.])(?:const|let|var)\s+$/;
+function namesCredential(value, before) {
+  if (/^["'`]/.test(value)) return false;
+  if (codeWord.test(value) || codeCall.test(value)) return true;
+  const member = codeMember.exec(value);
+  // After const, let or var, an unquoted value is an expression.
+  return Boolean(member && isCredentialField(member[1])) || declaration.test(before);
+}
 export function maskCredentialFields(text) {
   return String(text)
     .replace(headerText, (match, key, _separator, value) => {
       const cookie = /cookie$/i.test(key);
-      return (cookie ? realCookie(value) : realValue(value, 1)) ? `${key}=[redacted secret]` : match;
+      return (cookie ? realCookie(value) : realValue(value, 1) && !templatedHeader.test(value)) ? `${key}=[redacted secret]` : match;
     })
     // Header names were judged by the header rule, which reads the whole header value.
-    .replace(labelText, (match, prefix, key, _separator, value) => !headerName.test(key) && isCredentialField(key) && realValue(value) ? `${prefix}${key}=[redacted secret]` : match)
+    .replace(labelText, (match, prefix, key, _separator, value, at, whole) => !headerName.test(key) && isCredentialField(key) && realValue(value) &&
+      !(fieldName(key) === 'pass' && outcome.test(value)) &&
+      !namesCredential(value, whole.slice(Math.max(0, at - 12), at) + prefix) ? `${prefix}${key}=[redacted secret]` : match)
     .replace(bearerText, '$1[redacted secret]')
     .replace(basicText, '$1[redacted secret]');
 }
@@ -868,7 +886,12 @@ function splitSiblings(raws, cleaned) {
   // Join the pieces after each is masked on its own: a secret that is complete in one piece is already a mask and
   // cannot absorb its neighbour, so only a secret that needs two pieces is found.
   const masked = texts.map(maskCore), remasked = masked.map(maskCore);
-  if (!['', ' ', '='].some(glue => kept(maskCore(masked.join(glue))) < kept(remasked.join(glue)))) return cleaned;
+  const hides = (parts, clean, glue) => kept(maskCore(parts.join(glue))) < kept(clean.join(glue));
+  // A name in one piece and its value in the next. A sentence that ends in a word such as "pass" or "session" is no
+  // name for the sentence after it, and an identifier such as a request_id names nothing.
+  const named = masked.some((label, i) => i + 1 < masked.length && !isSafeField(cleaned[at[i]][0]) &&
+    !(/\s/.test(label.trim()) && /\s/.test(masked[i + 1].trim())) && hides([label, masked[i + 1]], [remasked[i], remasked[i + 1]], '='));
+  if (!named && !['', ' '].some(glue => hides(masked, remasked, glue))) return cleaned;
   for (const i of at) cleaned[i][1] = '[redacted secret]';
   return cleaned;
 }
