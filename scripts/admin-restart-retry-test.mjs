@@ -8,7 +8,10 @@ import { retryableAdminMutationRefusal } from '../src/admin-http-client.mjs';
 import { requesterErrorFields } from '../src/requester-advice.mjs';
 import os from 'node:os';
 import path from 'node:path';
-import { adminRequestThroughRestart } from '../src/acp-bridge.mjs';
+import { adminRequestThroughRestart, paths } from '../src/acp-bridge.mjs';
+import * as adapter from '../src/acp-bridge.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
 
 const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'rr-'));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -203,4 +206,49 @@ test('fake admin: quiescing text alone does not earn a GET retry', async t => {
   ]);
   await assert.rejects(transport.call('GET'),{http_status:503});
   assert.equal(transport.count(),1);
+});
+
+function retryFixture(t, {fails, budget='15000', step='2000'}) {
+  const prev=[process.env.DOT_ACP_RESTART_RETRY_MS,process.env.DOT_ACP_RESTART_RETRY_STEP_MS];
+  process.env.DOT_ACP_RESTART_RETRY_MS=budget;
+  process.env.DOT_ACP_RESTART_RETRY_STEP_MS=step;
+  t.after(()=>{for(const [i,key] of ['DOT_ACP_RESTART_RETRY_MS','DOT_ACP_RESTART_RETRY_STEP_MS'].entries()) {
+    if(prev[i]===undefined)delete process.env[key];else process.env[key]=prev[i];
+  }});
+  let time=0,attempts=0;
+  const unavailable=Object.assign(new Error('fixture unavailable'),{kind:'transport'});
+  return {now:()=>time,unavailable,call:onRetry=>adminRequestThroughRestart('fixture','/status',{}, {now:()=>time,sleep:async ms=>{time+=ms;},request:async()=>{
+    if(++attempts<=fails)throw unavailable;return {ok:true};
+  },onRetry})};
+}
+
+test('long restart retry announces once after about five seconds and retains final error',async t=>{
+  const fixture=retryFixture(t,{fails:Infinity});const notices=[];
+  await assert.rejects(fixture.call(()=>notices.push(fixture.now())),e=>e===fixture.unavailable);
+  assert.deepEqual(notices,[6000]);
+});
+
+test('short interruption is silent; missing callback keeps ordinary retry behavior',async t=>{
+  const fixture=retryFixture(t,{fails:1});const notices=[];
+  assert.deepEqual(await fixture.call(()=>notices.push(fixture.now())),{ok:true});
+  assert.deepEqual(notices,[]);
+  assert.deepEqual(await fixture.call(),{ok:true});
+});
+
+test('adapter turn notice is plain, once across calls, and renewed for next turn',async()=>{
+  const messages=[];const send=(type,text)=>messages.push({type,text});
+  const first=adapter.createRestartNotice(send);await first();await first();
+  const second=adapter.createRestartNotice(send);await second();
+  assert.deepEqual(messages,Array.from({length:2},()=>({type:'agent_message_chunk',text:'Dalan is not answering. Trying again for up to 2 minutes.\n'})));
+});
+
+test('ACP default paths use DALAN_HOME and retain independent explicit overrides',()=>{
+  const home=path.join(scratch,'custom');
+  const expected={socket:adminSocketPath(defaultPath(home,'.local/share/dot-bridge')),secretFile:defaultPath(home,'.config/dot-bridge/acp-secret'),stateDir:defaultPath(home,'.local/state/dot-bridge/acp')};
+  assert.deepEqual(paths({DALAN_HOME:home}),expected);
+  for(const [key,field] of [['DOT_ACP_SOCKET','socket'],['DOT_ACP_SECRET_FILE','secretFile'],['DOT_ACP_STATE_DIR','stateDir']]) {
+    assert.deepEqual(paths({DALAN_HOME:home,[key]:'explicit'}),{...expected,[field]:'explicit'});
+  }
+  const realHome=os.homedir();
+  assert.deepEqual(paths({}),{socket:adminSocketPath(defaultPath(realHome,'.local/share/dot-bridge')),secretFile:defaultPath(realHome,'.config/dot-bridge/acp-secret'),stateDir:defaultPath(realHome,'.local/state/dot-bridge/acp')});
 });

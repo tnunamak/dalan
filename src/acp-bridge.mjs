@@ -39,11 +39,21 @@ export const sha256 = text => createHash('sha256').update(text).digest('hex');
 const idPattern = /^[-\w]{8,128}$/;
 
 export function paths(env = process.env) {
-  const home = os.homedir();
+  const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : os.homedir();
   return {
     socket: env.DOT_ACP_SOCKET || adminSocketPath(defaultPath(home,'.local/share/dot-bridge')),
     secretFile: env.DOT_ACP_SECRET_FILE || defaultPath(home,'.config/dot-bridge/acp-secret'),
     stateDir: env.DOT_ACP_STATE_DIR || defaultPath(home,'.local/state/dot-bridge/acp'),
+  };
+}
+
+// One notice per turn, even when several separate calls need to retry.
+export function createRestartNotice(say) {
+  let noted = false;
+  return () => {
+    if (noted) return;
+    noted = true;
+    return say('agent_message_chunk', 'Dalan is not answering. Trying again for up to 2 minutes.\n');
   };
 }
 
