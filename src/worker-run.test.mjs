@@ -46,7 +46,7 @@ test('room notice gives actionable namespaced commands once per changed state an
   }
   for(const [home,cli] of [[null,'dalan'],['/fixture trial','npx @tnunamak/dalan']]) {
     const command=(home?`DALAN_HOME=${shellWord(home)} `:'')+cli;
-    const line=`A job waits. Dalan still counts an earlier job against this worker; use ${command} jobs --json --status claimed and ${command} cancel ID to end it. If the list is empty, a job from an earlier version holds the place: start a new trial in an empty folder with ${command} try --local --home FOLDER.`;
+    const line=`A job waits. Dalan still counts an earlier job against this worker; use ${command} jobs --json --status claimed and ${command} cancel ID to end it. If the list is empty, a cancelled job still holds the place; ${command} status says more.`;
     assert.deepEqual(await poll(home,cli),[line,'A job waits, but Dalan is not handing out jobs now.',line]);
   }
 });
