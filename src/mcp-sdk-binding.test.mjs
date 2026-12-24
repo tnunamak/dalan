@@ -390,6 +390,13 @@ test('continuing exact replay, follow and owner history preserve the stored work
     assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,2);
     const page=store.subagentHistory(handle,author,0,1);
     assert.equal(page.work[0].request_id,first);
+    // "Stop, then go on from here": a job stopped in the middle can be continued on the same handle, with the same worker.
+    const resumed='fixture_sticky_resumed';
+    store.claim(next,'fixture-claimant','fixture-subject',4,null,'alpha');
+    store.cancel(next,'withdrawn');
+    submit(original(resumed),'alpha',{prior_id:next,prior_token:author});
+    assert.equal(store.get(resumed).target_worker,'alpha');
+    assert.equal(store.subagentHistory(handle,author).work.at(-1).request_id,resumed);
     store.db.close();
     try {
       const script=`

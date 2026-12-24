@@ -96,7 +96,7 @@ export const COMMANDS = [
       '  --attempt-pin WORKER      pin to a named worker, preventing hand-over; does not select the initial worker',
       '  --attempt-opt-out         prevent hand-over for this assignment (does not change the bridge setting)',
       '  --require-capability LIST      comma-separated backend capabilities the job needs (default: none)',
-      '  --follows REQUEST_ID      link to a finished job from this bridge home;',
+      '  --follows REQUEST_ID      link to a finished or cancelled job from this bridge home;',
        '                            its result is added to a plain-text brief when available and there is room.',
        '                            Otherwise only the link is recorded. Cannot combine with --eligible, --policy, or --revises.',
       '  --after REQUEST_ID        hold this job until that job (one from this home) ends, then submit it;',

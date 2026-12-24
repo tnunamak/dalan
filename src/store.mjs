@@ -2822,9 +2822,11 @@ export class Store {
       if(follows.prior_id===payload.request_id) throw new Error('follows cycle');
       this.owner(follows.prior_id,follows.prior_token);
       const prior=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(follows.prior_id);
-      // A job handed back for a used-up allowance ended too: the message about it says to send it again with --follows.
-      if(prior?.status!=='finished'&&!(prior?.status==='cancelled'&&prior.cancelled_reason?.startsWith('allowance_used_up:')))
-        throw new Error('follows predecessor must be finished');
+      // "Stop, then go on from here": a cancelled job may be continued. Not one that its worker refused: the owner decides first,
+      // and a refusal is not to be sent on as if it were ordinary work (same-job-attempts.mjs ASK_THE_USER).
+      if(!['finished','cancelled'].includes(prior?.status)) throw new Error('follows predecessor must be finished or cancelled');
+      if(prior.status==='cancelled'&&/^(?:safety_)?refusal:/.test(prior.cancelled_reason??''))
+        throw new Error('follows predecessor was refused by its worker: read the reason with dalan get, and decide with your user what to do');
     }
     const followsId=follows?.prior_id??null;
     const previousFollow=this.db.prepare('SELECT prior_id FROM job_follows WHERE request_id=?').get(payload.request_id);

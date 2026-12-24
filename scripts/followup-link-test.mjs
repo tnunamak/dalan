@@ -55,6 +55,16 @@ test('real CLI follows only an owned finished request, keeps the new brief and c
     assert.equal(parse(command(['get',next])).follows.request_id,prior);
     parse(command(['accept',prior]));
 
+    // "Stop, then go on from here": a job that was cancelled while a worker had it can be continued. There is no result to add.
+    const stopped='req_follows_stopped',resumed='req_follows_resumed';
+    parse(submit(stopped));
+    await rpc('claim',{request_id:stopped,claimant:'fixture'});
+    parse(command(['cancel',stopped]));
+    parse(submit(resumed,stopped));
+    const continued=parse(command(['get',resumed]));
+    assert.equal(continued.follows.request_id,stopped);
+    assert.equal(continued.assignment.brief,brief);
+
     const receipt=['dalan','dot-bridge'].map(dir=>path.join(home,'.local/share',dir,'receipts',receiptName)).find(file=>fs.existsSync(file));
     const original=fs.readFileSync(receipt,'utf8');
     try {

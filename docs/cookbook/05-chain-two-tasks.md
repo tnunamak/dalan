@@ -32,14 +32,14 @@ What happens when the first job ends:
 
 ## Submit the second job yourself: `--follows`
 
-When you want to submit the second job yourself after reading the first report, use `--follows` with a finished predecessor:
+When you want to submit the second job yourself after reading the first report, use `--follows` with a finished or cancelled predecessor:
 
 ```sh
 dalan get FIRST_REQUEST_ID --json
 dalan submit --worker WORKER --execution none --consumer owner-digest --follows FIRST_REQUEST_ID --file second-job.json --json
 ```
 
-`--follows` refuses a predecessor that is not finished. When the second job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB). Otherwise only the link is recorded, so put what the second job needs into its brief yourself. It cannot be combined with routing (`--eligible`, `--policy`) or with `--revises`.
+`--follows` refuses a predecessor that has not ended, and one that its worker refused. When the second job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB). Otherwise only the link is recorded, so put what the second job needs into its brief yourself. It cannot be combined with routing (`--eligible`, `--policy`) or with `--revises`.
 
 ## Chain by hand: read the exact report first
 
@@ -81,7 +81,7 @@ Only once the result is useful, the needed input is available, and the follow-up
 dalan submit --worker WORKER --execution none --consumer owner-digest --follows "$first_id" --file second-job.json --json
 ```
 
-`--follows` requires a finished predecessor from this bridge home and cannot be combined with `--eligible`, `--policy`, or `--revises`. The link records the history. The first result is added to a plain-text brief when there is room; the link does not widen permissions, record acceptance, or apply changes.
+`--follows` requires a finished or cancelled predecessor from this bridge home and cannot be combined with `--eligible`, `--policy`, or `--revises`. The link records the history. The first result is added to a plain-text brief when there is room; the link does not widen permissions, record acceptance, or apply changes.
 
 If the second submit's reply is lost, read its own saved ID with `dalan get SECOND_REQUEST_ID --peek --json` in the same home before considering a retry. If that ID already exists, use it. If you still cannot establish whether it was queued, stop rather than sending again under either the same or a new ID.
 

@@ -6,7 +6,7 @@ Most work is more than one job: investigate, then fix, then review. Dalan has fo
 |---|---|---|
 | The next job to start by itself when the first one ends, with the first one's result in its brief | `dalan submit --after PRIOR_ID --pass-result`, or `dalan_submit` with `after` and `pass_result` | Any worker |
 | The next step from the same worker, which keeps its context where the client allows | `dalan offer` then `dalan follow`, or `dalan_work_offer` then `dalan_work_follow` | The same worker |
-| A new job that records which finished job it builds on, submitted when you choose | `dalan submit --follows PRIOR_ID`, or `dalan_submit` with `follows` | Any worker |
+| A new job that records which finished or cancelled job it builds on, submitted when you choose | `dalan submit --follows PRIOR_ID`, or `dalan_submit` with `follows` | Any worker |
 | To replace a job's brief because it was wrong | `dalan correct PRIOR_ID`, or `dalan_correct` | Any worker; the old result can no longer be accepted |
 
 ## Example: start the next job when the first one ends
@@ -64,7 +64,7 @@ dalan offer --file investigate.json --context-file notes.md --worker assistant -
 dalan follow SUBAGENT_ID FIRST_REQUEST_ID --file fix-job.json --json
 ```
 
-The predecessor must be a finished job from this bridge home. When the new job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB), marked as reference. Otherwise only the link is recorded, so put what the next job needs in its brief. `dalan get` on the new job shows the link under `follows`.
+The predecessor must be a finished or cancelled job from this bridge home. A cancelled job has no result to add, and cancelling does not prove that its worker has stopped: check what it left before the next job changes the same files. A job that its worker refused cannot be continued this way. When the new job has a plain-text brief and there is room, Dalan adds the first job's summary and result to it (up to 64 KiB), marked as reference. Otherwise only the link is recorded, so put what the next job needs in its brief. `dalan get` on the new job shows the link under `follows`.
 
 
 

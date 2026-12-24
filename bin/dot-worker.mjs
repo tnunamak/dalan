@@ -1180,7 +1180,7 @@ async function main() {
       const revisesGiven=option('--revises')??null;
       if(revisesGiven&&routing) throw new Error('--revises needs one worker: it cannot be combined with --eligible or --policy');
       const followsGiven=option('--follows')??null;
-      if(parsedArgs.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
+      if(parsedArgs.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires the request ID of a finished or cancelled job');
       if(followsGiven&&(routing||revisesGiven)) throw new Error('--follows cannot be combined with routing or --revises');
       // --after PRIOR_ID: hold this job until a job from this home ends, then submit it (--pass-result adds that job's result to the brief).
       const afterGiven=option('--after')??null;

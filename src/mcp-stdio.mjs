@@ -118,7 +118,7 @@ export const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, required: [], properties: {
       ...flatJobProperties,
       tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
-      follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Its result is added to a plain-text brief when available and there is room; otherwise only the link is recorded.' },
+      follows: { ...existingRequestId, description: 'A finished or cancelled predecessor this bridge home owns. Its result is added to a plain-text brief when available and there is room; otherwise only the link is recorded.' },
       after: { ...existingRequestId, description: 'Hold this job until this job (one this bridge home owns) ends, then submit it. Workers do not see it while it is held; the reply has status held. Not combinable with follows.' },
       pass_result: { type: 'boolean', description: 'With after: add the earlier job\'s summary and result to this job\'s brief as prior-result.md (up to 64 KiB, truncated with a marker). Only with a plain literal brief (top-level brief/task or assignment.brief) and no assignment.objective/stop_rule: a structured objective is refused before anything is sent, so put the objective and stop rule into the brief text, or omit pass_result.' },
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
