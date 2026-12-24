@@ -636,6 +636,9 @@ function repoint(store,id,from,route,claimId) {
 }
 function handedOver(store,id,to) {
   store.lifecycle(id,'queued','system',`handed_over to ${to}`,null);
+  // What Dalan said about the worker that had the job is over: a message not sent yet is not sent. One that says the job
+  // moved stays true.
+  store.db.prepare("UPDATE notifications SET state='suppressed',last_error='the job passed to another worker' WHERE request_id=? AND id GLOB 'evt_told_*' AND id NOT GLOB 'evt_told_cap_moved_*' AND state IN ('pending','failed','waiting','quiet')").run(id);
   store.afterCommit(()=>store.onAttemptEnded?.(id));
 }
 

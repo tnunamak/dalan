@@ -2332,6 +2332,9 @@ for(const [how,takes] of [['goes quiet on it',true],['never takes it',false]])
     assert.match(f.told('job_round')[0],/lark went quiet on this job.* It waits for lark\./);
     starts(); f.quiet();
     assert.equal(f.job('job_round').target_worker,'heron');
+    // What was said about lark is over: if it has not reached the sender yet, it is not sent after the move.
+    const states=()=>f.store.db.prepare("SELECT state FROM notifications WHERE request_id='job_round' AND id GLOB 'evt_told_*' ORDER BY rowid").all().map(r=>r.state);
+    assert.deepEqual(states(),['suppressed']);
     if(takes) f.claim('heron','job_round');
     f.quiet();
     assert.equal(f.told('job_round').length,2,f.told('job_round').join('\n'));
