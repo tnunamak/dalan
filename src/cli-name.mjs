@@ -35,8 +35,9 @@ function firstDalan(folders) {
 // of a coding agent), and no `dalan` is installed. A bare `dalan` is then a command that their shell does not find.
 export function onlyThroughNpx(argv1, env = process.env) {
   const self = real(path.resolve(argv1 ?? defaultBin));
-  const fromCache = inNpxCache(self) || (env.DALAN_FOLLOWED === '1' && inNpxCache(firstDalan((env.PATH ?? '').split(path.delimiter))));
-  return fromCache && firstDalan(ownPathFolders(env)) === null;
+  const first = firstDalan((env.PATH ?? '').split(path.delimiter));
+  const throughNpm = inNpxCache(self) || (first !== null && (first === self || env.DALAN_FOLLOWED === '1'));
+  return throughNpm && firstDalan(ownPathFolders(env)) === null;
 }
 
 export function cliCommand(argv1, env = process.env) {
