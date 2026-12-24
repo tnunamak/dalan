@@ -189,7 +189,7 @@ test('retention does not count a valid header from a short authenticated stream'
   const retention=fs.readFileSync(new URL('./db-backup-retention.mjs',import.meta.url),'utf8');
   const begin=retention.indexOf('const ownRegular='),end=retention.indexOf('function inventory(',begin);
   assert(begin>=0&&end>begin);
-  const own=Function('fs','verifySealedFile','readSealedHeader',retention.slice(begin,end)+'\nreturn ownCopy;')(
+  const own=Function('fs','verifySealedFile','readSealedHeader',retention.slice(begin,end).replace(/^export /gm,'')+'\nreturn ownCopy;')(
     f.io,file=>f.api.verifySealedFile(file,fakeKey),()=>({header:{...stamped,v:1},offset:15+valid.readUInt32BE(11)}));
   const match=[null,'backup',null,'20261219T123456Z'];
   assert(own(older,match,shortMeta,fakeKey));
