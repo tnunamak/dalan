@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { shellWord } from './patch-apply.mjs';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
@@ -23,6 +25,31 @@ import { startAdapter } from '../scripts/acp-client.mjs';
 import { bootId, endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
 import { patchPieces } from './worker-folder.mjs';
 import { commandEnv, jobText, parseRunArgs, runWorker } from './worker-run.mjs';
+
+// Exercise the actual no-room polling loop with deterministic replies and no socket or worker process.
+test('room notice gives actionable namespaced commands once per changed state and preserves paused wording',async()=>{
+  const source=fs.readFileSync(new URL('./worker-run.mjs',import.meta.url),'utf8');
+  const prefix=source.match(/^  const dalan = .*$/m)?.[0];
+  const start=source.indexOf("    let told = '';");
+  const end=source.indexOf('        const claim =',start);
+  assert.ok(prefix&&start>=0&&end>start);
+  const room={assignments:[{kind:'assignment',request_id:'fixture'}],free_lanes:0,claims_accepted:true};
+  const paused={...room,free_lanes:1,claims_accepted:false};
+  async function poll(home,cli){
+    const lines=[],replies=[room,room,paused,paused,room,room];let reads=0;
+    const stop={aborted:false};
+    const run=runInNewContext(`(async()=>{${prefix}\n${source.slice(start,end)}\nthrow new Error('unexpected claim'); } } })`,{
+      env:home?{DALAN_HOME:home}:{},home,deps:{cli},shellWord,granted:[],stop,timing:{pollMs:1},
+      report:line=>lines.push(line),answered:async()=>replies[reads++],pause:async()=>{if(reads===replies.length)stop.aborted=true;},
+    });
+    await run();return lines;
+  }
+  for(const [home,cli] of [[null,'dalan'],['/fixture trial','npx @tnunamak/dalan']]) {
+    const command=(home?`DALAN_HOME=${shellWord(home)} `:'')+cli;
+    const line=`A job waits. Dalan still counts an earlier job against this worker; use ${command} jobs --json --status claimed and ${command} cancel ID to end it. If the list is empty, a job from an earlier version holds the place: start a new trial in an empty folder with ${command} try --local --home FOLDER.`;
+    assert.deepEqual(await poll(home,cli),[line,'A job waits, but Dalan is not handing out jobs now.',line]);
+  }
+});
 
 const node = process.execPath;
 // A process that ignores the polite signals, and says when it is ready to do so.

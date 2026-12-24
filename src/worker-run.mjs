@@ -692,7 +692,7 @@ export async function runWorker(options, deps = {}) {
         const list = await answered('list_pending', {});
         const next = list.assignments.find(item => item.kind === 'assignment');
         if (!next || list.claims_accepted === false || list.free_lanes === 0) {
-          if (next) tell(list.free_lanes === 0 ? 'A job waits. Dalan still counts an earlier job against this worker.' : 'A job waits, but Dalan is not handing out jobs now.');
+          if (next) tell(list.free_lanes === 0 ? `A job waits. Dalan still counts an earlier job against this worker; use ${dalan} jobs --json --status claimed and ${dalan} cancel ID to end it. If the list is empty, a job from an earlier version holds the place: start a new trial in an empty folder with ${dalan} try --local --home FOLDER.` : 'A job waits, but Dalan is not handing out jobs now.');
           await pause(timing.pollMs);
           continue;
         }
