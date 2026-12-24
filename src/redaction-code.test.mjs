@@ -137,8 +137,8 @@ test('a record with a word such as "token" or "pass" in a field stays readable',
   }
 });
 
-test('a very long word costs no more than its length', () => {
+test('a very long text costs no more than its length', () => {
   const started = performance.now();
-  for (const text of [`token: decode(${'a'.repeat(200000)})`, `const token = (${'a'.repeat(200000)}`]) maskText(text);
+  for (const text of [`token: decode(${'a'.repeat(200000)})`, `const token = (${"a".repeat(200000)}`, "a:".repeat(100000), "a=".repeat(100000), "a:<".repeat(70000), "a:\n".repeat(70000)]) maskText(text);
   assert.ok(performance.now() - started < 2000);
 });

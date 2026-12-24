@@ -620,7 +620,8 @@ for (const [name, value] of Object.entries(process.env)) {
 // header shapes (Sentry Relay, GIT_TRACE_REDACT). A placeholder value is left alone.
 const headerText = /((?:^|[^A-Za-z0-9_.-])(?:proxy-authorization|authorization|set-cookie|cookie))(["']?\s*:\s*)([^\r\n]*)/ig;
 // The separator may hold a type, as in `password: string = "..."`.
-const labelText = /(^|[^A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(\\*["']?\s*(?::[ \t]*[\w$<>[\]|&. ]{1,60}=[ \t]*(?=["'`])|[:=]\s*))(\\+"[^"\n]*"|"[^"\n]*"|'[^'\n]*'|<[^<>\n]*>|(?:Bearer|Basic|Token)\s+[^\s,;"'&]+|[^\s,;"'&]+)/g;
+const labelStart = /(^|[^A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]*)(\\*["']?\s*(?::[ \t]*[\w$<>[\]|&. ]{1,60}=[ \t]*(?=["'`])|[:=]\s*))/g;
+const labelValue = /(\\+"[^"\n]*"|"[^"\n]*"|'[^'\n]*'|<[^<>\n]*>|(?:Bearer|Basic|Token)\s+[^\s,;"'&]+|[^\s,;"'&]+)/y;
 const headerName = /^(?:proxy-authorization|authorization|set-cookie|cookie)$/i;
 const bearerText = /\b(Bearer\s+)(?!\[redacted)([A-Za-z0-9._~+/=-]{16,})/gi;
 const basicText = /\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])/g;
@@ -665,22 +666,29 @@ function namesCredential(value, separator, before, after) {
   return declared && (value.startsWith('/') || !bareWords(value, after)) && ((expressionStart.test(value) && (value.startsWith('/') || !bracketedValue(value))) || plainName.test(value) ||
     (/^[A-Za-z_$]+$/.test(value) && /^(?:[ \t]+(?:as|satisfies)\s|\s+(?:[?|&=<>]|!=|\.[A-Za-z_$]))/.test(after)));
 }
-// Replace the value after each credential name. A name that is no credential gives its value back to the search: in
-// "See:\npassword=..." the password line is the value of "See". On the same line only a quoted value or KEY=value counts then:
-// in `{ options: { token: current } }` the rest is code.
+// Replace the value after each credential name. An ordinary label gives its value back to the search: in "See:\npassword=..."
+// the password line is the value of "See". On the same line only a quoted value or KEY=value counts then: in
+// `{ options: { token: current } }` the rest is code. Each value is read once, so a long text costs no more than its length.
 function maskLabels(text, code) {
-  const label = new RegExp(labelText.source, 'g');
+  const label = new RegExp(labelStart.source, 'g'), valueAt = at => { labelValue.lastIndex = at; return labelValue.exec(text)?.[0]; };
   let out = '', from = 0, inner = 0;
   for (let m; (m = label.exec(text));) {
-    const [match, prefix, key, separator, value] = m, end = m.index + match.length;
-    if ((m.index >= inner || /^\\*["'`]/.test(value) || separator === '=') && !headerName.test(key) && isCredentialField(key) && realValue(value) && !(code && fieldName(key) === 'pass' && outcome.test(value)) &&
-      !(code && namesCredential(value, separator, text.slice(Math.max(0, m.index - 12), m.index) + prefix, text.slice(end, end + 40)))) {
-      out += `${text.slice(from, m.index)}${prefix}${key}=[redacted secret]`;
-      from = end;
-    } else if (code && !isCredentialField(key)) {
-      label.lastIndex = end - value.length - 1;
-      if (!separator.includes('\n')) inner = Math.max(inner, end);
+    const [match, prefix, key, separator] = m, at = m.index + match.length, named = isCredentialField(key);
+    // The last character of the separator can be the one before the next name.
+    if (code && !named) {
+      if (at > inner && !separator.includes('\n')) inner = at + (valueAt(at)?.length ?? 0);
+      label.lastIndex = at - 1;
+      continue;
     }
+    const value = valueAt(at);
+    if (value === undefined) { label.lastIndex = at - 1; continue; }
+    const end = label.lastIndex = at + value.length;
+    if (!named || headerName.test(key) || !realValue(value)) continue;
+    if (code && m.index < inner && !/^\\*["'`]/.test(value) && separator !== '=') continue;
+    if (code && (fieldName(key) === 'pass' && outcome.test(value) ||
+      namesCredential(value, separator, text.slice(Math.max(0, m.index - 12), m.index) + prefix, text.slice(end, end + 40)))) continue;
+    out += `${text.slice(from, m.index)}${prefix}${key}=[redacted secret]`;
+    from = end;
   }
   return out + text.slice(from);
 }
