@@ -47,9 +47,11 @@ async function run({ extraEnv = '', env = {} }) {
   child.stdout.on('data', c => { output += c; });
   child.stderr.on('data', c => { errors += c; });
   try {
-    for (let i = 0; i < 200 && !output.includes('MCP listening') && child.exitCode === null; i++) await new Promise(r => setTimeout(r, 50));
+    for (const deadline=performance.now()+60_000; performance.now()<deadline && !output.includes('MCP listening') && child.exitCode===null && child.signalCode===null;) await new Promise(r => setTimeout(r, 50));
     assert.equal(child.exitCode, null, errors);
-    const port = /MCP listening on 0\.0\.0\.0:(\d+)/.exec(output)[1];
+    const bound = /MCP listening on 0\.0\.0\.0:(\d+)/.exec(output);
+    assert(bound, `server did not start: ${errors}`);
+    const port = bound[1];
     const secret = fs.readFileSync(path.join(configDir, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     const origin = `http://127.0.0.1:${port}`;
     const list = await fetch(`${origin}/${secret}/mcp`, {

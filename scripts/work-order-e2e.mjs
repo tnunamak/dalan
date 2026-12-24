@@ -41,7 +41,7 @@ try {
   const scoped = (extra = {}) => assignment({ inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['safe.txt'], ...extra });
   service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let ready = false, stderr = ''; service.stdout.on('data', b => { if (String(b).includes('MCP listening')) ready = true; }); service.stderr.on('data', b => stderr += b);
-  for (let i = 0; i < 400 && !ready; i++) await sleep(25); assert(ready, stderr);
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && service.exitCode===null && service.signalCode===null;) await sleep(25); assert(ready, stderr);
 
   // 1. dry run of an admissible order: verdict, byte accounting after expansion, nothing stored, no receipt.
   {

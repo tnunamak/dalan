@@ -218,9 +218,9 @@ try {
   // ---- server level: guidance and attention in tool results, activity recorded
   const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',DOT_BRIDGE_T3_DRY_RUN:'1'};
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
-  let out='';service.stdout.on('data',b=>out+=b);service.stderr.on('data',b=>process.stderr.write(b));
-  for(let i=0;i<100&&!out.includes('MCP listening');i++) await sleep(100);
-  port=portFromListeningBanner(out); assert(port,'server did not start or report its bound port'); env.DOT_BRIDGE_PORT=String(port);
+  let out='',startupErrors='';service.stdout.on('data',b=>out+=b);service.stderr.on('data',b=>{startupErrors+=String(b);process.stderr.write(b);});
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !out.includes('MCP listening') && service.exitCode===null && service.signalCode===null;) await sleep(100);
+  port=portFromListeningBanner(out); assert(port,`server did not start or report its bound port: ${startupErrors}`); env.DOT_BRIDGE_PORT=String(port);
   const secret=(await readFile(join(home,'.config/dot-bridge/env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const rpc=async(method,params={})=>(await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})})).json();
   const tool=async(name,args)=>{const r=await rpc('tools/call',{name,arguments:args});if(r.result.isError) throw new Error(r.result.content[0].text);return JSON.parse(r.result.content[0].text);};

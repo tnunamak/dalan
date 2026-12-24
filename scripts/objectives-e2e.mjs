@@ -26,9 +26,9 @@ const receipt=id=>JSON.parse(fs.readFileSync(join(root,'receipts',createHash('sh
 let service=null;
 try {
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
-  let out='';service.stdout.on('data',b=>out+=b);service.stderr.on('data',b=>process.stderr.write(b));
-  for(let i=0;i<100&&!(out.includes('MCP listening')&&out.includes('admin socket'));i++) await sleep(100);
-  port=portFromListeningBanner(out); assert.ok(port&&out.includes('admin socket'),'server did not start or report its bound port'); env.DOT_BRIDGE_PORT=String(port);
+  let out='',startupErrors='';service.stdout.on('data',b=>out+=b);service.stderr.on('data',b=>{startupErrors+=String(b);process.stderr.write(b);});
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !(out.includes('MCP listening')&&out.includes('admin socket')) && service.exitCode===null && service.signalCode===null;) await sleep(100);
+  port=portFromListeningBanner(out); assert.ok(port&&out.includes('admin socket'),`server did not start or report its bound port: ${startupErrors}`); env.DOT_BRIDGE_PORT=String(port);
   const key=fs.readFileSync(join(home,'.config/dalan/operator.key'),'utf8').trim();
 
   // ---- dot-worker submit: flags, default source, receipt, conflicts

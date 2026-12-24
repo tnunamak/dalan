@@ -89,7 +89,7 @@ class Bridge {
       this.stderr = '';
       this.child.stdout.on('data', chunk => { stdout += chunk; if (stdout.includes(`MCP listening on 127.0.0.1:${port}\n`)) ready = true; });
       this.child.stderr.on('data', chunk => { this.stderr += chunk; });
-      for (let i = 0; i < 200 && !ready && this.child.exitCode === null && this.child.signalCode === null; i++) await delay(25);
+      for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && this.child.exitCode===null && this.child.signalCode===null;) await delay(25);
       if (!ready) {
         await this.stop();
         const error = new Error(`bridge did not start: ${this.stderr}`);

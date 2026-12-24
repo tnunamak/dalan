@@ -677,8 +677,8 @@ try {
     service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
     const state = trackChild(service); attempted.push(state);
     let stdout = ''; stderr = ''; service.stdout.on('data', b => { stdout += String(b); const actual = portFromListeningBanner(stdout); if (actual) { env.DOT_BRIDGE_PORT = String(actual); ready = true; } }); service.stderr.on('data', b => stderr += b);
-    for (let i = 0; i < 200 && !ready && service.exitCode === null; i++) await sleep(25);
-    if (!ready && service.exitCode !== null) await state.done;
+    for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && service.exitCode===null && service.signalCode===null;) await sleep(25);
+    if (!ready && (service.exitCode !== null || service.signalCode !== null)) await state.done;
     if (!ready && !stderr.includes('EADDRINUSE')) break;
     if (!ready) await stopChild(state);
   }

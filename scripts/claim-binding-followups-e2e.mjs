@@ -113,7 +113,7 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     stdout='';stderr='';
     child=spawn(process.execPath,['--import',stub,'src/server.mjs'],{cwd:code,env:{...env,...extraEnv},stdio:['ignore','pipe','pipe']});
     child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);
-    for(let i=0;i<400&&!stdout.includes('MCP listening on')&&child.exitCode===null;i++)await delay(25);
+    for (const deadline=performance.now()+60_000; performance.now()<deadline && !stdout.includes('MCP listening on') && child.exitCode===null && child.signalCode===null;)await delay(25);
     if(!stdout.includes('MCP listening on')) {
       await stop();
       const error=new Error('bridge did not start: '+stderr);

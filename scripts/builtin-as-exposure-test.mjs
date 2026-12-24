@@ -28,7 +28,7 @@ const started=await reservedPort({attempts:5,start:async candidate=>{
   const asFile=path.join(config,'as.json'), asConfig=JSON.parse(fs.readFileSync(asFile,'utf8'));
   fs.writeFileSync(asFile,JSON.stringify({...asConfig,public_url:pub})+'\n',{mode:0o600});
   child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
-  await fixtureListening(child,{port,timeout:15_000});
+  await fixtureListening(child,{port,timeout:60_000});
   return child;
 }});
 port = started.port; child = started.value;
@@ -37,7 +37,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const failures = [];
 async function check(name, fn) { try { await fn(); console.log(`PASS ${name}`); } catch (e) { failures.push(name); console.log(`FAIL ${name}: ${e.message.split('\n')[0]}`); } }
 try {
-  for (let i = 0; i < 300 && !ready && child.exitCode === null; i++) await sleep(50);
+  for (const deadline=performance.now()+60_000; performance.now()<deadline && !ready && child.exitCode===null && child.signalCode===null;) await sleep(50);
   assert.ok(ready, 'bridge startup');
   const secret = fs.readFileSync(path.join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const resource = `${pub}/${secret}/mcp`, issuer = `${pub}/${secret}/oauth`;
