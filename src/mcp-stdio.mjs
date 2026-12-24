@@ -719,6 +719,9 @@ const submitJob = (args, flags = []) => {
     ...(args.worker_push === true ? ['--worker-push'] : [])]);
 };
 
+// The command as it works here: under npx, or with a trial's home, a bare `dalan` does not exist or finds another bridge.
+const applyCommand = id => `${dalanCommand(process.env,CLI)} apply ${id}`;
+
 const handlers = {
   async dalan_submit(args) { return asResult(await submitJob(args)); },
   async dalan_forecast(args) { return asResult(await submit(args, [], { forecast: true })); },
@@ -762,13 +765,15 @@ const handlers = {
       return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:'The wait reply did not identify the requested job. Recover the original job.'}});
     // The wait schema has a flat report. A nested report is not an owner-wait reply, even with a matching outer ID.
     if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
-    return asResult({value,reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
+    // Agents stop at this reply and do not read dalan_result, so the command that applies the change is here too.
+    const patch=finished&&value.delegated_result?.receipts?.candidate?.artifact_id;
+    return asResult({value:patch?{status:value.status,request_id:value.request_id,apply_command:applyCommand(args.request_id),...value}:value,
+      reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) {
     const job=await readJob(args.request_id), id=job.value?.request_id;
-    // The command as it works here: under npx, or with a trial's home, a bare `dalan` does not exist or finds another bridge.
     if(job.value?.report?.workspace_evidence?.patch_artifact&&id===args.request_id)
-      job.value={...job.value,apply_command:`${dalanCommand(process.env,CLI)} apply ${id}`};
+      job.value={...job.value,apply_command:applyCommand(id)};
     return asResult({...job,allowOwnerExact:true,reportNotice:true});
   },
   // The plain verb reads with the same owner authority as dalan_result: this home's saved receipt for the job, through
@@ -777,7 +782,7 @@ const handlers = {
     const {request_id:work,artifact_id:id}=args;
     const unavailable=()=>asResult({isError:true,value:{code:'work_artifact_unavailable',
       error:'This sealed artifact could not be verified for the requested work.',
-      next_step:'dalan_result names the files of this job. To put a returned change into a checkout, run dalan apply '+work+' there.'}});
+      next_step:'dalan_result names the files of this job. To put a returned change into a checkout, run '+applyCommand(work)+' there.'}});
     const job=await readJob(work,{peek:true});
     if(job.value===undefined) return asResult(job);
     if(job.value?.request_id!==work) return unavailable();

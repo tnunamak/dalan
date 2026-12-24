@@ -175,7 +175,8 @@ const WAITING_TOO_LONG_MS = 15 * 60_000;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // `dalan status` on a terminal: one screen that answers three questions. Is it working? What is waiting? What must I do?
 // Everything else is in `dalan status --all`. Pure, and no contract for scripts.
-export function formatStatusScreen(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
+// `elsewhere` is the command for another terminal, where a worker runs: it carries the home that this shell may only have in its environment.
+export function formatStatusScreen(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', elsewhere = cli, envHome = null } = {}) {
   const workers = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, w]) => {
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
     return { name: terminalSafeLine(name), queued: countOf(w.counts, 'queued'), claimed: countOf(w.counts, 'claimed'), finished: countOf(w.counts, 'finished'),
@@ -196,14 +197,14 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   else if (late.length) {
     const names = late.map(w => w.name).join(', ');
     state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
-    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, start one: ${cli} worker run ${late[0].name} -- COMMAND, or connect one: ${cli} connect start --worker ${late[0].name}`;
+    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, start one: ${elsewhere} worker run ${late[0].name} -- COMMAND, or connect one: ${cli} connect start --worker ${late[0].name}`;
   }
 
   // A call by `dalan doctor`, or by an agent whose access has ended, looks like a worker that was here. Only a job in its hands
   // proves that somebody works, so a job that waits for an idle worker is never "nothing to do".
   else if (waiting.some(w => w.claimed === 0)) {
     const { name } = waiting.find(w => w.claimed === 0);
-    todo = `wait for ${name} to take its job. If it does not, start it: ${cli} worker run ${name} -- COMMAND. For an agent that you connected yourself, see: ${cli} connect list`;
+    todo = `wait for ${name} to take its job. If it does not, start it: ${elsewhere} worker run ${name} -- COMMAND. For an agent that you connected yourself, see: ${cli} connect list`;
   }
 
   const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};

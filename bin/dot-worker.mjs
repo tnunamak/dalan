@@ -1559,7 +1559,7 @@ async function main() {
         const explanation = explainStatus(result) + '\n' + (metrics ? explainMetrics(metrics) : 'metrics=unavailable');
         if (json) result = { ...result, explanation, ...(metrics ? { metrics } : {}) };
         else { result = explanation+recoveryLine; plainOutput = true; }
-      } else if (!json) { result = (args.includes('--all') ? formatStatusSummary : formatStatusScreen)(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
+      } else if (!json) { result = (args.includes('--all') ? formatStatusSummary : formatStatusScreen)(result, { home, url: bridgeOrigin(), trial: fs.existsSync(path.join(home, '.dalan-trial')), cli, elsewhere: dalanCommand(), envHome: process.env.DALAN_HOME })+recoveryLine; plainOutput = true; }
       break;
     }
     case 'run': {

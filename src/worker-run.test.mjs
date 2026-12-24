@@ -191,11 +191,16 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.match(JSON.stringify(job), /I added a line\./);
   assert.match(await w.patch(id), new RegExp(`\\+${PATCHED}`));
   // The agent that asked reads how to put the change into a checkout, as a command that finds this bridge.
-  const frames = [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } }], ['tools/call', { name: 'dalan_result', arguments: { request_id: id } }]];
+  const frames = [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } }],
+    ...['dalan_wait', 'dalan_result'].map(name => ['tools/call', { name, arguments: { request_id: id } }])];
   const read = execFileSync(node, [bin, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
     input: frames.map(([method, params], i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method, params })}\n`).join('') });
-  const { apply_command: apply } = JSON.parse(read.split('\n').filter(Boolean).at(-1)).result.structuredContent;
-  assert.ok(apply.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), apply);
+  const replies = read.split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(reply => reply.id > 0);
+  assert.equal(replies.length, 2);
+  for (const { result } of replies) {
+    const { apply_command: apply } = result.structuredContent;
+    assert.ok(apply?.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), JSON.stringify(result.structuredContent));
+  }
   const second = runner(t, w);
   assert.equal(await second.exited, 1);
   assert.match(second.err(), /already running/);

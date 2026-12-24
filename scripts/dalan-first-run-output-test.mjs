@@ -350,7 +350,7 @@ test('a wait that ends while no worker calls says how to start the worker, with 
   const ago = seconds => new Date(Date.now() - seconds * 1000).toISOString();
   const seen = {};
   const bridge = await standIn(home, () => [200, { request_id: id, status: 'queued', duplicate: false, execution: 'none', how_it_starts: startLine('local') }], {
-    status: () => ({ ...sampleStatus, by_worker: { local: { wake_mode: { evidenced_mode: seen.mode }, last_call_at: ago(seen.last) } } }),
+    status: () => ({ ...sampleStatus, by_worker: { local: { wake_mode: { evidenced_mode: seen.mode }, last_call_at: ago(seen.last), counts: [{ status: 'queued', count: 1 }] } } }),
     get: () => ({ request_id: id, status: seen.status, target_worker: 'local' }),
     wait: () => ({ status: 'timeout', request_id: id }),
   });
@@ -365,6 +365,8 @@ test('a wait that ends while no worker calls says how to start the worker, with 
     assert.equal(nobody.code, 124);
     assert.ok(JSON.parse(nobody.stdout).how_it_starts.includes(start), nobody.stdout);
     assert.ok((await wait({}, [])).stderr.includes(start));
+    const status = await run(['status'], fresh('submit-real'), at);
+    assert.ok(status.stdout.includes(`start it: ${start.slice('Start it: '.length).trimEnd()}`), status.stdout + status.stderr);
     for (const [name, change] of Object.entries({ 'the worker calls': { last: 20 }, 'it has the job': { status: 'claimed' }, 'it gets a push': { mode: 'push' } }))
       assert.equal(JSON.parse((await wait(change)).stdout).how_it_starts, undefined, name);
   } finally { await bridge.close(); }
