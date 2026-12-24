@@ -476,19 +476,20 @@ function patchPaths(patch) {
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
     if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&!namesPath(line,`--- a/${current}`))throw new Error('patch header path mismatch');oldHeader=true;}
     if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&!namesPath(line,`+++ b/${current}`))throw new Error('patch header path mismatch');newHeader=true;}
-    if(modeOfNoFile(line)||/^(rename|copy) (from|to) /.test(line)) throw new Error('symlink, submodule or rename denied');
+    if(modeOfNoFile(line)||/^(rename|copy) (from|to) /.test(line)) throw new Error('symlink, submodule or rename denied; the mode of a file is 100644 or 100755');
   }
   if(current&&oldHeader!==newHeader) throw new Error('incomplete patch headers');
   if(!found.length||found.length>200) throw new Error('invalid patch file count');
   return [...new Set(found)];
 }
 // Git reads a mode as an octal number, with blanks and zeros before it. So the number decides, not its spelling: only an
-// ordinary file passes, and what is no plain number does not.
+// ordinary file passes, and what is no plain number does not. A short mode such as 644 is refused too: git would take the
+// file for a submodule and lose its text without a word.
 function modeOfNoFile(line) {
   const mode=/^(?:new file mode|old mode|new mode) (.*)$/s.exec(line)?.[1];
   if(mode===undefined) return false;
   const octal=/^[0-7]{1,12}(?=\s*$)/.exec(mode)?.[0];
-  return octal===undefined||![0,0o100000].includes(Math.floor(Number.parseInt(octal,8)/0o10000)*0o10000);
+  return octal===undefined||Math.floor(Number.parseInt(octal,8)/0o10000)*0o10000!==0o100000;
 }
 export function validateIntegrationPatch(dir,patch,assignment) {
   const files=patchPaths(Buffer.from(patch).toString('utf8'));
@@ -508,7 +509,10 @@ export function readOrdinary(file) {
   try {
     fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK);
     const stat=fs.fstatSync(fd);
-    return stat.isFile()&&stat.size<=ORDINARY_BYTES?fs.readFileSync(fd):null;
+    if(!stat.isFile()||stat.size>ORDINARY_BYTES) return null;
+    // Never more than the size it names: some files of the system say 0 and go on without end.
+    const bytes=Buffer.alloc(stat.size);
+    return bytes.subarray(0,fs.readSync(fd,bytes,0,stat.size,0));
   } catch { return null; }
   finally { if(fd!==undefined) fs.closeSync(fd); }
 }

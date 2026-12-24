@@ -616,6 +616,22 @@ test('agent settings in a commit that no branch has stop the job, and nothing el
   const patchOfChange = git(fork, 'diff', '--binary', sha, change) + '\n';
   await assert.rejects(at(sha, {}, { input: { input_patch: patchOfChange } }), error => error.blocked === 'needs_decision' && /changes sent with this job/.test(error.message) && error.message.includes('.claude/settings.json'));
   assert.ok(fs.existsSync(path.join(await at(sha, { allowAgentSettings: true }, { input: { input_patch: patchOfChange } }), 'work', '.claude', 'settings.json')));
+  // Behind a link with such a name, in a submodule's folder, and one that only goes away.
+  const other = path.join(make, 'linked');
+  execFileSync('git', ['clone', '-q', `file://${bare}`, other]);
+  fs.mkdirSync(path.join(other, 'agent')); fs.writeFileSync(path.join(other, 'agent', 'settings.json'), '{}\n'); fs.symlinkSync('agent', path.join(other, '.claude'));
+  git(other, 'add', '-A'); git(other, 'update-index', '--add', '--cacheinfo', `160000,${sha},vendor`); git(other, 'commit', '-qm', 'linked');
+  git(other, 'push', '-q', '-f', 'origin', 'HEAD:refs/heads/linked');
+  const linkedSha = git(other, 'rev-parse', 'HEAD');
+  const added = name => `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+{}\n`;
+  const gone = 'diff --git a/agent/settings.json b/agent/settings.json\ndeleted file mode 100644\n--- a/agent/settings.json\n+++ /dev/null\n@@ -1 +0,0 @@\n-{}\n';
+  for (const patch of [added('agent/hooks.json'), added('vendor/.claude/settings.json'), gone])
+    await assert.rejects(at(linkedSha, {}, { input: { input_patch: patch } }), /changes sent with this job/, patch.split('\n')[0]);
+  await at(linkedSha, {}, { input: { input_patch: added('notes.md') } });
+  // An excluded folder is left out of the sender's patch too, with all that is in it.
+  const less = await at(sha, {}, { input: { input_patch: added('private/deep/a.txt') + added('notes.md') }, scope_excluded: [{ path: 'private' }] });
+  assert.deepEqual([fs.existsSync(path.join(less, 'work', 'private')), fs.existsSync(path.join(less, 'work', 'notes.md'))], [false, true]);
+  git(bare, 'update-ref', '-d', 'refs/heads/linked');
   // A pull request without such files is taken, and so is a commit that somebody with the right to push made.
   await at(offered('plain', 'notes.md'));
   const pushed = offered('team', '.claude/settings.json', 'refs/heads/team');

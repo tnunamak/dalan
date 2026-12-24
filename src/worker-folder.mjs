@@ -98,18 +98,36 @@ export async function prepareFolder(assignment, folder, env, { allowAgentSetting
     if (input.input_patch) {
       const file = path.join(ownFolder, 'sender.patch');
       fs.writeFileSync(file, input.input_patch);
+      const without = excluded.flatMap(name => [`--exclude=${name}`, `--exclude=${name}/*`]);
+      let touched = [];
+      const before = await linkedSettings();
       try {
         // The sender's checkout may already be in the commit.
-        await out(work, ['apply', '--reverse', '--check', file]).catch(() => out(work, ['apply', '--whitespace=nowarn', ...excluded.map(name => `--exclude=${name}`), file]));
+        const there = await out(work, ['apply', '--reverse', '--check', file]).then(() => true, () => false);
+        if (!there) {
+          // The patch itself is asked too: git lists no file inside a submodule's folder.
+          touched = (await raw(work, ['apply', '--numstat', '-z', ...without, file])).split('\0').filter(Boolean).map(row => row.split('\t').slice(2).join('\t'));
+          await out(work, ['apply', '--whitespace=nowarn', ...without, file]);
+        }
       } catch (error) { throw fault('patch_does_not_apply', `the sender's patch does not apply: ${firstLine(error.stderr || error.message)}`); }
       // Also a file that the repository ignores: it is the sender's, so it is part of the start.
       await out(work, ['add', '-A', '-f']);
       await out(work, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'The sender\'s patch']);
       // The sender may have checked out somebody else's change, so where it came from is not known here.
-      const sent = (await raw(work, ['diff', '--name-only', '--no-renames', '-z', '--diff-filter=d', 'HEAD^', 'HEAD'])).split('\0').filter(isAgentSettings);
+      const changed = [...new Set([...touched, ...(await raw(work, ['diff', '--name-only', '--no-renames', '-z', 'HEAD^', 'HEAD'])).split('\0').filter(Boolean)])];
+      const linked = [...before, ...await linkedSettings()]; // the change may remove or make the place
+      const sent = changed.filter(name => isAgentSettings(name) || linked.some(place => name === place || name.startsWith(`${place}/`)));
       if (sent.length && !allowAgentSettings)
-        throw fault('needs_decision', `the command was not started. The changes sent with this job hold settings that an agent can run as soon as it starts: ${named(sent)}. If you trust them, start the runner with --allow-agent-settings and send the job again.`);
+        throw fault('needs_decision', `the command was not started. The changes sent with this job change settings that an agent can run or obey as soon as it starts: ${named(sent)}. If you trust them, start the runner with --allow-agent-settings and send the job again.`);
     }
+  }
+
+  // Where the links lead that have the name of agent settings, for example `.claude` to `tools/agent`.
+  async function linkedSettings() {
+    const top = fs.realpathSync(work);
+    const links = (await raw(work, ['ls-files', '-s', '-z'])).split('\0').filter(row => row.startsWith('120000 ')).map(row => row.slice(row.indexOf('\t') + 1)).filter(isAgentSettings);
+    return links.flatMap(link => { try { return [path.relative(top, fs.realpathSync(path.join(top, link))).split(path.sep).join('/')]; } catch { return []; } })
+      .filter(place => place && place !== '..' && !place.startsWith('../'));
   }
 
   // Only somebody who may push to the repository can put a commit on one of its branches. GitHub also hands out commits
