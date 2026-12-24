@@ -81,7 +81,8 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : completedUnappliedPatch(job) ? `${cli} apply ${id}` : state === 'finished' ? decisionCommand(job, { id, cli })
     : waiting.length ? waiting.map(q => q.human_only ? 'A human must take the required operator action.'
       : `${cli} answer ${id} ${q.question_id} "TEXT"`).join('\n      ')
-    : state === 'cancelled' ? null
+    // Waiting alone does not move a job that Dalan has a word on: that word says what does.
+    : state === 'cancelled' || state === 'queued' && job.dalan_notice ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);
   lines.push(`Full record: ${cli} get ${id} --json`);

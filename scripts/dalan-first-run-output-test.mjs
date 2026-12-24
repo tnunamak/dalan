@@ -199,6 +199,9 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   const down = { by_worker: { assistant: { ...worker(ago(1), { queued: 2 }), wake_mode: { evidenced_mode: 'unknown', runner: 'stopped' } } }, oldest_queue_age_ms: 60_000 };
   assert.equal(first(down), 'Dalan is running, but 2 jobs wait for assistant, whose runner (dalan worker run) is not running.');
   assert.equal(doNow(down), 'start it again: dalan worker run assistant -- COMMAND');
+  const failed = { ...down, owner_attention: { unseen: { counts: { failed_commands: 1 } } } };
+  assert.match(screen(failed), /^Waiting for you: 1 job whose command failed at once$/m);
+  assert.equal(doNow(failed), 'see why the command failed: dalan inbox --all. Then start it again: dalan worker run assistant -- COMMAND');
   assert.deepEqual([statusVerdict(down, { now }).healthy, statusVerdict(down, { now }).workers_connected], [false, []]);
   assert.match(statusVerdict(down, { now }).summary, /no worker is connected \(the runner of assistant is not running\)/);
   assert.equal(statusVerdict({ by_worker: { assistant: worker(ago(1)) } }, { now }).healthy, true);

@@ -10049,7 +10049,7 @@ export class Store {
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
     }
     const requesterPickup=a.status==='finished'?this.requesterPickup(id):null;
-    const moved=sameJobAttempts.movedNotice(this.db,id);
+    const moved=sameJobAttempts.movedNotice(this.db,id), failedCommand=sameJobAttempts.commandFailure(this.db,id,a);
     // Each run starts with a claim, so a job claimed fewer than three times cannot have three.
     const attempts=!['finished','cancelled'].includes(a.status)&&one("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'",id).n>=3
       ?sameJobAttempts.runsView(this,id).length:0;
@@ -10072,6 +10072,7 @@ export class Store {
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,
       held_wake:this.heldWake(id),
+      ...(failedCommand?{command_failed:failedCommand}:{}),
       ...liveness,
       ...(requesterPickup?{requester_pickup:requesterPickup}:{}),
     };

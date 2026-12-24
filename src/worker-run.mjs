@@ -565,6 +565,7 @@ export async function runWorker(options, deps = {}) {
           report(`The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again.${repeat ? ' The command said:' : ''}`);
           const last = repeat ? lastLines(output, errors) : [];
           if (repeat) say(indented(last.length ? last : [said]));
+          say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
           halt = true;
           return;
         }
@@ -623,7 +624,7 @@ export async function runWorker(options, deps = {}) {
         report(`Dalan would not take the result: ${error.message}`);
         await tellSender(job, state);
         await handBack(job, 'The result could not be delivered.');
-        say('The job is back in the queue, and no job is taken until you start the runner again.');
+        say(`The job is back in the queue, and no job is taken until you start the runner again. It takes this job again then. To drop the job instead: ${dalan} cancel ${job.request_id}`);
         halt = true;
         return;
       }
