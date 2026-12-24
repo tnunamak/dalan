@@ -90,7 +90,8 @@ test('a record with a word such as "token" or "pass" in a field stays readable',
   for (const entry of [
     { at: '2026-01-01T00:00:00.000Z', kind: 'as_request', route: 'token', http_method: 'POST', status: 200, ua: 'node' },
     { kind: 'as_token_detail', grant_type: 'refresh_token', client: 'claude-code' }, { tool: 'claim', phase: 'session', auth_outcome: 'success' },
-    { name: 'unit', status: 'pass', detail: 'finished in 3 s' },
+    { name: 'unit', status: 'pass', detail: 'finished in 3 s' }, { detail: 'token: string', status: 'ok' }, { route: 'token', detail: 'token: string', status: 'ok' },
+    { lines: ['const token = plainObject(body);', 'const session = await read();', 'return token;'] },
   ]) {
     assert.deepEqual(redactLogEntry(entry), entry);
     assert.deepEqual(redactOutput(entry), entry);
