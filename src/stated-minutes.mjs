@@ -19,6 +19,14 @@ export function statedMinutesRefusal(longest, worker, minutes, others = []) {
     reasons: [{ code: STATED_MINUTES_TOO_LONG, field: 'minutes', message, fix, workers: others }] });
 }
 
+// Muse ends a turn after about ten minutes. A longer job comes back unfinished, and until then nothing tells the sender.
+/** app: the name of the agent that gets the job, or null. others: active workers that could take it instead. */
+export function shortStretchNote({ app, minutes, others = [] }) {
+  if (app !== 'Muse' || minutes !== undefined) return null;
+  return 'Muse works in short stretches of about ten minutes, so a longer job often comes back unfinished. If this one takes longer, ' +
+    `${others.length ? `give it to another worker (${others.join(', ')}) or split it` : 'split it'}.`;
+}
+
 /** For a client that shows no free text of the bridge: the worker names of the refusal, each one checked. */
 export function otherWorkers(error) {
   const names = error?.reasons?.[0]?.code === STATED_MINUTES_TOO_LONG ? error.reasons[0].workers : null;

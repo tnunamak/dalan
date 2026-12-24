@@ -85,6 +85,7 @@ import {CLARIFICATION_LIMIT,MODEL_ANSWER_ORIGIN,assertModelAnswer,migrateW2Clari
 import {createW2Effects,migrateW2Effects,migrateLegacyT3Readback,legacyT3Readback,recordJobChain,walkChain,W2_OWNER} from './w2-effects.mjs';
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
+import {correctedSql,decisionCounts} from './open-results.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,assertParkedAnswerReady,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
@@ -10055,7 +10056,7 @@ export class Store {
   // caller that decides something.
   statusUnreadStatus() {
     const read=this.cachedStatusRead('unconsumed_results',at=>unreadStatus(this.db,at));
-    return {...read.value,unconsumed_results_computed_at:read.computed_at};
+    return {...read.value,unconsumed_results_computed_at:read.computed_at,result_decisions:this.cachedStatusRead('result_decisions',at=>decisionCounts(this.db,this.decisionStaleDays,at)).value};
   }
   // Every client polls /status, and the owner-facing counts over all finished jobs (use states, unreceipted results) cost about a
   // second per read on a large home. They never feed a grant or a claim, so status computes each at most once per statusCacheMs
@@ -10077,21 +10078,22 @@ export class Store {
     if(!readers?.length||this.verificationSettling(id)) return null;
     const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.exactResultDigest(id)});
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
-    // DD5 and v3 Amendment 5, line 61: only an ordinary completed answer
-    // defaults to kept. A review still receives its read receipt, not a decision.
-    if(receipt&&this.readOnlyAnswerForPolicy(id)&&!this.producesPatch(id)&&!this.latestDecision(id)&&!this.newerRevision(id)&&
-      !this.db.prepare(REVIEW_MARK).get(id)) {
-      const report=this.db.prepare(`SELECT r.outcome,r.result,json_extract(a.payload,'$.execution_scope') scope,
-        a.task_kind,json_extract(a.payload,'$.task_kind') payload_kind
-        FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=?`).get(id);
-      // Untyped legacy read-only tasks keep the answer default. Neither kind field can
-      // override an explicit non-answer in the other.
-      if(report?.outcome==='completed'&&report.scope==='read-only'&&
-        [report.task_kind,report.payload_kind].every(kind=>kind===null||kind==='answer')&&
-        !structuredNonAnswerResult(report.result))
-        this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
-    }
+    if(receipt&&this.acceptedOnReading(id)) this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
     return receipt;
+  }
+  // DD5 and v3 Amendment 5, line 61: only an ordinary completed answer that nobody decided defaults to kept when its consumer
+  // takes it in. A review still receives its read receipt, not a decision.
+  acceptedOnReading(id) {
+    if(!this.readOnlyAnswerForPolicy(id)||this.producesPatch(id)||this.latestDecision(id)||this.newerRevision(id)||
+      this.db.prepare(REVIEW_MARK).get(id)) return false;
+    const report=this.db.prepare(`SELECT r.outcome,r.result,json_extract(a.payload,'$.execution_scope') scope,
+      a.task_kind,json_extract(a.payload,'$.task_kind') payload_kind
+      FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=?`).get(id);
+    // Untyped legacy read-only tasks keep the answer default. Neither kind field can
+    // override an explicit non-answer in the other.
+    return report?.outcome==='completed'&&report.scope==='read-only'&&
+      [report.task_kind,report.payload_kind].every(kind=>kind===null||kind==='answer')&&
+      !structuredNonAnswerResult(report.result);
   }
   readOnlyAnswerForPolicy(id) {
     const row=this.db.prepare('SELECT payload,review,task_kind FROM assignments WHERE request_id=?').get(id);
@@ -10356,9 +10358,11 @@ export class Store {
   }
   // Finished reports with no decision for `days` days get decision 'stale' (actor system). Looks back at most 90 days and
   // records at most `limit` per call, oldest first, so a first run on an old database stays small.
+  // How many days a result may wait for a decision before the sweep files it as stale.
+  get decisionStaleDays() { const days=Number(readEnv('DALAN_DECISION_STALE_DAYS')); return Number.isFinite(days)&&days>0?days:7; }
   sweepStaleDecisions(days,{limit=500,now=Date.now()}={}) { return this.transaction(() => {
     const ids=this.db.prepare(`SELECT r.request_id FROM reports r JOIN assignments a USING(request_id) WHERE a.status='finished' AND r.created_at<? AND r.created_at>=?
-      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id)
+      AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id) AND NOT ${correctedSql('r.request_id')}
       AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=r.request_id AND (e.type='accepted' OR e.type='consumed' AND e.reason LIKE 'rejected%'))
       ORDER BY r.created_at LIMIT ?`).all(new Date(now-days*86400000).toISOString(),new Date(now-90*86400000).toISOString(),limit).map(r=>r.request_id);
     for(const id of ids) this.recordDecision(id,'stale',{actor:'system',via:'sweep',note:`no decision in ${days} days`});

@@ -20,7 +20,7 @@ import path from 'node:path';
 import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
-import { OLDER_UNREAD_CONTINUATION } from './inbox.mjs';
+import { OLDER_UNREAD_CONTINUATION, decideLine } from './inbox.mjs';
 import { encodeRequesterResult, hasReportText, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
@@ -736,6 +736,13 @@ const submitJob = (args, flags = []) => {
 };
 
 // The command as it works here: under npx, or with a trial's home, a bare `dalan` does not exist or finds another bridge.
+// Agents often use a result and never say so; then it counts as undecided for days. `decide_next` is the call for it, `via`
+// the tool of the job's own kind. The short list has no such tool: there a verdict is the person's to record.
+const decideNext = (id, via = `dalan_accept with request_id ${id}, verdict accept or reject`) => (shortListOn(process.env)
+  ? `Once it is clear what became of this result, ask your user to record it with: ${decideLine(id, dalanCommand(process.env,CLI))}. Do not run it for them. Until then it counts as undecided.`
+  : `When you have used this result or turned it down, say so once: call ${via}, and add in a few words what became of it. Until then it counts as undecided.`);
+// The same from a job's own record, for the replies of the recovery tool.
+const decisionOpen = job => job?.status === 'finished' && !!job.report && !job.decision && !job.superseded_by && !job.revised_by;
 const applyCommand = id => `${dalanCommand(process.env,CLI)} apply ${id}`;
 
 const handlers = {
@@ -783,13 +790,16 @@ const handlers = {
     if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
     // Agents stop at this reply and do not read dalan_result, so the command that applies the change is here too.
     const patch=finished&&value.delegated_result?.receipts?.candidate?.artifact_id;
-    return asResult({value:patch?{status:value.status,request_id:value.request_id,apply_command:applyCommand(args.request_id),...value}:value,
+    const first={...(patch?{apply_command:applyCommand(args.request_id)}:{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
+    return asResult({value:Object.keys(first).length?{status:value.status,request_id:value.request_id,...first,...value}:value,
       reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) {
     const job=await readJob(args.request_id), id=job.value?.request_id;
     if(job.value?.report?.workspace_evidence?.patch_artifact&&id===args.request_id)
       job.value={...job.value,apply_command:applyCommand(id)};
+    // The command line has worked out that a decision is open; an agent with only these tools needs the call.
+    if(typeof job.value?.decide_command==='string'&&id===args.request_id) job.value={...job.value,decide_next:decideNext(id)};
     return asResult({...job,allowOwnerExact:true,reportNotice:true});
   },
   // The plain verb reads with the same owner authority as dalan_result: this home's saved receipt for the job, through
@@ -1249,6 +1259,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
         return asResult({allowOwnerExact:true,reportNotice:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
+          ...(decisionOpen(result)?{decide_next:decideNext(work)}:{}),
           ...(readable.length?{requester_advice:readable}:{}),...(notice?{session_notice:notice}:{})}});
       }
       const root=a?.request_id;
@@ -1313,7 +1324,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record','job_length_note','open_results','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -1350,6 +1361,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
         return asResult({allowOwnerExact:true,reportNotice:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
+          ...(decisionOpen(result)?{decide_next:decideNext(work,`dalan_work_use with request_id ${work}, subagent_id ${handle} and use accepted, applied, useful_no_change, useful_negative or not_useful`)}:{}),
           ...(result.subagent_id===handle?{subagent_id:handle}:{}),...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }

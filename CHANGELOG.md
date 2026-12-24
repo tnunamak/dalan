@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.116
+
+A result that still needs your decision names the step that records it, and Dalan tells you which of your earlier results still wait.
+
+### Changes
+
+- **A finished result says how to record what became of it.** The reply your agent gets ends with the one call for it, or with the command for you if your agent has the short tool list. An ordinary answer needs nothing: reading it is enough.
+- **When you send your next job, Dalan says which of your earlier results still wait.** It also names the ones it filed as stale because nobody decided them, by default after seven days. Before, that happened without a word. `dalan status --all` counts the two apart.
+- **A job for Muse that does not state its time says that Muse works in short stretches.** The job is sent all the same. `--minutes` states the time.
+- **After a trial with `npx`, the next steps are commands you can run:** `npx @tnunamak/dalan setup` and `npx @tnunamak/dalan service install`.
+
 ## 0.9.115
 
 In a public trial you can name the agent you connected: "npm test fails. Have Muse fix it with Dalan." If you name another one, nothing is sent and you are told who is connected.

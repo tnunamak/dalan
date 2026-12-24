@@ -80,6 +80,8 @@ export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
   return `Owner alerts not seen: ${parts.join(', ')}${oldest}${UNSEEN_WHY[unseen.reason]?` - ${UNSEEN_WHY[unseen.reason]}`:''}; run \`${cli} inbox\``;
 }
 const shortAge=age=>age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d';
+// Results that nobody has decided, and apart from them those Dalan filed as stale because nobody did.
+const undecidedWords=d=>`${d.undecided} result${d.undecided===1?'':'s'} without a decision${d.filed_as_stale>0?` (and ${d.filed_as_stale} filed as stale in ${d.window_days} days)`:''}`;
 // One line naming whose finished results nobody has taken in yet, most first. Null when every result was taken in.
 export function unreadByReaderLine(byReader) {
   const readers=byReader?.readers??[];
@@ -151,6 +153,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   }
   const unreadLine=unreadByReaderLine(status?.unconsumed_by_reader);
   if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
+  const decisions=status?.result_decisions;
+  if(decisions?.undecided>0||decisions?.filed_as_stale>0) lines.push(undecidedWords(decisions));
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
@@ -212,11 +216,13 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};
   // Results from before jobs named a reader have nobody to wait for, so they are not counted here.
   const unread = Object.entries(status?.unconsumed_results ?? {}).reduce((n, [reader, kind]) => n + (reader !== 'unnamed-legacy' && Number.isFinite(kind?.count) ? kind.count : 0), 0);
+  const decisions = status?.result_decisions;
   const forYou = [
     ...[['open_questions', 'question from a worker', 'questions from workers'], ['blocked_notes', 'note that a worker is blocked', 'notes that a worker is blocked'],
       ['refused_notes', 'refused note', 'refused notes'], ['held', 'job on hold', 'jobs on hold']].filter(([kind]) => counts[kind] > 0).map(([kind, one, many]) => plural(counts[kind], one, many)),
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
+    ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),
     ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' held because the asking thread stopped'] : []),
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;

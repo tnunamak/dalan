@@ -9,6 +9,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { terminalSafe, workerLines } from './terminal-safe.mjs';
 import { TRIAL_CONNECTOR_NAME } from './worker-prompt.mjs';
+import { ownCommands } from './connect-cli.mjs';
 import { waitForChildExit } from './child-exit.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
 import { registerSecret } from './redaction.mjs';
@@ -207,6 +208,8 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
   errorContext.home = home;
   const cliPath = errorContext.shellCli ?? shellQuote(path.join(repo, 'bin/dalan.mjs'));
   const cli = errorContext.cli ?? `node ${cliPath}`;
+  // The next steps outlast this trial, so their commands name no home; with npx only, they name npx.
+  const nextStep = text => ownCommands(text, { ...env, DALAN_HOME: undefined });
   const ownCommand = (...words) => `DALAN_HOME=${shellQuote(home)} ${cli} ${words.join(' ')}`;
   const configDir = defaultPath(home, '.config/dot-bridge');
   const logFile = path.join(home, 'server.log');
@@ -339,7 +342,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
   try { releaseHome = acquireHomeLock(home); } catch (error) { lines.close(); throw error; }
   const emptyIdentity = made.every(dir => !fs.existsSync(dir));
   try {
-    say(durable ? REAL_NOTICE(true) : TRIAL_NOTICE);
+    say(nextStep(durable ? REAL_NOTICE(true) : TRIAL_NOTICE));
     say('Checking public routes…');
     const configuredHome = saved?.gozarHome ?? gozarHomeFor(env);
     try {
@@ -572,7 +575,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     checks.stop();
     handoffEnabled = true;
     writeHandoff();
-    if (trialEndsAt !== null) say(`This trial has a local shutdown limit of ${timeLeft(trialEndsAt - clock.now())}; the temporary link can stop earlier or without warning. Run \`dalan setup\` to choose a stable route. Setup does not install a background service.`);
+    if (trialEndsAt !== null) say(nextStep(`This trial has a local shutdown limit of ${timeLeft(trialEndsAt - clock.now())}; the temporary link can stop earlier or without warning. Run \`dalan setup\` to choose a stable route. Setup does not install a background service.`));
     say('');
     handoffAnnounced = true;
     say(handoffText({ url: mcpUrl }));
@@ -619,7 +622,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
         }
         say('Hosted worker completed the demo.');
         say(`Report:\n${workerLines(result)}`);
-        if (trialEndsAt !== null) say('This address is temporary (3 hours at most). To keep using Dalan: dalan service install. It starts fresh: save results you need, stop the trial and connect your hosted agent again.');
+        if (trialEndsAt !== null) say(nextStep('This address is temporary (3 hours at most). To keep using Dalan: dalan service install. It starts fresh: save results you need, stop the trial and connect your hosted agent again.'));
         const answer = await askOnce('Accept this result? [y/N] ');
         if (answer?.trim().toLowerCase() === 'y') { await dalan(['decide', requestId, 'accepted']); say(`Recorded as accepted. The trial stays available until you press Ctrl-C.`); }
         else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the trial runs:\n${commandLine(ownCommand('decide', requestId, 'accepted'))}`);
@@ -673,7 +676,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       const error = new Error(`The temporary demo link ${changed ? 'changed its address' : 'stopped responding'}. The connector cannot use this URL; the trial is stopping. Its saved reports stay in the trial Home.`);
       error.tryKind = 'route_lost'; throw error;
     }
-    if (trialOver() && !stopRequested()) { const error = new Error(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`); error.tryKind = 'route'; throw error; }
+    if (trialOver() && !stopRequested()) { const error = new Error(nextStep(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`)); error.tryKind = 'route'; throw error; }
     if (exited && !stopRequested()) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
   } catch (error) {
     if (error !== earlyStop && !signal?.aborted) {
