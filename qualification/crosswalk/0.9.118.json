@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "the credential filter: an independent review with its own set of be085c50e, whose filter is the same, compared with 0.9.116, after four findings at 684a9b9df were repaired; the rest of the release: rv-117d, unchanged since except three changelog lines",
-    "head_sha": "166ebc80a7e415a82b1b22c66c323e90c1a23903",
+    "review_id": "two independent reviews of the whole release (security, behaviour) at b3fd19b89; their blocking findings were repaired, and two further independent checks of the repairs up to 8a0d0bd5d found nothing that blocks; after it only one comment and two test messages changed",
+    "head_sha": "d16de1dcb1822475c336e0a92a8c495f487abefa",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.118",
     "release_id": "v0.9.118",
-    "commit": "166ebc80a7e415a82b1b22c66c323e90c1a23903"
+    "commit": "d16de1dcb1822475c336e0a92a8c495f487abefa"
   },
   "rollback_proof": {
     "status": "not_observed",
