@@ -10,6 +10,18 @@ export class LimitsPolicyError extends Error {
 }
 const LIMITS_MAX_BYTES = 1024 * 1024;
 
+// The settings of limits.json where an empty value is a stated choice: no limit, no owner thread, no detached route.
+const mayBeEmpty=new Set(['max_claim_expiries_per_job','owner_thread_id','detached_question_route']);
+// Taken as "not set", an empty value would give the default without a word, and so could undo a limit that the owner meant to set.
+export function refuseEmptyLimits(value) {
+  const refuse=name=>{throw new LimitsPolicyError(`invalid ${name}: it is empty (null). Give it a value, or remove it from limits.json to use the default`);};
+  for(const [key,setting] of Object.entries(value??{})) {
+    if(mayBeEmpty.has(key)) continue;
+    if(setting===null) refuse(key);
+    if(typeof setting==='object'&&!Array.isArray(setting)) for(const [name,inner] of Object.entries(setting)) if(inner===null) refuse(`${key}.${name}`);
+  }
+}
+
 // Same owner-file checks as ownerChecks/readHostCheckAllowlist: lstat first,
 // then open with O_NOFOLLOW and re-verify the opened file is the same
 // owner-owned mode-0600 regular file. Returns null when the file is absent.
@@ -33,6 +45,7 @@ export function readLimitsPolicy(file, ownerUid = process.getuid?.()) {
     try { value = JSON.parse(bytes.subarray(0, count).toString('utf8')); }
     catch (error) { throw new LimitsPolicyError('invalid limits policy JSON', { cause: error }); }
     if (!value || Array.isArray(value) || typeof value !== 'object') throw new LimitsPolicyError('invalid limits policy JSON');
+    refuseEmptyLimits(value);
     return value;
   } catch (error) {
     if (error instanceof LimitsPolicyError) throw error;

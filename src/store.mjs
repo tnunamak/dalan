@@ -2,6 +2,7 @@ import {openBridgeDatabase} from './restore-start-fence.mjs';
 import { validStatedMinutes } from './stated-minutes.mjs';
 import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
 import {assertNamedFinishPatch,assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
+import { refuseEmptyLimits } from './limits.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -423,6 +424,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(!fs.existsSync(file)) return {...defaultRedeliveryLimits,...sameJobAttempts.parseCarrySettings({})};
   if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('limits policy must be mode 0600');
   const value=JSON.parse(fs.readFileSync(file,'utf8'));
+  refuseEmptyLimits(value);
   // Legacy keys, still validated so existing files load. Neither drives re-wake any more: the interval only sets the
   // alive_not_claiming status threshold (2x interval); max_count is ignored.
   const intervalMs=value.assignment_reannounce_interval_ms??defaultRedeliveryLimits.intervalMs;
