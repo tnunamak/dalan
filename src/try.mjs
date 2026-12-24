@@ -42,6 +42,8 @@ const DIAGNOSE_AFTER_MS = 60_000; // no worker has claimed the job after this lo
 const DIAGNOSE_EVERY_MS = 300_000;
 const DIAGNOSE_LIMIT = 3;
 const POLL_MS = 1500;
+const COMMAND_MS = 30_000; // the longest that one command of the trial may take
+const TELL_AFTER_MS = 60_000; // commands have failed for this long: say so once
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
@@ -81,6 +83,55 @@ async function openSignIn({ dalan, worker, say, clock }) {
       told = true;
     }
   }
+}
+
+// Once a person has the link, a command that fails does not end the trial: the bridge that holds the link is another process.
+// An attempt is made again until it works, or until `endIfOver` throws why the trial is over. So an attempt holds only reads, or
+// a change that is safe to repeat because it first finds out what the one before it did. An attempt counts for no longer than
+// a command may take: a computer that slept meanwhile was not slow.
+export const SLOW_NOTICE = "This computer is very slow right now, so Dalan's own checks get no answer. The trial goes on with the same link, and Dalan keeps trying.";
+export const failingNotice = logFile => `Dalan's own checks have failed for about a minute. The trial goes on with the same link, and Dalan keeps trying. The reason is in ${logFile}`;
+function patience({ clock, pause, endIfOver, say, logFile }) {
+  let failing = 0, told = false, logged = null;
+  return async attempt => {
+    for (;;) {
+      const began = clock.now();
+      try {
+        const value = await attempt();
+        failing = 0; told = false; logged = null;
+        return value;
+      } catch (error) {
+        if (!error.commandFailed) throw error; // an answer that Dalan does not understand is not a slow one
+        endIfOver();
+        const took = clock.now() - began;
+        failing += Math.min(took, COMMAND_MS) + POLL_MS;
+        if (logged !== error.message) {
+          logged = error.message;
+          try { fs.appendFileSync(logFile, `trial ${new Date().toISOString()}: ${safeDiagnostic(logged.replace(/\s+/g, ' '), 1000)}; trying again\n`); } catch { /* the trial goes on */ }
+        }
+        if (failing >= TELL_AFTER_MS && !told) { told = true; say(took >= COMMAND_MS / 2 ? SLOW_NOTICE : failingNotice(logFile)); }
+        await pause();
+        endIfOver();
+      }
+    }
+  };
+}
+
+// Approves the code that the owner said yes to. The bridge makes one connection for one code and answers the same approval with
+// that connection again. So after a lost answer the code is read first, and the command is repeated only while the code still
+// waits as the owner saw it, or, when it waits no more, to learn what the first one did. Resolves to the bridge's
+// answer, or to a word: 'changed' (read it again), 'held' (`mayApprove` says not now) or 'gone'.
+function approveCode({ keepTrying, pendingNow, approve, shown, mayApprove = () => true }) {
+  let sent = false;
+  return keepTrying(async () => {
+    const waiting = (await pendingNow()).pending.find(p => p.code === shown.code);
+    if (waiting && !sameApproval(waiting, shown)) return 'changed';
+    if (waiting && !mayApprove()) return 'held';
+    if (!waiting && !sent) return 'gone';
+    sent = true;
+    try { return JSON.parse(await approve()); }
+    catch (error) { if (/No pending pairing matches this code/.test(error.message)) return 'gone'; throw error; }
+  });
 }
 
 function formatTryError(error, context, alternate = null) {
@@ -454,16 +505,16 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   };
   let demoRepo = { reason: 'not prepared' };
   let port = null;
-  const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
   // Approving is the one command a person must confirm. This process already asked them on its own terminal (or is
   // approving its own demo worker), so the child gets a one-use nonce handoff, never an environment switch.
-  const runDalan = args => {
+  const dalan = async args => {
     const env = { ...baseEnv, DALAN_PORT: String(port) };
-    const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
+    const fail = error => Object.assign(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`), { commandFailed: true });
+    try { await beforeCommand?.(args); } catch (error) { throw fail(error); }
     if (args[0] === 'connect' && args[1] === 'approve')
-      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, signal }).catch(error => { throw fail(error); });
+      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: COMMAND_MS, signal }).catch(error => { throw fail(error); });
     return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-      { env, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
+      { env, cwd: repo, timeout: COMMAND_MS, signal }, (error, stdout, stderr) =>
         error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
   };
 
@@ -544,6 +595,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   let cleanupOnExit = false, failure;
   // What the bridge says about the sign-in it ends as it stops.
   let signInEnded = false, signInNotEnded = null;
+  const stoppedByOwner = Symbol('trial stopped');
   try {
     if (!await cleanupTrial()) {
       throw new Error(`Previous trial cleanup failed in ${home}. Correct the cleanup error above.\n${commandBlock('Retry with:', `${cli} try --home ${shellHome}`)}`);
@@ -701,25 +753,19 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ' It was approved but has not claimed the job yet. If you have not sent it the prompt above, send it now; if its sign-in failed, a new attempt appears here for approval.' : ''} Check from another terminal:`);
         for (const words of [['connect', 'pending'], ['connect', 'start', '--worker', WORKER], ['status']]) say(commandLine(ownCommand(...words)));
       };
-      // The owner can answer after the client has started a newer attempt or the bridge dropped this one. An answer to such an
-      // attempt is a refresh, not a failure: approve only an attempt that is still pending, by its own code, and if the bridge
-      // refuses an approval, look again before treating it as an error.
-      const deadlines = new Map();
-      const stillCurrent = async attempt => (await pendingNow()).pending.some(p => p.code === attempt.code);
-      const approveIfCurrent = async attempt => {
-        if (!await stillCurrent(attempt)) return false;
-        try {
-          const { replaced } = JSON.parse(await dalan(['connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace', '--json']));
-          if (replaced) say(`Replaced connection ${replaced}, your worker's earlier sign-in.`);
-          return true;
-        }
-        catch (error) { if (exited || await stillCurrent(attempt)) throw error; return false; }
+      // From here a person may be using the URL, so only these end the trial.
+      const endIfOver = () => {
+        if (stopRequested()) { if (!signal?.aborted) say('Input ended. Stopping the bridge.'); throw stoppedByOwner; }
+        if (exited) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
       };
+      const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
+      const pendingSoon = () => keepTrying(pendingNow);
+      const deadlines = new Map();
       while (!exited && !stopRequested()) {
-        const current = await job(jobId);
+        const current = await keepTrying(() => job(jobId));
         if (current.status === 'finished') {
           const reviewed = await reviewFinishedJob(jobId, current, {
-            say, ask, accept: () => dalan(['decide', jobId, 'accepted']),
+            say, ask, accept: () => keepTrying(() => dalan(['decide', jobId, 'accepted'])), // the same decision again records nothing new
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
@@ -729,8 +775,12 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
         // a retry is a new attempt that needs its own approval.
         if (current.status === 'queued') {
-          let view = await pendingNow();
-          if (!view.window) { await openSignIn({ dalan, worker: WORKER, say, clock }); view = await pendingNow(); }
+          const view = await keepTrying(async () => {
+            const found = await pendingNow();
+            if (found.window) return found;
+            await openSignIn({ dalan, worker: WORKER, say, clock });
+            return pendingNow();
+          });
           // A client can retry, so ask about each code, oldest first. A newer code never replaces an older one.
           for (const attempt of view.pending) {
             if (seen.has(attempt.code)) continue;
@@ -745,21 +795,25 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
             if (exited && !stopRequested()) break;
             if (answer?.trim().toLowerCase() === 'y') {
-              const now = (await pendingNow()).pending.find(p => p.code === attempt.code);
-              if (now && !sameApproval(now, attempt)) { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
-              if (await approveIfCurrent(attempt)) { approved = true; say('Approved. Waiting for the worker to finish the job.'); }
-              else {
+              // The client can have started a newer attempt meanwhile, or the bridge dropped this one: that is a refresh, not a failure.
+              const result = await approveCode({ keepTrying, pendingNow, shown: attempt,
+                approve: () => dalan(['connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : []), '--replace', '--json']) });
+              if (result === 'changed') { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
+              if (result !== 'gone') {
+                if (result.replaced) say(`Replaced connection ${result.replaced}, your worker's earlier sign-in.`);
+                approved = true; say('Approved. Waiting for the worker to finish the job.');
+              } else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
                 else say('That attempt is no longer waiting.');
                 // Another code that nobody was asked about yet is asked next, without a wait; it is never offered in place of this one.
-                retryNow = (await pendingNow()).pending.some(p => !seen.has(p.code));
+                retryNow = (await pendingSoon()).pending.some(p => !seen.has(p.code));
                 if (!retryNow) say('No other new attempt is waiting. Start the sign-in again in your worker; its new code appears here.');
               }
               break;
             }
             if (stopRequested()) { say('\nNot approved.'); break; }
             // Another code is asked next: how to approve the refused one would only be in the way.
-            if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
+            if ((await pendingSoon()).pending.some(p => !seen.has(p.code))) say('Not approved.');
             else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : [])))}${attempt.approval?.replaces ? '\nadd --replace to end the current sign-in' : ''}`);
           }
           if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
@@ -771,12 +825,11 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         if (retryNow) { retryNow = false; continue; }
         await Promise.race([clock.sleep(POLL_MS), untilStopRequested()]);
       }
-      if (exited && !stopRequested()) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
-      if (inputEnded && !signal?.aborted) say('Input ended. Stopping the bridge.');
+      endIfOver();
     }
   } catch (error) {
     // Ctrl-C can land anywhere (a child command, a request, a wait); that is a normal stop, not a failure.
-    if (signal?.aborted) { /* a normal stop */ }
+    if (signal?.aborted || error === stoppedByOwner) { /* a normal stop */ }
     else if (exited && errorContext.started && !error.tryKind) {
       // A command failed because the bridge is gone: say that, with the same recovery as any other unexpected exit.
       const gone = new Error(`the bridge stopped unexpectedly (${String(error.message).split('\n')[0]})`);
@@ -804,7 +857,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
 
 export async function main() {
   const controller = new AbortController();
