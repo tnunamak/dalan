@@ -68,7 +68,7 @@ try {
   store.consumeAnswer(job,resumed.claim_id,'q1',subject,'dot');
   // The successor's claim already delivered the earlier note, so a fresh note is the unread one.
   store.owner(job,owner);store.note(job,'Ordinary owner note after the successor started.');
-  const deferred=store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot');
+  const deferred=store.transaction(()=>store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot'));
   assert.equal(deferred.deferred,true,'an unread ordinary note defers completion');
   assert.equal(store.get(job).report,null);
   assert.deepEqual(waiters.inbox(a),[],'a deferred finish creates no terminal delivery');

@@ -55,7 +55,7 @@ const stops={
 const hostCheckSummary=request_id=>{
   const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
   const a=source.indexOf('function hostCheckSummary('),b=source.indexOf('function waitSummary(',a);
-  return runInNewContext(source.slice(a,b)+'\nhostCheckSummary(request,{claim_id:null})',{store:{db:store.db},request:request_id,describeHostCheckObservations});
+  return runInNewContext(source.slice(a,b)+'\nhostCheckSummary(request,{claim_id:null})',{store:{db:store.db,attemptWork:id=>store.attemptWork(id)},request:request_id,describeHostCheckObservations});
 };
 const expected={process:'not_run',nostart:'not_run',wall:'timed_out',unverified:'indeterminate'};
 

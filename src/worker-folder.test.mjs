@@ -271,7 +271,11 @@ for (const [wayName, way] of Object.entries(WAYS)) {
         await until(() => run.out().includes(`The work is kept in ${folder}`) || said.includes(`The work is kept in ${folder}`), every(50), { timeoutMs: 10_000, label: `${cell}: the folder named\n${said}` });
         // The sender can find it: in the result, or in the job's progress when the job went back.
         if (!way.ends) assert.ok(JSON.stringify(job).includes(folder), `${cell}: ${JSON.stringify(job)}`);
-      } else assert.doesNotMatch(said, /The work is kept/, cell);
+      } else {
+        // A start names again a folder that a runner kept when it stopped by itself: that one is an earlier job's.
+        const now = before.reduce((text, name) => text.replaceAll(`The work is kept in ${path.join(w.runnerFiles, 'jobs', name)}`, ''), said);
+        assert.doesNotMatch(now, /The work is kept/, cell);
+      }
       if (way.sends) {
         const report = `${job.report.summary}\n${job.report.result}`;
         if (kind.differs && !kind.unsendable) {
@@ -471,7 +475,7 @@ test('a NUL in the job\'s text is removed and said, and a command that cannot be
 test('a long answer keeps its start and its end and says that the middle was cut', async t => {
   const w = await world(), id = await w.send(t, script('echo THE-FIRST-LINE; seq 1 90000; echo THE-LAST-LINE'), ANSWER);
   const run = runner(t, w, { options: ['--quiet'] });
-  await run.says(/done: answer sent, not tested/);
+  await run.says(/done: answer sent, not tested by Dalan/);
   await stopRunner(run);
   const { result } = (await w.job(id)).report;
   assert.match(result, /^THE-FIRST-LINE\n1\n2\n[\s\S]*\[The middle was cut here: \d+ bytes\.\][\s\S]*\n90000\nTHE-LAST-LINE$/);
@@ -482,7 +486,7 @@ test('"tests passed" is said only when a test passed', async t => {
   const w = await world();
   await w.send(t, script('echo "# tests 3"; echo "# pass 0"; echo "# fail 0"; echo "# skipped 3"'), ANSWER);
   const run = runner(t, w);
-  await run.says(/done: answer sent, not tested/);
+  await run.says(/done: answer sent, not tested by Dalan/);
   await stopRunner(run);
 });
 
@@ -528,13 +532,24 @@ test('after a cancel, nothing is said to be sent or stopped that was not', async
   const w = await world();
   t.after(() => w.answers.clear());
   // The sender cancels while the report is on its way.
-  w.answers.set('finish', { result: { cancelled: true } });
+  w.answers.set('finish', { status: 503 });
   const first = await w.send(t, 'edit'), run = runner(t, w);
+  await run.says(/Dalan does not answer\. Trying again\./);
+  await w.cli('cancel', first);
+  w.answers.delete('finish');
   await run.says(/cancelled by the sender; nothing is sent\n/);
   assert.doesNotMatch(run.out(), /the command is stopped|done:/);
   await stopRunner(run);
+
+  // A report that is answered with "cancelled" when nothing shows that the sender did it: the folder stays.
+  const held = foldersOf(w);
+  w.answers.set('finish', { result: { cancelled: true } });
+  const doubted = await w.send(t, 'edit'), unsure = runner(t, w);
+  await unsure.says(/Dalan stopped this job; nothing is sent\n[\s\S]*The work is kept in /);
+  assert.equal(newFolders(w, held).length, 1, unsure.out());
+  await stopRunner(unsure);
   w.answers.clear();
-  await w.cli('cancel', first).catch(() => {});
+  await w.cli('cancel', doubted).catch(() => {});
 
   // And cancels a job whose report an earlier run could not hand in.
   const before = foldersOf(w), id = await w.send(t, 'edit');

@@ -1,13 +1,46 @@
 # Changelog
 
-## Unreleased
+## 0.9.113
 
-An app that comes with Dalan can let a person you know take jobs from this computer after one click, without a code or a terminal.
+When the worker that has a job disappears, Dalan can give the job to another worker you allowed. When a worker refuses a job, the decision is yours.
+
+### Before you update
+
+- The update writes `"unmediated_effects": true` into `workers.json` for each worker that does not say whether it can act outside Dalan, and keeps a backup of the file. It changes no value that you set. Set `false` for a worker that cannot.
 
 ### Changes
 
+- **A job no longer waits for a worker that is gone.** A job that names no worker can pass to another worker that you had allowed for its repository when you sent it: after 30 minutes without a sign of work (also after you stopped its runner), when the worker says it cannot do it, or after it handed the job back 5 times. It stays at most 3 workers' turns, unless you set another number, and never goes to a worker that may publish, push or change things outside Dalan when the first may not. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. `"carry_jobs": false` in `limits.json` turns this off; `"claim_silence_ms"` and `"handback_cap"` change the limits.
+- **You read one sentence about it,** such as `w1 went quiet, so Dalan gave the job to w2.`, with the job's status, in your inbox and with its result.
+- **You hear once more after a move** if the new worker goes quiet or never takes the job.
+- **The hint that another worker is also allowed** names only one that such a job could move to, and a refusal never leads to it.
+- **A change job does not stop at a worker without repository tools** when it names no worker and another allowed worker has them: it passes to that worker. A job that names its worker stays there and says why.
+- **What an earlier worker changed is kept for you.** `dalan get` prints the command that downloads it. When Dalan would not let you download a patch of it, or would leave a file out of one, it stays in a folder, and you are told why.
+- **The words of a worker are marked as data** wherever Dalan repeats them: in `get`, `wait`, `jobs`, the inbox and the replies to an agent. Its note cannot pass for one of Dalan's: a quoted word stays on its line inside its quotes, and every line of a longer text starts with `  | `. In JSON and piped output the words stay as sent, and a line on stderr or a `text_is` field beside them says what they are.
+- **`dalan worker run` removes a job's folder only when you cancelled it,** and says which changes went with it. A job that Dalan stops keeps its folder. The runner also keeps the record of a kept folder when it stops after three failures, and shows its commands with your `DALAN_HOME`.
+- **`dalan worker run` stops its command for a job that passed on,** keeps the folder if anything in it did not arrive, and takes the next job.
+- **You can leave the worker name out when several workers are set up.** Dalan picks one that you allowed for the repository. Name a worker when the job must stay with it.
+- **A refusal for safety ends the job.** Dalan offers it to no other worker. The worker's reason is on the job at once, with no command for sending the job elsewhere, and goes to you in a message where your job can get one. A refusal that arrives after the job passed on counts too.
+- **An ending with no clear reason also stops the job,** and you read the worker's own words. As after a refusal, no command for sending it again comes with it, also not later, whatever else happens to the job. Dalan marks the words of a worker that it repeats as data, not as an instruction. A late report that a run failed, timed out or could not send its result is no refusal: it is on the job, and stops nothing.
+- **A worker that has used up its allowance hands the job back to you,** and the message names the other workers that are free.
+- **A runner whose command ends at once with an error keeps the job,** and you are told at once, each time it happens, what the command said and which other workers are free.
+- **`dalan worker run` names a kept folder again at its next start** when it stopped by itself. With `--quiet` it shows nothing that the command said.
+- **`dalan worker run` shows a few lines for each job:** its title, that it still runs, what came out, the changed files and `dalan get ID`. It says when your command has been silent for 2 minutes. A job that was not checked says `not tested by Dalan`. `--show-output` shows all that your command prints, as before.
+- **Dalan says once about a job that is stuck** why it stays and what you can do. `dalan get` and `dalan wait` show it, and where your job can get messages you get one.
+- **Dalan keeps answering while it copies a repository for the next worker.**
+- **`dalan service workspace on|off` can be run again after a failed restart.** A failed run now puts the settings back. Before, the next one could answer that nothing changed, while the service still ran as before.
+- **Without an installed service, `dalan service workspace` says so** and what to do instead, not `ENOENT`.
+- **`dalan worker run` no longer says that repository tools are off on a legacy profile** when your bridge allows them.
+- **Jobs that are refused because the tools are off no longer stop the runner** after three of them.
+- **The line that tells you to turn the tools on includes your `DALAN_HOME`.** The report to the sender does not.
+
+### Approve a person from an app
+
+An app that comes with Dalan can let a person you know take jobs from this computer after one click, without a code or a terminal.
+
 - **One click in the app lets a known person's computer in.** It then signs in with its own key, takes only the jobs meant for it, and has no repository until one is allowed. Only a click in the app that started Dalan can approve: no command, agent tool or web address can.
 - **The app can end this at any time.** The person's computer is refused at its next step, also during a job, and jobs waiting for it are given to nobody else.
+- **An approved computer gets only the jobs sent to it.** No job passes to it, and a job sent to it never passes to another worker.
 - **Nothing changes for a Dalan that you start yourself.** The feature is off unless an app starts Dalan with it. For people who build such an app: [Approvals from an app that ships Dalan](docs/app-approval.md).
 
 ## 0.9.112
@@ -57,7 +90,7 @@ One command makes the coding agent you already have a Dalan worker, the first jo
 - **`dalan submit` does not ask you to pass a job to a worker it sees waiting;** it says the worker takes the job by itself.
 - **A warning from `dalan submit` shows its words** and no longer `[object Object]`.
 - **A worker can change a file whose name has a space.** Dalan refused such a patch with "patch header path mismatch".
-- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is. A secret in such a file, or in a file that Git itself calls binary, is looked for as in any other. Zip and gzip files are opened for that; one that Dalan cannot open goes out without a look inside. A changed file that a patch leaves out is named at the end of the result.
+- **A file that is not UTF-8 text comes back unchanged.** Before, the patch of a finished job replaced its other characters without saying so. A name with letters outside ASCII is now written as it is. A secret in such a file, or in a file that Git itself calls binary, is looked for as in any other. Zip and gzip files are opened for that. Some go out without a full look inside: more than 256 files, more than 64 MB unpacked, packed more than 100 to 1, encrypted or damaged, packed in an unusual way, or an archive inside an archive inside an archive. A changed file that a patch leaves out is named at the end of the result.
 - **Your agent sees eleven Dalan tools and one way to send a job.** A new entry from `dalan setup --client` asks for this; an entry you already have keeps the full list. Through one of the eleven, your agent can still look things up with the others, write to a worker, or add a note to a job. It is told to leave the verdict on a result to you.
 
 ## 0.9.110

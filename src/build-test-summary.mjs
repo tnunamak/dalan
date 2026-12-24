@@ -1,5 +1,7 @@
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
 import { checkRunOutcome } from './delegated-result-fields.mjs';
+import { redactOutput } from './redaction.mjs';
+import { terminalSafeLine, quoted } from './terminal-safe.mjs';
 
 const code = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : null;
 const checkName = value => typeof value === 'string' && /^[A-Za-z0-9_./-]{1,128}$/.test(value) ? value : 'owner check';
@@ -17,10 +19,31 @@ function checkText(label,exit,count) {
   return `${label} reported ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped (${count.tests} test${count.tests===1?'':'s'}; exit ${exit})`;
 }
 
+// The worker's own first words say it did not finish. A quote for the reader, not Dalan's verdict: the outcome stays as filed.
+function partialQuote(report) {
+  if(!['completed','done'].includes(report?.outcome)||!/^\s*partial/i.test(report.summary??'')) return null;
+  return terminalSafeLine(quoted(String(redactOutput(report.summary)).trim().split(/[\r\n\u0085\u2028\u2029]/)[0].slice(0,160)));
+}
+
+// The one checks line `get`, the MCP result and ACP show: what Dalan itself saw of the tests, then, apart from it, the quote.
+export function buildTestSummary(job) {
+  if(job?.status==='checking') return null;
+  const partial=partialQuote(job?.report);
+  return [testEvidence(job)?.line,partial&&`The worker's own summary calls this partial: ${partial}.`].filter(Boolean).join(' ')||null;
+}
+
+// The same two facts in short, for a one-line listing. tests: passed, failed, none (no check ran) or unconfirmed, by Dalan's
+// own checks only; null when the job is not a finished code change.
+export function completionFacts(job) {
+  const done=['completed','done'].includes(job?.report?.outcome);
+  return {tests:done&&job.assignment?.execution_scope==='implementation'?testEvidence(job)?.state??'none':null,partial:partialQuote(job?.report)};
+}
+
 // Only bridge evidence on the exact report; never infer what ran from the
 // worker's result text or promote a workspace observation to owner verification.
-export function buildTestSummary(job) {
+function testEvidence(job) {
   const report=job?.report, delegated=report?.delegated_result, v=delegated?.verification;
+  const found=(state,line)=>({state,line});
   if(job?.assignment?.execution_scope!=='implementation'||!report||!v||
       job.status==='checking'||v.reason==='verification_pending'||
       list(delegated.obligations).some(r=>r.kind==='verification'&&r.state==='open'&&r.operation_id===report.receipt_id+':verification')) return null;
@@ -42,9 +65,10 @@ export function buildTestSummary(job) {
         (c.state==='passed'?r.exit_code===0:r.exit_code!==0)&&
         (c.result?.exit_code==null||r.exit_code===c.result.exit_code)?r:null;
     });
-    if(proof.some(r=>!r)) return 'Tests: owner verification not established (check_receipt_absent).';
+    if(proof.some(r=>!r)) return found('unconfirmed','Tests: owner verification not established (check_receipt_absent).');
     const lines=exact.map(c=>checkText(checkName(c.check_id),c.result?.exit_code??(c.state==='passed'?0:'nonzero'),counts(c.runner_reported_test_count)));
-    return `Tests: owner verification ${v.state}; ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${output(proof)}.`;
+    const state=exact.some(c=>c.state==='failed')?'failed':v.state==='passed'?'passed':'none';
+    return found(state,`Tests: owner verification ${v.state}; ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${output(proof)}.`);
   }
   const ev=report.workspace_evidence, patch=ev?.patch_artifact;
   const digest=patch?.kind==='patch'&&patch.sha256===ev.diff_sha256&&sha(patch.sha256)?patch.sha256:null;
@@ -55,7 +79,9 @@ export function buildTestSummary(job) {
     const lines=checked.map(c=>checkText(checkName(c.check_id),c.exit_code,counts(parseTestSummary(c.output_preview).test_count)));
     const prepared=checked.some(c=>sha(c.evidence?.host_budget?.dependencies?.lock_sha256))?'; dependencies prepared from the base lockfile':'';
     const ownerReason=v.reason&&v.reason!=='owner_plan_not_recorded'&&code(v.reason)?`; separate owner verification: ${v.reason}`:'';
-    return `Tests: workspace check (not independent verification); ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${prepared}${ownerReason}${output(checked)}.`;
+    const empty=c=>counts(parseTestSummary(c.output_preview).test_count)?.tests===0;
+    const state=checked.some(c=>c.exit_code!==0)?'failed':checked.every(empty)?'none':'passed';
+    return found(state,`Tests: workspace check (not independent verification); ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${prepared}${ownerReason}${output(checked)}.`);
   }
   const skipped=list(ev?.checks_skipped).at(-1)?.reason?.match(/^[a-z][a-z0-9_]{0,63}(?=$|:|;)/)?.[0];
   const outcome=[...latest.values()].at(-1);
@@ -63,9 +89,9 @@ export function buildTestSummary(job) {
     :outcome&&checkRunOutcome(outcome)==='timed_out'?'check_timed_out'
     :outcome&&checkRunOutcome(outcome)==='indeterminate'?'host_stop_unverified':code(skipped);
   const reason=(v.reason==='owner_plan_not_recorded'||!v.reason?workspaceReason:null)??code(v.reason)??'check_not_run';
-  if(reason==='host_stop_unverified'||reason==='check_timed_out') return `Tests: outcome unconfirmed (${reason}).`;
+  if(reason==='host_stop_unverified'||reason==='check_timed_out') return found('unconfirmed',`Tests: outcome unconfirmed (${reason}).`);
   // No cases observed can also mean no stop proof or a result not independently verifiable.
   if(reason==='evidence_below_minimum'||reason==='verification_permission_changed'||reason==='verification_permission_unavailable')
-    return `Tests: owner verification not established (${reason}).`;
-  return `Tests: not run (${reason}).`;
+    return found('unconfirmed',`Tests: owner verification not established (${reason}).`);
+  return found('none',`Tests: not run (${reason}).`);
 }

@@ -6,11 +6,12 @@ import path from 'node:path';
 import { verificationSummary } from './forge-verification.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { isSessionNoticeConsumer } from './consumer.mjs';
+import { quoted, REPORT_NOTICE } from './owner-report-return.mjs';
 // How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
 export const UNKNOWN_IDS_SHOWN=5;
 export const OLDER_UNREAD_CONTINUATION=Object.freeze({checked:false,next:'dalan inbox --all --since all',
     note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'});
-export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall'];
+export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall','running'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
 
@@ -32,6 +33,7 @@ export function inboxItem(state) {
     ...(['attested_exit','observed_cases','none'].includes(v.verification?.evidence)?{verification:v.verification}:{}),
     ...(v.requester_pickup?{requester_pickup:v.requester_pickup}:{}),
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
+    ...(v.completion?{completion:v.completion}:{}),
   }:{};
   if(!held) return item?{...item,...evidence}:item;
   const wake_held={kind:held.kind,reason:held.reason,detail:held.detail,since:held.since};
@@ -39,7 +41,7 @@ export function inboxItem(state) {
   return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,...evidence,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
 }
 function ownerItem(state,v) {
-  const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief)};
+  const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),...(v.moved_notice?{moved_notice:v.moved_notice}:{})};
   const failure=v.failure_type?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
   const get=`dalan get ${state.request_id}`;
   // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.
@@ -51,7 +53,7 @@ function ownerItem(state,v) {
     const q=v.waiting_on_answer, waiting=v.waiting_on_answers??[q];
     return {group:'question',...base,status:'waiting_on_answer',question_id:q.question_id,
       // The wait notice leads; the first line of the question itself still follows it, as the inbox always showed it.
-      text:v.unanswered_blocker?`${q.message}: ${firstLine(v.unanswered_blocker.text)}`:q.message,updated_at:q.since,waiting_on_answer:q,waiting_on_answers:waiting,
+      text:v.unanswered_blocker?`${q.message}: ${quoted(firstLine(v.unanswered_blocker.text))}`:q.message,...(v.unanswered_blocker?{text_is:REPORT_NOTICE}:{}),updated_at:q.since,waiting_on_answer:q,waiting_on_answers:waiting,
       next:[`dalan questions ${state.request_id} --json`,...waiting.map(question=>question.human_only
         ? 'A human must take the required operator action.'
         : `dalan answer ${state.request_id} ${question.question_id} "..." --json`)]};
@@ -64,12 +66,15 @@ function ownerItem(state,v) {
       `Otherwise, answer the matching open question using its listed question_id: dalan answer ${state.request_id} QUESTION_ID "..." --json`,
       `Only for a legacy progress note, after the lookup shows no matching identified question: dalan note ${state.request_id} "..." --json`,
     ]:[`${get} --json`];
-    return {group:'question',...base,status:question?'question':'blocker',text:firstLine(v.unanswered_blocker.text),updated_at:v.unanswered_blocker.at,next};
+    return {group:'question',...base,status:question?'question':'blocker',text:firstLine(v.unanswered_blocker.text),text_is:REPORT_NOTICE,updated_at:v.unanswered_blocker.at,next};
   }
   if(state.status==='queued'&&v.dot_pickup_stall) {
     const {at,alternate_offer,continuity}=v.dot_pickup_stall;
     return {group:'dot_pickup_stall',...base,status:state.status,updated_at:at,alternate_offer,continuity,next:[get]};
   }
+  // Nothing to do, but the job has gone round several times and the sender should be able to see that.
+  if(!['finished','cancelled','checking'].includes(state.status)&&v.attempts_so_far>=3)
+    return {group:'running',...base,status:state.status,attempts_so_far:v.attempts_so_far,updated_at:v.created_at,next:[get]};
   return null;
 }
 
@@ -82,7 +87,7 @@ export function parseWhen(text,now=Date.now()) {
   if(Number.isNaN(ms)) throw new Error(`invalid time '${text}': use Nh, Nd, an RFC3339 time (--since also takes all)`);
   return ms;
 }
-const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&Date.parse(item.updated_at)<cutoff;
+const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&item.group!=='running'&&Date.parse(item.updated_at)<cutoff;
 
 // Old receipt-only results are counted, not listed, when they were fetched. Stream rows and unanswered questions are
 // not age-filtered. A windowed read may never fetch an older receipt-only result at all (the recent-window route
@@ -224,9 +229,14 @@ export function formatInbox(inbox) {
     ].join('; ')}]`:pickupHint?` [${pickupHint}]`:
       i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
     const verification=i.verification_evidence?` [${verificationSummary(i.verification_evidence)}]`:'';
-    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:i.group==='dot_pickup_stall'?
-      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+delivered+superseded+held+verification;
-    lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
+    // Two facts that stay apart: what Dalan's own checks saw, and the worker's own word that it did not finish.
+    const tests=i.completion?.tests, checks=tests?` [Dalan's checks: ${tests==='none'?'none ran':tests}]`:'';
+    const partial=i.completion?.partial?` [the worker's summary calls this partial: ${i.completion.partial}]`:'';
+    const moved=i.moved_notice?` [${i.moved_notice}]`:'';
+    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text_is&&!i.waiting_on_answer?quoted(i.text):i.text}`:i.group==='dot_pickup_stall'?
+      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+checks+partial+delivered+superseded+held+verification+moved;
+    const state=g==='running'?`${i.attempts_so_far} attempts so far`:`${i.status}  ${i.updated_at??''}`;
+    lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${state}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');

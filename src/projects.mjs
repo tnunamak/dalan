@@ -309,6 +309,16 @@ export function prepareGithubRepo(input,{worker}={}) {
   return mirror;
 }
 
+// A job handed to another worker: that worker's mirror gets the admitted commits from the earlier worker's, without the network.
+export function copyPinnedSource(assignment,from,to) {
+  if(!assignment?.inputs?.some(input=>input?.github_repo!==undefined)||pinnedMirrorReady(assignment,to)) return;
+  const input=assignmentInput(assignment), mirror=mirrorPath(input.github_repo,{worker:to});
+  const pins=[input.base_sha,...(input.head_sha?[input.head_sha]:[])];
+  fs.mkdirSync(path.dirname(mirror),{recursive:true,mode:0o700});
+  fetchMirror(mirror,mirrorPath(input.github_repo,{worker:from}),hostGitEnv(),60000,pins);
+  for(const sha of pins) verifyFetchedCommit(mirror,sha,'pinned');
+}
+
 export function projectFor(assignment) {
   const input = assignmentInput(assignment);
   return { input, mirror: prepareGithubRepo(input), policy: { artifact_retention_days: 14 } };

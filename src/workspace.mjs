@@ -2,6 +2,7 @@ import {descriptorPath,openAnchoredDirectory,openAnchoredChild,openAnchoredEntry
 import {patchEvidenceMismatch} from './patch-evidence-binding.mjs';
 import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
+import {attemptFloor,attemptWork} from './same-job-attempts.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import {binaryAttribute,gitEnv,unreadableParts} from './git-env.mjs';
@@ -21,6 +22,7 @@ import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, pre
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, hasSecretContent, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
+import {leftOutFiles} from './implementation-patch-guidance.mjs';
 import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, classifyNpmDependencies, preparedNodeStore } from './prepared-node-modules.mjs';
 import { sweepStoreTombstones } from './prepared-store-prune.mjs';
@@ -583,6 +585,10 @@ function maskedOutputNote(paths,output) {
 
 // Entries a check or install leaves behind that no patch carries: dependency and build caches.
 const GENERATED_DIRS=new Set(['node_modules','.venv','target','__pycache__']);
+// Why a file of an ended attempt is in no patch, in words for the job's sender.
+const LEFT_OUT_WORDS={secret_in_file:'holds what looks like a password or token',too_many_untracked_files:'too many new files',too_large:'too large',
+  diff_total_cap:'too much in all',not_regular_file:'not an ordinary file',unreadable:'could not be read',unsafe_path:'a name Dalan does not accept',
+  ignored:'ignored by the repository',link:'a link'};
 const isGenerated=file=>file.split('/').some(part=>GENERATED_DIRS.has(part));
 // File names are bytes. A name that is not valid UTF-8 cannot be a JS string without loss, so it is carried as `<non-utf8 HEX "shown">`:
 // reversible (nameBytes), never equal to a scope path (so never writable), and readable in evidence and errors.
@@ -591,6 +597,15 @@ const decodeName=buf=>{try{return new TextDecoder('utf-8',{fatal:true}).decode(b
 const nameBytes=name=>{const m=RAW_NAME.exec(name);return m?Buffer.from(m[1],'hex'):Buffer.from(name);};
 const splitRaw=buf=>{const out=[];let start=0;for(let i=0;i<buf.length;i++) if(buf[i]===0){if(i>start) out.push(buf.subarray(start,i));start=i+1;}if(start<buf.length) out.push(buf.subarray(start));return out;};
 const splitNames=buf=>splitRaw(buf).map(decodeName);
+// What a diff passes over without a word: a file that the repository ignores, and a new link.
+function unseenByDiff(dir) {
+  const others=extra=>{
+    const run=spawnSync('git',['-C',dir,'ls-files','-z','--others','--exclude-standard',...extra],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
+    return run.status===0?splitNames(run.stdout).filter(file=>!isGenerated(file)):[];
+  };
+  const isLink=file=>{try{return fs.lstatSync(path.join(dir,file)).isSymbolicLink();}catch{return false;}};
+  return [...others(['--ignored']).map(file=>({path:file,reason:'ignored'})),...others([]).filter(isLink).map(file=>({path:file,reason:'link'}))];
+}
 const absBytes=(dir,name)=>Buffer.concat([Buffer.from(dir+path.sep),nameBytes(name)]);
 // An untracked file above the cap, or one that cannot be read, is left out of the diff and named in `omissions` ({path,size,reason}).
 // The diff stays bounded: the cap keeps `git diff --binary` output (base85, about 1.25x) well under its 12 MiB buffer.
@@ -1186,7 +1201,7 @@ export function maskedFile(bytes) {
   return masked;
 }
 export class Workspace {
-  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
+  constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });store.onAttemptEnded=id=>this.setAsideEndedCheckouts(id);if(recover) { this.setAsideEndedCheckouts();this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
   // authority and stops the whole unit. Await its receipt and discarded output.
   async quiesce(requestId) {
@@ -1334,6 +1349,12 @@ export class Workspace {
     if(this.activeChecks.has(requestId)&&!allowActive) throw new Error('check still running');
     const ctx=this.context(requestId,claimId,subject,false,worker),dir=path.join(worktrees,requestId),checkoutSha=(ctx.a.assignment.execution_scope==='read-only'||ctx.a.review)&&ctx.input.head_sha?ctx.input.head_sha:ctx.input.base_sha;
     let row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
+    // A job handed to another worker starts from the pinned commit. A claim of the same attempt moves the row along with it
+    // (rebindClaim), so another claim on the row, or a tree with no row, is what an ended attempt left.
+    if(attemptFloor(this.store.db,requestId)&&(row?row.claim_id!==claimId:fs.existsSync(dir))) {
+      this.dropEndedCheckout(requestId,row,dir,ctx.mirror);
+      row=undefined;
+    }
     if(!row) {
       if(fs.existsSync(dir)) {
         const pointer=fs.readFileSync(path.join(dir,'.git'),'utf8');
@@ -1365,6 +1386,80 @@ export class Workspace {
       this.store.db.prepare('UPDATE workspaces SET initial_patch_applied=1 WHERE request_id=?').run(requestId);
     }
     return {...ctx,dir};
+  }
+  // Removed whole, never cleaned in place, so nothing the ended attempt changed or created survives: the tree, its dependency
+  // cache, the record of ignored files it wrote, then the row. A crash at any point leaves what the next call finishes.
+  discardCheckout(requestId,row,dir,mirror) {
+    if(row&&row.path!==dir) throw new Error('workspace binding mismatch');
+    if(pathExistsOrThrow(dir)) {
+      const saved=savedWorkspaceMirror(dir,requestId);
+      if(saved) spawnSync('git',['-C',saved,'worktree','remove','--force',dir],{timeout:60000,env:gitEnv()});
+      if(pathExistsOrThrow(dir)) { spawnSync('chmod',['-R','u+w',dir]); fs.rmSync(dir,{recursive:true,force:true}); }
+    }
+    if(mirror) git(['-C',mirror,'worktree','prune']);
+    const cache=path.join(caches,requestId);
+    if(fs.existsSync(cache)) void evictDir(cache).catch(error=>console.error(`cache cleanup failed for ${cache}: ${error.message}`));
+    this.forgetCheckout(requestId);
+  }
+  // Removes the checkout an ended attempt left, so no later claim and no older release of Dalan can hand it to the next
+  // worker. What that worker changed is kept for the owner first, outside the job's result.
+  dropEndedCheckout(requestId,row,dir,mirror) {
+    if(row&&row.path!==dir) throw new Error('workspace binding mismatch');
+    if(row&&pathExistsOrThrow(dir)) this.setAsideChanges(requestId,row,dir);
+    this.discardCheckout(requestId,row,dir,mirror);
+  }
+  // The changes become a file the owner can read; a tree whose changes cannot all be written that way is kept as it is.
+  setAsideChanges(requestId,row,dir) {
+    // Saved already, when a stop came before the tree was removed: a second copy would be of a tree half gone.
+    if(this.store.db.prepare("SELECT 1 FROM artifacts WHERE request_id=? AND claim_id=? AND kind='set-aside-patch'").get(requestId,row.claim_id)) return;
+    let diff=null;
+    try {
+      const request=this.store.assignmentMetadata(requestId);
+      diff=this.diff(dir,row.base_sha,this.diffFilter(request.assignment),this.diffScope(request,dir));
+    } catch {}
+    // A patch with what looks like a token in it is one that the owner cannot download: then the files are what is kept.
+    const withheld=!!diff?.patch&&!!artifactSecretRule(Buffer.from(diff.patch));
+    const omitted=diff?[...diff.omissions,...unseenByDiff(dir).filter(one=>!diff.omissions.some(other=>other.path===one.path))]:[];
+    const left=leftOutFiles({diff_omissions:omitted},reason=>LEFT_OUT_WORDS[reason]??reason);
+    const whole=!!diff&&!omitted.length&&!withheld;
+    if(whole&&!diff.patch) return;
+    const worker=this.store.db.prepare("SELECT worker FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='claimed' LIMIT 1").get(requestId,row.claim_id)?.worker??'the worker';
+    const id=`art_${randomUUID()}`, kept=path.join(root,'set-aside',`${requestId}-${row.claim_id}`);
+    const why=withheld?'. Dalan does not hand out a patch of them, because it holds something that looks like a password or token.'
+      :left?`. Dalan made no patch of them, because it would leave out: ${left}.`:'';
+    const where=whole?`Read it with: dalan artifact ${id} --output ${requestId}-set-aside.patch`:`Its files are in ${kept}${why}`;
+    const rollback=[];
+    try {
+      this.store.inTransaction(()=>{
+        // Not the 'patch' kind: that is the job's result, which apply and decide read.
+        if(whole) this.writeArtifactInTransaction(requestId,row.claim_id,'set-aside-patch',Buffer.from(diff.patch),id,cleanup=>rollback.push(cleanup));
+        this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+          .run(requestId,`[bridge] Set aside: what ${worker} changed before the job moved is not part of it. ${where}`,this.store.stamp(),worker);
+      });
+    } catch(error) { for(const cleanup of rollback) cleanup(); throw error; }
+    if(!whole) {
+      fs.mkdirSync(path.dirname(kept),{recursive:true,mode:0o700});
+      // Moved by git, the folder stays a checkout that git can read.
+      const mirror=savedWorkspaceMirror(dir,requestId);
+      if(!mirror||spawnSync('git',['-C',mirror,'worktree','move',dir,kept],{timeout:60000,env:gitEnv()}).status!==0) fs.renameSync(dir,kept);
+    }
+  }
+  // Right after a job moves, and at start for a move that a crash cut short.
+  setAsideEndedCheckouts(requestId=null) {
+    const rows=this.store.db.prepare(`SELECT w.* FROM workspaces w JOIN same_job_attempt_ledgers l ON l.job=w.request_id
+      WHERE ? IS NULL OR w.request_id=?`).all(requestId,requestId);
+    for(const row of rows) {
+      if(attemptWork(this.store.db,row.request_id).has(row.claim_id)||this.activeChecks.has(row.request_id)) continue;
+      try {
+        const dir=path.join(worktrees,row.request_id);
+        this.dropEndedCheckout(row.request_id,row,dir,pathExistsOrThrow(dir)?savedWorkspaceMirror(dir,row.request_id):null);
+      } catch(error) { console.error(JSON.stringify({kind:'set_aside_error',request_id:row.request_id,reason:error.message})); }
+    }
+  }
+  // What the Store remembers about a job's checkout, once its tree is gone.
+  forgetCheckout(requestId) {
+    fs.rmSync(this.ignoredWrittenFile(requestId),{force:true});
+    this.store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(requestId);
   }
   list(requestId,claimId,subject,p='',limit=200,worker='dot',cursor='') {
     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment,trackedAtHead(dir));
@@ -1742,8 +1837,7 @@ export class Workspace {
       if(row.path!==expectedPath) throw Object.assign(new Error('workspace cleanup path mismatch'),{request_id:requestId,cleanup_integrity:true});
       if(treeAbsent&&(pathExistsOrThrow(row.path)||fs.lstatSync(worktrees,{throwIfNoEntry:false})?.isDirectory()!==true)) return null;
       if(!treeAbsent&&pathExistsOrThrow(row.path)) await gitAsync(['-C',mirror,'worktree','remove','--force',row.path]);
-      fs.rmSync(this.ignoredWrittenFile(requestId),{force:true});
-      this.store.db.prepare('DELETE FROM workspaces WHERE request_id=?').run(requestId);
+      this.forgetCheckout(requestId);
       return 'removed';
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
@@ -2882,7 +2976,10 @@ export class Workspace {
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a,dir));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
-    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
+    // A check of an ended attempt ran on another worker's tree: it is not this job's evidence.
+    const work=this.store.attemptWork(requestId);
+    const ran=this.store.db.prepare('SELECT j.claim_id job_claim,j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId);
+    const checks=work.rows(ran,'job_claim').map(({job_claim,...c})=>c).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
       // The diff the check started from is the diff_sha256 column, the one finish's covered() reads. A check with an install or build
       // phase has no input_diff_sha256 in its evidence (its check phase began on the private copy), so the evidence only vetoes a match.
       const matches=check.status!=='busy'&&diff.sha256!==null&&check.diff_sha256===diff.sha256&&(check.evidence?.input_diff_sha256??diff.sha256)===diff.sha256;
@@ -3235,7 +3332,7 @@ export class Workspace {
     if(!this.store.db.isTransaction)throw new Error('snapshot requires a caller-owned transaction');
     if(this.activeChecks.has(requestId)&&!whileCheckRuns)throw new Error('check still running');
     const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
-    if(!row)return null;
+    if(!row||!attemptWork(this.store.db,requestId).has(row.claim_id))return null;
     const result=this.result(requestId,claimId,subject,worker),request=this.store.assignmentMetadata(requestId);
     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request,row.path));
     if(result.diff_sha256!==diff.sha256||result.diff_bytes!==diff.bytes)
@@ -3408,5 +3505,5 @@ export class Workspace {
     }
     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
   }
-  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=readSealedArtifact(artifacts,row,row.kind==='patch'?SEALED_PATCH_MAX_BYTES:8*1024*1024);return {row,bytes}; }
+  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=readSealedArtifact(artifacts,row,['patch','set-aside-patch'].includes(row.kind)?SEALED_PATCH_MAX_BYTES:8*1024*1024);return {row,bytes}; }
 }

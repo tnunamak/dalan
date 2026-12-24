@@ -2,7 +2,7 @@
 // server, pairs a built-in demo worker through the real OAuth flow and finishes one job. Then it queues a second
 // job for the user's own worker, asks before approving that worker, and waits for its report.
 // Every bridge action is the ordinary `dalan` command or `src/server.mjs`, run as a child process with the trial home as HOME.
-import { terminalSafe } from './terminal-safe.mjs';
+import { terminalSafe, workerLines } from './terminal-safe.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -332,9 +332,9 @@ async function prepareDemoRepository(home, signal, tryAgain) {
 // The worker wrote the report; it reaches the terminal only through terminalSafe, right before the acceptance prompt.
 export function finishedNotice(jobId, job) {
   if (job.report?.outcome !== 'completed') {
-    return terminalSafe(`\nYour worker did not complete ${jobId}. Outcome: ${job.report?.outcome ?? 'unknown'}. Summary:\n${job.report?.summary ?? job.report?.result ?? '(empty)'}`);
+    return terminalSafe(`\nYour worker did not complete ${jobId}. Outcome: ${job.report?.outcome ?? 'unknown'}. Summary:\n${workerLines(job.report?.summary ?? job.report?.result ?? '(empty)')}`);
   }
-  return terminalSafe(`\n✔ Your worker finished ${jobId}. Report:\n${job.report?.result ?? '(empty)'}`);
+  return terminalSafe(`\n✔ Your worker finished ${jobId}. Report:\n${workerLines(job.report?.result ?? '(empty)')}`);
 }
 
 // Shared by runTry and its no-network regression: no non-completed report reaches ask or accept.

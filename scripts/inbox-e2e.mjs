@@ -219,7 +219,7 @@ try {
   await rpc('progress',{...q,note:hostile,blocker:true});
   box=await inbox(); assert.deepEqual(ids(box,'question'),[q.request_id]);
   const qi=box.items[0]; assert.equal(qi.status,'question'); assert.equal(qi.text,hostile.split('\n')[0]); assert.deepEqual(qi.next,questionSteps(q.request_id));
-  const safePlain=await cli('inbox','--producer',producer); assert.equal(safePlain.code,0,safePlain.stderr); assert(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u.test(safePlain.stdout),`plain inbox has terminal controls: ${JSON.stringify(safePlain.stdout)}`); assert.match(safePlain.stdout,/\\x1b\]8;;https:\/\/evil\.invalid\\x07/); assert.match(safePlain.stdout,/\\x0dspoof/);
+  const safePlain=await cli('inbox','--producer',producer); assert.equal(safePlain.code,0,safePlain.stderr); assert(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u.test(safePlain.stdout),`plain inbox has terminal controls: ${JSON.stringify(safePlain.stdout)}`); assert.match(safePlain.stdout,/\\u001b\]8;;https:\/\/evil\.invalid\\u0007/); assert.match(safePlain.stdout,/\\rspoof/);
   const logicalJson=await rawInbox('--producer',producer); assert.equal(logicalJson.items.find(i=>i.request_id===q.request_id).text,hostile.split('\n')[0],'JSON preserves logical worker text');
   const legacyLookup=await cli('questions',q.request_id,'--json'); assert.equal(legacyLookup.code,0,legacyLookup.stderr);
   assert.deepEqual(json(legacyLookup).questions,[]);
