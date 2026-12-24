@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "rv-117d for the whole release one commit before this head, after which only the place of one test in the list changed; the credential filter: sec-117-subset, sec-117-rule2 and eight rounds before them",
-    "head_sha": "d18efaed4c7e5843b61feb1b1ec6f3dae86d4853",
+    "review_id": "the credential filter: an independent review of this head with its own set, compared with 0.9.116, after four findings at 684a9b9df were repaired; the rest of the release: rv-117d, unchanged since except two changelog lines",
+    "head_sha": "be085c50e68a1acae6cbb18b74db86c8a9f35891",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.117",
     "release_id": "v0.9.117",
-    "commit": "d18efaed4c7e5843b61feb1b1ec6f3dae86d4853"
+    "commit": "be085c50e68a1acae6cbb18b74db86c8a9f35891"
   },
   "rollback_proof": {
     "status": "not_observed",
