@@ -11,7 +11,7 @@ const handle='sg_'+'h'.repeat(43), work='fixture_artifact_job', art='art_fixture
 const bytes=Buffer.from('B7-PARITY-1545\n'),sha256=createHash('sha256').update(bytes).digest('hex');
 const command={jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'dalan_work_artifact',
   arguments:{subagent_id:handle,request_id:work,artifact_id:art}}};
-function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false,badDigest=false,legacyOwner=false,httpWork=work,httpArtifact=art,omitIdentity=false}={}){
+function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false,badDigest=false,legacyOwner=false,httpWork=work,httpArtifact=art,omitIdentity=false,failGet=null,failArtifact=null}={}){
   const calls=[];
   const alternateOwnerAccess=()=> 'fixture-home-authority';
   const run=createRequesterWorkRoute({credential:value=>value===handle?'fixture-authority':'no authority',
@@ -19,6 +19,7 @@ function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false
     calls.push({route,options});
     if(foreign||legacyOwner&&options.token==='fixture-authority')
       throw Object.assign(new Error('private foreign diagnostic'),{owner_access_unavailable:true});
+    if(failGet)throw failGet;
     assert.equal(options.token,legacyOwner?'fixture-home-authority':'fixture-authority');
     if(route==='/get?id='+work+'&peek=1')return {request_id:wrongWork?'other_fixture_artifact_job':work,
       ...(wrongHandle?{subagent_id:'sg_'+'f'.repeat(43)}:legacyOwner?{}:{subagent_id:handle}),status:'claimed',
@@ -26,6 +27,7 @@ function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false
     assert.ok(['/artifact?id='+art,'/artifact?id='+art+'&work='+work].includes(route));
     assert.equal(options.responseType,'artifact');
     assert.equal(options.maxResponseBytes,512*1024);
+    if(failArtifact)throw failArtifact;
     return {bytes:mismatch?Buffer.from('B7-PARITY-xxxx\n'):bytes,sha256:wrongHeader?'0'.repeat(64):sha256,...(omitIdentity?{}:{requestId:httpWork,artifactId:httpArtifact})};
   }});
   return {calls,dispatch:()=>handleFrame(command,{requesterWork:run})};
@@ -55,6 +57,44 @@ test('foreign, wrong work or handle, unlisted and invalid metadata have one opaq
     assert.ok(!r.content.some(x=>x.type==='resource'));
     assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1']);
   }
+});
+// Before the bridge has returned the job to this caller, even slowness could say that the job exists.
+test('an unknown job, another\'s job, an unlisted file and a job read that fails give one answer, byte for byte',async()=>{
+  const http=(status,fields)=>Object.assign(new Error('private diagnostic'),{kind:'http',http_status:status,...fields});
+  const answers=[];
+  for(const flags of [{missing:true},{foreign:true},{wrongWork:true},{wrongHandle:true},
+    {failGet:http(404,{code:'unknown_request'})},{failGet:http(400,{owner_access_unavailable:true})},
+    {failGet:Object.assign(new Error('private diagnostic'),{kind:'transport'})},{failGet:http(503,{code:'bridge_quiescing'})},
+    {failGet:http(400,{code:'artifact_integrity_failure'})}]){
+    const f=fixture(flags);
+    answers.push(JSON.stringify(await f.dispatch()));
+    assert.ok(f.calls.every(x=>x.route.startsWith('/get?')),'no file is asked for');
+  }
+  assert.deepEqual([...new Set(answers)],[answers[0]]);
+  assert.match(answers[0],/not available to this session.*dalan_work_recover/);
+});
+test('the owner of a job hears that Dalan was too slow, or that the file changed, and what to do',async()=>{
+  const failed=(fields)=>({failArtifact:Object.assign(new Error('/private/path diagnostic'),fields)});
+  for(const [flags,code,next] of [
+    [failed({kind:'transport'}),'work_artifact_slow',/same call again/],
+    [failed({kind:'http',http_status:503,code:'bridge_quiescing'}),'work_artifact_slow',/same call again/],
+    [failed({kind:'http',http_status:400,code:'artifact_integrity_failure'}),'work_artifact_changed',/job again/],
+    [{mismatch:true},'work_artifact_changed',/job again/],
+    [{wrongHeader:true},'work_artifact_changed',/job again/],
+    [{wrongSize:true},'work_artifact_changed',/job again/],
+  ]){
+    const r=(await fixture(flags).dispatch()).result;
+    assert.equal(r.isError,true);
+    assert.equal(r.structuredContent.code,code);
+    assert.match(r.structuredContent.next_step,next);
+    assert.deepEqual(Object.keys(r.structuredContent).sort(),['acceptable','code','error','next_step','request_certainty','selected_worker']);
+    assert.doesNotMatch(JSON.stringify(r),/diagnostic|fixture_artifact_job|art_fixture_sealed|[a-f0-9]{64}/);
+  }
+  // Any other refusal, such as a missing file, is neither: it stays with the common answer.
+  const opaque=(await fixture({missing:true}).dispatch()).result;
+  for(const fields of [{kind:'http',http_status:503},{kind:'http',http_status:422,code:'artifact_secret_content'},
+    {kind:'http',http_status:400,owner_access_unavailable:true},{kind:'local',code:'admin_response_too_large'}])
+    assert.deepEqual((await fixture(failed(fields)).dispatch()).result,opaque);
 });
 test('known bound oversize returns conditional owner CLI guidance without fetching bytes',async()=>{
   const f=fixture({large:true}),r=(await f.dispatch()).result;
