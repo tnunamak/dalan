@@ -634,14 +634,14 @@ const codeMember = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\??\.([A-Za-z_$][
 const mixed = run => /\d/.test(run) && /[A-Za-z]/.test(run);
 const mixedRun = text => (text.match(/[\w+/=-]{6,}/g) ?? []).some(mixed) ||
   // The same in short groups, as in a1b2.c3d4.
-  (text.match(/[\w.:~]{6,}/g) ?? []).some(run => run.split(/[.:~]/).filter(mixed).length > 1);
-// A value inside brackets: a mixed run, or hyphenated words. Code puts spaces around a minus.
-const bracketedValue = text => mixedRun(text) || /[A-Za-z]-[A-Za-z]/.test(text);
+  (text.match(/[\w.:~#@|]{6,}/g) ?? []).some(run => run.split(/[.:~#@|]/).filter(mixed).length > 1);
+// A value inside brackets: a mixed run, a very long word without a capital, or hyphenated words. Code puts spaces around a minus.
+const bracketedValue = text => mixedRun(text) || /[a-z]{16,}|[A-Za-z]-[A-Za-z]/.test(text);
 const expressionStart = /^(?:[({[!]|\/[(\[\\^])/;
 const plainName = /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)*[)\]}]*$/;
 // No name in code: a very long word without a capital, or a word that another word follows (a passphrase without quotes).
 const bareWords = (value, after) => /[a-z]{16,}/.test(value) || (/[A-Za-z]$/.test(value) && !/^[({[!]*(?:await|async|new|typeof|function|void|yield)$/.test(value) &&
-  /^[ \t]+(?!(?:as|satisfies|in|of|instanceof|if|else|and|or|is|not)\b)[A-Za-z0-9]/.test(after));
+  /^[ \t]+(?!(?:as|satisfies|in|of|instanceof)\b)[A-Za-z0-9]/.test(after));
 const declaration = /(?:^|[^\w$.])(?:const|let|var)\s+$/;
 // `Bearer ${token}` in a template: a name only. A shell default, as in ${TOKEN:-value}, holds a value.
 const templatedHeader = /^["'`]?(?:Bearer|Basic|Token)\s+\$\{[A-Za-z_$][\w$.]*\}["'`]?[\s,;)}\]]*$/i;
@@ -916,7 +916,7 @@ function splitSiblings(raws, cleaned) {
     /^\W*(?:the|your|our|my|an?)\s/i.test(label) || /^\W*[a-z].*(?:token|key|credentials?)\W*$/s.test(label));
   // After any other short label, text that begins in lower-case may be the value; a sentence begins with a capital.
   const mayBeValue = (label, next) => words(label).length <= 6 && /^\W*[a-z]/.test(next);
-  const sentence = text => words(text).length > 1 && !mixedRun(words(text)[0]) && (/[.,:;?!\n]/.test(text.trim()) || words(text).length > 8);
+  const sentence = text => words(text).length > 1 && !mixedRun(words(text)[0]) && (/[.,:;?!]/.test(text) || words(text).length > 8);
   const prose = (label, next) => words(label).length > 1 && !plainLabel(label) && !mayBeValue(label, next) && sentence(next);
   const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
   const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);
@@ -926,8 +926,8 @@ function splitSiblings(raws, cleaned) {
   const named = filled.slice(0, -1).some(i => {
     if (correlation(i)) return false;
     // "true" or a very short piece between the two is no value. A field that is called "value" is one, also after a note.
-    const next = real.find(j => j > i);
-    return (next !== undefined && !correlation(next) && !prose(masked[i], masked[next]) && pair(i, next)) ||
+    const next = real.find(j => j > i && !correlation(j));
+    return (next !== undefined && !prose(masked[i], masked[next]) && pair(i, next)) ||
       valueFields.some(j => j > i && pair(i, j));
   });
   if (!named && !['', ' '].some(glue => hides(masked, remasked, glue))) return cleaned;

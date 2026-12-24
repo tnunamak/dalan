@@ -39,7 +39,7 @@ test('a secret in the same places is still hidden', () => {
     `const api_key = ${secret}`, `let password = ${secret.replaceAll('-', '')};`, `password: string|${secret}`,
     'const password = correcthorsebatterystaple;', 'const token = (correcthorsebatterystaple)', 'const token = [correcthorsebatterystaple]',
     'let passphrase = correct horse battery staple', 'const password = (correct horse battery staple)',
-    'password: check(hunter-staple)', 'const secret = [hunter-staple];', 'token: decode(ab12.cd34)', 'token: decode(a1b2.c3d4.e5f6.g7h8)', 'const token = decode(a1b2:c3d4:e5f6)', 'const token = (ab12~cd34~ef56~gh78)',
+    'password: check(hunter-staple)', 'token: getToken(verylonglowercaseword)', 'token: getToken(ab12#cd34)', 'const password = correct and horse battery', 'const secret = [hunter-staple];', 'token: decode(ab12.cd34)', 'token: decode(a1b2.c3d4.e5f6.g7h8)', 'const token = decode(a1b2:c3d4:e5f6)', 'const token = (ab12~cd34~ef56~gh78)',
     `api_key: decode(${secret})`, `const token = decode(${secret});`, `const token = (${secret})`,
   ]) assert.ok(maskText(line).includes('[redacted secret]') && !maskText(line).includes(secret), line);
 });
@@ -72,6 +72,7 @@ test('a name in one field and its value in the next is still hidden', () => {
     { note: 'the staging api auth access token', detail: 'correct horse, please rotate it soon' }, { note: 'staging token', detail: 'Now correct horse, please rotate it soon' },
     { note: 'Staging token', detail: '"correct horse", please rotate it soon' }, { note: 'the staging database admin user password', detail: 'Now correct horse, please rotate it soon' },
     { note: 'the staging session', detail: 'Now correct horse, please rotate it soon' }, { note: 'the staging database admin user access token', detail: 'Now correct horse, please rotate it soon' },
+    { label: 'password', request_id: 'req-123456', other: secret }, ['Rotate session', 'correct horse\nbattery'],
     { title: 'We rotated the api token', note: 'See the runbook for the rest.', value: secret }, ['api_token', '', secret],
     { title: 'Reset the staging admin password', body: 'correct horse battery staple' }, { field: 'password', required: 'true', example: secret },
     ['the staging database password', 'correct horse battery staple extra'], { status: 'Bearer', detail: secret + secret },
