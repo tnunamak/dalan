@@ -157,11 +157,20 @@ function readPendingInstall(file) {
   return value;
 }
 
-async function withRouteInstallLock(env, home, action) {
+async function withRouteInstallLock(env, home, action, { cleanUp = false } = {}) {
   const file = pendingInstallPath(env, home);
   fs.mkdirSync(path.dirname(file), { mode: 0o700, recursive: true });
-  const unlock = acquirePrivateLock(file + '.lock.sqlite', 'another service install or uninstall is already running');
-  try { return await action(); } finally { unlock(); }
+  const lock = file + '.lock.sqlite';
+  const unlock = acquirePrivateLock(lock, 'another service install or uninstall is already running', { removable: true });
+  try { return await action(); }
+  finally {
+    // An uninstall leaves nothing behind, unless a route operation is still recorded there. Deleted while the lock is held.
+    const done = cleanUp && !fs.existsSync(file);
+    try { if (done) fs.rmSync(lock, { force: true }); } finally { unlock(); }
+    if (done) for (const dir of [path.dirname(file), path.dirname(path.dirname(file))]) {
+      try { fs.rmdirSync(dir); } catch { break; } // not empty: something else is kept there
+    }
+  }
 }
 
 // A receipt may name its home through a symlink; compare resolved real paths, not spellings.
@@ -954,7 +963,7 @@ export async function uninstallService({ home, confirmRouteStop, revoke = [] }, 
     }
     try { return await uninstallServiceLocked({ home, confirmRouteStop, revoke: [...new Set(revoke)] }, seams); }
     finally { releaseUpdateLock?.(); }
-  });
+  }, { cleanUp: true });
 }
 
 async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams) {

@@ -406,6 +406,7 @@ try {
     }), /fixture user manager unavailable/);
     assert.equal(box.closed.length, 0, 'pending route stays owned until the service stop is confirmed');
     assert.equal(fs.readFileSync(pendingFile, 'utf8'), pending, 'failed stop retains the recovery journal');
+    assert.equal(fs.existsSync(pendingFile + '.lock.sqlite'), true, 'and its lock file');
     const events = [];
     const closeRoute = box.gozar.closeRoute;
     box.gozar.closeRoute = async request => { events.push('close'); return closeRoute(request); };
@@ -416,6 +417,21 @@ try {
     assert.ok(events.indexOf('close') > events.lastIndexOf('show'), 'release follows every service stop confirmation');
     assert.equal(box.closed.length, 1);
     assert.equal(fs.existsSync(pendingFile), false);
+  }
+
+  // After an uninstall Dalan leaves no lock file and no empty folder of its own in the config folder; what is not its own stays.
+  {
+    const box = seamsFor('config-leftovers', 'linux'), config = path.join(box.env.XDG_CONFIG_HOME, 'dalan');
+    const uninstall = () => uninstallService({ home: options(box).home, confirmRouteStop: async () => true }, box.seams);
+    await installService(options(box), box.seams);
+    assert.ok(fs.readdirSync(path.join(config, 'route-installs')).some(name => name.endsWith('.lock.sqlite')), 'the install made the lock file');
+    await uninstall();
+    assert.equal(fs.existsSync(config), false, 'nothing is left');
+    assert.equal(fs.existsSync(box.env.XDG_CONFIG_HOME), true, 'the config folder of the user stays');
+    fs.mkdirSync(path.join(config, 'route-installs'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(config, 'route-installs/other.json'), '{}');
+    await assert.rejects(uninstall(), /no Dalan service is installed/);
+    assert.deepEqual(fs.readdirSync(config, { recursive: true }).sort(), ['route-installs', 'route-installs/other.json'], 'the record of another install stays');
   }
 
   const linux = seamsFor('linux', 'linux');
