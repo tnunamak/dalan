@@ -130,4 +130,19 @@ test('a result of the last three hours is shown as unread before it counts as un
   assert.equal(status.result_decisions.undecided, 0);
   assert.match(formatStatusScreen(status, at), /2 finished results nobody has read/);
   assert.match(formatStatusSummary(status, at), /Unread results by reader/);
+  w.add(3, 2);
+  const mixed = { workers: [], ...w.store.statusUnreadStatus() };
+  mixed.unconsumed_results = { agent: { count: 3 } };
+  mixed.result_decisions = decisionCounts(w.store.db, 7, w.now);
+  for (const text of [formatStatusScreen(mixed, at), formatStatusSummary(mixed, at)]) assert.match(text, /1 result without a decision, 1 of them unread; 2 newer unread/);
+});
+
+test('a corrected result that nobody read is not unread: its correction counts', t => {
+  const w = world(t);
+  w.add(1, 2); w.add(2, 1);
+  const n = () => w.store.statusUnreadStatus().unconsumed_results.agent?.count;
+  assert.equal(n(), 2);
+  w.now += 120_000; // past the time that the count is kept
+  w.store.db.prepare("INSERT INTO job_revisions(request_id,prior_id,at) VALUES(?,?,?)").run(id(2), id(1), new Date(w.now).toISOString());
+  assert.equal(n(), 1);
 });

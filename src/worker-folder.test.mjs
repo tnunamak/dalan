@@ -629,8 +629,8 @@ test('agent settings in a commit that no branch has stop the job, and nothing el
     await assert.rejects(at(linkedSha, {}, { input: { input_patch: patch } }), /changes sent with this job/, patch.split('\n')[0]);
   await at(linkedSha, {}, { input: { input_patch: added('notes.md') } });
   // An excluded folder is left out of the sender's patch too, with all that is in it.
-  const less = await at(sha, {}, { input: { input_patch: added('private/deep/a.txt') + added('notes.md') }, scope_excluded: [{ path: 'private' }] });
-  assert.deepEqual([fs.existsSync(path.join(less, 'work', 'private')), fs.existsSync(path.join(less, 'work', 'notes.md'))], [false, true]);
+  const less = await at(sha, {}, { input: { input_patch: added('private/deep/a.txt') + added('notes.md') + added('app/[id]/x') + added('app/i/x') }, scope_excluded: [{ path: 'private' }, { path: 'app/[id]' }] });
+  assert.deepEqual(['private', 'notes.md', 'app/[id]', 'app/i/x'].map(name => fs.existsSync(path.join(less, 'work', name))), [false, true, false, true]);
   git(bare, 'update-ref', '-d', 'refs/heads/linked');
   // A pull request without such files is taken, and so is a commit that somebody with the right to push made.
   await at(offered('plain', 'notes.md'));

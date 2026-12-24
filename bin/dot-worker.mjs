@@ -2079,7 +2079,7 @@ async function main() {
               +`To undo it: git -C ${worktreeRoot(dir)??dir} apply -R ${keep}\n`
               +`Or run dalan apply ${id} --release (it changes no file), then revert the files by hand.`),{local_code:'stale_revision'});
           }
-          try { files=listPatchFiles(dir,patch); } catch { files=[]; } // for the warning below only
+          try { files=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { files=[]; } // for the warning below only
           if(reserved.state!=='applied') { const decided=await confirm(reserved.attempt); result={request_id:id,applied:true,dir,files,already_present:true,decision:decided.decision}; }
           else result={request_id:id,applied:true,dir,files,already_present:true,decision:'applied'};
         } else {
@@ -2087,7 +2087,7 @@ async function main() {
           catch(e) {
             // An open reservation and a tree that fits neither the base nor the patch: a run may have died mid-write.
             if(!open||!/git apply --check failed/.test(e.message)) throw e;
-            let names; try { names=listPatchFiles(dir,patch); } catch { names=[]; }
+            let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
             const top=worktreeRoot(dir)??dir;
             const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');
             throw new Error(`${id} has an apply in progress from an earlier run, and ${dir} matches neither the patch nor the base it applies to: the checkout may be partly changed (${e.message.replace(/^not applied: /,'')}).\n`

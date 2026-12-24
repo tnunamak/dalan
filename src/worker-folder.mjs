@@ -98,7 +98,7 @@ export async function prepareFolder(assignment, folder, env, { allowAgentSetting
     if (input.input_patch) {
       const file = path.join(ownFolder, 'sender.patch');
       fs.writeFileSync(file, input.input_patch);
-      const without = excluded.flatMap(name => [`--exclude=${name}`, `--exclude=${name}/*`]);
+      const without = excluded.map(name => name.replace(/[\\*?[\]]/g, '\\$&')).flatMap(name => [`--exclude=${name}`, `--exclude=${name}/*`]);
       let touched = [];
       const before = await linkedSettings();
       try {
