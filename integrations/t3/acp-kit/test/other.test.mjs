@@ -168,6 +168,33 @@ test('t3 envelope: a feedback line that the user wrote, or an unknown line, neve
   assert.ok(promptText([b(envelope('the task')), b(`${linked}\nA future line.`)]).startsWith('the task\n'), 'unknown line');
 });
 
+// What T3 0.1.18 (buildWorkspaceInstructions) makes of a repository "Example source" and a folder "Notes <old>" at ".../<notes>".
+const folders0118 = [
+  '<workspace_folders>',
+  'This project spans several folders. Each Git repository has its own history and branches: run Git commands inside the repository you change, and commit each one separately.',
+  '- Your working directory: /synthetic/project',
+  '- Example source (Git repository): /synthetic/project/source',
+  '- Notes old (folder): /synthetic/project/\u2039notes\u203a',
+  '</workspace_folders>',
+].join('\n');
+
+test('t3 envelope: the list of folders that T3 0.1.18 adds is removed with its runtime block', () => {
+  for (const line of ['', ...Object.values(feedback0118)]) for (const blocks of [info0118, `${info0118}\n\n${linking0118}`]) {
+    const tail = `${blocks}${line && `\n${line}`}\n\n${folders0118}`;
+    assert.equal(promptText([b(envelope('the task')), b(tail)]), 'the task', 'first message');
+    assert.equal(promptText([b('and now this'), b(tail)]), 'and now this', 'follow-up with the block');
+  }
+});
+
+test('t3 envelope: a list of folders that the user pasted stays whole', () => {
+  const tail = `${info0118}\n\n${linking0118}\n\n${folders0118}`;
+  for (const pasted of [`Why does T3 send this?\n\n${tail}`, `Why does T3 send this?\n\n${folders0118}`, folders0118]) {
+    assert.equal(promptText([b(pasted)]), pasted, 'follow-up without the block');
+    assert.equal(promptText([b(pasted), b(tail)]), pasted, 'follow-up with the block');
+    assert.equal(promptText([b(envelope(pasted)), b(tail)]), pasted, 'first message');
+  }
+});
+
 test('t3 envelope: user-written tags and unknown trailing text are kept', () => {
   const quoted = 'Explain this:\n<user_request>\nq\n</user_request>\nand <runtime_info>x</runtime_info> too';
   assert.equal(unwrapUserRequest(envelope(quoted)), quoted);
