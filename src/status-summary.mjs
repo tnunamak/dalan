@@ -247,7 +247,7 @@ export function statusVerdict(status, { now = Date.now(), cli = 'dalan' } = {}) 
   const summary = paused ? `Not healthy: the bridge is paused, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
     : !byWorker.length ? 'Not healthy: the bridge is running, but no worker is set up, so a job you queue will wait.'
       : !connected.length ? `Not healthy: the bridge is running, but no worker is connected (${byWorker.map(([name]) => name).join(', ')} has not called in the last 10 minutes), so a job you queue will wait.`
-        : agent ? `Healthy: the bridge is running and ${agent.agent} is connected, signed in from ${agent.signed_in_from}. In this trial its worker name is "${agent.worker}", and dalan_submit also takes the agent's own name.`
+        : agent ? `Healthy: the bridge is running and ${agent.agent} is connected, signed in from ${agent.signed_in_from}. In this trial its worker name is "${agent.worker}"${agent.name_not_accepted ? `. ${agent.name_not_accepted}` : ", and dalan_submit also takes the agent's own name."}`
         : `Healthy: the bridge is running and ${connected.join(', ')} ${connected.length === 1 ? 'is' : 'are'} connected.`;
   const next = paused ? `resume handing out jobs: ${cli} resume`
     : healthy ? 'submit a job with dalan_submit, then dalan_wait'

@@ -31,8 +31,29 @@ test('a job for another agent is refused, with who is connected and what not to 
 
 test('the address decides: an agent cannot take the jobs of another by calling itself so', () => {
   refusal('Muse', at(CHATGPT, 'Muse'));
-  for (const lookalike of ['https://agent.meta.ai.example.com/cb', 'http://agent.meta.ai/cb', 'https://meta.ai/cb'])
-    assert.equal(at(lookalike, 'Muse').known, false, lookalike);
+  for (const lookalike of ['https://agent.meta.ai.example.com/cb', 'http://agent.meta.ai/cb', 'https://meta.ai/cb', 'http://127.0.0.1:43111/callback']) {
+    const agent = at(lookalike, 'Muse'), error = refusal('Muse', agent);
+    assert.equal(error.code, 'agent_not_connected');
+    assert.match(error.message, /so nothing was sent\. The one connected agent is an agent that calls itself "Muse", signed in from \S+, which is not the known address of Muse$/, lookalike);
+    assert.equal(send('hosted', agent), 'hosted', 'the name of the worker still reaches it');
+  }
+});
+
+test('at an unknown address no spelling of a known agent counts', () => {
+  for (const name of ['muse', 'M.u.s.e', 'M\u00fcse', 'Muse Agent', 'ChatGPT', 'chat-gpt', 'Chat GPT 5', 'Claude', 'Claude Code', 'Cursor', '\u041cuse', '\uff2d\uff35\uff33\uff25'])
+    refusal(name, at('https://agent.example.com/cb', name));
+  // A program on this computer has no address of its own, and "Claude Code" is not the name of the app at the known address.
+  const here = 'http://localhost:43111/callback';
+  assert.equal(send('claude code', at(here, 'Claude Code')), 'hosted');
+  for (const name of ['Claude', 'chat gpt', '\u041cuse']) refusal(name, at(here, name));
+});
+
+test('the status does not offer a name that is refused', () => {
+  const verdict = agent => statusVerdict({ by_worker: { hosted: {} }, trial_agent: shownAgent(agent) }).summary;
+  const fake = verdict(at('https://agent.example.com/cb', 'Muse'));
+  assert.doesNotMatch(fake, /takes the agent's own name/);
+  assert.match(fake, /not the known address of Muse, so a job for that name is refused\.$/);
+  for (const agent of [at(MUSE), at('https://agent.example.com/cb', 'Helper Bot')]) assert.match(verdict(agent), /dalan_submit also takes the agent's own name\.$/);
 });
 
 test('at an unknown address the whole name the agent gave counts, and the sender is told that it is only a claim', () => {
@@ -55,7 +76,7 @@ test('a name that carries text for the sender stays one short quoted line', () =
 
 test('no name, and the name of the worker itself, are left as they are', () => {
   assert.equal(send(undefined, at(MUSE)), undefined);
-  assert.equal(send('hosted', at(CHATGPT)), 'hosted');
+  for (const name of ['hosted', 'Hosted', 'HOSTED']) assert.equal(send(name, at(CHATGPT)), 'hosted', name);
   assert.equal(agentOf(undefined, 'Muse'), null);
   const error = refusal('Muse', null);
   assert.match(error.message, /no agent is connected/);
