@@ -2359,9 +2359,9 @@ async function main() {
     default: throw new Error(`unknown command "${command}"`);
   }
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
-  if(endNote) console.error(endNote);
   // JSON and piped output keep a worker's words as sent, so stderr says what they are. A terminal's own views mark them.
   if(['get','wait','questions','inbox'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
+  if(endNote) console.error(endNote);
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.

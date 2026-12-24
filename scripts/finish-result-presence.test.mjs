@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { workerLines } from '../src/terminal-safe.mjs';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
 import {formatGetSummary,formatWaitLine} from '../src/get-summary.mjs';
@@ -85,7 +86,7 @@ test('explicit execution-risk refusals stay terminal and retain the original rep
   assert.match(saved.report.refusal_notice,/execution-risk check stopped it/);
  assert.match(saved.report.refusal_notice,/Dalan passes the job to no other worker\. Show your user this reason\..*do not send it to another worker without them\./);
  assert.doesNotMatch(saved.report.refusal_notice,/--worker/);
-  assert.ok(formatGetSummary(saved,{id,cli:'dalan'}).includes(text));
+  assert.ok(formatGetSummary(saved,{id,cli:'dalan'}).includes(workerLines(text))); // each line of a worker's text is marked
   assert.match(formatWaitLine({status:'finished',refusal_notice:saved.report.refusal_notice},{id,cli:'dalan'}),/execution-risk check stopped it/);
   assert.equal(saved.lifecycle_events.filter(event=>event.type==='claimed').length,1);
   assert.equal(saved.lifecycle_events.filter(event=>event.type==='queued').length,1);
