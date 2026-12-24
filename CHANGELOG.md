@@ -2,7 +2,7 @@
 
 ## 0.9.114
 
-You can send several jobs at once, your list of results opens faster, and a public trial tries again by itself when its link is not confirmed in time.
+You can send several jobs at once, your list of results reads only the jobs of your session, and a public trial tries again by itself when its link is not confirmed in time.
 
 ### Changes
 
