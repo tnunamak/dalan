@@ -16,7 +16,7 @@ function world(t) {
   t.after(() => { w.store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   w.add = (n, daysAgo, consumer = 'agent:mine') => {
     const at = new Date(w.now - daysAgo * DAY).toISOString(), { db } = w.store;
-    db.prepare("INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,source,task_kind,consumer) VALUES(?,'{}','h','','','finished',?,'agent','review',?)").run(id(n), at, consumer);
+    db.prepare("INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,source,task_kind,target_worker,consumer) VALUES(?,'{}','h','','','finished',?,'agent','review','dot',?)").run(id(n), at, consumer);
     db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r',?,?)").run(id(n), `claim_${n}`, `report_00000000-0000-0000-0000-${String(n).padStart(12, '0')}`, at);
   };
   w.note = (consumer = 'agent:mine') => openResultsNote(w.store, consumer, 7);
