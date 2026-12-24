@@ -4,7 +4,7 @@ Most cloud agents cannot receive a push from your bridge. They act only when som
 
 Worker support depends on the client and its scheduling features. See [Workers](workers/README.md).
 
-Start a new [ChatGPT worker](chatgpt-worker-onboarding.md) or [Claude worker](claude-worker-onboarding.md) with a manual, repository-free, execution-none smoke. These recipes do not establish background-worker availability. Leave schedules and hooks off until a separately authorized, vendor-specific acceptance run; the optional patterns below are not onboarding defaults.
+Start a new [ChatGPT worker](chatgpt-worker-onboarding.md) or [Claude worker](claude-worker-onboarding.md) with a manual, repository-free, execution-none smoke. These recipes do not establish background-worker availability. Leave schedules and hooks off until that first job works. For Muse, Dalan then prints one text to paste, which makes it check by itself ([Muse](workers/muse.md#let-muse-check-by-itself)). The other patterns below are optional.
 
 ## What one run does
 
@@ -135,6 +135,14 @@ An unclaimed job stays queued unless a cancellation rule applies. **Preparation 
 
 ## Vendor notes
 
-Scheduling and hook support vary by product, account and workspace policy. Check the vendor's current documentation and the controls available in the intended account before choosing a pattern. Dalan supplies neither a scheduler nor a worker-start command. Until that account's scheduled or hook-driven path has completed a real job, use the manual pattern above.
+Scheduling and hook support vary by product, account and workspace policy. Check the vendor's current documentation and the controls available in the intended account before choosing a pattern. Dalan supplies neither a scheduler nor a worker-start command; the vendor's own schedule does the work. Until that account's scheduled or hook-driven path has completed a real job, use the manual pattern above.
+
+| App | By itself, after one pasted text | Shortest interval | An empty check | Asks a person first |
+|---|---|---|---|---|
+| Muse | Yes on one account (its plan was not recorded): `dalan worker prompt NAME --for muse` | Not published; 15 minutes works | Uses some allowance; amount not published | Did not on that account; Meta says it can |
+| ChatGPT scheduled task | No: a write can pause the task until you approve it | 1 hour on paid plans, 1 day on Free | Can use your plan allowance | Yes by default, for each new chat |
+| ChatGPT worker that subscribed to Dalan's event | Works on one account; not tested on a new one | No interval | None | Not known for a new account |
+
+Vendor facts read on 2026-12-23 from the pages linked in the [Muse](workers/muse.md) and [ChatGPT](workers/chatgpt.md) guides.
 
 More detail: the "Wake signal for hook-driven workers" section of [portable-auth-profile.md](portable-auth-profile.md) and the hook-driven worker example in [scripts/live-trial/README.md](https://github.com/tnunamak/dalan/blob/main/scripts/live-trial/README.md).

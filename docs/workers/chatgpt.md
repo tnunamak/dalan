@@ -13,7 +13,9 @@ Exact screens and checks: [connect ChatGPT](../connect-chatgpt.md) and [ChatGPT 
 
 ## What to expect
 
-- ChatGPT acts when you message it. A subscribed ChatGPT worker can also be woken by Dalan's `assignment.available` event; see [waking a worker](../pull-workers.md).
+- A ChatGPT chat acts when you message it. For each job, tell it: "Take the next Dalan job."
+- Do not rely on a ChatGPT scheduled task to take jobs. By default ChatGPT asks you before a connector writes ([custom MCP servers](https://developers.openai.com/api/docs/guides/custom-mcp-server)), and a scheduled task that needs approval pauses until you review it ([scheduled tasks](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt)). Taking and finishing a job are writes. Paid plans can run a task at most once an hour, and Free once a day.
+- A ChatGPT worker that subscribed to Dalan's `assignment.available` event starts by itself. This works on the bridge measured below. It is not tested on a new account; see [waking a worker](../pull-workers.md).
 - ChatGPT ends a single tool call after about 60 seconds. If `finish` times out while Dalan runs checks, the worker calls `finish` again and gets the same result.
 - Usage counts against the ChatGPT account's own limits.
 

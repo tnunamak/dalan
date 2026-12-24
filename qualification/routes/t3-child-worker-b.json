@@ -23,7 +23,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:360#9da7ae727b25",
+        "bin/dot-acp-agent.mjs:362#9da7ae727b25",
         "scripts/acp-e2e.mjs",
         "scripts/acp-review-test.mjs"
       ]
@@ -54,7 +54,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:990#3f55e4a05d29",
+        "bin/dot-acp-agent.mjs:992#3f55e4a05d29",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -74,7 +74,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1074#e863f6c78c8f",
+        "bin/dot-acp-agent.mjs:1076#e863f6c78c8f",
         "scripts/acp-e2e.mjs"
       ]
     }
@@ -103,7 +103,7 @@
   "limits": [
     "Qualified by the 2026-12-18 live wave on 0.9.90 candidate facade on bridge 0.9.89 (commit 5576cb05) with Muse as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs. The pin was renewed on 2026-12-23 for 0.9.113: since the facade that was run in T3 (sha256 4a5b9012b5a4), the only change is how it shows a worker's words (progress notes, question texts and the waiting line are quoted or prefixed and say that they are the worker's). This version was not run in T3 again: every observation and date in this record is of the earlier version. Any further edit to the facade changes the hash and reads unqualified (src/caller-route-status.mjs) until a live wave records it.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
-    "The facade has one worker-specific branch: the second hosted worker's own decision-token prefix (src/acp-bridge.mjs:100-102#4df1731f4a2f, exercised by scripts/acp-review-test.mjs:1768#eed035200794). Every other capability inherits the probe bound to the first hosted worker; the live wave must show each one against the second hosted worker. Its build directive is refused (src/acp-bridge.mjs:437#b84abad3e6c8)."
+    "The facade has one worker-specific branch: the second hosted worker's own decision-token prefix (src/acp-bridge.mjs:110-112#4df1731f4a2f, exercised by scripts/acp-review-test.mjs:1768#eed035200794). Every other capability inherits the probe bound to the first hosted worker; the live wave must show each one against the second hosted worker. Its build directive is refused (src/acp-bridge.mjs:447#b84abad3e6c8)."
   ],
   "route": {
     "route_id": "t3-child-worker-b",

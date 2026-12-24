@@ -8,12 +8,30 @@ Muse, Meta's hosted agent, can claim Dalan jobs through a remote MCP server. It 
 2. In Muse, add a remote MCP server with the full private connector URL and start its sign-in. Muse's callback is `https://agent.meta.ai/api/hatch/oauth/callback`.
 3. On the bridge computer, compare the code with `dalan connect pending`, then `dalan connect approve CODE --worker muse`.
 4. Submit a job with `--worker muse`, and ask Muse to claim and finish that request ID.
+5. To stop asking for each job, paste the text that `connect approve` printed into Muse, once. See [let Muse check by itself](#let-muse-check-by-itself).
 
 Full walk-through, from Codex CLI as the requester: [Codex CLI to Muse](../codex-to-muse.md).
 
+## Let Muse check by itself
+
+`dalan connect approve` prints a text for Muse. To print it again:
+
+```sh
+dalan worker prompt muse --for muse
+```
+
+Paste it into Muse once. It asks Muse for a recurring task that checks for Dalan jobs every 15 minutes, takes one job in each run, finishes it, and stays silent when there is no job.
+
+- **Waiting time.** A job waits up to about 15 minutes. If several jobs wait, each check takes one.
+- **Cost.** Each check uses some of your Muse allowance, also when there is no job. Meta does not publish how much.
+- **Permission.** If Muse asks you to allow something, jobs wait until you do. Meta says that Muse does not take many important actions without your approval by default, and that you can change this in Settings ([Connectors](https://www.meta.com/help/superintelligence/1687253048996149/)).
+- **Stop.** Tell Muse "Stop checking for Dalan jobs", or tap the Assistant icon, then Upcoming. The task has no end date: Meta says recurring tasks continue until you cancel them ([Muse help](https://www.meta.com/help/superintelligence/1484325780075655/)).
+
+What is proved: on 2026-10-23, on one account, a similar text made Muse check every 15 minutes. Its first scheduled run took and finished two jobs with nobody present, and Muse asked for no permission. The plan of that account was not recorded, and the exact text above has not run in Muse yet. Meta's pages do not state a shortest interval, or whether a recurring task may use a custom connector.
+
 ## What to expect
 
-- To take work without a person, Muse needs a wake hook on its side that checks the worker's signal URL (`dalan connect signal-token --worker muse`) and starts a run when work is waiting. See [waking a worker](../pull-workers.md).
+- For a shorter wait than 15 minutes, Muse needs a wake hook on its side that checks the worker's signal URL (`dalan connect signal-token --worker muse`) and starts a run when work is waiting. See [waking a worker](../pull-workers.md).
 - A Muse run ends after about 10 minutes. Size jobs to finish, or save progress, within about 6 minutes of the run's start.
 
 ## Field notes from one bridge
@@ -50,7 +68,7 @@ The account holder handles the Muse account sign-in and vendor trigger. The auth
 ### How to check
 Use `dalan connect list` (`revoked_at: null` for intended built-in connection), `dalan worker list NAME --json` (intended repo grants), and `dalan get REQUEST_ID --json` (actual worker/executor). In `dalan status --json`, look for recent `last_worker_call_at`/`last_list_pending_at`, no `stale_claims`, and pickup when eligible with capacity (`claimed_outer_count`, `max_claimed_outer_assignments`, `queue_classes`). Poll-only needs fresh authenticated pulls; subscribed mode also needs an unexpired subscription and actual wake/pickup.
 ### Known limit
-Dalan cannot start Muse by queueing work alone. A run needs a verified path from an event to a Muse run: Muse subscribes with `events/subscribe` for `assignment.available` on the approved connection, serves a verified HTTPS callback that returns 2xx and the exact challenge, checks signed events, drops duplicate event IDs, starts a fresh poll and claim, and renews before `refreshBefore`. Bridge configuration cannot supply the callback or the vendor start hook, and a 2xx reply proves only transport, not pickup. Muse uses the signal-hook path instead (see How a run starts); the Events path is not configured. Source: src/server.mjs (events/subscribe), docs/codex-to-muse.md, docs/pull-workers.md.
+Dalan cannot start Muse by queueing work alone. Muse starts by its own recurring task or signal hook. For Dalan's event to start it, it would need a verified path from an event to a Muse run: Muse subscribes with `events/subscribe` for `assignment.available` on the approved connection, serves a verified HTTPS callback that returns 2xx and the exact challenge, checks signed events, drops duplicate event IDs, starts a fresh poll and claim, and renews before `refreshBefore`. Bridge configuration cannot supply the callback or the vendor start hook, and a 2xx reply proves only transport, not pickup. Muse uses the signal-hook path instead (see How a run starts); the Events path is not configured. Source: src/server.mjs (events/subscribe), docs/codex-to-muse.md, docs/pull-workers.md.
 ### Known faults
 Reported incident: no Muse subscription, claims only on polls. Fixed by the signal hook measured above; check observed polls in the request log, not merely whether the bridge sent an event.
 Source: [Muse setup](../codex-to-muse.md), [acceptance sheet](../trials/muse.md), [liveness](../connection-longevity.md).
