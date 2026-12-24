@@ -476,11 +476,19 @@ function patchPaths(patch) {
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
     if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&!namesPath(line,`--- a/${current}`))throw new Error('patch header path mismatch');oldHeader=true;}
     if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&!namesPath(line,`+++ b/${current}`))throw new Error('patch header path mismatch');newHeader=true;}
-    if(/^(new file mode|old mode|new mode) (120000|160000)/.test(line)||/^(rename|copy) (from|to) /.test(line)) throw new Error('symlink, submodule or rename denied');
+    if(modeOfNoFile(line)||/^(rename|copy) (from|to) /.test(line)) throw new Error('symlink, submodule or rename denied');
   }
   if(current&&oldHeader!==newHeader) throw new Error('incomplete patch headers');
   if(!found.length||found.length>200) throw new Error('invalid patch file count');
   return [...new Set(found)];
+}
+// Git reads a mode as an octal number, with blanks and zeros before it. So the number decides, not its spelling: only an
+// ordinary file passes, and what is no plain number does not.
+function modeOfNoFile(line) {
+  const mode=/^(?:new file mode|old mode|new mode) (.*)$/s.exec(line)?.[1];
+  if(mode===undefined) return false;
+  const octal=/^[0-7]{1,12}(?=\s*$)/.exec(mode)?.[0];
+  return octal===undefined||![0,0o100000].includes(Math.floor(Number.parseInt(octal,8)/0o10000)*0o10000);
 }
 export function validateIntegrationPatch(dir,patch,assignment) {
   const files=patchPaths(Buffer.from(patch).toString('utf8'));
@@ -491,6 +499,18 @@ export function validateIntegrationPatch(dir,patch,assignment) {
     if(isGenerated(file)&&!existsAtHead(dir,file)) throw coded('generated_path',`${file} is a new file under a build-output directory`);
   }
   return files;
+}
+// A file that a check may have left in a job's folder. A link to a device or a pipe would never end, and it would stop
+// Dalan for everyone; so would a file without a sensible size.
+const ORDINARY_BYTES=64*1024*1024;
+export function readOrdinary(file) {
+  let fd;
+  try {
+    fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK);
+    const stat=fs.fstatSync(fd);
+    return stat.isFile()&&stat.size<=ORDINARY_BYTES?fs.readFileSync(fd):null;
+  } catch { return null; }
+  finally { if(fd!==undefined) fs.closeSync(fd); }
 }
 function newFilePatchHint(file,scope,implementation=false) {
   const creatable = scope?.outputs?.has(file) === true;
@@ -2132,7 +2152,7 @@ export class Workspace {
   dependenciesUnsupported(assignment,dir,worker='dot') {
     try {
       if(dir) {
-        const read=file=>{try{return fs.readFileSync(path.join(dir,file));}catch{return null;}};
+        const read=file=>readOrdinary(path.join(dir,file));
         return unsupportedDependencies(read('package.json'),read('package-lock.json'))??goModulesUnsupported(read('go.mod'),read('go.work'))??pnpmUnsupported(read);
       }
       // The pinned base commit never changes, so its verdict is memoised (most recently used 256 kept): claim and get poll often,
@@ -2861,7 +2881,7 @@ export class Workspace {
       if(classified.kind==='npm' && unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
     }
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
-    const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
+    const pnpmInputs=()=>{try{return pnpmInputFiles(readOrdinary(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
     if(pnpmFiles) {
       // A matching cache identity only proves these working-tree inputs

@@ -29,7 +29,7 @@ import { signInEnding } from './client-approval.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
-export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--show-output] -- COMMAND...';
+export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--show-output] [--allow-agent-settings] -- COMMAND...';
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
 const RESULT_BYTES = 262_144; // the longest result finish takes
 const SAID_BYTES = 120 * 1024; // of the start of what the command says, and as much of its end
@@ -42,17 +42,18 @@ export function parseRunArgs(argv) {
   const bad = why => new Error(`${why}\n${RUN_USAGE}`);
   if (!name || name.startsWith('-')) throw bad('Name the worker.');
   if (!command.length) throw bad('Put the command to run after "--".');
-  let max = '60m', quiet = false, showOutput = false;
+  let max = '60m', quiet = false, showOutput = false, allowAgentSettings = false;
   for (let i = 0; i < options.length; i++) {
     if (options[i] === '--quiet') quiet = true;
     else if (options[i] === '--show-output') showOutput = true;
+    else if (options[i] === '--allow-agent-settings') allowAgentSettings = true;
     else if (options[i] === '--max') max = options[++i] ?? '';
     else throw bad(`Unknown option ${JSON.stringify(options[i])}.`);
   }
   const time = /^([1-9]\d{0,5})(s|m|h)$/.exec(max);
   if (!time) throw bad('--max is a time such as 90s, 60m or 2h.');
   if (quiet && showOutput) throw bad('Use --quiet or --show-output, not both.');
-  return { name, command, quiet, showOutput, max, maxMs: Number(time[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[time[2]] };
+  return { name, command, quiet, showOutput, allowAgentSettings, max, maxMs: Number(time[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[time[2]] };
 }
 
 const repositoryOf = assignment => assignment.inputs?.find(input => input.github_repo);
@@ -168,7 +169,7 @@ export function middleCut(text, limit = RESULT_BYTES) {
 export async function runWorker(options, deps = {}) {
   // Without it Dalan cannot tell which programs are your project's, and keep them from the command.
   if (STARTED_IN === null) throw new Error('The folder you are in was deleted. Go to another folder and run the command again.');
-  const { name, command, quiet, showOutput, max, maxMs } = options;
+  const { name, command, quiet, showOutput, allowAgentSettings, max, maxMs } = options;
   const env = deps.env ?? process.env, out = deps.out ?? process.stdout, stop = deps.stop ?? new AbortController().signal, force = deps.force ?? new AbortController().signal;
   const err = deps.err ?? process.stderr;
   const quick = Number(readFixtureEnv('DALAN_TEST_WORKER_RUN_MS', env)) || 0;
@@ -488,7 +489,7 @@ export async function runWorker(options, deps = {}) {
         refusedForTools = changesCode(assignment) && toolsOff();
         // The sender reads this: no path of yours, so no DALAN_HOME. Your terminal gets the line with it.
         if (refusedForTools) throw fault('needs_decision', `repository tools are off for "${name}", so Dalan could not take a change back. The command was not started. Turn them on: dalan service workspace on`);
-        start = await prepareFolder(assignment, folder, commandEnv(yours, secrets()));
+        start = await prepareFolder(assignment, folder, commandEnv(yours, secrets()), { allowAgentSettings });
       }
       catch (error) {
         // With the tools off nothing ran and nobody decided anything, so the code says that this worker cannot do the

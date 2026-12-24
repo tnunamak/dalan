@@ -15,6 +15,7 @@ import { assertPatchToApply } from '../src/patch-evidence-binding.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 import { publisherRemote } from '../src/publisher-credential.mjs';
+import { warnLater } from '../src/runs-later.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
@@ -279,7 +280,7 @@ test('recording a decision and applying locally do not go through publication', 
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, decideWords, option,
     parsedArgs, refuseParsedUnknown, refuseUnknownOptions, indexArtifacts, download, applyPatch, resolveUploadedApplyPatch,
-    patchMatchesWorktree, worktreeRoot, listPatchFiles, materialize, readMaterializeGrant, assertPatchToApply,
+    patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, materialize, readMaterializeGrant, assertPatchToApply,
   } = fakes;
   const json = true;
   let result, plainOutput = false;
@@ -305,7 +306,7 @@ test('recording a decision and applying locally do not go through publication', 
     refuseUnknownOptions: verb => { assert.equal(verb, 'apply'); return id; },
     indexArtifacts: () => {}, download: () => { events.push('download-sealed'); },
     resolveUploadedApplyPatch: unexpected, patchMatchesWorktree: unexpected, worktreeRoot: unexpected,
-    listPatchFiles: unexpected, materialize: unexpected, readMaterializeGrant: unexpected,
+    listPatchFiles: unexpected, warnLater: () => '', materialize: unexpected, readMaterializeGrant: unexpected,
     applyPatch: ({dir: checkout, checkOnly}) => {
       assert.equal(checkout, dir);
       events.push(checkOnly ? 'check-local' : 'write-local');
@@ -1045,7 +1046,7 @@ test('a resumed apply confirms an already-present patch whose artifact records n
   const AsyncFunction = (async () => {}).constructor;
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
-    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash, assertPatchToApply,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, createHash, assertPatchToApply,
   } = fakes;
   const json = true;
   let result, plainOutput = false;
@@ -1072,7 +1073,7 @@ test('a resumed apply confirms an already-present patch whose artifact records n
     refuseUnknownOptions: () => id, indexArtifacts: () => {},
     download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
     resolveUploadedApplyPatch: () => assert.fail('the recorded patch artifact is downloaded directly'),
-    patchMatchesWorktree: () => true, worktreeRoot: () => checkout, listPatchFiles: () => [],
+    patchMatchesWorktree: () => true, worktreeRoot: () => checkout, listPatchFiles: () => [], warnLater,
     applyPatch: () => assert.fail('an already-present tree is confirmed, never rewritten'),
     request: async (route, method, body) => {
       if (route === '/get?id=' + id) return got;
@@ -1099,7 +1100,7 @@ test('an open apply keeps its recovery steps when the base is missing or the job
   const AsyncFunction = (async () => {}).constructor;
   const cli = new AsyncFunction('command', 'args', 'fakes', `const {
     fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
-    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash, assertPatchToApply,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, createHash, assertPatchToApply,
   } = fakes;
   const json = true;
   let result, plainOutput = false;
@@ -1116,7 +1117,7 @@ test('an open apply keeps its recovery steps when the base is missing or the job
     refuseUnknownOptions: () => id, indexArtifacts: () => {},
     download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
     resolveUploadedApplyPatch: () => assert.fail('the recorded patch artifact is downloaded directly'),
-    patchMatchesWorktree: () => patchHere, worktreeRoot: () => checkout, listPatchFiles: () => ['item.txt'],
+    patchMatchesWorktree: () => patchHere, worktreeRoot: () => checkout, listPatchFiles: () => ['item.txt'], warnLater,
     applyPatch: () => { throw new Error('not applied: git apply --check failed: item.txt does not match'); },
     request: async (route, method, body) => {
       if (route === '/get?id=' + id) return {

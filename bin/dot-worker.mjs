@@ -80,7 +80,7 @@ import { publicationLedgerOver } from '../src/publication-operations-client.mjs'
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
-import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
+import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs'; import { warnLater } from '../src/runs-later.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
 import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
@@ -2009,7 +2009,8 @@ async function main() {
       if(got.report?.workspace_evidence?.local_attachment) {
         // A job that used sent local changes applies only onto a checkout that still holds exactly those changes.
         result=await applyLocalAttachmentResult({id,dir,request:(route,method,payload)=>request(route,method,payload,headers)});
-        if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}`; plainOutput=true; }
+        const warning=warnLater(result);
+        if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}${warning}`; plainOutput=true; }
         break;
       }
       // A job revised before any reservation is refused here, and again by the bridge when the apply is reserved. An open
@@ -2108,8 +2109,9 @@ async function main() {
           }
         }
       } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
-      if(!json&&result.already_present) { result=`the patch was already in ${dir}; recorded decision applied for ${id} without writing`; plainOutput=true; }
-      else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}`; plainOutput=true; }
+      const warning=warnLater(result);
+      if(!json&&result.already_present) { result=`the patch was already in ${dir}; recorded decision applied for ${id} without writing${warning}`; plainOutput=true; }
+      else if(!json) { const {files}=result; result=`applied ${files.length} file${files.length===1?'':'s'} in ${dir}; recorded decision applied for ${id}\n${files.map(f=>'  '+f).join('\n')}${warning}`; plainOutput=true; }
       break;
     }
     case 'integrate': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('integrate requires request id'); const revision=option('--revision'), receipt=option('--receipt');
@@ -2398,7 +2400,7 @@ async function main() {
   }
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   // JSON and piped output keep a worker's words as sent, so stderr says what they are. A terminal's own views mark them.
-  if(['get','wait','questions','inbox'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
+  if(['get','wait','questions','inbox','submit'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
   if(endNote) console.error(endNote);
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one

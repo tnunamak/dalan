@@ -13,6 +13,7 @@ import { validateIntegrationPatch } from './workspace.mjs';
 import { endCommand } from './worker-command.mjs';
 import { lintLocalAttachmentPatch } from './local-attachment-route.mjs';
 import { runWorker } from './worker-run.mjs';
+import { runsLater } from './runs-later.mjs';
 
 const user = scratchDir('wf-user-'), host = scratchDir('wf-host-');
 const source = path.join(host, 'source');
@@ -582,4 +583,49 @@ test('a lost answer to taking a job, and then a killed runner: the job is done o
   const job = await w.job(id);
   assert.equal(job.status, 'finished');
   assert.equal(job.timing.attempts.length, 1);
+});
+
+// Claude Code, OpenCode and others run hooks, plugins and tool servers of the folder they start in, before they read a
+// word of the job. Somebody who may not push to a repository can still offer a commit of it: a pull request from a fork.
+test('agent settings in a commit that no branch has stop the job, and nothing else does', async () => {
+  const bare = path.join(host, 'ex', 'repo'), make = scratchDir('wf-fork-');
+  execFileSync('git', ['clone', '-q', `file://${bare}`, path.join(make, 'fork')]);
+  const fork = path.join(make, 'fork');
+  const offered = (name, file, target = 'refs/pull/7/head') => {
+    git(fork, 'checkout', '-q', '-B', name, sha);
+    const at = path.join(fork, file);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.writeFileSync(at, '{}\n');
+    git(fork, 'add', '-A', '-f'); git(fork, 'commit', '-qm', name);
+    git(fork, 'push', '-q', '-f', 'origin', `HEAD:${target}`);
+    return git(fork, 'rev-parse', 'HEAD');
+  };
+  const at = (commit, options, more = {}) => {
+    const folder = path.join(scratchDir('wf-job-'), 'job');
+    return prepareFolder({ ...assignment, ...more, inputs: [{ github_repo: 'ex/repo', base_sha: commit, ...more.input }] }, folder, env, options).then(() => folder);
+  };
+  for (const [i, file] of ['.claude/settings.json', '.mcp.json', '.opencode/plugin/x.js', 'opencode.jsonc', '.codex/config.toml', '.Claude/settings.json', '.claude', '.mcp.j\u017fon', 'node_modules/.bin/opencode', 'sub/.claude/skills/a/SKILL.md'].entries()) {
+    const commit = offered(`stranger-${i}`, file);
+    await assert.rejects(at(commit), error => error.blocked === 'needs_decision' && error.message.includes(file) && /--allow-agent-settings/.test(error.message) && !error.message.includes(user), file);
+    assert.ok(fs.existsSync(path.join(await at(commit, { allowAgentSettings: true }), 'work', file)), 'the owner may take it all the same');
+  }
+  // Under review the changed commit is the one the agent starts on.
+  const change = offered('review', '.claude/settings.json');
+  await assert.rejects(at(sha, {}, { execution_scope: 'read_only', input: { head_sha: change } }), /on no branch of ex\/repo/);
+  // The same change sent as a patch on a commit of the repository: the sender had checked it out.
+  const patchOfChange = git(fork, 'diff', '--binary', sha, change) + '\n';
+  await assert.rejects(at(sha, {}, { input: { input_patch: patchOfChange } }), error => error.blocked === 'needs_decision' && /changes sent with this job/.test(error.message) && error.message.includes('.claude/settings.json'));
+  assert.ok(fs.existsSync(path.join(await at(sha, { allowAgentSettings: true }, { input: { input_patch: patchOfChange } }), 'work', '.claude', 'settings.json')));
+  // A pull request without such files is taken, and so is a commit that somebody with the right to push made.
+  await at(offered('plain', 'notes.md'));
+  const pushed = offered('team', '.claude/settings.json', 'refs/heads/team');
+  const folder = await at(pushed);
+  assert.ok(fs.existsSync(path.join(folder, 'work', '.claude', 'settings.json')));
+  assert.equal(fs.existsSync(path.join(folder, 'dalan', 'branches.git')), false);
+  git(bare, 'update-ref', '-d', 'refs/heads/team');
+});
+
+test('dalan apply names the files that can run code later', () => {
+  const later = ['.husky/pre-commit', 'package.json', 'web/package.json', '.github/workflows/ci.yml', '.claude/settings.json', '.vscode/tasks.json', '.envrc', 'Makefile', '.gitattributes', 'mise.toml', '.cargo/config.toml', 'AGENTS.md'];
+  assert.deepEqual(runsLater([...later, 'src/a.mjs', 'README.md', 'docs/package.json.md', '.github/readme/a.gif', 'claude/x']), later);
 });

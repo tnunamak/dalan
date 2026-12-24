@@ -6,6 +6,11 @@
 
 ### Changes
 
+- **`dalan worker run` checks a job's commit before it starts your agent.** `--allow-agent-settings` takes a commit that it refuses. See the page about `worker run`.
+- **`dalan apply` names the changed files that can run code on your computer later,** such as commit hooks, `package.json` and agent settings.
+- **The check of a worker's patch and the reading of a job's files are stricter.**
+- **A worker's words are marked as data in two more places:** in the output of `dalan submit --wait`, and in what the Dalan plugin tells your agent at its start.
+- **Several pages are corrected:** what a draft pull request needs, how to add a worker later, what a worker on your own computer can read, and, in SECURITY.md, what the public address of the trial opens.
 - **The status numbers no longer include work that is settled.** A job counts as on hold only while it is held. A message or an alert leaves the count when its job was decided or cancelled, or when its cause has ended. Nothing leaves it by age. Before, an old installation could show hundreds of jobs on hold and thousands of unread results that needed nobody.
 - **The line about results tells two things apart:** how many have no decision, and how many of those nobody has read.
 - **The note about long jobs for Muse says what was measured.** It no longer speaks of stretches of ten minutes: Muse has finished jobs of up to 65 minutes, but it hands long ones back more often.

@@ -683,7 +683,8 @@ test('inside a job the dalan command reads, and refuses what would send work or 
 });
 
 test('the command line is read as written, and the command gets your environment without Dalan in it', () => {
-  assert.deepEqual(parseRunArgs(['a', '--max', '90s', '--', 'x', '--help', '--']), { name: 'a', command: ['x', '--help', '--'], quiet: false, showOutput: false, max: '90s', maxMs: 90_000 });
+  assert.deepEqual(parseRunArgs(['a', '--max', '90s', '--', 'x', '--help', '--']), { name: 'a', command: ['x', '--help', '--'], quiet: false, showOutput: false, allowAgentSettings: false, max: '90s', maxMs: 90_000 });
+  assert.equal(parseRunArgs(['a', '--allow-agent-settings', '--', 'x']).allowAgentSettings, true);
   for (const bad of [[], ['a'], ['a', '--'], ['--', 'x'], ['a', '--max', '1d', '--', 'x'], ['a', '--fast', '--', 'x'], ['a', '--quiet', '--show-output', '--', 'x']]) assert.throws(() => parseRunArgs(bad), /usage: dalan worker run/);
   assert.equal(resolveHelp(['worker', 'run', 'a', '--', 'x', '--help']), null);
   assert.match(resolveHelp(['worker', 'run', '--help']).text, /run NAME/);

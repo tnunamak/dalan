@@ -14,7 +14,7 @@ The name is yours. It must be lowercase, start with a letter, and use only lette
 
 Dalan treats every name the same. Choose one name for each agent, and use it in every command.
 
-The bridge reads its worker names when it installs. Name the worker at install time. Later, `dalan service install` with a different `--worker` set is refused, so a name you leave out cannot be added by re-running install.
+Name the worker when you install. To add one later, run `dalan worker add NAME` and the restart command that it prints.
 
 ```sh
 dalan service install --worker my-worker
@@ -22,7 +22,7 @@ dalan service install --worker my-worker
 
 ## Get the connector URL
 
-Install prints a private connector URL, `https://HOST/<secret>/mcp`, and saves it in a private file. Treat it like a password: paste it only into the agent's connector settings.
+Install saves a private connector URL, `https://HOST/<secret>/mcp`, in a file and prints the path of that file. Read it with `cat ~/.local/share/dalan-service/resource-url`. Treat it like a password: paste it only into the agent's connector settings.
 
 ## Connect
 

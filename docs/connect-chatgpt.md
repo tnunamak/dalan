@@ -4,7 +4,7 @@ This guide takes you from a built-in OAuth connection to one completed job. Dala
 
 A client you have not listed here follows the same flow: give it the complete MCP URL, let it register itself, then compare the code and redirect in the pending attempt before you approve. Dalan shows a curated name and icon only when the redirect's exact HTTPS origin is a known one, such as `https://chatgpt.com`. That label is a convenience, not proof of who is connecting, and it never decides whether you may approve.
 
-**Just trying it?** Follow the [README hosted trial](getting-started.md#quickstart). It prints the connector URL and steps for a short hosted demo, then returns the agent's report to your terminal. The rest of this guide sets up a permanent bridge.
+**Just trying it?** Follow the [README hosted trial](../README.md#quickstart). It prints the connector URL and steps for a short hosted demo, then returns the agent's report to your terminal. The rest of this guide sets up a permanent bridge.
 
 ## Owner setup
 
@@ -27,7 +27,7 @@ A client you have not listed here follows the same flow: give it the complete MC
 
 ## ChatGPT user setup
 
-1. In ChatGPT web, enable custom connector creation. Open **Settings → Apps → Advanced → Developer mode**. Then open **Plugins → Create**, enter a connection name and the owner's complete MCP URL, and select **OAuth** authentication. If the UI instead shows **Plugins → plus → Add custom MCP server**, follow [worker onboarding section 3](chatgpt-worker-onboarding.md#3-add-pair-and-inspect-the-connector); the pairing and code-match checks are the same.
+1. In ChatGPT on the web, open **Plugins → + → Add custom MCP server**. Enter a name and the owner's complete MCP URL, and select **OAuth**. If you see **Settings → Apps → Advanced → Developer mode** instead, turn that on, then use **Plugins → Create**. [Worker onboarding section 3](chatgpt-worker-onboarding.md#3-add-pair-and-inspect-the-connector) has the steps in detail; the pairing and code-match checks are the same.
 
    Let ChatGPT discover the OAuth settings and select its offered Dynamic Client Registration, which registers this client with Dalan. Review the risk acknowledgement and choose **Create**. Do not enter static client credentials. A browser page should show a pairing code; keep it open.
 

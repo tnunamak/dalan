@@ -157,7 +157,7 @@ Send a first job that needs no repository:
 dalan submit --worker assistant --execution none --consumer owner-digest --wait --brief "Explain what a database index does. Do not read files, run commands or call external services."
 ```
 
-`--execution none` lets the job run no commands on your computer. `--consumer owner-digest` says you read the result yourself; inside a Claude Code or Codex session leave it out and that session is the consumer, because every job names who takes its result in and a job with no consumer is refused (until 0.9.84, a job in the older format is still sent, with a warning). `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
+`--execution none` lets the job run no commands on your computer. `--consumer owner-digest` says you read the result yourself. In a terminal that is the default. Inside a Claude Code or Codex session, leave it out and that session takes the result. `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
 
 If `dalan worker run` is running, it takes the job by itself. Otherwise paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. You can ask Muse to look for jobs by itself; that worked on one account and is not proved for every plan ([Muse](workers/muse.md#let-muse-check-by-itself)). If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
@@ -266,14 +266,7 @@ The patch stays with Dalan until you apply it. `PATH` is your clone of that repo
 dalan apply REQUEST_ID --dir PATH
 ```
 
-Or preview publication as a draft pull request on a new branch:
-
-```sh
-dalan materialize REQUEST_ID --dir PATH --dry-run
-dalan materialize REQUEST_ID --dir PATH --approve
-```
-
-Dalan never merges and never replaces an existing branch. Publishing needs a publication grant; see [publish a pull request](features/publish-pr.md).
+For this job, open the pull request yourself. Dalan can also publish a patch as a draft pull request, but not this one: the job must ask for it when you send it (`--publication draft --base BRANCH`), its tests must have passed on your computer (Linux only), and Dalan needs your publication permission and a GitHub login of its own. See [publish a pull request](features/publish-pr.md). Dalan never merges and never replaces an existing branch.
 
 Remove access when the worker no longer needs it:
 
