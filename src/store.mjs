@@ -270,6 +270,37 @@ function canonical(value) {
   if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
   return value;
 }
+// Retry-only equality: a repository pinned to its base has the same meaning
+// with an omitted head or an explicit head equal to base. Preserve the original
+// identity and stored hashes. Align mixed inputs to the saved spelling in O(n),
+// rather than enumerating every combination or normalizing unrelated fields.
+function repositoryRetryIdentities(intent,storedInputs,wrapped) {
+  const assignment=wrapped?intent.assignment:intent;
+  if(!Array.isArray(assignment?.inputs))return [intent];
+  const variant=spelling=>{
+    let changed=false;
+    const inputs=assignment.inputs.map((input,i)=>{
+      if(!input||typeof input.github_repo!=='string'||!input.github_repo||typeof input.base_sha!=='string'||!input.base_sha)return input;
+      const has=Object.hasOwn(input,'head_sha');
+      if(has&&input.head_sha!==input.base_sha)return input;
+      let explicit=spelling==='explicit';
+      if(spelling==='stored'){
+        const saved=storedInputs?.[i];
+        if(!saved||saved.github_repo!==input.github_repo||saved.base_sha!==input.base_sha||
+          (Object.hasOwn(saved,'head_sha')&&saved.head_sha!==saved.base_sha))return input;
+        explicit=Object.hasOwn(saved,'head_sha');
+      }
+      if(explicit===has)return input;
+      changed=true;
+      if(explicit)return {...input,head_sha:input.base_sha};
+      const {head_sha,...rest}=input;return rest;
+    });
+    if(!changed)return intent;
+    const updated={...assignment,inputs};
+    return wrapped?{...intent,assignment:updated}:updated;
+  };
+  return [intent,variant('omitted'),variant('explicit'),variant('stored')];
+}
 // Only successful live claim/progress receipts may use this guidance. request_action is about this
 // request; next_action stays the queued-work hint from nextQueued.
 export function nonterminalOutcome(id,receipt) {
@@ -2856,9 +2887,12 @@ export class Store {
       identity={...identity,protocol:validateProtocol(payload.protocol)};
       if(legacyIdentity) legacyIdentity={...legacyIdentity,protocol:identity.protocol};
     }
-    const payloadHash=hash(JSON.stringify(canonical(identity))),ownerHash=hash(ownerToken);
-    const legacyPayloadHash=legacyIdentity?hash(JSON.stringify(canonical(legacyIdentity))):null;
-    const sameHash=stored=>stored===payloadHash||(legacyPayloadHash!==null&&stored===legacyPayloadHash);
+    let storedInputs;
+    try {storedInputs=JSON.parse(old.payload)?.inputs;} catch {} // Exact hashes still decide a historical unreadable payload.
+    const variants=[...repositoryRetryIdentities(identity,storedInputs,!!w2Horizon),
+      ...(legacyIdentity?repositoryRetryIdentities(legacyIdentity,storedInputs,true):[])];
+    const payloadHashes=new Set(variants.map(value=>hash(JSON.stringify(canonical(value))))),ownerHash=hash(ownerToken);
+    const sameHash=stored=>payloadHashes.has(stored);
     const approval=this.destinationApproval(payload.request_id);
     // A retry is compared with the worker the job was admitted to, not one it has since been handed to.
     const admitted=sameJobAttempts.admittedWorker(this.db,payload.request_id)??old.target_worker;
@@ -2872,7 +2906,7 @@ export class Store {
     if(commandKey!==null) {
       if(!command||command.key_digest!==hash(commandKey)) throw new Error('EXISTS: assignment already submitted under another command');
       const intentOf=id=>submitIntentDigest(id,deliveryValue,environmentId,review,priority,m,targetWorker??admitted,execution??old.execution,requiredCapabilities,destinationRevision,this.legacyFixNames);
-      const intent=intentOf(identity), sameIntent=stored=>stored===intent||(legacyIdentity!==null&&stored===intentOf(legacyIdentity));
+      const intents=new Set(variants.map(intentOf)),sameIntent=stored=>intents.has(stored);
       const receipt=JSON.parse(command.receipt);
       delete receipt.offer_fingerprint; // Private recovery evidence, not part of the submit reply.
       if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||!!receipt.require_active_prior!==!!revises?.require_active_prior||command.owner_hash!==ownerHash||!sameIntent(command.intent_digest)) throw new Error('KEY_CONFLICT: command intent changed');
