@@ -910,8 +910,9 @@ function splitSiblings(raws, cleaned) {
   // eight words without punctuation (a passphrase). An identifier such as a request_id neither names a value nor is one.
   const words = text => text.trim().split(/\s+/);
   // A short label that says password, passphrase or secret names whatever comes next, and so does "the staging token".
+  // After any other short label, text that begins in lower-case may be the value; a sentence begins with a capital.
   const plainLabel = label => words(label).length <= 4 && /(?:pass(?:word|phrase|wd)|secret)\W*$|^\s*(?:the|your|our|my|an?)\s/i.test(label);
-  const prose = (label, next) => !plainLabel(label) && words(label).length > 1 && words(next).length > 1 && !mixedRun(words(next)[0]) &&
+  const prose = (label, next) => !plainLabel(label) && !(words(label).length <= 5 && /^\s*[a-z]+\s/.test(next)) && words(label).length > 1 && words(next).length > 1 && !mixedRun(words(next)[0]) &&
     (/[.,:;?!\n]/.test(next.trim()) || words(next).length > 8);
   const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
   const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);

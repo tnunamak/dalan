@@ -68,6 +68,7 @@ test('a name in one field and its value in the next is still hidden', () => {
     { label: 'Database password', value: 'correct horse battery staple, rotated' }, { label: 'Vault passphrase', value: 'one two correct horse five six seven eight nine' },
     { label: 'Database password', note: 'See the runbook for rotation.', value: 'correct horse battery staple' }, ['Database password', 'See runbook.', 'correct horse battery staple'],
     { note: 'the staging token', detail: 'correct horse, please rotate it soon' },
+    { note: 'staging token', detail: 'correct horse, please rotate it soon' }, { note: 'the staging api auth token', detail: 'correct horse, please rotate it soon' },
     { title: 'We rotated the api token', note: 'See the runbook for the rest.', value: secret }, ['api_token', '', secret],
     { title: 'Reset the staging admin password', body: 'correct horse battery staple' }, { field: 'password', required: 'true', example: secret },
     ['the staging database password', 'correct horse battery staple extra'], { status: 'Bearer', detail: secret + secret },
