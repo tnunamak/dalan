@@ -213,7 +213,9 @@ if grep -qiE 'weekly ?limit|session ?limit|usage ?limit|you.?ve ?used ?[0-9]+ ?%
   [ "$MODE" = rehearsal ] || { echo 'void take: a notice about this account was on the screen'; exit 1; }
   echo 'warning: a notice about this account is in the picture; a real take with it would be void'
 fi
-if grep -niE "$(id -un)|$(hostname)|$(basename "${CLAUDE_CONFIG_DIR:-no-such-name}")|/home/|/Users/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}|https?://[^ ]+/mcp|trycloudflare${PRIVATE_WORDS:+|$PRIVATE_WORDS}" "$TAKE/words.txt"; then
+# The folder of an account can carry its name. The plain `.claude` names nobody, and as a pattern it is in every picture.
+account=$(basename "${CLAUDE_CONFIG_DIR:-no-such-name}"); [ "$account" != .claude ] || account=no-such-name
+if grep -niE "$(id -un)|$(hostname)|${account//./\\.}|/home/|/Users/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}|https?://[^ ]+/mcp|trycloudflare${PRIVATE_WORDS:+|$PRIVATE_WORDS}" "$TAKE/words.txt"; then
   echo 'void take: a private name, address or path was on a screen'; exit 1
 fi
 
