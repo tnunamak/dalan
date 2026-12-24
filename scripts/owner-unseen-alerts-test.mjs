@@ -71,6 +71,17 @@ test('a deleted blocked result is not counted as unseen',()=>{
   assert.equal(counts().blocked_results,before-1);
 });
 
+test('an unread blocked result closes only for a non-cancelled correction',()=>{
+  const done=open('unseen-corrected');
+  store.transaction(()=>store.finishOnce('unseen-corrected',done.claim_id,'blocked','fixture','result',subject,null,'dot'));
+  const before=unseenCounts(store.db,now).counts.blocked_results;
+  open('unseen-correction');
+  store.db.prepare('INSERT INTO job_revisions(request_id,prior_id,at) VALUES(?,?,?)').run('unseen-correction','unseen-corrected',new Date(now).toISOString());
+  assert.equal(unseenCounts(store.db,now).counts.blocked_results,before-1);
+  store.db.prepare("UPDATE assignments SET status='cancelled' WHERE request_id='unseen-correction'").run();
+  assert.equal(unseenCounts(store.db,now).counts.blocked_results,before);
+});
+
 test('with an owner thread the counts stay and the reason is not the missing channel',()=>{
   const ask=open('unseen-question-2');
   store.askQuestion('unseen-question-2',ask.claim_id,'q1','Another?',subject,'dot');
