@@ -38,10 +38,9 @@
 : "${PHONE_CANVAS:=720x540}"         # 4:3, the two windows stacked
 : "${PHONE_CUT_BOTTOM:=60}"          # points of the page's bottom that the phone's end frame leaves out: where one types
 
-# The right window: a Chrome window with its own profile, where a person signs in to Muse once.
+# The right window: a tab of the shared browser, which the agent opens and records.
 : "${MUSE_URL:=https://muse.ai/}"
-: "${BROWSER_PROFILE:=$HOME/.local/share/dalan-recording/browser}"
-: "${TYPE_IN_BROWSER:=1}"            # 0: the person types the line to Muse; take.sh says when
+: "${PAGE_PORT:=8975}"               # where a rehearsal serves its stand-in page
 
 # The bridge of a real take: the home given to `dalan try --public --home ...`.
 : "${REAL_HOME:=$HOME/dalan-trial}"
@@ -64,5 +63,5 @@
 
 export SENTENCE MUSE_LINE MODEL BEFORE_COMMAND AFTER_COMMAND WORKER NEED_VERSION STANDIN_NAME LEFT_TITLE RIGHT_TITLE LABEL_FAST \
   PICTURE_LEAD PICTURE_ASK PICTURE_SEND PICTURE_SAY PICTURE_WORK PICTURE_BACK PICTURE_HOLD \
-  COLUMNS_PANE ROWS_PANE RIGHT_SIZE RIGHT_CROP WIDE_CANVAS PHONE_CANVAS PHONE_CUT_BOTTOM MUSE_URL BROWSER_PROFILE TYPE_IN_BROWSER \
+  COLUMNS_PANE ROWS_PANE RIGHT_SIZE RIGHT_CROP WIDE_CANVAS PHONE_CANVAS PHONE_CUT_BOTTOM MUSE_URL PAGE_PORT \
   REAL_HOME STANDIN_PICKUP STANDIN_WORK LIMIT HIDDEN_TOOLS BACKGROUND_AFTER_MS CHROME PRIVATE_WORDS DALAN_SPEC

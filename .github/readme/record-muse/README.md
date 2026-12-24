@@ -4,47 +4,74 @@
 chat in a browser on the right, one clock for both. It writes `muse.gif` (16:8) and `muse-phone.gif` (4:3, the two
 windows stacked), each also as MP4, with its end frame and a sheet of eight moments.
 
-[CHECKLIST.md](CHECKLIST.md) is the one sitting a person needs for the real take.
+[CHECKLIST.md](CHECKLIST.md) is the sitting for the real take. A person is needed for about five minutes of it; an agent
+does the rest.
 
 It needs **Dalan 0.9.115 or later**: the request is "npm test fails. Have Muse fix it with Dalan.", and an older trial
 refuses the name. `take.sh` and `stopwatch.py` stop with one line on an older one.
 
-## Rehearse
+## Who does what
 
-Needs Linux, tmux, ffmpeg, Node 24, Google Chrome, Claude Code signed in, and a Chromium that playwright downloaded (or
-`CHROME`). With bubblewrap (`bwrap`), files show as owned by `you` and not by your account. Run `npm ci` in the checkout
-once.
+The left half is Claude Code in a private tmux session, which [`take.sh`](take.sh) types into. The right half is a tab of
+T3 Code's shared browser, so that a person can sign in to Muse there from a computer or a phone. Only an agent can drive
+that browser. `take.sh` and `stopwatch.py` therefore ask for what they need through [`ask.py`](ask.py):
 
 ```sh
-./take.sh rehearsal
+python3 ask.py next FOLDER          # waits up to 45 s for the next note or question
+python3 ask.py did FOLDER <answer>  # answers the question
+```
+
+[`frames.py`](frames.py) turns the browser's recording into pictures on the same clock as the terminal. It takes the
+recording's start time from `preview_recording_start`; in four recordings the video began 0.10 to 0.16 s earlier than
+that, and it corrects for 0.13 s.
+
+## Rehearse
+
+Needs Linux, tmux, ffmpeg, tesseract, Python with Pillow, Node 24, Claude Code signed in, T3 Code's shared browser, and a
+Chromium that playwright downloaded (or `CHROME`). With bubblewrap (`bwrap`), files show as owned by `you` and not by
+your account. Run `npm ci` in the checkout once. An agent starts it, in the background, with a folder that does not exist:
+
+```sh
+bash take.sh rehearsal ~/.tmp/record-muse/rehearsal1
+python3 ask.py next ~/.tmp/record-muse/rehearsal1
 ```
 
 It makes its own bridge in a private folder, a scripted stand-in ([`standin.mjs`](standin.mjs)) in place of Muse and a
-plain page ([`standin-page.html`](standin-page.html)) in place of its chat, in a window you do not see. The project is
-[`../example`](../example), the one "Try it" uses. It does not touch
-your Dalan.
+plain page ([`standin-page.html`](standin-page.html)) in place of its chat, served on this computer only. The project is
+[`../example`](../example), the one "Try it" uses. It does not touch your Dalan.
 
 The stand-in cannot have Muse's sign-in address, so Dalan knows it only as "an agent that calls itself Muse", and Claude
 Code may say so in a rehearsal.
 
 To rehearse with a version that is not published, build it (`npm pack` in its checkout) and set `DALAN_SPEC` to the
-file, with a `TOOL` folder that has no Dalan yet. It does use your Claude Code plan for one short session. A take takes about four minutes and needs about
-250 MB; set `TOOL` to the `tool` folder of an earlier take to reuse the download.
+file, with a `TOOL` folder that has no Dalan yet. It does use your Claude Code plan for one short session. A take takes
+about four and a half minutes and needs about 250 MB; set `TOOL` to the `tool` folder of an earlier take to reuse the
+download.
 
-## Record the real one
+## Time the setup
 
 ```sh
-./take.sh browser   # once: sign in to Muse in the window that opens
-./take.sh preview   # one picture of what a take would show: look for a name or a face
-./take.sh real      # with the trial of CHECKLIST.md running and Muse connected to it
+tmux -L record new-session -d "python3 $PWD/stopwatch.py run FOLDER"   # starts `dalan try --public` and watches it
+python3 ask.py next FOLDER
+python3 stopwatch.py waits FOLDER "sign in"   # ... and `done FOLDER "sign in"` when the person has done it
+python3 stopwatch.py use FOLDER TAKE_FOLDER   # adds the recorded take: from the sentence typed to the answer
+python3 stopwatch.py report FOLDER
 ```
 
-A real take sends one job through that trial, as your Claude Code would.
+It takes the machine's moments from the trial's own output: the link is printed, Muse is signed in, the first test job is
+accepted. The waits for the person are what the agent marks. The report says which part an agent typed. Approving the
+connection stays the person's decision: the stopwatch passes their yes on.
+
+To rehearse it without a public address or Muse, with a checkout of 0.9.115 or later in `DALAN_SOURCE`:
+
+```sh
+python3 stopwatch.py run FOLDER -- node standin-trial.mjs
+```
 
 ## What is real in a take
 
-Both sides are recorded as they happen. The recorder types the sentence into Claude Code and `Take the next Dalan job.`
-into the chat. Nothing is written into Muse's page, and nothing on the screen is edited. The picture differs from your
+Both sides are recorded as they happen. The recorder types the sentence into Claude Code, and the agent types `Take the
+next Dalan job.` into the chat. Nothing is written into Muse's page, and nothing on the screen is edited. The picture differs from your
 screen in these ways, all of them settings or visible in it:
 
 - Waiting plays faster, with a label such as `sped up 5×`; the clock keeps real time.
@@ -77,17 +104,7 @@ was started with `real`; one worker took the job once, with a sign-in that retur
 the right window showed was on `muse.ai` or `meta.ai`; and no note of the worker says it is a stand-in. No setting removes
 the stamp. This stops a mistake, not a person who sets out to fake a take.
 
-## Time the setup
-
-```sh
-python3 stopwatch.py times.json   # in the folder where step 3 of "Try it" will be run
-```
-
-It prints the first command, with `--route tunnl-gg-temporary` so that a computer with Tailscale shows the same picture
-as the README. Press Enter as you run it. It notes when the link is printed, Muse is signed in, the first test job is
-accepted and the three tests pass.
-
 ## Change it
 
 The sentence, the line to Muse, the titles, the picture lengths, the sizes and the addresses are in
-[`settings.sh`](settings.sh). Set any of them in the environment. `TYPE_IN_BROWSER=0` lets a person type the line to Muse.
+[`settings.sh`](settings.sh). Set any of them in the environment.

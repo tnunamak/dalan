@@ -1,26 +1,37 @@
-"""The four moments of a new user's trial: stopwatch.py OUT.json [TRIAL_HOME [EXAMPLE_DIR]] [-- DALAN...]
+"""Run a new user's trial and time it, with nobody at a keyboard.
 
-Start it in a spare terminal, in the folder where step 3 of "Try it" will be run. Press Enter in the same moment as
-the first command. It then watches, and writes each moment to OUT.json as it happens:
-  link printed, Muse signed in, first test job accepted, three tests pass.
-It only reads. It asks the trial nothing until the trial has made its link, so it can neither touch the trial's new home
-folder early nor download the package before the person does.
+  stopwatch.py run   FOLDER [-- COMMAND...]   start the trial and watch it until it ends (run it in tmux)
+  stopwatch.py waits FOLDER WHAT              the page now waits for the person
+  stopwatch.py done  FOLDER WHAT              the person has done it
+  stopwatch.py use   FOLDER TAKE_FOLDER       add the recorded take: from the sentence typed to the answer
+  stopwatch.py report FOLDER                  print the times and write FOLDER/times.json
+  stopwatch.py stop  FOLDER                   end the trial, as Ctrl-C does
 
-It stops at once when the published Dalan is too old for the recording, and again if the trial that starts is too old.
-With your own command after -- (a dry run), an older number is only noted.
+`run` starts `dalan try --public` in a terminal of its own, with the trial's home in FOLDER/trial. The moments come from
+the trial's own output. What it wants answered it asks through ask.py: `ask.py next FOLDER`, then `ask.py did FOLDER y`.
+
+Approving the connection is the person's decision: Dalan asks it on a terminal so that an agent does not decide it. Show
+the person the code, and answer y only when they say that their page shows the same one.
+
+FOLDER/trial.log holds the trial's whole output, with the private link in it. Delete the folder when you are done.
 """
 import datetime
 import json
 import os
 import pathlib
+import pty
 import re
+import select
+import signal
 import subprocess
 import sys
 import time
 
-MOMENTS = ('link printed', 'Muse signed in', 'first test job accepted', 'three tests pass')
+import ask
+
 NEED = '0.9.115'  # from this version on a trial answers to "Muse"
 ROUTE = 'tunnl-gg-temporary'  # named, so that a computer with Tailscale still shows the picture of the README
+MOMENTS = ('link printed', 'Muse signed in', 'first test job accepted')
 
 
 def number(version):
@@ -28,74 +39,173 @@ def number(version):
     return tuple(map(int, found.groups())) if found else (0, 0, 0)
 
 
-def need(what, version, dry_run):
-    if number(version) >= number(NEED):
-        return
-    line = f'this recording needs Dalan {NEED} or later, and {what} is {version.strip() or "unknown"}'
+def clean_environment():
+    # An agent's shell carries settings of its own Dalan. A trial that reads them would reach that Dalan.
+    drop = re.compile(r'^(DALAN_|T3CODE_|T3_|CLAUDE)')
+    return {k: v for k, v in os.environ.items() if k == 'DALAN_SOURCE' or not drop.match(k)}
+
+
+def note(folder, **entry):
+    with open(folder / 'moments.jsonl', 'a') as out:
+        out.write(json.dumps({'at': time.time(), **entry}) + '\n')
+
+
+def run(folder, command):
+    folder.mkdir(mode=0o700, parents=True)
+    folder = folder.resolve()
+    home = folder / 'trial'
+    dry_run = command is not None
+    env = clean_environment()
     if not dry_run:
-        sys.exit(f'stop: {line}')
-    print(f'note (dry run): {line}', flush=True)
+        published = subprocess.run(['npm', 'view', '@tnunamak/dalan', 'version'], capture_output=True, text=True, timeout=60, env=env).stdout
+        if number(published) < number(NEED):
+            ask.say(folder, f'END: stop: this recording needs Dalan {NEED} or later, and the newest published one is {published.strip() or "unknown"}')
+            return
+        command = ['npx', '-y', '@tnunamak/dalan', 'try', '--public', '--route', ROUTE]
+    command = [*command, '--home', str(home)]
+    note(folder, start=True)
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execvpe(command[0], command, env)
+
+    text, handled, asked, seen = '', set(), False, set()
+    log = os.open(folder / 'trial.log', os.O_WRONLY | os.O_CREAT, 0o600)
+
+    def moment(name):
+        note(folder, moment=name)
+        seen.add(name)
+
+    def question(words):
+        nonlocal asked
+        ask.say(folder, words, question=True)
+        asked = True
+
+    def first(pattern):
+        """The first match of this pattern that was not handled yet."""
+        for match in re.finditer(pattern, text, re.M):
+            if (pattern, match.start()) not in handled:
+                handled.add((pattern, match.start()))
+                return match
+        return None
+
+    def once(pattern):
+        match = None if pattern in seen else re.search(pattern, text, re.M)
+        if match:
+            seen.add(pattern)
+        return match
+
+    def running_version():
+        status = subprocess.run(['npx', '-y', '@tnunamak/dalan', 'status', '--json'], capture_output=True, text=True,
+                                timeout=60, env={**env, 'DALAN_HOME': str(home)}).stdout
+        try:
+            return str(json.loads(status).get('version', ''))
+        except json.JSONDecodeError:
+            return ''
+
+    while True:
+        if select.select([terminal], [], [], .3)[0]:
+            try:
+                data = os.read(terminal, 65536)
+            except OSError:  # the trial has ended
+                data = b''
+            if not data:
+                break
+            os.write(log, data)
+            text += data.decode(errors='replace').replace('\r', '')
+        answer = ask.answer(folder)
+        if (folder / 'stop').exists():
+            (folder / 'stop').unlink()
+            answer = 'ctrl-c'
+        if answer == 'ctrl-c':
+            os.write(terminal, b'\x03')
+        elif answer is not None and asked:
+            os.write(terminal, f'{answer}\n'.encode())
+            asked = False
+        if first(r'Use this route\? \[y/N\]'):
+            question('The trial asks to open its temporary public address. Answer: y')
+        if once(r'^https://\S+/[0-9a-f]{64}/mcp$'):
+            moment(MOMENTS[0])
+            ask.say(folder, f'link printed. It is in {home}/resource-url (a secret). In Muse add a custom connector named Dalan Trial with it, OAuth.')
+            version = None if dry_run else running_version()
+            if version is not None and number(version) < number(NEED):
+                ask.say(folder, f'STOP: this recording needs Dalan {NEED} or later, and the running trial is {version or "unknown"}. Run stopwatch.py stop.')
+        if first(r'Approve this connection\? \[y/N\]'):
+            codes = re.findall(r'^code\s+(\S+)$', text, re.M)
+            question(f'PERSON DECIDES. The trial shows the code {codes[-1] if codes else "(see trial.log)"}. Ask the person whether their page '
+                     'shows the same code and whether they allow it. Answer y only if they say yes, otherwise n.')
+        if once(r'^Connection approved\.'):
+            moment(MOMENTS[1])
+        if prompt := once(r'Paste this into the chat:\n(.+)\n'):
+            ask.say(folder, f'Type this into a new Muse chat with Dalan Trial on, then press Enter: {prompt[1]}')
+        if once(r'Hosted worker claimed'):
+            ask.say(folder, 'Muse has taken the test job.')
+        if first(r'Accept this result\? \[y/N\]'):
+            question(f'The test job is done. Read its report at the end of {folder}/trial.log, then answer: y')
+        if once(r'Recorded as accepted\.'):
+            moment(MOMENTS[2])
+            ask.say(folder, 'The first test job is accepted. Leave the trial running for the take.')
+    os.waitpid(pid, 0)
+    ask.say(folder, f'END: the trial has ended. Its output is in {folder}/trial.log')
+
+
+def use(folder, take):
+    typing, answered = (float((take / 'take' / name).read_text()) for name in ('typing', 'answered'))
+    note(folder, use=round(answered - typing))
+
+
+def report(folder):
+    rows = [json.loads(line) for line in (folder / 'moments.jsonl').read_text().splitlines()]
+    start = rows[0]['at']
+    seconds = {r['moment']: round(r['at'] - start) for r in rows if 'moment' in r}
+    waits, waiting = [], {}
+    for r in rows:
+        if 'waits' in r:
+            waiting[r['waits']] = r['at']
+        elif 'done' in r and r['done'] in waiting:
+            began = waiting.pop(r['done'])
+            waits.append({'what': r['done'], 'from': round(began - start), 'seconds': round(r['at'] - began)})
+    used = next((r['use'] for r in reversed(rows) if 'use' in r), None)
+    typed = ('the first command, the answers to the trial, every click and line in Muse that did not need the person, '
+             'the sentence in Claude Code')
+    (folder / 'times.json').write_text(json.dumps({
+        'started': datetime.datetime.fromtimestamp(start, datetime.timezone.utc).isoformat(timespec='seconds'),
+        'seconds from the first command': seconds, 'waits for the person': waits, 'still waiting': sorted(waiting),
+        'first use, sentence typed to Claude Code\'s answer': used, 'typed by an agent': typed,
+    }, indent=1) + '\n')
+
+    def clock(s):
+        return f'{s // 60}:{s % 60:02d}'
+
+    for name in MOMENTS:
+        print(f'{clock(seconds[name]) if name in seconds else "  --"}  {name}')
+    for wait in waits:
+        print(f'      the person: {wait["what"]}, {wait["seconds"]} s, from {clock(wait["from"])}')
+    print(f'      the person in all: {sum(w["seconds"] for w in waits)} s' + (f'; still waiting: {", ".join(sorted(waiting))}' if waiting else ''))
+    if used is not None:
+        print(f'{clock(used)}  first use, from the sentence to the fix with three passing tests (the take)')
+    print(f'Typed by an agent: {typed}.')
 
 
 def main():
     words = sys.argv[1:]
-    dry_run = '--' in words
-    dalan = words[words.index('--') + 1:] if '--' in words else ['npx', '-y', '@tnunamak/dalan']
+    command = words[words.index('--') + 1:] if '--' in words else None
     words = words[:words.index('--')] if '--' in words else words
-    if not words:
+    if len(words) < 2:
         sys.exit(__doc__)
-    out = pathlib.Path(words[0]).resolve()
-    home = pathlib.Path(words[1] if len(words) > 1 else '~/dalan-trial').expanduser().resolve()
-    example = pathlib.Path(words[2] if len(words) > 2 else 'example').expanduser().resolve()
-
-    def ask(*command):
-        try:
-            done = subprocess.run([*dalan, *command], capture_output=True, text=True, timeout=60, cwd=home,
-                                  env={**os.environ, 'DALAN_HOME': str(home)})
-            return json.loads(done.stdout) if done.returncode == 0 else {}
-        except (subprocess.TimeoutExpired, json.JSONDecodeError):
-            return {}
-
-    def signed_in():
-        return any(c.get('worker') == 'hosted' and c.get('signed_in') for c in ask('connect', 'list', '--json').get('connections', []))
-
-    def accepted():
-        jobs = ask('jobs', '--json', '--worker', 'hosted').get('jobs', [])
-        return any((ask('get', job['request_id'], '--peek', '--json').get('decision') or {}).get('decision') == 'accepted'
-                   for job in jobs if job['status'] == 'finished')
-
-    def tests_pass():
-        fixed = example / 'src' / 'cart.js'
-        if not fixed.exists() or fixed.stat().st_mtime < start:
-            return False
-        return subprocess.run(['npm', 'test'], cwd=example, capture_output=True, timeout=60).returncode == 0
-
-    def linked():
-        link = home / 'resource-url'
-        return link.exists() and link.stat().st_mtime >= start
-
-    if (home / 'resource-url').exists():
-        sys.exit(f'a trial is already running from {home}; stop it first, and use a new folder')
-    if not dry_run:
-        published = subprocess.run(['npm', 'view', '@tnunamak/dalan', 'version'], capture_output=True, text=True, timeout=60)
-        need('the newest published one', published.stdout, dry_run)
-    shown = words[1] if len(words) > 1 else '~/dalan-trial'
-    print(f'The first command:\n  npx @tnunamak/dalan try --public --route {ROUTE} --home {shown}')
-    input('Press Enter here in the same moment as you press Enter on it... ')
-    start = time.time()
-    seen = {}
-    record = {'started': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'), 'seconds': seen}
-    checks = dict(zip(MOMENTS, (linked, signed_in, accepted, tests_pass)))
-    # In this order: each moment can only come after the one before it.
-    for moment in MOMENTS:
-        while not checks[moment]():
-            time.sleep(1)
-        seen[moment] = round(time.time() - start)
-        if moment == MOMENTS[0]:
-            need('the running trial', str(ask('status', '--json').get('version', '')), dry_run)
-        out.write_text(json.dumps(record, indent=1) + '\n')
-        print(f'{seen[moment] // 60}:{seen[moment] % 60:02d}  {moment}', flush=True)
-    print(f'written to {out}')
+    verb, folder, rest = words[0], pathlib.Path(words[1]).expanduser(), words[2:]
+    if verb == 'run':
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        run(folder, command)
+    elif verb in ('waits', 'done') and rest:
+        note(folder, **{verb: ' '.join(rest)})
+    elif verb == 'use' and rest:
+        use(folder, pathlib.Path(rest[0]).expanduser())
+    elif verb == 'stop':
+        (folder / 'stop').touch()
+    elif verb == 'report':
+        report(folder)
+    else:
+        sys.exit(__doc__)
 
 
 if __name__ == '__main__':

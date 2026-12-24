@@ -21,4 +21,11 @@ function show(text, mine) {
 const box = document.getElementById('box');
 box.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); if (box.value) show(box.value, true); box.value = ''; } });
 box.focus();
+// The stand-in worker's lines: the recorder's small server keeps them in the file `show` next to this page.
+let shown = 0;
+setInterval(async () => {
+  const text = await fetch(`show?${Date.now()}`).then(r => r.ok ? r.text() : '').catch(() => '');
+  const lines = text.split('\n').slice(0, -1);
+  while (shown < lines.length) show(lines[shown++]);
+}, 300);
 </script>

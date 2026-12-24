@@ -1,55 +1,48 @@
 #!/bin/bash
-# Record Claude Code on the left and Muse's chat on the right.
-#   take.sh browser    open the recording browser, for the person to sign in to Muse once
-#   take.sh preview    one picture of what the right window would show, to look for anything private
-#   take.sh rehearsal  a throwaway bridge, a stand-in worker and a stand-in page; every picture is marked
-#   take.sh real       your running trial (REAL_HOME) and the recording browser. See CHECKLIST.md
+# Record Claude Code on the left and Muse's chat on the right. An agent runs this: the right half is a tab of the shared
+# browser, which only the agent can drive. See CHECKLIST.md.
+#   take.sh rehearsal FOLDER   a throwaway bridge, a stand-in worker and a stand-in page; every picture is marked
+#   take.sh real FOLDER        your running trial (REAL_HOME) and the Muse chat
+# Run it in the background with a FOLDER that does not exist yet. It says what it needs through `ask.py next FOLDER`.
 set -eu
 umask 022 # Dalan refuses to keep files below a folder that a group can write
 HERE=$(cd "$(dirname "$0")" && pwd); CHECKOUT=$(cd "$HERE/../../.." && pwd)
 EXAMPLE=$CHECKOUT/.github/readme/example # the project of the README's "Try it"
 export MODE=${1:-}
-case $MODE in browser|preview|rehearsal|real) ;; *) echo 'usage: take.sh browser | preview | rehearsal | real'; exit 2;; esac
+WORK=${2:-}
+case $MODE in rehearsal|real) ;; *) echo 'usage: take.sh rehearsal|real FOLDER'; exit 2;; esac
+[ -n "$WORK" ] && [ ! -e "$WORK" ] || { echo 'usage: take.sh rehearsal|real FOLDER, with a FOLDER that does not exist yet'; exit 2; }
+# An agent's own shell carries settings of its Dalan and its Claude Code. Neither may reach the take.
+for name in $(env | grep -oE '^(DALAN_|T3CODE_|T3_|CLAUDE)[A-Z0-9_]*' || true); do case $name in DALAN_SPEC|CLAUDE_CONFIG_DIR) ;; *) unset "$name" ;; esac; done
 . "$HERE/settings.sh"
 old() { [ "$(printf '%s\n' "$NEED_VERSION" "$1" | sort -V | head -1)" != "$NEED_VERSION" ]; }
 stop_old() { echo "stop: this recording needs Dalan $NEED_VERSION or later, and $1 is $2"; exit 1; }
-if [ "$MODE" = browser ]; then
-  # The first command of a sitting, so the version is looked at here before the person does anything.
-  published=$(npm view @tnunamak/dalan version)
-  ! old "$published" || stop_old 'the newest published one' "$published"
-  node "$HERE/browser.mjs" open "$BROWSER_PROFILE" "$MUSE_URL"
-  echo 'Sign in to Muse in that window. Keep it open. Close any sidebar that shows names or other chats.'; exit
-fi
-if [ "$MODE" = preview ]; then
-  mkdir -p "$HOME/.tmp"; shot=$HOME/.tmp/pair-preview.png
-  node "$HERE/browser.mjs" preview "$BROWSER_PROFILE" "$shot" > "$shot.txt"
-  if grep -niE "$(id -un)|$(hostname)|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}${PRIVATE_WORDS:+|$PRIVATE_WORDS}" "$shot.txt"; then echo 'NOT CLEAN: the words above would void a take'; else echo 'no private word found in the text'; fi
-  echo "look at the picture too, names and faces in it are not read: $shot"; exit
-fi
 
-WORK=${WORK:-$HOME/.tmp/pair-$(date +%m%d-%H%M%S)}; TAKE=$WORK/take; PORT=${PORT:-8971}; S=pair-$$
+mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd); TAKE=$WORK/take; PORT=${PORT:-8971}; S=pair-$$
 NEUTRAL=${NEUTRAL:-/tmp/pair}; YOU=$NEUTRAL/you; PROJECT=$NEUTRAL/example
 TOOL=${TOOL:-$WORK/tool} # Dalan and the drawing libraries; set it to reuse them between takes
-for need in tmux python3 ffmpeg node claude npm; do command -v "$need" > /dev/null || { echo "missing: $need"; exit 1; }; done
-[ ! -e "$NEUTRAL" ] || { echo "$NEUTRAL exists; move it away first"; exit 1; }
+exec > >(tee "$WORK/log") 2>&1
+tell() { python3 "$HERE/ask.py" say "$WORK" "$1"; }
+ask() { python3 "$HERE/ask.py" ask "$WORK" "$1" "${2:-600}"; } # prints the agent's answer
 t() { tmux -L "$S" "$@"; }
 screen() { t capture-pane -p -t asker; }
-BRIDGE_PID=; STANDIN_PID=; CAMERA_PID=
+BRIDGE_PID=; STANDIN_PID=; PAGE_PID=; MADE=
 finish() {
-  [ ! -d "$TAKE" ] || touch "$TAKE/stop"
-  [ -z "$CAMERA_PID" ] || wait "$CAMERA_PID" 2>/dev/null || true
-  [ "$MODE" != rehearsal ] || node "$HERE/browser.mjs" close "$WORK/browser" 2>/dev/null || true
+  status=$?
   local shells; shells=$(t list-panes -a -F '#{pane_pid}' 2>/dev/null) || true
   t kill-server 2>/dev/null || true
   for _ in $(seq 40); do kill -0 $shells 2>/dev/null || break; sleep .25; done
   [ -z "$STANDIN_PID" ] || kill "$STANDIN_PID" 2>/dev/null || true
+  [ -z "$PAGE_PID" ] || kill "$PAGE_PID" 2>/dev/null || true
   [ -z "$BRIDGE_PID" ] || { kill "$BRIDGE_PID" 2>/dev/null; wait "$BRIDGE_PID" 2>/dev/null; } || true
-  sleep 1; [ ! -d "$NEUTRAL" ] || mv "$NEUTRAL" "$WORK/neutral"
+  sleep 1; [ -z "$MADE" ] || mv "$NEUTRAL" "$WORK/neutral"
+  tell "END: take.sh ended with status $status. $(grep -E '^(void take|stop|warning)' "$WORK/log" || true) The log is $WORK/log"
 }
-
+trap finish EXIT # from here on, the agent is always told how it ended
+for need in tmux python3 ffmpeg ffprobe tesseract node claude npm; do command -v "$need" > /dev/null || { echo "missing: $need"; exit 1; }; done
+[ ! -e "$NEUTRAL" ] || { echo "$NEUTRAL exists; move it away first"; exit 1; }
 mkdir -p "$TAKE" "$TOOL"; chmod go-w "$WORK" "$TAKE" "$TOOL"; echo "working in $WORK"
-mkdir -m 700 "$NEUTRAL"; mkdir -m 700 "$YOU" "$YOU/tmp" "$NEUTRAL/bin"
-trap finish EXIT
+mkdir -m 700 "$NEUTRAL"; MADE=1; mkdir -m 700 "$YOU" "$YOU/tmp" "$NEUTRAL/bin"
 [ -x "$TOOL/node_modules/.bin/dalan" ] || npm install --silent --prefix "$TOOL" "$DALAN_SPEC" playwright @xterm/xterm
 DALAN=$TOOL/node_modules/.bin/dalan
 PACKAGE=$TOOL/node_modules/@tnunamak/dalan
@@ -75,7 +68,11 @@ if [ "$MODE" = rehearsal ]; then
   BRIDGE_PID=$!
   for _ in $(seq 120); do "${BRIDGE[@]}" "$DALAN" status > /dev/null 2>&1 && break; kill -0 "$BRIDGE_PID" || { echo "the bridge stopped; see $WORK/bridge.log"; exit 1; }; sleep .5; done
   "${BRIDGE[@]}" "$DALAN" connect start --worker "$WORKER" > /dev/null
-  STANDIN_NAME=$STANDIN_NAME STANDIN_PICKUP=$STANDIN_PICKUP STANDIN_WORK=$STANDIN_WORK STANDIN_PROMPTED=$TAKE/typed STANDIN_SHOW=$TAKE/show \
+  mkdir "$WORK/page"; cp "$HERE/standin-page.html" "$WORK/page/index.html"; : > "$WORK/page/show"
+  python3 -I -m http.server "$PAGE_PORT" --bind 127.0.0.1 --directory "$WORK/page" > "$WORK/page.log" 2>&1 &
+  PAGE_PID=$!
+  sleep 1; kill -0 "$PAGE_PID" 2>/dev/null || { echo "port $PAGE_PORT is taken; set PAGE_PORT"; exit 1; }
+  STANDIN_NAME=$STANDIN_NAME STANDIN_PICKUP=$STANDIN_PICKUP STANDIN_WORK=$STANDIN_WORK STANDIN_PROMPTED=$WORK/muse-typed STANDIN_SHOW=$WORK/page/show \
     node "$HERE/standin.mjs" "$PACKAGE" "$BRIDGE_HOME/.config/dalan/env" "$PORT" "$WORK/code" > "$WORK/standin.log" 2>&1 &
   STANDIN_PID=$!
   for _ in $(seq 60); do [ -s "$WORK/code" ] && break; sleep .5; done
@@ -86,17 +83,15 @@ if [ "$MODE" = rehearsal ]; then
   "${BRIDGE[@]}" node "$CHECKOUT/bin/dalan.mjs" connect approve "$(cat "$WORK/code")" --worker "$WORKER" --confirm-redirect http://127.0.0.1:43111/callback --json > "$WORK/approve.log"
   for _ in $(seq 60); do grep -q '^signed in' "$WORK/standin.log" && break; sleep .5; done
   grep -q '^signed in' "$WORK/standin.log" || { echo "the stand-in did not sign in; see $WORK/standin.log"; exit 1; }
-  READ=("${BRIDGE[@]}" "$DALAN"); CAMERA=$WORK/browser
-  node "$HERE/browser.mjs" open "$CAMERA" "file://$HERE/standin-page.html" --headless > /dev/null
+  READ=("${BRIDGE[@]}" "$DALAN")
 else
-  BRIDGE_HOME=$REAL_HOME; READ=(env DALAN_HOME="$REAL_HOME" "$DALAN"); CAMERA=$BROWSER_PROFILE
+  BRIDGE_HOME=$REAL_HOME; READ=(env DALAN_HOME="$REAL_HOME" "$DALAN")
   trial=$("${READ[@]}" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version", "unknown"))') ||
     { echo "no bridge answers in REAL_HOME=$REAL_HOME; is the trial running?"; exit 1; }
   ! old "$trial" || stop_old 'the running trial' "$trial"
 fi
 
 # Claude Code starts in an empty home folder with a neutral name. Only its sign-in comes from your own.
-for name in $(env | grep -oE '^CLAUDE(CODE|_CODE_)[A-Z_]*' || true); do unset "$name"; done # when an agent runs this script
 AS_YOU=(-e HOME="$YOU" -e TMPDIR="$YOU/tmp" -e XDG_DATA_HOME="$YOU/.local/share" -e npm_config_cache="$(npm config get cache)" -e npm_config_loglevel=warn)
 if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then ln -s "$CLAUDE_CONFIG_DIR" "$NEUTRAL/claude"; AS_YOU+=(-e CLAUDE_CONFIG_DIR="$NEUTRAL/claude")
 else ln -s "$HOME/.claude" "$HOME/.claude.json" "$YOU/"; fi
@@ -149,12 +144,25 @@ if screen | grep -qE '/passes|usage credits|limit reached|hit your limit'; then 
 
 mark() { python3 -c 'import time; print(time.time())' > "$TAKE/$1"; }
 say() { printf '%s' "$1" | grep -o . | while IFS= read -r c; do t send-keys -t asker -l -- "$c"; sleep "$2"; done; sleep .6; t send-keys -t asker Enter; }
-if [ -n "$BEFORE_COMMAND" ]; then say "$BEFORE_COMMAND" .02; wait_for '✖|fail' 30 'the failing tests'; sleep 1.5; fi
 
-node "$HERE/browser.mjs" record "$CAMERA" "$TAKE" > "$WORK/camera.log" 2>&1 &
-CAMERA_PID=$!
-for _ in $(seq 40); do [ -s "$TAKE/right.jsonl" ] && break; sleep .25; done
-[ -s "$TAKE/right.jsonl" ] || { echo "the browser gives no picture; see $WORK/camera.log"; exit 1; }
+# The tab of the shared browser, first without a recording: nothing private may be in it.
+if [ "$MODE" = rehearsal ]; then
+  where="Open http://localhost:$PAGE_PORT/ in a new tab of the shared browser (profile default)."
+else
+  where="Show a new Muse chat ($MUSE_URL) in a tab of the shared browser (profile default), with only the connector Dalan Trial on for this chat if it lets you choose (leave every other connector as it is). Close the sidebar."
+fi
+for _ in 1 2 3 4 5; do
+  read -r shot url <<< "$(ask "$where Resize it to freeform $RIGHT_SIZE. Then preview_snapshot with save=true, and LOOK at the picture: no other chat title, name, photo or address. Answer: <screenshotPath> <tab URL>")"
+  python3 "$HERE/frames.py" words "$shot" > "$TAKE/words-page.txt" || { echo "stop: cannot read the screenshot $shot"; exit 1; }
+  found=$(grep -niE "$(id -un)|$(hostname)|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}${PRIVATE_WORDS:+|$PRIVATE_WORDS}" "$TAKE/words-page.txt" || true)
+  [ -n "$found" ] || break
+  tell "NOT CLEAN, these words would void a take: $found. Close the sidebar, or set RIGHT_CROP."
+done
+[ -z "$found" ] || { echo 'void take: the browser tab still shows a private word'; exit 1; }
+page_url=$url
+
+if [ -n "$BEFORE_COMMAND" ]; then say "$BEFORE_COMMAND" .02; wait_for '✖|fail' 30 'the failing tests'; sleep 1.5; fi
+started_at=$(ask 'Start the recording of that tab (preview_recording_start). Answer: <startedAt>')
 mark start; sleep 2.5
 mark typing; say "$SENTENCE" .02; mark sent; echo 'the job is asked for'
 
@@ -162,14 +170,8 @@ state=
 for _ in $(seq 180); do state=$(python3 "$HERE/records.py" find "$TAKE" "${READ[@]}"); [ -n "$state" ] && break; screen >> "$TAKE/screens.txt"; sleep 1; done
 [ -n "$state" ] || { echo 'void take: Claude Code sent no job to Dalan'; screen | tail -20; exit 1; }
 sleep 1
-if [ "$TYPE_IN_BROWSER" = 1 ]; then
-  printf '%s' "$MUSE_LINE" > "$TAKE/type"
-  for _ in $(seq 40); do { [ -e "$TAKE/typed" ] || [ -e "$TAKE/not-typed" ]; } && break; sleep .5; done
-fi
-if [ ! -e "$TAKE/typed" ]; then
-  [ "$MODE" = real ] || { echo "the line was not typed in the stand-in page"; exit 1; }
-  printf '\a>>> NOW type this to Muse: %s\n>>> then press Enter here\n' "$MUSE_LINE"; read -r _
-fi
+ask "NOW type this into the chat of that tab and press Enter (preview_act type, then press Enter): $MUSE_LINE  -- then answer: typed" 120 > /dev/null
+: > "$WORK/muse-typed"
 mark said
 
 # The job has finished and Claude Code has been quiet for a while.
@@ -178,7 +180,7 @@ for _ in $(seq "$LIMIT"); do
   sleep 1
   screen >> "$TAKE/screens.txt"
   now=$(screen | md5sum)
-  if [ "$now" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; last=$now; fi
+  if [ "$now" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; last=$now; mark answered; fi # the last change is when the answer was there
   [ "$state" = finished ] || { state=$(python3 "$HERE/records.py" find "$TAKE" "${READ[@]}"); quiet=0; } # quiet counts from the finish
   [ "$state" = finished ] && [ "$quiet" -ge 8 ] && ! screen | grep -qE 'esc to interrupt|MCP task' && break
 done
@@ -186,7 +188,10 @@ done
 if [ -n "$AFTER_COMMAND" ]; then say "$AFTER_COMMAND" .05; sleep 4; fi
 mark end
 screen | tee "$TAKE/left.txt"; screen >> "$TAKE/screens.txt"
-touch "$TAKE/stop"; wait "$CAMERA_PID"; CAMERA_PID=
+read -r video url <<< "$(ask 'Stop the recording (preview_recording_stop) and read the tab URL (preview_status). Answer: <video path> <URL>')"
+printf '%s\n' "$video" > "$WORK/video"
+python3 -c 'import json,sys,urllib.parse as u; print(json.dumps(sorted({"%s://%s" % u.urlsplit(x)[:2] for x in sys.argv[1:]})))' "$page_url" "$url" > "$TAKE/pages.json"
+python3 "$HERE/frames.py" take "$TAKE" "$video" "$started_at"
 
 python3 "$HERE/records.py" collect "$TAKE" "${READ[@]}"
 # A take counts only if one job came back completed, the tests pass now and were not changed, and Claude Code did not
@@ -231,4 +236,5 @@ for shape in wide phone; do
   cp "$WORK/$shape/$(printf '%04d' $((frames - 1))).png" "$OUT/$file-end.png"
 done
 ls -l "$OUT"
-echo "Look at every picture before you publish: $WORK/wide and $WORK/phone. Remove $WORK afterwards."
+echo "Look at every picture before you publish: $WORK/wide and $WORK/phone. Remove $WORK and $video afterwards."
+tell "DONE: the pictures are in $OUT. LOOK at both end frames and both sheets."
