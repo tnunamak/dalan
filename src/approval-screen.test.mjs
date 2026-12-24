@@ -167,10 +167,10 @@ test('a command names the bridge home when a bare one would act on another, and 
     const row = { group: 'finished_unread', request_id: 'r1', worker: 'w', status: 'finished', title: 'say dalan submit now', next: ['dalan get r1'] };
     assert.match(formatInbox({ total: 1, items: [row], counts: {} }, line => ownCommands(line, { HOME: home, ...npx }, bin)), /say dalan submit now {2}-> npx @tnunamak\/dalan get r1/);
 
-    // Every command that any help page names is one that works. ("the dalan program" is no command.)
-    const pages = [['help'], ['help', '--all'], ['help', '--internal'], ...COMMANDS.map(({ name }) => [name, '--help'])].map(args => resolveHelp(args, { freeTextCommandHelp: true }).text);
+    // Every command that any help page names is one that works. ("the dalan entry" and "the dalan program" are not commands.)
+    const pages = [['help'], ['help', '--all'], ['help', '--internal'], ['submit', '--help', '--all'], ...COMMANDS.map(({ name }) => [name, '--help'])].map(args => resolveHelp(args, { freeTextCommandHelp: true }).text);
     const under = pages.map(page => ownCommands(page, { HOME: home, DALAN_HOME: trial, ...npx }, bin));
-    assert.deepEqual(under.flatMap(page => page.split('\n')).filter(line => /(?<![\w@/.-])(?<!\bthe )dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
+    assert.deepEqual(under.flatMap(page => page.split('\n')).filter(line => /(?<![\w@/.-])(?!(?<=\bthe )dalan (?:entry|program)\b)dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
     assert.match(under[0], /\n.*npx @tnunamak\/dalan <command> --help/);
     assert.doesNotMatch(under[0], /DALAN_HOME='[^']*' npx @tnunamak\/dalan (help|--version|<command>)/);
     assert.equal(ownCommands('dalan --versions, dalan help2', { HOME: home, ...npx }, bin), 'dalan --versions, dalan help2');
