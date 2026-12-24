@@ -168,7 +168,7 @@ export function formatGetEndNote(job, { id, cli }) {
   const correction = correctionAction(job, cli);
   if (correction) return `Next: ${correction}`;
   if (partialPatch(job)) return `Partial patch (build still blocked): ${cli} apply ${id} --dir CHECKOUT`;
-  const decide = job?.decision ? null : `decide: ${decideLine(shellId(id), cli)}`;
+  const decide = job?.decision || job?.superseded_by ? null : `decide: ${decideLine(shellId(id), cli)}`;
   if (completedUnappliedPatch(job)) return `Next: ${cli} apply ${id}${decide ? `\nor ${decide}` : ''}`;
   return job?.status === 'finished' && hasSuccessfulReport(job) ? decide : null;
 }

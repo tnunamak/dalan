@@ -59,6 +59,9 @@ test('status distinguishes installed cache from offered version and keeps one pr
   // The folder the plugin installs from is as old as the plugin: "check for an update" would find nothing.
   const stale=formatStatusSummary({requester_plugins:{claude_code:{marketplace_version:'0.9.86',installed_version:'0.9.86',matches_bridge:false,installed_older_than_bridge:true}}},{home});
   assert.match(stale,/Claude Code: installed 0\.9\.86 \(older than bridge\); marketplace 0\.9\.86\. An update there finds nothing newer: point Claude Code's Dalan marketplace at this version's plugin folder/);
+  // Not readable is not the same as nothing newer.
+  const unread=formatStatusSummary({requester_plugins:{codex:{installed_version:'0.9.86',matches_bridge:false,installed_older_than_bridge:true}}},{home});
+  assert.match(unread,/available version not readable\. Update the Dalan plugin in Codex, then start a new session\. If the update finds nothing newer, point/);
   assert.match(summary,/Claude Code: installed 0\.9\.91 \(matches bridge\); marketplace 0\.9\.91/);
   for(const [version,previous] of [['0.9.92','0.9.91'],['0.9.93','0.9.92']]) {
     switchRequesterPlugins(home,await prepareRequesterPlugins({home,candidate,version}));

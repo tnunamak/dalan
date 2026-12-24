@@ -141,8 +141,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const older=plugin.matches_bridge===false&&plugin.installed_older_than_bridge===true&&version(plugin.installed_version)!==null;
     const match=plugin.matches_bridge?'matches bridge':older?'older than bridge':'does not match bridge';
     // An update helps only when the folder it installs from offers another version; one set up by hand can stay old.
-    const advice=!older?'':available&&available!==version(plugin.installed_version)
-      ?`. Update the Dalan plugin in ${label}, then start a new session.`
+    const advice=!older?'':!available||available!==version(plugin.installed_version)
+      ?`. Update the Dalan plugin in ${label}, then start a new session.${available?'':` If the update finds nothing newer, point ${label}'s Dalan marketplace at this version's plugin folder and update again.`}`
       :`. An update there finds nothing newer: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session.`;
     lines.push(`Requester plugin ${label}: installed ${version(plugin.installed_version)??'unknown'} (${match}); ${available?`marketplace ${available}`:'available version not readable'}${advice}`);
   }

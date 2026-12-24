@@ -1152,8 +1152,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         return author.toLowerCase()===adoptAs.toLowerCase();
       });
       if(mine.length!==1) {
-        throw publicationError('attribution',mine.length?'more than one pull request for this branch was opened by the publisher login; none is adopted and no second one is opened'
-          :'a pull request for this branch exists but the publisher login ('+target.login+') did not open it; it is not adopted and no second one is opened',cause);
+        throw Object.assign(publicationError('attribution',mine.length?'more than one pull request for this branch was opened by the publisher login; none is adopted and no second one is opened'
+          :'a pull request for this branch exists but the publisher login ('+target.login+') did not open it; it is not adopted and no second one is opened',cause),{noneOfOurs:mine.length===0});
       }
       return mine[0];
     };
@@ -1165,7 +1165,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         catch(error) {
           let left=0;
           try { left=budget.remaining(); } catch { /* out of time: report the last reading */ }
-          if(error.publicationCode!=='draft_unconfirmed'||left<=pause) throw error;
+          // The list can already hold somebody else's pull request and not yet ours. Leave time for the reading after the pause.
+          if(error.publicationCode!=='draft_unconfirmed'&&!error.noneOfOurs||left<=pause+2000) throw error;
           await wait(pause);
         }
       }

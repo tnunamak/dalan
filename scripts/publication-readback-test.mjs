@@ -209,10 +209,11 @@ try {
     assert.equal(foreign.publicationCode, 'attribution'); assert.equal(creates(), madeAfterFail, 'no create when the branch already existed');
     // A create that fails on a fresh branch while someone else's pull request now exists for that head: not adopted, and the create is not repeated.
     reset({ visibility: 'public' }, 'foreign');
-    const raced = creates();
+    const raced = creates(); pauses.length = 0;
     const lostToOther = await publish(makeRow(nextId('pr'))).then(() => assert.fail('a pull request by another account must not be adopted'), e => e);
     assert.equal(lostToOther.publicationCode, 'attribution'); assert.equal(creates(), raced + 1, 'one create, never a second');
     assert.match(lostToOther.message, /did not open it/);
+    assert.deepEqual(pauses, [1000, 2000, 4000, 8000], 'the list can hold the other one before ours: it is read again');
     // A create reply that is lost after the pull request was made: the publisher's own pull request is adopted, and only one create was sent.
     reset({ visibility: 'public' }, 'lose');
     id = nextId('pr');

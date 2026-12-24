@@ -83,22 +83,33 @@ const GIT_KEPT = /^GIT_(?:SSH|SSH_COMMAND|SSH_VARIANT|ASKPASS|TERMINAL_PROMPT|(?
 // Whether a path belongs to the project the runner was started in: the Git repository around the start folder, else that
 // folder. Your home folder, and any folder above it, is never a project, so what you installed for yourself stays.
 function projectPath(home, from) {
-  const real = file => { try { return fs.realpathSync(file); } catch { return path.resolve(file); } };
+  // A path that is not there yet is read through the part of it that is.
+  const real = file => { try { return fs.realpathSync(file); } catch { const up = path.dirname(file); return up === file ? file : path.join(real(up), path.basename(file)); } };
   const inside = (file, folder) => !path.relative(folder, file).split(path.sep).includes('..');
-  const you = real(home), start = real(from);
-  if (inside(you, start)) return () => false;
+  const you = real(home), start = from && real(from);
+  if (!start || inside(you, start)) return () => false;
   let project = start;
   for (let folder = start; !inside(you, folder); folder = path.dirname(folder)) if (fs.existsSync(path.join(folder, '.git'))) { project = folder; break; }
-  return file => path.isAbsolute(file) && inside(real(file), project);
+  return file => inside(real(file), project);
+}
+
+// Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was.
+const STARTED_IN = (() => { try { return process.cwd(); } catch { return null; } })();
+
+// The program of the command by its full path. Without a PATH only a path finds one, never a file in the folder you are in.
+export function findProgram(name, PATH) {
+  return (name.includes('/') ? [name] : (PATH || '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, name)))
+    .map(file => path.resolve(file)).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } });
 }
 
 // The command gets your environment without Dalan's settings, without any value that holds one of Dalan's secrets, and
 // with `folder` as the only place it is told of. The programs, libraries and Python environment of your project are left
-// out: they would run your copy of the code in place of the job's, and an install by the command would change yours.
-export function commandEnv(env, secrets = [], folder = null, from = process.cwd()) {
+// out: they would run your copy of the code in place of the job's, and an install by the command would change yours. So is
+// an empty or relative entry: it names a place in whatever folder the command is in, and there it could be anything.
+export function commandEnv(env, secrets = [], folder = null, from = STARTED_IN) {
   const kept = Object.fromEntries(Object.entries(env).filter(([key, value]) =>
     !/^(?:DALAN_|DOT_BRIDGE_|DOT_ACP_|BRIDGE_PATH_SECRET$)/.test(key) && !PLACE.test(key) && (!key.startsWith('GIT_') || GIT_KEPT.test(key)) && !secrets.some(secret => secret && value.includes(secret))));
-  const yourProject = projectPath(env.HOME || os.homedir(), from);
+  const inProject = projectPath(env.HOME || os.homedir(), from), yourProject = file => !path.isAbsolute(file) || inProject(file);
   for (const key of ['PATH', 'PYTHONPATH', 'NODE_PATH']) {
     if (kept[key] === undefined) continue;
     const rest = kept[key].split(path.delimiter).filter(entry => !yourProject(entry));
@@ -193,8 +204,7 @@ export async function runWorker(options, deps = {}) {
   const policy = sensitivePolicyPaths();
   if (policy.error) throw new Error(`Dalan cannot read which files to withhold, so it takes no job: ${policy.error}`);
   // Found once, here, and started by its full path: the command's own PATH can be shorter than yours.
-  const program = (command[0].includes('/') ? [command[0]] : (env.PATH ?? '').split(path.delimiter).map(dir => path.join(dir, command[0])))
-    .map(file => path.resolve(file)).find(file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } });
+  const program = findProgram(command[0], env.PATH);
   if (!program) throw new Error(`Cannot find the program "${command[0]}".`);
 
   const mine = path.join(root, 'worker-run', name), jobs = path.join(mine, 'jobs');

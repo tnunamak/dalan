@@ -130,6 +130,7 @@ test('completed report with an unapplied sealed workspace patch offers apply', (
     assert.match(formatGetSummary(revised, options), /Next: dalan get job-correction/);
     assert.equal(formatGetEndNote(revised, options), 'Next: dalan get job-correction');
     for (const other of [{ superseded_by: { request_id: 'job-newer' } }, { review: true }]) assert.doesNotMatch(formatGetSummary({ ...job, ...other }, options), /Next: dalan apply/);
+    assert.equal(formatGetEndNote({ ...job, superseded_by: { request_id: 'job-newer' } }, options), null, 'a replaced result asks for no decision');
     for (const use_states of [{ landed: { value: true } }, { used: { value: true } }, { stale: { value: true } }]) {
       const settled = { ...job, use_states };
       assert.doesNotMatch(formatGetSummary(settled, options), /Next: dalan apply/);

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
 import { beginPairing, openSession } from './demo-worker.mjs';
@@ -551,6 +552,25 @@ test('the command does not get the programs and libraries of the project you sta
   assert.deepEqual(commandEnv(env, [], '/job', at), { HOME: home, PATH: list(...usual), CONDA_PREFIX: yours('conda'), PYTHONPATH: yours('lib'), PWD: '/job' });
   // Started in your home folder, or above it, nothing of yours is a project's: all of it stays.
   for (const from of [home, path.dirname(home), '/']) assert.deepEqual(commandEnv(env, [], null, from), env, from);
+  // An entry that is empty or relative means the folder of whoever reads it: for the command that is the job's folder.
+  const loose = { HOME: home, PATH: list('', '.', 'node_modules/.bin', '../shop/bin', '/usr/bin'), PYTHONPATH: '.', NODE_PATH: '', VIRTUAL_ENV: '.venv', CONDA_PREFIX: '../shop/conda' };
+  for (const from of [at, home, null]) assert.deepEqual(commandEnv(loose, [], null, from), { HOME: home, PATH: '/usr/bin' }, String(from));
+  // A folder that is not there yet belongs to the project also when a link leads to it.
+  fs.symlinkSync(project, yours('link'));
+  assert.deepEqual(commandEnv({ HOME: home, PATH: list(yours('link/later/bin'), '/usr/bin') }, [], null, at), { HOME: home, PATH: '/usr/bin' });
+});
+
+test('the runner goes on when the folder you started it in is deleted, and finds no program without a PATH', () => {
+  const script = `import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+    const gone = fs.mkdtempSync(path.join(os.tmpdir(), 'wr-gone-')); process.chdir(gone);
+    const { commandEnv, findProgram } = await import(${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'worker-run.mjs')).href)});
+    fs.writeFileSync('agent', '#!/bin/sh', { mode: 0o755 });
+    const found = [findProgram('agent', undefined), findProgram('agent', ''), findProgram('./agent', undefined) !== undefined];
+    fs.rmSync(gone, { recursive: true });
+    console.log(JSON.stringify([commandEnv({ HOME: os.homedir(), PATH: '/usr/bin' }, []).PATH, ...found.map(x => x ?? null)]));`;
+  const done = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(JSON.parse(done.stdout), ['/usr/bin', null, null, true]);
 });
 
 // The sign-in window that `dalan try` holds open, and one that somebody else opened.
