@@ -54,6 +54,16 @@ try {
     assert.equal(store.get(id).report.failure_type,'usage_break');
   }
   {
+    // Its own words end the job, and the bound result says the same as the stored report. No words: turned back.
+    const id='native-own-words',claim=submit(id),cmd=context(id,'finish-words',claim.epoch);
+    const say=summary=>finishProtocol(store,id,claim.claim_id,'blocked',summary,body,subject,null,'dot',cmd);
+    unchanged(id,()=>say(''),error=>error.code==='blocked_reason_required');
+    const receipt=say('I cannot read the brief.');
+    assert.equal(store.get(id).report.summary,'reason: other, I cannot read the brief.');
+    assert.equal(store.get(id).report.blocked_reason,'other');
+    assert.deepEqual(say('I cannot read the brief.'),receipt);
+  }
+  {
     const id='strict-patches-rejected',claim=submit(id,'implementation'),cmd=context(id,'finish-once',claim.epoch);
     store.recordPatchAttempt(id,claim.claim_id,'rejected','rejected fixture',subject,'dot');
     const got=finish(id,claim,cmd);

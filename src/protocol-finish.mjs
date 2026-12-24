@@ -1,7 +1,7 @@
 import {openSync,closeSync,fstatSync,lstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {validateWorkerFailureType} from './failure-type.mjs';
-import {checkBlockedReportReason,FINISH_ATTACHMENT_LIMITS,finishAttachmentUnavailable} from './finish-result.mjs';
+import {blockedSummary,checkBlockedReportReason,FINISH_ATTACHMENT_LIMITS,finishAttachmentUnavailable} from './finish-result.mjs';
 import {createResultBindings} from './result-binding.mjs';
 import {canonicalFinishAttachments,finishReplayIdentity,readPrivateFinishReplay} from './delegated-results-store.mjs';
 import { decodeUploadedPatch } from './uploaded-apply-patch.mjs';
@@ -223,7 +223,9 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             const row=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(job);
             return row?{status:row.status,late:false,compute_stopped:false}:null;
           }});
-        const effective=store.finishPatchOutcome(id,claimId,outcome,summary);
+        // The result is typed JSON, so only the summary can carry the worker's words.
+        const said=outcome==='blocked'?blockedSummary(summary):summary;
+        const effective=store.finishPatchOutcome(id,claimId,outcome,said);
         const bound=bindings.bind({job:id,subject,worker,claim:claimId,epoch:claim.epoch,
           source:parsed.source,policy:parsed.policy,...effective,result,artifacts:refs},()=>{
             // A newly committed report cannot already have an owner decision.
@@ -234,7 +236,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
               if(JSON.stringify(store.finishAttachmentAuthority(id,claimId))!==authority)throw finishAttachmentUnavailable();
               for(let i=0;i<ids.length;i++)recheckNativeArtifact(store,id,claimId,claim.epoch,ids[i],pinned[i]);
             }
-            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids,noteAcks,ackWasLive,namedDigests,failureType),acceptance:'unreviewed'};
+            const native={...store.finishOnce(id,claimId,outcome,said,result,subject,captured,worker,null,connectionId,ids,noteAcks,ackWasLive,namedDigests,failureType),acceptance:'unreviewed'};
             // A turn-back cannot commit any part of the transactional late revive.
             if(native.deferred&&native.terminal===false)throw new ProtocolFinishTurnBack(native);
             store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);

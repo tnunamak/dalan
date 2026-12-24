@@ -163,6 +163,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);
   if (status?.trust) lines.push(...trustLines(status.trust));
+  const cancelled = cancelledPlacesLine(status, cli);
+  if (cancelled) lines.push(cancelled);
   const total = workers.reduce((n, w) => n + w.total, 0) || (status?.counts ?? []).reduce((n, c) => n + c.count, 0);
   const next = paused ? `resume handing out jobs: ${cli} resume`
     : workers.some(w => w.queued) ? `send your worker the queued job (to connect a worker first, see ${CONNECT_URL}); list your jobs: ${cli} inbox --all`
@@ -178,6 +180,17 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
 // Queued work that no worker has come for in this long is worth the owner's attention.
 const WAITING_TOO_LONG_MS = 15 * 60_000;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+// Places that cancelled jobs still take: how many, for which workers, and what frees the ones that do not come free by themselves.
+function cancelledPlacesLine(status, cli) {
+  const by = Object.entries(status?.lease_recovery?.by_worker ?? {}).map(([name, w]) => [terminalSafeLine(name), Array.isArray(w?.cancelled_places) ? w.cancelled_places : []])
+    .filter(([, places]) => places.length);
+  const places = by.flatMap(([, list]) => list), n = places.length, stay = places.filter(place => place.freed_by).length;
+  if (!n) return null;
+  const taken = `${n === 1 ? '1 place is taken by a cancelled job' : `${n} places are taken by cancelled jobs`} (${by.map(([name, list]) => `${name} ${list.length}`).join(', ')}).`;
+  if (!stay) return `${taken} ${n === 1 ? 'It comes free by itself' : 'They come free by themselves'}.`;
+  const one = stay === 1;
+  return `${taken} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken because nothing proves that ${one ? 'its run' : 'their runs'} stopped; to free ${one ? 'it' : 'them'}: ${cli} retire list, then ${cli} retire decide REVIEW_ID --generation N.`;
+}
 // `dalan status` on a terminal: one screen that answers three questions. Is it working? What is waiting? What must I do?
 // Everything else is in `dalan status --all`. Pure, and no contract for scripts.
 // `elsewhere` is the command for another terminal, where a worker runs: it carries the home that this shell may only have in its environment.
@@ -234,6 +247,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
+  const cancelled = cancelledPlacesLine(status, cli);
+  if (cancelled) lines.push('', cancelled);
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
   const countedMs = Date.parse(status?.unconsumed_results_computed_at ?? ''), old = now - countedMs >= 90_000;
   lines.push('', `Waiting for you: ${forYou.length ? forYou.join(', ') : 'nothing'}${old ? ` (finished results counted ${age(now - countedMs)} ago)` : ''}`, `Do now: ${todo}`);
