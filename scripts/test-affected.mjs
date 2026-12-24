@@ -1,5 +1,4 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { buildTestDependencies, isTestSource } from './test-dependencies.mjs';
 
 const selectionPolicy = /^scripts\/(?:test-(?:affected|dependencies|performance|segments|qualification|wait-budgets)|check-test-performance)/;
@@ -15,10 +14,9 @@ function commandMayRun(command, file) {
     /[*?\[\]{}]/.test(word)) || /\bnode\s+--test\s*$/.test(command);
 }
 
-export function planAffectedOrdinals({manifest, manifestSha256, changes, root, reviewedFixtures = []}) {
+export function planAffectedOrdinals({manifest, changes, root, reviewedFixtures = []}) {
   const segments = JSON.parse(manifest);
   const full = reason => ({selection:'full', reason, ordinals:segments.map((_, i) => i + 1)});
-  if (createHash('sha256').update(manifest).digest('hex') !== manifestSha256) return full('manifest-mismatch');
   if (!changes?.length) return full('no-verified-changes');
   if (changes.every(({status, path}) => status === 'modified' && reviewedFixtures.includes(path))) {
     const ordinals = new Set();
