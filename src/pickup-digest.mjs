@@ -154,6 +154,8 @@ class Digests {
       this.settle(attempt,{ok:false,disposition:'closed_before_send'});
       return 'closed';
     }
+    // A valid past miss remains open; never send its page while that worker's places are all held.
+    if(this.store.allDeadlineLanesStarted(attempt.worker)) return 'held';
     return this.settle(attempt,await this.send('Dalan attention',attempt.text,`alert:pickup-digest:${attempt.id}`));
   }
   async run() {
@@ -169,6 +171,7 @@ class Digests {
     for(const {worker,stage} of groups) {
       try {
         if(this.db.prepare("SELECT 1 FROM pickup_digest_attempts WHERE worker=? AND stage=? AND state='pending'").get(worker,stage)) continue;
+        if(this.store.allDeadlineLanesStarted(worker)) continue;
         if(!this.isDue(worker,stage)) continue;
         for(const made of this.createAttempts(worker,stage)) {
           const attempt=this.db.prepare('SELECT * FROM pickup_digest_attempts WHERE id=?').get(made.id);

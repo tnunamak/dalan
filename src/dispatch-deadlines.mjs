@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {PickupEvidence,migratePickupEvidence} from './pickup-evidence.mjs';
+import {PickupEvidence,migratePickupEvidence,confirmedCapacityMs} from './pickup-evidence.mjs';
 import {pickupDigestView} from './pickup-digest.mjs';
 
 // Pickup is about a queued job; start is about one lease. Neither is a queue poll.
@@ -466,11 +466,17 @@ export class DispatchDeadlines {
   }
   clock(worker,at,allLanesStarted) {
     if(allLanesStarted) {
-      this.db.prepare(`UPDATE pickup_deadlines SET paused_since=? WHERE worker=? AND closed_at IS NULL
-        AND lapsed_at IS NULL AND paused_since IS NULL`).run(at,worker);
+      const now=Date.parse(at);
+      const rows=this.db.prepare('SELECT * FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL AND paused_since IS NULL').all(worker);
+      const pause=this.db.prepare(`UPDATE pickup_deadlines SET paused_since=?,confirmed_capacity_ms=?,capacity_since=NULL,capacity_seen_at=NULL,
+        ineligible_ms=?,ineligible_since=NULL WHERE id=?`);
+      // Freeze both clocks at the observed transition, even when the independent legacy deadline already lapsed.
+      for(const row of rows) {
+        const ineligible=Date.parse(row.ineligible_since);
+        pause.run(at,confirmedCapacityMs(row,now),(row.ineligible_ms??0)+(Number.isFinite(ineligible)?Math.max(0,now-ineligible):0),row.id);
+      }
     } else {
-      const paused=this.db.prepare(`SELECT id,paused_since FROM pickup_deadlines WHERE worker=?
-        AND closed_at IS NULL AND lapsed_at IS NULL AND paused_since IS NOT NULL`).all(worker);
+      const paused=this.db.prepare(`SELECT id,paused_since FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL AND paused_since IS NOT NULL`).all(worker);
       const resume=this.db.prepare('UPDATE pickup_deadlines SET paused_ms=paused_ms+?,paused_since=NULL WHERE id=?');
       for(const row of paused) resume.run(Math.max(0,Date.parse(at)-Date.parse(row.paused_since)),row.id);
     }

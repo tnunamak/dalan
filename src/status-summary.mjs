@@ -40,7 +40,7 @@ function workerLine(name, w, { now, oldestMs }) {
   const stallReason={no_claims:'no claims',polls_with_free_lanes_without_claiming:'polls with free lanes but claims nothing'};
   const stall=w.stall?.state==='stalled'?`stalled ${age(w.stall.stalled_for_ms)}, ${stallReason[w.stall.reason]??w.stall.reason}, since ${w.stall.since}`:w.stall?.state==='unknown'?'stall evidence unknown':null;
   const handbacks=w.unworked_handbacks;
-  const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
+  const parts = [connection, `${queued} queued${waitingDetail(queued && oldestMs != null ? oldestMs : null, w.pickup?.waiting_turn)}`,
     ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),...(stall?[stall]:[]),
     ...(handbacks?.last_24h>0?[`hand-backs without work: ${handbacks.last_hour} in 1 h, ${handbacks.last_24h} in 24 h`]:[]),
     ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
@@ -179,6 +179,12 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
 
 // Queued work that no worker has come for in this long is worth the owner's attention.
 const WAITING_TOO_LONG_MS = 15 * 60_000;
+
+// Background jobs waiting their turn are part of the waiting count, so they are named inside it, not as a further number.
+function waitingDetail(oldestMs, background) {
+  const parts = [...(oldestMs !== null ? [`oldest ${age(oldestMs)}`] : []), ...(background > 0 ? [`${background} background, waiting ${background === 1 ? 'its' : 'their'} turn`] : [])];
+  return parts.length ? ` (${parts.join('; ')})` : '';
+}
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // Places that cancelled jobs still take: how many, for which workers, and what frees the ones that do not come free by themselves.
 function cancelledPlacesLine(status, cli) {
@@ -199,6 +205,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
     return { name: terminalSafeLine(name), queued: countOf(w.counts, 'queued'), claimed: countOf(w.counts, 'claimed'), finished: countOf(w.counts, 'finished'),
       sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
+      waitingTurn:w.pickup?.waiting_turn??0,
+      capacityFull:w.pickup?.capacity_full===true,
       push: w.wake_mode?.evidenced_mode === 'push' };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
@@ -206,7 +214,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const never = workers.filter(w => w.sinceCall === null);
   // The bridge reports one oldest queued age for all workers, so a single late worker is named only when it alone has queued work.
   const waiting = workers.filter(w => w.queued > 0);
-  const late = oldestMs !== null && oldestMs > WAITING_TOO_LONG_MS ? waiting.filter(w => w.sinceCall === null || w.sinceCall > WAITING_TOO_LONG_MS || w.stalled) : [];
+  // Full places explain a wait only while the worker still calls: one that went silent holding every place is late too.
+  const late = oldestMs !== null && oldestMs > WAITING_TOO_LONG_MS ? waiting.filter(w => w.sinceCall === null || w.sinceCall > WAITING_TOO_LONG_MS || (w.stalled && !w.capacityFull)) : [];
 
   let state = 'Dalan is working.', todo = 'nothing. To send a job: ' + `${cli} submit --help`;
   if (paused) { state = `Dalan is running but paused, so no job is handed out${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}.`; todo = `${cli} resume`; }
@@ -245,7 +254,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const width = Math.max(0, ...workers.map(w => w.name.length));
   const lines = [state, `Address: ${url ?? 'unknown'}${/^http:\/\/127\.0\.0\.1[:/]/.test(`${url ?? ''}/`) ? ' (this computer only)' : ''}`, `Home:    ${home}${trial ? ' (trial)' : ''}`];
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
-    w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${w.queued && waiting.length === 1 && oldestMs !== null ? ` (oldest ${age(oldestMs)})` : ''}`,
+    w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${waitingDetail(w.queued && waiting.length === 1 ? oldestMs : null, w.waitingTurn)}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
