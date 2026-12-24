@@ -11,6 +11,7 @@ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_thread
 import { assignmentInput, namedCheckPath, prepareGithubRepo } from './projects.mjs';
 import { isCommitSha } from './assignment-input.mjs';
 import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './path-syntax.mjs';
+import { filesUsedIn, isEnvFileName, isPersonalSecretPlace, isPlainRepositoryName, withheldNamesLine } from './named-files.mjs';
 import { assertPortableRequesterMetadata, assertRequesterLocalContextPath, decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
@@ -668,7 +669,7 @@ function validateSubmissionChecked(assignment,options) {
   }
   return validateSubmissionBase(assignment,options,false);
 }
-function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[],onPolicy}={},inertOwnerProse=false,requesterSnapshot=null) {
+function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInput,warnings=null,excludeSensitive=false,filteredHostRead=false,review=false,worker,inheritedExclusions=[],allowPagedReadScope=false,pagedReadPrior=null,admittedNonRepoNames=[],noteWithheldNames=false,onPolicy}={},inertOwnerProse=false,requesterSnapshot=null) {
   const warn=message=>{if(warnings&&!warnings.includes(message)) warnings.push(message);};
   if(assignment&&Object.hasOwn(assignment,'filtered_host_read')) throw new Error('only the bridge can authorize a filtered host check');
   if(assignment&&Object.hasOwn(assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
@@ -761,12 +762,38 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   function inspectPath(file,{directory=false}={}) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
     if(hardSensitiveRepoPath(file,{directory})) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
-    if(matchesCredentialPathTerm(file,denyTerms)&&!isTrackedAtBase(file)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
     const parts=outputPathKeys[3](file).split('/');
     if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
       throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
+    inspectOwnerRules(file);
+  }
+  // The owner's own list and terms hold for every name, also for one that is only mentioned.
+  function inspectOwnerRules(file) {
+    if(matchesCredentialPathTerm(file,denyTerms)&&!isTrackedAtBase(file)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   }
+  // A name in the text of the job, not a path in one of its lists. The name of a settings file (.env), or of a withheld file that
+  // the repository has, tells the worker nothing it may not know, and the file itself stays withheld where files are read. So it
+  // becomes a note, unless the caller says that a worker could reach such a file another way. `matches`: the files of the
+  // repository that the name fits; the owner's rules and the personal places hold for each of them. False: judge it as a path.
+  const withheldNames=new Set();
+  const noteWithheld=(file,matches=[])=>{
+    const files=[file,...matches],parent=file.split('/').slice(0,-1).join('/');
+    const known=matches.length>0||isEnvFileName(file)&&!(parent&&hardSensitiveRepoPath(parent,{directory:true}));
+    if(!noteWithheldNames||!known||!files.some(name=>hardSensitiveRepoPath(name))||!isPlainRepositoryName(file)||files.some(isPersonalSecretPlace)) return false;
+    files.forEach(inspectOwnerRules);
+    withheldNames.add(file);
+    warn(`you named ${file}. Dalan does not send that file to the worker`);
+    return true;
+  };
+  // A short name that fits a file in scope never refused a job. A withheld one gets its note, and still refuses nothing.
+  const noteInScope=(file,matches)=>{ try { noteWithheld(file,matches); } catch { /* sent without a note, as before */ } };
+  const withWithheldNames=brief=>{
+    const line=withheldNames.size?withheldNamesLine([...withheldNames].sort()):'';
+    if(!line||brief.split('\n\n').includes(line)) return brief;
+    cap(`${brief}\n\n${line}`,submissionLimits.brief,'brief');
+    return `${brief}\n\n${line}`;
+  };
   // The scan confirms whether an ambiguous repository path is a file or a directory.
   for(const file of scope) inspectPath(file,{directory:!!input});
   // output_paths: shape here, the pinned tree below. Review mode is read-only, so it takes no output file.
@@ -792,7 +819,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   }
   const paged=(files)=>{
     const note='Use list_files to see the approved files. Use read_file to read them at the pinned revision.';
-    const brief=rendered.brief.includes(note)?rendered.brief:`${rendered.brief}\n\n${note}`;
+    const named=withWithheldNames(rendered.brief);
+    const brief=named.includes(note)?named:`${named}\n\n${note}`;
     cap(brief,submissionLimits.brief,'brief');
     const result={...rendered,brief,scope_paths:files,paged_read_scope:true,
       ...(rendered.read_list!==undefined?{read_list:files}:{}),...(rendered.read_paths!==undefined?{read_paths:files}:{})};
@@ -821,12 +849,13 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   };
   const prose=codeInDiffFences(instructionBrief,inspectCode);
-  const otherText=[rendered.expected_output,scopeText,...(inertOwnerProse?[]:[rendered.objective||'',rendered.stop_rule||'']),JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest))];
+  const otherProse=[rendered.expected_output,scopeText,...(inertOwnerProse?[]:[rendered.objective||'',rendered.stop_rule||''])];
+  const inputText=JSON.stringify((rendered.inputs||[]).map(({input_patch,...rest})=>rest)),otherText=[...otherProse,inputText];
   // Marker affects one brief mention, never actual read/write lists, patch paths, or grants.
   const contextOnly=prose.replace(/(?<![A-Za-z0-9_.\/@:-])external:([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)(?![A-Za-z0-9_.\/@:\\-])/gu,(match,label)=>{
     const file=label.replace(/\.+$/u,'');
     if(!file||file.split('/').some(part=>part==='.'||part==='..')) return match;
-    inspectPath(file); // Sensitive names are still checked; no host spelling is recognized here.
+    if(!noteWithheld(file)) inspectPath(file); // Sensitive names are still checked; no host spelling is recognized here.
     return 'external reference';
   });
   const text=[prose,...otherText].join('\n\n');
@@ -862,7 +891,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     if(bare&&bareWord(file)&&!hardPath(file)) continue;
     // Repository work resolves every mention against the tree below; without a repository, mentions are only inspected.
     if(input) continue;
-    inspectPath(file);
+    if(!noteWithheld(file)) inspectPath(file);
   }
   if(input) {
     const scan=loadScan();
@@ -874,7 +903,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     const added=[],undeclared=[],fixable=[],ambiguous=[],mentionedAs=new Map();
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
-    const want=(file,mention=file)=>{ if(within(file,scope)) return; if(mention!==file) mentionedAs.set(file,mention); if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else fixable.push(file); };
+    // A file the job uses and cannot get refuses it. A name that is only mentioned is a note to the requester; it opens nothing.
+    const isUsed=filesUsedIn([contextOnly,...otherProse],inputText);
+    const want=(file,mention=file)=>{ if(within(file,scope)) return; if(mention!==file) mentionedAs.set(file,mention); if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else if(isUsed(mention,true)) fixable.push(file); else warn(`you named ${mention}. It is outside scope_paths, so the worker cannot read or change it. If the job needs it, add ${file} to scope_paths`); };
     const treeFiles=new Set(scan.files),treeDirs=new Set();
     validateNamedCheckTargets(namedPaths,scan,outputSet);
     const treePass=mentionedPaths(mentionText,[...scope,...scan.files],nonRepositoryNames);
@@ -911,28 +942,35 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
       if(bare&&bareWord(file)&&!hardPath(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
       // In scope, or a directory that holds scope entries (`gateway` for gateway/x.py): context, not a new read.
-      if(within(file,scope)) { inspectPath(file,{directory:isTreeDir(file)});continue; }
+      if(within(file,scope)) { if(isTreeDir(file)||!noteWithheld(file,suffixMatches.get(file))) inspectPath(file,{directory:isTreeDir(file)});continue; }
       if(scope.some(s=>s.startsWith(`${file}/`))) continue;
       // A bare filename (README.md) names a file only when it resolves to exactly one tree path.
       if(bare) {
         const matches=suffixMatches.get(file)??[];
-        if(matches.some(f=>within(f,scope))) continue;
-        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0],file);continue; }
+        if(matches.some(f=>within(f,scope))) { noteInScope(file,matches);continue; }
+        if(matches.length===1) { if(!noteWithheld(file,matches)) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0],file); } continue; }
         // A file name the tree lacks (gh-tokens.txt, secrets.yaml) may point the worker at a host file: full inspect. An identifier
         // (input.privateKey) is not file-shaped and passes.
+        if(noteWithheld(file,matches)) continue;
         if(fileShaped(file)) inspectPath(file);
+        if(!hardPath(file)&&!isUsed(file,matches.length>0)) {
+          warn(matches.length?`you named ${file}, which fits ${matches.length} files outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). The worker cannot read or change them. If the job needs one, write its full path`
+            :`you named ${file}. The repository has no such file, so the worker gets none. If the job needs it, write its full path or attach it`);
+          continue;
+        }
         // Both outcomes predict a broken job: the worker looks for a file it cannot pick out, or cannot find. Refused with the fix.
         ambiguous.push(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`:`unknown bare filename "${file}": it is not in the repository tree. Write the full repository path of the file (a new file needs its full path too; ./${file} names a file at the repository root), attach the input explicitly if it is outside the repository, mark the mention external:${file} if it is context only, or remove the mention`);
         continue;
       }
       if(!hostPath.test(file)) {
-        if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
+        if(treeFiles.has(file)) { if(!noteWithheld(file,[file])) { inspectPath(file);want(file); } continue; }
         if(isTreeDir(file)) { inspectPath(file,{directory:true});warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
       }
       // Not in the tree: an identifier, route or URL path (input.privateKey, secrets.API_TOKEN, /v1) names no file the worker could
       // read. A file-shaped secret name (/home/u/credentials, .env, secrets.yaml) still refuses, and so do host paths, parent
       // traversal and an absolute spelling of a repository path (/README.md never inherits scope).
       // A router group cannot hide a sensitive name: web/(x).env is checked as web/.env.
+      if(noteWithheld(file,suffixMatches.get(file))) continue;
       if(fileShaped(file)&&hardSensitiveRepoPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
       const rest=file.replace(/^\/+/,''),unrouted=file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'');
       // A relative path the tree lacks is usually abbreviated (bin/x.ts for packages/p/bin/x.ts) or not a path (a branch name):
@@ -946,8 +984,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
         const invalid=hasRouterSyntax(file)||file.split('/').includes('..')||(()=>{try{paths([file],'mention');return false;}catch{return true;}})();
         if(invalid) { undeclared.push(file);continue; }
         const matches=suffixMatches.get(file)??[];
-        if(matches.some(f=>within(f,scope))) continue;
-        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0],file);continue; }
+        if(matches.some(f=>within(f,scope))) { noteInScope(file,matches);continue; }
+        if(matches.length===1) { if(!noteWithheld(file,matches)) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0],file); } continue; }
+        if(matches.length&&!isUsed(file,true)) { warn(`you named ${file}, which fits ${matches.length} files outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). The worker cannot read or change them. If the job needs one, write its full path`);continue; }
         if(matches.length) { ambiguous.push(`ambiguous abbreviated path "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`);continue; }
         warn(`the brief names ${file}, which is not in the repository tree`);
         continue;
@@ -1087,12 +1126,13 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   } else if(scope.length) throw new Error('scope_paths require pinned repository input');
   // Persist exactly the normalized scope used above, including the no-growth path.
   if(pagedReadPrior||pagedFiles) return paged(pagedFiles??scope);
+  if(withheldNames.size) rendered={...rendered,brief:withWithheldNames(rendered.brief)};
   const stored=rendered.scope_paths,same=Array.isArray(stored)&&stored.length===scope.length&&stored.every((path,i)=>path===scope[i]);
   const normalized=defaultsToRepository?{...rendered,scope_paths:[...scope],read_paths:[...scope]}:
     !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const rebuilt=renderAssignment({...unrenderAssignment(assignment),scope_paths:narrowedScope});
-  const final={...rebuilt,brief:briefWithoutBridgeSuffix(rebuilt.brief,suffixContext)};
+  const final={...rebuilt,brief:withWithheldNames(briefWithoutBridgeSuffix(rebuilt.brief,suffixContext))};
   const note=bridgeScopeNote(dropped,physicalWithholding);
   const brief=final.brief+note;
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};

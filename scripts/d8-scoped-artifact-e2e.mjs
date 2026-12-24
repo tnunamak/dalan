@@ -21,7 +21,7 @@ const fixtureSecret = ['gh', 'p_', 'abcdefghijklmnopqrstuvwxyz', '1234567890'].j
 const b64url = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const repoName = 'example-owner/fixture';
 
-test('worker MCP fetch sends exact scoped artifact bytes only after authorization and the whole scan', { timeout: 60_000 }, async () => {
+test('worker MCP fetch sends exact scoped artifact bytes only after authorization and the whole scan', { timeout: 120_000 }, async () => {
   const scratch = join(homedir(), '.tmp');
   fs.mkdirSync(scratch, { recursive: true });
   const home = fs.mkdtempSync(join(scratch, 'd8-'));
@@ -178,6 +178,41 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     const restrict = (binding,expiresAt,key=operator) => admin('/tools/grant',{
       ...grantBody,scope:{...binding,expires_at:new Date(expiresAt).toISOString()},
     },key);
+    // A name in the text opens nothing: the job is sent with a note, and the worker is refused the file at every door.
+    {
+      const brief='Read PORT from .env and config/.env.local in src/safe.txt. Do not touch outside.txt.', named='req_env_named';
+      const sent=await submit(named,{brief});
+      assert.equal(sent.status,200,JSON.stringify(sent.body));
+      for(const note of [/^you named \.env\. Dalan does not send that file to the worker$/,/^you named outside\.txt\. It is outside scope_paths/])
+        assert(sent.body.submission_warnings.some(text=>note.test(text)),JSON.stringify(sent.body.submission_warnings));
+      const held={request_id:named,claim_id:ok(await call('claim',{request_id:named,claimant:'fixture-worker'})).claim_id};
+      const {assignment}=ok(await call('get',held));
+      assert.match(assignment.brief,/\n\nDalan withholds \.env, config\/\.env\.local; do not open them or look for them elsewhere\.\n\n/);
+      assert.deepEqual(assignment.scope_paths,['src','src/signature.txt']);
+      for(const path of ['.env','src/.env','outside.txt']) denied(await call('read_file',{...held,path}),/scope_paths|withheld|excluded|sensitive/);
+      for(const path of ['src/.env','outside.txt']) denied(await call('apply_patch',{...held,patch:`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-x\n+y\n`}),/scope_paths|withheld|excluded|sensitive/);
+      assert(!JSON.stringify(ok(await call('list_files',held)).files).includes('.env'));
+      assert.equal((await admin('/cancel',{id:named})).status,200);
+      // A tool that works outside the job could reach such a file, whoever holds it. Then the name is refused, as it always was.
+      const post={name:'fixture_post',description:'Fixture',class:'write',handler:{kind:'t3_post',thread_id:'thread-fixture'},
+        inputSchema:{type:'object',properties:{kind:{type:'string',enum:['question','blocker']},text:{type:'string',maxLength:2000}},required:['kind','text']}};
+      const snapshot={name:'fixture_snapshot',description:'Fixture',class:'read',handler:{kind:'snapshot_read',archive:'fixture',files:[{path:'report.json',text:'fixture\n',sha256:digest('fixture\n')}]}};
+      const refused=answer=>{assert.notEqual(answer.status,200);assert.match(JSON.stringify(answer.body),/hard sensitive path exclusion: (?:config\/)?\.env/);};
+      const change=async(action,body)=>{const answer=await admin(`/tools/${action}`,body,operator);assert.equal(answer.status,200,JSON.stringify(answer.body));};
+      await change('add',{spec:post});
+      assert.equal((await submit('req_env_ungranted',{brief})).status,200);
+      await change('grant',{name:post.name,worker:'dot'});
+      refused(await submit('req_env_granted',{brief}));
+      await change('revoke',{name:post.name,worker:'dot'});
+      assert.equal((await submit('req_env_revoked',{brief})).status,200);
+      await change('remove',{name:post.name});
+      const withTool=(id,text)=>admin('/submit',{worker:'dot',owner_token:owner,execution:'none',delivery:'none',tools:[snapshot],assignment:{schema_version:1,request_id:id,brief:text,
+        expected_output:'Findings',execution_scope:'implementation',scope_paths:['src/safe.txt'],inputs:[{github_repo:repoName,base_sha:base}]}},operator);
+      refused(await withTool('req_env_attached',brief.replace(' Do not touch outside.txt.','')));
+      const attached=await withTool('req_env_attached_ok','Review the pinned input.');assert.equal(attached.status,200,JSON.stringify(attached.body));
+      refused(await submit('req_env_beside_attached',{brief}));
+      for(const id of ['req_env_ungranted','req_env_revoked','req_env_attached_ok']) assert.equal((await admin('/cancel',{id})).status,200);
+    }
     const bundleId='req_pinned_inputs';
     const requestedFiles=[unicodeFile,'src/safe.txt'];
     assert.equal((await submit(bundleId,{execution_scope:'read-only',scope_paths:requestedFiles})).status,200);

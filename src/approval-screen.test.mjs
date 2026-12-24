@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { approvalAccess, approvalSummary, approvalWho, describeClient, pendingSummary, shownName } from './client-approval.mjs';
+import { approvalAccess, approvalSummary, approvalWho, describeClient, pendingSummary, reachesBeyondJobs, shownName } from './client-approval.mjs';
 import { connectCommand, dalanCommand, formatPending } from './connect-cli.mjs';
 import { describeAttempt, runTry } from './try.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
@@ -109,6 +109,11 @@ test('access comes from the grants that are live now', () => {
   assert.equal(of([grant('t3_thread_read')], { t3ReadToolsOff: true }).t3Read, false);
   assert.equal(of([grant('t3_thread_read', { scope: { threads: [] } })]).t3Read, false);
   assert.equal(of([grant('t3_thread_send', { expires_at: '2031-01-01T00:00:00Z' })]).t3Send, true);
+  // Only the tools of a job itself count as staying inside it; a kind that is not known counts as reaching further.
+  const beyond = (kind, change) => reachesBeyondJobs(of([grant(kind)], { kindOf: name => name, ...change }));
+  for (const kind of ['worker_question', 'worker_refusal', 'bounded_archive_read']) assert.equal(beyond(kind), false, kind);
+  for (const kind of ['snapshot_read', 'a_later_kind', ...Object.values(kinds).filter(kind => kind !== kinds.ask)]) assert.equal(beyond(kind), true, kind);
+  assert.equal(beyond('worker_question', { push: true }), true);
 });
 
 test('the pending screen puts those lines first and the IDs behind --verbose', () => {

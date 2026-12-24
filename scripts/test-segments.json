@@ -1005,5 +1005,6 @@
   "node --test scripts/app-approval-owner-test.mjs",
   "node --test src/receipt-index.test.mjs",
   "node --test scripts/dalan-try-hosted-retry-test.mjs",
-  "node --test scripts/dalan-try-hosted-retry-terms-test.mjs"
+  "node --test scripts/dalan-try-hosted-retry-terms-test.mjs",
+  "node --test src/named-files.test.mjs"
 ]

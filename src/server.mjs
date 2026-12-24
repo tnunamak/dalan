@@ -79,7 +79,7 @@ import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
 import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
-import { approvalAccess } from './client-approval.mjs';
+import { approvalAccess, reachesBeyondJobs } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -780,6 +780,8 @@ for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?
 const workerAccess=worker=>approvalAccess({worker,grants:toolRegistry.listGrants(),kindOf:name=>toolRegistry.getTool(name).handler.kind,
   push:loadEffectiveOwnerWorkers(workersFile).workers.get(worker)?.workerSelfPush===true,
   t3:t3ToolsEnabled&&hasCapability(workers,worker,'t3'),t3ReadTools,t3ReadToolsOff:t3ReadToolsOff(),nowMs:store.nowMs()});
+// A job that names .env is sent with a note only while no worker holds a tool that reads outside the job: the job may pass on.
+const noWorkerReachesBeyondJobs=target=>[...new Set([target,...workers.workers.keys()])].every(worker=>!reachesBeyondJobs(workerAccess(worker)));
 // Built-in authorization server (DALAN_AUTH_MODE=builtin): the bridge issues and checks its own opaque tokens. Without it,
 // DALAN_AUTH_MODE=oauth keeps the external-issuer path (Keycloak JWTs) exactly as it was.
 let as=null;
@@ -3959,6 +3961,7 @@ const adminServer=http.createServer(async(req,res)=>{
             privateOwnerProse,
             filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
             admittedNonRepoNames,
+            noteWithheldNames:jobExecution==='none'&&!attachPrepared&&noWorkerReachesBeyondJobs(storedTarget??target??'dot'),
             allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{

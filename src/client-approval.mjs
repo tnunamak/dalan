@@ -69,6 +69,10 @@ export function approvalAccess({ worker, grants, kindOf, push, t3, t3ReadTools, 
   return access;
 }
 
+// Whether any of that reaches further than the files Dalan hands out for a job.
+export const reachesBeyondJobs = access => access.push || access.t3Read || access.t3Send ||
+  [access.commandTools, access.fileTools, access.postTools, access.otherTools].some(list => list.length > 0);
+
 // An app picks its own name. Shown, it may not pass for a line or a word of Dalan's: no invisible or blank characters, nothing
 // that looks like the closing quote, and short. Only what is shown changes.
 export function shownName(name) {

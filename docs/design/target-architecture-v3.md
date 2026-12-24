@@ -382,7 +382,7 @@ Proposed preregistration threshold for review before the first outcome: use by t
 
 Resolve repository paths against the pinned primary checkout. Names from already admitted inputs, such as an owner-uploaded snapshot file, an attached tool's exact file selector, or the name of an auxiliary repository declared by an attached tool, may be mentioned without adding them to the primary checkout. A repository name is not permission to infer or scan its paths. An actual primary-tree file still follows the normal scope rules, even if another input uses the same name.
 
-Use `external:report.json` in a brief for a non-repository label that is context only. This annotates that occurrence; it creates no file access or authority to call a tool and does not alter explicit read lists, repository scope, output paths, diffs, or sensitive exclusions. Unbound bare filenames still require correction: give the full repository path, attach the input explicitly, or mark the mention as context only.
+Use `external:report.json` in a brief for a non-repository label that is context only. This annotates that occurrence; it creates no file access or authority to call a tool and does not alter explicit read lists, repository scope, output paths, diffs, or sensitive exclusions. An unbound bare filename that the brief uses still requires correction: give the full repository path, attach the input explicitly, or mark the mention as context only. One that the brief only mentions is reported to the requester in a note, and grants nothing.
 
 ## W4: admission truth and finite settlement
 
