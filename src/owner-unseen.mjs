@@ -15,13 +15,15 @@ export const REFUSED_NOTE_WINDOW_MS=7*24*3600*1000;
 export const OWNER_UNSEEN_CACHE_KEY='owner_unseen';
 // Counting blocked results reads every blocked report, so with a long history it is slow and is kept longer. It has its own key:
 // what a person must answer or decide is quick to count and must not wait for it. Open questions are read afresh each time.
-const SLOW_KINDS=Object.freeze(['blocked_results']), FRESH_KINDS=Object.freeze(['open_questions']);
+export const OWNER_UNSEEN_SLOW_CACHE_KEY=`${OWNER_UNSEEN_CACHE_KEY}_slow`;
+export const SLOW_KINDS=Object.freeze(['blocked_results']);
+const FRESH_KINDS=Object.freeze(['open_questions']);
 
 /** The counts for /status, read through the kept window; computed_at is the time of the oldest part. */
 export function statusUnseenCounts(db,statusRead,now=Date.now()) {
   const kept=OWNER_UNSEEN_KINDS.filter(kind=>!SLOW_KINDS.includes(kind)&&!FRESH_KINDS.includes(kind));
   const reads=[statusRead(OWNER_UNSEEN_CACHE_KEY,at=>unseenCounts(db,at,kept),{history:false}),
-    statusRead(`${OWNER_UNSEEN_CACHE_KEY}_slow`,at=>unseenCounts(db,at,SLOW_KINDS))];
+    statusRead(OWNER_UNSEEN_SLOW_CACHE_KEY,at=>unseenCounts(db,at,SLOW_KINDS))];
   const parts=[...reads.map(read=>read.value),unseenCounts(db,now,FRESH_KINDS)];
   const unknown=parts.flatMap(part=>part.unknown??[]);
   const inOrder=field=>Object.fromEntries(OWNER_UNSEEN_KINDS.map(kind=>[kind,parts.find(part=>kind in part[field])[field][kind]]));

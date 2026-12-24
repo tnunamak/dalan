@@ -328,6 +328,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   await breakAlerts(store,send,limits);
   // Episodes opened under the old condition name continue under the current one.
   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
+  await store.refreshStatusReads();
   const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
   await dispatchDeadlineAlerts(store,status,send);
   const live=status, classes=live.queue_classes, queued=status.counts.find(x=>x.status==='queued')?.count||0;

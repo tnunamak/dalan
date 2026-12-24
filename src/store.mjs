@@ -86,6 +86,7 @@ import {createW2Effects,migrateW2Effects,migrateLegacyT3Readback,legacyT3Readbac
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {correctedSql,decisionCounts} from './open-results.mjs';
+import {OWNER_UNSEEN_SLOW_CACHE_KEY,SLOW_KINDS,unseenCounts} from './owner-unseen.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,settleDecidedHeldNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,assertParkedAnswerReady,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
@@ -394,6 +395,17 @@ export function countReserveIdleMinutes(start,now,capacity,claimIntervals,waitIn
 }
 export const QUEUE_WINDOW=Object.freeze({minSamples:5,factor:3,minMs:15*60000,maxMs:12*HOUR});
 const queueKindSql=canonicalKindSql("COALESCE(a.task_kind,json_extract(a.payload,'$.task_kind'),CASE WHEN a.review=1 THEN 'review' ELSE json_extract(a.payload,'$.execution_scope') END,'unknown')");
+// What the history thread (src/history-thread.mjs) reads: the counts of /status over every finished job, under the name each
+// has in cachedStatusRead.
+export const HISTORY_READS=Object.freeze({
+  use_states:(db,at)=>useStateCounts(db,at),
+  unconsumed_results:(db,at)=>unreadStatus(db,at),
+  result_decisions:(db,at,{staleDays})=>decisionCounts(db,staleDays,at),
+  [OWNER_UNSEEN_SLOW_CACHE_KEY]:(db,at)=>unseenCounts(db,at,SLOW_KINDS),
+});
+const STATUS_HISTORY_READS=Object.keys(HISTORY_READS);
+// With fewer results than this a read of the history costs a few milliseconds, and the Store makes it itself.
+const LONG_HISTORY=500;
 export const breakNoticeText=ids=>`the worker is on a usage break; do this yourself with a cheap model if it is urgent, or leave it queued (requests: ${ids.slice(0,20).join(', ')}${ids.length>20?` and ${ids.length-20} more`:''})`;
 // When a queued row most recently entered the queue: its latest lifecycle 'queued' event, or created_at if retention removed it.
 // The table alias is a parameter so the fair-requeue sort (below) reads the same stamp; `entries` narrows which queued events count.
@@ -799,6 +811,7 @@ export class Store {
     this.capacity=options.capacity??6;
     // Status-only counts over every finished job: computed at most once per window, on this Store's clock (see cachedStatusRead).
     this.statusCacheMs=options.statusCacheMs??60000; this.statusReads=new Map(); this.elapsedMs=options.elapsedMs??(()=>performance.now());
+    this.historyThread=null; // the server sets it (src/history-thread.mjs); without it the Store makes every count itself
     this.onRepeatedExpiry=null;
     this.callsInFlight=new Map();
     this.reserveIdleMinutesCache=new Map();
@@ -10111,19 +10124,36 @@ export class Store {
   }
   // Every client polls /status, and the owner-facing counts over all finished jobs (use states, unreceipted results) cost about a
   // second per read on a large home. They never feed a grant or a claim, so status computes each at most once per statusCacheMs
-  // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh. Nothing else is answered while a
-  // count runs, so an expensive one is kept longer, in proportion: 500 times what it took, at most 15 minutes. A count of
-  // 1.2 s over 49,000 finished jobs then stops the service every 10 minutes and not every minute; up to 120 ms nothing changes.
+  // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh. An expensive count is kept longer, in
+  // proportion: 500 times what it took, at most 15 minutes. A count of 1.2 s over 49,000 finished jobs then runs every 10
+  // minutes and not every minute; up to 120 ms nothing changes. On a server refreshStatusReads makes the slow ones first, on
+  // another thread, so that nothing waits for a count here.
   // `history:false` is for counts that a person acts on: they are never kept longer than the window.
   cachedStatusRead(key,compute,{history=true}={}) {
+    const kept=this.keptStatusRead(key);
+    if(kept) return kept;
+    const at=this.nowMs(),started=this.elapsedMs(),value=compute(at);
+    return this.keepStatusRead(key,{at,value,cost:this.elapsedMs()-started},history);
+  }
+  keptStatusRead(key) {
     const at=this.nowMs(),kept=this.statusReads.get(key);
-    if(kept&&at>=kept.at&&at-kept.at<kept.keepMs) return kept;
-    const started=this.elapsedMs(),value=compute(at),cost=this.elapsedMs()-started;
+    return kept&&at>=kept.at&&at-kept.at<kept.keepMs?kept:null;
+  }
+  keepStatusRead(key,{at,value,cost},history=true) {
     const keepMs=this.statusCacheMs>0?Math.max(this.statusCacheMs,history?Math.min(cost*500,15*60000):0):0;
     const read={at,keepMs,value,computed_at:new Date(at).toISOString()};
     this.statusReads.set(key,read);
     return read;
   }
+  // Call before status(): the counts that ran out are made on the history thread, and only this caller waits. A count that could
+  // not be made there is made by cachedStatusRead.
+  async refreshStatusReads() {
+    if(!this.historyThread||!(this.statusCacheMs>0)||!this.hasLongHistory()) return;
+    await Promise.all(STATUS_HISTORY_READS.filter(key=>!this.keptStatusRead(key)).map(key=>
+      this.historyThread.read(key,this.nowMs(),key==='result_decisions'?{staleDays:this.decisionStaleDays}:{})
+        .then(read=>this.keepStatusRead(key,read),()=>{})));
+  }
+  hasLongHistory() { return this.db.prepare('SELECT max(rowid) n FROM reports').get().n>LONG_HISTORY; }
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
     if(!readers?.length||this.verificationSettling(id)) return null;
