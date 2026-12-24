@@ -464,13 +464,14 @@ test('a quick failure keeps the changed files and names them again at the next s
 test('three jobs in a row that fail at once, without an error, stop the runner, which shows the last words', async t => {
   const w = await world(), ids = [];
   for (let i = 0; i < 4; i++) ids.push(await w.send(t, 'nothing'));
-  const run = runner(t, w);
+  // A longer limit for "failed at once", as below: a slow computer must not count a job as a slow failure.
+  const env = { DALAN_TEST_WORKER_RUN_MS: '1000' }, run = runner(t, w, { env });
   assert.equal(await run.exited, 1);
   assert.equal(run.out().match(/blocked: the command of worker "w1" ended without changing any file/g).length, 3);
   assert.match(run.out(), /Stopped: three jobs in a row failed.*\n {2}I looked and did nothing\./);
   assert.equal((await w.job(ids[3])).status, 'queued');
   for (let i = 0; i < 2; i++) await w.send(t, 'nothing');
-  const quiet = runner(t, w, { options: ['--quiet'] });
+  const quiet = runner(t, w, { env, options: ['--quiet'] });
   assert.equal(await quiet.exited, 1, quiet.out() + quiet.err());
   assert.match(quiet.out(), /Stopped: three jobs in a row failed/);
   assert.doesNotMatch(quiet.out(), /I looked|The last words/);
@@ -479,7 +480,8 @@ test('three jobs in a row that fail at once, without an error, stop the runner, 
 test('a job handed over to a runner that then stops by itself is in the queue again', async t => {
   const w = await build({ finish_handoff: true }), ids = [];
   for (let i = 0; i < 4; i++) ids.push(await w.send(t, 'nothing'));
-  const run = runner(t, w);
+  // A longer limit for "failed at once", so that a slow computer does not count a job as a slow failure and wait for more.
+  const run = runner(t, w, { env: { DALAN_TEST_WORKER_RUN_MS: '1000' } });
   assert.equal(await run.exited, 1);
   assert.match(run.out(), /Stopped: three jobs in a row failed/);
   assert.match(run.out(), new RegExp(`Unused work ${ids[3]} is back in the queue\\.`));
