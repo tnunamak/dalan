@@ -35,7 +35,7 @@ import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
 import { bridgeKnowsName } from '../src/trial-agent.mjs';
-import { formatStatusScreen, formatStatusSummary, ownerAttentionLine, statusVerdict, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
+import { age, formatStatusScreen, formatStatusSummary, ownerAttentionLine, statusVerdict, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
@@ -63,7 +63,7 @@ import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, isTrialHome, ownStartLine, pickupLines, pickupPrompt, startLine, stoppedLine, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
@@ -484,16 +484,20 @@ function ownerForge(job,headers) {
 const ordinaryVerification=row=>readJobVerificationWithRecovery(row,{grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
   readOperation:async id=>(await request('/publication/show?job='+encodeURIComponent(id),'GET',null,
     {'x-owner-capability':receipt(id).token},1500,true))?.op??null});
+const SILENT_MS=120_000;
 // The worker of a job just sent, when it is listening now, so nobody has to tell it. The rule is the one behind how_it_starts
 // (seen polling or subscribed). That evidence outlives a worker that stopped, so it must also have called within the status
-// view's ten minutes. Any doubt, or a read that fails, is null.
-async function listeningWorker(id,submitted) {
-  if(submitted?.how_it_starts||['paused','break'].includes(submitted?.admission?.worker_state)) return null;
+// view's ten minutes. `dalan worker run` calls every few seconds: after two minutes of silence only the time is a fact. Any
+// doubt, or a read that fails, is null. `stopped`: its runner has ended, so there is nobody to send the job to either.
+async function pickupOf(id,submitted) {
+  if(['paused','break'].includes(submitted?.admission?.worker_state)) return null;
   try {
     const worker=(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})).target_worker;
     const status=await request('/status'), view=status.by_worker?.[worker];
-    const seen=['push','poll'].includes(view?.wake_mode?.evidenced_mode)&&statusVerdict(status).workers_connected.includes(worker);
-    return seen&&!status.paused&&!view.worker_break?worker:null;
+    if(submitted?.how_it_starts) return view?.wake_mode?.runner==='stopped'?{stopped:true}:null;
+    const mode=view?.wake_mode?.evidenced_mode, silent=Date.now()-Date.parse(view?.last_call_at);
+    if(!['push','poll'].includes(mode)||!statusVerdict(status).workers_connected.includes(worker)||status.paused||view.worker_break) return null;
+    return {line:mode==='push'||silent<SILENT_MS?`${worker} is waiting for jobs and takes this job by itself.`:`${worker} was last seen ${age(silent)} ago. If it still runs, it takes this job by itself.`};
   } catch { return null; }
 }
 async function jobVerification(job,headers,{recordForge=false}={}) {
@@ -534,8 +538,10 @@ async function howItStarts(id) {
     const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token});
     if(job.status!=='queued'||!job.target_worker) return null;
     const status=await request('/status'), view=status.by_worker?.[job.target_worker];
-    if(!view||status.paused||view.worker_break||view.wake_mode?.evidenced_mode==='push'||Date.now()-Date.parse(view.last_call_at)<120_000) return null;
-    return ownStartLine(startLine(job.target_worker),dalanCommand());
+    if(!view||status.paused||view.worker_break||view.wake_mode?.evidenced_mode==='push') return null;
+    const stopped=view.wake_mode?.runner==='stopped';
+    if(!stopped&&Date.now()-Date.parse(view.last_call_at)<SILENT_MS) return null;
+    return ownStartLine((stopped?stoppedLine:startLine)(job.target_worker),dalanCommand());
   } catch { return null; }
 }
 // Records which request owns each artifact so `artifact ART_ID` can find the owner receipt. Called by get and wait.
@@ -1428,13 +1434,13 @@ async function main() {
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // Only the human lines change, so only they ask: a worker that is listening takes the job with nothing to pass on.
-      const listening=!json&&!activeW2&&(parsedArgs.has('--wait')||briefGiven||delivery==='none')?await listeningWorker(id,result):null;
-      const handOff=listening?`${listening} is waiting for jobs and takes this job by itself.`:`Send your worker: ${workerPrompt(id)}`;
+      const pickup=!json&&!activeW2&&(parsedArgs.has('--wait')||briefGiven||delivery==='none')?await pickupOf(id,result):null;
+      if(typeof result?.how_it_starts==='string') result.how_it_starts=ownStartLine(result.how_it_starts,dalanCommand());
+      const handOff=pickup?.stopped?result.how_it_starts:pickup?.line??`Send your worker: ${workerPrompt(id)}`;
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
       if(parsedArgs.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\n${handOff}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
-      if(typeof result?.how_it_starts==='string') result.how_it_starts=ownStartLine(result.how_it_starts,dalanCommand());
-      if(parsedArgs.has('--wait')&&!json&&result?.how_it_starts) process.stderr.write(`dalan: ${result.how_it_starts}\n`);
+      if(parsedArgs.has('--wait')&&!json&&result?.how_it_starts&&!pickup?.stopped) process.stderr.write(`dalan: ${result.how_it_starts}\n`);
       if(parsedArgs.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { const headers={'x-owner-capability':receipt(id).token}; result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),headers); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
@@ -1447,9 +1453,9 @@ async function main() {
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
       else if(activeW2)endNote=`W2 return: check the saved original request with ${recovery.get}`;
-      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\n${handOff}\n`:listening&&!earlyId?`${handOff}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`${listening?'wait for the result with:':'send your worker the job, then run:'} ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
+      else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\n${handOff}\n`:pickup&&!earlyId?`${handOff}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`${pickup?'wait for the result with:':'send your worker the job, then run:'} ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
       // A retry, or a worker seen polling or subscribed, gets no line.
-      if(!json&&!activeW2&&result?.how_it_starts&&!waitOutput) endNote=`${result.how_it_starts}\n${endNote}`;
+      if(!json&&!activeW2&&result?.how_it_starts&&!waitOutput&&!pickup?.stopped) endNote=`${result.how_it_starts}\n${endNote}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.
       // The receipt shows the target the job carries (M-509): the branch selected at submit, or that it has none.

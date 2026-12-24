@@ -219,7 +219,7 @@ export async function runWorker(options, deps = {}) {
   const mine = path.join(root, 'worker-run', name), jobs = path.join(mine, 'jobs');
   fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
   let unlock;
-  try { unlock = acquirePrivateLock(path.join(mine, 'lock.sqlite'), 'busy'); }
+  try { unlock = acquirePrivateLock(path.join(mine, 'lock.sqlite'), 'busy', { waitMs: 1000 }); }
   catch (error) { throw error.message === 'busy' ? new Error(`A runner for "${name}" is already running. One runs for each worker.`) : error; }
 
   const stateFile = path.join(mine, 'job.json'), signInFile = path.join(mine, 'sign-in.json');

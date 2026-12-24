@@ -195,6 +195,13 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   assert.match(woken, /connect list.*dalan worker prompt assistant.*If not, connect one: dalan connect start --worker assistant$/);
   assert.doesNotMatch(woken, /worker run/);
   assert.equal(doNow(pushed(ago(1), { oldest_queue_age_ms: 60_000 })), 'wait for assistant to take its job. If it does not, see if its agent is connected: dalan connect list');
+  // The runner's end is known at once, however short ago its last call was.
+  const down = { by_worker: { assistant: { ...worker(ago(1), { queued: 2 }), wake_mode: { evidenced_mode: 'unknown', runner: 'stopped' } } }, oldest_queue_age_ms: 60_000 };
+  assert.equal(first(down), 'Dalan is running, but 2 jobs wait for assistant, whose runner (dalan worker run) is not running.');
+  assert.equal(doNow(down), 'start it again: dalan worker run assistant -- COMMAND');
+  assert.deepEqual([statusVerdict(down, { now }).healthy, statusVerdict(down, { now }).workers_connected], [false, []]);
+  assert.match(statusVerdict(down, { now }).summary, /no worker is connected \(the runner of assistant is not running\)/);
+  assert.equal(statusVerdict({ by_worker: { assistant: worker(ago(1)) } }, { now }).healthy, true);
   const uncounted = { ...idle, owner_attention: { unseen: { total: 0, counts: { open_questions: null }, unknown: ['open_questions'] } } };
   assert.match(screen(uncounted), /^Waiting for you: some things could not be counted$/m);
   assert.match(doNow(uncounted), /dalan inbox --all$/);
@@ -340,6 +347,9 @@ test('a submit to a worker that is listening does not ask you to send it the job
     const json = await send(['--json']);
     assert.equal(json.stderr, '');
     assert.doesNotMatch(json.stdout, takes);
+    // Silent for more than two minutes: only the time is a fact.
+    Object.assign(seen, { last: 9 });
+    assert.match((await send()).stderr, /^local was last seen 9 min ago\. If it still runs, it takes this job by itself\.$/m);
     // Not listening, or not sure: the text is as it was.
     for (const [name, change] of Object.entries({
       'no pulls seen': { mode: 'unknown' }, 'no call for a while': { last: 11 }, 'bridge paused': { paused: true },

@@ -460,6 +460,39 @@ test('a command that ends at once with an error gives the job back, and no job i
   assert.equal((await w.job(other)).dalan_notice, undefined);
 });
 
+test('Dalan says that nobody takes a job as soon as the runner has stopped or was killed, and that it is taken while the runner runs', async t => {
+  const w = await world();
+  const sent = async () => {
+    const { stderr } = await promisify(execFile)(node, [bin, 'submit', '--worker', 'w1', '--brief', 'mode:answer'], { env: w.cliEnv, encoding: 'utf8' });
+    const id = /^Request ID: (\S+)$/m.exec(stderr)[1];
+    t.after(() => w.cli('cancel', id).catch(() => {}));
+    return stderr;
+  };
+  const mode = async () => { const { evidenced_mode, runner: state } = JSON.parse(await w.cli('status', '--json')).by_worker.w1.wake_mode; return [evidenced_mode, state]; };
+  const nobody = /^The runner of w1 \(dalan worker run\) is not running, so nobody takes this job now\. Start it: \S*.*worker run w1 -- COMMAND /m;
+  const takes = /^w1 is waiting for jobs and takes this job by itself\.$/m;
+  const first = runner(t, w);
+  await first.says(/Waiting for jobs for "w1"/);
+  assert.deepEqual(await mode(), ['poll', 'running'], 'known at once, not after minutes of polling');
+  assert.match(await sent(), takes);
+  await first.says(/done: answer sent/);
+  await w.send(t, 'fail');
+  assert.equal(await first.exited, 1);
+  assert.deepEqual(await mode(), ['unknown', 'stopped']);
+  const after = await sent();
+  assert.match(after, nobody);
+  assert.doesNotMatch(after, /is waiting for jobs and takes|Send your worker|send your worker/);
+  for (const { request_id: id } of JSON.parse(await w.cli('jobs', '--json', '--status', 'queued')).jobs) await w.cli('cancel', id);
+
+  const second = runner(t, w);
+  await second.says(/Waiting for jobs for "w1"/);
+  assert.deepEqual(await mode(), ['poll', 'running']);
+  second.child.kill('SIGKILL');
+  await second.exited;
+  assert.deepEqual(await mode(), ['unknown', 'stopped'], 'a killed runner cannot say goodbye');
+  assert.match(await sent(), nobody);
+});
+
 test('a quick failure keeps the changed files and names them again at the next start; --quiet and --show-output repeat none of its words', async t => {
   const w = await world();
   const brief = 'mode:script\nBEGIN\necho HALF-DONE >> README.md\necho QUOTA-IS-GONE >&2\nexit 3\nEND';

@@ -12,7 +12,6 @@ import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAtt
 import {canSee,choosableWorkers,isLender,ownWorkers} from './workers.mjs';
 import {repoConfirmed} from './scope-confirmation.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
-import {readOnlyWorkerMode} from './worker-mode.mjs';
 import {w1IsLegacyRow} from './w1-chooser.mjs';
 import {redactOutput} from './redaction.mjs';
 import {blockedReportReason} from './finish-result.mjs';
@@ -581,7 +580,7 @@ const eligibleNow=(store,ledger,a,payload,from,to)=>!ledger?.attempts.some(x=>x.
   mayReceive(store,a,payload,from,to)&&!queueFull(store,ledger,a,to);
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
-  const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
+  const listening=worker=>['push','poll'].includes(store.workerMode(worker).evidenced_mode);
   if(refusedOf(store.db,a.request_id)) return [];
   return ledger.routes.filter(route=>eligibleNow(store,ledger,a,payload,from,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));
