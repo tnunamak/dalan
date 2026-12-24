@@ -132,6 +132,39 @@ test('a file that is not UTF-8 arrives byte for byte, also with signs in its nam
   for (const name of names) assert.deepEqual(fs.readFileSync(path.join(copy, name)), Buffer.from('caf\xe9\nnoch\xe9\n', 'latin1'), name);
 });
 
+test('the settings that a command leaves in its repository start no program when Dalan reads the folder, and no link leads a write away', async () => {
+  const seen = scratchDir('wf-ran-'), program = path.join(seen, 'program'), outside = path.join(seen, 'outside');
+  fs.writeFileSync(program, `#!/bin/sh\necho "$0 $*" >> "${seen}/ran"\ncat\n`, { mode: 0o700 });
+  fs.writeFileSync(outside, 'mine\n');
+  const settings = Object.entries({ 'filter.x.clean': program, 'filter.x.smudge': program, 'filter.x.required': 'true', 'diff.x.textconv': program, 'diff.x.command': program,
+    'diff.external': program, 'core.fsmonitor': program, 'core.hooksPath': seen, 'gpg.program': program, 'log.showSignature': 'true' }).map(([name, value]) => `git config ${name} '${value}'`).join('; ');
+  // A signed commit makes git ask the program for signatures; "git commit-tree" cannot sign without one, so the header is written here.
+  const signed = `{ git cat-file commit HEAD | sed '/^$/,$d'; printf 'gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n -----END PGP SIGNATURE-----\\n\\nsigned\\n'; } > .git/c; git checkout -q --detach "$(git hash-object -t commit -w .git/c)"; rm .git/c`;
+  const each = await job(`echo K >> README.md; printf 'caf\\351\\n' > latin.txt; echo '* filter=x diff=x' > .gitattributes; git add -A; ${me} commit -qm c; ${signed}; ${settings}; mkdir -p .git/info; ln -sf '${outside}' .git/info/attributes; ln -s '${outside}' ../dalan/changes.patch; mkdir ../dalan/check.git; printf '[filter "x"]\\n\\tclean = ${program}\\n' > ../dalan/check.git/config`, scratchDir('wf-mine-'));
+  // The test's own proof that these settings start the program for a git that obeys them.
+  const work = path.join(each.record.folder, 'work');
+  fs.appendFileSync(path.join(work, 'README.md'), 'L\n');
+  execFileSync('git', ['-C', work, 'add', '--dry-run', '-A'], { env, stdio: 'ignore' }); execFileSync('git', ['-C', work, 'hash-object', 'README.md'], { env, stdio: 'ignore' });
+  assert.ok(fs.existsSync(path.join(seen, 'ran')), 'git itself starts the program');
+  fs.rmSync(path.join(seen, 'ran'));
+
+  const made = await folderPatch(each.record.folder, each.record.start, env);
+  assert.match(made.patch, /^\+K\n\+L$/m);
+  const left = await each.inspect(each.record, made.tree);
+  assert.deepEqual(left.kept, ['1 commit'], 'the commit is not what the folder holds now');
+  await each.inspect(each.record);
+  assert.equal(fs.existsSync(path.join(seen, 'ran')), false, 'no program ran');
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'mine\n', 'nothing was written through a link');
+});
+
+test('a working folder that became a link is not read', async () => {
+  const other = scratchDir('wf-other-');
+  fs.writeFileSync(path.join(other, 'private.txt'), 'mine\n');
+  const each = await job(`cp -R .git '${other}/.git'; mv ../work ../gone; ln -s '${other}' ../work`, scratchDir('wf-mine-'));
+  await assert.rejects(folderPatch(each.record.folder, each.record.start, env), /is not a folder any more/);
+  assert.match((await each.inspect(each.record)).kept.join(), /what Dalan cannot read in it/);
+});
+
 test('more than 200 new files are refused before anything is sent, and the folder stays', async () => {
   const each = await job('for i in $(seq 201); do echo K > f$i.txt; done', scratchDir('wf-mine-'));
   await assert.rejects(folderPatch(each.record.folder, each.record.start, env), /at most 200 new files of one job, and the command made 201/);
