@@ -14,6 +14,12 @@ const GLOBAL_PER_MINUTE = 30;
 const MAX_TRACKED_IPS = 4096;
 const digest = value => createHash('sha256').update(value).digest();
 
+// The wake address of a worker name ends with the worker: a later worker of the same name must not answer at the old address.
+// Called when a name is removed, and when one is added, for a name that was removed before this rule or by hand.
+export function forgetWakeAddress(dir, worker) {
+  for (const name of [`signal-token.${worker}`, `signal-url.${worker}`]) fs.rmSync(path.join(dir, name), { force: true });
+}
+
 export function createSignal({ dir, store, workerNames, publicUrl, log, now = Date.now }) {
   // One secret per worker in signal-token.<worker>. A host from before per-worker tokens has a single signal-token file; it keeps
   // answering for the one configured worker (so a hook already polling that URL survives) and is retired by that worker's rotation.
@@ -109,5 +115,11 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
     return true;
   }
 
-  return { handle, tokenUrl, configured: worker => workerNames().includes(worker) && tokenOf(worker) !== null };
+  // A running service still knows a removed name until it restarts, and holds its token in memory.
+  function forget(worker) {
+    forgetWakeAddress(dir, worker);
+    tokens.set(worker, null);
+  }
+
+  return { handle, tokenUrl, forget, configured: worker => workerNames().includes(worker) && tokenOf(worker) !== null };
 }
