@@ -62,7 +62,9 @@ export function whatIsLeft(record, { own = false, platform = process.platform, i
   if (!empty) {
     const rows = table.filter(row => row.group === record.pid);
     inGroup = rows.filter(row => !row.zombie).map(row => row.pid);
-    group = !rows.length || inGroup.length > 0; // only zombies left: nothing runs
+    // Only zombies left: nothing runs. No row at all: the last process ended between the two looks, or was born after the
+    // list was read, so the group is asked once more.
+    group = rows.length ? inGroup.length > 0 : !groupIsEmpty(record.pid);
     if (group) {
       const leader = inspect(record.pid);
       if (leader.state === 'present' && leader.start && record.start) {
