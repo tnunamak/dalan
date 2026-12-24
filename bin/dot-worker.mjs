@@ -10,7 +10,7 @@ import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-su
 import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-problems.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
-import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
+import { defaultPath,hasInstallation,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
 import { producerReceipts } from '../src/receipt-index.mjs';
 import { fixtureOAuthHttpAllowed, readEnv } from '../src/env.mjs';
 import { parseResumeAddress } from '../src/destinations/index.mjs';
@@ -438,7 +438,7 @@ function writeReceipt(id, token, body, delivery, review=false, background=false,
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
 }
-function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
+function notInstalled() { return Object.assign(new Error(`Dalan is not installed here: there is no bridge in ${home}`),{code:'ENOENT',fix:[`install it: ${cli} service install --worker NAME`,`or try it first, without an installation: ${cli} try`,`if your bridge is in another folder, name it: export DALAN_HOME=DIR`]}); } function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); let mode; try { mode=fs.statSync(file).mode&0o777; } catch(error) { if(error.code==='ENOENT'&&!hasInstallation(home)) throw notInstalled(); throw error; } if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
 // Only local operator reads can recover facade handles without copying its host's secret.
 // A saved receipt always keeps its own authority; this never applies to writes or waits.
 function getReadHeaders(id) {
@@ -1050,7 +1050,7 @@ async function main() {
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
-      const workerDb=path.join(root,'bridge.db');
+      const workerDb=path.join(root,'bridge.db'); if(!fs.existsSync(file)&&!hasInstallation(home)) throw notInstalled();
       if(action==='allow') {
         const db=openBridgeDatabaseIfPresent(workerDb);
         try {
