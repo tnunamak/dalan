@@ -75,6 +75,15 @@ test('a value after an ordinary label is found, also on the next line', () => {
     assert.equal(maskText(line), line);
 });
 
+test('text on the same line before or after does not keep a value readable', () => {
+  const word = 'hunter' + '2abc';
+  for (const line of [`      run: export API_TOKEN="${word}"`, `ERROR: login failed password="${word}"`, `Note: the password = "${word}"`, `password: ${word} user=""`, `token: ${word} enabled="true"`,
+    `api_key: ${word} ttl="3600"`, `password: ${word} user="bob`, `token: ${word} cmd="first line\nsecond line"`, `INFO: db: password: ${word}`, `ERROR: password: ${word}`, `auth:\n  password: ${word}`])
+    assert.ok(!maskText(line).includes(word), line);
+  for (const line of ['password: Kq7wZ2mBt(vkd', 'SECRET_KEY: xq7wz2mbt(vkd', 'password: Winter2024(prod)', 'password: Winter(2024)', 'password: Pa$$w0rd(1)', 'token: abc123def456.secret'])
+    assert.notEqual(maskText(line), line);
+});
+
 test('a word without quotes after a credential name is hidden unless it reads as code', () => {
   for (const value of ['swordfish', 'nLzLKpLVvb', 'APITZGTEYIYBCATQ', 'correct_horse_battery_staple', 'correctHorseBatteryStaple',
     'decode(nLzLKpLVvb)', 'decode(APITZGTEYIYBCATQ)', 'decode(422180333172)', 'decode(Zx9{kQ7}mm42)', 'decode(Zx9&kQ7mm42Pq)', 'decode(purple 7 monkey dishwasher)']) {
