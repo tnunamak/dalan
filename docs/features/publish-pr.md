@@ -5,7 +5,7 @@ Dalan can open a finished patch as a draft on GitHub. It commits at the job's pi
 ## What you need once
 
 - A clone of the repository with a matching GitHub push remote.
-- The GitHub CLI already authenticated as the user running Dalan on the bridge computer.
+- A GitHub login of its own for Dalan, not yours. See "Publisher login" below.
 
 ## Publish one job
 

@@ -1010,5 +1010,6 @@
   "node --test src/trial-agent.test.mjs",
   "node --test src/open-results.test.mjs",
   "node --test scripts/dalan-try-agent-name-test.mjs",
-  "node --test src/redaction-code.test.mjs"
+  "node --test src/redaction-code.test.mjs",
+  "node --test src/patch-mode.test.mjs"
 ]

@@ -2,6 +2,7 @@
 // nothing. It is not delivery evidence. Delivery (a destination's acknowledgment, the notification state) says a result
 // reached a route; this says the consumer read it. Nothing here writes or reads those records.
 import { isConsumerName, UNNAMED_LEGACY } from './consumer.mjs';
+import { correctedSql } from './open-results.mjs';
 
 // The read paths that can be a receipt. Anything else is a listing or a notice and records nothing.
 export const RECEIPT_PATHS = Object.freeze(['get', 'wait', 'recover', 'steward-pass']);
@@ -57,12 +58,26 @@ export function settleConsumedWaitNotices(db, at, id = null) {
     .run(...[at, CONSUMED_REASON, ...(id === null ? [] : [id])]).changes;
 }
 
+// Somebody decided this result. The hourly filing as stale only says that nobody did, so it settles nothing.
+export const decidedSql = id => `EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=${id} AND NOT (d.decision='stale' AND d.via='sweep'))`;
+
+// A recorded decision settles any held notice for that result, without fabricating a read or delivery receipt.
+// Same terminal disposition as Store.retireHeld: retain the row and its reason. The startup pass is idempotent.
+export function settleDecidedHeldNotices(db,id=null) {
+  return db.prepare(`UPDATE notifications SET held_kind=NULL,state='suppressed',last_error='decision recorded'
+    WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
+      AND ${decidedSql('notifications.request_id')}${id===null?'':' AND request_id=?'}`)
+    .run(...(id===null?[]:[id])).changes;
+}
+
 const consumerKind = name => name === UNNAMED_LEGACY ? 'unnamed-legacy' : name.split(':')[0];
 // Finished results nobody has taken in, per consumer kind, with the oldest result's age. A count only, so a consumer that never
-// reads shows up. A deleted job is left out whether or not it was read: its bytes are gone, so no reader can take it in. `now` is epoch ms.
+// reads shows up. A deleted job is left out whether or not it was read: its bytes are gone, so no reader can take it in. A corrected result is closed: the correction counts. `now` is epoch ms.
 const unreceiptedRows = db => db.prepare(`SELECT a.consumer consumer, count(*) n, min(r.created_at) oldest FROM assignments a JOIN reports r USING(request_id)
     WHERE a.status='finished' AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
+    AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id)
     AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
+    AND NOT ${correctedSql('a.request_id')}
     GROUP BY a.consumer`).all();
 const ageSeconds = (now, oldest) => { const age = Math.round((now - Date.parse(oldest)) / 1000); return Number.isFinite(age) ? Math.max(0, age) : 0; };
 const perKind = (rows, now) => {

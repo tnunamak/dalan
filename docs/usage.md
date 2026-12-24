@@ -34,7 +34,7 @@ To read results after a restart, see [Recover results after a restart](#recover-
 
 ### Who records acceptance
 
-Acceptance is your event, never the worker's: `finish` records `completed` (the worker filed its report), and a `wait` or `get` that returns the finished report records `consumed` (you received it). Only an owner decision records `accepted`: `accept` or `decide accepted`, or `decide applied` or a successful `apply` (which record it with reason `applied`). Worker completion and result retrieval do not. After a PR is merged, the owner can record integration with `dalan integrate ID --reason TEXT`.
+Acceptance is your event, never the worker's: `finish` records `completed` (the worker filed its report), and a `wait` or `get` that returns the finished report records `consumed` (you received it). Only an owner decision records `accepted`: `accept` or `decide accepted`, or `decide applied` or a successful `apply` (which record it with reason `applied`). Worker completion and result retrieval do not. After a PR is merged, the owner can record integration with `dalan integrate ID --revision SHA --receipt PR_URL`.
 
 <a id="submit-options"></a>
 

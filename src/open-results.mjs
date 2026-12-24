@@ -47,10 +47,10 @@ export function decisionCounts(db,staleDays,now=Date.now()) {
   // A bridge has an index on the time of a report, so this reads the window only.
   const open=db.prepare(`WITH recent AS MATERIALIZED (SELECT r.request_id,r.created_at FROM reports r
       WHERE r.created_at>=? AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=r.request_id))
-    SELECT count(*) n,min(x.created_at) oldest FROM recent x CROSS JOIN assignments a ON a.request_id=x.request_id
+    SELECT count(*) n,min(x.created_at) oldest,count(*) FILTER (WHERE a.consumer<>'unnamed-legacy' AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)) unread FROM recent x CROSS JOIN assignments a ON a.request_id=x.request_id
     WHERE a.status='finished' AND x.created_at<? AND NOT ${correctedSql('x.request_id')}`).get(iso(now-2*staleDays*DAY),iso(now-FRESH_MS));
   // By the time of the filing: the result itself can be much older.
   const stale=db.prepare(`SELECT count(*) n FROM decisions f WHERE f.at>=? AND f.decision='stale' AND f.via='sweep'
     AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=f.request_id AND d.id>f.id) AND NOT ${correctedSql('f.request_id')}`).get(iso(now-staleDays*DAY)).n;
-  return {undecided:open.n,oldest_finished_at:open.oldest,filed_as_stale:stale,window_days:staleDays};
+  return {undecided:open.n,unread:open.unread,oldest_finished_at:open.oldest,filed_as_stale:stale,window_days:staleDays};
 }

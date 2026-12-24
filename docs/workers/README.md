@@ -6,7 +6,7 @@ A worker is the agent that does the work. Any agent can be a Dalan worker if it 
 2. **Sign in with OAuth.** Dalan has its own sign-in. The client registers itself, you compare a code, and you approve it with `dalan connect approve`.
 3. **Call tools.** The worker uses `list_pending`, `claim`, `get`, `progress` and `finish`.
 
-Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does not start the worker or pay for it; the worker uses its own account and limits.
+Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does not pay for the worker, and it starts one only when you use [`dalan worker run`](../worker-run.md) on this computer. The worker uses its own account and limits.
 
 ## Pick a guide
 
@@ -17,7 +17,7 @@ Hosted chat agents, coding CLIs and your own programs all qualify. Dalan does no
 | Muse | Meta's cloud | A recurring task that you ask for once (worked on one account), or a wake hook | [Muse](muse.md) |
 | Gemini | Google's cloud, or Gemini CLI on a computer | A message, or a scheduled CLI run | [Gemini](gemini.md) |
 | Another hosted agent | The agent's cloud | Whatever the agent offers | [Other hosted agents](other-hosted-agents.md) |
-| Claude Code, Codex CLI, opencode, or your own program | A computer you control | A prompt, a schedule, or a loop | [Self-hosted](self-hosted.md) |
+| Claude Code, Codex CLI, opencode, or your own program | A computer you control | A prompt, a schedule, a loop, or `dalan worker run` | [Self-hosted](self-hosted.md) |
 
 ## Connect any worker
 
@@ -52,7 +52,7 @@ To remove a worker, run `dalan worker remove NAME`. It removes the worker and it
 
 ## How a worker finds work
 
-Queuing a job does not start the worker. Something must start a run that checks Dalan:
+Queuing a job does not start the worker, unless `dalan worker run` is waiting for it. Otherwise something must start a run that checks Dalan:
 
 | Way | How | Good for |
 |---|---|---|
@@ -81,7 +81,7 @@ Details: [waking a worker](../pull-workers.md).
 | `list_tools`, `call_tool_read`, `call_tool_write` | Call tools you give it, such as a command on your computer | A tool attached to the job or granted to the worker ([host tools](../features/host-tools.md)) |
 | `notify_owner` | Send you a short alert | An alert route on your bridge |
 
-A worker sees only the repositories, tools and jobs you grant. It never sees your credentials.
+Through Dalan, a worker sees only the repositories, tools and jobs you grant. An agent that runs on your computer can also read what your account can read, including credentials.
 
 ## Limits to plan for
 

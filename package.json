@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.117",
+  "version": "0.9.118",
   "description": "Let your coding agent hand a job to another agent, and get the finished work back.",
   "repository": {
     "type": "git",
@@ -10,7 +10,17 @@
     "url": "https://github.com/tnunamak/dalan/issues"
   },
   "homepage": "https://github.com/tnunamak/dalan#readme",
-  "keywords": ["ai-agents", "coding-agents", "mcp", "mcp-server", "claude-code", "codex", "opencode", "chatgpt", "delegation"],
+  "keywords": [
+    "ai-agents",
+    "coding-agents",
+    "mcp",
+    "mcp-server",
+    "claude-code",
+    "codex",
+    "opencode",
+    "chatgpt",
+    "delegation"
+  ],
   "type": "module",
   "files": [
     "bin/*.mjs",

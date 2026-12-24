@@ -41,6 +41,10 @@ function* armorMarkers(input) {
     if(start<0) return;
     const leftEnd=dashEnd(input,start),left=leftEnd-start,kind=controlAt(leftEnd);
     if(!kind||!(input[kind.end]==='-'||/\s/.test(input[kind.end]??''))) {cursor=leftEnd;continue;}
+    // Since 0.9.118 "front-end", "back-end" and "end-to-end" are words, unless a private key is named next or a long row of
+    // characters follows, which may be key text.
+    if(left===1&&kind.kind==='END'&&kind.end===leftEnd+3&&input[kind.end]!=='-'&&/(?:^|[^a-z0-9-])(?:front|back|end-to)$/i.test(input.slice(0,start))&&
+      !/private[\s_-]*key/i.test(input.slice(kind.end,kind.end+120))&&!/[A-Za-z0-9+/_=-]{32,}/.test(input.slice(kind.end))) {cursor=leftEnd;continue;}
     let parsed;
     if(input[kind.end]==='-') {
       const end=dashEnd(input,kind.end);

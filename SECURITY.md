@@ -25,6 +25,17 @@ These are real gaps that are not fixed. Each has a test that pins today's behavi
 - **A replacement worker connection can read jobs approved for the connection it replaced.** `get` and `list_pending` are open to every authenticated connection of the worker. After the owner approves connection B in place of A, B can read the brief and title of a queued job that was approved for A. B can also claim a job that is still queued, because a claim checks only that the claimant connection is live and that the job's own destination is still approved. B cannot take over a claim that A already holds while its lease is unexpired, and a call bound to such a claim is fenced to the connection that holds it. Risk: disclosure of that job's text, and the right to claim it, to a connection the owner approved for the worker but did not approve for that job. Pinned by `ReadAdmitted/get` and `ReadAdmitted/list_pending` in `scripts/claim-statechart-http-test.mjs`; the formal model in `spec/tla/ClaimsReads.cfg` shows the same read.
 - **A queued job with no deadline whose approved destination changed stays queued.** Every claim of it is refused with `destination_changed`, and nothing cancels it automatically. Risk: queue clutter only, no data exposure. The owner recovers it with cancel and resubmit under a new request ID, or by restoring the approved destination. Pinned by `QueueProgress known limit` in `scripts/claim-statechart-test.mjs`; `spec/tla/Queue.cfg` shows the same non-progress.
 
+## What the trial opens
+
+`dalan try` with a hosted agent gives your computer a public address for the time it runs. What that address allows:
+
+- **Without the private link, nothing.** Every request without the link's secret part gets an error. A stranger can still send many requests and keep the trial busy.
+- **With the link, an app can ask to connect.** It gets jobs only after you approve its code in your terminal. Compare the code with the one your own browser shows; if it differs, answer no. Keep the link private.
+- **Your own commands are not on it.** Sending, reading, cancelling and approving jobs go through a socket on your computer that only your user can open.
+- **The tunnel service can see and change what passes.** It ends the encryption and starts it again. So can the hosted agent's provider, for the jobs it gets.
+
+Stopping the trial closes the address. If Dalan says that it could not confirm this, or the trial was killed, start `dalan try` again: it closes what was left. A change that comes back is code from outside, like a pull request from a stranger: read it before you run it.
+
 ## Scope and support
 
 Reports may cover the bridge server, OAuth and claim admission, worker sandboxing, and the CLI. The latest npm release and the latest commit on main are supported. Where safe, check that the issue still affects the latest release or main before you report it.

@@ -86,7 +86,7 @@ import {createW2Effects,migrateW2Effects,migrateLegacyT3Readback,legacyT3Readbac
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {correctedSql,decisionCounts} from './open-results.mjs';
-import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
+import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,settleDecidedHeldNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,assertParkedAnswerReady,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement,RESERVED_TRANSITIONS_PER_JOB,SETTLEMENT_DEFAULTS} from './w4-settlement.mjs';
@@ -913,6 +913,8 @@ export class Store {
       this.inputs=createInputs(this,{repoObject:options.inputRepoObject??defaultInputRepoObject()});
       this.inputAuthority=createInputAuthority(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
+      // Old held notices for already decided jobs are retired once on open, not marked read.
+      this.transaction(()=>settleDecidedHeldNotices(this.db));
       // A parked question ends its job its own way (question_unanswered or input_ready_deadline); register it first.
       registerParkSettlement(this);
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
@@ -3468,6 +3470,7 @@ export class Store {
       // A real decision (accepted, applied, rejected) stays the job's decision; only an undecided job is marked stale.
       if(!this.db.prepare('SELECT 1 FROM decisions WHERE request_id=? LIMIT 1').get(id))
         this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
+      settleDecidedHeldNotices(this.db,id);
       return removed;
     });
     const cleanup=unlinkTombstonedFiles(this.db,{root,ids});
@@ -10204,6 +10207,7 @@ export class Store {
     const latest=record?this.latestDecision(id):null;
     const recorded=record&&(!latest||(latest.actor_kind==='policy'&&latest.decision!=='stale'));
     if(recorded) this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale',?,'system','revises',?,'policy',?)").run(id,`revised by ${newer.request_id}`,this.stamp(),this.resultDigest(id));
+    if(recorded) settleDecidedHeldNotices(this.db,id);
     return {request_id:id,revised_by:newer.request_id,at:newer.at,recorded};
   }
   // Applying a patch is two phases, so that no decision is recorded before the patch is written. reserveApply is the fence: it
@@ -10295,6 +10299,7 @@ export class Store {
     if(latest&&latest.decision===decision&&latest.actor===actor&&latest.actor_kind===kind&&latest.result_digest===result_digest) return {request_id:id,decision,actor_kind:kind,result_digest,duplicate:true,at:this.stamp()};
     const at=this.stamp();
     this.db.prepare('INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,?,?,?,?,?,?,?)').run(id,decision,note,actor,via,at,kind,result_digest);
+    settleDecidedHeldNotices(this.db,id);
     if(actor==='owner'&&decision==='applied') this.db.prepare("UPDATE apply_reservations SET state='confirmed',resolved_at=? WHERE request_id=? AND state='applying'").run(at,id);
     if(actor==='owner') {
       this.consumeOnce(id,'decide');

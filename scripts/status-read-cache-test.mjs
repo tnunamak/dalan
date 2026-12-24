@@ -15,7 +15,7 @@ const s=new Store(join(dir,'cache.db'),{now:()=>now,elapsedMs:()=>elapsed,random
 const pass=message=>console.log(`PASS ${message}`);
 const runs={use:0,unread:0};
 const prepare=s.db.prepare.bind(s.db);
-s.db.prepare=sql=>{ if(sql.includes('used_revision_unknown')) runs.use++; if(sql.includes('consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer')) runs.unread++; return prepare(sql); };
+s.db.prepare=sql=>{ if(sql.includes('used_revision_unknown')) runs.use++; if(sql.includes('consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer')&&sql.includes('GROUP BY a.consumer')) runs.unread++; return prepare(sql); };
 let n=0;
 const finished=()=>{
   const id=`req_cache_${++n}`;

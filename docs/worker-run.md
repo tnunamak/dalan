@@ -17,6 +17,12 @@ OpenCode 1.x does not know `--standalone`; leave it out there. `dalan try --loca
 
 Read this before you start it: **the command runs with your own rights, without a sandbox.** The text of a job can come from outside, for example from a GitHub issue that your agent read. `opencode run --auto` approves every tool call that your OpenCode settings do not deny.
 
+A repository can also carry settings for your agent, such as hooks, plugins and tool servers in `.claude/`, `.mcp.json` or `.opencode/`. Your agent may run them as soon as it starts, before it reads the job. So the runner does not start your command when the job's commit holds such files and is on no branch of the repository. That is what a pull request from a fork looks like. The job is `blocked` and its sender reads why. If you trust the commit, start the runner with `--allow-agent-settings` and send the job again. A commit on a branch is taken as it is: only somebody who may push to the repository can put one there. Changes that the sender sends along are checked for such files too. A change to a script that your own settings already call is not noticed, and settings that are reached through more than one link are not always noticed.
+
+The check knows the settings of Claude Code, OpenCode, Codex, Gemini and Cursor only. Files such as `CLAUDE.md` and `AGENTS.md` are not checked: your agent reads them as instructions, also from a stranger's commit.
+
+The code of a stranger's pull request can still do harm when your agent runs its tests. For such jobs, use a container or a separate account.
+
 ## First start
 
 The first start for a worker asks you to type six characters, as every sign-in of a worker does. It is not asked again while the sign-in lasts.
@@ -69,6 +75,7 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command. When Dalan does not answer, the runner says that Dalan still holds the job; start it again to settle that.
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
 - **`--max 60m`** is the longest one job may take; `90s` and `2h` work too.
+- **`--allow-agent-settings`** also takes a commit from outside the repository, or changes sent with the job, that hold settings for your agent (see the top of this page).
 - **`--show-output`** passes everything that the command prints to your terminal as it comes. No line then says that the command still runs or has said nothing for 2 minutes. **`--quiet`** shows none of it, also not its last lines or the line that says it still runs. What Dalan sends back to the sender is the same in all three cases.
 - **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.

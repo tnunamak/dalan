@@ -76,14 +76,73 @@ test('status counts results without a decision and results filed as stale apart'
   const w = world(t);
   w.add(1, 2); w.add(2, 8); w.add(3, 9); w.add(4, 0.05);
   w.store.sweepStaleDecisions(7, { now: w.now });
-  assert.deepEqual(decisionCounts(w.store.db, 7, w.now), { undecided: 1, oldest_finished_at: new Date(t0 - 2 * DAY).toISOString(), filed_as_stale: 2, window_days: 7 });
+  assert.deepEqual(decisionCounts(w.store.db, 7, w.now), { undecided: 1, unread: 1, oldest_finished_at: new Date(t0 - 2 * DAY).toISOString(), filed_as_stale: 2, window_days: 7 });
   const status = { workers: [], ...w.store.statusUnreadStatus() };
   assert.equal(status.result_decisions.filed_as_stale, 2);
-  const words = /1 result without a decision \(and 2 filed as stale in 7 days\)/, at = { home: '/h', now: w.now };
+  const words = /1 result without a decision, 1 of them unread \(and 2 filed as stale in 7 days\)/, at = { home: '/h', now: w.now };
   assert.match(formatStatusScreen(status, at), words);
   assert.match(formatStatusSummary(status, at), words);
   w.store.decide(id(1), 'accepted');
-const decided = { ...status, result_decisions: decisionCounts(w.store.db, 7, w.now) };
+  assert.doesNotMatch(formatStatusScreen(status, at), /finished result.*nobody has read/, 'no duplicate unread phrase');
+  assert.doesNotMatch(formatStatusSummary(status, at), /Unread results by reader/, 'no duplicate unread line');
+  const decided = { ...status, result_decisions: decisionCounts(w.store.db, 7, w.now) };
   assert.doesNotMatch(formatStatusScreen(decided, at), /without a decision/, 'a stale one does not wait for anybody');
   assert.match(formatStatusSummary(decided, at), /0 results without a decision \(and 2 filed/);
+});
+
+test('a decision retires held result notices without marking a named receipt, and old ones settle on open', t => {
+  const w = world(t);
+  w.add(1, 2); w.add(2, 2);
+  const hold = (key, n) => w.store.db.prepare("INSERT INTO notifications(id,kind,request_id,state,held_kind,created_at) VALUES(?,'wait',?,'pending','t3',?)").run(key,id(n),new Date(w.now).toISOString());
+  const read = key => w.store.db.prepare('SELECT state,held_kind,last_error FROM notifications WHERE id=?').get(key);
+  hold('decision-held',1); hold('open-held',2);
+  w.store.decide(id(1),'not_useful');
+  assert.deepEqual({...read('decision-held')},{state:'suppressed',held_kind:null,last_error:'decision recorded'});
+  assert.equal(read('open-held').held_kind,'t3');
+  assert.equal(w.store.db.prepare('SELECT count(*) n FROM consumption_receipts WHERE request_id=?').get(id(1)).n,0);
+  hold('legacy-held',1);
+  const file=w.store.db.prepare('PRAGMA database_list').all().find(r=>r.name==='main').file;
+  w.store.db.close();
+  w.store=new Store(file,{now:()=>w.now});
+  assert.deepEqual({...read('legacy-held')},{state:'suppressed',held_kind:null,last_error:'decision recorded'});
+  assert.equal(read('open-held').held_kind,'t3');
+});
+
+test('the filing as stale says that nobody decided, so a held notice stays deliverable', t => {
+  const w = world(t);
+  w.add(1, 8);
+  w.store.db.prepare("INSERT INTO notifications(id,kind,request_id,state,held_kind,created_at) VALUES('held-old','wait',?,'pending','t3',?)").run(id(1), new Date(w.now).toISOString());
+  const held = () => w.store.db.prepare("SELECT state,held_kind FROM notifications WHERE id='held-old'").get();
+  assert.deepEqual(w.store.sweepStaleDecisions(7, { now: w.now }), [id(1)]);
+  assert.deepEqual({ ...held() }, { state: 'pending', held_kind: 't3' });
+  const file = w.store.db.prepare('PRAGMA database_list').all().find(r => r.name === 'main').file;
+  w.store.db.close();
+  w.store = new Store(file, { now: () => w.now });
+  assert.deepEqual({ ...held() }, { state: 'pending', held_kind: 't3' }, 'also after a start');
+  w.store.decide(id(1), 'not_useful');
+  assert.equal(held().state, 'suppressed', 'a person\'s later decision settles it');
+});
+
+test('a result of the last three hours is shown as unread before it counts as undecided', t => {
+  const w = world(t);
+  w.add(1, 0.04); w.add(2, 0.04);
+  const status = { workers: [], ...w.store.statusUnreadStatus() }, at = { home: '/h', now: w.now };
+  assert.equal(status.result_decisions.undecided, 0);
+  assert.match(formatStatusScreen(status, at), /2 finished results nobody has read/);
+  assert.match(formatStatusSummary(status, at), /Unread results by reader/);
+  w.add(3, 2);
+  const mixed = { workers: [], ...w.store.statusUnreadStatus() };
+  mixed.unconsumed_results = { agent: { count: 3 } };
+  mixed.result_decisions = decisionCounts(w.store.db, 7, w.now);
+  for (const text of [formatStatusScreen(mixed, at), formatStatusSummary(mixed, at)]) assert.match(text, /1 result without a decision, 1 of them unread; 2 newer unread/);
+});
+
+test('a corrected result that nobody read is not unread: its correction counts', t => {
+  const w = world(t);
+  w.add(1, 2); w.add(2, 1);
+  const n = () => w.store.statusUnreadStatus().unconsumed_results.agent?.count;
+  assert.equal(n(), 2);
+  w.now += 120_000; // past the time that the count is kept
+  w.store.db.prepare("INSERT INTO job_revisions(request_id,prior_id,at) VALUES(?,?,?)").run(id(2), id(1), new Date(w.now).toISOString());
+  assert.equal(n(), 1);
 });

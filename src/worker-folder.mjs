@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { writeAtomic } from './as-files.mjs';
 import { binaryAttribute, gitEnv, unreadableParts } from './git-env.mjs';
 import { artifactSecretRule } from './redaction.mjs';
+import { isAgentSettings } from './runs-later.mjs';
 import { sensitivePolicyPaths, withheldRepoPath } from './submission-policy.mjs';
 import { whatIsLeft } from './worker-command.mjs';
 
@@ -17,8 +18,9 @@ export const NOT_HANDED_OUT = 'Dalan does not hand out this change, because it h
 // Beside the working folder `work`, what this program itself puts into a job's folder has a folder of its own, with these
 // names in it. Anything else in either place is the command's.
 const OWN = 'dalan';
-const OWN_FILES = new Set(['source.git', 'index', 'sender.patch', 'changes.patch', 'check.index']);
+const OWN_FILES = new Set(['source.git', 'branches.git', 'index', 'sender.patch', 'changes.patch', 'check.index']);
 const run = promisify(execFile);
+const named = files => `${files.slice(0, NAMES_SHOWN).join(', ')}${files.length > NAMES_SHOWN ? ` and ${files.length - NAMES_SHOWN} more` : ''}`;
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
 // A fault of this job that the sender can read: a blocked report's code, and why.
 export const fault = (code, message) => Object.assign(new Error(message), { blocked: code });
@@ -31,7 +33,8 @@ async function git(dir, args, env, encoding = 'utf8') {
 // Makes `work` with the job's exact commit, fetched with your own git sign-in. Files that Dalan withholds are left out
 // of every commit the folder gets, so their content is not in it in any form. Returns where the command starts: the
 // commit the changes are compared with, and every commit that the folder has before the command runs.
-export async function prepareFolder(assignment, folder, env) {
+// Agent settings in a commit that no branch of the repository has stop the job, unless `allowAgentSettings`.
+export async function prepareFolder(assignment, folder, env, { allowAgentSettings = false } = {}) {
   const work = path.join(folder, 'work'), ownFolder = path.join(folder, OWN), source = path.join(ownFolder, 'source.git');
   fs.mkdirSync(work, { recursive: true, mode: 0o700 });
   fs.mkdirSync(ownFolder, { mode: 0o700 });
@@ -57,9 +60,9 @@ export async function prepareFolder(assignment, folder, env) {
     const reads = assignment.review || assignment.execution_scope !== 'implementation';
     const commits = [input.base_sha, ...(input.head_sha && reads ? [input.head_sha] : [])];
     await out(folder, ['init', '-q', '--bare', source]);
-    let failure;
+    let failure, from;
     for (const url of [`https://github.com/${input.github_repo}`, `git@github.com:${input.github_repo}.git`]) {
-      try { await out(source, ['fetch', '-q', '--no-tags', '--depth', '1', url, ...commits], {}, mine); failure = null; break; }
+      try { await out(source, ['fetch', '-q', '--no-tags', '--depth', '1', url, ...commits], {}, mine); failure = null; from = url; break; }
       catch (error) { failure ??= firstLine(error.stderr || error.message); }
     }
     if (failure) throw fault('pin_unavailable', `your git sign-in could not fetch ${input.github_repo} at ${input.base_sha.slice(0, 12)}: ${failure}`);
@@ -69,7 +72,13 @@ export async function prepareFolder(assignment, folder, env) {
     const withheld = file => excluded.some(path_ => file === path_ || file.startsWith(`${path_}/`)) || withheldRepoPath(file, policy.paths);
     const files = async commit => (await raw(source, ['ls-tree', '-r', '-z', '--name-only', commit])).split('\0').filter(Boolean);
     const held = [];
-    for (const commit of commits) held.push((await files(commit)).filter(withheld));
+    for (const commit of commits) {
+      const names = await files(commit);
+      held.push(names.filter(withheld));
+      const settings = names.filter(isAgentSettings);
+      if (settings.length && !allowAgentSettings && !await onABranch(commit, from, mine))
+        throw fault('needs_decision', `the command was not started. Commit ${commit.slice(0, 12)} is on no branch of ${input.github_repo}, as with a pull request from a fork, and it holds settings that an agent can run as soon as it starts: ${named(settings)}. If you trust this commit, start the runner with --allow-agent-settings and send the job again.`);
+    }
     if (held.some(list => list.length)) {
       let parent = null;
       for (const [i, commit] of commits.entries()) {
@@ -89,14 +98,49 @@ export async function prepareFolder(assignment, folder, env) {
     if (input.input_patch) {
       const file = path.join(ownFolder, 'sender.patch');
       fs.writeFileSync(file, input.input_patch);
+      const without = excluded.map(name => name.replace(/[\\*?[\]]/g, '\\$&')).flatMap(name => [`--exclude=${name}`, `--exclude=${name}/*`]);
+      let touched = [];
+      const before = await linkedSettings();
       try {
         // The sender's checkout may already be in the commit.
-        await out(work, ['apply', '--reverse', '--check', file]).catch(() => out(work, ['apply', '--whitespace=nowarn', ...excluded.map(name => `--exclude=${name}`), file]));
+        const there = await out(work, ['apply', '--reverse', '--check', file]).then(() => true, () => false);
+        if (!there) {
+          // The patch itself is asked too: git lists no file inside a submodule's folder.
+          touched = (await raw(work, ['apply', '--numstat', '-z', ...without, file])).split('\0').filter(Boolean).map(row => row.split('\t').slice(2).join('\t'));
+          await out(work, ['apply', '--whitespace=nowarn', ...without, file]);
+        }
       } catch (error) { throw fault('patch_does_not_apply', `the sender's patch does not apply: ${firstLine(error.stderr || error.message)}`); }
       // Also a file that the repository ignores: it is the sender's, so it is part of the start.
       await out(work, ['add', '-A', '-f']);
       await out(work, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'The sender\'s patch']);
+      // The sender may have checked out somebody else's change, so where it came from is not known here.
+      const changed = [...new Set([...touched, ...(await raw(work, ['diff', '--name-only', '--no-renames', '-z', 'HEAD^', 'HEAD'])).split('\0').filter(Boolean)])];
+      const linked = [...before, ...await linkedSettings()]; // the change may remove or make the place
+      const sent = changed.filter(name => isAgentSettings(name) || linked.some(place => name === place || name.startsWith(`${place}/`)));
+      if (sent.length && !allowAgentSettings)
+        throw fault('needs_decision', `the command was not started. The changes sent with this job change settings that an agent can run or obey as soon as it starts: ${named(sent)}. If you trust them, start the runner with --allow-agent-settings and send the job again.`);
     }
+  }
+
+  // Where the links lead that have the name of agent settings, for example `.claude` to `tools/agent`.
+  async function linkedSettings() {
+    const top = fs.realpathSync(work);
+    const links = (await raw(work, ['ls-files', '-s', '-z'])).split('\0').filter(row => row.startsWith('120000 ')).map(row => row.slice(row.indexOf('\t') + 1)).filter(isAgentSettings);
+    return links.flatMap(link => { try { return [path.relative(top, fs.realpathSync(path.join(top, link))).split(path.sep).join('/')]; } catch { return []; } })
+      .filter(place => place && place !== '..' && !place.startsWith('../'));
+  }
+
+  // Only somebody who may push to the repository can put a commit on one of its branches. GitHub also hands out commits
+  // of forks under the repository's name. The history alone answers this, so no files are fetched.
+  async function onABranch(commit, url, mine) {
+    const branches = path.join(ownFolder, 'branches.git');
+    try {
+      await out(folder, ['init', '-q', '--bare', branches]);
+      await out(branches, ['fetch', '-q', '--no-tags', '--filter=tree:0', url, '+refs/heads/*:refs/heads/*'], {}, mine);
+      const known = await out(branches, ['cat-file', '-e', `${commit}^{commit}`]).then(() => true, () => false);
+      return known && Boolean(await out(branches, ['for-each-ref', '--count=1', `--contains=${commit}`, 'refs/heads']));
+    } catch (error) { throw fault('pin_unavailable', `your git sign-in could not read the branches of ${repositoryOf(assignment).github_repo}: ${firstLine(String(error.stderr ?? '').split('\n').filter(line => !/^warning:/.test(line)).join('\n')) || 'git was stopped or took too long'}`); }
+    finally { fs.rmSync(branches, { recursive: true, force: true }); }
   }
 }
 
