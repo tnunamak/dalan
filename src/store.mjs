@@ -9657,33 +9657,26 @@ export class Store {
         .filter(eligible).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
     } else {
       if(limit<=0)return done;
-      const size=64, activity='COALESCE(last_claim_activity_at,claimed_at)';
+      // Start from the open jobs: a finished job keeps its claim row in state 'active', and a walk over those rows reached a
+      // worker that had gone silent only after minutes on an installation with a long history.
+      const size=64;
       const state=this.staleLeaseScan;
-      const through=state?.through??this.db.prepare(`SELECT ${activity} AS activity,claim_id
-        FROM claims INDEXED BY claims_active_sweep_order WHERE state='active'
-        ORDER BY ${activity} DESC,claim_id DESC LIMIT 1`).get();
-      const page=(where,bindings,count,order=`${activity},claim_id`)=>this.db.prepare(`SELECT *,${activity} AS activity
-        FROM claims INDEXED BY claims_active_sweep_order WHERE state='active' AND ${where}
-        ORDER BY ${order} LIMIT ?`).all(...bindings,count);
-      const after=state?.after;
-      // Separate the equality/tie seek from the strictly greater activity seek.
-      // No authority predicate or assignment join can make SQLite walk past this page.
-      let rows=[];
-      if(through) rows=after?page(`${activity}=? AND claim_id>?`,[after.activity,after.claim_id],size,'claim_id'):
-        page(`${activity}<=?`,[through.activity],size);
-      if(after&&rows.length<size&&after.activity<through.activity)
-        rows.push(...page(`${activity}>? AND ${activity}<=?`,[after.activity,through.activity],size-rows.length));
-      const assignment=this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'");
+      const through=state?.through??this.db.prepare(`SELECT COALESCE(c.last_claim_activity_at,c.claimed_at) AS activity,c.claim_id
+        FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND c.state='active'
+        ORDER BY COALESCE(c.last_claim_activity_at,c.claimed_at) DESC,c.claim_id DESC LIMIT 1`).get();
+      const after=state?.after??{activity:'',claim_id:''};
+      const rows=through?this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) AS activity
+        FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND c.state='active'
+          AND (COALESCE(c.last_claim_activity_at,c.claimed_at),c.claim_id)>(?,?) AND COALESCE(c.last_claim_activity_at,c.claimed_at)<=?
+        ORDER BY COALESCE(c.last_claim_activity_at,c.claimed_at),c.claim_id LIMIT ?`).all(after.activity,after.claim_id,through.activity,size):[];
       const handoff=this.db.prepare("SELECT 1 FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?");
       stale=[];
       let last=null, wrapped=rows.length<size;
       for(const c of rows) {
         if(c.activity===through.activity&&c.claim_id>through.claim_id) { wrapped=true; break; }
         last={activity:c.activity,claim_id:c.claim_id};
-        if(assignment.get(c.request_id)) {
-          c.handoff_pending=Boolean(handoff.get(c.request_id,c.claim_id,c.epoch));
-          if(eligible(c)) stale.push(c);
-        }
+        c.handoff_pending=Boolean(handoff.get(c.request_id,c.claim_id,c.epoch));
+        if(eligible(c)) stale.push(c);
         if(stale.length>=limit) {wrapped=false;break;}
       }
       // This is intentionally a process hint, never a claim or persisted result.
