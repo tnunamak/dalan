@@ -165,6 +165,9 @@ function missingNamedTarget(dir,spec) {
   return name;
 }
 const yieldLoop=()=>new Promise(resolve=>setImmediate(resolve));
+// Gives way at the first call, then after every 40 ms of work. Each cleanup step can end in a write that waits for the disk, so a
+// number of steps says nothing about the time that a request has to wait.
+const givesWay=()=>{ let since=-Infinity;return async()=>{ if(performance.now()-since<40) return;await yieldLoop();since=performance.now(); }; };
 function pathExistsOrThrow(file) {
   try { fs.lstatSync(file); return true; }
   catch(error) { if(error.code==='ENOENT'||error.code==='ENOTDIR') return false; throw error; }
@@ -1865,8 +1868,9 @@ export class Workspace {
     const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
       (artifact_id,path,file_identity,request_id,principal,byte_charge) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`);
     const deleteArtifact=db.prepare('DELETE FROM artifacts WHERE id=? AND path=?');
+    const giveWay=givesWay();
     for(let i=0;i<artifactIds.length;i++) {
-      if(i%100===0) await yieldLoop();
+      await giveWay();
       const id=artifactIds[i];
       try {
         this.store.transaction(()=>{
@@ -1903,7 +1907,7 @@ export class Workspace {
     try { entries=await fs.promises.readdir(artifacts,{withFileTypes:true}); }
     catch(error) { if(error.code!=='ENOENT') failed({scope:'orphan_artifacts'},error); }
     for(let i=0;i<entries.length;i++) {
-      if(i%100===0) await yieldLoop();
+      await giveWay();
       const item=entries[i],id=item.name;
       if(item.isFile()&&isArtifactStagingName(id)) {
         // A leftover staging name is never indexed; it is removable only once older than the staging horizon.
@@ -1941,7 +1945,7 @@ export class Workspace {
     const stillRetired=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
     const clearRetired=db.prepare('DELETE FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
     for(let i=0;i<retirements.length;i++) {
-      if(i%100===0) await yieldLoop();
+      await giveWay();
       const {artifact_id:id,path:file,file_identity:retiredIdentity}=retirements[i];
       try {
         const removed=this.store.transaction(()=>{
