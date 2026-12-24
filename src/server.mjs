@@ -2336,8 +2336,11 @@ const appOf=worker=>{
 };
 const calledToday=worker=>Date.parse(store.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?').get(worker).at)>store.nowMs()-24*60*60_000;
 function lengthNote(worker,minutes,payload) {
-  const app=appOf(worker); // a worker that has been away for a day is no advice
-  return shortStretchNote({app,minutes,others:app==='Muse'&&minutes===undefined?otherWorkersFor(worker,minutes,payload).filter(name=>calledToday(name)&&appOf(name)!==app):[]});
+  // The job is stored by now, so a note that cannot be made is left out and the send still succeeds.
+  try {
+    const app=appOf(worker); // a worker that has been away for a day is no advice
+    return shortStretchNote({app,minutes,others:app==='Muse'&&minutes===undefined?otherWorkersFor(worker,minutes,payload).filter(name=>calledToday(name)&&appOf(name)!==app):[]});
+  } catch(error) { log({kind:'job_length_note_failed',error:String(error?.message).slice(0,200)}); return null; }
 }
 async function submitPolicy(body,req,dryRun,statedMinutes) {
   if(req.method!=='POST')throw new Error('policy submit requires POST');

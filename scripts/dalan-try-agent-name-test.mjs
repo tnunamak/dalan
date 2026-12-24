@@ -87,14 +87,14 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
 
 // The tests below are one story, in order: Muse signs in, works, loses its sign-in, and others take its place.
 describe('the agent changes while the trial runs', () => {
-  let run, url, pairing, scratch, endSignIn, expireToken;
+  let run, url, pairing, scratch, endSignIn, expireToken, noNote;
   const { cli, submit, replaceWith } = commandsOf(() => run);
   const sentTo = sent => { assert.equal(sent.code, 0, sent.all); return JSON.parse(sent.stdout).sent_to; };
   const status = async () => JSON.parse((await cli(['status', '--json'])).stdout);
   const refused = (sent, pattern) => { assert.notEqual(sent.code, 0, sent.all); assert.match(sent.all, /agent_not_connected/); assert.match(sent.all, pattern); };
   before(async () => {
     scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-agent-name-'));
-    endSignIn = path.join(scratch, 'end-sign-in'); expireToken = path.join(scratch, 'expire-token');
+    endSignIn = path.join(scratch, 'end-sign-in'); expireToken = path.join(scratch, 'expire-token'); noNote = path.join(scratch, 'no-note');
     // While that file is there, the sign-in ends right after the bridge has looked up who is signed in, as when the owner
     // lets another agent in at that moment. The next step that waits lets it happen. The other file lets the hour of the
     // agent's access token pass; the token that renews it stays.
@@ -102,6 +102,7 @@ describe('the agent changes while the trial runs', () => {
       import { AsStore } from ${JSON.stringify(new URL('../src/as-store.mjs', import.meta.url).href)};
       const { clientRows, signedIn } = AsStore.prototype;
       AsStore.prototype.signedIn = function (connection) {
+        if (fs.existsSync(${JSON.stringify(noNote)}) && new Error().stack.includes('lengthNote')) { fs.unlinkSync(${JSON.stringify(noNote)}); throw new Error('fixture: the sign-in cannot be read'); }
         if (fs.existsSync(${JSON.stringify(expireToken)})) {
           fs.unlinkSync(${JSON.stringify(expireToken)});
           this.db.prepare("UPDATE oidc SET expires_at=1 WHERE model='AccessToken'").run();
@@ -146,6 +147,15 @@ describe('the agent changes while the trial runs', () => {
     assert.equal((await status()).trial_agent?.agent, 'Muse');
     assert.equal(sentTo(await submit('while-asleep-1', 'Muse')).agent, 'Muse');
     assert.equal(fs.existsSync(expireToken), false, 'the token expired');
+  });
+
+  test('a stored job stays a successful send when the note about its length cannot be made', async () => {
+    fs.writeFileSync(noNote, '');
+    const sent = await submit('no-note-1', 'Muse');
+    assert.equal(sentTo(sent).agent, 'Muse');
+    assert.equal(fs.existsSync(noNote), false, 'the note failed');
+    assert.equal(JSON.parse(sent.stdout).job_length_note, undefined);
+    assert.ok(JSON.parse((await submit('no-note-2', 'Muse')).stdout).job_length_note);
   });
 
   test('a job is not stored for an agent whose sign-in ended while the job was checked', async () => {
