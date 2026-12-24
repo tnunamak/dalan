@@ -59,8 +59,8 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
     assert.ok((await waiting()).includes('for-the-agent-1'));
   });
 
-  test('a job for Muse that states no time says that Muse works in short stretches; no other job does', async () => {
-    const note = 'Muse works in short stretches of about ten minutes, so a longer job often comes back unfinished. If this one takes longer, split it.';
+  test('a job for Muse that states no time says that Muse hands long jobs back more often; no other job does', async () => {
+    const note = 'Muse hands a long job back unfinished more often than a short one. If this one takes more than about ten minutes, split it.';
     const sent = [await submit('length-1', 'hosted'), await submit('length-2', 'hosted', { flags: ['--minutes', '5'] }), await submit('length-1', 'hosted')].map(reply => { assert.equal(reply.code, 0, reply.all); return JSON.parse(reply.stdout).job_length_note; });
     assert.deepEqual(sent, [signedIn === 'Muse' ? note : undefined, undefined, undefined], 'no time, a time, the same job again');
     const person = await cli(['submit', '--worker', 'hosted', '--brief', 'Say hello.']);
