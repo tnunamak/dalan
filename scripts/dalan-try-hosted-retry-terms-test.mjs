@@ -173,6 +173,24 @@ test('what Gozar says about a route it did not open is all kept', () => {
   assert.equal(describeRouteError(undefined), 'code=none message=none');
 });
 
+test('the reason Gozar gives for a failed proof is noted, and nothing is said where it gives none', () => {
+  const failure = { step: 'connect', request: 'identity', reason: 'ECONNREFUSED', elapsedMs: 41, limit: null };
+  const late = { step: 'name-server', request: null, reason: 'TIMEOUT', elapsedMs: 5000, limit: { name: 'proof', ms: 5000 } };
+  const lines = [];
+  const log = routeCheckLog({ write: line => lines.push(line) });
+  const view = reason => ({ state: 'unverified', published: null, verification: { status: 'unverified', checkedAt: null, ...(reason && { failure: reason }) } });
+  log.route(view(failure));
+  log.route(view({ ...failure, elapsedMs: 44 }));
+  log.route(view(late));
+  log.route(view());
+  assert.equal(lines.length, 3, 'a new reason is a new line, a new duration alone is not');
+  assert.match(lines[0], /proof failed at connect \(identity request\): ECONNREFUSED after 41 ms/);
+  assert.match(lines[1], /proof failed at name-server: TIMEOUT after 5000 ms, ended by the proof limit of 5000 ms/);
+  assert.doesNotMatch(lines[2], /proof failed/);
+  const said = describeRouteError({ code: 'verification_failed', message: 'withdrawn', route: { state: 'released', verification: { status: 'unverified', failure } } });
+  assert.match(said, /proof failed at connect \(identity request\): ECONNREFUSED after 41 ms/);
+});
+
 test('while an address is unconfirmed the log also says what Gozar’s own way of asking sees', async () => {
   const asked = Promise.withResolvers(), written = Promise.withResolvers();
   const log = routeCheckLog({ write: written.resolve, intervalMs: 10, lookup: async () => [{}],

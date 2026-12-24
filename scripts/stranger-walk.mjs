@@ -86,6 +86,9 @@ export function routeCheckNotes(home, count = 60) {
       .replace(/[0-9a-f]{24,}/gi, '<secret>'));
 }
 
+// What Dalan says when it closes a link and tries again. A step that then passes still has a first try to explain.
+const SECOND_TRY = 'is trying once more with a new link';
+
 const readable = raw => stripVTControlCharacters(raw).replace(/\r+\n/g, '\n').replace(/\r/g, '\n');
 
 // Gives the command a real pseudo-terminal, so it behaves as it does for a person. What the walk writes here is typed
@@ -541,6 +544,7 @@ export async function main(argv = process.argv.slice(2), say = line => process.s
       try {
         const proof = await Promise.race([walk.run(name, { keep: name === 'service' && planned.includes('change') }), stopped]);
         print(`PASS ${name} ${seconds()}${proof ? `: ${proof}` : ''}`);
+        if (name === 'public' && walk.output.includes(SECOND_TRY)) for (const line of routeCheckNotes(home)) print(`  log | ${line}`);
       } catch (error) {
         failed++;
         print(`FAIL ${name} ${seconds()}: ${error.message}`);

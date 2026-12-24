@@ -9,13 +9,21 @@ import { safeDiagnostic } from './diagnostic.mjs';
 
 const reason = error => safeDiagnostic(error?.cause?.code ?? error?.message ?? String(error), 120);
 
-// Gozar's error and the route it may carry, in one line. Gozar keeps no reason for a failed check, so this is all of it.
+// Why the last proof did not pass, where Gozar says so on the route view; a Gozar that does not say leaves this empty.
+export function describeProofFailure(failure) {
+  if (!failure) return '';
+  return `proof failed at ${failure.step}${failure.request ? ` (${failure.request} request)` : ''}: ${failure.reason} after ${failure.elapsedMs} ms`
+    + (failure.limit ? `, ended by the ${failure.limit.name} limit of ${failure.limit.ms} ms` : '');
+}
+
+// Gozar's error and the route it may carry, in one line.
 export function describeRouteError(error) {
   const parts = [`code=${error?.code ?? 'none'}`, `message=${error?.message ?? 'none'}`];
   if (error?.nextAction) parts.push(`next=${error.nextAction.id ?? error.nextAction.kind}`);
   if (error?.reason) parts.push(`reason=${error.reason}`);
   const route = error?.route;
   if (route) parts.push(`route state=${route.state} routeState=${route.routeState} verification=${route.verification?.status} checks=${route.verification?.checks?.join(',') || 'none'} cleanup=${route.cleanup?.state}`);
+  if (route?.verification?.failure) parts.push(describeProofFailure(route.verification.failure));
   for (let cause = error?.cause, depth = 0; cause && depth < 3; cause = cause.cause, depth += 1) parts.push(`cause=${cause.code ?? cause.message}`);
   return parts.join(' ');
 }
@@ -77,8 +85,11 @@ export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup,
       confirmed = view?.verification?.status === 'verified' && view.published === view.origin;
       const seen = `gozar state=${view?.state} verification=${view?.verification?.status} published=${view?.published ? 'yes' : 'no'}`
         + (view?.consentChange ? ` consent=${view.consentChange.reason ?? 'changed'}` : '');
-      if (seen !== last) note(`${seen} checkedAt=${view?.verification?.checkedAt ?? 'never'}`);
-      last = seen;
+      const failure = view?.verification?.failure;
+      // The same reason again is no news, however long it took this time.
+      const news = `${seen} ${describeProofFailure(failure && { ...failure, elapsedMs: 0 })}`;
+      if (news !== last) note(`${seen} checkedAt=${view?.verification?.checkedAt ?? 'never'}${failure ? ` ${describeProofFailure(failure)}` : ''}`);
+      last = news;
     },
     watch(origin) {
       timer ??= setInterval(() => {

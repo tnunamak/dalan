@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { RETRY_NOTICE } from '../src/try-hosted.mjs';
 import { dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands, routeCheckNotes } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../docs/getting-started.md', import.meta.url), 'utf8');
@@ -194,6 +195,38 @@ test('the walk prints those notes when the public trial does not reach sign-in',
     assert.doesNotMatch(shown, /owner-token/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+const PASSING_TRIAL = said => `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path');
+const [command] = process.argv.slice(2);
+if (command === '--version') console.log('9.9.9');
+else if (command === 'status') { console.log('cannot reach the bridge\\nNo worker is configured in this bridge home'); process.exit(1); }
+else {
+  const trial = path.join(process.env.HOME, '.local/share/dalan-hosted-abc123');
+  fs.mkdirSync(trial, { recursive: true });
+  fs.writeFileSync(path.join(trial, 'server.log'), 'route check +9.9s x: try 1: what the first try saw\\n');
+  process.stdout.write('Use this route? [y/N]');
+  process.stdin.once('data', () => {
+    console.log('\\n' + ${JSON.stringify(said)} + '\\nWaiting for sign-in');
+    process.on('SIGINT', () => { console.log('Public route removed'); process.exit(0); });
+  });
+}
+`;
+
+for (const [name, said, shows] of [['after a second try', RETRY_NOTICE, true], ['at the first try', 'all is well', false]]) {
+  test(`a public step that passes ${name} ${shows ? 'prints' : 'does not print'} the route check notes`, { skip: spawnSync('python3', ['--version']).status !== 0 && 'python3 not installed' }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'walk-passed-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '9.9.9', bin: { dalan: 'dalan.js' } }));
+      fs.writeFileSync(path.join(dir, 'dalan.js'), PASSING_TRIAL(said), { mode: 0o755 });
+      const packed = spawnSync('npm', ['pack', '--silent'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+      assert.equal(packed.status, 0, packed.stderr);
+      const lines = [];
+      assert.equal(await main(['--package', path.join(dir, packed.stdout.trim()), '--steps', 'public'], line => lines.push(line)), 0, lines.join('\n'));
+      assert.equal(/PASS public [\s\S]*  log \| route check \+9\.9s x: try 1: what the first try saw/.test(lines.join('\n')), shows, lines.join('\n'));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}
 
 test('the release walk stops only the units of the service folder it installed', () => {
   const unit = unitOf('/home/x/.local/share/dalan-service');

@@ -21,7 +21,7 @@ import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
-import { describeRouteError, routeCheckLog } from './try-route-log.mjs';
+import { describeProofFailure, describeRouteError, routeCheckLog } from './try-route-log.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HOSTED_WORKER = 'hosted';
@@ -480,7 +480,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
         const limit = AbortSignal.any([AbortSignal.timeout(15_000), ...(signal ? [signal] : [])]);
         const view = await Promise.race([gozar.routeStatus({ home: routeHome, handle: route.handle }),
           new Promise((_, reject) => limit.addEventListener('abort', () => reject(limit.reason), { once: true }))]);
-        checks.note(`at the deadline: state=${view?.state} routeState=${view?.routeState} published=${view?.published ? 'yes' : 'no'} verification=${view?.verification?.status} cleanup=${view?.cleanup?.state} consent=${view?.consentChange?.reason ?? 'unchanged'} address=${view?.origin === origin ? 'same' : 'other'}`);
+        checks.note(`at the deadline: state=${view?.state} routeState=${view?.routeState} published=${view?.published ? 'yes' : 'no'} verification=${view?.verification?.status} cleanup=${view?.cleanup?.state} consent=${view?.consentChange?.reason ?? 'unchanged'} address=${view?.origin === origin ? 'same' : 'other'} ${describeProofFailure(view?.verification?.failure)}`);
         if (!onlyUnconfirmed(view, route.handle, origin)) return;
         const now = await checkPublicIdentity({ origin, secret, fetchImpl: deps.fetchImpl ?? fetch, signal: limit, timeoutMs: 10_000 });
         unconfirmed = now.kind === 'ready' && (!seen || identityMatches(now.identity, seen)) && !routeDied;
