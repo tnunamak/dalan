@@ -326,10 +326,11 @@ function* legacyArmorMarkers(input) {
     if(start<0) return;
     const leftEnd=dashEnd(input,start),left=leftEnd-start,kind=controlAt(leftEnd);
     if(!kind||!(input[kind.end]==='-'||/\s/.test(input[kind.end]??''))) {cursor=leftEnd;continue;}
-    // "end-to-end" and "front-end": one hyphen inside a word, in lower-case, opens no marker. armorMarkers still looks at
-    // the same place and takes it for one if a base64 line follows.
+    // "end-to-end" and "front-end": one hyphen inside a word, in lower-case, opens no marker unless "private key" comes
+    // next. armorMarkers still looks at the same place and takes it for one if a base64 line follows.
     const word=input.slice(leftEnd,kind.end);
-    if(left===1&&input[kind.end]!=='-'&&/[A-Za-z0-9]/.test(input[start-1]??'')&&word===word.toLowerCase()) {cursor=leftEnd;continue;}
+    if(left===1&&input[kind.end]!=='-'&&/[A-Za-z0-9]/.test(input[start-1]??'')&&word===word.toLowerCase()&&
+      !/^\s+(?:\w+\s+){0,2}private[\s_-]*key/i.test(input.slice(kind.end,kind.end+80))) {cursor=leftEnd;continue;}
     let parsed;
     if(input[kind.end]==='-') {
       const end=dashEnd(input,kind.end);

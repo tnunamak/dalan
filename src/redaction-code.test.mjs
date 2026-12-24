@@ -104,10 +104,11 @@ test('words such as "end-to-end" do not hide the lines around them', () => {
 
 test('a key block stays hidden, also a damaged one next to such words', () => {
   const pem = generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).trim();
-  const rows = pem.split('\n'), body = rows[2];
+  const rows = pem.split('\n'), body = rows[2].slice(0, 48);
   const single = pem.replaceAll('-----', '-');
   for (const value of [pem, single, single.toLowerCase().split('\n')[0] + '\n' + rows.slice(1).join('\n'), `an end-to-end key: ${pem}`, `front-end ${single}`,
     pem.replace('BEGIN RSA', 'BEGIN  RSA'), rows.slice(1).join('\n'), `x-end rsa private key-\n${rows.slice(1, 4).join('\n')}`,
+    `rsa-begin private key----- ${rows.slice(1, -1).join(' ')}`, `rsa-begin private key-----\n${rows.slice(1, 4).map(row => `"${row.slice(0, 48)}"`).join('\n')}`,
     { a: rows.slice(0, 4).join('\n'), b: rows.slice(4).join('\n') }, rows, JSON.stringify({ key: pem })]) {
     assert.ok(!JSON.stringify(redactOutput({ value })).includes(body), JSON.stringify(value).slice(0, 80));
     if (typeof value === 'string') assert.ok(!maskText(value).includes(body), value.slice(0, 60));
