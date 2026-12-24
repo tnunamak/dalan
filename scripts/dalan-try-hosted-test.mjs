@@ -895,6 +895,33 @@ test('a handoff cleanup error does not prevent trial shutdown or revocation repo
   }
 });
 
+test('the notice of a full sign-in window comes once each time the window fills', () => {
+  const said = [], look = tryInternals.fullWindowNotice(line => said.push(line), 'the reset command');
+  for (const window of [undefined, { registrations: 4 }, { full: true }, { full: true }]) look(window);
+  assert.equal(said.filter(line => /window is full/.test(line)).length, 1);
+  assert.ok(said.join('\n').includes('the reset command'));
+  look({ registrations: 0 }); look({ full: true });
+  assert.equal(said.filter(line => /window is full/.test(line)).length, 2, 'a window that fills again says it again');
+});
+
+test('a full sign-in window says so in the terminal, and the printed command makes room again', async () => {
+  const run = await hostedRun('window-full');
+  try {
+    const { url } = await run.handoff();
+    await run.until(/Waiting for sign-in/);
+    const register = () => fetch(url.replace(/\/mcp$/, '/oauth/reg'), { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [CHATGPT_CALLBACK], client_name: 'Someone', token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] }) });
+    for (let i = 0; i < 5; i++) assert.equal((await register()).status, 201);
+    assert.equal((await register()).status, 429);
+    const command = (await run.until(/The sign-in window is full, so Dalan refuses any new sign-in\.[^\n]*\n  (DALAN_HOME=[^\n]+ connect reset)\n/))[1];
+    const reset = spawnSync('sh', ['-c', command], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: os.homedir() } });
+    assert.equal(reset.status, 0, reset.stderr);
+    const { pairing } = await approveAs(run);
+    await pairing.complete();
+    await run.until(/Connection approved/);
+  } finally { await run.close(); }
+});
+
 test('route loss during approval revokes connections and closes bridge and gate', async () => {
   const run = await hostedRun('approval-loss');
   try {

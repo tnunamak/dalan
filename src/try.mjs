@@ -177,6 +177,15 @@ export function parsePending(result) {
 // Said before the question as soon as a second code asks. Nothing here says which one is the owner's: only their own page or terminal does.
 export const SEVERAL_SIGN_INS = "More than one sign-in has asked for this worker. Approve only the code that your own browser page or \"dalan worker run\" terminal, or your teammate's, shows, even if it is not the newest. Your app may have started again by itself, or someone else has the connector URL: if you cannot tell which code is yours, answer N and stop this trial.";
 
+// Said once each time the window fills up. The refused app only shows an error in its own browser page, and its code never appears here.
+export function fullWindowNotice(say, resetCommand) {
+  let told = false;
+  return window => {
+    if (window?.full && !told) say(`\nThe sign-in window is full, so Dalan refuses any new sign-in. If your app was refused, run this in another terminal, then start the sign-in again in your app. It drops every sign-in you have not approved.\n${commandLine(resetCommand)}`);
+    told = Boolean(window?.full);
+  };
+}
+
 // A trial's own last lines: what stopping it does, in place of the sign-in lifetime.
 export const trialEnding = (limit = '') => [`It can reach Dalan only while this trial runs${limit}.`, 'Undo: stop the trial (Ctrl-C).'];
 // The grants an answer was given to. A trial reads them again after the answer and asks once more when they differ.
@@ -693,6 +702,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say('Waiting for your worker. Ctrl-C stops the bridge.');
 
       const seen = new Set();
+      const tellWhenFull = fullWindowNotice(say, ownCommand('connect', 'reset'));
       let approved = false, reminded = 0, retryNow = false;
       let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
       const remind = current => {
@@ -731,6 +741,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         if (current.status === 'queued') {
           let view = await pendingNow();
           if (!view.window) { await openSignIn({ dalan, worker: WORKER, say, clock }); view = await pendingNow(); }
+          if (!approved) tellWhenFull(view.window);
           // A client can retry, so ask about each code, oldest first. A newer code never replaces an older one.
           for (const attempt of view.pending) {
             if (seen.has(attempt.code)) continue;
@@ -804,7 +815,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
 
 export async function main() {
   const controller = new AbortController();
