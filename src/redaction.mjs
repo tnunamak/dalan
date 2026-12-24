@@ -909,11 +909,14 @@ function splitSiblings(raws, cleaned) {
   // "session" is no name for the sentence after it; a value is one word, starts with letters and digits mixed, or is up to
   // eight words without punctuation (a passphrase). An identifier such as a request_id neither names a value nor is one.
   const words = text => text.trim().split(/\s+/);
-  // A short label that says password, passphrase or secret names whatever comes next, and so does "the staging token".
+  // A label of up to six words names whatever comes next if it says password, passphrase or secret, or begins like a name:
+  // "staging token" and "The staging token" are no goal of a job, "Rotate the token" is one.
+  const plainLabel = label => words(label).length <= 6 && (/(?:pass(?:word|phrase|wd)|secret)\W*$/i.test(label) ||
+    /^\W*(?:[a-z]|(?:The|Your|Our|My|An?)\s).*(?:token|key|credentials?)\W*$/s.test(label));
   // After any other short label, text that begins in lower-case may be the value; a sentence begins with a capital.
-  const plainLabel = label => words(label).length <= 4 && /(?:pass(?:word|phrase|wd)|secret)\W*$|^\s*(?:the|your|our|my|an?)\s/i.test(label);
-  const prose = (label, next) => !plainLabel(label) && !(words(label).length <= 5 && /^\s*[a-z]+\s/.test(next)) && words(label).length > 1 && words(next).length > 1 && !mixedRun(words(next)[0]) &&
-    (/[.,:;?!\n]/.test(next.trim()) || words(next).length > 8);
+  const mayBeValue = (label, next) => words(label).length <= 5 && /^\W*[a-z]/.test(next);
+  const sentence = text => words(text).length > 1 && !mixedRun(words(text)[0]) && (/[.,:;?!\n]/.test(text.trim()) || words(text).length > 8);
+  const prose = (label, next) => words(label).length > 1 && !plainLabel(label) && !mayBeValue(label, next) && sentence(next);
   const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
   const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);
   const real = filled.filter(i => realValue(masked[i]));
