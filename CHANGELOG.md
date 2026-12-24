@@ -2,12 +2,12 @@
 
 ## 0.9.114
 
-You can send several jobs at once, your list of results reads only the jobs of your session, and a public trial tries again by itself when its link is not confirmed in time.
+You can send several jobs at once, and a public trial tries again by itself when its link is not confirmed in time.
 
 ### Changes
 
 - **You can send several jobs for one repository at the same time.** A second send no longer fails because the first is still fetching the repository; it waits its turn.
-- **`dalan inbox` in an agent session answers quickly on a computer that has sent many jobs.** It opens only that session's receipts, and lists as many results as before. The first call after the update can still be slow while Dalan prepares this in the background.
+- **`dalan inbox` in an agent session answers quickly on a computer that has sent many jobs.** It no longer opens the receipt of every job each time, and lists as many results as before. The first call after the update can still be slow while Dalan prepares this in the background.
 - **`dalan try --public` tries once more by itself** when the public link works but is not confirmed in time. If that fails too, it says what to do next.
 - **Your agent is told how to record what you did with a result.** The suggested command has a blank for your choice, so running it as it stands records nothing.
 - **A draft pull request is found again when GitHub answers slowly,** and is no longer reported as "not confirmed". Dalan repeats only the reading, never the creating.
