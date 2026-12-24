@@ -27,6 +27,9 @@ are estimates.
 
 1. The person's Muse account may also do jobs for their everyday Dalan. Wait until whoever runs that Dalan says
    **"Muse is held"**: new jobs for Muse wait there, and the running ones have finished.
+   For whoever runs it: first let the running Muse jobs finish, then `dalan pause --reason "recording"`, and
+   `dalan resume` at the end. Do not use `dalan break --worker muse` for this: any call from Muse ends that break,
+   also the call that looks for jobs. A pause hands out no jobs to any agent.
 2. Choose a Claude account that is not near its weekly limit (`CLAUDE_CONFIG_DIR=...` in step 6). A notice about usage
    on the screen voids a take.
 3. Collect the words that must not show: the person's name and organisation. You add them as `PRIVATE_WORDS` in step 6.
