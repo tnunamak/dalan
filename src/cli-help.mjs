@@ -87,7 +87,7 @@ export const COMMANDS = [
       '                            use --file or --stdin with a stable request_id; retry with the same input and saved receipt',
       '  --wait                    wait for the result before returning', '  --timeout S               with --wait: seconds to wait, 1 to 3600 (default: 300)', '  --dry-run                 check the assignment and store nothing',
       '  --queue-anyway            queue even when the bridge would defer or warn', '  --refuse-defer            fail instead of deferring',
-      '  --allow-scope-prune       when submit rejects the brief for naming files outside scope_paths, let it fix scope_paths and retry once',
+      '  --allow-scope-prune       when submit rejects unknown scope_paths entries, let it drop them and retry once',
       '  --minutes N               how many minutes of work this job is, as you judge it. A worker that the owner gives only',
       '                            shorter jobs is left out; if you named that worker, nothing is queued and the reply names others',
       '  --execution none|worker|host   execution capability for the job (default: the profile\'s default_execution, none for a new profile; if none, a new pinned single-repo code change can use host when an owner-approved check is ready)',

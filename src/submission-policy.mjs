@@ -343,6 +343,8 @@ export function scanGit(mirror,args,spawn=spawnSync) {
   return r.stdout;
 }
 const git=scanGit;
+// Said of every name that is only a name in the text: true for each kind of job and each worker.
+const namingGivesNoAccess='Naming it gives no access; scope_paths and output_paths decide.';
 // A bare word (no `/`, no extension) is prose, not a path: `web`, `data`, `tests`. Only a sensitive name that exists in
 // the tree (credentials, id_rsa, kubeconfig) is still refused. A bare filename (README.md) names a path only when it
 // resolves to exactly one file in the tree; ambiguous or absent names, and in-scope matches, are not rejections.
@@ -767,6 +769,13 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   }
+  // A name that fits several files refuses when one of them is sensitive. The refusal is about the name in the text: only that can be changed.
+  const inspectMatches=(name,matches)=>{
+    for(const match of matches) try { inspectPath(match); } catch(error) {
+      if(!error.sensitive_path) throw error;
+      throw sensitivePathError(`${error.message.split(': ')[0]}: ${name} (this name also fits ${match}; write the full path of the file you mean)`,name);
+    }
+  };
   // The scan confirms whether an ambiguous repository path is a file or a directory.
   for(const file of scope) inspectPath(file,{directory:!!input});
   // output_paths: shape here, the pinned tree below. Review mode is read-only, so it takes no output file.
@@ -871,10 +880,10 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     // submitter asked for them, each still passes inspectPath, and the workspace enforces the result. Implementation work,
     // structured briefs and explicit read lists keep the scope exactly as declared.
     const growable=!pagedReadPrior&&(rendered.execution_scope==='read-only'||review)&&rendered.objective===undefined&&rendered.read_paths===undefined&&rendered.read_list===undefined&&!scope.includes('.');
-    const added=[],undeclared=[],fixable=[],ambiguous=[],mentionedAs=new Map();
+    const added=[],undeclared=[];
     // Review mode cannot write (apply_patch refuses review submissions), so growing a review assignment's scope adds read access only.
     const maxGrowth=200;
-    const want=(file,mention=file)=>{ if(within(file,scope)) return; if(mention!==file) mentionedAs.set(file,mention); if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else fixable.push(file); };
+    const want=file=>{ if(within(file,scope)) return; if(growable) { if(added.length>=maxGrowth) throw new Error(`scope growth limit: the brief names more than ${maxGrowth} files outside scope_paths; list them in scope_paths`); scope.push(file);added.push(file); } else warn(`the brief names ${file}, outside scope_paths. ${namingGivesNoAccess} If the job needs the file, add it to scope_paths.`); };
     const treeFiles=new Set(scan.files),treeDirs=new Set();
     validateNamedCheckTargets(namedPaths,scan,outputSet);
     const treePass=mentionedPaths(mentionText,[...scope,...scan.files],nonRepositoryNames);
@@ -917,12 +926,16 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       if(bare) {
         const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
-        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0],file);continue; }
+        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0]);continue; }
         // A file name the tree lacks (gh-tokens.txt, secrets.yaml) may point the worker at a host file: full inspect. An identifier
         // (input.privateKey) is not file-shaped and passes.
-        if(fileShaped(file)) inspectPath(file);
-        // Both outcomes predict a broken job: the worker looks for a file it cannot pick out, or cannot find. Refused with the fix.
-        ambiguous.push(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`:`unknown bare filename "${file}": it is not in the repository tree. Write the full repository path of the file (a new file needs its full path too; ./${file} names a file at the repository root), attach the input explicitly if it is outside the repository, mark the mention external:${file} if it is context only, or remove the mention`);
+        // A known secret name (signing.p12, app.secrets) refuses whatever its extension.
+        if(fileShaped(file)||hardPath(file)) inspectPath(file);
+        // Keep sensitive names refused, including ambiguous matches.
+        inspectMatches(file,matches);
+        // The job already declares a new file of this name.
+        if(outputs.some(output=>output.endsWith(`/${file}`))) continue;
+        warn(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). ${namingGivesNoAccess} If the job needs one of them, add its full path to scope_paths.`:`unknown bare filename "${file}": it is not in the repository tree. ${namingGivesNoAccess}${review?'':' If the job must create it, add its full path to output_paths.'}`);
         continue;
       }
       if(!hostPath.test(file)) {
@@ -947,8 +960,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
         if(invalid) { undeclared.push(file);continue; }
         const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
-        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0],file);continue; }
-        if(matches.length) { ambiguous.push(`ambiguous abbreviated path "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`);continue; }
+        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0]);continue; }
+        if(matches.length) { inspectMatches(file,matches);warn(`ambiguous abbreviated path "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). ${namingGivesNoAccess} If the job needs one of them, add its full path to scope_paths.`);continue; }
         warn(`the brief names ${file}, which is not in the repository tree`);
         continue;
       }
@@ -957,16 +970,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       if(hostPath.test(file)||(file.startsWith('/')&&sourceExtension.test(file))||hostPath.test(unrouted)||file.split('/').includes('..')||(file.startsWith('/')&&(treeFiles.has(rest)||isTreeDir(rest)))) undeclared.push(file);
     }
     for(const file of scan.diffFiles) { inspectPath(file);if(!within(file,scope)) { if(growable&&input.head_sha) { scope.push(file);added.push(file); } else throw new Error(`diff outside scope_paths: ${file}`); } }
-    if(undeclared.length||fixable.length||ambiguous.length) {
-      const named=[...new Set([...undeclared,...fixable])];
-      const label=file=>mentionedAs.has(file)?`${file} (the brief names it as "${mentionedAs.get(file)}"; write the full path)`:file;
-      // Every offender is listed in one refusal. Without ambiguous mentions the first line keeps its short form.
-      const lines=[...(named.length?[`undeclared instruction path: ${named.map(label).join(', ')}`]:[]),...new Set(ambiguous)];
-      const error=new Error(lines.join('\n'));
-      // Only repository files that passed inspectPath are fixable: with any other kind of path the brief itself must change.
-      if(!undeclared.length&&!ambiguous.length) error.suggested_scope_paths=[...new Set([...scope,...fixable])];
-      throw error;
-    }
+    if(undeclared.length) throw new Error(`undeclared instruction path: ${[...new Set(undeclared)].join(', ')}`);
     if(added.length) { warn(`scope_paths grew by ${added.length} path(s) the brief names or the PR changes: ${added.slice(0,10).join(', ')}${added.length>10?', ...':''}`);rendered={...rendered,scope_paths:[...scope]}; }
     const taken=[];
     // Case-insensitive and Unicode-normalizing filesystems (macOS) hold one file under several spellings. An output path that matches
@@ -995,7 +999,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     if(taken.length) throw new Error(`output_paths: ${taken.join('\n')}`);
     const unknown=scope.filter(s=>s!=='.'&&!treeFiles.has(s)&&!treeDirs.has(s)&&!scan.diffFiles.includes(s));
     if(unknown.length) {
-      const error=new Error(`unknown scope path: ${unknown.join(', ')}`), rest=scope.filter(s=>!unknown.includes(s));
+      const error=new Error(`unknown scope path: ${unknown.join(', ')}`), rest=scope.filter(s=>!unknown.includes(s)&&!added.includes(s));
+      // Paths that the brief added are left out: the retry adds them again, and the suggestion only removes.
       // Where a path looks like a typo, the requester gets the tree paths it may have meant.
       error.candidates=Object.fromEntries(unknown.map(u=>[u,nearestPaths(u,scan.files)]).filter(([,c])=>c.length));
       if(rest.length) error.suggested_scope_paths=rest;

@@ -4,12 +4,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { validateSubmission, allowListHeading, outputPathsHeading } from '../src/submission-policy.mjs';
+import { reasonsFromError } from '../src/work-order.mjs';
 
 const routeFile='app/api/example-requests/[id]/cancel/route.ts',groupFile='app/(app-shell)/(with-nav)/(main)/mcp/page-client.tsx',consoleFile='app/(console)/lib/client.ts';
 const files=[routeFile,groupFile,consoleFile,'app/[...slug]/page.tsx','app/[[...slug]]/page.tsx','app/@modal/(.)photo/[id]/page.tsx','src/routes/+page.svelte','credentials','web/index.html','web/styles/tokens.css','data/seed.json','tests/app.test.js','gateway/main.go','gateway/main_test.go','DESIGN.md','README.md','docs/README.md','design-tokens.json','src/app.js','config/auth-token.json','config/settings.json','deploy/server.key'];
 const scan=()=>({files,diffFiles:[],diff:'',symlinks:[]});
 const task=(brief,scope=['src'])=>({schema_version:1,request_id:'req_lint_0001',brief,expected_output:'A patch',execution_scope:'implementation',inputs:[{github_repo:'example-org/example-repo',base_sha:'a'.repeat(40)}],scope_paths:scope});
 const ok=(brief,scope)=>{const warnings=[];validateSubmission(task(brief,scope),{scanInput:scan,warnings});return warnings;};
+const warned=(brief,pattern,scope=['src'])=>{const warnings=[];const result=validateSubmission(task(brief,scope),{scanInput:scan,warnings});assert.deepEqual(result.scope_paths,scope);assert.ok(warnings.some(w=>pattern.test(w)&&w.includes('scope_paths')&&w.includes('gives no access')),warnings.join('|'));return warnings;};
 const refused=(brief,pattern,scope)=>assert.throws(()=>validateSubmission(task(brief,scope),{scanInput:scan}),pattern,brief);
 
 
@@ -43,7 +45,7 @@ for(const field of ['base_sha','head_sha']) {
 }
 assert.doesNotThrow(()=>ok('Update src/app.js'),'a full revision stays valid');
 assert.doesNotThrow(()=>ok('Update tests/app.test.js',['tests/app.test.js']),'a test-only patch can use a single-file scope');
-refused('Update src/app.js and tests/app.test.js',/undeclared instruction path: src\/app\.js/,['tests/app.test.js']);
+warned('Update src/app.js and tests/app.test.js',/src\/app\.js/,['tests/app.test.js']);
 assert.doesNotThrow(()=>validateSubmission({...task('Review tests/app.test.js',['tests/app.test.js']),execution_scope:'read-only',expected_output:'findings'},{scanInput:scan}),'a read-only review may name only a test file');
 assert.doesNotThrow(()=>ok('Update src/app.js and tests/app.test.js',['src/app.js','tests/app.test.js']));
 const externalNote='note: "/tmp/example-notes.txt"';
@@ -62,15 +64,31 @@ assert.deepEqual(ok('Update src/app.js; the gateway is fine.',['src','gateway'])
 // ...but a sensitive name that exists in the tree is still refused.
 refused('Read credentials before editing src/app.js',/hard sensitive/,['src']);
 
+// A secret file name is refused whatever its extension, also when the tree lacks it.
+for(const name of ['signing.p12','release.pfx','signing.p12.bak','credentials.csv','app.secrets']) refused(`Use ${name} to sign the build of src/app.js`,/hard sensitive/);
+// One secret file among several that a name fits refuses the job.
+{ const scanInput=()=>({files:['src/app.js','docs/config.json','ops/.aws/config.json'],diffFiles:[],diff:'',symlinks:[]});
+  assert.throws(()=>validateSubmission(task('Read config.json and edit src/app.js'),{scanInput}),error=>{
+    assert.match(error.message,/^hard sensitive path exclusion: config\.json \(this name also fits ops\/\.aws\/config\.json; write the full path of the file you mean\)$/);
+    assert.equal(error.sensitive_path,'config.json','the refusal names the word in the brief');assert.equal(error.sensitive_field,'brief');
+    assert.match(reasonsFromError(error)[0].fix,/^remove config\.json from brief/);return true;});
+  // The advice works: with the full path of the ordinary file, the job passes.
+  const warnings=[];validateSubmission(task('Read docs/config.json and edit src/app.js'),{scanInput,warnings});assert.match(warnings.join(),/docs\/config\.json/); }
+// A new file that output_paths declares needs no advice, and a review, which takes no output_paths, is not told to use them.
+{ const warnings=[];validateSubmission({...task('Update src/app.js and create new.md'),output_paths:['docs/new.md']},{scanInput:scan,warnings});assert.deepEqual(warnings,[]);
+  warned('Update src/app.js and create new.md',/unknown bare filename "new\.md".*add its full path to output_paths/);
+  const said=[];validateSubmission({...task('Review src/app.js; is new.md missing?'),execution_scope:'read-only',expected_output:'findings'},{scanInput:scan,warnings:said,review:true});
+  assert.match(said.join(),/unknown bare filename "new\.md"/);assert.doesNotMatch(said.join(),/add its full path to output_paths/); }
+
 // 2. A bare filename is a reference only when it resolves to exactly one repo path outside scope.
-refused('Follow DESIGN.md when editing src/app.js',/undeclared instruction path: DESIGN\.md/);
-// Ambiguous and absent bare filenames predict a broken job, so they refuse with the fix instead of warning.
-refused('Update README.md notes after editing src/app.js',/ambiguous bare filename "README\.md": it matches 2 repository paths outside scope_paths \(README\.md, docs\/README\.md\)\. Write the full path of the one you mean, for example \.\/README\.md instead of README\.md/);
-refused('See CONTRIBUTING.md and edit src/app.js',/unknown bare filename "CONTRIBUTING\.md": it is not in the repository tree\. Write the full repository path/);
-refused('See CONTRIBUTING.md, README.md and Gone.md and edit src/app.js',/CONTRIBUTING[\s\S]*ambiguous bare filename "README\.md"|ambiguous bare filename "README\.md"[\s\S]*unknown bare filename "Gone\.md"/);
+warned('Follow DESIGN.md when editing src/app.js',/DESIGN\.md/);
+// Ambiguous and absent bare filenames warn without opening files.
+warned('Update README.md notes after editing src/app.js',/ambiguous bare filename "README\.md".*README\.md, docs\/README\.md/);
+warned('See CONTRIBUTING.md and edit src/app.js',/unknown bare filename "CONTRIBUTING\.md"/);
+{const w=warned('See CONTRIBUTING.md, README.md, Gone.md, README.md and edit src/app.js',/ambiguous bare filename/);assert.equal(w.filter(x=>x.includes('README.md')).length,1);assert.equal(w.length,3);}
 assert.deepEqual(ok('Follow DESIGN.md and edit src/app.js',['src','DESIGN.md']),[],'in-scope bare filename is fine');
 assert.deepEqual(ok('Update the README.md under docs and src/app.js',['src','docs']),[],'a match inside scope resolves the name');
-refused('Check main_test.go next to src/app.js',/undeclared instruction path: gateway\/main_test\.go/);
+warned('Check main_test.go next to src/app.js',/gateway\/main_test\.go/);
 
 // 3. Design tokens are not credentials; credential tokens and key material still are.
 assert.deepEqual(ok('Restyle web/styles/tokens.css and design-tokens.json',['web/styles','design-tokens.json']),[]);
@@ -83,10 +101,10 @@ refused('Inspect .env.production',/hard sensitive/);
 refused('Install deploy/server.key',/hard sensitive/,['deploy']);
 refused('Use the gh-tokens.txt file',/hard sensitive path exclusion: gh-tokens\.txt/);
 
-// 4. Explicit multi-segment paths outside scope stay refused.
-refused('Also edit web/index.html',/undeclared instruction path: web\/index\.html/);
-refused('Read gateway/main.go too',/undeclared instruction path: gateway\/main\.go/);
-refused("Follow the import of './DESIGN.md'",/undeclared instruction path: DESIGN\.md$/);
+// 4. Explicit multi-segment repository paths outside scope warn.
+warned('Also edit web/index.html',/web\/index\.html/);
+warned('Read gateway/main.go too',/gateway\/main\.go/);
+warned("Follow the import of './DESIGN.md'",/DESIGN\.md/);
 assert.ok(ok("Load './old.mjs' too").some(x=>/names old\.mjs, which is not in the repository tree/.test(x)),'a path the tree lacks warns');
 
 // 5. Embedded JSX/TSX/HTML: tag names after `<` or `</` are markup, not paths; explicit paths in a fence still count.
@@ -108,34 +126,34 @@ assert.deepEqual(ok(tsx),[],'TSX excerpt with </Button>, <Card.Header>, <Icon />
 assert.deepEqual(ok('Fix src/app.js; the page renders <div class="x"><span>ok</span></div> and <br/>.'),[],'inline HTML passes');
 refused(['Fix src/app.js. Excerpt:','```ts',"import { key } from '../secrets/x.ts';",'```'].join('\n'),/hard sensitive path exclusion|undeclared instruction path/);
 refused(['Fix src/app.js. Excerpt:','```ts',"import { util } from '../lib/util.ts';",'```'].join('\n'),/undeclared instruction path: \.\.\/lib\/util\.ts/);
-refused(['Fix src/app.js. Excerpt:','```tsx','<Link href="web/index.html">home</Link>','```'].join('\n'),/undeclared instruction path: web\/index\.html/);
+warned(['Fix src/app.js. Excerpt:','```tsx','<Link href="web/index.html">home</Link>','```'].join('\n'),/web\/index\.html/);
 refused('Do not open <credentials> while fixing src/app.js',/hard sensitive/);
 
 // 6. Router path segments are one path: Next.js [id], [...slug], [[...slug]], (group), (.)intercept, @slot; SvelteKit +page.
 assert.deepEqual(ok(`Review ${routeFile} and ${groupFile}`,[routeFile,groupFile]),[],'real Next.js paths in scope pass');
 assert.deepEqual(ok(`Review ${consoleFile}; diff --git a/${consoleFile} b/${consoleFile}`,[consoleFile]),[],'a/ and b/ prefixes still strip');
 assert.deepEqual(ok('Review app/[...slug]/page.tsx, app/[[...slug]]/page.tsx, app/@modal/(.)photo/[id]/page.tsx and src/routes/+page.svelte',['app','src/routes']),[]);
-refused(`Also edit ${routeFile}`,new RegExp(`undeclared instruction path: ${routeFile.replace(/[[\]().]/g,'\\$&')}$`));
-refused(`Also edit ${groupFile}`,/undeclared instruction path: app\/\(app-shell\)\/\(with-nav\)\/\(main\)\/mcp\/page-client\.tsx$/);
-refused('Also edit src/routes/+page.svelte',/undeclared instruction path: src\/routes\/\+page\.svelte$/,['web']);
+warned(`Also edit ${routeFile}`,new RegExp(`${routeFile.replace(/[[\]().]/g,'\\$&')}`));
+warned(`Also edit ${groupFile}`,/app\/\(app-shell\)\/\(with-nav\)\/\(main\)\/mcp\/page-client\.tsx/);
+warned('Also edit src/routes/+page.svelte',/src\/routes\/\+page\.svelte/,['web']);
 // Prose brackets tokenise as before; a wrapped sensitive name is still seen.
 assert.deepEqual(ok('Fix src/app.js (see src/app.js) and list [1] item'),[]);
 refused('Fix src/app.js (credentials) too',/hard sensitive/);
 refused('Fix src/app.js, see (x).env',/hard sensitive/);
 refused('Fix src/app.js, see web/(x).env',/hard sensitive/);
+warned('Fix src/app.js and src/app.js;rm -rf web/index.html',/web\/index\.html/);
 // Traversal and injection stay refused, in the text and in scope_paths.
-for(const text of ['apps/../web/index.html','apps/[..]/web/index.html','x/$(id)/y.ts','x/`id`/y.ts','src/app.js;rm -rf web/index.html','(.)/etc/passwd','~/secrets.ts']) refused(`Fix src/app.js and ${text}`,/undeclared|hard sensitive|sensitive scope/);
+for(const text of ['apps/../web/index.html','apps/[..]/web/index.html','x/$(id)/y.ts','x/`id`/y.ts','(.)/etc/passwd','~/secrets.ts']) refused(`Fix src/app.js and ${text}`,/undeclared|hard sensitive|sensitive scope/);
 for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],['a/*.ts'],['a\\b'],['/abs'],['a\u0001b']]) refused('Fix src/app.js',/invalid scope_paths/,scope);
 
-// 9. An implementation brief that names only repository files outside scope fails with a machine-readable
-// suggestion (scope plus those files); any host path, traversal or invalid name in the same brief withholds it.
-{ const run=(brief,scope=['src'])=>{try{validateSubmission(task(brief,scope),{scanInput:scan});return null;}catch(e){return e;}};
-  const e=run('Edit src/app.js; also read web/index.html and gateway/main.go.');
-  assert.match(e.message,/^undeclared instruction path: web\/index\.html, gateway\/main\.go$/);
-  assert.deepEqual(e.suggested_scope_paths,['src','web/index.html','gateway/main.go']);
+// 9. Repository name warnings are advisory; host paths and traversal still refuse.
+{ const w=warned('Edit src/app.js; do not touch web/index.html or gateway/main.go.',/web\/index\.html/);
+  assert.equal(w.length,2);
   for(const brief of ['Edit src/app.js; also read web/index.html and /etc/hosts.','Edit src/app.js; also read web/index.html and apps/../web/index.html.','Edit src/app.js; also read web/index.html and /README.md.']) {
-    const f=run(brief); assert.match(f.message,/undeclared instruction path/,brief); assert.equal(f.suggested_scope_paths,undefined,brief); }
-  assert.equal(run('Edit src/app.js and read src/app.js.'),null); }
+    const f=(()=>{try{validateSubmission(task(brief),{scanInput:scan});}catch(e){return e;}})();
+    assert.match(f.message,/undeclared instruction path/,brief); assert.equal(f.suggested_scope_paths,undefined,brief); }
+  refused('Edit src/app.js; do not touch web/index.html or .env.production',/hard sensitive/);
+  assert.deepEqual(ok('Edit src/app.js and read src/app.js.'),[]); }
 
 // 10. Prose false positives: a bare host directory or a route onto a tree directory warns; host files, deeper host paths,
 // traversal and an absolute spelling of a tree file or an extension still refuse.
@@ -163,7 +181,7 @@ for(const scope of [['a/../b'],['a/[..]/b'],['x/$(id)/y'],['a/[id'],['a/(x/y)'],
   refused('Edit src/app.js and read /README.md',/undeclared instruction path: \/README\.md/);
   refused('Edit src/app.js and read /y.ts',/undeclared instruction path: \/y\.ts/);
   refused('Edit src/app.js and read /web/index.html',/undeclared instruction path: \/web\/index\.html/); }
-console.log('PASS submission lint: bare words warn, bare filenames resolve against the tree, design tokens pass, credentials and explicit out-of-scope paths are refused, router segments ([id], (group), +page) read as one path');
+console.log('PASS submission lint: bare words warn, bare filenames resolve against the tree, design tokens pass, credentials are refused; ordinary out-of-scope names warn, router segments ([id], (group), +page) read as one path');
 
 await test('explicit local text is lossless in an ordinary repository-less brief', async()=>{
   const fs=(await import('node:fs')).default, os=(await import('node:os')).default,
@@ -249,16 +267,16 @@ await test('admitted non-repository labels do not widen primary workspace scope'
   const check=(brief,options={})=>validateSubmission(task(brief),{scanInput:scan,...options});
   const names={admittedNonRepoNames:['report.json','archives/summary.json','fixture/auxiliary.repo']};
   assert.deepEqual(check('Use report.json, archives/summary.json, and fixture/auxiliary.repo.',names).scope_paths,['src']);
-  assert.throws(()=>check('Use report.json.'),/unknown bare filename "report.json"/);
+  warned('Use report.json.',/unknown bare filename "report.json"/);
   assert.throws(()=>check('Read deploy/server.key.',{admittedNonRepoNames:['deploy/server.key']}),/hard sensitive path exclusion/);
-  assert.throws(()=>check('Edit README.md.',{admittedNonRepoNames:['README.md']}),/ambiguous bare filename/);
+  {const warnings=[];assert.deepEqual(check('Edit README.md.',{admittedNonRepoNames:['README.md'],warnings}).scope_paths,['src']);assert.match(warnings.join(),/ambiguous bare filename/);}
   assert.throws(()=>validateSubmission(task('Describe the report.',['report.json']),{scanInput:scan,...names}),/unknown scope path/);
 });
 
 await test('external markers are informational per occurrence and cannot stand for real files', () => {
   const check=brief=>validateSubmission(task(brief),{scanInput:scan});
   assert.deepEqual(check('Archive label external:untracked-summary.json is illustrative.').scope_paths,['src']);
-  assert.throws(()=>check('Archive label external:untracked-summary.json; then open untracked-summary.json.'),/unknown bare filename/);
+  warned('Archive label external:untracked-summary.json; then open untracked-summary.json.',/unknown bare filename/);
   assert.throws(()=>check('The label external:.env is illustrative.'),/hard sensitive path exclusion/);
   assert.throws(()=>check('The label external:../outside.json is illustrative.'),/undeclared instruction path/);
   assert.throws(()=>check('Read-list: external:untracked-summary.json'),/contradictory brief read-list/);

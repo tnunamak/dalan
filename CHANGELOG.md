@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.120
+
+### Changes
+
+- **A file name in the text of a job no longer stops it.** "Fix the login test. Do not touch CHANGELOG.md." was refused, because that file is not among the files the job may change. Now the job is sent, with a warning that naming a file gives no access to it. For a job that changes code, `scope_paths` and `output_paths` alone decide what it may change. A job that only reads can still get the files that you name in its text. Names of secret files and paths outside the repository are refused as before.
+
 ## 0.9.119
 
 A worker that gives up on a job says so, and a cancelled job gives its place back.

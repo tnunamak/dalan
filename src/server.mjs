@@ -2395,12 +2395,12 @@ async function submitPolicy(body,req,dryRun,statedMinutes) {
   let payload=identity,preflight=null;
   // Validate scope under each candidate's current repository policy. No candidate
   // is allowed to learn the title or brief before its exact approval is bound.
-  const disclosures={},tooShort=routing.allowed_workers.filter(worker=>tooLongFor(redeliveryLimits.workerLongestStatedMinutes,worker,statedMinutes));
+  const disclosures={},briefWarnings=[],tooShort=routing.allowed_workers.filter(worker=>tooLongFor(redeliveryLimits.workerLongestStatedMinutes,worker,statedMinutes));
   const fit=routing.allowed_workers.filter(worker=>!tooShort.includes(worker));
   if(!fit.length)refuseStatedMinutes(tooShort[0],statedMinutes,payload);
   for(const worker of fit) {
     assertTarget(currentRepoPolicy(),worker);assertRepoAllowed(worker,payload);
-    payload=await validateSubmissionAsync(identity,{worker,review:body.review===true,warnings:[],excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null});
+    payload=await validateSubmissionAsync(identity,{worker,review:body.review===true,warnings:briefWarnings,excludeSensitive:body.exclude_sensitive===true,sensitiveScopeOverride:body.sensitive_scope_override??null});
     assertRepoAllowed(worker,payload);
     disclosures[worker]=store.destinationSnapshot(worker,execution,payload);
     if(!dryRun)admitPolicyWorker(worker,payload,execution,approvals[worker]);
@@ -2433,13 +2433,13 @@ async function submitPolicy(body,req,dryRun,statedMinutes) {
     return store.pullQueue.submit(payload,identity,options,routing,approvals,owner,{dryRun});
   });
   if(dryRun) {
-    const submission_warnings=Object.entries(disclosures).flatMap(([worker,disclosure])=>
-      destinationSubmissionWarnings(disclosure).map(warning=>worker+': '+warning));
+    const submission_warnings=[...new Set(briefWarnings),...Object.entries(disclosures).flatMap(([worker,disclosure])=>
+      destinationSubmissionWarnings(disclosure).map(warning=>worker+': '+warning))];
     return policyReceipt({...result,destination_disclosures:disclosures,excluded_workers:excludedWorkers,
       ...(submission_warnings.length?{submission_warnings}: {})});
   }
   log({kind:'policy_work_submitted',request_id:identity.request_id,work_order_id:result.work_order_id});
-  return policyReceipt({...result,excluded_workers:excludedWorkers});
+  return policyReceipt({...result,excluded_workers:excludedWorkers,...(briefWarnings.length?{submission_warnings:[...new Set(briefWarnings)]}:{})});
 }
 
 let admittedInFlight=0;
