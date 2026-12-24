@@ -633,8 +633,10 @@ const codeMember = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\??\.([A-Za-z_$][
 // Letters and digits in one run: may be a value. Each run is read once, so a long one costs no more than its length.
 const mixed = run => /\d/.test(run) && /[A-Za-z]/.test(run);
 const mixedRun = text => (text.match(/[\w+/=-]{6,}/g) ?? []).some(mixed) ||
-  // The same in short groups, as in a1b2.c3d4.e5f6.
-  (text.match(/[\w.:~]{6,}/g) ?? []).some(run => run.split(/[.:~]/).filter(mixed).length > 2);
+  // The same in short groups, as in a1b2.c3d4.
+  (text.match(/[\w.:~]{6,}/g) ?? []).some(run => run.split(/[.:~]/).filter(mixed).length > 1);
+// A value inside brackets: a mixed run, or hyphenated words. Code puts spaces around a minus.
+const bracketedValue = text => mixedRun(text) || /[A-Za-z]-[A-Za-z]/.test(text);
 const expressionStart = /^(?:[({[!]|\/[(\[\\^])/;
 const plainName = /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)*[)\]}]*$/;
 // No name in code: a very long word without a capital, or a word that another word follows (a passphrase without quotes).
@@ -650,10 +652,10 @@ function namesCredential(value, separator, before, after) {
   if (/^["'`]/.test(value) || (!declared && /^["']?=$/.test(separator))) return false;
   if (codeWord.test(value)) return true;
   const callee = codeName.exec(value)?.[0];
-  if (callee && value[callee.length] === '(') return !mixedRun(value.slice(callee.length));
+  if (callee && value[callee.length] === '(') return !bracketedValue(value.slice(callee.length));
   const member = codeMember.exec(value);
   if (member && isCredentialField(member[1])) return true;
-  return declared && (value.startsWith('/') || !bareWords(value, after)) && ((expressionStart.test(value) && !(mixedRun(value) && !value.startsWith('/'))) || plainName.test(value));
+  return declared && (value.startsWith('/') || !bareWords(value, after)) && ((expressionStart.test(value) && (value.startsWith('/') || !bracketedValue(value))) || plainName.test(value));
 }
 export function maskCredentialFields(text) {
   return String(text)
@@ -907,8 +909,8 @@ function splitSiblings(raws, cleaned) {
   // "session" is no name for the sentence after it; a value is one word, starts with letters and digits mixed, or is up to
   // eight words without punctuation (a passphrase). An identifier such as a request_id neither names a value nor is one.
   const words = text => text.trim().split(/\s+/);
-  // A short label that says password, passphrase or secret names whatever comes next.
-  const plainLabel = label => words(label).length <= 4 && /(?:pass(?:word|phrase|wd)|secret)\W*$/i.test(label);
+  // A short label that says password, passphrase or secret names whatever comes next, and so does "the staging token".
+  const plainLabel = label => words(label).length <= 4 && /(?:pass(?:word|phrase|wd)|secret)\W*$|^\s*(?:the|your|our|my|an?)\s/i.test(label);
   const prose = (label, next) => !plainLabel(label) && words(label).length > 1 && words(next).length > 1 && !mixedRun(words(next)[0]) &&
     (/[.,:;?!\n]/.test(next.trim()) || words(next).length > 8);
   const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
