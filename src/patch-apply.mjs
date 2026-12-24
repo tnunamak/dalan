@@ -1464,6 +1464,33 @@ export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false
   return files;
 }
 
+// `dalan apply` onto files that no longer fit the patch, for the person at the keyboard: which files, that nothing changed, and
+// what to do. Any other refusal comes back unchanged. The words "git apply --check failed" stay: other programs look for them.
+export function applyConflict(error, { dir, patch, again }) {
+  const detail = /^not applied: (git apply --check failed: [\s\S]*)$/.exec(error.message)?.[1];
+  const root = detail && worktreeRoot(dir);
+  if (!root) return error;
+  let rows;
+  try {
+    const status = git(root, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--', ...listPatchFiles(root, Buffer.from(patch))], undefined, undefined, 'buffer');
+    if (status.status !== 0) return error;
+    rows = decodePatchPathOutput(status.stdout).split('\0').filter(Boolean);
+  } catch { return error; }
+  const quote = value => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+  const named = keep => rows.filter(row => row.startsWith('??') !== keep).map(row => quote(row.slice(3))).join(' ');
+  const edited = named(true), untracked = named(false), inRepo = `git -C ${quote(root)}`;
+  return Object.assign(error, {
+    message: `not applied: the patch does not fit the files in ${root} as they are now. ${rows.length ? `You have changes there that are not committed: ${[edited, untracked].filter(Boolean).join(' ')}` : 'They are not the files that the job started from'}. No file was changed. (${detail})`,
+    fix: rows.length ? [
+      ...(untracked ? [`give your own new files another name, because the patch writes files with these names: ${untracked}`] : []),
+      ...(edited ? [`put your changes aside: ${inRepo} stash push -- ${edited}`] : []),
+      `apply the patch: ${again}`,
+      // Without the "add", git refuses to bring back changes to a file that the patch changed too.
+      ...(edited ? [`bring your changes back: ${inRepo} add -A -- ${edited} && ${inRepo} stash pop`, 'where both changed the same lines, git marks them in the file and keeps your copy in the stash'] : []),
+    ] : ['send the job again, so that the worker starts from the files as they are now'],
+  });
+}
+
 // Read-only reverse-applicability check. A match does not establish who applied
 // the change, its origin or its value. Empty patches never count as a match.
 export function patchMatchesWorktree(dir, patch) {

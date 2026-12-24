@@ -31,11 +31,11 @@ const stored = id => {
   finally { db.close(); }
 };
 const job = (request_id, inputs) => ({ schema_version: 1, request_id, brief: 'Summarize README.md.', inputs, expected_output: 'One paragraph.', execution_scope: 'read-only' });
-const cliSubmit = (name, body) => {
+const cliSubmit = (name, body, extra = {}) => {
   const file = path.join(home, `${name}.json`);
   fs.writeFileSync(file, JSON.stringify(body));
   return spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'submit', '--worker', 'dot', '--execution', 'none', '--deliver', 'none', '--file', file, '--json'],
-    { cwd: home, encoding: 'utf8', env: { ...env, DALAN_HOME: home } });
+    { cwd: home, encoding: 'utf8', env: { ...env, DALAN_HOME: home, ...extra } });
 };
 
 let service, client;
@@ -84,6 +84,13 @@ try {
   assert.notEqual(unknown.status, 0);
   assert.match(unknown.stdout + unknown.stderr, /could not resolve no-such-branch of test\/fixture to a pushed commit/);
   assert.equal(stored('cli_unknown_branch'), null);
+  // Without a way to GitHub (a proxy address where nothing listens) the advice is about the connection, not the name.
+  const offline = cliSubmit('cli_offline', job('cli_offline', [{ kind: 'repo', repo: 'test/offline', ref: 'main' }]), { https_proxy: 'http://127.0.0.1:1', no_proxy: '', NO_PROXY: '' });
+  assert.notEqual(offline.status, 0);
+  const refusal = JSON.parse(offline.stderr.trim().split('\n').at(-1));
+  assert.match(refusal.error, /could not reach GitHub from this computer, so Dalan could not look up main of test\/offline; nothing was sent/);
+  assert.deepEqual(refusal.fix, ['check the internet connection of this computer, then run the same command again']);
+  assert.equal(stored('cli_offline'), null);
 
   // 3. The MCP offer tool packages inputs on its own path (it posts to the bridge, not through dalan submit): same result.
   client = new Client({ name: 'input-pin', version: '0' });

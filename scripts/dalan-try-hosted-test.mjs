@@ -437,6 +437,23 @@ test('a route Gozar cannot start names the next step Gozar gave, and never falls
   assert.equal(gozar.fake.state.effects.length, 0, 'nothing was exposed and no other route was tried');
 });
 
+test('a full disk is named as the cause, at the start and while the trial runs', () => {
+  const home = path.join(tmp, 'full'), logFile = path.join(home, 'server.log');
+  fs.mkdirSync(home);
+  const context = { cli: 'dalan', shellHome: `'${home}'`, logFile, shellLog: `'${logFile}'` };
+  const say = (message, tryKind, started) => tryInternals.formatTryError(Object.assign(new Error(message), { tryKind }), { ...context, started }, { home: '/other', port: 1 });
+  fs.writeFileSync(logFile, 'Error: ENOSPC: no space left on device, write\n    at a\n    at b\n    at c\n    at d\n    at e\n');
+  for (const [text, state] of [[say('the bridge did not start; last log lines:\n    at e', 'startup', false), 'could not start'],
+    [say('the bridge stopped unexpectedly', 'unexpected', true), 'stopped'], [say('database or disk is full', undefined, false), 'could not start']]) {
+    assert.ok(text.startsWith(`the disk that holds '${home}' is full, so the trial ${state}. Your files there are kept.\n`), text);
+    assert.match(text, /Free some space on that disk/);
+    assert.ok(text.includes(`dalan try --home '${home}'`) && text.includes(`Server log: ${logFile}`), text);
+    assert.doesNotMatch(text, /\/other|Fix the problem above/, 'a new home on the same disk is no way out');
+  }
+  fs.writeFileSync(logFile, 'some other failure\n');
+  assert.match(say('the bridge stopped unexpectedly', 'unexpected', true), /^the bridge stopped unexpectedly/);
+});
+
 test('a public trial without a terminal fails before any route or file exists', async () => {
   const home = path.join(tmp, 'noterm');
   const route = fakeRoute();

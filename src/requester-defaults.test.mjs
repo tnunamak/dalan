@@ -15,7 +15,7 @@ const SHA = 'b'.repeat(40);
 const resolve = async (repo, ref) => { assert.equal(repo, 'o/r'); return ref === 'missing' ? Promise.reject(Object.assign(new Error('nope'), { code: 'base_unresolved' })) : SHA; };
 // Use the actual resolver source with an inert replacement for its only process-launch import.
 // Even a regression in fallback arguments cannot start gh, Git, a shell or a network connection.
-function fallbackFixture(gitRows, ghReply = null) {
+function fallbackFixture(gitRows, ghReply = null, { ghStderr = '', gitStderr = '', killed = false } = {}) {
   const source = readFileSync(new URL('./requester-defaults.mjs', import.meta.url), 'utf8');
   const importLine = "import { execFile } from 'node:child_process';";
   const shaImport = "import { isCommitSha } from './assignment-input.mjs';";
@@ -31,7 +31,7 @@ function fallbackFixture(gitRows, ghReply = null) {
     calls.push([file, ...args]);
     assert.ok(file === 'gh' || file === 'git');
     const reply = file === 'gh' ? ghReply : typeof gitRows === 'function' ? gitRows(args, _options) : gitRows;
-    callback(reply === null ? new Error('fixture command unavailable') : null, reply);
+    callback(reply === null ? Object.assign(new Error('fixture command unavailable'), { killed }) : null, reply, file === 'gh' ? ghStderr : gitStderr);
   };
   const { resolve } = runInNewContext(
     source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(localImport, '').replace(/^export /gm, '') + '\n({ resolve: resolveGithubCommit });',
@@ -111,6 +111,26 @@ test('Git fallback refuses malformed, duplicate, incomplete and unrelated replie
   ]) {
     const f = fallbackFixture(response);
     await assert.rejects(f.resolve('o/r', ref), { code: 'base_unresolved' });
+  }
+});
+
+test('without internet the message blames the connection, not the name, and keeps the code', async () => {
+  const offline = { ghStderr: 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com', gitStderr: "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com" };
+  for (const [ref, named] of [[undefined, 'the default branch'], ['main', 'main'], ['#42', '#42'], ['deadbeef', 'deadbeef']]) {
+    await assert.rejects(fallbackFixture(null, null, offline).resolve('o/r', ref), error => {
+      assert.equal(error.message, `could not reach GitHub from this computer, so Dalan could not look up ${named} of o/r`);
+      assert.deepEqual([error.code, error.unreachable], ['base_unresolved', true]);
+      return true;
+    });
+  }
+  await assert.rejects(fallbackFixture(null, null, { killed: true }).resolve('o/r', 'main'), { unreachable: true }, 'a lookup that ran out of time');
+  // GitHub answered: the name is the problem, whatever the other command said.
+  for (const [rows, stderr] of [['', offline], [null, { ...offline, gitStderr: 'remote: Repository not found.' }]]) {
+    await assert.rejects(fallbackFixture(rows, null, stderr).resolve('o/r', 'main'), error => {
+      assert.match(error.message, /^could not resolve main of o\/r to a pushed commit/);
+      assert.equal(error.unreachable, undefined);
+      return true;
+    });
   }
 });
 

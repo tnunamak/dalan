@@ -12,6 +12,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
+import { isDiskFull } from './disk-full.mjs';
 import { cliCommand } from './cli-name.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
 import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
@@ -83,11 +84,24 @@ async function openSignIn({ dalan, worker, say, clock }) {
   }
 }
 
+// A bridge that ran out of space may not even have room to log it, so a disk with no space left counts too.
+function bridgeDiskFull(logFile) {
+  try { if (isDiskFull(fs.readFileSync(logFile, 'utf8'))) return true; } catch { /* no log to read */ }
+  try { const disk = fs.statfsSync(path.dirname(logFile)); return disk.bavail * disk.bsize < 64 * 1024; } catch { return false; }
+}
+
 function formatTryError(error, context, alternate = null) {
   const cause = safeDiagnostic(error?.message ?? String(error), 4000);
   const cli = context.cli ?? `node ${context.shellCli}`;
   const flags = context.tryFlags ?? ''; // a public trial restarts as a public trial
   if (error?.tryKind === 'shared_folder') return cause; // it already holds the commands to run
+  // Before the general advice: another try, or a new home on the same disk, fails the same way until there is space.
+  if (context.shellHome && (isDiskFull(cause) || (['startup', 'unexpected'].includes(error?.tryKind) && bridgeDiskFull(context.logFile)))) {
+    return [`the disk that holds ${context.shellHome} is full, so the trial ${context.started ? 'stopped' : 'could not start'}. Your files there are kept.`,
+      commandBlock('Free some space on that disk (20 MB is enough), then run:', `${cli} try${flags} --home ${context.shellHome}`),
+      commandBlock('Or use a folder on another disk:', `${cli} try${flags} --home FOLDER`),
+      ...(fs.existsSync(context.logFile ?? '') ? [`Server log: ${context.logFile}`] : [])].join('\n');
+  }
   const newHome = label => alternate && commandBlock(label, `${cli} try${flags} --home ${shellQuote(alternate.home)}${alternate.port ? ` --port ${alternate.port}` : ''}`);
   // Two tries, no link handed out: nothing old to remove, and no log to read before starting again.
   if (error?.tryKind === 'unconfirmed') return [cause, commandBlock('Start again with:', context.freshTrialCommand ?? `${cli} try${flags}`),

@@ -50,6 +50,21 @@ test('an unknown command names itself, suggests a close match, points to --help 
   assert.deepEqual(JSON.parse(dalan('bogus', '--json').stderr), { error: 'unknown command "bogus"', kind: 'local' });
 });
 
+test('stop and uninstall name the commands that do it', () => {
+  for (const [word, named] of [['stop', ['Ctrl-C', 'dalan cancel REQUEST_ID', 'dalan pause --reason TEXT', 'dalan service uninstall']],
+    ['uninstall', ['dalan service uninstall', 'npm uninstall -g @tnunamak/dalan']]]) {
+    const run = dalan(word), json = dalan(word, '--json');
+    assert.deepEqual([run.status, json.status, run.stdout], [1, 1, '']);
+    assert.ok(run.stderr.startsWith(`dalan: unknown command "${word}". Dalan has no "${word}".`), run.stderr);
+    const parsed = JSON.parse(json.stderr);
+    assert.deepEqual(Object.keys(parsed), ['error', 'kind']);
+    for (const text of [run.stderr, parsed.error]) for (const command of named) assert.ok(text.includes(command), `${word}: ${command}`);
+    for (const [, name, action] of run.stderr.matchAll(/\bdalan (service|cancel|pause) ?(uninstall)?/g)) {
+      assert.match(dalan(name, '--help').stdout, new RegExp(action ?? name), 'the named command exists');
+    }
+  }
+});
+
 test('an unknown command is reported even when a default trial home exists', () => {
   fs.mkdirSync(path.join(home, '.local/share/dalan-trial'), { recursive: true });
   fs.writeFileSync(path.join(home, '.local/share/dalan-trial/.dalan-trial'), '');
