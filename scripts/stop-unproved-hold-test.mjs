@@ -4,7 +4,7 @@
 // on expiry, recorded as epoch_fenced_no_outside_effect. A native protocol job, or one whose worker holds a write tool that acts outside
 // the claim, is held (stop_unproved): its lane stays charged and no other run gets the job until the held run releases or
 // comes back, stop proof is recorded, or the retirement policy retires it. The worker record must declare
-// unmediated_effects: an undeclared worker's jobs are held, and a release for a worker that declares true records the
+// unmediated_effects: a workers.json entry without it counts as true, and a release for a worker that declares true records the
 // residual worker_unmediated_effects_possible.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
 import { readFileSync } from 'node:fs';
-import { LEGACY_PROFILE, writeGenericProfile } from '../src/workers.mjs';
+import { LEGACY_PROFILE, writeGenericProfile, parseWorkers } from '../src/workers.mjs';
 import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
 
 import { scratchDir } from '../src/test-support/scratch.mjs';
@@ -29,12 +29,15 @@ function grantTool(s,name,kind,expiresAt=null,job=null) {
   s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,?,?)').run(name,job?'@dot':'dot',s.stamp(),expiresAt,
     job?JSON.stringify({request_id:job,expires_at:new Date(Date.parse(s.stamp())+30*86400000).toISOString()}):null);
 }
-// declared: the fixture worker record's unmediated_effects (true, false, or 'undeclared'). The default is the
-// legacy profile's built-in hosted worker, which declares true.
+// What the parser makes of one workers.json entry for the fixture worker.
+const parsed=entry=>({...LEGACY_PROFILE,workers:new Map([['dot',parseWorkers({workers:{dot:entry}},{builtin:true}).workers.get('dot')]])});
+// A record that says nothing: what earlier releases read from an entry with no unmediated_effects.
+const silent=()=>{const {unmediatedEffects:_,...dot}=LEGACY_PROFILE.workers.get('dot');return {...LEGACY_PROFILE,workers:new Map([['dot',dot]])};};
+// declared: the fixture worker record's unmediated_effects (true or false), 'missing' for a workers.json entry without it, or
+// 'before' for a record that says nothing. The default is the legacy profile's built-in hosted worker, which declares true.
 function fixture({outside=false,declared='legacy',resumeIdleMs}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
-  const {unmediatedEffects:_,...dot}=LEGACY_PROFILE.workers.get('dot');
-  const workers=declared==='legacy'?undefined:{...LEGACY_PROFILE,workers:new Map([['dot',declared==='undeclared'?dot:{...dot,unmediatedEffects:declared}]])};
+  const workers=declared==='legacy'?undefined:declared==='before'?silent():parsed(declared==='missing'?{}:{unmediated_effects:declared});
   const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:{...base,workerClaimSilenceMs:{dot:HOUR}},...(workers?{workers}:{}),...(resumeIdleMs?{resumeIdleMs}:{})});
   if(outside) grantTool(s,'fixture_publish','command');
   // A bridge start counts as activity; start the fixture clock after it.
@@ -122,7 +125,7 @@ test('the held run repeating its own claim continues under the same epoch', ()=>
 
 // No lease sweep runs in these tests: the held run's own return applies the sweep's hold, then revives (v3:193).
 test('a held run that returns before the lease sweep continues under the same epoch', ()=>{
-  for(const [kind,options] of [['outside',{outside:true}],['undeclared',{declared:'undeclared'}]]) {
+  for(const [kind,options] of [['outside',{outside:true}],['before',{declared:'before'}]]) {
     const {s,clock}=fixture(options);
     const id=`early-${kind}`;
     submit(s,id); const c=expire(s,clock,id);
@@ -135,7 +138,7 @@ test('a held run that returns before the lease sweep continues under the same ep
 });
 
 test('a held run that continues with its claim ID before the lease sweep is revived and finishes', ()=>{
-  const {s,clock}=fixture({declared:'undeclared'});
+  const {s,clock}=fixture({outside:true});
   submit(s,'early-id'); const c=expire(s,clock,'early-id');
   s.progress('early-id',c.claim_id,'still here');
   assert.equal(hold(s,'early-id').resolution,'holder_returned');
@@ -144,7 +147,7 @@ test('a held run that continues with its claim ID before the lease sweep is revi
 });
 
 test('a new run with the same credential before the lease sweep is still refused', ()=>{
-  const {s,clock}=fixture({declared:'undeclared',resumeIdleMs:MIN});
+  const {s,clock}=fixture({outside:true,resumeIdleMs:MIN});
   submit(s,'early-new'); const c=expire(s,clock,'early-new');
   assert.match(refusal(()=>claim(s,'early-new','acq-second')),/stop_unproved/);
   assert.equal(status(s,'early-new'),'claimed'); assert.equal(lane(s),1,'the lane stays with the held run');
@@ -266,35 +269,45 @@ test('a refused call from a fenced epoch is stored', ()=>{
   assert.equal(s.recordFencedCallRefusal({request_id:'late',claim_id:old.claim_id,worker:'muse',tool:'progress',error}),false,'another worker cannot write a row for this claim');
 });
 
-test('an undeclared worker keeps its quiet job held until its record declares unmediated_effects', ()=>{
-  const {s,clock}=fixture({declared:'undeclared'});
-  submit(s,'undeclared'); expire(s,clock,'undeclared');
-  const swept=s.sweepStaleLeases();
-  assert.deepEqual([...swept],[]); assert.deepEqual(swept.held,['undeclared']);
-  assert.equal(hold(s,'undeclared').fence_refused,'worker_unmediated_effects_undeclared');
-  assert.equal(lane(s),1,'the held run keeps its lane');
-  const shown=s.status().lease_recovery.by_worker.dot;
-  assert.equal(shown.unmediated_effects,'undeclared'); assert.equal(shown.held_stop_unproved,1);
-  // The owner declares the field and restarts: the next sweep frees the job on the fence.
-  s.workers={...s.workers,workers:new Map([['dot',{...s.workers.workers.get('dot'),unmediatedEffects:false}]])};
-  assert.deepEqual([...s.sweepStaleLeases()],['undeclared']);
-  const row=hold(s,'undeclared');
-  assert.equal(row.resolution,'epoch_fenced_no_outside_effect'); assert.equal(row.fence_refused,null); assert.equal(row.residual,null);
+test('a workers.json entry without unmediated_effects reads as true and an owner value stays', ()=>{
+  for(const [entry,value] of [[{},true],[{unmediated_effects:true},true],[{unmediated_effects:false},false]])
+    assert.equal(parsed(entry).workers.get('dot').unmediatedEffects,value,JSON.stringify(entry));
+});
+
+test('a quiet job of a worker without the entry is freed with the residual', ()=>{
+  const {s,clock}=fixture({declared:'missing'});
+  submit(s,'quiet'); expire(s,clock,'quiet');
+  assert.deepEqual([...s.sweepStaleLeases()],['quiet']);
+  assert.equal(hold(s,'quiet').residual,'worker_unmediated_effects_possible');
+});
+
+// The update reads the same workers.json. A job held by an earlier release must not stay held.
+test('a quiet job already held for a missing entry is freed by the next sweep', ()=>{
+  for(const [entry,residual] of [[{},'worker_unmediated_effects_possible'],[{unmediated_effects:false},null]]) {
+    const {s,clock}=fixture({declared:'before'});
+    submit(s,'old'); expire(s,clock,'old');
+    assert.deepEqual(s.sweepStaleLeases().held,['old']);
+    assert.equal(hold(s,'old').fence_refused,'worker_unmediated_effects_undeclared');
+    s.workers=parsed(entry);
+    assert.deepEqual([...s.sweepStaleLeases()],['old']);
+    const row=hold(s,'old');
+    assert.deepEqual([row.resolution,row.fence_refused,row.residual],['epoch_fenced_no_outside_effect',null,residual]);
+  }
 });
 
 // v3:193 and Amendment 1 item 3: the hold keeps the lane from being freed or granted again; it does not stop the held run.
 // The returning poll is reached only after the lease expired and always opens a new epoch, so it needs stop proof.
-test('an undeclared worker resumes its own held job under the same epoch, and a new run with the same credential is refused', ()=>{
-  const {s,clock}=fixture({declared:'undeclared',resumeIdleMs:MIN});
-  submit(s,'undeclared-back'); const c=expire(s,clock,'undeclared-back');
-  assert.deepEqual(s.sweepStaleLeases().held,['undeclared-back']);
-  assert.match(refusal(()=>claim(s,'undeclared-back','acq-second')),/stop_unproved/,'a returning poll would open a new epoch');
+test('a worker resumes its own held job under the same epoch, and a new run with the same credential is refused', ()=>{
+  const {s,clock}=fixture({outside:true,resumeIdleMs:MIN});
+  submit(s,'held-back'); const c=expire(s,clock,'held-back');
+  assert.deepEqual(s.sweepStaleLeases().held,['held-back']);
+  assert.match(refusal(()=>claim(s,'held-back','acq-second')),/stop_unproved/,'a returning poll would open a new epoch');
   assert.equal(lane(s),1,'the refused poll leaves the lane with the held run');
-  const back=claim(s,'undeclared-back','acq-first');
+  const back=claim(s,'held-back','acq-first');
   assert.equal(back.claim_id,c.claim_id); assert.equal(back.epoch,c.epoch); assert.equal(back.duplicate,true);
-  assert.equal(hold(s,'undeclared-back').resolution,'holder_returned');
-  s.progress('undeclared-back',c.claim_id,'still here');
-  assert.ok(s.finish('undeclared-back',c.claim_id,'completed','done','result').receipt_id);
+  assert.equal(hold(s,'held-back').resolution,'holder_returned');
+  s.progress('held-back',c.claim_id,'still here');
+  assert.ok(s.finish('held-back',c.claim_id,'completed','done','result').receipt_id);
 });
 
 test('a worker that declares unmediated effects is freed by the fence with the residual recorded and shown', ()=>{
@@ -326,14 +339,12 @@ test('a write grant still holds the job of a worker that declares unmediated eff
   assert.equal(hold(s,'writer').fence_refused,'outside_effect_tools: fixture_publish');
 });
 
-test('doctor shows the declaration in plain words and blocks on an undeclared worker', ()=>{
+test('doctor shows the declaration in plain words', ()=>{
   const facts={homeSelected:true,running:true,snapshot:{port_bound:true},diskFree:null,resourceOrigin:null,hostReady:true,
-    workers:[{name:'dot',last_activity_age_ms:0,unmediated_effects:true},{name:'strata',last_activity_age_ms:0,unmediated_effects:null},{name:'quiet',last_activity_age_ms:0,unmediated_effects:false}]};
+    workers:[{name:'dot',last_activity_age_ms:0,unmediated_effects:true},{name:'quiet',last_activity_age_ms:0,unmediated_effects:false}]};
   const result=buildDoctorLayers(facts);
   const w2=result.layers.find(layer=>layer.name==='w2_readiness');
-  assert.equal(w2.status,'blocked');
-  assert.deepEqual(w2.findings.map(f=>f.id),['worker_unmediated_effects','worker_unmediated_effects_undeclared']);
-  assert.match(w2.findings[1].remedy,/"unmediated_effects": true .* or false to worker "strata"/);
+  assert.deepEqual(w2.findings.map(f=>f.id),['worker_unmediated_effects']);
   const text=formatDoctorLayers(result).join('\n');
   assert.match(text,/worker "dot": this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub/);
   assert.doesNotMatch(text,/stop proof|stop_proved/);
@@ -402,11 +413,11 @@ test('cancelling a running no-effect job frees its lane on the fence, with the b
   assert.ok(refusal(()=>s.progress('cancel-plain',c.claim_id,'late note')),'the fenced run is refused');
 });
 
-test('cancelling a running job of an undeclared worker holds its run', ()=>{
-  const {s}=fixture({declared:'undeclared'});
-  submit(s,'cancel-undeclared'); claim(s,'cancel-undeclared','acq-first');
-  s.cancel('cancel-undeclared','owner stop');
-  assert.equal(hold(s,'cancel-undeclared').fence_refused,'worker_unmediated_effects_undeclared'); assert.equal(lane(s),1);
+test('cancelling a running job of a worker without the entry frees its lane at once', ()=>{
+  const {s}=fixture({declared:'missing'});
+  submit(s,'cancel-missing'); claim(s,'cancel-missing','acq-first');
+  s.cancel('cancel-missing','owner stop');
+  assert.equal(hold(s,'cancel-missing').residual,'worker_unmediated_effects_possible'); assert.equal(lane(s),2);
 });
 
 test('a held return earns one silence interval, and bare repeats do not extend it', ()=>{
@@ -445,19 +456,24 @@ test('a worker entry written at install gives its only place back at the cancel 
   assert.ok(f.take('next').claim_id);
 });
 
-test('a worker that declares nothing gets the place of a cancelled job back when that run is out of time', ()=>{
-  const f=cancelledRun('undeclared');
-  assert.match(f.cancelled.stop_report,/The lane remains charged until that claim's lease is over\./);
-  f.clock.now+=MIN; f.s.sweepStaleLeases();
-  assert.throws(()=>f.take('next'),error=>error.code==='capacity_full','the cancelled run may still be working');
-  f.clock.now+=HOUR; f.s.sweepStaleLeases();
-  assert.ok(f.take('next').claim_id);
-  const row=hold(f.s,'dropped');
-  assert.deepEqual([row.resolution,row.residual],['epoch_fenced_no_outside_effect','worker_unmediated_effects_possible'],'the record says the run may have acted outside Dalan');
+// The hold was made before a missing entry counted as true. The cancelled run's place must come back after the update.
+test('a cancelled job already held for a missing entry gets its place back when that run is out of time', ()=>{
+  for(const [entry,residual] of [[{},'worker_unmediated_effects_possible'],[{unmediated_effects:false},null],[null,'worker_unmediated_effects_possible']]) {
+    const f=cancelledRun('before');
+    assert.equal(hold(f.s,'dropped').fence_refused,'worker_unmediated_effects_undeclared');
+    assert.match(f.cancelled.stop_report,/The lane remains charged until that claim's lease is over\./);
+    if(entry) f.s.workers=parsed(entry); // null: the worker still says nothing, as one removed from workers.json does
+    f.clock.now+=MIN; f.s.sweepStaleLeases();
+    assert.throws(()=>f.take('next'),error=>error.code==='capacity_full','the cancelled run may still be working');
+    f.clock.now+=HOUR; f.s.sweepStaleLeases();
+    assert.ok(f.take('next').claim_id,JSON.stringify(entry));
+    const row=hold(f.s,'dropped');
+    assert.deepEqual([row.resolution,row.residual],['epoch_fenced_no_outside_effect',residual],JSON.stringify(entry));
+  }
 });
 
 test('a cancelled job keeps its place when its run could still act through Dalan', ()=>{
-  const {s,clock}=fixture({declared:'undeclared',outside:true});
+  const {s,clock}=fixture({declared:'before',outside:true});
   submit(s,'dropped'); claim(s,'dropped'); s.cancel('dropped','not needed');
   clock.now+=3*HOUR; s.sweepStaleLeases();
   assert.equal(hold(s,'dropped').resolved_at,null); assert.equal(lane(s),1);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.115
+
+A job no longer waits for ever for a worker that is gone only because `workers.json` does not say what that worker can do.
+
+- **The 0.9.113 update did not write the entry it announced.** A worker on an older install could still be without `"unmediated_effects"`, and its jobs stayed with it.
+- **Now nothing needs to be written.** A worker without the entry counts as able to act outside Dalan, for example to push to GitHub. A job it goes quiet on or that you cancel is handled as if you had set `true`, and the job's record says that the old run may have acted. Jobs already held for this reason are freed after the update.
+- **What you may want to do:** set `"unmediated_effects": false` for a worker that cannot act outside Dalan. Dalan keeps a `true` or `false` that you set.
+
 ## 0.9.114
 
 You can send several jobs at once, and a public trial tries again by itself when its link is not confirmed in time.

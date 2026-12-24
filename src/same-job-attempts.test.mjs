@@ -174,11 +174,10 @@ test('a worker that can act outside Dalan: its silent job moves and the job read
   assert.equal(f.job('job_outside').target_worker,'heron');
   f.claim('heron','job_outside');
   assert.match(formatGetSummary(f.job('job_outside'),{id:'job_outside',cli:'dalan'}),/lark may still have acted outside Dalan \(for example pushed a branch\)\./);
-  // An undeclared worker keeps its claim: nothing moves until it comes back or a person decides.
-  const held=bridge(t); held.store.workerUnmediatedEffects=()=>undefined;
-  held.submit('job_undeclared'); held.claim('lark','job_undeclared');
-  assert.deepEqual(held.quiet(),[]);
-  assert.deepEqual([held.job('job_undeclared').target_worker,held.job('job_undeclared').status],['lark','claimed']);
+  // A workers.json entry that says nothing counts as true: that job moves too.
+  const silent=bridge(t,{worker:{lark:{unmediated_effects:undefined}}});
+  silent.submit('job_missing'); silent.claim('lark','job_missing'); silent.quiet();
+  assert.equal(silent.job('job_missing').target_worker,'heron');
 });
 
 test('T4: a job never moves to a worker that is not allowed for its repository now, whatever was allowed at submit',t=>{
@@ -231,10 +230,8 @@ test('a job lent an outside tool stays with its worker also after its runs are p
 
 test('a quiet job that stays with its worker says so to the sender once, when it is held, with why and what frees it',t=>{
   const note=(id,why)=>`[bridge] BLOCKED: lark went quiet on this job, and Dalan cannot tell that its run stopped: ${why}. The job stays with lark. You can run it yourself instead: dalan cancel ${id}, then do the task.`;
-  const undeclared='workers.json does not say whether lark can act outside Dalan. To let Dalan pass such a job on, add "unmediated_effects": true inside "workers" -> "lark" and restart Dalan (false only if it has no access of its own)';
   const ways={
     job_held_removed:[f=>f.configure(({lark,...rest})=>rest),'lark is no longer in workers.json'],
-    job_held_undeclared:[f=>f.configure(c=>{delete c.lark.unmediated_effects;return c;}),undeclared],
     job_held_lent:[f=>{f.store.outsideEffectTools=()=>['deploy'];},'lark was lent a tool that acts outside Dalan, so its run may still use it'],
   };
   for(const [id,[change,why]] of Object.entries(ways)) {
@@ -305,13 +302,6 @@ test('a job that named no worker and was never taken passes to an allowed worker
   assert.equal(f.told('job_named_untaken').length,1);
 });
 
-test('when another worker is allowed but cannot be given the job, the sender hears what is in the way, not that there is none',t=>{
-  const cannot={end_kind:'tool_unavailable',detail:'workspace_unavailable'};
-  const f=bridge(t,{worker:{lark:{unmediated_effects:undefined},heron:{unmediated_effects:undefined}}});
-  f.submit('job_undeclared'); f.release('lark',f.claim('lark','job_undeclared'),'my helper did not start',cannot);
-  assert.match(f.told('job_undeclared')[0],/and Dalan cannot pass it on: workers\.json does not say whether lark can act outside Dalan\. .*add "unmediated_effects": true inside "workers" -> "lark"/);
-  assert.doesNotMatch(f.told('job_undeclared')[0],/no other worker/);
-});
 test('a worker whose job has passed on is not told to claim it again',t=>{
   const f=bridge(t);
   f.submit('job_gone'); const old=f.claim('lark','job_gone'); f.quiet();
@@ -1118,11 +1108,13 @@ test('a worker profile written at install frees the only slot at the cancel itse
   assert.ok(f.claim('lark','job_next'));
 });
 
+// A hold made by a release that read a workers.json entry without unmediated_effects as saying nothing.
+const heldAsBefore=g=>{g.store.workerUnmediatedEffects=()=>undefined;};
 test('a release after a cancel says what became of the place, and a full worker names the setting and the cancelled job',t=>{
   const refused=fn=>{try{fn();}catch(error){return error.message;}assert.fail('not refused');};
   const freed=cancelledRun(t,{unmediated_effects:true});
   for(let i=0;i<2;i++) assert.equal(refused(()=>freed.release('lark',freed.held,'done with it')),'This job was cancelled. Nothing more to do; its place is free.');
-  const f=cancelledRun(t,{unmediated_effects:undefined});
+  const f=cancelledRun(t,{},heldAsBefore);
   const events=()=>f.events('job_dropped','released').length, before=events();
   const said=refused(()=>f.release('lark',f.held,'done with it'));
   const until=/^This job was cancelled\. Nothing more to do; its place is taken until (\S+Z)\.$/.exec(said)?.[1];
@@ -1141,8 +1133,9 @@ test('a release after a cancel says what became of the place, and a full worker 
   assert.match(JSON.parse(refused(()=>checking.claim('lark','job_next'))).message,/Job job_dropped was cancelled, .* until its host check is stopped\.$/);
 });
 
-test('a worker that declared nothing gets the slot of a cancelled job back when that lease is over, with no setting',t=>{
-  const f=cancelledRun(t,{unmediated_effects:undefined});
+test('a cancelled job held before a missing entry counted as true gets its slot back when that lease is over',t=>{
+  const f=cancelledRun(t,{unmediated_effects:undefined},heldAsBefore);
+  delete f.store.workerUnmediatedEffects; // the update: the same workers.json now reads as true
   f.quiet(60_000);
   assert.throws(()=>f.claim('lark','job_next'),full,'the cancelled run may still be working while its lease lasts');
   assert.match(f.cancelled.stop_report,/The lane remains charged until that claim's lease is over\./);
@@ -1153,7 +1146,7 @@ test('a worker that declared nothing gets the slot of a cancelled job back when 
   assert.deepEqual(f.store.db.prepare("SELECT state FROM w1_debt_reviews WHERE request_id='job_dropped'").all().map(r=>r.state),['retained'],'the owner is not left with a review to decide');
   const hold=f.store.db.prepare("SELECT resolution,resolved_by,residual FROM stop_unproved_holds WHERE request_id='job_dropped'").get();
   assert.deepEqual({...hold},{resolution:'epoch_fenced_no_outside_effect',resolved_by:'bridge: the cancelled job\'s lease is over',residual:'worker_unmediated_effects_possible'},
-    'nothing was declared, so the record says the run may have acted outside Dalan');
+    'the record says the run may have acted outside Dalan');
 });
 
 test('a cancelled job keeps its slot after the lease when the run could still act through Dalan',t=>{
@@ -1866,14 +1859,12 @@ test('a job sent to a computer approved from an app stays with it, also after th
   }
 });
 
-test('a first worker that is gone, or that says nothing of what it can reach, never passes a job to one that may do more',t=>{
-  for(const [id,lark] of [['job_gone_first',null],['job_silent_first',{unmediated_effects:undefined}]]) {
-    const f=bridge(t,{worker:{heron:{unmediated_effects:true},...(lark?{lark}:{})}});
-    f.submit(id);
-    if(!lark) f.configure(c=>{delete c.lark; return c;});
-    f.tick(silence+60_000); f.store.recordWorkerCall(subject,'list_pending','heron'); f.store.sweepStaleLeases();
-    assert.equal(f.job(id).target_worker,'lark',id);
-  }
+test('a first worker that is gone never passes a job to one that may do more',t=>{
+  const f=bridge(t,{worker:{heron:{unmediated_effects:true}}}), id='job_gone_first';
+  f.submit(id);
+  f.configure(c=>{delete c.lark; return c;});
+  f.tick(silence+60_000); f.store.recordWorkerCall(subject,'list_pending','heron'); f.store.sweepStaleLeases();
+  assert.equal(f.job(id).target_worker,'lark',id);
 });
 
 test('a refused job that is kept by a check or by a run not proved stopped says nothing about how to pass it on',t=>{
@@ -1887,11 +1878,6 @@ test('a refused job that is kept by a check or by a run not proved stopped says 
     assert.ok(told.includes(ASK),told);
     assert.doesNotMatch(told,/verify-stops|another worker when|pass such a job|unmediated_effects/,id);
   }
-  const g=bridge(t,{worker:{lark:{unmediated_effects:undefined}}});
-  g.submit('job_no_held'); hear(g,g.claim('lark','job_no_held'),'I would rather not'); g.quiet();
-  const told=g.told('job_no_held').join('\n');
-  assert.ok(told.includes(ASK),told);
-  assert.doesNotMatch(told,/pass such a job|unmediated_effects/);
 });
 
 test('a late ending from a runner that is no refusal is kept for the sender and stops nothing',t=>{
@@ -1985,14 +1971,16 @@ const QUOTED={code:'unsafe',tool:'I will not',release:'note',unclear:'I would ra
 
 // repository: the job is on a repository its workers can read through Dalan, to 'read' it (no run of the walk ever does)
 // or to 'change' it. talk: the sender adds a note, a run asks a question, the sender answers, and a run hands the job back.
-function world(t,{names=['lark','heron'],named=false,undeclared=false,later=false,minutes,longest,thread=false,file,reopen=false,
+function world(t,{names=['lark','heron'],named=false,held=false,later=false,minutes,longest,thread=false,file,reopen=false,
   repository,talk=false,breaks=false,worker={},says=Object.keys(SAYS)}={}) {
   const each=values=>Object.fromEntries(names.map(n=>[n,values]));
   const f=bridge(t,{names,...(file?{file}:{}),...(repository?{repositoryReady:()=>true}:{}),
-    worker:undeclared?each({unmediated_effects:undefined}):repository?each({workspaceAllowed:true,auto_implementation:true}):worker,
+    worker:repository?each({workspaceAllowed:true,auto_implementation:true}):worker,
     limits:{...(longest?{workerLongestStatedMinutes:longest}:{}),...(later?{carryJobs:false}:{})},
     ...(thread?THREAD:{})});
   if(repository) f.store.workspaceReads=()=>true;
+  // Nothing says what these workers can reach, as with a worker removed from workers.json, so their runs are held.
+  if(held) f.store.workerUnmediatedEffects=()=>undefined;
   const mark=rewindable(f.store), id='job_walk_0001';
   const job=!repository?{}:{inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],
     ...(repository==='change'?{execution_scope:'implementation',expected_output:'patch'}:{})};
@@ -2281,7 +2269,7 @@ const WORLDS={
   'three workers':{names:['lark','heron','kite'],says:FEWER},
   'a third worker that may do more':{names:['lark','heron','kite'],worker:{kite:{unmediated_effects:true}},breaks:true,says:['limit','cannot','unclear']},
   'a named worker':{named:true,says:FEWER},
-  'runs that are held':{undeclared:true,says:FEWER},
+  'runs that are held':{held:true,says:FEWER},
   'moving switched on later':{later:true,says:FEWER},
   'a stated length one worker cannot take':{minutes:20,longest:{heron:10},says:FEWER},
   'a sender with a thread':{thread:true,says:FEWER},

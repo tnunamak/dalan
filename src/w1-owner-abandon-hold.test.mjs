@@ -152,14 +152,15 @@ test('with retirement on but the run still holding an outside-effect tool, the r
   s.db.close();
 });
 
-test('a worker that has not declared unmediated_effects is held, and the reply names the declaration route', () => {
-  const { s, submit, claim, status } = fixture('undeclared', {}, { unmediatedEffects: undefined });
+// A record that says nothing is what a worker removed from workers.json has.
+test('a run of a worker no longer in workers.json is held, and the reply offers no setting', () => {
+  const { s, submit, claim, status } = fixture('removed', {}, { unmediatedEffects: undefined });
   submit('a');
   claim('a');
   const first = s.abandon('a', { actor: 'operator', reason: 'stuck' });
   assert.equal(first.lane, 'held');
   assert.equal(status('a'), 'claimed');
-  assert.match(first.note, /declaring unmediated_effects: false/);
+  assert.doesNotMatch(first.note, /unmediated_effects/);
   s.db.close();
 });
 
