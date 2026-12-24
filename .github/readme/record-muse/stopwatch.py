@@ -94,15 +94,20 @@ def run(folder, command):
             seen.add(pattern)
         return match
 
+    # Asked beside the watching: a slow answer must not make the moments after it late.
+    checking = None
+
     def running_version():
-        status = subprocess.run(['npx', '-y', '@tnunamak/dalan', 'status', '--json'], capture_output=True, text=True,
-                                timeout=60, env={**env, 'DALAN_HOME': str(home)}).stdout
         try:
-            return str(json.loads(status).get('version', ''))
+            return str(json.loads(checking.communicate()[0]).get('version', ''))
         except json.JSONDecodeError:
             return ''
 
     while True:
+        if checking and checking.poll() is not None:
+            version, checking = running_version(), None
+            if number(version) < number(NEED):
+                ask.say(folder, f'STOP: this recording needs Dalan {NEED} or later, and the running trial is {version or "unknown"}. Run stopwatch.py stop.')
         if select.select([terminal], [], [], .3)[0]:
             try:
                 data = os.read(terminal, 65536)
@@ -126,9 +131,9 @@ def run(folder, command):
         if once(r'^https://\S+/[0-9a-f]{64}/mcp$'):
             moment(MOMENTS[0])
             ask.say(folder, f'link printed. It is in {home}/resource-url (a secret). In Muse add a custom connector named Dalan Trial with it, OAuth.')
-            version = None if dry_run else running_version()
-            if version is not None and number(version) < number(NEED):
-                ask.say(folder, f'STOP: this recording needs Dalan {NEED} or later, and the running trial is {version or "unknown"}. Run stopwatch.py stop.')
+            if not dry_run:
+                checking = subprocess.Popen(['timeout', '60', 'npx', '-y', '@tnunamak/dalan', 'status', '--json'], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={**env, 'DALAN_HOME': str(home)})
         if first(r'Approve this connection\? \[y/N\]'):
             codes = re.findall(r'^code\s+(\S+)$', text, re.M)
             question(f'PERSON DECIDES. The trial shows the code {codes[-1] if codes else "(see trial.log)"}. Ask the person whether their page '
