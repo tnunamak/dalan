@@ -1103,7 +1103,7 @@ function maskArmorContinuations(raws, cleaned, cut = false) {
 }
 // A list of arguments: ["tool", "--password", "VALUE"].
 function maskFlagArguments(raws, cleaned) {
-  for (let i = 1; i < raws.length; i++) if (/^--?[A-Za-z][\w.-]*$/.test(raws[i - 1]) && typeof raws[i] === 'string' &&
+  for (let i = 1; i < raws.length; i++) if (typeof raws[i - 1] === 'string' && typeof raws[i] === 'string' && /^--?[A-Za-z][\w.-]*$/.test(raws[i - 1]) &&
     maskValueShape(JSON.stringify([raws[i - 1], raws[i]]), valueShapes[0]).includes('[redacted secret]')) cleaned[i][1] = '[redacted secret]';
 }
 function splitSiblings(raws, cleaned) {
