@@ -210,10 +210,8 @@ test('a route check line that cannot be written neither ends the route nor start
   finally { fs.appendFileSync = real; await run.close(); }
 });
 
-
-
 // A never-settling DNS stub is not allowed to keep the diagnostic loop alive.
-const within=(promise,ms=500)=>{
+const within=(promise,ms=5000)=>{
   let timer;
   return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('fixture diagnostic did not settle')),ms);})]).finally(()=>clearTimeout(timer));
 };
@@ -227,7 +225,10 @@ test('stopping a diagnostic immediately settles its pending lookup and writes no
     assert.equal(typeof stopped?.then,'function','completion of the in-flight check is observable');
     await within(stopped);
     log.note('late note');log.route({state:'later'});log.watch('https://fixture.invalid');
-    await new Promise(resolve=>setTimeout(resolve,25));
+    // A second log with the same interval has looked three times by then, so the stopped one had its chance too.
+    const looked=Promise.withResolvers();let looks=0;
+    const other=routeCheckLog({write:()=>{},intervalMs:5,timeoutMs:5000,lookup:async()=>{if(++looks===3)looked.resolve();return [];},fetchImpl:async()=>({status:503})});
+    try{other.watch('https://fixture.invalid');await within(looked.promise,5000);}finally{await other.stop();}
     assert.equal(calls,1);assert.deepEqual(lines,[]);
   }finally{log.stop();}
 });

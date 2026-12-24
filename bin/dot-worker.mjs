@@ -1310,9 +1310,11 @@ async function main() {
           try { had=(await request('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})).target_worker; } catch {}
           if(policy.workers.has(had)&&(repoAsked===undefined||policy.allowsRepo(had,repoAsked))) throw earlierWorkerRefusal(policy,had,earlier);
         }
+        // In a trial the user may name the connected agent. Only the bridge knows which one that is, so it decides.
+        const agentName=freshExplicit&&!policy.legacy&&ownWorkers(policy).length===1&&fs.existsSync(path.join(home,'.dalan-trial'))&&!policy.workers.has(worker);
         const targets=routing?.allowed_workers??(unnamed
           ?(repoAsked===undefined?ownWorkers(policy):ownWorkers(policy).filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
-          :[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
+          :[(agentName?ownWorkers(policy)[0]:freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
         if(unnamed&&!targets.length) throw new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`);
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
