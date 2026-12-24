@@ -256,9 +256,14 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
     const { apply_command: apply } = result.structuredContent;
     assert.ok(apply?.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), JSON.stringify(result.structuredContent));
   }
+  for (const { result } of replies) assert.match(result.structuredContent.decide_next ?? '', new RegExp(`call dalan_accept with request_id ${id}, verdict accept or reject`), 'the reply that carries the result names the step after it');
   // The same bridge is this person's own, and they have Dalan through npx only: a bare `dalan` would not be found.
   const systemPath = '/usr/bin:/bin';
   for (const { result } of ask({ HOME: w.home, PATH: systemPath, npm_command: 'exec' })) assert.equal(result.structuredContent.apply_command, `npx @tnunamak/dalan apply ${id}`);
+  frames.splice(1, 0, ['tools/call', { name: 'dalan_accept', arguments: { request_id: id, verdict: 'accept', note: 'used' } }]);
+  // The three calls of one session can run side by side, so the decision is made first and read in a session of its own.
+  ask({}); frames.splice(1, 1);
+  for (const { result } of ask({})) assert.deepEqual([result.structuredContent.status, result.structuredContent.decide_next], ['finished', undefined], 'a decided result asks for nothing');
   const second = runner(t, w);
   assert.equal(await second.exited, 1);
   assert.match(second.err(), /already running/);

@@ -140,6 +140,23 @@ test('after three jobs come back blocked, the next submit says so and an unnamed
   }
 });
 
+test('a sender that sends its next job is told which of its earlier results still wait', async t => {
+  const { bridge, alpha } = await setup(t);
+  const submit = (id, consumer = 'session:claude:11111111-2222-4333-8444-555555555555') => {
+    const r = bridge.cli(['submit', '--stdin', '--json', '--worker', 'alpha', '--consumer', consumer, '--caller-waiting'], job(id));
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    return { told: JSON.parse(r.stdout).open_results, stderr: r.stderr };
+  };
+  assert.equal(submit('req_open_first').told, undefined, 'nothing waits yet');
+  const claim = JSON.parse((await bridge.tool(alpha.access, 'claim', { request_id: 'req_open_first', claimant: 'run', acquisition_id: 'acq-open-1' })).text);
+  await bridge.tool(alpha.access, 'finish', { request_id: 'req_open_first', claim_id: claim.claim_id, outcome: 'completed', result: 'The answer.', summary: 'answered' });
+  bridge.advance(24 * 60); await bridge.tick();
+  const next = submit('req_open_second');
+  assert.deepEqual([next.told.waiting, next.told.oldest, next.told.went_stale], [1, 'req_open_first', 0]);
+  assert.match(next.stderr, /dalan: 1 earlier result of yours still waits for you to read it or to say what became of it; the oldest is req_open_first\./);
+  assert.equal(submit('req_open_other', 'owner-digest').told, undefined, 'it is not that sender\'s');
+});
+
 test('a job pinned to one worker is never offered to or claimed by another, and ends with its typed deadline reason', async t => {
   const { bridge, alpha, beta } = await setup(t);
   const deadline = new Date(bridge.nowMs + 20 * MIN).toISOString();
