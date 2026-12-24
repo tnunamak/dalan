@@ -399,6 +399,12 @@ export const breakNoticeText=ids=>`the worker is on a usage break; do this yours
 // The table alias is a parameter so the fair-requeue sort (below) reads the same stamp; `entries` narrows which queued events count.
 const queuedAtFor=(table,entries='')=>`COALESCE((SELECT max(l.at) FROM lifecycle_events l INDEXED BY lifecycle_events_request WHERE l.request_id=${table}.request_id AND l.type='queued'${entries}),${table}.created_at)`;
 const queuedAt=queuedAtFor('a');
+// The jobs created since the time bound as :since, found through assignments_pending_priority: one short range for each
+// status and priority in use. Finished jobs stay in the table, so a search by worker and date alone reads every job of that worker.
+const createdSinceSql=`(SELECT w.request_id FROM (WITH RECURSIVE used(status) AS (SELECT min(status) FROM assignments
+    UNION ALL SELECT (SELECT min(n.status) FROM assignments n WHERE n.status>used.status) FROM used WHERE used.status IS NOT NULL)
+    SELECT status FROM used WHERE status IS NOT NULL) s CROSS JOIN (SELECT 'normal' priority UNION ALL SELECT 'background') p
+  CROSS JOIN assignments w INDEXED BY assignments_pending_priority ON w.status=s.status AND w.priority=p.priority AND w.created_at>=:since)`;
 // The pause is temporary: a worker that gave up after this error never claimed again, so the message says to come back.
 export const pausedClaimMessage='bridge paused (temporary): new claims are refused until the operator resumes. Keep working on jobs you already hold, then call list_pending and claim again later; claims are accepted as soon as the pause ends.';
 // Priority orders list_pending and re-wake; it never hides or refuses work. Within a priority, an item the worker passed over
@@ -2215,7 +2221,8 @@ export class Store {
         EXISTS(SELECT 1 FROM lifecycle_events e INDEXED BY lifecycle_events_request WHERE e.request_id=a.request_id AND e.type='cancelled' AND e.actor='system' AND e.reason='expired') system_expiry,
         (SELECT min(e.at) FROM lifecycle_events e INDEXED BY lifecycle_events_request WHERE e.request_id=a.request_id AND e.type='claimed' AND e.worker=a.target_worker) claimed,
         (SELECT group_concat(e.at) FROM lifecycle_events e INDEXED BY lifecycle_events_request WHERE e.request_id=a.request_id AND e.type='queued' AND e.actor='system' AND e.reason='expired_requeued') requeued
-      FROM assignments a WHERE a.created_at>=? AND a.target_worker=? AND ${queueKindSql}=?`).all(since,worker,kind);
+      FROM ${createdSinceSql} recent CROSS JOIN assignments a USING(request_id)
+      WHERE a.target_worker=:worker AND ${queueKindSql}=:kind`).all({since,worker,kind});
     const observed=[]; let expiredLowerBounds=0;
     for(const row of rows) {
       const created=Date.parse(row.created);
@@ -2242,7 +2249,8 @@ export class Store {
     const since=iso(this.nowMs()-days*86400000);
     const rows=this.db.prepare(`WITH selected AS MATERIALIZED (
         SELECT a.request_id,a.target_worker,a.created_at,a.status,a.cancelled_reason
-        FROM assignments a WHERE a.created_at>=? AND a.target_worker=? AND ${queueKindSql}=?
+        FROM ${createdSinceSql} recent CROSS JOIN assignments a USING(request_id)
+        WHERE a.target_worker=:worker AND ${queueKindSql}=:kind
       ), lifecycle AS (
         SELECT a.request_id,
           min(CASE WHEN e.type='claimed' AND e.worker=a.target_worker THEN e.at END) claimed,
@@ -2267,7 +2275,7 @@ export class Store {
                 OR (boundary.type='claimed' AND boundary.worker=g.worker AND boundary.epoch>g.epoch))))
           ) started
       FROM selected a JOIN lifecycle l ON l.request_id=a.request_id
-      LEFT JOIN claims c ON c.request_id=a.request_id`).all(since,worker,kind);
+      LEFT JOIN claims c ON c.request_id=a.request_id`).all({since,worker,kind});
     const claimed=[], started=[], censored={expired_unclaimed:0,cancelled_unclaimed:0,claimed_not_started:0,finished_unobserved_start:0};
     for (const row of rows) {
       if (!row.claimed) {
@@ -2409,11 +2417,15 @@ export class Store {
     const reported=this.db.prepare('SELECT duration_ms FROM worker_sessions WHERE worker=? AND ended_at>=? ORDER BY duration_ms').all(worker,since).map(row=>row.duration_ms);
     // A worker supplies one acquisition ID per run. These are observed work spans,
     // not provider start/end receipts: omit runs with an active or missing report.
+    // Only a run with a report in the window can count, so the runs are found from those reports.
     const spans=reported.length ? [] : this.db.prepare(`SELECT MIN(c.claimed_at) started_at,MAX(r.created_at) ended_at
-      FROM claims c LEFT JOIN reports r ON r.request_id=c.request_id AND r.claim_id=c.claim_id
-      WHERE c.worker=? AND c.acquisition_id IS NOT NULL AND c.acquisition_id NOT LIKE 'handoff-%'
+      FROM (SELECT DISTINCT k.acquisition_id FROM reports e CROSS JOIN claims k ON k.request_id=e.request_id AND k.claim_id=e.claim_id
+        WHERE e.created_at>=:since AND k.worker=:worker AND k.acquisition_id IS NOT NULL) runs
+      CROSS JOIN claims c ON c.acquisition_id=runs.acquisition_id
+      LEFT JOIN reports r ON r.request_id=c.request_id AND r.claim_id=c.claim_id
+      WHERE c.worker=:worker AND c.acquisition_id IS NOT NULL AND c.acquisition_id NOT LIKE 'handoff-%'
       GROUP BY c.subject,c.acquisition_id
-      HAVING MAX(r.created_at)>=? AND SUM(r.claim_id IS NULL)=0`).all(worker,since)
+      HAVING MAX(r.created_at)>=:since AND SUM(r.claim_id IS NULL)=0`).all({worker,since})
       .map(row=>Date.parse(row.ended_at)-Date.parse(row.started_at)).filter(ms=>Number.isFinite(ms)&&ms>=0).sort((a,b)=>a-b);
     const lengths=reported.length?reported:spans;
     return {source:reported.length?'worker_reported_sessions':'bridge_observed_acquisition_runs',n:lengths.length,min_samples,window_days:days,
@@ -2422,7 +2434,14 @@ export class Store {
   trackRecord(worker,kind,days=7) {
     kind=canonicalKindLabel(kind);
     const since=iso(this.nowMs()-days*86400000);
-    const rows=this.db.prepare(`SELECT a.request_id,a.status,r.outcome,r.created_at reported_at,
+    // `recent` names every job for which one of the dates in the COALESCE below is in the window; the COALESCE then decides.
+    // UNION ALL: a plain UNION made SQLite walk both tables in the order of their ids.
+    const rows=this.db.prepare(`WITH recent AS MATERIALIZED (
+        SELECT request_id FROM reports WHERE created_at>=:since
+        UNION ALL SELECT request_id FROM assignments WHERE cancelled_at>=:since
+        UNION ALL SELECT request_id FROM lifecycle_events WHERE type IN ('cancelled','completed') AND at>=:since
+        UNION ALL SELECT request_id FROM ${createdSinceSql}
+      ) SELECT a.request_id,a.status,r.outcome,r.created_at reported_at,
       CASE WHEN r.claim_id=c.claim_id AND c.state='active' AND r.late=0 THEN c.claimed_at END claimed_at,
       EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner' AND COALESCE(d.actor_kind,'')<>'policy') accepted,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated') integrated,
@@ -2433,14 +2452,14 @@ export class Store {
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_passed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_passed,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND ${testFailureEventSql('e')} AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed,
       dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
-      FROM assignments a LEFT JOIN reports r USING(request_id) LEFT JOIN claims c USING(request_id)
+      FROM (SELECT DISTINCT request_id FROM recent) CROSS JOIN assignments a USING(request_id) LEFT JOIN reports r USING(request_id) LEFT JOIN claims c USING(request_id)
       LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
       WHERE COALESCE(
         CASE a.status WHEN 'cancelled' THEN a.cancelled_at ELSE r.created_at END,
-        (SELECT MAX(e.at) FROM lifecycle_events e WHERE e.request_id=a.request_id
+        (SELECT MAX(e.at) FROM lifecycle_events e INDEXED BY lifecycle_events_request WHERE e.request_id=a.request_id
           AND e.type=CASE a.status WHEN 'cancelled' THEN 'cancelled' ELSE 'completed' END),
         a.created_at
-      )>=? AND a.target_worker=? AND ${queueKindSql}=? AND a.status IN ('finished','cancelled')`).all(since,worker,kind);
+      )>=:since AND a.target_worker=:worker AND ${queueKindSql}=:kind AND a.status IN ('finished','cancelled')`).all({since,worker,kind});
     const outcomes={landed:0,check_passed:0,checks_failed:0,refused_by_provider:0,unable_to_run:0,owner_cancelled:0,finished_unchecked:0};
     const unable_to_run_reasons={};
     let accepted=0,check_passed=0;
@@ -2557,7 +2576,7 @@ export class Store {
        EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind='check' AND w.exit_code=77)) worker_unavailable,
       EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=a.request_id AND w.claim_id=r.claim_id AND w.kind IS NULL) worker_unclassified,
       dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
-      FROM assignments a JOIN reports r USING(request_id) LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
+      FROM reports r CROSS JOIN assignments a USING(request_id) LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
       WHERE a.status='finished' AND r.late=0 AND r.created_at>=? AND a.target_worker=? AND ${queueKindSql}=?
         AND json_extract(a.payload,'$.execution_scope')='implementation'`).all(since,worker,kind);
     const outcomes={no_check_run:0,check_failed:0,check_unavailable:0};
