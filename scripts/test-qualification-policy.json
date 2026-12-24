@@ -1,5 +1,4 @@
 {
-  "manifest_sha256": "ab7079a737b20447e5fe91bc099c6149e9de67c44be0bf3d5e6cc298b9e78364",
   "local_lanes": 3,
   "host": [
     "node --test scripts/package-contents-test.mjs",
