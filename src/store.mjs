@@ -746,6 +746,9 @@ export class Store {
   inClaimQuestionWorkers=new Set();
   // The claim that asked an open parked question: its own replayed ask is answered from the park.
   parkedClaim(id,claimId) { return !!this.db.prepare("SELECT 1 FROM question_parks WHERE request_id=? AND claim_id=? AND state IN ('parked','input_ready')").get(id,claimId); }
+  // Whether this worker's run ended with a question of its own, whatever became of the question or the job since.
+  parkedByRun(id,claimId,subject,worker) { return !!this.db.prepare(`SELECT 1 FROM question_parks p JOIN job_questions q USING(request_id,question_id)
+    WHERE p.request_id=? AND p.claim_id=? AND q.subject=? AND q.worker=?`).get(id,claimId,subject,worker); }
   constructor(file, options={}) {
     // Private embedding seam only; no worker payload can configure it.
     this.executorReadinessGate=options.executorReadinessGate??null;
@@ -5982,10 +5985,13 @@ export class Store {
     validateQuestion(questionId,text);
     if(!QUESTION_PURPOSES.includes(purpose)) throw new Error(`invalid question purpose: use ${QUESTION_PURPOSES.join(' or ')}`);
     // A lost reply to an ask that already parked is answered again from the park: the run's claim can no longer act.
-    const parked=parkFor(this.db,id,questionId);
-    const asked=parked&&parked.claim_id===claimId&&this.db.prepare('SELECT text,purpose FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
-    if(asked&&asked.text===text&&asked.purpose===purpose&&this.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND claim_id=? AND subject=? AND worker=?').get(id,claimId,subject,worker))
+    // The stored question names the run that asked. The claim row does not do for this: the next run replaces it.
+    const parked=this.parkedByRun(id,claimId,subject,worker)?parkFor(this.db,id,questionId):null;
+    const asked=parked?.claim_id===claimId&&this.db.prepare('SELECT text,purpose FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(asked&&asked.text===text&&asked.purpose===purpose) {
+      this.assertProtocolAvailable(id);
       return {recorded:true,question_id:questionId,duplicate:true,parked:{state:parked.state,question_id:questionId,expires_at:new Date(parked.expires_ms).toISOString(),next:'release'}};
+    }
     // The purpose joins the stored command only when it is not the default, so a clarification keeps its pre-existing receipt identity.
     return this.progress(id,claimId,`QUESTION: ${text}`,subject,false,worker,{questionId,text,...(purpose==='clarification'?{}:{purpose})},ctx,connectionId);
   }

@@ -763,8 +763,7 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),savedCurrent:
     authorizeReplay({tool:name,args,context}) {
       const {worker,subject,builtin,connection_id}=context;
       // v3 W2.3: the run whose question parked can no longer act, but its lost ask reply is still answered from the park.
-      if(name==='ask_question'&&typeof args.request_id==='string'&&typeof args.claim_id==='string'&&store.parkedClaim(args.request_id,args.claim_id)&&
-        store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND claim_id=? AND subject=? AND worker=?').get(args.request_id,args.claim_id,subject,worker))
+      if(name==='ask_question'&&typeof args.request_id==='string'&&typeof args.claim_id==='string'&&store.parkedByRun(args.request_id,args.claim_id,subject,worker))
         return [subject,builtin?(connection_id??''):null];
       try {
         const claim=store.assertClaim(args.request_id,args.claim_id,subject,worker);

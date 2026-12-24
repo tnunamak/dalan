@@ -218,6 +218,11 @@ try {
   assert.ok(registryNext?.claim_id,JSON.stringify(registryNext));
   claim.claim_id=registryNext.claim_id;
   const consumed=await consume('W1',claim);
+  // The same question again from the run that asked it, with a new key, after the next run used the answer: the same answer, not a refusal.
+  const late=await ask('W1',{claim_id:held.claim_id},'ask-late');
+  assert.deepEqual([late.value?.duplicate,late.value?.question_id,late.value?.parked?.state],[true,'Q','consumed'],JSON.stringify(late));
+  assert.ok((await ask('W1',{claim_id:held.claim_id,text:'Different text'},'ask-late-other')).error);
+  assert.ok((await ask('W2',{claim_id:held.claim_id},'ask-late-w2')).error);
   assert.equal(consumed.value?.answer,'Use option A.',JSON.stringify(consumed));
   assert.match((await consume('W2',claim)).error,/invalid claim|assignment not found|tool_unavailable: tool unavailable/);
   assert.match((await consume('W1',{claim_id:'wrong-grant'})).error,/invalid claim|assignment not found|tool_unavailable: tool unavailable/);
