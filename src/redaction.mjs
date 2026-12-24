@@ -897,16 +897,17 @@ function splitSiblings(raws, cleaned) {
   const masked = texts.map(maskCore), remasked = masked.map(maskCore);
   const hides = (parts, clean, glue) => kept(maskCore(parts.join(glue))) < kept(clean.join(glue));
   // A name in one piece and its value in the next (empty pieces aside). A sentence that ends in a word such as "pass" or
-  // "session" is no name for the sentence after it; a value starts with letters and digits mixed, or is a few words
-  // after a short name. An identifier such as a request_id neither names a value nor is one.
+  // "session" is no name for the sentence after it; a value is one word, starts with letters and digits mixed, or is up to
+  // eight words without punctuation (a passphrase). An identifier such as a request_id neither names a value nor is one.
   const words = text => text.trim().split(/\s+/);
   const prose = (label, next) => words(label).length > 1 && words(next).length > 1 && !mixedRun.test(words(next)[0]) &&
-    !(words(label).length <= 3 && words(next).length <= 4);
+    (/[.,:;?!\n]/.test(next.trim()) || words(next).length > 8);
   const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
   const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);
   const named = filled.slice(0, -1).some((i, n) => {
-    const next = filled[n + 1];
-    return !correlation(i) && !correlation(next) && !prose(masked[i], masked[next]) &&
+    // "true" or a very short piece between the two is no value.
+    const next = filled.slice(n + 1).find(j => realValue(masked[j]));
+    return next !== undefined && !correlation(i) && !correlation(next) && !prose(masked[i], masked[next]) &&
       hides([masked[i], masked[next]], [remasked[i], remasked[next]], '=');
   });
   if (!named && !['', ' '].some(glue => hides(masked, remasked, glue))) return cleaned;

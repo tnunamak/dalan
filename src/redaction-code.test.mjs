@@ -60,7 +60,9 @@ test('a name in one field and its value in the next is still hidden', () => {
     { label: 'password', value: 'correct horse battery staple' }, { first: 'password=', second: secret },
     { a: 'pass', b: 'word=', c: secret }, { label: 'api token', value: `${secret} (production)` },
     { msg: 'the auth token', detail: `${secret} rotated weekly by hand` }, { kind: 'api_key', value: secret },
-    { label: 'Database password', value: 'correct horse battery staple' }, ['api_token', '', secret], { status: 'Bearer', detail: secret + secret },
+    { label: 'Database password', value: 'correct horse battery staple' }, ['api_token', '', secret],
+    { title: 'Reset the staging admin password', body: 'correct horse battery staple' }, { field: 'password', required: 'true', example: secret },
+    ['the staging database password', 'correct horse battery staple extra'], { status: 'Bearer', detail: secret + secret },
   ]) {
     const text = JSON.stringify(redactOutput(value));
     assert.ok(!text.includes(secret) && !text.includes('correct horse'), text);
