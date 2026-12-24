@@ -62,6 +62,10 @@ test('dalan worker prompt prints a configured worker and rejects an unknown one'
     assert.equal(pasted.stdout.trimEnd(),pickupLines('muse'));
     const pastedJson=run('ordinary','--for','muse','--json');
     assert.deepEqual(JSON.parse(pastedJson.stdout),{worker:'ordinary',...pickupPrompt('muse')});
+    // In a trial the connector has another name, and somebody can have both.
+    writeFileSync(join(dir,'.dalan-trial'),'');
+    assert.match(run('ordinary','--for','muse').stdout,/use the Dalan Trial connector and do this/);
+    assert.match(JSON.parse(run('ordinary','--for','muse','--json').stdout).prompt,/use the Dalan Trial connector and do this/);
     for(const bad of [['ordinary','--for'],['ordinary','--for','other'],['unknown','--for','muse']]) assert.notEqual(run(...bad).status,0,bad.join(' '));
     const missing=run('unknown');
     assert.notEqual(missing.status,0);
@@ -80,6 +84,11 @@ test('the text to paste once says how often it checks, takes one job and says ho
     at=next+term.length;
   }
   const muse=pickupLines('muse');
+  assert.match(muse,/use the Dalan connector and do this/);
+  // It worked on one account, so the words ask and do not promise.
+  assert.match(muse,/^This text asks Muse to look for Dalan jobs every 15 minutes\./);
+  assert.doesNotMatch(muse,/by itself/);
+  assert.match(muse,/has worked on one Muse account/);
   assert.match(muse,/also uses some of your Muse allowance when there is no job/);
   assert.match(muse,/To stop it, tell Muse/);
   assert.equal(pickupPrompt('chatgpt').prompt,null);

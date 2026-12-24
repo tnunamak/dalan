@@ -9,8 +9,9 @@ import { refusalText } from './requester-advice.mjs';
 import { humanSeam, requireHuman } from './human-confirmation.mjs';
 import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { callerHome, readDefaultHome } from './default-home.mjs';
-import { cliCommand } from './cli-name.mjs';
-import { pickupAppFor, pickupLines } from './worker-prompt.mjs';
+import { cliCommand, NPX_DALAN, onlyThroughNpx } from './cli-name.mjs';
+import { COMMANDS } from './cli-help.mjs';
+import { isTrialHome, pickupAppFor, pickupLines } from './worker-prompt.mjs';
 const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
@@ -25,11 +26,22 @@ const severalWaiting = command => `More than one sign-in is waiting. Approve onl
 
 // The command to print. When a bare `dalan` would act on another bridge home (a trial home, say), it names this one, and runs
 // this CLI the way a trial prints it: an undo or a next step pasted elsewhere must not reach the owner's own bridge.
+// A person who has Dalan through npx only gets the npx form, because their shell finds no `dalan`.
 export function dalanCommand(env = process.env, argv1 = process.argv[1]) {
-  if (!env.DALAN_HOME) return 'dalan';
+  const plain = onlyThroughNpx(argv1, env) ? NPX_DALAN : 'dalan';
+  if (!env.DALAN_HOME) return plain;
   const own = { ...env, HOME: callerHome(env) };
   const home = path.resolve(env.DALAN_HOME);
-  return home === path.resolve(readDefaultHome(own) ?? own.HOME ?? os.homedir()) ? 'dalan' : `DALAN_HOME='${home.replaceAll("'", "'\\''")}' ${cliCommand(argv1, env)}`;
+  return home === path.resolve(readDefaultHome(own) ?? own.HOME ?? os.homedir()) ? plain : `DALAN_HOME='${home.replaceAll("'", "'\\''")}' ${cliCommand(argv1, env)}`;
+}
+
+// Fixed advice names its commands as `dalan ...`. For a person who has Dalan through npx only, the same advice with commands that
+// they can run. `dalan service` is about the installed service, so it never names a trial's home. Only for text that Dalan wrote.
+const commandNames = new Set(COMMANDS.map(command => command.name));
+export function ownCommands(text, env = process.env, argv1 = process.argv[1]) {
+  if (typeof text !== 'string' || !onlyThroughNpx(argv1, env)) return text;
+  const command = dalanCommand(env, argv1);
+  return text.replace(/(?<![\w@/.-])dalan (?=([a-z][a-z-]*))/g, (all, word) => !commandNames.has(word) ? all : `${word === 'service' ? NPX_DALAN : command} `);
 }
 
 // Each waiting sign-in starts with what approval means (from the bridge's `approval` facts). The IDs follow with --verbose,
@@ -427,7 +439,7 @@ export async function connectCommand(args, { request, operator, option, json, si
       const review = shown({ ...view, pending: [pairing] });
       // How this app gets its jobs from now on. The label comes from the redirect origin and only chooses the words.
       const app = pickupAppFor(pairing.known_client);
-      const pickup = app ? `\n\n${pickupLines(app)}\nTo see this again: ${dalanCommand()} worker prompt ${pairing.worker} --for ${app}` : '';
+      const pickup = app ? `\n\n${pickupLines(app, { trial: isTrialHome(process.env.DALAN_HOME) })}\nTo see this again: ${dalanCommand()} worker prompt ${pairing.worker} --for ${app}` : '';
       return json ? { result: approval, review } : { result: `${review}\n\nApproved ${q(pairing.code)} for worker ${q(pairing.worker)}.${approval.replaced ? ` Replaced connection ${q(approval.replaced)}: this client now gets every queued and future job for worker ${q(pairing.worker)}, including briefs approved before the switch.` : ''}${pickup}`, plain: true };
     }
     case 'list': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/list', 'GET', null, headers()) };
