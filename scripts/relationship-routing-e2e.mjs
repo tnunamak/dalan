@@ -66,6 +66,11 @@ try {
   assert.deepEqual(preview.value.excluded_workers,['alpha']);
   assert.equal(a.q('SELECT count(*) n FROM policy_work_orders WHERE request_id=?','req_routed_preview')[0].n,0);
   assert.match((await a.admin('POST','/submit',{...body('req_routed_explicit'),relationship_id:rel})).error,/routing/);
+  const worded=(id,brief)=>{const routed=body(id);return {...routed,assignment:{...routed.assignment,brief}};};
+  assert.match((await a.admin('POST','/submit',worded('req_routed_unreadable','Check how we store the password'))).error,/could not read this task: text in brief after "password"/);
+  assert.equal(a.q('SELECT count(*) n FROM policy_work_orders WHERE request_id=?','req_routed_unreadable')[0].n,0);
+  const partly=await a.admin('POST','/submit',worded('req_routed_partly','Fix token: refreshing fails after an hour. Look in the login part.'));
+  assert.match(partly.value?.submission_warnings?.join('\n')??JSON.stringify(partly),/in brief \(after "token"\)/);
   const {routing:ignoredRouting,...direct}=body('req_direct_ended');
   const directReply=await a.admin('POST','/submit',{...direct,worker:'alpha'});
   assert.match(directReply.error,/relationship_ended/);
