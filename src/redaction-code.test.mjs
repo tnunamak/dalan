@@ -84,6 +84,19 @@ test('text on the same line before or after does not keep a value readable', () 
     assert.notEqual(maskText(line), line);
 });
 
+test('a header with its value in brackets is hidden whole', () => {
+  const value = 'abcdEFGH' + '0123456789xyzw';
+  for (const line of [`headers: map[X-Auth-Token:[Bearer ${value}]]`, `auth:\n  token: [Bearer ${value}]`, `x: auth: \`Bearer ${value}\``, 'a: token: [Basic ' + 'dXNlcjpwYXNz' + 'd29yZA==]'])
+    for (const out of [maskText(line), redactOutput({ note: line }).note]) assert.ok(!out.includes(value) && !out.includes('dXNlcjpwYXNz'), out);
+});
+
+test('a long list of short words costs no more than its length', () => {
+  const list = [...Array.from({ length: 8000 }, (_, i) => `a1b2c3${i}`), 'Rotate the token', 'Then deploy it, please.'];
+  const started = performance.now();
+  redactOutput(list);
+  assert.ok(performance.now() - started < 4000, `${Math.round(performance.now() - started)} ms`);
+});
+
 test('a word without quotes after a credential name is hidden unless it reads as code', () => {
   for (const value of ['swordfish', 'nLzLKpLVvb', 'APITZGTEYIYBCATQ', 'correct_horse_battery_staple', 'correctHorseBatteryStaple',
     'decode(nLzLKpLVvb)', 'decode(APITZGTEYIYBCATQ)', 'decode(422180333172)', 'decode(Zx9{kQ7}mm42)', 'decode(Zx9&kQ7mm42Pq)', 'decode(purple 7 monkey dishwasher)']) {
