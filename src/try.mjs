@@ -348,6 +348,17 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
+// After the first job, when the worker is proved: what is left before the agent that a person works in can send it a real job.
+export const nextSteps = ownCommand => `
+Next, send it real work from the agent you work in:
+1. Give that agent Dalan. For OpenCode:
+${commandLine(ownCommand('setup', '--client', 'opencode', '--write'))}
+   Other agents: ${docsUrl('docs/clients/README.md')}
+2. Let jobs use a repository of yours on GitHub:
+${commandLine(ownCommand('worker', 'allow', WORKER, 'OWNER/REPO'))}
+3. Tell that agent, in a checkout of the repository: "Use Dalan to make this change: ..."
+Leave this terminal and the worker's terminal open.`;
+
 // The line that starts the user's agent for each job. OpenCode 2 runs `run` in a background program unless it is told
 // `--standalone`, and OpenCode 1 does not know that flag. When the version cannot be read, the form for 1.x is given:
 // that is what `npm install -g opencode-ai` installs today.
@@ -609,7 +620,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     const busy = await workJob(mcpUrl, token, demoId, { report: REPORT, signal }).then(() => false, error => { if (!/"error":"capacity_full"/.test(error.message)) throw error; return true; });
     if (busy) {
       await dalan(['cancel', demoId]);
-      say(`Self-check skipped: a job from an earlier start is still open for worker "${WORKER}", which takes one job at a time. To see it:\n${commandLine(ownCommand('jobs', '--json', '--status', 'claimed'))}\nIf your agent gets no job here, start a new trial with --home and a new folder.`);
+      say(`Self-check skipped: a job from an earlier start is still open for worker "${WORKER}", which takes one job at a time. To see it:\n${commandLine(ownCommand('jobs', '--json', '--status', 'claimed'))}\nIf "dalan worker run" had that job, start it again: it puts the job back in the queue. If your agent still gets no job here, start a new trial with --home and a new folder.`);
     } else {
       const done = await job(demoId);
       if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
@@ -706,7 +717,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) { say('The bridge stays up. Ctrl-C stops it.'); await untilStopRequested(); }
+          if (!stopRequested()) { say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps(ownCommand)}`); await untilStopRequested(); }
           break;
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and

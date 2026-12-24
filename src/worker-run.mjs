@@ -204,7 +204,7 @@ export async function runWorker(options, deps = {}) {
     registerSecret(fs.readFileSync(path.join(configDir, 'operator.key'), 'utf8').trim());
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    throw new Error(`No Dalan service is set up in ${home}. Set one up first: ${dalan} service install --worker ${name}`);
+    throw new Error(`Dalan is not set up in ${home} yet. For a trial, run "${deps.cli ?? 'dalan'} try --local" in another terminal first, and wait until it shows the line that starts a worker. To set up a service that stays: ${dalan} service install --worker ${name}`);
   }
   if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: ${dalan} worker add ${name}`);
   // Dalan's side reads the Dalan home, like every `dalan` command. Your command and your git get your own HOME back.
@@ -357,6 +357,15 @@ export async function runWorker(options, deps = {}) {
   const handBack = async (job, note, endContext = { end_kind: 'handed_back', detail: 'run_ending' }) => {
     try { await answered('release', { ...ids(job), epoch: job.epoch, note, end_context: endContext }); return true; }
     catch (error) { if (!error.refused) throw error; return false; }
+  };
+  // The sign-in that took the job can have ended with the trial or with the computer, and Dalan takes a job back only from the
+  // sign-in that took it. This program has proved that the command stopped, so it gives the job back with the owner's key. A
+  // job that has passed to another worker is refused there.
+  const giveBackAsOwner = async job => {
+    try {
+      return (await owner('/abandon', 'POST', { id: job.request_id, reason: 'The runner was cut off, and its command is proved stopped.', stopped: { claim_id: job.claim_id, epoch: job.epoch } },
+        { 'x-operator-key': operator() })).status === 'queued';
+    } catch (error) { if (!(error.http_status >= 400 && error.http_status < 500)) throw error; return false; }
   };
   const jobStatus = async job => {
     try {
@@ -658,7 +667,7 @@ export async function runWorker(options, deps = {}) {
         cancelled = await jobStatus(left) === 'cancelled';
         if (!cancelled) {
           await tellSender(left, left);
-          report(await handBack(left, 'An earlier run of the runner was cut off.') ? 'An earlier run was cut off. Its job is back in the queue.'
+          report(await handBack(left, 'An earlier run of the runner was cut off.') || await giveBackAsOwner(left) ? 'An earlier run was cut off. Its job is back in the queue.'
             : 'An earlier run was cut off. Its job has since passed to another worker or ended, so nothing is sent.');
         }
       } else if (left.claim && !left.claim_id) {

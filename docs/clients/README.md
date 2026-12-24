@@ -9,7 +9,7 @@ A requester is the agent that sends work: your coding agent, or you at a termina
   { "mcpServers": { "dalan": { "command": "dalan", "args": ["mcp"], "env": { "DALAN_TOOLS": "short" } } } }
   ```
 
-  For Codex CLI, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, OpenCode, Windsurf and Zed, `dalan setup --client NAME` prints the right entry for that client's settings file and `--write` merges it. See [local MCP profiles](#local-mcp-profiles-what-each-client-row-says).
+  For Codex CLI, Cursor, Gemini CLI, VS Code Copilot, Claude Desktop, OpenCode, Windsurf and Zed, `dalan setup --client NAME` prints the right entry for that client's settings file and `--write` merges it. Without an installed `dalan`, run it as `npx @tnunamak/dalan setup --client NAME`; the entry then starts Dalan with `npx`. See [local MCP profiles](#local-mcp-profiles-what-each-client-row-says).
 
   Desktop apps may not inherit your terminal's PATH. On the macOS or Linux bridge host, use `command -v dalan` and `command -v node` to see what your shell resolves. For a profile that launches without a shell, use its print-only setup output rather than pasting a shell alias or shim. On Windows, PowerShell's `Get-Command -Name node.exe, dalan.cmd -CommandType Application -ErrorAction SilentlyContinue` is a path check only. Finding those files does not make native Windows a Dalan host.
 

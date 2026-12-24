@@ -224,6 +224,20 @@ test('an owner abandon whose fence is a release basis records that basis and req
   s.db.close();
 });
 
+test('an owner abandon with the proof that this run stopped ends its deadline; without the proof, or for another run, nothing is given early', () => {
+  const { s, submit, claim, status } = fixture('stopped-run');
+  submit('a'); submit('b');
+  const a = claim('a'), b = claim('b');
+  assert.throws(() => s.abandon('a', { actor: 'operator', stopped: { claim_id: b.claim_id, epoch: a.epoch } }), /claim_superseded/);
+  assert.throws(() => s.abandon('a', { actor: 'operator', stopped: { claim_id: a.claim_id, epoch: a.epoch + 1 } }), /claim_superseded/);
+  assert.equal(status('a'), 'claimed', 'a proof about another run changes nothing');
+  assert.equal(s.abandon('a', { actor: 'operator', stopped: { claim_id: a.claim_id, epoch: a.epoch } }).status, 'queued');
+  assert.equal(claim('a').epoch, a.epoch + 1, 'the next run starts at once');
+  assert.equal(s.abandon('b', { actor: 'operator' }).status, 'queued');
+  assert.throws(() => claim('b'), /claim_busy: prior lease has not expired/);
+  s.db.close();
+});
+
 test('M-027: the abandoned run\'s own release cannot free an owner-abandoned held lane', () => {
   const { s, submit, claim, expose, status } = fixture('release-refused');
   submit('a');

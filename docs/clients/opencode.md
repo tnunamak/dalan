@@ -21,7 +21,7 @@ Limits: no background push, so a finished job waits until the agent calls `dalan
 
 ## Setup
 
-1. Install Dalan on the computer that runs OpenCode: `npm install -g @tnunamak/dalan`. Then have a bridge: either a service made by `dalan service install`, or a trial started by `dalan try` (note the Home it prints). Connect a worker first; see the [README](../../README.md).
+1. Have Dalan on the computer that runs OpenCode: install it with `npm install -g @tnunamak/dalan`, or put `npx @tnunamak/dalan` in the place of `dalan` in the commands on this page. Then have a bridge: either a service made by `dalan service install`, or a trial started by `dalan try` (note the Home it prints). Connect a worker first; see the [README](../../README.md).
 2. Give OpenCode the Dalan server. Either run:
 
    ```sh
@@ -46,8 +46,9 @@ Limits: no background push, so a finished job waits until the agent calls `dalan
    }
    ```
 
-   If OpenCode cannot start `dalan` from its `PATH`, add `--command "$(command -v dalan)"`. For a trial or a hand-started bridge, add `--home /absolute/path/to/the-running-bridge-home` (or run setup with `DALAN_HOME` set); the entry's `environment` then also carries `"DALAN_HOME": "..."`. A service made by `dalan service install` needs no `DALAN_HOME`. A project `opencode.json` works too: `--write --path ./opencode.json`.
-3. Check the registration with `opencode mcp list`; the Dalan tools appear with a `dalan_` prefix such as `dalan_dalan_submit`. Ask OpenCode to call `dalan_status` and confirm the bridge shown is the one you meant.
+   When you run setup with `npx @tnunamak/dalan`, the entry starts Dalan with `npx` too, because there is no `dalan` command then. If OpenCode cannot start an installed `dalan` from its `PATH`, add `--command "$(command -v dalan)"`. For a trial or a hand-started bridge, add `--home /absolute/path/to/the-running-bridge-home` (or run setup with `DALAN_HOME` set); the entry's `environment` then also carries `"DALAN_HOME": "..."`. A service made by `dalan service install` needs no `DALAN_HOME`. A project `opencode.json` works too: `--write --path ./opencode.json`.
+3. Restart OpenCode so that it reads the entry. OpenCode 2 keeps a background program that holds the old settings: run `opencode service restart` too.
+4. Check the registration with `opencode mcp list`; the Dalan tools appear with a `dalan_` prefix such as `dalan_dalan_submit`. Ask OpenCode to call `dalan_status` and confirm the bridge shown is the one you meant.
 
 Optionally copy the ready-made pieces from [integrations/harnesses/opencode](../../integrations/harnesses/opencode/README.md): the `@dalan` subagent (`dalan.md`) and the shared Dalan skill. They scope permissions so mutations still ask you first. When you copy `dalan.md`, set `DALAN_TOOLS` to `full` in the entry's `environment`, because that agent calls tools that the short list hides.
 

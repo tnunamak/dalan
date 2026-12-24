@@ -190,6 +190,17 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.equal(job.status, 'finished');
   assert.match(JSON.stringify(job), /I added a line\./);
   assert.match(await w.patch(id), new RegExp(`\\+${PATCHED}`));
+  // The agent that asked reads how to put the change into a checkout, as a command that finds this bridge.
+  const frames = [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } }],
+    ...['dalan_wait', 'dalan_result'].map(name => ['tools/call', { name, arguments: { request_id: id } }])];
+  const read = execFileSync(node, [bin, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
+    input: frames.map(([method, params], i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method, params })}\n`).join('') });
+  const replies = read.split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(reply => reply.id > 0);
+  assert.equal(replies.length, 2);
+  for (const { result } of replies) {
+    const { apply_command: apply } = result.structuredContent;
+    assert.ok(apply?.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), JSON.stringify(result.structuredContent));
+  }
   const second = runner(t, w);
   assert.equal(await second.exited, 1);
   assert.match(second.err(), /already running/);
@@ -293,6 +304,24 @@ test('Ctrl-C stops the command and hands the job back; after the runner is kille
   assert.equal(await third.exited, 0);
   assert.equal(alive(again), false);
   assert.deepEqual(jobFolders(w), []);
+});
+
+test('a job that was cut off is done again at once when the sign-in that took it has ended too', async t => {
+  const w = await world(), id = await w.send(t, 'wait');
+  const first = runner(t, w), orphan = await pidOfCommand(w);
+  t.after(() => { try { process.kill(orphan, 'SIGKILL'); } catch {} });
+  first.child.kill('SIGKILL');
+  await first.exited;
+  // What `dalan try` does to its worker's sign-in when it starts again.
+  await w.cli('connect', 'revoke', 'w1');
+  const second = runner(t, w);
+  await second.says(/An earlier run was cut off\. Its job is back in the queue\./);
+  assert.notEqual(await pidOfCommand(w), orphan);
+  assert.equal(alive(orphan), false, 'the old command is stopped before the job goes back');
+  assert.equal((await w.job(id)).status, 'claimed');
+  assert.doesNotMatch(second.out() + second.err(), /passed to another worker/);
+  second.child.kill('SIGINT');
+  assert.equal(await second.exited, 0);
 });
 
 test('a time limit, a late error and a command that changes nothing leave the job to its sender', async t => {
@@ -579,6 +608,12 @@ test('the runner goes on when the folder you started it in is deleted, and finds
   const done = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
   assert.equal(done.status, 0, done.stderr);
   assert.deepEqual(JSON.parse(done.stdout), ['/usr/bin', null, null, null, null, true]);
+});
+
+test('started before the trial is set up, the runner says to start the trial first', async () => {
+  const home = scratchDir('wr-none-');
+  await assert.rejects(runWorker({ name: 'local', command: [node], max: '60m', maxMs: 3_600_000 }, { env: { HOME: home, DALAN_HOME: home, PATH: process.env.PATH }, cli: 'npx @tnunamak/dalan' }),
+    /Dalan is not set up in \S+ yet\. For a trial, run "npx @tnunamak\/dalan try --local" in another terminal first/);
 });
 
 test('started in a folder that was deleted, the runner says so and starts nothing', () => {

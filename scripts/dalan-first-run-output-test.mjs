@@ -10,6 +10,7 @@ import path from 'node:path';
 import { COMMANDS } from '../src/cli-help.mjs';
 import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.mjs';
 import { tryCommand } from '../src/try-command.mjs';
+import { startLine } from '../src/worker-prompt.mjs';
 import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-first-run-'));
@@ -183,7 +184,7 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
   assert.match(doNow({ ...queued, oldest_queue_age_ms: 20 * 60_000 }), /connect list.*dalan worker prompt assistant.*connect start --worker assistant/);
   // `dalan doctor --auth` calls as the worker, so "last seen" alone never proves that an agent is there.
   const checked = { by_worker: { assistant: worker(ago(1), { queued: 1 }) }, oldest_queue_age_ms: 60_000 };
-  assert.match(doNow(checked), /^wait for assistant to take its job\. If it does not, see if an agent is connected: dalan connect list$/);
+  assert.match(doNow(checked), /^wait for assistant to take its job\. If it does not, start it: dalan worker run assistant -- COMMAND\. For an agent that you connected yourself, see: dalan connect list$/);
   assert.match(doNow({ by_worker: { assistant: worker(ago(1), { queued: 2, claimed: 1 }) } }), /^nothing/, 'a job in its hands proves that it works');
   const uncounted = { ...idle, owner_attention: { unseen: { total: 0, counts: { open_questions: null }, unknown: ['open_questions'] } } };
   assert.match(screen(uncounted), /^Waiting for you: some things could not be counted$/m);
@@ -341,6 +342,33 @@ test('a submit to a worker that is listening does not ask you to send it the job
       assert.match(out.stderr, /^Next: send your worker the job, then run: dalan wait /m, name);
       assert.doesNotMatch(out.stderr, takes, name);
     }
+  } finally { await bridge.close(); }
+});
+
+test('a wait that ends while no worker calls says how to start the worker, with a command that works for a trial under npx', async () => {
+  const home = fresh('wait-nobody'), id = 'req_first_run_nobody_01';
+  const ago = seconds => new Date(Date.now() - seconds * 1000).toISOString();
+  const seen = {};
+  const bridge = await standIn(home, () => [200, { request_id: id, status: 'queued', duplicate: false, execution: 'none', how_it_starts: startLine('local') }], {
+    status: () => ({ ...sampleStatus, by_worker: { local: { wake_mode: { evidenced_mode: seen.mode }, last_call_at: ago(seen.last), counts: [{ status: 'queued', count: 1 }] } } }),
+    get: () => ({ request_id: id, status: seen.status, target_worker: 'local' }),
+    wait: () => ({ status: 'timeout', request_id: id }),
+  });
+  const start = `Start it: DALAN_HOME='${home}' npx @tnunamak/dalan worker run local -- COMMAND `;
+  const at = { DALAN_HOME: home, ...underNpx };
+  try {
+    const job = JSON.stringify({ schema_version: 1, request_id: id, brief: 'Report hi.', inputs: [], expected_output: 'hi', execution_scope: 'read-only' });
+    const sent = await run(['submit', '--stdin', '--json'], fresh('submit-real'), at, job);
+    assert.ok(JSON.parse(sent.stdout).how_it_starts.includes(start), sent.stdout + sent.stderr);
+    const wait = async (change, args = ['--json']) => { Object.assign(seen, { mode: 'poll', last: 180, status: 'queued' }, change); return run(['wait', id, '--timeout', '1', ...args], fresh('submit-real'), at); };
+    const nobody = await wait({});
+    assert.equal(nobody.code, 124);
+    assert.ok(JSON.parse(nobody.stdout).how_it_starts.includes(start), nobody.stdout);
+    assert.ok((await wait({}, [])).stderr.includes(start));
+    const status = await run(['status'], fresh('submit-real'), at);
+    assert.ok(status.stdout.includes(`start it: ${start.slice('Start it: '.length).trimEnd()}`), status.stdout + status.stderr);
+    for (const [name, change] of Object.entries({ 'the worker calls': { last: 20 }, 'it has the job': { status: 'claimed' }, 'it gets a push': { mode: 'push' } }))
+      assert.equal(JSON.parse((await wait(change)).stdout).how_it_starts, undefined, name);
   } finally { await bridge.close(); }
 });
 
