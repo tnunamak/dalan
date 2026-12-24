@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "rv-1083f of both reviewers at this head; rv-1083e, rv-1083d, rv-1083c and rv-1083b for the parts before",
-    "head_sha": "3e570bd596e58c37a9be4fbe5005f4cfd8a5cd06",
+    "review_id": "rv-1083g at this head; rv-1083f of both reviewers at 3e570bd59, after which only tests changed; rv-1083e, rv-1083d, rv-1083c and rv-1083b for the parts before",
+    "head_sha": "01a513b0cb2952cf743a112f10befecda9babb2b",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.116",
     "release_id": "v0.9.116",
-    "commit": "3e570bd596e58c37a9be4fbe5005f4cfd8a5cd06"
+    "commit": "01a513b0cb2952cf743a112f10befecda9babb2b"
   },
   "rollback_proof": {
     "status": "not_observed",
