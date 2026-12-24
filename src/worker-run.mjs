@@ -354,8 +354,8 @@ export async function runWorker(options, deps = {}) {
   };
 
   const ids = job => ({ request_id: job.request_id, claim_id: job.claim_id });
-  const handBack = async (job, note, endContext = { end_kind: 'handed_back', detail: 'run_ending' }) => {
-    try { await answered('release', { ...ids(job), epoch: job.epoch, note, end_context: endContext }); return true; }
+  const handBack = async (job, note, endContext = { end_kind: 'handed_back', detail: 'run_ending' }, send = answered) => {
+    try { await send('release', { ...ids(job), epoch: job.epoch, note, end_context: endContext }); return true; }
     catch (error) { if (!error.refused) throw error; return false; }
   };
   // The sign-in that took the job can have ended with the trial or with the computer, and Dalan takes a job back only from the
@@ -366,6 +366,13 @@ export async function runWorker(options, deps = {}) {
       return (await owner('/abandon', 'POST', { id: job.request_id, reason: 'The runner was cut off, and its command is proved stopped.', stopped: { claim_id: job.claim_id, epoch: job.epoch } },
         { 'x-operator-key': operator() })).status === 'queued';
     } catch (error) { if (!(error.http_status >= 400 && error.http_status < 500)) throw error; return false; }
+  };
+  // Stopping must not wait on repeated sign-in or request retries. Use the
+  // existing sign-in and a short cancellable session for each unused grant.
+  const releaseOnExit = async (tool,args) => {
+    const signal=AbortSignal.any([AbortSignal.timeout(timing.stopMs),force]);
+    const ending=await openSession(address, signIn.access_token, {signal,clientInfo:{name:'dalan-worker-run',version:'1'}});
+    return ending(tool,args);
   };
   const jobStatus = async job => {
     try {
@@ -682,7 +689,7 @@ export async function runWorker(options, deps = {}) {
     let told = '';
     const tell = line => { if (line !== told) report(line); told = line; };
     while (!stop.aborted) {
-      let job = granted.shift();
+      let job = granted[0];
       // A job handed over with a finish reply comes without its text and the sender's notes.
       if (job && !job.assignment) {
         const got = await answered('get', { request_id: job.request_id });
@@ -708,6 +715,10 @@ export async function runWorker(options, deps = {}) {
           continue;
         }
       }
+      if(granted[0]===job) {
+        if(stop.aborted) break;
+        granted.shift();
+      }
       told = '';
       save({ claim_id: job.claim_id, request_id: job.request_id, epoch: job.epoch });
       await work(job);
@@ -729,7 +740,18 @@ export async function runWorker(options, deps = {}) {
       return 0;
     }
     throw error;
-  } finally { unlock(); }
+  } finally {
+    try {
+      await Promise.all(granted.splice(0).map(async job=>{
+        try {
+          const returned=await handBack(job,'The runner stopped before this job started.',undefined,releaseOnExit);
+          report(returned?`Unused work ${job.request_id} is back in the queue.`:`Unused work ${job.request_id} is no longer held by this runner; nothing to return.`);
+        } catch {
+          report(`Dalan did not confirm the return of unused work ${job.request_id}; it returns by itself when its time is up.`);
+        }
+      }));
+    } finally { unlock(); }
+  }
 }
 
 // The first Ctrl-C stops the command and hands the job back; a second one does not wait for the command.

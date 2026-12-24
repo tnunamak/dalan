@@ -51,6 +51,31 @@ test('room notice gives actionable namespaced commands once per changed state an
   }
 });
 
+// Exercise the actual loop and its finalizer with a finish reply that hands over a second job.
+test('unused handoffs are returned at ordinary runner exits, and an unanswered return does not hang',async()=>{
+  const source=fs.readFileSync(new URL('./worker-run.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('    say(`Waiting for jobs for'),end=source.indexOf('// The first Ctrl-C stops',start);
+  assert.ok(start>=0&&end>start);
+  const cases=[['Ctrl-C',0,true],['fast failures',1,true],['unanswered release',1,false],['already gone',0,false]];
+  for(const [kind,wantStatus,returned] of cases) {
+    const initial={request_id:'fixture-first',claim_id:'claim-first',epoch:1,assignment:{}},next={request_id:'fixture-next',claim_id:'claim-next',epoch:1};
+    const reads=[],started=[],released=[],lines=[];let unlocked=false;
+    const stop={aborted:false},granted=[initial];
+    const ctx={name:'fixture',stop,granted,halt:false,failures:0,quiet:true,showOutput:false,lastWords:'',state:{},timing:{fastMs:1},
+      fs:{existsSync:()=>false},toolsOff:()=>false,say:line=>lines.push(line),report:line=>lines.push(line),forget:()=>{},save:()=>{},unlock:()=>{unlocked=true;},
+      answered:async tool=>{reads.push(tool);throw new Error('unexpected bridge read');},
+      work:async job=>{started.push(job.request_id);granted.push(next);if(kind==='Ctrl-C'||kind==='already gone')stop.aborted=true;else ctx.failures=3;},
+      releaseOnExit:()=>{},handBack:async(job,note,context,send)=>{released.push(job.request_id);if(kind==='unanswered release')throw new Error('offline');return returned;},
+    };
+    const run=runInNewContext('async function fixture(){try{'+source.slice(start,end)+'\nfixture',ctx);
+    const status=await run();assert.deepEqual([status,started,released,unlocked,reads],[wantStatus,['fixture-first'],['fixture-next'],true,[]],kind);
+    assert.equal(granted.length,0,kind);
+    if(kind==='unanswered release')assert.ok(lines.some(line=>/returns by itself when its time is up/.test(line)),kind);
+    else if(kind==='already gone')assert.ok(lines.some(line=>/no longer held/.test(line)),kind);
+    else assert.ok(lines.some(line=>/back in the queue/.test(line)),kind);
+  }
+});
+
 const node = process.execPath;
 // A process that ignores the polite signals, and says when it is ready to do so.
 const STUBBORN = "process.on('SIGTERM',()=>{});process.on('SIGHUP',()=>{});console.log('ready '+process.pid);setInterval(()=>{},1000)";
