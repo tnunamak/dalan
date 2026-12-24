@@ -11,6 +11,7 @@ import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-prob
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
+import { producerReceipts } from '../src/receipt-index.mjs';
 import { fixtureOAuthHttpAllowed, readEnv } from '../src/env.mjs';
 import { parseResumeAddress } from '../src/destinations/index.mjs';
 import { metricsClientTimeoutMs } from '../src/metrics-deadline.mjs';
@@ -587,15 +588,6 @@ const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:r
 const readerQuery=()=>{ const names=readerNames({explicit:explicitConsumer(),thread:readerThread}); return '&reader='+encodeURIComponent((names.length?names:['owner-digest']).join(',')); };
 const drainedDir=defaultPath(home,'.local/state/dot-bridge/drained');
 function drainedPidfile(producer) { return path.join(drainedDir,createHash('sha256').update(producer).digest('hex').slice(0,32)+'.json'); }
-// Producer receipts. A parsed receipt never changes, so it is read once; one still being written is retried next time.
-function producerReceipts(producer,cache) {
-  let names=[]; try { names=fs.readdirSync(receipts); } catch {}
-  for(const name of names) if(!cache.has(name)) {
-    let r; try { r=JSON.parse(fs.readFileSync(path.join(receipts,name),'utf8')); } catch { continue; }
-    cache.set(name,r&&typeof r==='object'&&(producer===null||r.producer===producer||r.thread===producer)?{id:r.request_id,token:r.token}:null);
-  }
-  return [...cache.values()].filter(Boolean);
-}
 // Native sessions are a local discovery index, never proof of owner authority.
 function nativeInboxReceipts(producer) {
   const dir=process.env.DOT_ACP_STATE_DIR||defaultPath(home,'.local/state/dot-bridge/acp');
@@ -745,7 +737,7 @@ async function inbox() {
   // The start-of-session inbox: ask the bridge which requests changed inside the window, then read only those receipts.
   // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
   const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
-  const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(producer,new Map());
+  const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(receipts,producer);
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
@@ -838,7 +830,7 @@ async function waitDrained() {
   let failingSince=null;
   for(;;) {
     let read=null;
-    try { read=await ownerStates(producerReceipts(producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
+    try { read=await ownerStates(producerReceipts(receipts,producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
     catch(e) {
       // Keep waiting through a bridge restart; give up with a JSON line only after a sustained outage.
       if(!transient(e)) return {status:'error',producer,error:e.message};

@@ -42,7 +42,7 @@ test('a disconnected waiter is released, nothing is written to its dead socket, 
     const submitted=await run([process.execPath,'bin/dalan.mjs','submit','--consumer','owner-digest','--stdin','--json'],JSON.stringify({schema_version:1,request_id:requestId,brief:'waiter disconnect',inputs:[],expected_output:'one',execution_scope:'read-only'}));
     assert.equal(submitted.code,0,submitted.stderr);
     const receiptDir=join(home,'.local/share/dalan/receipts');
-    const receipts=await Promise.all((await readdir(receiptDir)).map(async f=>JSON.parse(await readFile(join(receiptDir,f),'utf8'))));
+    const receipts=await Promise.all((await readdir(receiptDir)).filter(name=>name.endsWith('.json')).map(async f=>JSON.parse(await readFile(join(receiptDir,f),'utf8'))));
     const headers={'x-owner-capability':receipts.find(r=>r.request_id===requestId).token};
     const open=()=>{
       const req=http.get({socketPath,path:`/wait?id=${requestId}&timeout=60`,headers});
