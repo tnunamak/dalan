@@ -276,10 +276,11 @@ export function assertReportAuthority(store,id,claimId) {
 export function keepsJob({outcome,summary,failureType},refusalText=false) {
   if(safetyRefusal(outcome,failureType)||outcome==='blocked'&&refusalText) return 'safety';
   if(outcome==='completed') return null;
+  const reason=outcome==='blocked'?blockedReportReason(summary):null;
+  if(reason==='scope_denied') return 'denied'; // whatever failure comes with it
   if(USED_UP.has(failureType)) return 'used_up';
   if(outcome!=='blocked'||CANNOT_FAILURES.has(failureType)) return null;
-  const reason=blockedReportReason(summary);
-  return reason==='scope_denied'?'denied':!reason||reason==='other'?'unclear':null;
+  return !reason||reason==='other'?'unclear':null;
 }
 const SAID={safety:'refused this job for safety',denied:'was denied a permission this job needs',unclear:'did not do this job'};
 // A reason that was given is quoted, never called unclear: only a worker that gave none is said to have given none.
@@ -536,7 +537,8 @@ function whyNot(store,a,payload,from,to) {
     return null;
   } catch { return ''; }
 }
-const mayReceive=(store,a,payload,from,to)=>whyNot(store,a,payload,from,to)===null;
+// Never from a computer approved from an app: a job sent to one stays with it.
+const mayReceive=(store,a,payload,from,to)=>!isLender(store.workers,from)&&whyNot(store,a,payload,from,to)===null;
 
 const PENDING_CHECK="SELECT 1 FROM check_jobs k WHERE k.request_id=? AND (k.status='running' OR k.stop_verified IS NOT 1) LIMIT 1";
 const checkPending=(db,id)=>!!db.prepare(PENDING_CHECK).get(id);
@@ -574,8 +576,7 @@ const queueFull=(store,ledger,a,to)=>ledger.maxQueued!==undefined&&
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
   const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
-  // A job sent to a computer approved from an app stays with it, as no job passes to one (choosableWorkers).
-  if(refusedOf(store.db,a.request_id)||isLender(store.workers,from)) return [];
+  if(refusedOf(store.db,a.request_id)) return [];
   return ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker)&&mayReceive(store,a,payload,from,route.worker)&&
       !queueFull(store,ledger,a,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));
@@ -636,9 +637,9 @@ function repoint(store,id,from,route,claimId) {
 }
 function handedOver(store,id,to) {
   store.lifecycle(id,'queued','system',`handed_over to ${to}`,null);
-  // What Dalan said about the worker that had the job is over: a message not sent yet is not sent. One that says the job
-  // moved stays true.
-  store.db.prepare("UPDATE notifications SET state='suppressed',last_error='the job passed to another worker' WHERE request_id=? AND id GLOB 'evt_told_*' AND id NOT GLOB 'evt_told_cap_moved_*' AND state IN ('pending','failed','waiting','quiet')").run(id);
+  // What Dalan said about the worker that had the job is over: a message not sent yet is not sent. The message about this
+  // move, if there is one, is written after this.
+  store.db.prepare("UPDATE notifications SET state='suppressed',last_error='the job passed to another worker' WHERE request_id=? AND id GLOB 'evt_told_*' AND state IN ('pending','failed','waiting','quiet')").run(id);
   store.afterCommit(()=>store.onAttemptEnded?.(id));
 }
 

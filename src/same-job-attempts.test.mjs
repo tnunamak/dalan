@@ -1570,10 +1570,13 @@ test('the hint names only workers that a move from the chosen one would accept, 
   const relate=(f,name,push=null)=>f.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,worker_push_grant) VALUES(?,'[]',?,'outbound_only','unknown','none',?,?)")
     .run(`rel_${name}`,name,new Date(start).toISOString(),push);
   // lark gives three jobs back, each with `summary`; then the sender names lark for one more.
-  const record=(differ,summary='reason: tests_not_runnable no compiler',push=null)=>{
+  const record=(differ,summary='reason: tests_not_runnable no compiler',push=null,failure=undefined)=>{
     const f=bridge(t), send=id=>{ f.submit(id,{inputs,named:true}); f.store.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(sender,id); };
     if(push) { relate(f,'lark',push); relate(f,'heron',push); }
-    for(const i of [1,2,3]) { send(`job_back_${i}`); f.finish('lark',f.claim('lark',`job_back_${i}`),'blocked',summary); }
+    for(const i of [1,2,3]) {
+      send(`job_back_${i}`); const c=f.claim('lark',`job_back_${i}`);
+      f.store.finish(c.request_id,c.claim_id,'blocked',summary,'Result',subject,null,'lark',null,null,conn.lark,[],[],failure);
+    }
     differ?.(f); send('job_next');
     return workerRecord(f.store,{worker:'lark',consumer:sender,named:true,payload:JSON.parse(f.store.db.prepare("SELECT payload FROM assignments WHERE request_id='job_next'").get().payload)});
   };
@@ -1581,6 +1584,9 @@ test('the hint names only workers that a move from the chosen one would accept, 
     push:f=>relate(f,'heron',JSON.stringify({repos:[repo]})),
     outside:f=>f.configure(c=>{c.heron.unmediated_effects=true;return c;}),
     repository:f=>f.configure(c=>{c.heron.repos=['acme/other'];return c;}),
+    // No job passes from a computer approved from an app to another worker, nor while the record of them cannot be read.
+    lender:f=>{f.store.workers.lenders=()=>new Set(['lark']);},
+    unreadable:f=>{f.store.workers.lenders=()=>null;},
   })) {
     const found=record(differ);
     assert.deepEqual([found.without_result,found.also_allowed],[3,[]],label);
@@ -1593,6 +1599,24 @@ test('the hint names only workers that a move from the chosen one would accept, 
   }
   for(const summary of ['reason: other, not on this repository','reason: scope_denied no permission'])
     assert.equal(record(undefined,summary),null,summary);
+  // A refused permission stays one, whatever failure the worker adds.
+  for(const failure of ['transport_error','adapter_error','usage_cap'])
+    assert.equal(record(undefined,'reason: scope_denied, the policy forbids this',null,failure),null,failure);
+});
+
+test('a message about an earlier move is not sent any more once the job has moved again',t=>{
+  const f=bridge(t,{names:['lark','heron','kite']});
+  f.submit('job_twice');
+  for(let i=1;i<=3;i++) f.release('lark',f.claim('lark','job_twice'),`not finished ${i}`);
+  const second=f.job('job_twice').target_worker, moved=()=>f.store.db.prepare("SELECT state,body FROM notifications WHERE request_id='job_twice' AND id GLOB 'evt_told_cap_moved_*' ORDER BY rowid").all()
+    .map(row=>[row.state,/Dalan moved it to (\w+)/.exec(JSON.parse(row.body).note)[1]]);
+  assert.deepEqual(moved().map(([state,to])=>[state==='suppressed',to]),[[false,second]]);
+  f.claim(second,'job_twice'); f.quiet();
+  const third=f.job('job_twice').target_worker;
+  assert.equal(new Set(['lark',second,third]).size,3);
+  assert.deepEqual(moved().map(([state,to])=>[state==='suppressed',to]),[[true,second]]);
+  // The job's own history still tells both moves.
+  assert.deepEqual(attempts(f.job('job_twice')).map(([,worker])=>worker),['lark',second,third]);
 });
 
 test('a quiet job does not move to a free worker that may do more, and its sender reads which right; with equal rights it moves',t=>{
