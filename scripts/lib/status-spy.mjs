@@ -133,6 +133,6 @@ if (cachedRead) Store.prototype.cachedStatusRead = function (key, compute) {
 };
 // The history thread is out of this spy's sight. Unless a test asks for it, the request runs those reads itself, under their
 // cache keys, so that their plans are checked too: they are the same statements.
-if (!process.env.STATUS_SPY_HISTORY_THREAD) Store.prototype.refreshStatusReads = async () => {};
+if (!process.env.STATUS_SPY_HISTORY_THREAD) Store.prototype.refreshStatusReads = Store.prototype.refreshForecasts = async () => {};
 const status = Store.prototype.status;
 Store.prototype.status = function (...args) { stores.add(this); return status.apply(this, args); };
