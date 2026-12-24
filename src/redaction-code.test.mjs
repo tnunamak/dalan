@@ -44,6 +44,45 @@ test('a secret in the same places is still hidden', () => {
   ]) assert.ok(maskText(line).includes('[redacted secret]') && !maskText(line).includes(secret), line);
 });
 
+// Made-up values in the shapes of real ones, put together here so that no scanner takes this file for a leak.
+const values = [
+  'gh' + 'p_' + 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6', 'sk' + '_live_' + 'aB3dE6gH9jK2mN5pQ8sT1vW4', 'sk' + '-ant-api03-' + 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6',
+  'xo' + 'xb-123456789012-123456789012-' + 'aB3dE6gH9jK2mN5pQ8sT1vW4', 'AK' + 'IA' + 'QWERTYUIOP234567', 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYzEXAMPLEKEY',
+  '3f9a1c5e7b2d4f6a8c0e1b3d5f7a9c2e', 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6oP9rS2t=', 'Summer2024!', 'P@ssw0rd!23', 'x7$Kq!9z#Lm2', 'fn(aB3)xY9z', 'a^b*C(9)d_E+1', secret,
+];
+const places = {
+  'KEY=value': (k, v) => `${k}=${v}`, 'KEY="value"': (k, v) => `export ${k}="${v}"`, yaml: (k, v) => `${k}: ${v}`, 'yaml quoted': (k, v) => `  ${k}: "${v}"`, ini: (k, v) => `${k} = ${v}`,
+  json: (k, v) => JSON.stringify({ [k]: v }), 'json in a string': (k, v) => JSON.stringify({ body: JSON.stringify({ [k]: v }) }), 'name and value': (k, v) => JSON.stringify({ name: k, value: v }),
+  const: (k, v) => `const ${k} = "${v}";`, typed: (k, v) => `const ${k}: string = '${v}';`, object: (k, v) => `login({ user: "a", ${k}: "${v}" });`, field: (k, v) => `config.${k} = "${v}";`,
+  python: (k, v) => `connect(user="a", ${k}="${v}")`, 'diff line': (k, v) => `+  ${k}: '${v}',`, 'no quotes': (k, v) => `const ${k} = ${v};`,
+};
+
+test('a value in the shape of a real secret stays hidden in every place it is usually found', () => {
+  for (const value of values) for (const key of ['password', 'API_KEY', 'clientSecret', 'access_token']) for (const [place, put] of Object.entries(places)) {
+    const line = put(key, value);
+    for (const out of [maskText(line), place === 'name and value' ? '' : redactOutput({ summary: `See:\n${line}\nend` }).summary, JSON.stringify(redactLogEntry({ note: line }))])
+      assert.ok(!out.includes(value) && !out.includes(JSON.stringify(value).slice(1, -1)), `${place}: ${line} -> ${out}`);
+  }
+  for (const value of values) for (const line of [
+    `DATABASE_URL=postgres://app:${encodeURIComponent(value)}@db.example/x`, `const url = "mysql://root:${encodeURIComponent(value)}@h/x";`, `https://user:${encodeURIComponent(value)}@h.example/r.git`,
+  ]) assert.ok(!maskText(line).includes(encodeURIComponent(value)), line);
+});
+
+test('a value after an ordinary label is found, also on the next line', () => {
+  for (const line of [`Here is the file:\nAPI_KEY=${secret}\nPORT=1`, `note: password=${secret}`, `{ user: { password: "${secret}" } }`, `const url = "https://h.example/x?token=${secret}";`,
+    `log: x = "{\\"password\\":\\"${secret}\\"}"`, `Settings:\n  password: ${secret}`]) assert.ok(!maskText(line).includes(secret), maskText(line));
+  for (const line of ['let session: Session | null = null;', 'const session = current && current.id;', 'const token =\n    form\n      .value;'])
+    assert.equal(maskText(line), line);
+});
+
+test('a word without quotes after a credential name is hidden unless it reads as code', () => {
+  for (const value of ['swordfish', 'nLzLKpLVvb', 'APITZGTEYIYBCATQ', 'correct_horse_battery_staple', 'correctHorseBatteryStaple',
+    'decode(nLzLKpLVvb)', 'decode(APITZGTEYIYBCATQ)', 'decode(422180333172)', 'decode(Zx9{kQ7}mm42)', 'decode(Zx9&kQ7mm42Pq)', 'decode(purple 7 monkey dishwasher)']) {
+    const line = `const password = ${value};`;
+    assert.notEqual(maskText(line), line);
+  }
+});
+
 test('the form of a settings file is never taken for code', () => {
   for (const line of ['password=correct.horse.password', 'token=prod.eu.secret', 'API_KEY=decode(abc)', 'password=string'])
     assert.notEqual(maskText(line), line);
