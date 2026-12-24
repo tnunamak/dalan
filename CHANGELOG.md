@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.117
+
+Jobs and code that only look as if they held a password now reach the worker readable.
+
+### Changes
+
+- **Dalan hides much less ordinary code as if it were a password.** A line such as `const token = readToken(body);` reaches the worker as you wrote it. Before, the worker saw the value replaced, and could take the code for broken. Passwords, keys and tokens are still replaced, also in code. Some lines about cryptographic keys are still hidden without need.
+- **A job whose goal ends in a word such as "pass" or "session" is no longer hidden as a whole.**
+- **Dalan hides more passwords and tokens that someone pasted into a job or a result.** What it hid before, it still hides.
+- **The pages about Muse no longer say that a run ends after 10 minutes.** They say what was measured, and what happens to a job that a run did not finish.
+
 ## 0.9.116
 
 A result that still needs your decision names the step that records it, and Dalan tells you which of your earlier results still wait.

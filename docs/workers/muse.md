@@ -22,7 +22,7 @@ dalan worker prompt muse --for muse
 
 Paste it into Muse once. It asks Muse for a recurring task that checks for Dalan jobs every 15 minutes, takes one job in each run, finishes it, and stays silent when there is no job.
 
-- **Waiting time.** A job waits up to about 15 minutes. If several jobs wait, each check takes one.
+- **Waiting time.** A single job usually waits up to about 15 minutes. It can take longer: each check takes one job, and a late check or a question from Muse adds to it.
 - **Cost.** Each check uses some of your Muse allowance, also when there is no job. Meta does not publish how much.
 - **Permission.** If Muse asks you to allow something, jobs wait until you do. Meta says that Muse does not take many important actions without your approval by default, and that you can change this in Settings ([Connectors](https://www.meta.com/help/superintelligence/1687253048996149/)).
 - **Stop.** Tell Muse "Stop checking for Dalan jobs", or tap the Assistant icon, then Upcoming. The task has no end date: Meta says recurring tasks continue until you cancel them ([Muse help](https://www.meta.com/help/superintelligence/1484325780075655/)).
@@ -32,7 +32,8 @@ What is proved: on 2026-10-23, on one account, a similar text made Muse check ev
 ## What to expect
 
 - For a shorter wait than 15 minutes, Muse needs a wake hook on its side that checks the worker's signal URL (`dalan connect signal-token --worker muse`) and starts a run when work is waiting. See [waking a worker](../pull-workers.md).
-- A Muse run ends after about 10 minutes. Size jobs to finish, or save progress, within about 6 minutes of the run's start.
+- Prefer small jobs. Meta states no time limit for a run. On one bridge, 154 of 3,626 jobs that Muse finished from December 11 to 24, 2026 took longer than 10 minutes, and the longest took 65. Some of them needed more than one run.
+- If a run ends before its job is done, the job normally goes back to the queue, and a later run can continue from the progress saved in Dalan. If Dalan cannot tell whether the old run still acts, the job waits until that is settled. The earlier chat, and work that was not saved in Dalan, may be lost.
 
 ## Field notes from one bridge
 
