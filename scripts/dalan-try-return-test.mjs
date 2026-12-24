@@ -1,6 +1,7 @@
 // A trial that is started again: after a restart of the computer, and after a start that left a job open. Real bridge processes.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -76,4 +77,30 @@ test('a job left open by an earlier start does not stop the next one: the demo j
   fs.writeFileSync(path.join(run.home, '.demo-job'), jobId);
   run = await start();
   try { assert.match(run.fullOut, /Self-check passed/); assert.equal(fs.existsSync(path.join(run.home, '.demo-job')), false); } finally { await run.close(); }
+});
+
+
+test('busy trial names a list only when a claimed job exists or the read is unknown',async()=>{
+  const source=fs.readFileSync(new URL('../src/try.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('    if (busy) {'),end=source.indexOf('\n    } else {',start);
+  assert.ok(start>=0&&end>start);
+  async function notice(result){
+    const said=[],calls=[];
+    const run=runInNewContext('(async()=>{'+source.slice(start,end)+'\n}})',{
+      busy:true,demoId:'fixture-demo',WORKER:'local',signal:new AbortController().signal,
+      dalan:async args=>{calls.push([...args]);if(args[0]==='cancel')return '';if(result instanceof Error)throw result;return JSON.stringify(result);},
+      say:line=>said.push(line),ownCommand:(...words)=>words.join(' '),commandLine:value=>value,
+    });
+    await run();return {said,calls};
+  }
+  const open=await notice({jobs:[{request_id:'fixture-claimed'}],next_cursor:null});
+  const none=await notice({jobs:[],next_cursor:null});
+  const unknown=await notice(new Error('fixture read failed'));
+  const malformed=await notice({not_jobs:[]});
+  const expected='Self-check skipped: a job from an earlier start is still open for worker "local", which takes one job at a time. To see it:\njobs --json --status claimed\nIf "dalan worker run" had that job, start it again: it puts the job back in the queue. If your agent still gets no job here, start a new trial with --home and a new folder.';
+  assert.deepEqual(open.said,[expected]);assert.deepEqual(unknown.said,[expected]);assert.deepEqual(malformed.said,[expected]);
+  assert.match(none.said[0],/a cancelled job from an earlier start still holds the place of worker "local"/);
+  assert.match(none.said[0],/start a new trial with --home and a new folder/);
+  assert.doesNotMatch(none.said[0],/jobs --json|To see it/);
+  for(const result of [open,none,unknown,malformed]) assert.deepEqual(result.calls,[['cancel','fixture-demo'],['jobs','--json','--status','claimed','--worker','local','--since','all','--limit','1']]);
 });

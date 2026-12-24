@@ -620,7 +620,13 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     const busy = await workJob(mcpUrl, token, demoId, { report: REPORT, signal }).then(() => false, error => { if (!/"error":"capacity_full"/.test(error.message)) throw error; return true; });
     if (busy) {
       await dalan(['cancel', demoId]);
-      say(`Self-check skipped: a job from an earlier start is still open for worker "${WORKER}", which takes one job at a time. To see it:\n${commandLine(ownCommand('jobs', '--json', '--status', 'claimed'))}\nIf "dalan worker run" had that job, start it again: it puts the job back in the queue. If your agent still gets no job here, start a new trial with --home and a new folder.`);
+      let noClaimed=false;
+      try {
+        const page=JSON.parse(await dalan(['jobs','--json','--status','claimed','--worker',WORKER,'--since','all','--limit','1']));
+        noClaimed=Array.isArray(page?.jobs)&&page.jobs.length===0&&!page.next_cursor;
+      } catch(error) { if(signal?.aborted)throw error; }
+      if(noClaimed) say(`Self-check skipped: a cancelled job from an earlier start still holds the place of worker "${WORKER}". To get a worker now, start a new trial with --home and a new folder.`);
+      else say(`Self-check skipped: a job from an earlier start is still open for worker "${WORKER}", which takes one job at a time. To see it:\n${commandLine(ownCommand('jobs', '--json', '--status', 'claimed'))}\nIf "dalan worker run" had that job, start it again: it puts the job back in the queue. If your agent still gets no job here, start a new trial with --home and a new folder.`);
     } else {
       const done = await job(demoId);
       if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
