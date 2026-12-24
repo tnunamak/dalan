@@ -71,6 +71,7 @@ test('a name in one field and its value in the next is still hidden', () => {
     { note: 'staging token', detail: 'correct horse, please rotate it soon' }, { note: 'the staging api auth token', detail: 'correct horse, please rotate it soon' },
     { note: 'the staging api auth access token', detail: 'correct horse, please rotate it soon' }, { note: 'staging token', detail: 'Now correct horse, please rotate it soon' },
     { note: 'Staging token', detail: '"correct horse", please rotate it soon' }, { note: 'the staging database admin user password', detail: 'Now correct horse, please rotate it soon' },
+    { note: 'the staging session', detail: 'Now correct horse, please rotate it soon' }, { note: 'the staging database admin user access token', detail: 'Now correct horse, please rotate it soon' },
     { title: 'We rotated the api token', note: 'See the runbook for the rest.', value: secret }, ['api_token', '', secret],
     { title: 'Reset the staging admin password', body: 'correct horse battery staple' }, { field: 'password', required: 'true', example: secret },
     ['the staging database password', 'correct horse battery staple extra'], { status: 'Bearer', detail: secret + secret },
