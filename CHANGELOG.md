@@ -20,6 +20,7 @@ In a public trial you can name the agent you connected: "npm test fails. Have Mu
 - **An empty value (`null`) in `limits.json` is refused by name.** Before, Dalan used the default without telling you. If you have one, give it a value or remove the line before you update.
 - **`dalan connect approve` prints a text for Muse** that asks it to look for jobs every 15 minutes. This way of working ran on one account; it is not proved for every Muse plan.
 - **A chat with a worker says within seconds that Dalan is not answering.** Before, it could stay silent for up to two and a half minutes.
+- **A job you type in a new T3 chat reaches the worker without T3's own text.** T3 0.1.18 adds a line about feedback to it; Dalan now removes that line.
 - **The same job sent twice stays one job,** also when your agent writes it in the other form the second time.
 - **`dalan get` shows it when a worker calls its own result partial,** also further down in its report.
 - **`dalan wait --drained` says that the time is over** when it is, and not that Dalan cannot be reached.
