@@ -21,7 +21,7 @@ import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
-import { routeCheckLog } from './try-route-log.mjs';
+import { describeRouteError, routeCheckLog } from './try-route-log.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HOSTED_WORKER = 'hosted';
@@ -402,6 +402,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     const consent = async candidate => {
       if (!await agreed(candidate)) return false;
       outOfTime = attempt.number === 2 && attempt.endsAt - clock.now() < SECOND_TRY_MIN_MS;
+      if (!outOfTime) checks.note(`try ${attempt.number}: route approved, asking gozar to open it`);
       return !outOfTime;
     };
     const setup = candidate => runRouteSetup({ gozar, candidate, home: routeHome, env, say, ask: askRoute,
@@ -428,7 +429,8 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     }
     catch (error) {
       if (error && typeof error === 'object' && !signal?.aborted) {
-        if (error.code === 'verification_failed') { refused = attempt.number === 2; checks.note(`gozar refused the new route: ${safeDiagnostic(error.message, 240)}`); }
+        if (error.code === 'verification_failed') refused = attempt.number === 2;
+        checks.note(`try ${attempt.number}: gozar did not open the route: ${describeRouteError(error)}`);
         if (error.tryKind !== 'consent') {
           const known = explainRouteError(error);
           if (known.code && !(error instanceof RouteError && error.tryKind)) error.message = `${known.line}${known.fix ? `\nNext: ${known.fix}` : ''}`;
@@ -489,6 +491,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     const proofDeadlineNow = () => clock.timeout?.(proofMs) ?? AbortSignal.timeout(proofMs);
     try { await waitForPublication({ gozar, home: routeHome, handle: route.handle, origin, signal, deadline: proofDeadlineNow(), onRoute: checks.route }); }
     catch (error) {
+      if (!stopRequested()) checks.note(`try ${attempt.number}: ${describeRouteError(error)}`);
       if (error.late && !stopRequested()) {
         checks.note('gozar did not confirm the public address before the first deadline');
         await judgeDeadline(null);

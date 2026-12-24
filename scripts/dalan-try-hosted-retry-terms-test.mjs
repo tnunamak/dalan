@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import * as tryHostedInternals from '../src/try-hosted.mjs';
-import { routeCheckLog } from '../src/try-route-log.mjs';
+import { describeRouteError, routeCheckLog } from '../src/try-route-log.mjs';
 import { onlyUnconfirmed } from '../src/gozar-routes.mjs';
 import { unconfirmedRoutes, unconfirmedRun, count, ended, noSecondTry } from '../src/test-support/try-hosted-unconfirmed.mjs';
 import { hostedRun } from '../src/test-support/try-hosted-world.mjs';
@@ -161,6 +161,27 @@ test('a route check line is one line whatever Gozar says, and a log that cannot 
   for (const line of lines) assert.equal(line.split(/[\r\n\u2028\u2029]/).filter(Boolean).length, 1, JSON.stringify(line));
   const broken = routeCheckLog({ write: () => { throw new Error('disk full'); } });
   assert.doesNotThrow(() => { broken.note('x'); broken.route({ state: 'unverified' }); });
+});
+
+test('what Gozar says about a route it did not open is all kept', () => {
+  const said = describeRouteError(Object.assign(new Error('The route did not pass publication validation and was withdrawn'), {
+    code: 'verification_failed', nextAction: { id: 'review-route' }, reason: 'why',
+    route: { state: 'lost', routeState: 'withdrawn', verification: { status: 'unverified', checks: [] }, cleanup: { state: 'confirmed' } },
+    cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+  }));
+  for (const part of ['code=verification_failed', 'did not pass publication validation', 'next=review-route', 'reason=why', 'state=lost', 'routeState=withdrawn', 'verification=unverified', 'checks=none', 'cleanup=confirmed', 'ECONNRESET']) assert.ok(said.includes(part), `${part} in ${said}`);
+  assert.equal(describeRouteError(undefined), 'code=none message=none');
+});
+
+test('while an address is unconfirmed the log also says what Gozar’s own way of asking sees', async () => {
+  const asked = Promise.withResolvers(), written = Promise.withResolvers();
+  const log = routeCheckLog({ write: written.resolve, intervalMs: 10, lookup: async () => [{}],
+    fetchImpl: async () => ({ status: 200 }), publicCheck: async origin => { asked.resolve(origin); return 'public DNS status 3, 0 addresses'; } });
+  log.watch('https://demo.example.test');
+  assert.equal(await asked.promise, 'https://demo.example.test');
+  const line = await written.promise;
+  log.stop();
+  assert.match(line, /seen from this computer: DNS 1 addresses in \d+ ms; HTTPS HTTP 200 in \d+ ms; public DNS status 3, 0 addresses/);
 });
 
 test('a route check line that cannot be written neither ends the route nor starts another', async () => {

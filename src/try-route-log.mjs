@@ -3,11 +3,50 @@
 // confirmed this also records what this computer can see: its DNS answer and one HTTPS request on a new connection.
 // No line holds the secret path: the request goes to a public well-known path.
 import { lookup as systemLookup } from 'node:dns/promises';
+import https from 'node:https';
+import { isIP } from 'node:net';
 import { safeDiagnostic } from './diagnostic.mjs';
 
 const reason = error => safeDiagnostic(error?.cause?.code ?? error?.message ?? String(error), 120);
 
-export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup, intervalMs = 5000, now = () => performance.now() }) {
+// Gozar's error and the route it may carry, in one line. Gozar keeps no reason for a failed check, so this is all of it.
+export function describeRouteError(error) {
+  const parts = [`code=${error?.code ?? 'none'}`, `message=${error?.message ?? 'none'}`];
+  if (error?.nextAction) parts.push(`next=${error.nextAction.id ?? error.nextAction.kind}`);
+  if (error?.reason) parts.push(`reason=${error.reason}`);
+  const route = error?.route;
+  if (route) parts.push(`route state=${route.state} routeState=${route.routeState} verification=${route.verification?.status} checks=${route.verification?.checks?.join(',') || 'none'} cleanup=${route.cleanup?.state}`);
+  for (let cause = error?.cause, depth = 0; cause && depth < 3; cause = cause.cause, depth += 1) parts.push(`cause=${cause.code ?? cause.message}`);
+  return parts.join(' ');
+}
+
+const get = (url, options = {}) => new Promise((resolve, reject) => {
+  const request = https.get(url, { ...options, agent: false, signal: AbortSignal.timeout(5000) }, response => {
+    let body = '';
+    response.setEncoding('utf8').on('data', chunk => { if (body.length < 32_768) body += chunk; })
+      .on('end', () => resolve({ status: response.statusCode, body })).on('error', reject);
+  });
+  request.on('error', reject);
+});
+
+// Gozar proves an address as an outsider would reach it: it asks the public resolver at 1.1.1.1 over HTTPS and connects
+// to the answer, not to what this computer's own resolver says. This asks the same way and says where it stopped.
+export async function asGozarSees(origin, getImpl = get) {
+  const url = new URL('/.well-known/oauth-authorization-server', origin);
+  let said = 'public DNS at 1.1.1.1';
+  try {
+    const answer = await getImpl(`https://1.1.1.1/dns-query?name=${encodeURIComponent(url.hostname)}&type=A`, { headers: { accept: 'application/dns-json' } });
+    const document = JSON.parse(answer.body);
+    const addresses = (document.Answer ?? []).filter(item => item.type === 1 && isIP(item.data) === 4).map(item => item.data);
+    said += ` HTTP ${answer.status}, status ${document.Status}, ${addresses.length} addresses`;
+    if (!addresses.length) return said;
+    said += '; HTTPS to that address';
+    const response = await getImpl(url, { lookup: (_name, options, done) => options.all ? done(null, [{ address: addresses[0], family: 4 }]) : done(null, addresses[0], 4) });
+    return `${said}: HTTP ${response.status}`;
+  } catch (error) { return `${said}: failed (${reason(error)})`; }
+}
+
+export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup, publicCheck = lookup === systemLookup ? asGozarSees : null, intervalMs = 5000, now = () => performance.now() }) {
   const started = now();
   // One line, whatever the text holds. A log that cannot be written must not decide anything about the route.
   const note = text => {
@@ -21,15 +60,16 @@ export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup,
   };
   const probe = async origin => {
     const name = new URL(origin).hostname;
-    const [dns, https] = await Promise.all([
+    const [dns, http, outside] = await Promise.all([
       timed(async () => `${(await lookup(name, { all: true })).length} addresses`),
       timed(async () => {
         const response = await fetchImpl(`${origin}/.well-known/oauth-authorization-server`, { headers: { connection: 'close' }, redirect: 'manual', signal: AbortSignal.timeout(5000) });
         void response.body?.cancel().catch(() => {});
         return `HTTP ${response.status}`;
       }),
+      publicCheck ? timed(() => publicCheck(origin)) : null,
     ]);
-    if (timer !== null) note(`seen from this computer: DNS ${dns}; HTTPS ${https}`);
+    if (timer !== null) note(`seen from this computer: DNS ${dns}; HTTPS ${http}${outside ? `; ${outside}` : ''}`);
   };
   return {
     note,
