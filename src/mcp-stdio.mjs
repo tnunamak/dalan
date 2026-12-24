@@ -417,14 +417,16 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
   return { text: `${prefix}${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
 }
 
+// A worker's words stand in the value itself or, in the history of a continuing worker, in its rows.
+const repeatsReport = value => hasReportText(value) || Array.isArray(value?.work) && value.work.some(hasReportText);
+
 // The one exit for tool results: every message and value is redacted, success or error.
 const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
   if (isError && typeof value?.code === 'string')
     value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
-  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,
-    reportNotice&&!isError&&(hasReportText(value)||ownerHistory&&Array.isArray(value?.work)&&value.work.some(hasReportText)));
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&repeatsReport(value));
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
