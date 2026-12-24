@@ -11,7 +11,7 @@ import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-prob
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
-import { noteReceipt, producerReceipts } from '../src/receipt-index.mjs';
+import { producerReceipts } from '../src/receipt-index.mjs';
 import { fixtureOAuthHttpAllowed, readEnv } from '../src/env.mjs';
 import { parseResumeAddress } from '../src/destinations/index.mjs';
 import { metricsClientTimeoutMs } from '../src/metrics-deadline.mjs';
@@ -424,8 +424,6 @@ function acpReceipt(id) {
 function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null,wakeIntent=null,workerPush=false) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
-  const staleIndex=noteReceipt(receipts,path.basename(file),producer,delivery.startsWith('t3:')?delivery.slice(3):null);
-  if(staleIndex) console.error(`dalan: warning: cannot update or remove ${staleIndex}; delete it, or a session's inbox may not list this job`);
   try {
     const fd=fs.openSync(file,'wx',0o600);
     try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{}),...(workerPush?{worker_push:true}:{})})+'\n'); fs.fsyncSync(fd); }
