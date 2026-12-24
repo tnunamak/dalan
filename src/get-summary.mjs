@@ -2,7 +2,7 @@ import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { formatUseStates } from './owner-use.mjs';
 import { verificationLines, verificationSummary } from './forge-verification.mjs';
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
-import { REPORT_NOTICE_LINE } from './owner-report-return.mjs';
+import { quoted, REPORT_NOTICE_LINE, workerLines } from './owner-report-return.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -13,7 +13,14 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   const lines = [`Job ${id}: ${waiting[0]?.message ?? state}`, ...waiting.slice(1).map(q => `  ${q.message}`)];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
-  if (job.attempts?.list?.length) {
+  if (job.moved_notice) lines.push(job.moved_notice);
+  // Dalan's own word on a job that waits or that it stopped. A message can fail to arrive; this stays with the job.
+  if (job.dalan_notice) lines.push(job.dalan_notice);
+  if (job.runs?.length) {
+    lines.push(`${job.runs.length} attempt${job.runs.length === 1 ? '' : 's'} so far:`);
+    for (const [i, run] of job.runs.entries()) lines.push(`  ${i + 1}. ${run.worker}: ${run.words}`, ...(run.note ? [`     ${run.note}`] : []),
+      ...(run.partial ? [`     Its partial report (not the result of this job). ${REPORT_NOTICE_LINE}`, workerLines(run.partial)] : []));
+  } else if (job.attempts?.list?.length > 1) {
     lines.push(`Attempts (${job.attempts.list.length} of at most ${job.attempts.cap}):`);
     for (const a of job.attempts.list) lines.push(`  ${a.number}. ${a.worker}: ${a.stage}${a.expired ? ' (expired, not proved stopped)' : ''}${a.end_reason ? `, ended ${a.end_reason}${a.tool ? ` (${a.tool})` : ''}` : ''}`);
     if (job.attempts.outcome === 'tool_unavailable') lines.push(`  No attempt left: verified workers were ${job.attempts.verified_workers?.join(', ') || 'none'}`);
@@ -21,7 +28,9 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (job.timing?.first_substantive_at) lines.push(`Work started: ${job.timing.first_substantive_at}`);
   else if (job.timing) lines.push('Work started: unknown (no start receipt observed)');
   if (job.timing?.ended_at) lines.push(`Job ended: ${job.timing.ended_at}`);
-  if (!job.test_summary && job.host_check_availability?.cause === 'job_execution_mode')
+  // The line starts "Tests:" when Dalan has something of its own to say about them; a quote alone replaces nothing.
+  const tested = typeof job.test_summary === 'string' && job.test_summary.startsWith('Tests:');
+  if (!tested && job.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (job.result_delivery?.delivery === 'unknown')
     lines.push(`Result delivery: unknown (${job.result_delivery.uncertain_reason ?? 'no reason recorded'}). The result is recoverable: ${cli} inbox`);
@@ -34,20 +43,20 @@ export function formatGetSummary(job, { id, cli, platform = process.platform }) 
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary || report?.result) lines.push(REPORT_NOTICE_LINE);
-  if (report?.summary) lines.push(`Summary: ${report.summary}`);
-  if (report?.result) lines.push('', report.result);
+  if (report?.summary) lines.push('Summary:', workerLines(report.summary));
+  if (report?.result) lines.push('', workerLines(report.result));
   if (typeof job.test_summary === 'string') lines.push('', job.test_summary);
   const workerRuns = workerRunEvidenceLines(job);
   if (workerRuns.length) lines.push('', ...(platform === 'darwin' && job.worker_runs?.length ? ['The worker says it ran these commands:'] : []), ...workerRuns);
-  const checked = verificationLines(job.verification_evidence).filter(line => !job.test_summary || line.startsWith('Published head:'));
+  const checked = verificationLines(job.verification_evidence).filter(line => !tested || line.startsWith('Published head:'));
   if (checked.length) lines.push('', ...checked);
-  const verification = job.test_summary ? [] : checkEvidenceLines(report?.delegated_result?.verification, report?.delegated_result?.receipts?.e5_check_runs, cli);
+  const verification = tested ? [] : checkEvidenceLines(report?.delegated_result?.verification, report?.delegated_result?.receipts?.e5_check_runs, cli);
   if (verification.length) lines.push('', ...verification);
   if (!report?.retention?.retain_until && (state === 'queued' || state === 'claimed')) lines.push('', ordinaryRetentionStatement);
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
-  if (!waiting.length && asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
+  if (!waiting.length && asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${quoted(n.trim())}`), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
@@ -160,12 +169,15 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
   if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
   if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600`;
-  if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}`;
+  // Who had the job before, in a line of its own.
+  const moved = result?.moved_notice ? `\n${result.moved_notice}` : '';
+  if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}${moved}`;
+  if (state === 'cancelled' && result.dalan_notice) return `Job ${id}: cancelled. ${result.dalan_notice}${moved}`;
   const tail = state === 'cancelled' ? '' : `. Read it with: ${cli} get ${id}`;
   const verified=result?.delegated_result?.verification;
   const settled=['passed','failed','not_run'].includes(verified?.state)&&verified.reason!=='verification_pending';
   const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
   const evidence=verificationSummary(result?.verification_evidence);
-  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}`;
+  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}${moved}`;
 }

@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { terminalSafe } from './terminal-safe.mjs';
+import { terminalSafe, workerLines } from './terminal-safe.mjs';
 import { waitForChildExit } from './child-exit.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
 import { registerSecret } from './redaction.mjs';
@@ -513,13 +513,13 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         const connection = JSON.parse(await dalan(['connect', 'list', '--json'])).connections?.find(c => c.worker === HOSTED_WORKER && c.revoked_at === null);
         const proven = current.report?.outcome === 'completed' && result.includes(phrase) && approvedConnection !== null && connection?.connection_id === approvedConnection;
         if (!proven) {
-          say(`\nThe hosted client finished ${requestId}, but not as the demo asked (outcome ${terminalSafe(String(current.report?.outcome ?? 'unknown'))}). Not counting this as a confirmed run. Report:\n${terminalSafe(result || '(empty)')}`);
+          say(`\nThe hosted client finished ${requestId}, but not as the demo asked (outcome ${terminalSafe(String(current.report?.outcome ?? 'unknown'))}). Not counting this as a confirmed run. Report:\n${workerLines(result || '(empty)')}`);
           say('Ctrl-C stops the trial.');
           await untilStopRequested();
           break;
         }
         say('Hosted worker completed the demo.');
-        say(`Report: ${terminalSafe(result)}`);
+        say(`Report:\n${workerLines(result)}`);
         if (trialEndsAt !== null) say('This address is temporary (3 hours at most). To keep using Dalan: dalan service install. It starts fresh: save results you need, stop the trial and connect your hosted agent again.');
         const answer = await askOnce('Accept this result? [y/N] ');
         if (answer?.trim().toLowerCase() === 'y') { await dalan(['decide', requestId, 'accepted']); say(`Recorded as accepted. The trial stays available until you press Ctrl-C.`); }

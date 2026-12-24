@@ -79,6 +79,17 @@ test('a click makes the worker while Dalan runs, with the least rights written d
   assert.equal(JSON.parse(world.must('get', id, '--json')).target_worker, 'local');
 });
 
+// The click signs the lender in at once, so it is the only worker that is connected: still not the one Dalan picks.
+test('with several workers of your own, Dalan picks one of them for a job that names none, never a lender', async t => {
+  const world = await appWorld(t);
+  world.must('worker', 'add', 'mine');
+  const app = await world.start();
+  await app.standing();
+  assert.equal((await app.approve(lender())).ok, true);
+  const id = JSON.parse(world.must('submit', '--brief', 'Which colour?', '--consumer', 'owner-digest', '--json')).request_id;
+  assert.ok(['local', 'mine'].includes(JSON.parse(world.must('get', id, '--json')).target_worker));
+});
+
 test('the same click twice gives the same approval, in one run and after a restart; other contents are refused', async t => {
   const world = await appWorld(t);
   let app = await world.start();

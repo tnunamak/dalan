@@ -10,7 +10,7 @@ import {INVALID_SUBMIT_CONTROLS,validateSubmitControls,validateSubmitWaiting} fr
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
-import {checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
+import {blockedReportReason,checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {pendingRequesterGet,requesterWaitDisposition} from './requester-result-view.mjs';
 import { createOwnerWaitResponses } from './owner-wait-response.mjs';
 import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
@@ -80,8 +80,8 @@ import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorker
 import { startLine } from './worker-prompt.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
-import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderNames } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
-import {resolveContinuingWorker} from './workers.mjs';
+import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import {resolveContinuingWorker,choosableWorkers,undeclaredWorkerNotices,earlierWorkerRefusal} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
@@ -101,7 +101,7 @@ import { NOTE_ACKS_HINT, advertiseToolList, selectWorkerToolList } from './worke
 import { confinedDescriptorCapability, confinedWorkspaceTools } from './confined-descriptor.mjs';
 import { Workspace, NOT_IDENTIFIED, endedCheckAvailability, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
-import { ownerBuildRead, isExactOwnerArtifact } from './owner-report-return.mjs';
+import { ownerBuildRead, isExactOwnerArtifact, REPORT_NOTICE } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
@@ -112,6 +112,7 @@ import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detache
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
+import {movedFinishReplay,lateRefusalReply,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -136,6 +137,7 @@ import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun, settleOverdueVerifications, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { admittedW5, checkPreparation, readW5Admission } from './w5-admission-contribution.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
+import { createPinCopier } from './pin-copy.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
@@ -335,8 +337,10 @@ if(t3ToolsEnabled&&!legacyProfile) {
 }
 function currentRepoPolicy() {
   if(!legacyProfile&&!fs.existsSync(workersFile)) throw new Error('worker profile disappeared; repository policy is unavailable');
-  return loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true,
+  const profile=loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true,
     builtinConnectionIds:worker=>as.store.liveConnectionIds(worker)});
+  profile.lenders=workers.lenders; // so that a refusal lists no lender either
+  return profile;
 }
 // Only the private owner socket returns the config declarations, without
 // auditing repository grants, resolving connection identities or changing settings.
@@ -381,6 +385,7 @@ const store = new Store(bridgeDb,{
   ...(readEnv('DALAN_WORKSPACE_RECLAIM')==='1'?{workspaceReclaimGate:{enabled:true}}:{}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
+  copyRepositoryPin:createPinCopier({ready:pinOffers.ready}),
   readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),
   publicationBar:(repo,effect)=>{try{return publicationBar({grant:readMaterializeGrant(path.join(configDir,'materialize.json')),repo,effect,standing:true});}catch(error){return {code:error.local_code,message:error.message};}},
   upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true}),managedUpdate:pendingUpdate(home)?.phase==='switched',backupMigration:pendingBackupMigration(home)},
@@ -763,6 +768,8 @@ if(!t3ToolsEnabled)for(const [worker,profile] of workers.workers)if(profile.capa
   log({kind:'t3_tools_disabled',worker,setting:'DALAN_ENABLE_T3_TOOLS=1'});
   console.error(`dalan: startup WARNING: worker "${worker}" has t3 capability but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1`);
 }
+const workerSettingNotices=undeclaredWorkerNotices(workers,workersFile);
+for(const notice of workerSettingNotices) console.error(`dalan: startup NOTICE: ${notice}`);
 if(t3ToolsEnabled)for(const [worker,profile] of workers.workers)if(profile.capabilities.has('t3')) console.error(`dalan: startup NOTICE: worker "${worker}" holds the t3 capability: its T3 authority is limited by live job destinations and tool grants.`);
 const startupPolicy=currentRepoPolicy();
 for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?.repos.length===0) {
@@ -786,8 +793,9 @@ if(builtinMode) {
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
-// Workers made for lenders. A job that names no worker never goes to one, also in a run without the line.
-if(as) workers.lenders=lenderNames(configDir);
+// Workers made for lenders. A job that names no worker never goes to one, also in a run without the line or without the
+// built-in sign-in.
+workers.lenders=lenderRecord(configDir,log);
 // The old sign-in ends before a trial's Dalan listens (a saved route may already point here); a failure ends the start.
 if(trialWorker) endTrialSignIn('Trial sign-in of an earlier run ended.');
 // Wake signal for hook-driven workers: built-in mode only, so oauth and legacy modes have no such route.
@@ -864,20 +872,22 @@ function workerWorkspaceAllowed(worker,requestId=null) { const policy=repoPolicy
 // Claim guidance and the unread-repository finish check point a worker at workspace reads only when it has them.
 store.workspaceReads=(worker,requestId)=>workspaceEnabled&&workerWorkspaceAllowed(worker,requestId);
 function hasWorkspaceFinishEvidence(requestId) {
-  return !!store.db.prepare(`SELECT
-    EXISTS(SELECT 1 FROM workspaces WHERE request_id=?) OR
-    EXISTS(SELECT 1 FROM check_jobs WHERE request_id=?) OR
-    EXISTS(SELECT 1 FROM check_runs WHERE request_id=?) OR
-    EXISTS(SELECT 1 FROM artifacts WHERE request_id=?) AS present`).get(requestId,requestId,requestId,requestId).present;
+  return store.attemptWork(requestId).rows(store.db.prepare(`SELECT claim_id FROM workspaces WHERE request_id=? UNION ALL
+    SELECT claim_id FROM check_jobs WHERE request_id=? UNION ALL SELECT claim_id FROM check_runs WHERE request_id=? UNION ALL
+    SELECT claim_id FROM artifacts WHERE request_id=?`).all(requestId,requestId,requestId,requestId)).length>0;
 }
 const jobEnded=response=>['finished','cancelled'].includes(response.status);
 function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);
+  if(workerSurface) response=store.forNextWorker(response);
   const artifacts=store.sealedUploads(response.request_id,{clientIds:workerSurface});
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
   if(workerSurface) for(const artifact of artifacts) delete artifact.origin_claim_id;
-  if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
-  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
+  if(!workerSurface) artifacts.push(...store.attemptWork(response.request_id).rows(store.db.prepare("SELECT id,claim_id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id)).map(({claim_id,...row})=>row));
+  // What an earlier worker changed is no part of this job's files, so the owner's read lists it apart: the command that
+  // fetches it then knows its job.
+  const setAside=workerSurface?[]:store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='set-aside-patch' ORDER BY created_at,id").all(response.request_id);
+  const checks=store.attemptWork(response.request_id).rows(store.db.prepare("SELECT j.claim_id job_claim,j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id),'job_claim').map(({job_claim,...row})=>row).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&!store.isProtocolJob(response.request_id)&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
     ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' '),
@@ -889,7 +899,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   if(attached.length) noteAttachedClaimTools(store,response,{worker,subject,connectionId,names:attached});
   const lentRunList=lentTools.runsFor(response.request_id,{masked:workerSurface});
   const lentFields={...(attached.length?{available_tools:attached,tool_guidance:'Discover the attached tools and their classes with list_tools. Use call_tool_read with the current claim_id for snapshots (no idempotency_key). Use call_tool_write for commands; then use run_follow and run_files. A started command keeps going if your turn ends.'}:{}),...(lentRunList.length?{runs:lentRunList}:{})};
-  const enriched={...response,...questionGuidance,...pinReadiness,...lentFields,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
+  const enriched={...response,...questionGuidance,...pinReadiness,...lentFields,artifacts,...(setAside.length?{set_aside_artifacts:setAside}:{}),checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
   if(!workspaceEnabled||(response.assignment?.execution_scope!=='implementation'&&!(execution==='host'&&isFilteredHostRead(response.assignment)))) return enriched;
   if(workerSurface&&workspaceAllowed===null) {
     try { workspaceAllowed=workerWorkspaceAllowed(worker,response.request_id); }
@@ -1346,7 +1356,9 @@ function answerRegisteredWaiter(res,requestId) {
   if(ownerWaitResponses.check(res,requestId)) return json(res,200,waitSummary(requestId));
 }
 function artifactIdsFor(requestId, report) {
-  const ids=new Set(store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND sealed=1 ORDER BY id").all(requestId).map(row=>row.id));
+  // Not what an earlier worker of the job uploaded, ran or changed: the sender reads that only by its own ID.
+  const ids=new Set(store.attemptWork(requestId).rows(store.db.prepare("SELECT id,claim_id,kind FROM artifacts WHERE request_id=? AND sealed=1 ORDER BY id").all(requestId))
+    .filter(row=>row.kind!=='set-aside-patch').map(row=>row.id));
   const evidence=report?.workspace_evidence;
   if(evidence?.patch_artifact?.artifact_id) ids.add(evidence.patch_artifact.artifact_id);
   for(const artifact of evidence?.artifacts??[]) if(artifact?.id) ids.add(artifact.id);
@@ -1377,7 +1389,7 @@ function hostCheckSummary(requestId,report) {
     END AS checked_diff
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
-  const checks=rows.map(c=>{
+  const checks=store.attemptWork(requestId).rows(rows).map(c=>{
     // The projection fails closed when the snapshot cannot name its base.
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
       publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;
@@ -1398,10 +1410,10 @@ function waitSummary(requestId, attention=null) {
   if(body?.break_id) return {...breakWaitReply(body.break_id,body.request_ids,note),request_id:requestId,...store.continuingAttribution(requestId)};
   const {status,checking,report}=requesterWaitDisposition(store,row,note);
   const failure=checking?{failure_type:null,failure_type_source:null}:store.failureFields(requestId);
-  const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
+  const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status});
   const testSummary=report?buildTestSummary(row):null;
-  return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId)}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId)}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -2273,10 +2285,27 @@ const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWo
 // stated-minutes.mjs: the workers this job could go to instead are named, so the sender can choose at once. A job already stored is never judged again.
 const knownRequest=id=>typeof id==='string'&&(store.hasAssignment(id)||hasHeldFollowup(store.db,id)||!!store.pullQueue.row(id));
 const namedWorker=name=>{try{return name===undefined?submitTarget(workers)??'dot':submitFreshExplicitTarget(workers,name);}catch{return null;}}; // no or an unknown name gets its own refusal later
+// A follow-up, correction or replacement goes to a worker the sender names. When the sender named none and holds the
+// earlier job's token, the refusal says which worker had that job, so the flag can be copied. Never picks it for them.
+function linkedSubmitTarget(requested,{follows,revises,supersedes},payload) {
+  try { return submitTarget(workers,requested); }
+  catch(error) {
+    const link=follows??revises??supersedes;
+    if(requested!==undefined||link===null) throw error;
+    const id=link.prior_id??link.target_id;
+    let name;
+    try {
+      store.owner(id,link.prior_token??link.target_token);
+      name=store.get(id).target_worker;
+      assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); assertRepoAllowed(name,payload);
+    } catch { throw error; }
+    throw earlierWorkerRefusal(workers,name,id);
+  }
+}
 function refuseStatedMinutes(worker,minutes,payload) {
   const longest=redeliveryLimits.workerLongestStatedMinutes;
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
-  const others=payload===null?[]:[...workers.workers.keys()].filter(name=>{
+  const others=payload===null?[]:ownWorkers(workers).filter(name=>{
     if(name===worker||tooLongFor(longest,name,minutes)) return false;
     try { assertTarget(repoPolicyFor(payload),name); store.relationshipForSubmission(name); if(Array.isArray(payload?.inputs)&&payload.inputs.length) assertRepoAllowed(name,payload); return true; } catch { return false; } });
   throw statedMinutesRefusal(longest,worker,minutes,others);
@@ -2406,6 +2435,26 @@ async function trackRestartEffect(run) {
   finally { admittedInFlight--; }
 }
 
+// The three ways a worker says its provider refused for safety. The reply when that run has already ended, else null.
+function lateRefusalCall(name,a,{worker,subject}) {
+  const through=name==='call_tool_write'&&a?.tool===refusalRegistration.name;
+  const call=through?'finish':name;
+  // The tool's arguments carry the reason in result, so they get the summary a finish would derive from it.
+  const sent=through?repairArguments(call,{...a.arguments,outcome:PROVIDER_REFUSAL}).args
+    :call==='finish'||call==='release'?repairArguments(call,a).args:null;
+  if(typeof sent?.request_id!=='string'||typeof sent.claim_id!=='string') return null;
+  const actor={subject,worker};
+  let reply=null;
+  if(call==='release'&&sent.end_context?.detail==='refused') {
+    if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor,'safety',{release:true,words:sent.note}))
+      reply={...lateRefusalReply(sent.request_id,sent.claim_id),released:true,epoch:sent.epoch};
+  } else if(call==='finish') {
+    reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
+      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type},actor);
+  }
+  if(reply) notifyAttachedWaiter(sent.request_id);
+  return reply;
+}
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
 async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
@@ -2578,15 +2627,27 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   if(name==='finish'&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
     if(oauth)needScope(principal,scopeFor(name));
     store.assertWorkerFinishNotRevoked(a.request_id,a.claim_id,principal.subject,worker,principal.builtin?(principal.connection_id??''):null);
+    // Amendment 13: the exact report that moved a job gets the same answer again, before the job is hidden from its old worker.
+    const sent=repairArguments(name,a).args;
+    const moved=movedFinishReplay(store.db,a.request_id,a.claim_id,principal.subject,worker,
+      {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type,artifactIds:sent.artifact_ids});
+    if(moved) return moved;
   }
+  const named=a;
+  // A release that handed the job on is repeated by a worker the job no longer names; its own receipt still answers it.
+  const releasedBefore=name==='release'&&typeof a?.request_id==='string'&&store.hasOwnRelease(a.request_id,a.claim_id,principal.subject,worker);
   if(a&&typeof a==='object') {
-    if(typeof a.request_id==='string'&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
+    if(typeof a.request_id==='string'&&!releasedBefore&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
     if(typeof a.message_id==='string'&&!store.mayAct(worker,a.message_id)) a={...a,message_id:absentId};
   }
   const repaired=repairArguments(name,a);
   a=repaired.args;
   validate(name,a,registryDefinition??undefined);
   if(oauth) needScope(principal,scopeFor(name));
+  // Amendment 13: a safety refusal counts also from a run that has ended. Read by the ID as sent: the job is already hidden
+  // above from a worker that no longer has it.
+  const refusedLate=lateRefusalCall(name,named,principal);
+  if(refusedLate) return refusedLate;
   if(disabled.has(name)&&!workspaceHost.available) throw confinedWorkspaceUnavailable();
   if(disabled.has(name)&&!(workspaceEnabled&&workerWorkspaceAllowed(worker,a?.request_id))) throw new Error(refusalText('capability_not_enabled',`Tool ${name} needs workspace tools, which are not enabled for this worker.`));
   if(a.request_id===absentId&&disabled.has(name)) throw new Error('assignment not found');
@@ -2783,7 +2844,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(projected.holds_your_slot===true)return projected;
       const slot=store.workerSlotFacts(status,worker,subject);
       // Slot ownership is a status fact about the caller's own live claim; it carries no claim data and no private response.
-      return {...projected,holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,
+      return {...projected,...(store.cancelledBySender(requestId,subject,worker)?{cancelled_by_sender:true}:{}),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,
         claim_lease:a.claim_id?{mode:'not_current',renewed:false}:{mode:'request_only'},guidance:slot.holds_your_slot?
           'Status only: this read does not prove a current grant. Do not use another claim ID.':slot.slot_note};
     }
@@ -2817,9 +2878,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'release': {
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      // As for a finish: the copy the move needs is made while the server answers other calls.
+      if(a.end_context?.detail!=='refused') await store.readyMove(requestId,claimId,worker);
       const receipt=store.releaseWorkerClaim(requestId,claimId,a.epoch,a.note,{subject,worker,connectionId,endContext:a.end_context});
-      if(!receipt.duplicate&&/^\s*(?:BLOCKED:|QUESTION:)/im.test(Store.clipBytes(a.note??'',NOTE_MAX)))
-        notifyAttachedWaiter(requestId);
+      // The release may carry the worker's own question, or be the point where Dalan has something to say or ends the job.
+      if(!receipt.duplicate) notifyAttachedWaiter(requestId);
       return receipt;
     }
     case 'ask_question': {
@@ -2839,6 +2902,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         workspaceFence();
         const finishFence=()=>store.assertFinishConnection(requestId,claimId,subject,worker,connectionId,{finishing:true});
         finishFence();
+        // A finish that may pass the job on waits for the next worker's copy of the repository here, not inside the write.
+        if(finishEnds(store.db,requestId,{outcome:a.outcome,reason:blockedReportReason(a.summary),failureType:a.failure_type,patched:false})) {
+          await store.readyMove(requestId,claimId,worker);
+          finishFence();
+        }
         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
         const existing=findExisting();
         // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.
@@ -2963,7 +3031,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           receipt=storeFinish();
         }
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
-        if(receipt.deferred) return {...receipt,...repaired.marks};
+        if(receipt.deferred||receipt.moved) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
         notifyAttachedWaiter(requestId);
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
@@ -3665,7 +3733,7 @@ const adminServer=http.createServer(async(req,res)=>{
         catch { return {notAllowed:namedRepo()}; }
       };
       const unnamedChange=()=>{
-        const configured=[...workers.workers.keys()], passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
+        const configured=ownWorkers(workers), passes=check=>name=>{ try { check(name); return true; } catch { return false; } };
         const ruled=configured.filter(passes(name=>{ assertTarget(repoPolicyFor(payload),name); assertRepoAllowed(name,payload); }));
         const allowed=ruled.filter(passes(name=>store.relationshipForSubmission(name)));
         return {repo:namedRepo(),configured,allowed,ended:allowed.length?[]:ruled,alsoEnded:ruled.length?[]:configured.filter(relationshipEnded)};
@@ -3761,15 +3829,36 @@ const adminServer=http.createServer(async(req,res)=>{
       const freshExplicit=!continuingSelection&&!retry&&body.worker!==undefined&&
         body.subagent_id===undefined&&subagentGrant===null&&follows===null&&revises===null&&supersedes===null&&
         body.relationship_id===undefined&&commandKey===null&&!Object.hasOwn(payload,'protocol');
-      const target=continuingSelection&&!legacyContinuing
+      // Amendment 13: a new job that names no worker goes to one Dalan picks among those allowed for it, and can pass on later.
+      // A follow-up, correction or replacement keeps the rule that the sender names it.
+      const unnamed=!continuingSelection&&redeliveryLimits.carryJobs&&body.worker===undefined&&body.relationship_id===undefined&&
+        body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
+        !Object.hasOwn(payload,'protocol')&&!workers.legacy&&ownWorkers(workers).length>1;
+      const pickWorker=()=>{
+        const names=choosableWorkers(workers,payload.execution_scope);
+        const who={consumer:consumer??null,scope:payload.execution_scope};
+        const ranked=preferredWorkers(store,names,who).map(w=>candidate(w,true)).filter(Boolean);
+        if(ranked.length) return resolveContinuingWorker({candidates:ranked,refusals});
+        // Nothing is connected yet: queue for a worker that is allowed, as a named submit would.
+        const fits=preferredWorkers(store,names,who).filter(w=>!tooLongFor(redeliveryLimits.workerLongestStatedMinutes,w,statedMinutes)&&
+          allowedNow(store,w,payload,{execution:jobExecution,requiredCapabilities}));
+        // One whose relationship ended is picked only when no other fits; the send then says why it is refused.
+        const allowed=fits.find(w=>!relationshipEnded(w))??fits[0];
+        if(allowed) return allowed;
+        const why=[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ');
+        throw new Error(`no worker is allowed for this job${why?` (${why})`:''}; allow one with dalan worker allow NAME OWNER/REPO, or name a worker with --worker NAME`);
+      };
+      const target=unnamed
+        ? (retry?storedTarget:pickWorker())
+        : continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
-              autoAllowed?autoCandidates().map(w=>candidate(w,true)).filter(Boolean):[],
+              autoAllowed?preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean):[],
             unavailableCandidate,
             pinnedEnded:!routingBinding&&body.worker!==undefined?pinnedEnded(body.worker):undefined,
             unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
-        : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
+        : freshExplicit?submitFreshExplicitTarget(workers,body.worker):linkedSubmitTarget(body.worker,{follows,revises,supersedes},payload);
       // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
       // (a fresh install's worker has not pulled yet), but the reply says so, so the wait is never silent. Pinned offers are unchanged.
       let pickupWarning=null;
@@ -3846,7 +3935,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew&&dryRun) store.relationshipForSubmission(target,body.relationship_id??null);
       // Reject immutable retry conflicts using the persisted binding before any external destination inspection.
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
-      const exactRetry=store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
+      // A sender that named no worker is not held to the one the job is with now: it may have passed on since.
+      const namedTarget=unnamed||routed?undefined:target;
+      const exactRetry=store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,retry?namedTarget:target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
       validateSubmitWaiting(body,{exactReplay:commandKey!==null&&exactRetry?.duplicate===true});
       const assignedWorker=storedTarget??target??'dot';
       const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
@@ -3998,9 +4089,9 @@ const adminServer=http.createServer(async(req,res)=>{
       // A concurrent exact submission may have committed while preflight ran.
       // Reuse that owner-authorized row; capacity is not immutable identity.
       let commitTarget=target;
-      if(routed&&store.hasAssignment(payload.request_id)){
+      if((routed||unnamed)&&store.hasAssignment(payload.request_id)){
         store.owner(payload.request_id,owner);
-        commitTarget=store.get(payload.request_id).target_worker;
+        commitTarget=undefined;
       }
       if(scopeApproval&&!store.hasAssignment(payload.request_id)) {
         const snapshot=scopePreview(submitted,commitTarget??'dot',scopeApproval.snapshot.exceeds);
@@ -4029,7 +4120,9 @@ const adminServer=http.createServer(async(req,res)=>{
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
             threadMessages.record(payload.request_id,requesterThread);
-            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
+            const submitOnce=()=>submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null,
+              // A job with attached tools stays with its worker: the tools were granted to that one.
+              {named:!(unnamed||routed)||body.relationship_id!==undefined||attachPrepared!==null,minutes:statedMinutes});
             try {result=submitOnce();} catch(error) {
               // Local transactional insertion is the only fallback point. An
               // existing/uncertain row is never replaced or submitted again.
@@ -4062,7 +4155,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const stamped=store.db.prepare('SELECT delivery,consumer,required_capabilities FROM assignments WHERE request_id=?').get(payload.request_id);
       const storedCapabilities=JSON.parse(stamped?.required_capabilities??'[]');
       // target_branch: the branch the requester selected for publication, frozen at admission, or null when the job named none (M-509).
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+      // Information only: nothing is refused or re-routed here.
+      const workerRecordNote=sameJobWorkerRecord(store,{worker:store.db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(payload.request_id)?.target_worker,
+        consumer:stamped?.consumer??consumer,named:body.worker!==undefined,payload:stored});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -4368,7 +4464,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),...(workerSettingNotices.length?{worker_setting_notices:workerSettingNotices}:{}),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});

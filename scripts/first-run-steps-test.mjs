@@ -122,9 +122,11 @@ test('repository tools turn on after install and keep the home', async () => {
   assert.deepEqual(JSON.parse(fs.readFileSync(workersFile, 'utf8')), raw);
   assert.equal(JSON.parse(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8')).enable_workspace, false);
 
-  // A service that does not come back is said so, with the place to look; the setting itself is kept.
-  await assert.rejects(setWorkspace({ home, enabled: true }, { ...seams, waitForSocket: async () => false }), /repository tools are on, but Dalan did not answer after the restart\. Look at: systemctl --user status /);
-  await setWorkspace({ home, enabled: false }, seams);
+  // A service that does not come back is said so, with the place to look; the setting goes back and the service starts as it was.
+  control.length = 0;
+  await assert.rejects(setWorkspace({ home, enabled: true }, { ...seams, waitForSocket: async () => false }), /Dalan did not answer after the restart, so repository tools were not turned on\. Look at: systemctl --user status /);
+  assert.match(fs.readFileSync(unitFile, 'utf8'), /DALAN_ENABLE_WORKSPACE=0/);
+  assert.deepEqual(control, [['daemon-reload', true], ['restart', true], ['daemon-reload', false], ['restart', false]]);
 
   // The installer names the command instead of a bare refusal when its flag disagrees with the receipt.
   await setWorkspace({ home, enabled: true }, seams);
@@ -145,6 +147,16 @@ test('a macOS service gets the same setting in its plist', async () => {
   assert.match(text, /<key>DALAN_ENABLE_WORKSPACE<\/key>\s*<string>1<\/string>/);
   assert.match(text, /<key>DALAN_GOZAR_SERVICE<\/key>\s*<string>0<\/string>/, 'the Gozar setting is kept');
   assert.deepEqual(control, ['stop', 'daemon-reload', 'restart']);
+
+  // launchd has stopped the service before the failure: it is started again, with the plist as it was.
+  control.length = 0;
+  let refuse = true;
+  await assert.rejects(setWorkspace({ home, enabled: false }, { platform: 'darwin', waitForSocket: async () => true, control: async (_receipt, action) => {
+    control.push(action);
+    if (action === 'restart' && refuse) { refuse = false; throw new Error('restart refused'); }
+  } }), /^Error: restart refused$/);
+  assert.equal(fs.readFileSync(plist, 'utf8'), text);
+  assert.deepEqual(control, ['stop', 'daemon-reload', 'restart', 'daemon-reload', 'restart']);
 });
 
 test('install with --enable-workspace lets the worker use repository tools', async () => {
@@ -184,4 +196,45 @@ test('self-update uses the package name from package.json', async () => {
       await assert.rejects(latestRelease({}, { registry: base }), /invalid Dalan release metadata/, 'a release of another package is refused');
     }
   } finally { registry.close(); }
+});
+
+test('a failed restart takes back the tools that this run gave, and the next run finishes', async () => {
+  const { home, config } = await ownAddressInstall('failed-restart');
+  const workersFile = path.join(config, 'workers.json');
+  const allowed = () => Object.fromEntries(Object.entries(JSON.parse(fs.readFileSync(workersFile, 'utf8')).workers).map(([name, worker]) => [name, worker.workspaceAllowed]));
+  const receipt = () => JSON.parse(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8'));
+  const actions = [];
+  const seams = { platform: 'linux', control: async (_receipt, action) => actions.push(action), waitForSocket: async () => true };
+  const noRestart = { ...seams, control: async (_receipt, action) => { if (action === 'restart') throw new Error('restart refused'); } };
+
+  // The unit, the receipt and the worker's setting all change in the same run: all go back.
+  await assert.rejects(setWorkspace({ home, enabled: true }, { ...seams, waitForSocket: async () => false }), /did not answer after the restart, so repository tools were not turned on\..*run this command again/i);
+  assert.deepEqual(allowed(), { assistant: undefined });
+  assert.equal(receipt().enable_workspace, false);
+  assert.equal((await setWorkspace({ home, enabled: true }, seams)).changed, true);
+  assert.deepEqual(actions.slice(-2), ['daemon-reload', 'restart']);
+  assert.deepEqual(allowed(), { assistant: true });
+
+  // Only a worker's setting changes: the one that had the tools before keeps them.
+  addWorker(workersFile, 'second');
+  await assert.rejects(setWorkspace({ home, enabled: true }, noRestart), /restart refused/);
+  assert.deepEqual(allowed(), { assistant: true, second: undefined });
+  assert.deepEqual((await setWorkspace({ home, enabled: true }, seams)).workers_granted, ['second']);
+
+  // After the tools were on once, a refused restart still leaves the next run its work, in both directions.
+  for (const [first, second] of [[false, true], [true, false]]) {
+    await setWorkspace({ home, enabled: first }, seams);
+    await assert.rejects(setWorkspace({ home, enabled: second }, noRestart), /restart refused\. Dalan could not be started again, so it may be stopped\. Run this command again\./);
+    assert.equal(receipt().enable_workspace, first);
+    actions.length = 0;
+    assert.equal((await setWorkspace({ home, enabled: second }, seams)).changed, true);
+    assert.deepEqual(actions, ['daemon-reload', 'restart']);
+  }
+});
+
+test('without an installed service the command says what to do', async () => {
+  const home = path.join(root, 'no-service');
+  for (const action of ['on', 'off']) await assert.rejects(serviceMain(['workspace', action, '--home', home], { platform: 'linux' }),
+    /^Error: No Dalan service is installed in .*no-service, so nothing was changed: a trial \(dalan try\) already has repository tools.*DALAN_ENABLE_WORKSPACE=1.*workspaceAllowed/);
+  assert.equal(fs.existsSync(home), false);
 });

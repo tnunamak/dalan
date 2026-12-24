@@ -185,7 +185,6 @@ function lenderWorkers({ file, profile, db, records, addWorker, readEntry, loadE
       records.rememberWorker(name); // before the file: a stop between the two leaves a name that a new click may use
       if (!readEntry(file, name)) addWorker(file, name, { workspaceAllowed: false });
       profile.workers.set(name, loadEntry(file, name));
-      profile.lenders.add(name);
       startRelationship(db, name);
       registerTools(name);
     },

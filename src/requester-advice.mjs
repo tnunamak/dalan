@@ -138,7 +138,7 @@ const facts = new Map(Object.entries({
   eligibility_unverified:['activation','The bridge could not show in time that this held job may be offered to its returning worker.','Nothing to do: a later poll offers it if time allows; otherwise it ends at its original deadline.'],
   principal_unverified:['activation','The caller does not name one verified worker credential.','Connect the worker with its own credential (`dalan connect start --worker NAME`), then poll again.'],
   settlement_deadline:['activation','The job reached its settlement deadline before it finished.','Read its outcome with `dalan get ID`; submit a new job if the work is still needed.'],
-  capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
+  capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise max_claimed_outer_assignments (or worker_max_claims for one worker) in limits.json.'],
   stale_question:['activation','This question is no longer open for answers.','Read current questions and answer the active question, if one is open.'],
   confirmation_required:['admission','The owner must confirm this exact job, so no job was made.','Ask your user. They confirm this one job with `dalan approve ID --revision DIGEST`; then send the same request. No job exists until then.'],
   confirmation_stale:['admission','The confirmation is no longer current.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],

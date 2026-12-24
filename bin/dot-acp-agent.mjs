@@ -3,7 +3,7 @@
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
-import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
+import { liveClaimQuestions } from '../src/live-claim-questions.mjs'; import { quoted, workerLines } from '../src/terminal-safe.mjs'; import { REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -848,7 +848,7 @@ async function waitLoop(s, ctl, say, client) {
       continue;
     }
     if (ctl.cancelled) return { cancelled: true };
-    if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${r.note ?? r.message?.text ?? r.text ?? r.status}\n\n`); continue; }
+    if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${REPORT_NOTICE_LINE}\n${workerLines(r.note ?? r.message?.text ?? r.text ?? r.status)}\n\n`); continue; }
     await relayProgress(s, ctl, say, row);
     if (ctl.cancelled) return { cancelled: true };
     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
@@ -950,7 +950,7 @@ async function relayProgress(s, ctl, say, row) {
   const pending = ctl.pending;
   for (let i = pending.progress_count ?? 0; i < progress.length; i++) {
     if (!currentTurn(s, ctl) || ctl.cancelled || ctl.pending !== pending) return;
-    if (!await say('agent_message_chunk', `${progress[i].note}\n\n`)) return;
+    if (!await say('agent_message_chunk', `${REPORT_NOTICE_LINE}\n${workerLines(progress[i].note)}\n\n`)) return;
     if (!currentTurn(s, ctl) || ctl.pending !== pending) return;
     pending.progress_count = i + 1;
     publishPending(s, ctl);
@@ -980,7 +980,7 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
     if (expectedRespondent === 'human_owner') {
       if (!ctl.humanNotices?.has(q.question_id)) {
         (ctl.humanNotices ??= new Set()).add(q.question_id);
-        await say('agent_message_chunk', `${JSON.stringify(identity)}: ${q.text}. This question requires the human owner; it cannot be answered by the parent agent.\n\n`);
+        await say('agent_message_chunk', `${JSON.stringify(identity)}: ${quoted(q.text)}. This question requires the human owner; it cannot be answered by the parent agent.\n\n`);
       }
       continue;
     }
@@ -994,8 +994,8 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
       try {
         if (elicitationUnsupported) throw Object.assign(new Error('method not found'),{code:-32601});
         response = await client.request(acp.methods.client.elicitation.create, {
-          sessionId:s.id, mode:'form', message:`${JSON.stringify(identity)}\n${q.text}`,
-          requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:q.text}}, required:['answer']},
+          sessionId:s.id, mode:'form', message:`${JSON.stringify(identity)}\n${REPORT_NOTICE_LINE}\n${workerLines(q.text)}`,
+          requestedSchema:{type:'object', properties:{answer:{type:'string', title:q.question_id, description:quoted(q.text)}}, required:['answer']},
         });
       } catch (error) {
         if (ctl.cancelled) return;
@@ -1047,7 +1047,7 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
   if (ctl.cancelled || savedOnly) return;
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {
     ctl.lastBlocker = notice.blocker_text;
-    await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);
+    await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text_is ? quoted(notice.blocker_text) : notice.blocker_text} (waiting; child turn held).\n\n`);
   }
 }
 async function readRowOrThrow(rid, signal, admission = false) {

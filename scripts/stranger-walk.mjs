@@ -252,7 +252,7 @@ function walker({ spec, home, commands, markdown, account }) {
       await run.until(new RegExp(`code\\s+${pairing.code}\\b[\\s\\S]*\\[y/N\\] `), 60_000);
       run.type('y\r');
       await workJob(url, await pairing.complete(), jobId, { claimant: 'stranger-walk', report: REPORT, signal });
-      await run.until(new RegExp(`Your worker finished ${jobId}\\. Report:\\s+${REPORT}[\\s\\S]*Accept this result\\? \\[y/N\\] `), 60_000);
+      await run.until(new RegExp(`Your worker finished ${jobId}\\. Report:\\s+\\| ${REPORT}[\\s\\S]*Accept this result\\? \\[y/N\\] `), 60_000);
       run.type('y\r');
       await run.until(/Recorded as accepted\.[\s\S]*The bridge stays up/, 60_000);
       run.type('\x03');

@@ -5,7 +5,7 @@ import {openAttemptLedger as open,planNextAttempt as move,assertCurrentAttemptGr
 const A={worker:'a',relationship:'r',repoGrant:'repo-a',scope:'read',reader:'reader',execution:'worker',capabilities:'read-only'};
 const B={...A,worker:'b',repoGrant:'repo-b'};
 const seed={enabled:true,job:'fixture',revision:1,deadline:20,cap:2,routes:[A,B],firstRoute:A,
-  publicReadOnly:true,ownerConsent:true,externalActions:false,attachments:false};
+  writesFenced:true,ownerConsent:true,externalActions:false,attachments:false};
 const plan={job:'fixture',revision:1,now:10,consent:true,route:B,available:true,generation:'g2',
   observation:{generation:'g2',ready:true,checkedAt:9,validThrough:10,route:B},
   retirement:{job:'fixture',number:1,kind:'durable_never_disclosed'}};
