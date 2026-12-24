@@ -7921,12 +7921,16 @@ export class Store {
     catch(error) { journalRetirementRefusal(this,error); throw error; }
   }
   // requeued: what a worker's own release or finish does with the job once it is queued again (hand it on, or end it).
-  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null}={}) {
+  // stopped: the exact run {claim_id,epoch} whose command the owner's own program on this computer has proved ended (`dalan worker
+  // run`, after a cut). Its deadline then protects nothing, so it ends with the claim, as at a voluntary release. A job that has
+  // passed to another run is refused.
+  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null,stopped=null}={}) {
     if(!this.db.isTransaction) throw new Error('claim abandonment requires a transaction');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
     if(a.status==='finished'||a.status==='cancelled') throw new Error('assignment is terminal');
     if(!old||a.status!=='claimed') throw new Error('no active claim');
+    if(stopped&&(old.claim_id!==stopped.claim_id||old.epoch!==stopped.epoch)) throw new Error('claim_superseded: another run holds this job now');
     if(fence && (a.status!=='claimed'||!old||old.claim_id!==fence.claim_id||old.epoch!==fence.epoch||
       old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
       old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
@@ -7996,6 +8000,7 @@ export class Store {
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
     if(silent) this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
       .run(at,this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,old.claim_id);
+    if(stopped) this.endLeaseNowInTransaction(id,old.claim_id);
     this.db.prepare("UPDATE assignments SET status='queued',reserve_hold=0 WHERE request_id=?").run(id);
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);

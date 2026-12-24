@@ -358,6 +358,15 @@ export async function runWorker(options, deps = {}) {
     try { await answered('release', { ...ids(job), epoch: job.epoch, note, end_context: endContext }); return true; }
     catch (error) { if (!error.refused) throw error; return false; }
   };
+  // The sign-in that took the job can have ended with the trial or with the computer, and Dalan takes a job back only from the
+  // sign-in that took it. This program has proved that the command stopped, so it gives the job back with the owner's key. A
+  // job that has passed to another worker is refused there.
+  const giveBackAsOwner = async job => {
+    try {
+      return (await owner('/abandon', 'POST', { id: job.request_id, reason: 'The runner was cut off, and its command is proved stopped.', stopped: { claim_id: job.claim_id, epoch: job.epoch } },
+        { 'x-operator-key': operator() })).status === 'queued';
+    } catch (error) { if (!(error.http_status >= 400 && error.http_status < 500)) throw error; return false; }
+  };
   const jobStatus = async job => {
     try {
       const now = await call('get', { request_id: job.request_id });
@@ -658,7 +667,7 @@ export async function runWorker(options, deps = {}) {
         cancelled = await jobStatus(left) === 'cancelled';
         if (!cancelled) {
           await tellSender(left, left);
-          report(await handBack(left, 'An earlier run of the runner was cut off.') ? 'An earlier run was cut off. Its job is back in the queue.'
+          report(await handBack(left, 'An earlier run of the runner was cut off.') || await giveBackAsOwner(left) ? 'An earlier run was cut off. Its job is back in the queue.'
             : 'An earlier run was cut off. Its job has since passed to another worker or ended, so nothing is sent.');
         }
       } else if (left.claim && !left.claim_id) {

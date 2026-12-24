@@ -4843,7 +4843,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/abandon'&&req.method==='POST') {
       adminOperator(req);
-      const requestId=id(body.id),result=store.abandon(requestId,{actor:'operator',reason:body.reason===undefined||body.reason===null?'operator_abandon':str(body.reason,'reason',512)});
+      const requestId=id(body.id),result=store.abandon(requestId,{actor:'operator',reason:body.reason===undefined||body.reason===null?'operator_abandon':str(body.reason,'reason',512),
+        ...(body.stopped===undefined?{}:{stopped:{claim_id:str(body.stopped?.claim_id,'stopped.claim_id',128),epoch:body.stopped?.epoch}})});
       log({kind:'claim_abandoned',request_id:requestId,epoch:result.abandoned.epoch,actor:'operator'});
       runDrain();
       // W1-46: a held lane is a revoked grant with the job still bound to its run, not a detach.

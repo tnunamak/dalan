@@ -295,6 +295,24 @@ test('Ctrl-C stops the command and hands the job back; after the runner is kille
   assert.deepEqual(jobFolders(w), []);
 });
 
+test('a job that was cut off is done again at once when the sign-in that took it has ended too', async t => {
+  const w = await world(), id = await w.send(t, 'wait');
+  const first = runner(t, w), orphan = await pidOfCommand(w);
+  t.after(() => { try { process.kill(orphan, 'SIGKILL'); } catch {} });
+  first.child.kill('SIGKILL');
+  await first.exited;
+  // What `dalan try` does to its worker's sign-in when it starts again.
+  await w.cli('connect', 'revoke', 'w1');
+  const second = runner(t, w);
+  await second.says(/An earlier run was cut off\. Its job is back in the queue\./);
+  assert.notEqual(await pidOfCommand(w), orphan);
+  assert.equal(alive(orphan), false, 'the old command is stopped before the job goes back');
+  assert.equal((await w.job(id)).status, 'claimed');
+  assert.doesNotMatch(second.out() + second.err(), /passed to another worker/);
+  second.child.kill('SIGINT');
+  assert.equal(await second.exited, 0);
+});
+
 test('a time limit, a late error and a command that changes nothing leave the job to its sender', async t => {
   const w = await world();
   // A second worker that is allowed for the repository and takes jobs: none of these may reach it.
