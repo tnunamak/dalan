@@ -648,7 +648,9 @@ function preserveRollbackConfig(home,tx,aside,witness) {
     try { displaced=configInventory(aside,excluded); changed=changedRollbackConfig(configInventory(path.join(tx.snapshot,'.config'),excluded),displaced,tx.config_postimages); }
     catch { changed=null; }
     if(changed?.length===0&&canonical(displaced)===canonical(configInventory(aside,excluded))) {
-      fs.rmSync(aside,{recursive:true,force:true});return null;
+      // Under the name of a half-written folder first: a half-deleted one must not look like the replaced settings.
+      const going=path.join(home,'.config.restore-'+process.pid);
+      fs.renameSync(aside,going);fs.rmSync(going,{recursive:true,force:true});return null;
     }
     const identity=rollbackConfigIdentity(aside);
     const selective=changed?.length&&changed.every(row=>row.type==='file')?rollbackConfigDigest(changed):null;
@@ -835,6 +837,26 @@ function syncUpTo(home, dir) {
   for (let at = canonicalPath(dir); at.startsWith(home + path.sep); at = path.dirname(at)) if (fs.existsSync(at)) syncDir(at);
   syncDir(home);
 }
+// A restore that was cut off can leave its half-written and its replaced folders beside the live ones. They are its own only when its journal says that it
+// had begun (`restore_started`, written after the check that no such folder was here). Then both folders go back to what they were before it, or to the saved
+// state, and the restore starts over. The replaced settings return to their place, because they can hold edits that the owner gets back at the end.
+// A stop at any step here leaves again one of the states that this handles.
+function clearOwnHalfRestore(home) {
+  for(const item of SNAPSHOT_ROOTS) {
+    const live=path.join(home,item), written=live+'.restore-'+process.pid;
+    withRestoreTreeNamespace(live,()=>{
+      const left=restoreTreeResidue(live), replaced=left.filter(file=>path.basename(file).startsWith(item+'.previous-'));
+      if(replaced.length>1)throw restoreRecoveryRequired();
+      for(const file of left)if(!replaced.includes(file))fs.rmSync(file,{recursive:true,force:true});
+      if(!replaced.length)return;
+      if(item==='.local'&&present(live)) { fs.rmSync(replaced[0],{recursive:true,force:true});return; } // the saved data is in place; the other may be half deleted
+      if(present(live))fs.renameSync(live,written);
+      fs.renameSync(replaced[0],live);
+      syncDir(home);
+      fs.rmSync(written,{recursive:true,force:true});
+    });
+  }
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   const marker=validateSnapshot(tx);
@@ -849,10 +871,10 @@ function restoreFiles(home, tx) {
   if(tx.owner_go_back)for(const item of SNAPSHOT_ROOTS)for(const left of restoreTreeResidue(path.join(home,item)))fs.rmSync(left,{recursive:true,force:true});
   // An interrupted config rollback's own verified aside is the one parked tree this recovery may proceed past.
   const parkedConfig=tx.owner_go_back?undefined:interruptedConfigDir(home,tx), allowConfigResidue=parkedConfig?[path.basename(path.dirname(parkedConfig)),'.config.restore-'+process.pid]:[];
-  for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item),fs,{allow:item==='.config'?allowConfigResidue:[]});
+  if(tx.restore_started!==true)for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item),fs,{allow:item==='.config'?allowConfigResidue:[]});
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
-  const rollback={...tx,fence_release:tx.oldVersion,...(inferred?{config_migration_target:target}:{})};
+  const rollback={...tx,restore_started:true,fence_release:tx.oldVersion,...(inferred?{config_migration_target:target}:{})};
   atomic(path.join(home,'update-transaction.json'),JSON.stringify(rollback));
   Object.assign(tx,rollback);
   // The fence now names the old release. Look again after it is down: a database that turned unreadable or newer
@@ -878,6 +900,8 @@ function restoreFiles(home, tx) {
     const failed=!tx.owner_go_back&&validBackupMigration(tx.backup_migration)?`-u${tx.backup_migration.update_id}.bak`:null;
     parkBackups(home,tx,marker,name=>failed!==null&&name.endsWith(failed));
   }
+  // Not before the checkpoints and the backups are out of the way: a run that failed may have put them back into a folder that goes now.
+  clearOwnHalfRestore(home);
   let displacedConfig, replaced=false;
   try {
     displacedConfig=replaceTree(path.join(tx.snapshot,'.config'),path.join(home,'.config'),
@@ -1002,8 +1026,9 @@ export function recoverService({ home, automatic = false }) {
     // Writing the attempt marker would recreate the active path after a
     // custody move and obscure the exact retained-name restart proof.
     const archiveOnly=candidate?.tx.rollback_retention||candidate?.tx.phase==='forward_retaining'||candidate?.tx.phase==='committed'&&Object.hasOwn(candidate.tx,'backup_migration');
-    // A go-back may try again at every start: it always begins from the same saved copy, and a start that cannot finish it serves nothing.
-    if(automatic&&hasJournal&&!candidate?.tx.owner_go_back&&!candidate?.tx.cleanup_confirmed&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
+    // A go-back, and an undo that has begun to replace files, may try again at every start: each always begins from the same saved copy, and a start
+    // that cannot finish it serves nothing.
+    if(automatic&&hasJournal&&!candidate?.tx.owner_go_back&&candidate?.tx.restore_started!==true&&!candidate?.tx.cleanup_confirmed&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
     removeStaleSavedReads(home);
     if(!hasJournal) {
       if(activeFallbackHoldsData(home))throw restoreRecoveryRequired();

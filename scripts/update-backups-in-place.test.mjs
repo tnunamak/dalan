@@ -195,3 +195,107 @@ test('an older release refuses a saved copy without the backups instead of losin
   assert.ok(fs.existsSync(path.join(root, 'src/finished-backups.mjs')), 'the name by which a package shows that it knows such a copy');
   assert.equal(finishedBackups(f.home).dir, DATA);
 });
+
+// A stop (kill) at one disk step, without a process for each: the n-th change on disk is still made, then nothing changes any more, whatever the
+// code does with the error. A folder is deleted file by file, so a stop inside a deletion is a step of its own. Without fsync, for speed.
+function stopAt(t, n, run) {
+  const real = Object.fromEntries(['renameSync', 'copyFileSync', 'mkdirSync', 'rmdirSync', 'unlinkSync', 'linkSync', 'symlinkSync', 'writeFileSync', 'openSync', 'rmSync', 'chmodSync'].map(name => [name, fs[name]]));
+  let steps = 0, stopped = false; const mocks = [t.mock.method(fs, 'fsyncSync', () => {})];
+  const gone = () => { stopped = true; throw new Error('stopped here'); };
+  const step = (name, args) => { if (stopped) gone(); const done = real[name](...args); if (++steps === n) gone(); return done; };
+  for (const name of Object.keys(real)) mocks.push(t.mock.method(fs, name, (...args) => {
+    if (name === 'openSync' && (args[1] === undefined || args[1] === 'r' || typeof args[1] === 'number' && !(args[1] & (fs.constants.O_CREAT | fs.constants.O_WRONLY | fs.constants.O_RDWR)))) return real.openSync(...args);
+    if (name === 'chmodSync') { if (stopped) gone(); return real.chmodSync(...args); }
+    if (name !== 'rmSync') return step(name, args);
+    if (stopped) gone();
+    const remove = file => {
+      const info = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!info) { if (args[1]?.force) return; throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); }
+      if (!info.isDirectory()) return step('unlinkSync', [file]);
+      for (const entry of fs.readdirSync(file)) remove(path.join(file, entry));
+      step('rmdirSync', [file]);
+    };
+    remove(args[0]);
+  }));
+  let value, error;
+  const end = () => { for (const mock of mocks) mock.mock.restore(); return { steps, stopped, value, error }; };
+  try { value = run(gone); } catch (caught) { error = caught; return end(); }
+  if (typeof value?.then !== 'function') return end();
+  return value.then(done => { value = done; return end(); }, caught => { value = undefined; error = caught; return end(); });
+}
+
+const CUTS = {
+  'an update that went back by itself': { automatic: true },
+  'an update that went back by itself, with the checkpoints in the settings folder': { automatic: true, witness: '.config/checkpoints', stride: 4 },
+  'go-back by hand': {},
+  'go-back by hand, with the checkpoints in the data folder': { witness: '.local/share/checkpoints', stride: 4 },
+};
+for (const [way, { automatic = false, witness, stride = 1 }] of Object.entries(CUTS)) test(`a stop at any step, and a second one during the recovery, loses no backup and ends in a working state: ${way}`, async t => {
+  const saved = process.env.DALAN_WITNESS_DIR; let f;
+  t.after(() => { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; });
+  if (witness) { // the folder must be known before the first backup is made
+    const parent = path.join(process.env.HOME, '.tmp'), make = fs.mkdtempSync;
+    const once = t.mock.method(fs, 'mkdtempSync', (...args) => { const dir = make(...args); if (String(args[0]).startsWith(path.join(parent, 'dalan-in-place-'))) process.env.DALAN_WITNESS_DIR = path.join(fs.realpathSync(dir), 'home', witness); return dir; });
+    f = fixture(t, { format: !automatic }); once.mock.restore();
+  } else f = fixture(t, { format: !automatic });
+  const names = [...OLD], add = name => { names.push(name); f.digests[name] = sha(path.join(f.data, name)); return name; };
+  let failed;
+  if (automatic) {
+    // The process ends while the new release starts: it has saved the state before its change of the data, and more was backed up.
+    const { controlService } = f.seams;
+    const cut = await stopAt(t, Infinity, gone => {
+      f.seams.controlService = async (receipt, action) => {
+        if (action !== 'restart') return controlService(receipt, action);
+        const live = new Store(f.db, { allowDefaultHomeMigration: true });
+        try { failed = path.basename(backupBeforeMigration(live.db, f.db, SCHEMA, { now: Date.UTC(2026, 0, 8), key: snapshotKey(readOwnerKey(f.db)), witnessRoot: witnessRootFor(f.home), configRoot: f.config, managedUpdate: true, updateBackupId: f.journal().backup_migration.update_id })); } finally { live.db.close(); }
+        add(f.backup({ now: Date.UTC(2026, 0, 9) }));
+        write(path.join(f.config, 'my-notes.json'), 'edited by the owner');
+        gone();
+      };
+      return f.update();
+    });
+    assert.equal(cut.stopped, true); assert.equal(f.journal().phase, 'switched'); assert.ok(failed);
+  } else {
+    assert.equal((await f.update()).outcome, 'updated');
+    for (const file of backupsUnder(f.data)) if (!names.includes(path.basename(file))) add(path.basename(file));
+    add(f.backup({ now: Date.UTC(2026, 0, 9) }));
+  }
+  write(path.join(f.data, 'note.txt'), 'after');
+  const newest = path.join(witnessRootFor(f.home), 'newest'); write(newest, 'written after the update');
+  const start = path.join(f.parent, 'start'); fs.cpSync(f.home, start, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+  const again = () => { fs.rmSync(f.home, { recursive: true, force: true }); fs.cpSync(start, f.home, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true }); };
+  const seams = { ...f.seams, probeService: backAt, controlService: async () => {} };
+  const goBack = () => automatic ? recoverService({ home: f.home, automatic: true }) : goBackService({ home: f.home, yes: true }, seams);
+  // What follows a stop: the service manager starts the service. An undo gets one attempt by itself until it has begun to replace files, so a stop
+  // while it still reads the saved copy leaves the next start held; then the owner finishes with `dalan service recover`. What had not begun, begins.
+  const nextStart = () => recoverService({ home: f.home, automatic: true });
+  let helped = 0;
+  const finish = async label => {
+    let outcome = nextStart().outcome;
+    if (outcome === 'held') { assert.ok(automatic && !f.journal().restore_started, `${label}: a start finishes it without help`); helped++; outcome = recoverService({ home: f.home }).outcome; }
+    if (outcome === 'nothing_pending' && fs.readFileSync(path.join(f.data, 'note.txt'), 'utf8') === 'after') outcome = (await goBack()).outcome;
+    assert.ok(['recovered', 'nothing_pending', 'went_back'].includes(outcome), `${label}: ${outcome}`);
+    isBack(f, label); keptAll(f, label, names);
+    if (failed) assert.equal(fs.existsSync(path.join(f.data, failed)), false, `${label}: the failed release's own copy goes with its data`);
+    assert.equal(fs.readFileSync(newest, 'utf8'), 'written after the update', label);
+    if (automatic) assert.ok(fs.readdirSync(f.home).filter(name => name.startsWith('update-backup.kept-')).flatMap(name => ['changed-config', 'changed-config.replaced'].map(dir => path.join(f.home, name, dir, 'dot-bridge/my-notes.json'))).some(file => fs.existsSync(file)), `${label}: the owner's edited settings are kept`);
+  };
+  const quiet = [t.mock.method(console, 'error', () => {}), t.mock.method(fs, 'fsyncSync', () => {})];
+  again(); const whole = await stopAt(t, Infinity, goBack); assert.equal(whole.error, undefined); await finish('without a stop');
+  const cut = async first => { again(); const { stopped } = await stopAt(t, first, goBack); assert.equal(stopped, true); };
+  // Every step once; after some of them the recovery is stopped too, at a step that moves along. UPDATE_STOP_PAIRS=i/n instead runs share i of n of
+  // all pairs of a first and a second step, for a change of the order: about an hour of work in all.
+  const share = process.env.UPDATE_STOP_PAIRS?.split('/').map(Number); let seen = 0;
+  for (let first = 1; first <= whole.steps; first += share ? 1 : stride) {
+    if (!share) { await cut(first); await finish(`stopped at step ${first} of ${whole.steps}`); }
+    for (let second = 1; second <= whole.steps + 20; second++) {
+      if (share ? (first * 1000 + second * 7) % share[1] !== share[0] : first % 5 || second !== 1 + first * 7 % whole.steps) continue;
+      await cut(first);
+      const { stopped } = await stopAt(t, second, nextStart);
+      if (!stopped) { again(); break; }
+      seen++; await finish(`stopped at step ${first}, then at step ${second} of the recovery`);
+    }
+  }
+  for (const mock of quiet) mock.mock.restore();
+  t.diagnostic(`${whole.steps} steps, ${seen} second stops, ${helped} finished with the command`);
+});
