@@ -165,7 +165,8 @@ test('the public trial screen says what approval means, and a grant added at the
 });
 
 test('a bare `try --public`: end to end with a stand-in hosted client through a session route', async () => {
-  const run = await hostedRun('e2e');
+  // As most people start it: with npx, and no `dalan` on their PATH.
+  const run = await hostedRun('e2e', { env: { npm_command: 'exec', PATH: '/usr/bin:/bin' } });
   try {
     const { url } = await run.handoff();
     // Every value is filled in: no placeholder, and the handoff names the connector and the sign-in steps.
@@ -177,7 +178,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     const origin = new URL(url).origin;
     assert.notEqual(Number(new URL(origin).port), run.errorContext.bindPort, 'the public origin is not the bridge bind address');
     assert.match(run.out, /Public HTTPS, OAuth discovery and the authorization server's metadata verified\./);
-    assert.match(run.out, /^Temporary demo link\. It can change or stop without warning\. Run `dalan setup` to choose a stable route\./m);
+    assert.match(run.out, /^Temporary demo link\. It can change or stop without warning\. Run `npx @tnunamak\/dalan setup` to choose a stable route\./m);
     assert.ok(run.out.indexOf('Temporary demo link.') < run.out.indexOf('Paste this URL'));
     assert.equal(run.out.match(/Temporary demo link/g).length, 1);
     // The scripted client signs in through the public origin, the owner approves, the client works the job.
@@ -196,7 +197,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     await workJob(url, token, requestId, { claimant: 'ChatGPT', report: phrase });
     await run.until(/Hosted worker completed the demo\./);
     assert.match(run.out, new RegExp(`Report:\n  \\| ${phrase}\n`));
-    assert.match(run.out, /This address is temporary \(3 hours at most\).*dalan service install.*starts fresh.*connect your hosted agent again/);
+    assert.match(run.out, /This address is temporary \(3 hours at most\).*: npx @tnunamak\/dalan service install\. It starts fresh.*connect your hosted agent again/);
     await run.until(/Accept this result\? \[y\/N\] /);
     run.input.write('y\n');
     await run.until(/Recorded as accepted\. The trial stays available until you press Ctrl-C\./);
@@ -639,7 +640,7 @@ test('a trial states its local shutdown limit and attempts route cleanup when th
   };
   const run = await hostedRun('trial-time', { trialMs, clock: trialClock });
   const done = await run.finished;
-  assert.match(run.out, /^This trial has a local shutdown limit of 2 min; the temporary link can stop earlier or without warning\./m);
+  assert.match(run.out, /^This trial has a local shutdown limit of 2 min; the temporary link can stop earlier or without warning\. Run `dalan setup`/m);
   assert.ok(run.out.indexOf('local shutdown limit') < run.out.indexOf('Connector name:'));
   assert.match(done.error?.message ?? '', /The temporary trial reached its 2 min shutdown limit\. Route cleanup will be attempted\./);
   assert.match(run.out, /Local shutdown limit: \d+ (h \d+ )?min\./, 'reminders show the local shutdown limit');
