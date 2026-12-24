@@ -17,36 +17,14 @@ const FEEDBACK_LINES = [
   'Use `t3_feedback` only when the user asks you to send T3 feedback.',
   "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools.",
 ].flatMap(line => ['</runtime_info>\n', '</pull_request_linking>\n'].map(before => ({ line, end: before + line })));
+// In a project of several folders T3 ends its block with this list. It writes no < or > in a name or path.
+const FOLDER_LIST = /\n\n<workspace_folders>\nThis project spans several folders\. Each Git repository has its own history and branches: run Git commands inside the repository you change, and commit each one separately\.\n[^<>]*\n<\/workspace_folders>\s*$/;
 function withoutFeedbackLine(text) {
+  text = text.replace(FOLDER_LIST, '');
   const trimmed = text.trimEnd(), found = FEEDBACK_LINES.find(({ end }) => trimmed.endsWith(end));
   return found ? trimmed.slice(0, -found.line.length - 1) : text;
 }
-// A folder list is generated only as the final block. The sentence and each entry are one line; names and paths cannot
-// contain angle brackets. A truncated list has a final 'Not listed' row, even if none of the entries fit.
-const FOLDER_SENTENCE = 'This project spans several folders. Each Git repository has its own history and branches: run Git commands inside the repository you change, and commit each one separately.';
-function beforeWorkspaceFolders(text, insideEnvelope = false) {
-  const trimmed = text.trimEnd(), start = trimmed.lastIndexOf('\n<workspace_folders>\n');
-  if (start < 0) return null;
-  const lines = trimmed.slice(start + 1).split('\n');
-  if (lines.at(-1) !== '</workspace_folders>' || lines.length < 4) return null;
-  const sentence = lines[1];
-  if (sentence !== FOLDER_SENTENCE && (!insideEnvelope || !sentence || /[<>\x00-\x1f\x7f\u2028\u2029]/u.test(sentence) || sentence.startsWith('- '))) return null;
-  let entries = lines.slice(2, -1);
-  if (entries[0]?.startsWith('- Your working directory: ')) {
-    if (!/^- Your working directory: [^<>\x00-\x1f\x7f\u2028\u2029]+$/u.test(entries[0])) return null;
-    entries = entries.slice(1);
-  }
-  const omitted = /^- Not listed: [1-9]\d* more$/.test(entries.at(-1) ?? '');
-  if (omitted) entries = entries.slice(0, -1);
-  if ((!entries.length && !omitted) || !entries.every(line => /^- [^<>`\x00-\x1f\x7f\u2028\u2029]+ \((?:Git repository|folder)\): [^<>\x00-\x1f\x7f\u2028\u2029]+$/u.test(line))) return null;
-  return trimmed.slice(0, start).trimEnd();
-}
-// A known request envelope may carry updated runtime/linking copy, but a folder block adds no new root by itself.
-const FOLDER_TAIL_PREFIX = /^\s*<runtime_info>(?:(?!<\/runtime_info>)[\s\S])*<\/runtime_info>(?:\s*<pull_request_linking>(?:(?!<\/pull_request_linking>)[\s\S])*<\/pull_request_linking>)?\s*$/;
-const isTrailingT3 = text => {
-  const before = beforeWorkspaceFolders(text, true);
-  return before === null ? TRAILING_T3_BLOCKS.test(withoutFeedbackLine(text)) : FOLDER_TAIL_PREFIX.test(withoutFeedbackLine(before));
-};
+const isTrailingT3 = text => TRAILING_T3_BLOCKS.test(withoutFeedbackLine(text));
 const CLOSE = '</user_request>';
 export function unwrapUserRequest(prompt) {
   const head = INSTRUCTIONS.exec(prompt);
@@ -78,16 +56,8 @@ const PR_LINKING = /^<pull_request_linking>\nWhen the t3-code MCP server exposes
 const CURRENT_RUNTIME_INFO = /^<runtime_info>In case you're asked: you are running in T3 Code through the [^<>\r\n]+ harness(?:(?:, as | with )[^<>\r\n]+)?\. No need to mention this otherwise\. You can embed images, video, and audio(?: in your response)? using Markdown image syntax with absolute file paths\. (?:Link any other file you produce using its absolute path|Link every other file you cite or produce by its absolute path, as in \[http\.ts:42\]\(\/abs\/path\/http\.ts:42\),) so the user can open it in T3 Code's files viewer\.<\/runtime_info>$/;
 // The newer footer uses literal placeholders in its example and adds a second line.
 const CURRENT_PR_LINKING = /^<pull_request_linking>\n?Link each PR you create, take over, or push to:(?:[^<>\r\n]|<full URL>|<SHA>|<state>)* Before handback, call unwatch_pull_request on any PR you watch\.(?: When pull_request_\* tools are listed,[^<>\r\n]* pull_request_create links for you\.\nIf available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read\.)?\n?<\/pull_request_linking>$/;
-// A runtime block split by the transport has one newline between the text parts when joined; the generated copy itself
-// uses two. Only this boundary is normalized for a validated folder tail.
-function isWorkspaceRuntimeTail(block) {
-  const before = beforeWorkspaceFolders(block);
-  return before !== null && isRuntimeCopy(withoutFeedbackLine(before).replace(/<\/runtime_info>\n(?=<pull_request_linking>)/, '</runtime_info>\n\n'));
-}
 export function isT3RuntimeBlock(block) {
-  return isWorkspaceRuntimeTail(block) || isRuntimeCopy(withoutFeedbackLine(block));
-}
-function isRuntimeCopy(text) {
+  const text = withoutFeedbackLine(block);
   const split = text.indexOf('\n\n');
   const finalInfo = split < 0 ? text : text.slice(0, split);
   const info = RUNTIME_INFO.exec(finalInfo);
@@ -103,21 +73,6 @@ function isRuntimeCopy(text) {
 // The user's text from a prompt's content blocks. One user block is never discarded, even if it looks like the runtime block.
 export function promptText(blocks) {
   const texts = blocks.filter(b => b.type === 'text').map(b => b.text);
-  // The folder list may follow the feedback line in the same block, or in separate text blocks. Keep the request's
-  // exact boundary: a generated tail starts at a later block, or after the generated blank line within a block.
-  const joined = texts.join('\n');
-  const workspace = beforeWorkspaceFolders(joined, true);
-  if (workspace !== null && INSTRUCTIONS.test(joined)) return unwrapUserRequest(joined);
-  if (workspace !== null) {
-    for (let i = texts.length - 1; i >= 0; i--) {
-      const text = texts[i];
-      if (i > 0 && text.startsWith('<runtime_info>') && isWorkspaceRuntimeTail(texts.slice(i).join('\n'))) return texts.slice(0, i).join('\n');
-      for (let at = text.lastIndexOf('\n\n<runtime_info>'); at >= 0; at = at === 0 ? -1 : text.lastIndexOf('\n\n<runtime_info>', at - 1)) {
-        const prefix = [...texts.slice(0, i), text.slice(0, at)].join('\n');
-        if (prefix.trim() && isWorkspaceRuntimeTail([text.slice(at + 2), ...texts.slice(i + 1)].join('\n'))) return prefix;
-      }
-    }
-  }
   if (texts.length > 2 && CURRENT_RUNTIME_INFO.test(texts.at(-2)) && CURRENT_PR_LINKING.test(texts.at(-1))) {
     texts.splice(-2);
   } else if (texts.length > 1 && isT3RuntimeBlock(texts.at(-1))) {

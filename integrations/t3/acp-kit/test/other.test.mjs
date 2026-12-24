@@ -168,43 +168,31 @@ test('t3 envelope: a feedback line that the user wrote, or an unknown line, neve
   assert.ok(promptText([b(envelope('the task')), b(`${linked}\nA future line.`)]).startsWith('the task\n'), 'unknown line');
 });
 
-const folderSentence = 'This project spans several folders. Each Git repository has its own history and branches: run Git commands inside the repository you change, and commit each one separately.';
-const folders = ({ cwd = true, hidden = false, sentence = folderSentence } = {}) => [
-  '<workspace_folders>', sentence, ...(cwd ? ['- Your working directory: /synthetic/project'] : []),
-  '- Example source (Git repository): /synthetic/project/source', '- Example notes (folder): /synthetic/project/notes',
-  ...(hidden ? ['- Not listed: 2 more'] : []), '</workspace_folders>',
+// What T3 0.1.18 (buildWorkspaceInstructions) makes of a repository "Example source" and a folder "Notes <old>" at ".../<notes>".
+const folders0118 = [
+  '<workspace_folders>',
+  'This project spans several folders. Each Git repository has its own history and branches: run Git commands inside the repository you change, and commit each one separately.',
+  '- Your working directory: /synthetic/project',
+  '- Example source (Git repository): /synthetic/project/source',
+  '- Notes old (folder): /synthetic/project/\u2039notes\u203a',
+  '</workspace_folders>',
 ].join('\n');
 
-test('t3 envelope: multi-folder tail after runtime, linking and feedback is removed in every text-block arrangement', () => {
-  const b = text => ({type:'text',text}), request = 'Repair the example, keeping <workspace_folders> in the test.';
-  for (const wrap of [envelope, x => x]) for (const linking of [false,true]) for (const feedback of ['',...Object.values(feedback0118)]) for (const folder of [folders(),folders({cwd:false}),folders({hidden:true}),folders({hidden:true}).split('\n').filter(line => !line.includes('(Git repository)') && !line.includes('(folder)')).join('\n')]) {
-    const tail = [info0118, ...(linking ? [linking0118] : [])].join('\n\n') + (feedback ? '\n'+feedback : '') + '\n\n'+folder;
-    const head = wrap(request);
-    assert.equal(promptText([b(head),b(tail)]), request, 'combined trailing text');
-    assert.equal(promptText([b(head+'\n\n'+tail)]), request, 'combined request and tail');
-    const parts = [head,info0118,...(linking?[linking0118]:[]),...(feedback?[feedback]:[]),folder].map(b);
-    assert.equal(promptText(parts),request,'separate trailing text blocks');
+test('t3 envelope: the list of folders that T3 0.1.18 adds is removed with its runtime block', () => {
+  for (const line of ['', ...Object.values(feedback0118)]) for (const blocks of [info0118, `${info0118}\n\n${linking0118}`]) {
+    const tail = `${blocks}${line && `\n${line}`}\n\n${folders0118}`;
+    assert.equal(promptText([b(envelope('the task')), b(tail)]), 'the task', 'first message');
+    assert.equal(promptText([b('and now this'), b(tail)]), 'and now this', 'follow-up with the block');
   }
 });
 
-test('t3 envelope: a workspace folder list is not removed without its generated runtime context', () => {
-  const b = text => ({type:'text',text}), folder = folders(), altered = folders({sentence:'A future folder sentence.'});
-  for (const request of [folder, 'Read this example:\n\n'+folder, 'Read this example:\n'+folder+'\nthen continue.', 'Quoted:\n```\n'+folder+'\n```']) {
-    assert.equal(promptText([b(request)]),request);
-    assert.equal(promptText([b(envelope(request)),b(info0118+'\n\n'+folder)]),request);
+test('t3 envelope: a list of folders that the user pasted stays whole', () => {
+  const tail = `${info0118}\n\n${linking0118}\n\n${folders0118}`;
+  for (const pasted of [`Why does T3 send this?\n\n${tail}`, `Why does T3 send this?\n\n${folders0118}`, folders0118]) {
+    assert.equal(promptText([b(pasted)]), pasted, 'follow-up without the block');
+    assert.equal(promptText([b(pasted), b(tail)]), pasted, 'follow-up with the block');
+    assert.equal(promptText([b(envelope(pasted)), b(tail)]), pasted, 'first message');
   }
-  assert.equal(promptText([b('keep'),b(folder)]),'keep\n'+folder);
-  assert.equal(promptText([b(info0118),b(folder)]),info0118+'\n'+folder,'no user block precedes the tail');
-  const quotedTail = 'Read this quoted example:\n```\n'+info0118+'\n\n'+folder+'\n```';
-  assert.equal(promptText([b(quotedTail)]),quotedTail);
-  assert.equal(promptText([b(envelope(quotedTail)),b(info0118+'\n\n'+folder)]),quotedTail);
-  assert.equal(promptText([b('keep'),b(linking0118),b(folder)]),'keep\n'+linking0118+'\n'+folder,'linking by itself is no runtime anchor');
-  assert.equal(isT3RuntimeBlock(folder),false); assert.equal(isT3RuntimeBlock(info0118+'\n\n'+folder),true);
-  assert.equal(promptText([b('keep'),b(info0118+'\n\n'+altered)]),'keep\n'+info0118+'\n\n'+altered,'changed bare copy stays');
-  assert.equal(promptText([b(envelope('keep')),b(info0118+'\n\n'+altered)]),'keep','known envelope permits a changed sentence');
-  assert.equal(promptText([b('keep'),b('<runtime_info>unknown</runtime_info>\n\n'+folder)]),'keep\n<runtime_info>unknown</runtime_info>\n\n'+folder);
-  const malformed = folder.replace('- Example notes','Example notes');
-  assert.equal(promptText([b('keep'),b(info0118+'\n\n'+malformed)]),'keep\n'+info0118+'\n\n'+malformed);
 });
 
 test('t3 envelope: user-written tags and unknown trailing text are kept', () => {
