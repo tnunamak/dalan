@@ -151,7 +151,7 @@ dalan submit --worker assistant --execution none --consumer owner-digest --wait 
 
 `--execution none` lets the job run no commands on your computer. `--consumer owner-digest` says you read the result yourself; inside a Claude Code or Codex session leave it out and that session is the consumer, because every job names who takes its result in and a job with no consumer is refused (until 0.9.84, a job in the older format is still sent, with a warning). `--wait` keeps the command running and prints the result here when the worker finishes. Dalan first prints a request ID.
 
-Paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
+Paste the line that starts with `Send your worker:` into the worker's chat. This is the one thing you tell the worker: a hosted chat agent acts only when someone messages it, so Dalan cannot start it from outside. Muse can check by itself every 15 minutes after you paste one text ([Muse](workers/muse.md#let-muse-check-by-itself)). If your worker runs on a schedule, skip it; `dalan worker prompt assistant` prints standing instructions for the schedule. See [waking a worker](pull-workers.md).
 
 ### 5. Get the result
 

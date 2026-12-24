@@ -62,7 +62,7 @@ import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
-import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
+import { configuredStandingWorkerPrompt, pickupLines, pickupPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine, decisionCommand } from '../src/get-summary.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
@@ -942,10 +942,17 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json] | worker list [NAME] [--json] | worker prompt NAME [--for muse|chatgpt] [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
       if(action==='prompt') {
-        if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
+        // --for APP prints what to paste into that app once, so that it checks for jobs by itself.
+        if(repo==='--for'&&name&&extra.length===1) {
+          configuredStandingWorkerPrompt(loadOwnerWorkers(file),name); // refuses an unknown worker
+          result=json?{worker:name,...pickupPrompt(extra[0])}:pickupLines(extra[0]);
+          plainOutput=!json;
+          break;
+        }
+        if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--for muse|chatgpt] [--json]');
         result=configuredStandingWorkerPrompt(loadOwnerWorkers(file),name);
         if(!json) { result=result.prompt; plainOutput=true; }
         break;

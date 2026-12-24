@@ -34,3 +34,56 @@ export function configuredStandingWorkerPrompt(profile, worker) {
   const maxConcurrent = setting.maxConcurrent ?? 1;
   return { worker, max_concurrent: maxConcurrent, prompt: standingWorkerPrompt({ maxConcurrent }) };
 }
+
+// What a hosted app can do by itself after its owner pastes one text into it. An app gets a text here only after a real run
+// of that kind took and finished a job with nobody present; docs/pull-workers.md records the runs and what the vendors say.
+const MANUAL_LINE = 'Take the next Dalan job.';
+const STOP_LINE = 'Stop checking for Dalan jobs';
+export const PICKUP_MINUTES = 15;
+const PICKUP = {
+  muse: {
+    name: 'Muse',
+    prompt: [
+      'Please set up a recurring task that takes my Dalan jobs, so that I do not have to ask you each time.',
+      '',
+      `Every ${PICKUP_MINUTES} minutes, use the Dalan connector and do this:`,
+      '1. Call list_pending. If no job is ready, stop there. Do nothing else and do not message me.',
+      '2. If a job is ready, claim one job, read it with get and do what its brief asks. Send progress notes with its claim_id while you work.',
+      '3. Call finish with the claim_id, the result and anything you could not do. Then stop. Take one job in each run.',
+      'Message me only if a call fails in two runs in a row.',
+      '',
+      'If the connector needs a permission before it can do this without me, tell me which setting and where. Then tell me when the first check runs.',
+      `When I say "${STOP_LINE}", delete this recurring task.`,
+    ].join('\n'),
+  },
+  chatgpt: {
+    name: 'ChatGPT',
+    prompt: null,
+    why: 'By default it asks you before it takes or finishes a job, so a scheduled check would stop and wait for you.',
+  },
+};
+export const PICKUP_APPS = Object.keys(PICKUP);
+
+export function pickupPrompt(app) {
+  const known = Object.hasOwn(PICKUP, app) ? PICKUP[app] : null;
+  if (!known) throw new Error(`unknown app "${app}"; use one of: ${PICKUP_APPS.join(', ')}`);
+  return { app, every_minutes: known.prompt ? PICKUP_MINUTES : null, prompt: known.prompt, manual: MANUAL_LINE, ...(known.why ? { why: known.why } : {}) };
+}
+
+// The app behind a sign-in, by the label Dalan gives its exact redirect origin; null when this file says nothing about it.
+export const pickupAppFor = label => PICKUP_APPS.find(app => PICKUP[app].name === label) ?? null;
+
+// The words around the text, for the person who pastes it.
+export function pickupLines(app) {
+  const { prompt, why } = pickupPrompt(app), { name } = PICKUP[app];
+  if (!prompt) return `A ${name} chat does not take Dalan jobs by itself. ${why} For each job, tell ${name}: "${MANUAL_LINE}"`;
+  return [
+    `${name} can check for Dalan jobs by itself. When it is connected, paste this into ${name} once:`,
+    '',
+    prompt.replace(/^(?=.)/gm, '  '),
+    '',
+    `A job then waits up to about ${PICKUP_MINUTES} minutes. Each check takes one job; the next job waits for the next check. Each check also uses some of your ${name} allowance when there is no job.`,
+    `A check like this has worked on one ${name} account. If ${name} asks you to allow something, jobs wait until you do.`,
+    `To stop it, tell ${name}: "${STOP_LINE}". Without it, tell ${name} for each job: "${MANUAL_LINE}"`,
+  ].join('\n');
+}

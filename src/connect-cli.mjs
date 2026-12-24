@@ -10,6 +10,7 @@ import { humanSeam, requireHuman } from './human-confirmation.mjs';
 import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { callerHome, readDefaultHome } from './default-home.mjs';
 import { cliCommand } from './cli-name.mjs';
+import { pickupAppFor, pickupLines } from './worker-prompt.mjs';
 const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
@@ -424,7 +425,10 @@ export async function connectCommand(args, { request, operator, option, json, si
         throw new Error(`${error.message}\n\n${now ? shown({ ...again, pending: [now] }) : `No current pending pairing matches this code. Start the sign-in again, then run ${dalanCommand()} connect pending.`}`);
       }
       const review = shown({ ...view, pending: [pairing] });
-      return json ? { result: approval, review } : { result: `${review}\n\nApproved ${q(pairing.code)} for worker ${q(pairing.worker)}.${approval.replaced ? ` Replaced connection ${q(approval.replaced)}: this client now gets every queued and future job for worker ${q(pairing.worker)}, including briefs approved before the switch.` : ''}`, plain: true };
+      // How this app gets its jobs from now on. The label comes from the redirect origin and only chooses the words.
+      const app = pickupAppFor(pairing.known_client);
+      const pickup = app ? `\n\n${pickupLines(app)}\nTo see this again: ${dalanCommand()} worker prompt ${pairing.worker} --for ${app}` : '';
+      return json ? { result: approval, review } : { result: `${review}\n\nApproved ${q(pairing.code)} for worker ${q(pairing.worker)}.${approval.replaced ? ` Replaced connection ${q(approval.replaced)}: this client now gets every queued and future job for worker ${q(pairing.worker)}, including briefs approved before the switch.` : ''}${pickup}`, plain: true };
     }
     case 'list': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/list', 'GET', null, headers()) };
     case 'revoke': if (positional.length !== 1 || worker) throw new Error(USAGE); return { result: await request('/connect/revoke', 'POST', { worker: positional[0] }, headers()) };
