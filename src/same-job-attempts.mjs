@@ -76,23 +76,19 @@ export function parseSameJobAttempts(value) {
 
 // limits.json: carry_jobs (default true), claim_silence_ms (how long a claim may go without work; 0 for no default limit;
 // unset, 30 minutes while jobs are carried, and then only for a job another worker could take now) and handback_cap (how often
-// one worker may hand a job back, default 5), with handback_move (after how many of them another worker gets the job, default 2).
-// Older versions ignore all four.
+// one worker may hand a job back, default 5). Older versions ignore all three.
 export function parseCarrySettings(value) {
-  const carryJobs=value.carry_jobs??true, handbackCap=value.handback_cap??5, handbackMove=value.handback_move??2;
+  const carryJobs=value.carry_jobs??true, handbackCap=value.handback_cap??5;
   if(typeof carryJobs!=='boolean') throw new Error('invalid carry_jobs');
   const carried=carryJobs&&value.same_job_attempts?.enabled!==false;
   const claimSilenceMs=value.claim_silence_ms??(carried?1_800_000:0);
   if(!Number.isSafeInteger(claimSilenceMs)||claimSilenceMs!==0&&(claimSilenceMs<60_000||claimSilenceMs>86_400_000)) throw new Error('invalid claim_silence_ms');
   if(!Number.isInteger(handbackCap)||handbackCap<1||handbackCap>100) throw new Error('invalid handback_cap');
-  if(!Number.isInteger(handbackMove)||handbackMove<1||handbackMove>100) throw new Error('invalid handback_move');
-  return {carryJobs:carried,claimSilenceMs,handbackCap,handbackMove,claimSilenceDefault:value.claim_silence_ms===undefined};
+  return {carryJobs:carried,claimSilenceMs,handbackCap,claimSilenceDefault:value.claim_silence_ms===undefined};
 }
 export const carrying=store=>store.limits?.carryJobs===true;
 const attemptCap=store=>store.limits?.sameJobAttempts?.cap??3;
 const handbackCap=store=>store.limits?.handbackCap??5;
-// After this many hand-backs the job goes to another allowed worker. The cap above ends a job that has nowhere to go.
-const handbackMove=store=>Math.min(handbackCap(store),store.limits?.handbackMove??2);
 
 const readRow=(db,job)=>{
   const row=db.prepare('SELECT revision,body FROM same_job_attempt_ledgers WHERE job=?').get(job);
@@ -759,24 +755,19 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   // A command that failed at once has had its message above; a shorter one would hide it in dalan get.
   if(mine<cap&&disposition?.detail!=='no_worker_started'&&(refusedOf(db,id)||ledger?.handOver===true&&keptBy(db,ledger,id,old.claim_id)))
     tellOnce(store,old,'kept',`${old.worker} gave this job back${noOther(store,old)}. It waits for ${old.worker}.`);
-  if(mine<handbackMove(store)) return null;
+  if(mine<cap) return null;
   const since=db.prepare("SELECT min(at) at FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
   const often=`${old.worker} handed this job back ${mine} times in ${minutesBetween(since,store.stamp())} min without finishing it`;
   const moved=tryMove(store,old,'handed_back',{said:words});
   if(moved) {
-    tellOnce(store,old,'cap_moved',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} keeps handing it back too, Dalan moves it again only if another allowed worker is left and fewer than ${readRow(db,id).ledger.cap} workers have had it; otherwise the job ends after ${cap} hand-backs by ${moved.to}.`);
+    tellOnce(store,old,'cap_moved',`${often}. Dalan moved it to ${moved.to}, another worker allowed for it. If ${moved.to} hands it back ${cap} times too, Dalan moves it again only if another allowed worker is left and fewer than ${readRow(db,id).ledger.cap} workers have had it; otherwise the job ends.`);
     return {moved};
   }
-  if(mine>=cap&&(floor>0||total>=2*cap)) {
+  if(floor>0||total>=2*cap) {
     const runs=runsView(store,id), workers=new Set(runs.map(r=>r.worker)).size;
     return endJob(store,old,'failed',`attempts_exhausted: Dalan stopped after ${runs.length} attempts by ${workers} worker${workers===1?'':'s'}; none finished.`,'attempts_exhausted');
   }
-  // After a move the sender already knows what comes next, and a command that failed at once has had its own message.
-  if(floor>0||mine<cap&&disposition?.detail==='no_worker_started') return null;
-  // It stays. The sender hears why, and when it ends. A job sent to one worker by name often has no ledger.
-  const why=noOther(store,old), sentToOne=!why&&ledger?.handOver!==true;
-  const stays=sentToOne?`. It stays with ${old.worker}, because the job was sent to ${old.worker} only; sent again without a worker name, another one may take it`:why;
-  tellOnce(store,old,'cap',`${often}${stays}. Dalan stops after ${2*cap}.`);
+  tellOnce(store,old,'cap',`${often}${noOther(store,old)}. Dalan stops after ${2*cap}.`);
   return null;
 }
 
