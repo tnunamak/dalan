@@ -359,13 +359,18 @@ export async function runWorker(options, deps = {}) {
     catch (error) { if (!error.refused) throw error; return false; }
   };
   // The sign-in that took the job can have ended with the trial or with the computer, and Dalan takes a job back only from the
-  // sign-in that took it. This program has proved that the command stopped, so it gives the job back with the owner's key. A
-  // job that has passed to another worker is refused there.
+  // sign-in that took it. This program has proved that the command stopped, so it gives the job back with the owner's key:
+  // 'queued', 'held' when the job may have acted outside Dalan (the end of the command does not undo that), or null when the
+  // job has passed to another worker or has ended.
   const giveBackAsOwner = async job => {
     try {
-      return (await owner('/abandon', 'POST', { id: job.request_id, reason: 'The runner was cut off, and its command is proved stopped.', stopped: { claim_id: job.claim_id, epoch: job.epoch } },
-        { 'x-operator-key': operator() })).status === 'queued';
-    } catch (error) { if (!(error.http_status >= 400 && error.http_status < 500)) throw error; return false; }
+      const { status } = await owner('/abandon', 'POST', { id: job.request_id, reason: 'The runner was cut off, and its command is proved stopped.', stopped: { claim_id: job.claim_id, epoch: job.epoch } },
+        { 'x-operator-key': operator() });
+      return status === 'queued' ? 'queued' : 'held';
+    } catch (error) {
+      if (!(error.http_status >= 400 && error.http_status < 500)) throw error;
+      return /stop_unproved/.test(error.message) ? 'held' : null;
+    }
   };
   // Stopping must not wait on repeated sign-in or request retries. Use the
   // existing sign-in and a short cancellable session for each unused grant.
@@ -674,8 +679,10 @@ export async function runWorker(options, deps = {}) {
         cancelled = await jobStatus(left) === 'cancelled';
         if (!cancelled) {
           await tellSender(left, left);
-          report(await handBack(left, 'An earlier run of the runner was cut off.') || await giveBackAsOwner(left) ? 'An earlier run was cut off. Its job is back in the queue.'
-            : 'An earlier run was cut off. Its job has since passed to another worker or ended, so nothing is sent.');
+          const back = await handBack(left, 'An earlier run of the runner was cut off.') ? 'queued' : await giveBackAsOwner(left);
+          report('An earlier run was cut off. ' + (back === 'queued' ? 'Its job is back in the queue.'
+            : back === 'held' ? `It may have acted outside Dalan, so Dalan does not start its job again by itself. ${dalan} get ${left.request_id} says more.`
+              : 'Its job has since passed to another worker or ended, so nothing is sent.'));
         }
       } else if (left.claim && !left.claim_id) {
         // The answer to taking a job was lost. Asking again gives the same job, never a second one.

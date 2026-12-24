@@ -9,6 +9,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { shellWord } from './patch-apply.mjs';
 import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
 import { beginPairing, openSession } from './demo-worker.mjs';
@@ -375,6 +376,26 @@ test('a job that was cut off is done again at once when the sign-in that took it
   assert.doesNotMatch(second.out() + second.err(), /passed to another worker/);
   second.child.kill('SIGINT');
   assert.equal(await second.exited, 0);
+});
+
+test('a job that was cut off and may have acted outside Dalan is held, and the runner says so', async t => {
+  const w = await build(), id = await w.send(t, 'wait');
+  const first = runner(t, w), orphan = await pidOfCommand(w);
+  t.after(() => { try { process.kill(orphan, 'SIGKILL'); } catch {} });
+  first.child.kill('SIGKILL');
+  await first.exited;
+  await w.cli('connect', 'revoke', 'w1');
+  // The mark that Dalan writes when a job gets a tool that acts outside it.
+  const db = new DatabaseSync(path.join(defaultPath(w.home, '.local/share/dot-bridge'), 'bridge.db'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    for (const fn of ['w1_store_witness', 'w1_store_witness_mode', 'w1_store_witness_at']) db.function(fn, { varargs: true }, () => 1);
+    db.prepare("UPDATE claims SET effect_exposed_at=exposed_at, effect_exposed_basis='{\"edge\":\"tool\",\"tools\":[\"post\"]}' WHERE request_id=?").run(id);
+  } finally { db.close(); }
+  const second = runner(t, w);
+  await second.says(new RegExp(`An earlier run was cut off\\. It may have acted outside Dalan, so Dalan does not start its job again by itself\\. .* get ${id} says more\\.`));
+  await gone(orphan);
+  assert.equal((await w.job(id)).status, 'claimed');
 });
 
 test('a time limit, a late error and a command that changes nothing leave the job to its sender', async t => {
