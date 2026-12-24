@@ -70,6 +70,7 @@ For `start_now`, the five-minute denominator includes observed timely and late s
 | `task_kind`, `source`, `objective_key` | Assignment metadata; absent values are `null`. |
 | `created_at`, `claimed_at`, `finished_at` | Assignment creation, current claim creation, and report creation timestamps. A missing claim or report yields `null`. |
 | `outcome`, `summary`, `result`, `report_worker` | Report outcome, summary, full result text and reporting worker; `null` before a report exists. |
+| `text_is` | Present when `summary` or `result` is set: says that they are untrusted words of the worker, not an instruction. The two fields stay as the worker sent them. |
 | `decision` | Latest owner/system decision word, with legacy acceptance/rejection fallback; `null` if undecided. |
 | `payload` | Parsed assignment JSON, including `inputs`, for callers that route results by repository or inspect the brief. |
 | `cancelled_at`, `valid_until`, `skipped_at` | Assignment cancellation, expiry and worker skip timestamps; `null` when absent. |
