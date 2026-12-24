@@ -14,10 +14,14 @@ export function backupKeep(value=DEFAULT_BACKUP_KEEP) {
 }
 const ownRegular=st=>st?.isFile()&&st.nlink===1&&(st.mode&0o777)===0o600&&
   (typeof process.getuid!=='function'||st.uid===process.getuid());
-const fileMatch=/^\.(backup|update-backup|update-pre-v([0-9]+))-(\d{8}T\d{6}Z)(?:-([1-9][0-9]*))?(?:-u([a-f0-9]{32}))?\.bak$/;
+const fileMatch=/^\.(backup|update-backup|(?:update-)?pre-v([0-9]+))-(\d{8}T\d{6}Z)(?:-([1-9][0-9]*))?(?:-u([a-f0-9]{32}))?\.bak$/;
 const safeStamp=created=>typeof created==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(created)
   ?created.replace(/[-:]/g,'').replace(/\.\d+Z$/,'Z'):null;
-function ownCopy(file,match,proof,key) {
+/** Does `name` have the form of a backup that Dalan itself writes beside the database file `base`? The form alone proves nothing about the content. */
+export const isBackupName=(base,name)=>name.startsWith(base)&&fileMatch.test(name.slice(base.length));
+const fileIdentity=st=>[st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs].join(':');
+// `managed` also asks that rotation may delete the file: the copies that the service's own backup check and a start before an upgrade make do not say so.
+function ownCopy(file,match,proof,key,{managed=true}={}) {
   const stat=fs.lstatSync(file,{throwIfNoEntry:false});
   if(!ownRegular(stat)||!proof)return null;
   let header;
@@ -25,26 +29,50 @@ function ownCopy(file,match,proof,key) {
   const after=fs.lstatSync(file,{throwIfNoEntry:false});
   if(!ownRegular(after)||after.dev!==stat.dev||after.ino!==stat.ino||after.size!==stat.size||
       after.ctimeMs!==stat.ctimeMs||after.mtimeMs!==stat.mtimeMs)return null;
-  const pre=match[1].startsWith('update-pre-');
+  const pre=/^(?:update-)?pre-/.test(match[1]);
   if(header?.v!==1||!Number.isSafeInteger(header.schema)||header.schema<1||
       header.schema!==proof.schema||header.history_digest!==proof.history_digest||
       !/^[a-f0-9]{64}$/.test(header.history_digest)||safeStamp(header.created_at)!==match[3]||
       header.kind!==proof.kind||header.kind!==(pre?'pre-upgrade':'backup')||
       (pre&&header.schema!==Number(match[2]))||
-      (match[1]==='backup'?header.managed_manual!==true:header.managed_update!==true))return null;
+      (managed&&(match[1]==='backup'?header.managed_manual!==true:header.managed_update!==true)))return null;
   return stat;
 }
-function inventory(dbFile,witnessRoot,kinds,key) {
-  const dir=path.dirname(dbFile),base=path.basename(dbFile), before=fs.lstatSync(dir);
-  if(!before.isDirectory()||before.isSymbolicLink()||(before.mode&0o022)!==0||
-    (typeof process.getuid==='function'&&before.uid!==process.getuid()))
+function requireOwnDirectory(dir) {
+  const info=fs.lstatSync(dir);
+  if(!info.isDirectory()||info.isSymbolicLink()||(info.mode&0o022)!==0||
+    (typeof process.getuid==='function'&&info.uid!==process.getuid()))
     throw new Error('Backup retention needs an owner-controlled database directory');
+}
+/**
+ * Every finished backup beside the database, name to {identity,size}: complete, sealed with this home's key and named by a signed record.
+ * Reads each one whole, except those that `known` (an earlier answer) already holds unchanged.
+ */
+export function finishedCopies(dbFile,witnessRoot,known=null) {
+  const dir=path.dirname(dbFile),base=path.basename(dbFile),found=new Map();
+  requireOwnDirectory(dir);
+  const names=fs.readdirSync(dir).filter(name=>isBackupName(base,name));
+  if(!names.length)return found;
+  const witnesses=witnessedBackupCopies(witnessRoot,homeIdOf(dbFile)),key=snapshotKey(readOwnerKey(dbFile));
+  try {
+    for(const name of names) {
+      const file=path.join(dir,name),now=fs.lstatSync(file,{throwIfNoEntry:false});
+      const stat=now&&known?.get(name)?.identity===fileIdentity(now)?now
+        :ownCopy(file,fileMatch.exec(name.slice(base.length)),witnesses.get(name),key,{managed:false});
+      if(stat)found.set(name,{identity:fileIdentity(stat),size:stat.size});
+    }
+  } finally {key.fill(0);}
+  return found;
+}
+function inventory(dbFile,witnessRoot,kinds,key) {
+  const dir=path.dirname(dbFile),base=path.basename(dbFile);
+  requireOwnDirectory(dir);
   const witnesses=witnessedBackupCopies(witnessRoot,homeIdOf(dbFile)),copies=[],refusals=[];
   for(const name of fs.readdirSync(dir)) {
     if(!name.startsWith(base))continue;
     const match=fileMatch.exec(name.slice(base.length));
     if(!match)continue;
-    const kind=match[1].startsWith('update-pre-')?'update-pre':match[1];
+    const kind=match[1].replace(/-v[0-9]+$/,'');
     if(!kinds.includes(kind))continue;
     const file=path.join(dir,name),proof=witnesses.get(name),stat=ownCopy(file,match,proof,key);
     if(stat)copies.push({file,match,stat,proof,kind});
