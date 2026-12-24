@@ -6,8 +6,8 @@ In a public trial you can name the agent you connected: "npm test fails. Have Mu
 
 ### Changes
 
-- **In a trial, the name you use for the connected agent works.** Dalan goes by the address that agent signed in from. An installed Dalan takes worker names as before.
-- **A trial that you start with `npx` sets up your coding agent so that it finds Dalan.** Before, the setup wrote the command `dalan`, which does not exist without an installation. After the first job, the trial says what to do next.
+- **In a trial, the name you use for the connected agent works,** also for a follow-up or a correction. Dalan goes by the address that agent signed in from: a job for Muse reaches Muse or nobody, also when an unknown agent calls itself Muse. An installed Dalan takes worker names as before.
+- **A trial that you start with `npx` sets up your coding agent so that it finds Dalan.** Before, the setup wrote the command `dalan`, which does not exist without an installation. After the first job, the trial says what to do next. If you use Dalan only through `npx`, the commands it tells you to run now start with `npx @tnunamak/dalan`.
 - **After a crash or a restart, `dalan worker run` puts the job it had back in the queue at once.** Before, the job could wait for up to an hour. It does this only when the old run is proved to have ended.
 - **When you stop `dalan worker run`, it gives back a next job that it did not start,** and when an earlier job still holds the only place, it says how to end that job.
 - **When nobody takes your job, a wait says how to start the worker,** and the answer to a finished change says how to apply it.
