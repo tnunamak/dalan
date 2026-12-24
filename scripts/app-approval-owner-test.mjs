@@ -2,6 +2,7 @@
 // What one click leaves alone on the owner's side, what `dalan connect list` says of a lender, and what a new key under a
 // lender's worker name starts with (docs/app-approval.md). Against real Dalan processes.
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -238,4 +239,62 @@ test('a service install that writes a lost worker file again takes a lender\'s n
   await install({ workers: ['muse', 'lender-a1'] });
   assert.ok(names().includes('lender-a1'));
   assert.ok(!lenderNames(config).has('lender-a1'), 'the name is the owner\'s');
+});
+
+// With the relationship of the owner's own worker ended, a job that names no worker has nowhere of the owner's to go.
+const endOwn = (world, worker = 'local') => {
+  const own = JSON.parse(world.must('relationships', 'list', '--json')).relationships.find(row => row.counterpart_ref === worker && !row.ended_at);
+  world.must('relationships', 'end', own.relationship_id);
+};
+function send(world, { worker, extra = [] } = {}) {
+  const id = `app-job-${randomBytes(5).toString('hex')}`, file = path.join(world.home, `${id}.json`);
+  fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: id, brief: 'Say a colour.', inputs: [], execution_scope: 'read-only', expected_output: 'A plain-text answer.' }));
+  return { id, ...world.cli('submit', '--file', file, ...(worker ? ['--worker', worker] : []), '--consumer', 'owner-digest', ...extra) };
+}
+const refused = (sent, said) => { assert.notEqual(sent.status, 0, sent.stdout); assert.match(sent.stderr, said); };
+
+test('a Dalan without the built-in sign-in sends a job that names no worker to no lender', { timeout: 120_000 }, async t => {
+  const { world, app } = await start(t);
+  await approved(app);
+  await app.stop();
+  // Without the built-in sign-in, the owner's worker file names each worker's sign-in itself.
+  const file = configFile(world, 'workers.json'), config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const [name, worker] of Object.entries(config.workers)) worker.connections = [{ issuer: 'https://id.example.test', subject: name, client_id: name }];
+  config.workers = Object.fromEntries(Object.entries(config.workers).reverse()); // the lender first: nothing but the record holds it back
+  fs.writeFileSync(file, JSON.stringify(config));
+  const olderSignIn = { line: false, env: { DALAN_AUTH_MODE: 'legacy', DALAN_LOOPBACK: '', DALAN_DEV_ALLOW_UNAUTHENTICATED: '1', DALAN_BIND_HOST: '127.0.0.1' } };
+  const older = await world.start(olderSignIn);
+  endOwn(world);
+  refused(send(world), /relationship_ended/);
+  // The record is there and cannot be read: Dalan does not guess who is a lender.
+  await older.stop();
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(configFile(world, `as.sqlite${suffix}`), { force: true });
+  fs.writeFileSync(configFile(world, 'as.sqlite'), 'not a database');
+  await world.start(olderSignIn);
+  refused(send(world), /cannot read which workers/);
+});
+
+test('a name that the owner takes back is the owner\'s at once, without a restart', { timeout: 120_000 }, async t => {
+  const { world, app } = await start(t);
+  await approved(app);
+  endOwn(world);
+  refused(send(world), /relationship_ended/);
+  world.must('worker', 'remove', 'lender-a1');
+  world.must('worker', 'add', 'lender-a1');
+  const sent = send(world);
+  assert.equal(sent.status, 0, sent.stderr);
+  assert.equal(job(world, sent.id).target_worker, 'lender-a1');
+});
+
+test('no refusal names a lender that the sender did not name', { timeout: 120_000 }, async t => {
+  const { world, app } = await start(t);
+  await approved(app);
+  fs.writeFileSync(configFile(world, 'limits.json'), JSON.stringify({ worker_longest_stated_minutes: { local: 1 } }), { mode: 0o600 });
+  await app.stop();
+  const again = await world.start();
+  await again.standing();
+  for (const sent of [send(world, { worker: 'nobody' }), send(world, { worker: 'local', extra: ['--minutes', '30'] })]) {
+    assert.notEqual(sent.status, 0, sent.stdout);
+    assert.doesNotMatch(sent.stderr, /lender-a1/);
+  }
 });

@@ -8,6 +8,7 @@ import { parseWhen } from './inbox.mjs';
 import { lifecycleTypes } from './lifecycle.mjs';
 import { deliveryUnknown, startReceipt } from './delivery-unknown.mjs';
 import { ACCEPTED_BY_POLICY } from './consumer.mjs';
+import { REPORT_NOTICE } from './terminal-safe.mjs';
 
 export const READ_API_SCHEMA_VERSION = 1;
 export const READ_API_COMMANDS = ['jobs', 'events', 'admission-accuracy'];
@@ -175,6 +176,8 @@ export function readPage(file, command, options) {
       objective_key: canonicalMetaValue('objective_key', row.objective_key), payload: JSON.parse(row.payload),
       decision: row.decision ?? (legacy_decision === 'accepted' ? 'accepted' : legacy_decision === 'consumed' ? 'not_useful' : null),
       ...(row.status === 'checking' ? { outcome: null, summary: null, result: null } : {}),
+      // A report's text stays as the worker sent it; this says what it is.
+      ...(row.status !== 'checking' && (row.summary ?? row.result) !== null ? { text_is: REPORT_NOTICE } : {}),
     })) : page;
     return { schema_version: READ_API_SCHEMA_VERSION, [command]: items, next_cursor: next };
   } finally { db.close(); }

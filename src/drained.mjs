@@ -5,6 +5,8 @@ export const drainedExitCodes={drained:0,attention:3,worker_break:5,paused:6,alr
 export const terminal=new Set(['finished','cancelled']);
 
 // One evaluation step.
+import { REPORT_NOTICE } from './owner-report-return.mjs';
+
 // states: [{request_id,status,blocker_count,last_blocker}] for every producer task seen so far.
 // refill: {held:'paused'|'worker_break'|'throttle'|null} for the bridge now.
 // memo: what the waiter knew at its start and previous step (mutated):
@@ -20,7 +22,7 @@ export function decideDrained(states,refill,memo,{maxClaimed=0,maxQueued=1}={}) 
   for(const s of states) {
     if(!memo.baseline.has(s.request_id)) memo.baseline.set(s.request_id,first?s.blocker_count:0);
     if(first&&terminal.has(s.status)) memo.startTerminal.add(s.request_id);
-    if(!terminal.has(s.status)&&s.blocker_count>memo.baseline.get(s.request_id)) attention.push({request_id:s.request_id,status:/^\s*QUESTION:/im.test(s.last_blocker??'')?'question':'blocker',text:s.last_blocker});
+    if(!terminal.has(s.status)&&s.blocker_count>memo.baseline.get(s.request_id)) attention.push({request_id:s.request_id,status:/^\s*QUESTION:/im.test(s.last_blocker??'')?'question':'blocker',text:s.last_blocker,text_is:REPORT_NOTICE});
   }
   const finished=states.filter(s=>terminal.has(s.status)&&!memo.startTerminal.has(s.request_id)).map(s=>({request_id:s.request_id,status:s.status}));
   const counts={queued,claimed};

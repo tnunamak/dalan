@@ -78,8 +78,8 @@ import { publicationLedgerOver } from '../src/publication-operations-client.mjs'
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
-import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, lenderNames, forgetLenderName, ownWorkers, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, ownWorkers } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -95,7 +95,7 @@ const writeStderr=console.error.bind(console);
 const jsonLine=text=>{ if(!text.startsWith('{')) return false; try { JSON.parse(text); return true; } catch { return false; } };
 console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?(jsonLine(part)?jsonTerminalSafe(part):terminalSafe(part)):part));
 
-let endNote=null;
+let endNote=null, workerWords=false;
 const args = process.argv.slice(2), command = args.shift();
 const parsedArgs=parsedCommandOptions(command,args), json=parsedArgs?parsedArgs.has('--json'):command==='cancel'?cancelJsonRequested(args):args.includes('--json');
 const submitOptions=command==='submit'?parsedArgs:null;
@@ -204,7 +204,7 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
   const next=restart?`Restart the service so it takes effect: ${restart}`:`Restart your Dalan service so it takes effect (no installed service was found for ${home}).`;
   const fence=action==='remove'&&(fenced.length||held.length)?`${fenced.length?`\nFenced ${fenced.length} claimed job${fenced.length===1?'':'s'} (${fenced.join(', ')}): the worker can no longer report on ${fenced.length===1?'it':'them'}. Withdrawing the worker's authority is not proof that its work stopped.`:''}${held.length?`\n${held.length} job${held.length===1?'':'s'} could not be settled yet and stay${held.length===1?'s':''} as ${held.length===1?'it was':'they were'} (${held.map(h=>h.request_id).join(', ')}); a service restart retries ${held.length===1?'it':'them'}.`:''}`:'';
   const unconfirmed=action==='remove'&&fenceStatus==='unconfirmed'?'\nDurable job fencing was not confirmed. Keep this worker out of the roster until the service has reconciled its old grants. This does not prove any run stopped.':'';
-  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}${unconfirmed}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}\nTo let it change code, turn on repository tools: dalan service workspace on`:''}`;
+  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}${unconfirmed}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}\nTo let it change code with an installed service, turn on repository tools: dalan service workspace on`:''}`;
   return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fence_status:fenceStatus,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text};
 }
 
@@ -523,7 +523,7 @@ function indexArtifacts(requestId,result) {
 }
 function indexArtifactIds(requestId,result) {
   const index=path.join(root,'artifact-index');fs.mkdirSync(index,{recursive:true,mode:0o700});
-  for(const entry of [...(result.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.artifact_ids||[]).map(x=>({artifact_id:x})),...(result.checks||[]).map(x=>({artifact_id:x.output_artifact_id})),result.report?.workspace_evidence?.patch_artifact,...(result.report?.workspace_evidence?.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.report?.workspace_evidence?.checks||[]).map(x=>({artifact_id:x.output_artifact_id}))]){
+  for(const entry of [...(result.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.set_aside_artifacts||[]).map(x=>({artifact_id:x.id})),...(result.artifact_ids||[]).map(x=>({artifact_id:x})),...(result.checks||[]).map(x=>({artifact_id:x.output_artifact_id})),result.report?.workspace_evidence?.patch_artifact,...(result.report?.workspace_evidence?.artifacts||[]).map(x=>({artifact_id:x.id})),...(result.report?.workspace_evidence?.checks||[]).map(x=>({artifact_id:x.output_artifact_id}))]){
     const id=entry?.artifact_id; if(!id) continue;
     // Ids come from the bridge response. Never let one pick a path or abort the command that already got its result.
     if(typeof id!=='string'||!artifactIdPattern.test(id)) { console.error(`dalan: skipped invalid artifact id in response: ${JSON.stringify(String(id).slice(0,40))}`); continue; }
@@ -773,7 +773,7 @@ async function inbox() {
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
-  const due=buildInbox(read.states,all?'all':producer).items.filter(i=>i.group!=='question'&&i.group!=='undecided'&&Date.parse(i.updated_at)<beforeCutoff);
+  const due=buildInbox(read.states,all?'all':producer).items.filter(i=>!['question','undecided','running'].includes(i.group)&&Date.parse(i.updated_at)<beforeCutoff);
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
 }
@@ -1270,10 +1270,23 @@ async function main() {
       }
       if(localWorkers) {
         const policy=loadOwnerWorkers(localWorkers);
-        policy.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
+        policy.lenders=lenderRecord(defaultPath(home,'.config/dot-bridge'));
         // A new explicit worker name may differ in capitals, as on the server; follow-ups and revisions keep exact names.
         const freshExplicit=worker!==null&&worker!==undefined&&!routing&&!revisesGiven&&!followsGiven;
-        const targets=routing?.allowed_workers??[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot'],inputs=body.inputs;
+        // With no worker named, the bridge picks one the owner allowed: here it is enough that one of them is.
+        const unnamed=(worker===null||worker===undefined)&&!routing&&!revisesGiven&&!followsGiven&&!policy.legacy&&ownWorkers(policy).length>1;
+        const repoAsked=Array.isArray(body.inputs)?body.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo:undefined;
+        // A follow-up or correction without a worker is refused here; say which worker had the earlier job, if the bridge tells.
+        const earlier=revisesGiven??followsGiven;
+        if((worker===null||worker===undefined)&&earlier&&!routing&&!policy.legacy&&ownWorkers(policy).length>1) {
+          let had;
+          try { had=(await request('/get?id='+encodeURIComponent(earlier)+'&peek=1','GET',null,{'x-owner-capability':receipt(earlier).token})).target_worker; } catch {}
+          if(policy.workers.has(had)&&(repoAsked===undefined||policy.allowsRepo(had,repoAsked))) throw earlierWorkerRefusal(policy,had,earlier);
+        }
+        const targets=routing?.allowed_workers??(unnamed
+          ?(repoAsked===undefined?ownWorkers(policy):ownWorkers(policy).filter(name=>policy.allowsRepo(name,repoAsked))).slice(0,1)
+          :[(freshExplicit?submitFreshExplicitTarget(policy,worker):submitTarget(policy,worker??undefined))??'dot']),inputs=body.inputs;
+        if(unnamed&&!targets.length) throw new Error(`repository ${repoAsked} is not allowed for any worker; update one with dalan worker allow NAME OWNER/REPO`);
         for(const target of targets) {
           if(routing&&!policy.workers.has(target))throw new Error('unknown eligible worker '+target);
           if(Array.isArray(inputs)&&inputs.some(input=>input?.github_repo!==undefined)) {
@@ -1373,6 +1386,7 @@ async function main() {
       }
       for(const line of shared) process.stderr.write(line);
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w?.message??w}`);
+      if(result?.worker_record?.note) console.error(`dalan: ${result.worker_record.note}`);
       if(repeated&&result?.duplicate===true) { if(json) result={...result,already_sent:alreadySentNote(id,{typed:true})}; else console.error(`dalan: ${alreadySentNote(id,{typed:true})}`); }
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // Only the human lines change, so only they ask: a worker that is listening takes the job with nothing to pass on.
@@ -1422,7 +1436,7 @@ async function main() {
         const original=receipt(id);
         const consent=reconcileW2SubmitConsent(id,null,original);
         const exact=await readW2ReportViaOwner(request,(route,options)=>adminRequest(socket,route,options),id,original.token,consent);
-        result=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(exact));
+        result=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(exact)); workerWords=true;
         break;
       }
       if(w2) {
@@ -2179,7 +2193,7 @@ async function main() {
         const lines=[];
         const workersFile=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
         const profile=fs.existsSync(workersFile)?loadOwnerWorkers(workersFile):null;
-        if(profile) profile.lenders=lenderNames(defaultPath(home,'.config/dot-bridge'));
+        if(profile) profile.lenders=lenderRecord(defaultPath(home,'.config/dot-bridge'));
         // Without --worker the check takes the owner's own worker: a lender's name (app-approval.mjs) is not one to choose.
         const names=!profile?[]:option('--worker')?[...profile.workers.keys()]:ownWorkers(profile);
         const outcome=await runAuthCheck({home,workers:names,worker:option('--worker')??undefined,request,operator,say:line=>lines.push(line)});
@@ -2345,6 +2359,8 @@ async function main() {
     default: throw new Error(`unknown command "${command}"`);
   }
   console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
+  // JSON and piped output keep a worker's words as sent, so stderr says what they are. A terminal's own views mark them.
+  if(['get','wait','questions','inbox'].includes(command)&&(!plainOutput||!process.stdout.isTTY)&&(workerWords||holdsWorkerWords(result))) console.error(REPORT_NOTICE_LINE);
   if(endNote) console.error(endNote);
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one

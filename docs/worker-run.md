@@ -23,23 +23,29 @@ The first start for a worker asks you to type six characters, as every sign-in o
 
 Beside `dalan try --local`, the trial prints the whole line for a second terminal, with its `DALAN_HOME`. Answer `y` in the trial's terminal if it shows the code that the runner printed. With a service of your own, no `DALAN_HOME` is needed.
 
-A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`. To change code, the worker also needs repository tools: `dalan service workspace on`. A trial has them. Run it again after you add a worker. Without them the runner says so and does not start your command for a job that changes code.
+A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO`. To change code, the worker also needs repository tools. With an installed service: `dalan service workspace on`. A trial has them. Run it again after you add a worker. Without them the runner says so and does not start your command for a job that changes code.
 
 ## What happens for each job
 
 1. Dalan makes a new folder with the exact commit of the job. It fetches with your own Git sign-in, so a private repository works when `git fetch` works for you. Files that Dalan withholds are not in the folder.
-2. It starts the command in that folder, with the job as its last argument. You see what the command says while it runs.
+2. It starts the command in that folder, with the job as its last argument. You see the time and the job's title, and on a terminal one line that says that it still runs and for how long. When the command has said nothing for 2 minutes, that line says so too: some agents wait without a word once their free limit is used up. Nothing is stopped for that. What the command prints is not shown; `--show-output` shows all of it, and then neither of those two lines comes. When a command succeeds and also wrote to stderr, you see the last line of that; the sender does not get it.
 3. It sends back the changes and what the command said, removes the folder when nothing in it would be lost, and waits for the next job. A very long answer keeps its start and its end, and says that the middle was cut.
 
-The result line says `done` or `blocked`. `not tested` means that the command reported no test run; `the worker says: tests passed` is what the command printed, not a check by Dalan.
+The result line says `done` or `blocked`. Below it are the names of the changed files (at most five, then how many more) and the command that shows the full text, `dalan get ID`. When the command did not deliver, its last lines are there too. `not tested by Dalan` means that the command reported no test run that Dalan could read, and Dalan checked nothing itself; `the worker says: tests passed` is what the command printed, not a check by Dalan.
 
 ## When the command does not deliver
 
 A job is `blocked` when its command stopped with an error after 30 s or more, reached the time limit, ended without saying anything, or changed no file for a job that should change code. The report names the worker, says which of these happened and gives the command's last lines. A program cannot tell a used-up allowance from another error, so **Dalan does not give such a job to another worker by itself**. Send it again, to the same worker or to another allowed one, if you want that.
 
+## When the job passes to another worker
+
+A job that you sent without naming a worker can pass to another worker that you had allowed for its repository when you sent it. That happens after 30 minutes without a sign of work (the computer sleeps, or the runner was killed or stopped). It also happens when the runner cannot give its command a text that long, or when repository tools are off for its worker and the job changes code, but then only if another worker is free; otherwise the job ends for the sender. For a job that changes code, the other worker needs repository tools: `dalan service workspace on` gives them to workers that you added. Whoever sent the job reads one sentence, such as `w1 went quiet, so Dalan gave the job to w2.`
+
+A runner that comes back after that stops its command, says `Dalan took this job back`, keeps the folder if anything in it did not arrive, and waits for the next job. What it sends late changes nothing for the job, unless the command's own words refuse it for safety. A command that ends at once with an error is different: the job stays with its worker.
+
 ## When the folder stays
 
-**A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** There are two exceptions: a job that you cancelled, and a folder that holds nothing but ignored files after its result arrived (see below). In every other case (a finished job, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
+**A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.** There are two exceptions: a job that you cancelled, and a folder that holds nothing but ignored files after its result arrived (see below). When a job that you cancelled had changes in its folder, they are removed with it, and the runner says which they were. Only your own cancel removes a folder. When Dalan stops a job (a refusal, a used-up allowance, an ended approval or a time limit), when a correction replaces it, or when the runner cannot tell who cancelled, the folder is kept like any other. In every other case (a finished job, a job that Dalan stopped, an error, Ctrl-C, a runner that was killed, a result that Dalan would not take) the runner keeps the folder and says where it is and what was not sent:
 
 - changed or new files that could not be sent, for example a symbolic link, a file that is too large, more than 200 new files, or a repository inside the repository;
 - commits on another branch, commits before one that put a file back as it was at the start, and a stash. Of several commits on the same file you get the last state; the steps before it do not keep the folder;
@@ -63,10 +69,10 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - **Ctrl-C** stops the command and puts the job back in the queue. A second Ctrl-C does not wait for the command. When Dalan does not answer, the runner says that Dalan still holds the job; start it again to settle that.
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
 - **`--max 60m`** is the longest one job may take; `90s` and `2h` work too.
-- **`--quiet`** keeps the command's output off the terminal.
-- **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again.
+- **`--show-output`** passes everything that the command prints to your terminal as it comes. No line then says that the command still runs or has said nothing for 2 minutes. **`--quiet`** shows none of it, also not its last lines or the line that says it still runs. What Dalan sends back to the sender is the same in all three cases.
+- **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.
-- **A runner that was killed** stops what its command left running when you start it again, then puts that job back. If it cannot prove that the command has stopped, it says so and takes no job.
+- **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job.
 
 ## Not covered
 

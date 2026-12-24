@@ -1,4 +1,5 @@
 import {assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
+import {attemptWork} from './same-job-attempts.mjs';
 // Patch join: for each job, one line per link of the chain
 //   request -> sealed artifact -> eligible host selector -> actual run -> verified candidate -> push -> use
 // Each link is present, missing or not_applicable; a present link names the row it came from and when. The join only
@@ -30,7 +31,7 @@ export const MAX_LIMIT = 5000;
 export const QUERIES = Object.freeze({
   drive: "SELECT request_id FROM lifecycle_events WHERE type='queued' AND at>=? ORDER BY at LIMIT ?",
   job: "SELECT request_id,created_at,execution,target_worker,required_capabilities,review,task_kind,json_extract(payload,'$.execution_scope') scope FROM assignments WHERE request_id=?",
-  artifact: "SELECT id,created_at FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 ORDER BY created_at,id LIMIT 1",
+  artifact: "SELECT id,created_at,claim_id FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 ORDER BY created_at,id",
   run: 'SELECT claim_id,claimed_at,worker FROM claims WHERE request_id=?',
   report: 'SELECT r.receipt_id,r.created_at,r.claim_id,r.late,r.workspace_evidence,dr.fields,b.body,b.request_id AS bound_request_id FROM reports r LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id LEFT JOIN delegated_result_receipts b ON b.report_id=r.receipt_id WHERE r.request_id=?',
   boundArtifact: "SELECT id,created_at FROM artifacts WHERE request_id=? AND id=? AND kind='patch' AND sealed=1 AND sha256=? AND size=? AND claim_id=? AND origin_claim_id=?",
@@ -72,7 +73,7 @@ const prepared = db => Object.fromEntries(Object.entries(QUERIES).map(([k, sql])
 
 // The join for a list of request ids the caller already bounded.
 export function joinJobs(db, ids) {
-  const run = prepared(db);
+  const run = {...prepared(db), work: id => attemptWork(db, id)};
   return ids.map(id => joinJob(run, id));
 }
 
@@ -88,7 +89,7 @@ function reportArtifact(run,id,report,fields) {
      evidence?.patch_association_note?.code==='ambiguous_sealed_patches') return bad('patch_artifact_binding_unverified');
   if(!descriptor&&evidence?.diff_sha256!=null) return bad('patch_artifact_binding_unverified');
   if(!descriptor&&receipt==null) {
-    const legacy=run.artifact.get(id);
+    const legacy=run.work(id).rows(run.artifact.all(id))[0];
     return legacy?present('artifact',legacy.id,legacy.created_at):missing();
   }
   if(!descriptor&&receipt?.candidate==='none') return missing();

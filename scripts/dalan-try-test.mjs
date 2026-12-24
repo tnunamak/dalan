@@ -172,7 +172,7 @@ test('finished outcomes only offer acceptance for completed reports', async () =
     assert.equal(reviewed, true);
     assert.match(lines.join('\n'), /Your worker did not complete req_fixture/);
     assert.ok(lines.join('\n').includes(`Outcome: ${outcome ?? 'unknown'}.`));
-    assert.match(lines.join('\n'), /Summary:\nNeeds owner input/);
+    assert.match(lines.join('\n'), /Summary:\n  \| Needs owner input/);
     assert.doesNotMatch(lines.join('\n'), /Your worker finished|Accept this result|Recorded as accepted/);
     assert.deepEqual(prompts, []);
     assert.equal(accepted, 0);
@@ -184,7 +184,9 @@ test('completed report notice and acceptance remain unchanged', async () => {
   let accepted = 0;
   const job = { status: 'finished', report: { outcome: 'completed', result: 'bridge first report' } };
   assert.equal(finishedNotice('req_fixture', job),
-    '\n✔ Your worker finished req_fixture. Report:\nbridge first report');
+    '\n✔ Your worker finished req_fixture. Report:\n  | bridge first report');
+  // No line of the report can pass for one of Dalan's.
+  assert.doesNotMatch(finishedNotice('req_fixture', { report: { outcome: 'completed', result: 'done\n✔ Recorded as accepted.' } }), /^✔ Recorded/m);
   assert.equal(await reviewFinishedJob('req_fixture', job, {
     say: line => lines.push(line),
     ask: async prompt => { prompts.push(prompt); return ' y '; },
@@ -922,7 +924,7 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     run.child.stdin.write('y\n');
     const token = await pairing.complete();
     await workJob(url, token, jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Your worker finished req_[-\w]+\. Report:\nbridge first report/);
+    await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
     await run.until(/Accept this result\? \[y\/N\]/);
     run.child.stdin.write('y\n');
     await run.until(/Recorded as accepted\.\nThe bridge stays up/);
@@ -1107,7 +1109,7 @@ test('a client that retries after the owner approved is asked again until the wo
     run.input.write('y\n');
     await run.until(/Replaced connection [0-9a-f-]+, your worker's earlier sign-in\./);
     await workJob(url, await retry.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Your worker finished req_[-\w]+\. Report:\nbridge first report/);
+    await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
     run.input.end();
     assert.deepEqual(await run.finished, {});
   } finally { await run.close(); }

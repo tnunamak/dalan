@@ -21,7 +21,7 @@ import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from '
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { OLDER_UNREAD_CONTINUATION } from './inbox.mjs';
-import { encodeRequesterResult, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
+import { encodeRequesterResult, hasReportText, isOwnerWorkReply, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
@@ -95,13 +95,13 @@ const submitProperties = {
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch; uncommitted changes or unpushed commits in your checkout then stop the send and are answered with the choices; files git does not track do not stop it and are named. "working-tree" (read-only jobs) takes your checkout\'s tracked changes and unpushed commits along; use it only when your user asked for that work to be sent. Files git does not track are never sent. Where the repository\'s own git config has a clean or process filter, working-tree is refused and only staged and committed work is looked at. A branch named here is also the target branch a published patch goes to.' },
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit; the default branch is never used as a target.' },
-  worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. Only the name of a configured worker is accepted here.' },
+  worker: { type: 'string', description: 'Leave out unless you need one certain worker. When there are several, Dalan picks one that the owner allows, or refuses and lists their names. A job sent without one can also pass to another worker if the first disappears. Only the name of a configured worker is accepted here.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
   execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Leave this out unless your user asked for it. For a change to a repository Dalan then runs the change\'s tests on the owner\'s computer when that is set up. worker or none turns those tests off: worker lets only the worker run commands, so you have only its word for the result; none runs nothing. host asks for the owner\'s computer. A retry keeps the mode of the first try.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
-const jobProperties = { brief: { type: 'string', description: 'Shorthand for a plain-text job (the same as `dalan submit --brief`): the job text, read-only, no repository. Same as task. Add worker if the profile has several.' }, ...submitProperties };
+const jobProperties = { brief: { type: 'string', description: 'Shorthand for a plain-text job (the same as `dalan submit --brief`): the job text, read-only, no repository. Same as task. Name no worker unless you need that one.' }, ...submitProperties };
 
 // Only ordinary submit/forecast accept these flat aliases. Continuing and
 // worker tools keep their own unchanged contracts.
@@ -417,15 +417,16 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
   return { text: `${prefix}${cut}\n${redactSinkText(`[truncated: output was ${Buffer.byteLength(text)} bytes, cap is ${RESULT_CAP_BYTES}. Read the rest with \`dalan get ${value.request_id ?? 'REQUEST_ID'} --json\` or fetch artifacts with \`dalan artifact\`.]`)}` };
 }
 
+// A worker's words stand in the value itself or, in the history of a continuing worker, in its rows.
+const repeatsReport = value => hasReportText(value) || Array.isArray(value?.work) && value.work.some(hasReportText);
+
 // The one exit for tool results: every message and value is redacted, success or error.
-// A report from a worker follows in this value (nested, or flat as dalan_wait returns it).
-const hasReportText = value => isRecord(value) && (value.report!=null||value.report_result!=null||value.report_summary!=null||value.delegated_result!=null);
 const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
   if (isError && typeof value?.code === 'string')
     value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
-  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&hasReportText(value));
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&repeatsReport(value));
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
@@ -775,7 +776,9 @@ const handlers = {
     if(job.value?.request_id!==work) return unavailable();
     // The returned change is named in the report and not in the list of files.
     const patch=job.value.report?.workspace_evidence?.patch_artifact;
-    const matches=Array.isArray(job.value.artifacts)?job.value.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+    // What an earlier worker changed before the job moved is listed apart from the job's files.
+    const listed=[job.value.artifacts,job.value.set_aside_artifacts].flatMap(rows=>Array.isArray(rows)?rows:[]);
+    const matches=listed.filter(row=>row?.id===id||row?.artifact_id===id);
     if(!matches.length&&patch?.artifact_id===id) matches.push(patch);
     if(matches.length!==1) return unavailable();
     const {sha256,size}=matches[0];
@@ -796,7 +799,7 @@ const handlers = {
         blob:bytes.toString('base64')}}]};
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
   },
-  async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
+  async dalan_questions(args) { return asResult({...await readQuestions(args.id),reportNotice:true}); },
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
     if (Buffer.byteLength(args.text) > MAX_ANSWER_BYTES) throw fail(`answer text exceeds ${MAX_ANSWER_BYTES} UTF-8 bytes; nothing was sent or saved`);
@@ -1217,7 +1220,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
+        return asResult({allowOwnerExact:true,reportNotice:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
           ...(readable.length?{requester_advice:readable}:{}),...(notice?{session_notice:notice}:{})}});
       }
       const root=a?.request_id;
@@ -1282,12 +1285,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
         const result=await history(handle,token,args.after);
-        return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
+        return asResult({value:result,allowOwnerExact:true,ownerHistory:true,reportNotice:true});
       }
       const work=args.request_id, suffix='?id='+esc(work), holder={token};
       if(name==='dalan_work_recover') {
@@ -1318,12 +1321,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
+        return asResult({allowOwnerExact:true,reportNotice:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
           ...(result.subagent_id===handle?{subagent_id:handle}:{}),...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }
       if(name==='dalan_work_artifact') return await readArtifact(work,args.artifact_id,token,handle,holder);
-      if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
+      if(name==='dalan_work_questions') return asResult({reportNotice:true,value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
         try {

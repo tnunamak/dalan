@@ -78,7 +78,7 @@ The answer, with everything the lender needs for its first pass:
 - `audience` is a value of this installation. It is made once, kept in the home, and is not secret. It does not depend on a port. Two installations have different values.
 - `token_path` and `work_path` contain the secret part of this Dalan's address. Give them to this lender only.
 
-Dalan makes the worker if it does not exist, without a restart. The worker has the least rights: text jobs, no repository, no files and no checks on this computer. Jobs go to it only when they name it.
+Dalan makes the worker if it does not exist, without a restart. The worker has the least rights: text jobs, no repository, no files and no checks on this computer. Jobs go to it only when they name it, and a job sent to it never passes to another worker.
 
 - The same click ID again, with the same fields, gives the same answer.
 - A new click ID for the same worker and circle ends the old approval, with its key, and makes a new one.

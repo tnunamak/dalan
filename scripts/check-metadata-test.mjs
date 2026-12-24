@@ -13,6 +13,7 @@ import { detectCheck, availableChecks, normalizeCheck, ownerCheck } from '../src
 import { regressionTestRule, isTestScopePath, probePrerequisites, versionAtLeast } from '../src/check-readiness.mjs';
 import { HOST_BUDGET_CEILINGS, runHostBudget } from '../src/host-budget.mjs';
 import { Workspace as CheckWorkspace } from '../src/workspace.mjs';
+import { attemptWork } from '../src/same-job-attempts.mjs';
 import { withCheckBusy } from '../src/lifecycle.mjs';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-check-metadata-'));
@@ -160,10 +161,12 @@ try {
       {check_run_id:'busy',status:'busy',diff_sha256:'current'},
       {check_run_id:'complete',status:'completed',diff_sha256:'current'},
     ];
+    // No job here ever changed worker: the ledger reads find nothing.
+    const db={prepare:sql=>({get:()=>undefined,all:()=>sql.includes('FROM check_jobs')?rows:[]})};
     const result=CheckWorkspace.prototype.result.call({
       store:{mayAct:()=>true,get:()=>({status:'claimed',assignment:{inputs:[{github_repo:'fixture/repo'}]}}),
         assignmentMetadata(id){return this.get(id);},
-        assertClaim:()=>{},db:{prepare:sql=>({all:()=>sql.includes('FROM check_jobs')?rows:[]})}},
+        assertClaim:()=>{},db,attemptWork:id=>attemptWork(db,id)},
       ensure:()=>({dir:'/fixture',input:{base_sha:'fixture-base'}}),diffFilter:()=>null,diffScope:()=>null,
       diff:()=>({patch:'',sha256:'current',bytes:0,omissions:[]}),availableChecksResponse:()=>({}),
     },'request','claim','owner');

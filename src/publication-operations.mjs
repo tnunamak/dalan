@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { continuingEvent } from './continuing-events.mjs';
+import { governing } from './same-job-attempts.mjs';
 import {bindingMismatch, publicationEffectChange, publicationEffectRefusals} from './publication-binding.mjs';
 import { verifiedPreparedObject } from './publication-prepare.mjs';
 import {migrateForgeObservations, readForgeObservations, recordForgeObservationInTransaction, summarizeForgeFleet} from './forge-observation-store.mjs';
@@ -215,7 +216,9 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
   // The linked-evidence notice (v3:495): one idempotent typed event in the requester's feed when the job has a W2 return binding.
   // It names no new terminal and wakes nobody. A job with no binding records that the notice had no destination.
   function noticeFor(op, revision, stage) {
-    const binding = db.prepare('SELECT b.seconds,a.relationship_id,r.ended_at FROM w2_return_binding b JOIN assignments a USING(request_id) LEFT JOIN relationships r ON r.relationship_id=a.relationship_id WHERE b.request_id=?').get(op.request_id);
+    const binding = db.prepare(`SELECT b.seconds,a.relationship_id,r.ended_at FROM w2_return_binding b JOIN assignments a USING(request_id)
+      LEFT JOIN same_job_attempt_ledgers l ON l.job=a.request_id LEFT JOIN relationships r ON r.relationship_id=${governing('l','a.relationship_id')}
+      WHERE b.request_id=?`).get(op.request_id);
     if (!binding) return 'no_destination';
     // Only the original W2 destination, and only while it holds its rights: its relationship has not ended and its kept-until time has not passed.
     // Otherwise the evidence is kept and recorded as undeliverable; it is never sent to another destination.

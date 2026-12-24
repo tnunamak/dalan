@@ -29,7 +29,7 @@ test('an approval goes to the code on the screen, never to a newer one that bega
     run.input.write('n\n');
     await run.until(/Not approved\. Approve later with:\n  DALAN_HOME=(?:(?!--replace)[^\n])*\nadd --replace to end the current sign-in\n/);
     await workJob(url, await first.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Your worker finished req_[-\w]+\. Report:\nbridge first report/);
+    await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
     run.input.end();
     assert.deepEqual(await run.finished, {});
   } finally { await run.close(); }
@@ -57,7 +57,7 @@ test('an approval answered after the attempt was withdrawn is refreshed, not fat
     await run.until(/Approve this connection for worker "local"\? /);
     run.input.write('y\n');
     await workJob(url, await second.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Your worker finished req_[-\w]+\. Report:\nbridge first report/);
+    await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
     run.input.end();
     assert.deepEqual(await run.finished, {});
   } finally { await run.close(); }
@@ -123,7 +123,7 @@ test('an attempt that vanishes between the re-read and the approval is refreshed
     await run.until(/Approve this connection for worker "local"\? /);
     run.input.write('y\n');
     await workJob(url, await next.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Your worker finished req_[-\w]+\. Report:\nbridge first report/);
+    await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
     run.input.end();
     assert.deepEqual(await run.finished, {});
   } finally { await run.close(); }
@@ -151,7 +151,7 @@ test('a native attempt that a newer one follows before the approval runs is appr
     await run.until(/Approve this connection for worker "local"\? /);
     run.input.write('y\n');
     await workJob(url, await second.complete(), jobId, { claimant: 'stand-in', report: 'bridge first report' });
-    await run.until(/Your worker finished req_[-\w]+\. Report:\nbridge first report/);
+    await run.until(/Your worker finished req_[-\w]+\. Report:\n  \| bridge first report/);
     run.input.end();
     assert.deepEqual(await run.finished, {});
   } finally { await run.close(); }

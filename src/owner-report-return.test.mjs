@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {captureOwnerReportArtifact,ownerReportArtifactBytes,prepareOwnerReportArtifact} from './owner-report-artifact.mjs';
+import {REPORT_NOTICE_LINE} from './owner-report-return.mjs';
 const fixture=('Public documentation for a queue. Path-like text is not input.\r\n').repeat(405)+'End of report.\n';
 test('sealed owner report keeps a long answer and original note exactly',()=>{
   const summary='Public documentation fixture';
@@ -130,6 +131,7 @@ test('plain recovery uses the saved owner receipt and records receipt for the ex
     finally { if(sessionBefore===undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID=sessionBefore; }
     assert.equal(result.result?.structuredContent?.report?.receipt_id,done.receipt_id,JSON.stringify(result));
     assert.equal(result.result.structuredContent.report.result,'saved prose');
+    assert.ok(result.result.content[0].text.startsWith(REPORT_NOTICE_LINE+'\n'),'the recovered report is marked as the words of a worker');
     assert.deepEqual(store.consumptionFor(id).map(r=>r.consumer),[reader],'exactly one receipt, for the stored consumer');
     const denied=await invoke(route('some-other-owner'),{request_id:id,consumer:reader});
     assert.doesNotMatch(JSON.stringify(denied),/saved prose/);

@@ -1,5 +1,6 @@
 import { withAnswerReceipt, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
+import { quoted, REPORT_NOTICE_LINE, workerLines } from '../src/owner-report-return.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,9 +30,9 @@ try {
     return withAnswerReceipt({request_id:rid,question_id:question.question_id,answered:true},options.payload);
   };
   const handler = compileFunction('let elicitationUnsupported = false;\n' + src.slice(start, end) + '\nreturn handleQuestions;',
-    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions','ownerQuestionReadback'])(
+    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions','ownerQuestionReadback','quoted','REPORT_NOTICE_LINE','workerLines'])(
     path, { stateDir }, call, async () => row, readJournal, journalPath, answerThroughJournal,
-    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions,ownerQuestionReadback);
+    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions,ownerQuestionReadback, quoted, REPORT_NOTICE_LINE, workerLines);
   const responses = [{ action: 'accept', content: { answer: '   ' } }, { action: 'accept', content: { answer: 'valid' } }];
   const client = { request: async () => responses.shift() };
   const ctl = { pending: { rid } };
