@@ -24,6 +24,7 @@ import { authorizationServerMetadataUrl, verifyPublicReady, watchPublicIdentity 
 import { registerChild, sweepChildren } from '../src/child-registry.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { fakeRoute, hostedRun, realFetch, repo, sleepMs, tmp, URL_LINE, withTrialPort } from '../src/test-support/try-hosted-world.mjs';
+import { npxLayout } from '../src/test-support/npx-layout.mjs';
 
 // BEGIN isolated owner check error
 test('invalid owner check is an error while an absent check is not', () => {
@@ -164,9 +165,13 @@ test('the public trial screen says what approval means, and a grant added at the
   } finally { await run.close(); }
 });
 
-test('a bare `try --public`: end to end with a stand-in hosted client through a session route', async () => {
-  // As most people start it: with npx, and no `dalan` on their PATH.
-  const run = await hostedRun('e2e', { env: { npm_command: 'exec', PATH: '/usr/bin:/bin' } });
+test('a bare `try --public`: end to end with a stand-in hosted client through a session route', async t => {
+  // As most people start it: with npx, whose own folder holds the launcher, and no `dalan` on their PATH.
+  const npx = npxLayout(path.join(tmp, 'npx'), path.join(repo, 'bin/dalan.mjs'));
+  const startedWith = process.argv[1];
+  process.argv[1] = npx.script;
+  t.after(() => { process.argv[1] = startedWith; });
+  const run = await hostedRun('e2e', { env: { npm_command: 'exec', PATH: `${npx.bin}:/usr/bin:/bin` } });
   try {
     const { url } = await run.handoff();
     // Every value is filled in: no placeholder, and the handoff names the connector and the sign-in steps.

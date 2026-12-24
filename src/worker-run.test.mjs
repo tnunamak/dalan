@@ -17,6 +17,7 @@ import { formatGetSummary, formatWaitLine } from './get-summary.mjs';
 import { REPORT_NOTICE, REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { defaultPath } from './paths.mjs';
 import { pairHostedWorker } from './test-support/app-line-fixture.mjs';
+import { npxLayout } from './test-support/npx-layout.mjs';
 import { reservedPort } from './test-support/port.mjs';
 import { stopChild } from './test-support/process.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
@@ -224,7 +225,8 @@ test('a change job that a worker without repository tools cannot take passes to 
 });
 
 test('on a legacy profile the runner does not ask for a setting of the worker', async t => {
-  const w = await build({}, {}, { legacy: true }), run = runner(t, w, { worker: 'dot', env: { npm_command: 'exec' } });
+  const w = await build({}, {}, { legacy: true }), npx = npxLayout(path.join(w.user, 'npx'), bin);
+  const run = runner(t, w, { worker: 'dot', launcher: npx.script, env: { npm_command: 'exec', PATH: `${npx.bin}:${w.env.PATH}` } });
   await w.send(t, 'answer', { inputs: [], execution_scope: 'read-only' }, 'dot');
   await run.says(/done: answer sent/);
   // Someone who started it with npx has no command `dalan`.
@@ -247,7 +249,7 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   // The agent that asked reads how to put the change into a checkout, as a command that finds this bridge.
   const frames = [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } }],
     ...['dalan_wait', 'dalan_result'].map(name => ['tools/call', { name, arguments: { request_id: id } }])];
-  const ask = env => execFileSync(node, [bin, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user, ...env }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
+  const ask = (env, launcher = bin) => execFileSync(node, [launcher, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user, ...env }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
     input: frames.map(([method, params], i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method, params })}\n`).join('') })
     .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(reply => reply.id > 0);
   const replies = ask({});
@@ -258,8 +260,8 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   }
   for (const { result } of replies) assert.match(result.structuredContent.decide_next ?? '', new RegExp(`call dalan_accept with request_id ${id}, verdict accept or reject`), 'the reply that carries the result names the step after it');
   // The same bridge is this person's own, and they have Dalan through npx only: a bare `dalan` would not be found.
-  const systemPath = '/usr/bin:/bin';
-  for (const { result } of ask({ HOME: w.home, PATH: systemPath, npm_command: 'exec' })) assert.equal(result.structuredContent.apply_command, `npx @tnunamak/dalan apply ${id}`);
+  const npx = npxLayout(path.join(w.user, 'npx'), bin), npxPath = `${npx.bin}:/usr/bin:/bin`;
+  for (const { result } of ask({ HOME: w.home, PATH: npxPath, npm_command: 'exec' }, npx.script)) assert.equal(result.structuredContent.apply_command, `npx @tnunamak/dalan apply ${id}`);
   frames.splice(1, 0, ['tools/call', { name: 'dalan_accept', arguments: { request_id: id, verdict: 'accept', note: 'used' } }]);
   // The three calls of one session can run side by side, so the decision is made first and read in a session of its own.
   ask({}); frames.splice(1, 1);

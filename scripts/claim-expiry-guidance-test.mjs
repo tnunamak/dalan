@@ -163,7 +163,7 @@ try {
           inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}],scope_paths:['src'],...extra},{mode:'none'},null,'owner');
         return reads.claim(id,'worker','subject',10);
       };
-      const blocked=(id,claim)=>reads.finish(id,claim.claim_id,'blocked','reason: other, the clone failed an execution-risk check','no verdict','subject');
+      const blocked=(id,claim)=>reads.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, the clone failed an execution-risk check','no verdict','subject');
       assert.doesNotMatch(reads.guidanceFor('worker',{execution_scope:'read-only',inputs:[{github_repo:'o/r'}]}),/Do not clone/);
       reads.workspaceReads=()=>true;
       assert.match(reads.guidanceFor('worker',{execution_scope:'read-only',inputs:[{github_repo:'o/r'}]}),/read_file; workspace_result shows the change against the base\. Do not clone/);
@@ -177,6 +177,10 @@ try {
       const stored=blocked('unread-review',first);
       assert.notEqual(stored.deferred,true);
       assert.equal(reads.get('unread-review').report.outcome,'blocked');
+      // A worker that gives up in its own words ends the job at once.
+      const gaveUp=job('gave-up-review');
+      assert.notEqual(reads.finish('gave-up-review',gaveUp.claim_id,'blocked','I cannot do this review.','no verdict','subject').deferred,true);
+      assert.equal(reads.get('gave-up-review').status,'finished');
       const read=job('read-review');
       reads.recordToolActivity('read-review','subject','dot','read_file',{workspace:true,claimId:read.claim_id});
       assert.notEqual(blocked('read-review',read).deferred,true);

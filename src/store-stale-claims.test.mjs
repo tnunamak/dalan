@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store, loadRedeliveryLimits } from './store.mjs';
+import { npxLayout } from './test-support/npx-layout.mjs';
 import { HOST_BUDGET_CEILINGS, parseHostBudget, resolveHostStopEvidence } from './host-budget.mjs';
 
 test('trial manifest stores the exact route identity without public origin or transient port', async () => {
@@ -26,14 +27,15 @@ test('legacy trial manifest refuses mismatched port and incomplete route identit
   assert.throws(() => validateExposure({...old, origin:'http://fixture.example.test'}, 8787), /origin is invalid/);
 });
 
-test('CLI guidance uses the stable command for the executable on PATH, but npx in npm exec', async t => {
+test('CLI guidance uses the stable command for the executable on PATH, but npx when npx itself started it', async t => {
   const { cliCommand } = await import('./cli-name.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-cli-name-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const bin = path.join(dir, 'dalan');
   fs.writeFileSync(bin, '', { mode: 0o700 });
   assert.equal(cliCommand(bin, { PATH: dir }), 'dalan');
-  assert.equal(cliCommand(bin, { PATH: dir, npm_command: 'exec' }), 'npx @tnunamak/dalan');
+  const npx = npxLayout(dir, bin);
+  assert.equal(cliCommand(npx.script, { PATH: npx.bin, npm_command: 'exec' }), 'npx @tnunamak/dalan');
 });
 
 test('suite self-test accepts a Node executable path containing spaces and an apostrophe', { skip: process.platform === 'win32' }, async t => {

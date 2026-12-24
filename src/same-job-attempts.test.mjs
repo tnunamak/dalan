@@ -2588,7 +2588,8 @@ test('a worker that gives a job back just after Dalan took it back for its quest
     refused(()=>f.store.releaseWorkerClaim('job_asked',c.claim_id,c.epoch,'x',{subject,worker:'lark',connectionId:'closed'}),/connection_not_live/);
   };
   for(let i=0;i<2;i++) same(()=>f.release('lark',c,'I wait for the answer.'));
-  same(()=>f.release('lark',c,undefined,{end_kind:'handed_back',detail:'run_ending'}),{...done,end_context:{contract_version:1,end_kind:'handed_back',detail:'run_ending'}});
+  // The reason of such a late release is not kept, so the answer does not repeat it.
+  same(()=>f.release('lark',c,undefined,{end_kind:'handed_back',detail:'run_ending'}));
   others();
   // A later run of the job keeps all it has, and the old run still can do nothing else.
   f.store.answerQuestion('job_asked','q1','This one.');
