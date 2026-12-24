@@ -19,6 +19,11 @@ function checkText(label,exit,count) {
   return `${label} reported ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped (${count.tests} test${count.tests===1?'':'s'}; exit ${exit})`;
 }
 
+// The word as a statement about the work: alone, in capitals, before a colon or a dash, or with a word for the work. "Partial
+// refunds are now supported" is a finished change.
+const PARTIAL_WORK=/^partial(?:ly)?\**(?:\s*(?:$|[:;,.(–—]|-\s)|\s+(?:slice|patch|result|work|change|implementation|delivery|review|report|answer|solution|fix|progress|completion|success|coverage|only|done|complete|completed|implemented|finished|reviewed|tested|verified|fixed|still)\b)/i;
+const saysPartial=line=>{ const text=line.replace(/^[-+*# \t]+/,''); return /^PARTIAL(?:LY)?\b/.test(text)||PARTIAL_WORK.test(text); };
+
 // A worker may summarize completed parts before naming the part still missing.
 // Quote its first explicit marker outside code, not infer an outcome from prose.
 function partialQuote(report) {
@@ -31,8 +36,7 @@ function partialQuote(report) {
       continue;
     }
     if(marker){fence=marker[1];continue;}
-    // Keep the existing 'partially reviewed' spelling, but not unrelated words.
-    if(!/^[-+*# \t]*partial(?:ly)?\b/i.test(line))continue;
+    if(!saysPartial(line))continue;
     const clipped=line.length>160?line.slice(0,159).replace(/[\ud800-\udbff]$/u,'')+'…':line;
     return terminalSafeLine(quoted(clipped));
   }

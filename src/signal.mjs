@@ -16,10 +16,20 @@ const digest = value => createHash('sha256').update(value).digest();
 
 // The wake address of a worker name ends with the worker: a later worker of the same name must not answer at the old address.
 // Called when a name is removed, and when one is added, for a name that was removed before this rule or by hand.
-// removed: the old shared signal-token file goes too. It answers only for a sole worker, so it was silent while there were two,
-// and it must not wake the one that is left at an address that may have been the removed one's.
+// removed: an old shared signal-token file goes too. keepWakeAddress gives it to its worker before a second one comes, so one
+// that is still there beside two workers is from an earlier version: nobody knows whose it was, and it was silent.
 export function forgetWakeAddress(dir, worker, { removed = false } = {}) {
   for (const name of [`signal-token.${worker}`, `signal-url.${worker}`, ...(removed ? ['signal-token'] : [])]) fs.rmSync(path.join(dir, name), { force: true });
+}
+
+// Before a second worker is added: the old shared signal-token file, which answers only for a sole worker, becomes that worker's
+// own. Its address goes on working, also when the second worker is removed again. `names` are the owner's workers so far.
+export function keepWakeAddress(dir, names) {
+  const shared = path.join(dir, 'signal-token');
+  if (names.length !== 1 || !fs.existsSync(shared)) return;
+  const own = path.join(dir, `signal-token.${names[0]}`);
+  if (fs.existsSync(own)) fs.rmSync(shared, { force: true });
+  else fs.renameSync(shared, own);
 }
 
 export function createSignal({ dir, store, workerNames, publicUrl, log, now = Date.now }) {
@@ -35,7 +45,8 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
   };
   const tokens = new Map(); // worker -> own token
   const tokenOf = worker => {
-    if (!tokens.has(worker)) tokens.set(worker, readToken(fileFor(worker)));
+    // Only a token that exists is remembered: `dalan worker add` can give a worker one while this service runs.
+    if (!tokens.get(worker)) tokens.set(worker, readToken(fileFor(worker)));
     const names = workerNames();
     return tokens.get(worker) ?? (names.length === 1 && names[0] === worker ? readToken(legacyFile) : null);
   };
@@ -120,7 +131,7 @@ export function createSignal({ dir, store, workerNames, publicUrl, log, now = Da
   // A running service still knows a removed name until it restarts, and holds its token in memory.
   function forget(worker) {
     forgetWakeAddress(dir, worker, { removed: true });
-    tokens.set(worker, null);
+    tokens.delete(worker);
   }
 
   return { handle, tokenUrl, forget, configured: worker => workerNames().includes(worker) && tokenOf(worker) !== null };

@@ -16,7 +16,7 @@ In a public trial you can name the agent you connected: "npm test fails. Have Mu
 - **An undo of a failed update that was cut off is finished at the next start.**
 - **You can continue a cancelled job** with `--follows`, unless its worker refused it.
 - **While you have paused Dalan, it sends no warnings about waiting jobs.**
-- **Removing a worker also ends its wake address.**
+- **Removing a worker also ends its wake address,** and only its own.
 - **An empty value (`null`) in `limits.json` is refused by name.** Before, Dalan used the default without telling you. If you have one, give it a value or remove the line before you update.
 - **`dalan connect approve` prints a text for Muse** that asks it to look for jobs every 15 minutes. This way of working ran on one account; it is not proved for every Muse plan.
 - **A chat with a worker says within seconds that Dalan is not answering.** Before, it could stay silent for up to two and a half minutes.

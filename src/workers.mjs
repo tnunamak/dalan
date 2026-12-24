@@ -696,7 +696,7 @@ export function addWorker(file,name,settings={},beforeWrite=()=>{}) {
     if(profile.workers.has(name)) return false;
     raw.workers[name]={repos:[],...NEW_WORKER,...settings};
     parseOwnerWorkers(raw);
-    beforeWrite();
+    beforeWrite([...profile.workers.keys()]);
     writeWorkersWithBackup(file,raw);
     const empty={mode:'exact',repos:[]};
     try { appendWorkerRepoAudit(auditFileOf(file),name,empty,empty,'worker-add',db); }

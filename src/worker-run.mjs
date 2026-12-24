@@ -436,7 +436,11 @@ export async function runWorker(options, deps = {}) {
   const deliver = async () => {
     for (let tries = 1; ; tries++) {
       const reply = await answered('finish', state.finish);
-      if (!reply.deferred) return reply;
+      if (!reply.deferred) {
+        // Dalan may hand the next job over with the answer.
+        for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
+        return reply;
+      }
       if (tries === 5) throw Object.assign(new Error('it did not store it'), { refused: true });
       if (reply.owner_notes) save({ finish: withUnreadNote(state.finish) });
       await answered('get', { request_id: state.finish.request_id });
@@ -625,8 +629,6 @@ export async function runWorker(options, deps = {}) {
       // A finish of a cancelled job does not say who cancelled it.
       if (reply.cancelled) { const status = await jobStatus(job) ?? 'stopped'; fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
       fate = { have, delivered: passing, withheld };
-      // Dalan may hand the next job over with the answer.
-      for (const next of reply.next_jobs ?? (reply.next_job?.claim_id ? [reply.next_job] : [])) granted.push({ request_id: next.request_id, claim_id: next.claim_id, epoch: next.epoch });
       const test = parseTestSummary(output).test_count;
       const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'not tested by Dalan';
       if (cause) {

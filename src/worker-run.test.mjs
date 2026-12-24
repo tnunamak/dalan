@@ -482,6 +482,22 @@ test('a job handed over to a runner that then stops by itself is in the queue ag
   assert.equal((await w.job(ids[3])).status, 'queued');
 });
 
+test('a job handed over with a report that is sent again at the next start is done too', async t => {
+  const w = await build({ finish_handoff: true }), readOnly = { inputs: [], execution_scope: 'read-only' };
+  const id = await w.send(t, 'answer', readOnly), next = await w.send(t, 'echo', readOnly);
+  // Dalan does not get the report, and the runner is killed.
+  w.unsent.add('finish');
+  const first = runner(t, w);
+  await first.says(/Dalan does not answer\. Trying again\./);
+  first.child.kill('SIGKILL');
+  await first.exited;
+  assert.equal((await w.job(id)).status, 'claimed');
+  w.unsent.clear();
+  const second = runner(t, w);
+  await second.says(/The result of an earlier job was sent\.[^]*done: answer sent/);
+  assert.equal((await w.job(next)).status, 'finished');
+});
+
 test('the stop after three failures keeps the record of a folder that stays, and the next start names it again', async t => {
   // A longer limit for "failed at once", so that a slow computer does not count a job as a slow failure.
   // Its own world: the folders that stay must not be in the next test's.

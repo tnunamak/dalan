@@ -235,11 +235,13 @@ test('short interruption is silent; missing callback keeps ordinary retry behavi
   assert.deepEqual(await fixture.call(),{ok:true});
 });
 
-test('adapter turn notice is plain, once across calls, and renewed for next turn',async()=>{
-  const messages=[];const send=(type,text)=>messages.push({type,text});
-  const first=adapter.createRestartNotice(send);await first();await first();
+test('adapter turn notice is plain, once for each outage, and renewed for next turn',async()=>{
+  const messages=[];const send=(type,text)=>messages.push({type,text});let clock=0;
+  // Three calls in one outage, then a second outage in the same turn.
+  const first=adapter.createRestartNotice(send,()=>clock);await first();clock=100_000;await first();clock=250_000;await first();
+  assert.equal(messages.length,1);clock=600_000;await first();
   const second=adapter.createRestartNotice(send);await second();
-  assert.deepEqual(messages,Array.from({length:2},()=>({type:'agent_message_chunk',text:'Dalan is not answering. Trying again for up to 2 minutes.\n'})));
+  assert.deepEqual(messages,Array.from({length:3},()=>({type:'agent_message_chunk',text:'Dalan is not answering. This chat goes on trying.\n'})));
 });
 
 test('ACP default paths use DALAN_HOME and retain independent explicit overrides',()=>{

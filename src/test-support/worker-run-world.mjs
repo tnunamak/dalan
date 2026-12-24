@@ -101,9 +101,10 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
     ...(helper ? ['[credential]', '\thelper = "!f() { echo username=me; echo password=word; }; f"'] : []), ''].join('\n'));
   gitConfig(true);
 
-  // `lose` drops one answer of a tool, `silent` every answer of it, and `refuse` makes Dalan seem to say no.
+  // `lose` drops one answer of a tool, `silent` every answer of it, `unsent` never lets a call of it reach Dalan, and
+  // `refuse` makes Dalan seem to say no.
   // `answers` gives what a tool is answered instead: an HTTP status, or a result.
-  const lose = new Set(), lost = [], silent = new Set(), refuse = new Set(), answers = new Map();
+  const lose = new Set(), lost = [], silent = new Set(), unsent = new Set(), refuse = new Set(), answers = new Map();
   let bridgePort;
   const front = http.createServer((req, res) => {
     const chunks = [];
@@ -112,6 +113,7 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
       const body = Buffer.concat(chunks);
       let tool, id;
       try { const message = JSON.parse(body); if (message.method === 'tools/call') { tool = message.params.name; id = message.id; } } catch {}
+      if (unsent.has(tool)) { res.destroy(); return; }
       const instead = answers.get(tool);
       if (instead?.status) { res.writeHead(instead.status); res.end('the test says no'); return; }
       if (instead) {
@@ -164,7 +166,7 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
 
   const runnerFiles = path.join(defaultPath(home, '.local/share/dot-bridge'), 'worker-run', 'w1');
   return {
-    home, user, seen, sha, lose, lost, silent, refuse, answers, cli, gitConfig, runnerFiles, command: [node, agent],
+    home, user, seen, sha, lose, lost, silent, unsent, refuse, answers, cli, gitConfig, runnerFiles, command: [node, agent],
     url, cliEnv: env,
     env: { ...shared, HOME: user, SEEN: seen, DALAN_TEST_WORKER_RUN_MS: '100', USER_GIT_CONFIG: path.join(user, '.gitconfig'),
       NODE_OPTIONS: `${shared.NODE_OPTIONS} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },

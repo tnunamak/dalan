@@ -130,7 +130,7 @@ console.log('PASS drained decision: low water, no-spin start, new attention only
       takeSlot:()=>null,releaseSlot:()=>{},liveWaiter:()=>true,Date:FakeDate,
       producerReceipts:()=>[],receipts:[],ownerStates:async()=>{
         const step=steps[index++];assert.ok(step,'unexpected extra read');
-        if(step.error){clock=1000;throw step.error;}return step;
+        if(step.error){clock=step.at??1000;throw step.error;}return step;
       },transient:e=>e.kind==='transport',terminal,decideDrained,
       setTimeout: (resolve,ms)=>{clock+=ms;resolve();},
     });
@@ -142,6 +142,13 @@ console.log('PASS drained decision: low water, no-spin start, new attention only
   const lastRead=await waitWith([successful,{error:timedOut}]);
   const noneRead=await waitWith([{error:timedOut}]);
   const trueFailure=await waitWith([successful,{error:unavailable}]);
+  // An outage that began during the wait: the last counts are from before it.
+  const goneDuring=await waitWith([successful,{error:unavailable,at:200},{error:timedOut}]);
+  const goneFromStart=await waitWith([{error:unavailable,at:0},{error:timedOut}]);
+  // The service was away for a moment only.
+  const cameBack=await waitWith([{error:unavailable,at:0},successful,{error:timedOut}]);
+  for(const gone of [goneDuring,goneFromStart])assert.deepEqual(gone,{status:'timeout',producer:'fixture-producer',error:'bridge unreachable'});
+  assert.deepEqual(cameBack.in_flight,{queued:1,claimed:1});
   assert.deepEqual([lastRead,noneRead,trueFailure],[
     {status:'timeout',producer:'fixture-producer',in_flight:{queued:1,claimed:1}},
     {status:'timeout',producer:'fixture-producer',reason:'The waiting time was over before the jobs could be read.'},

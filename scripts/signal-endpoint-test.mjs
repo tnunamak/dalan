@@ -384,6 +384,16 @@ try {
       assert.equal(fs.readFileSync(privateUrl, 'utf8').trim(), signalUrl(solo.pub, legacyToken), 'legacy URL changed');
       assert.equal(fs.existsSync(tokenFile(solo, 'muse')), false);
       assert.equal(await (await valid(signalUrl(solo.pub, legacyToken))).text(), '{"work":false,"ready_queued":0}');
+      // A second worker comes and goes: the hook of the first one still gets its answer, before and after a restart.
+      const stillAnswers = async when => assert.equal((await valid(signalUrl(solo.pub, legacyToken))).status, 200, when);
+      assert.equal(solo.cli(['worker', 'add', 'other']).code, 0);
+      await stillAnswers('the first worker lost its wake address when a second one was added');
+      await solo.stop(); await solo.start();
+      await stillAnswers('the first worker lost its wake address at the next start');
+      assert.equal(solo.cli(['worker', 'remove', 'other']).code, 0);
+      await stillAnswers('the first worker lost its wake address when the second one was removed');
+      await solo.stop(); await solo.start();
+      await stillAnswers('the first worker lost its wake address at the start after that');
       assert.equal(solo.cli(['connect', 'signal-token', '--rotate']).stdout.trim(), privateUrl);
       const rotated = fs.readFileSync(privateUrl, 'utf8').trim();
       assert.notEqual(tokenOf(rotated), legacyToken);

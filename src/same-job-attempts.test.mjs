@@ -1586,6 +1586,9 @@ test('a job that a worker refused is not continued by --follows, whatever ended 
   f.submit('job_only_cancelled'); f.claim('lark','job_only_cancelled'); f.store.cancel('job_only_cancelled','stop');
   next('job_after_cancelled','job_only_cancelled');
   assert.equal(f.job('job_after_cancelled').follows.request_id,'job_only_cancelled');
+  // A job that is stored already stays, also when the ended run of the earlier one refuses afterwards.
+  f.store.lifecycle('job_only_cancelled','attempt_expired','worker:s','refused:safety',{worker:'lark'});
+  assert.equal(next('job_after_cancelled','job_only_cancelled').duplicate,true);
 });
 
 test('a refusal that an older worker runtime states only in words is read as a refusal for safety',t=>{

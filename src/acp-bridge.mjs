@@ -47,13 +47,14 @@ export function paths(env = process.env) {
   };
 }
 
-// One notice per turn, even when several separate calls need to retry.
-export function createRestartNotice(say) {
-  let noted = false;
+// One notice for each outage of a turn, even when several separate calls need to retry: a new one only when no call had to
+// retry for three minutes (one call tries for two and a half).
+export function createRestartNotice(say, now = Date.now) {
+  let last = -Infinity;
   return () => {
-    if (noted) return;
-    noted = true;
-    return say('agent_message_chunk', 'Dalan is not answering. Trying again for up to 2 minutes.\n');
+    const fresh = now() - last > 180_000;
+    last = now();
+    if (fresh) return say('agent_message_chunk', 'Dalan is not answering. This chat goes on trying.\n');
   };
 }
 

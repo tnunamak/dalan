@@ -2856,9 +2856,10 @@ export class Store {
       this.owner(follows.prior_id,follows.prior_token);
       const prior=this.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(follows.prior_id);
       // "Stop, then go on from here": a cancelled job may be continued. Not one that its worker refused: the owner decides first,
-      // and a refusal is not to be sent on as if it were ordinary work (same-job-attempts.mjs ASK_THE_USER).
+      // and a refusal is not to be sent on as if it were ordinary work (same-job-attempts.mjs ASK_THE_USER). A finished job can be
+      // continued after any report: its sender has read it. A job that is stored already is not judged again.
       if(!['finished','cancelled'].includes(prior?.status)) throw new Error('follows predecessor must be finished or cancelled');
-      if(prior.status==='cancelled'&&(/^(?:safety_)?refusal:/.test(prior.cancelled_reason??'')||sameJobAttempts.wasRefused(this.db,follows.prior_id)))
+      if(!old&&prior.status==='cancelled'&&(/^(?:safety_)?refusal:/.test(prior.cancelled_reason??'')||sameJobAttempts.wasRefused(this.db,follows.prior_id)))
         throw new Error('follows predecessor was refused by its worker: read the reason with dalan get, and decide with your user what to do');
     }
     const followsId=follows?.prior_id??null;

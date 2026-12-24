@@ -80,8 +80,8 @@ import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publicatio
 import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, ownWorkers } from '../src/workers.mjs';
-import { forgetWakeAddress } from '../src/signal.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
+import { forgetWakeAddress, keepWakeAddress } from '../src/signal.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, consumerCandidates, readerNames, sessionNoticeConsumer, isConsumerName, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -180,7 +180,7 @@ async function workerAddRemove({action,name,file,root,authDir,request,operator})
     const db=openBridgeDatabaseIfPresent(dbFile);
     try {
       // The name is the owner's from here, also if a click once made it.
-      if(!addWorker(file,name,{},()=>{ forgetLenderName(authDir,name); forgetWakeAddress(authDir,name); })) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      if(!addWorker(file,name,{},names=>{ const lent=lenderNames(authDir); keepWakeAddress(authDir,names.filter(other=>!lent?.has(other))); forgetLenderName(authDir,name); forgetWakeAddress(authDir,name); })) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
       if(db) {
         db.exec('PRAGMA busy_timeout=5000');
         if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
@@ -853,7 +853,9 @@ async function waitDrained() {
   const cache=new Map(), memo={baseline:new Map(),startTerminal:new Set(),lastHeld:undefined}, legacy={on:false}, done=new Map();
   const deadline=Date.now()+seconds*1000;
   let failingSince=null,lastRead=null;
-  const timeOver=()=>lastRead??{status:'timeout',producer,reason:'The waiting time was over before the jobs could be read.'};
+  // Counts from before an outage are not shown as if they were of now.
+  const timeOver=()=>failingSince!==null?{status:'timeout',producer,error:'bridge unreachable'}
+    :lastRead??{status:'timeout',producer,reason:'The waiting time was over before the jobs could be read.'};
   for(;;) {
     let read=null;
     try { read=await ownerStates(producerReceipts(receipts,producer,cache).filter(x=>!done.has(x.id)),legacy,deadline); failingSince=null; }
@@ -876,7 +878,7 @@ async function waitDrained() {
       lastRead={status:'timeout',in_flight:{queued:states.filter(s=>s.status==='queued').length,claimed:states.filter(s=>s.status==='claimed').length},...extra};
       if(outcome) return {...outcome,...extra};
       if(Date.now()>=deadline) return timeOver();
-    } else if(Date.now()>=deadline) return {status:'timeout',producer,error:'bridge unreachable'};
+    } else if(Date.now()>=deadline) return timeOver();
     await new Promise(r=>setTimeout(r,Math.min(intervalMs,Math.max(0,deadline-Date.now()))));
   }
 }
