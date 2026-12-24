@@ -184,6 +184,11 @@ test('local apply writes only onto the sealed input; a changed caller line is a 
   // The bridge's own verification still passes: the work and evidence are unchanged.
   assert.equal(h.results.verify({work:h.work,evidence:h.evidence()}).output_tree,h.evidence().local_attachment.output_tree);
   fs.writeFileSync(note,'base\nattached line\n');
+  calls.length=0;
+  const looked=await applyLocalAttachmentResult({id:h.work,dir:f.caller,request,now:()=>1000,dryRun:true});
+  assert.deepEqual([...looked.files].sort(),['note.txt',...names].sort());
+  assert.deepEqual(calls,['/local-attachments/apply-material'],'a preview records nothing');
+  assert.equal(fs.readFileSync(note,'utf8'),'base\nattached line\n');
   const applied=await applyLocalAttachmentResult({id:h.work,dir:f.caller,request,now:()=>1000});
   assert.equal(applied.decision,'applied');assert.deepEqual([...applied.files].sort(),['note.txt',...names].sort());
   for(const name of names) assert.equal(fs.readFileSync(path.join(f.caller,name),'utf8'),'changed\n');

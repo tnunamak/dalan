@@ -608,6 +608,21 @@ try {
   r = await run('apply', RID, '--release', '--json'); assert.equal(r.code, 0, r.stderr); assert.equal(JSON.parse(r.stdout).released, true);
   assert.deepEqual(phases(at), ['release']); assert.equal(decided.at(-1).force, true); assert.equal(reservation, 'released'); assert.equal(fs.readFileSync(path.join(dirty, 'a.txt'), 'utf8'), 'changed\ntwo\n', '--release touches no file');
   r = await run('apply', RID, '--release'); assert.notEqual(r.code, 0); assert.match(r.stderr, /no apply in progress/);
+  // A preview names every file, and the ones that can run later, before anything is written or recorded.
+  const looked = clone('preview'), before = worktreeSnapshot(looked), beforeEvidence = evidenceSha;
+  const hook = Buffer.from('diff --git a/.husky/pre-commit b/.husky/pre-commit\nnew file mode 100644\n--- /dev/null\n+++ b/.husky/pre-commit\n@@ -0,0 +1 @@\n+echo hello\n');
+  served = Buffer.concat([PATCH, hook]); evidenceSha = sha(served); reservation = null; at = decided.length;
+  r = await run('apply', RID, '--dir', looked, '--dry-run', '--json'); assert.equal(r.code, 0, r.stderr);
+  const plan = JSON.parse(r.stdout);
+  assert.deepEqual([plan.applied, plan.dry_run, plan.artifact_id, [...plan.files].sort(), plan.runs_later], [false, true, ART, ['.husky/pre-commit', 'a.txt', 'new.txt'], ['.husky/pre-commit']]);
+  r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /would apply 3 files in .*nothing was written or recorded/); assert.match(r.stdout, /can run code on your computer later: \.husky\/pre-commit/);
+  assert.ok(r.stdout.includes(`dalan artifact ${ART} --output NEW_FILE`), r.stdout);
+  assert.deepEqual(worktreeSnapshot(looked), before); assert.deepEqual(phases(at), []); assert.equal(reservation, null, 'a preview reserves nothing');
+  write(looked, 'a.txt', 'changed\ntwo\n');
+  r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.notEqual(r.code, 0); assert.match(r.stderr, /git apply --check failed/, 'a patch that does not fit is said before the write');
+  r = await run('apply', RID, '--dry-run', '--release'); assert.notEqual(r.code, 0); assert.match(r.stderr, /cannot go together/);
+  served = PATCH; evidenceSha = beforeEvidence;
   reservation = 'applied';
   // A prior build can match the working tree even though the owner rejected it.
   // Drive the real next-prompt path with persisted session state and a fake bridge.
