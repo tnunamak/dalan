@@ -33,7 +33,7 @@ What is proved: on 2026-10-23, on one account, a similar text made Muse check ev
 
 - For a shorter wait than 15 minutes, Muse needs a wake hook on its side that checks the worker's signal URL (`dalan connect signal-token --worker muse`) and starts a run when work is waiting. See [waking a worker](../pull-workers.md).
 - Prefer small jobs. Meta states no time limit for a run. On one bridge, 154 of 3,626 jobs that Muse finished from December 11 to 24, 2026 took longer than 10 minutes, and the longest took 65. Some of them needed more than one run.
-- If a run ends before its job is done, the job goes back to the queue, and a later run continues from the progress saved in Dalan. The earlier chat, and work that was not saved there, may be lost.
+- If a run ends before its job is done, the job normally goes back to the queue, and a later run can continue from the progress saved in Dalan. If Dalan cannot tell whether the old run still acts, the job waits until that is settled. The earlier chat, and work that was not saved in Dalan, may be lost.
 
 ## Field notes from one bridge
 
