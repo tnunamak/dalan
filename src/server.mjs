@@ -4459,6 +4459,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const states=[];
       for(const item of body.items) {
         if(states.length&&states.length%20===0) await new Promise(resolve=>setImmediate(resolve));
+        if(res.destroyed) return; // the caller hung up
         const requestId=id(item?.id);
         states.push(readOwnedState(store,requestId,item.capability,() => {
           if(Object.hasOwn(body,'notice_consumer')) {

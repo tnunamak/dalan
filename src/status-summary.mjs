@@ -189,7 +189,7 @@ function cancelledPlacesLine(status, cli) {
   const taken = `${n === 1 ? '1 place is taken by a cancelled job' : `${n} places are taken by cancelled jobs`} (${by.map(([name, list]) => `${name} ${list.length}`).join(', ')}).`;
   if (!stay) return `${taken} ${n === 1 ? 'It comes free by itself' : 'They come free by themselves'}.`;
   const one = stay === 1;
-  return `${taken} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken because nothing proves that ${one ? 'its run' : 'their runs'} stopped; to free ${one ? 'it' : 'them'}: ${cli} retire list, then ${cli} retire decide REVIEW_ID --generation N.`;
+  return `${taken} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken because nothing proves that ${one ? 'its run' : 'their runs'} stopped; to free ${one ? 'it' : 'them'}: ${cli} retire list, then ${cli} retire decide REVIEW_ID --generation N. If retirement is off for the worker, turn it on first: ${cli} retire policy set --pool WORKER --generation N --enabled true.`;
 }
 // `dalan status` on a terminal: one screen that answers three questions. Is it working? What is waiting? What must I do?
 // Everything else is in `dalan status --all`. Pure, and no contract for scripts.

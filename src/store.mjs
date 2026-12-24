@@ -8294,8 +8294,9 @@ export class Store {
           this.resolveStopUnprovedInTransaction(id,claimId,'worker_released',`${actor}: gave back a cancelled job`)) this.laneFreed();
         return {cancelledPlace:this.cancelledPlaceUntil(cancelled)};
       }
+      // The reason of such a release is not kept, so the answer does not repeat it.
       if(this.takenBackForQuestion(id,claimId,epoch,subject,worker,connectionId))
-        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(disposition?{end_context:disposition}:{})};
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
       const claim=this.assertClaim(id,claimId,subject,worker,{release:true});
       if(claim.epoch!==epoch) throw new Error('claim epoch is not current');
       this.assertMutationConnection(id,claim,connectionId);
