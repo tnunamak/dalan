@@ -50,8 +50,9 @@ function ownerItem(state,v) {
   const get=`dalan get ${state.request_id}`;
   // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.
   if(state.status==='finished'&&v.consumed!==true&&!(v.delivered_t3===true&&v.decision!=null)) return {group:'finished_unread',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[get]};
-  // Only observed consumption may advance to a decision prompt. An already known decision does not re-enter review.
-  if(state.status==='finished'&&v.consumed===true&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[decideLine(state.request_id)]};
+  // Only observed consumption may advance to a decision prompt. An already known decision does not re-enter review, and a
+  // corrected result asks for none: what counts is the correction.
+  if(state.status==='finished'&&v.consumed===true&&v.decision===null&&typeof v.superseded_by!=='string') return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[decideLine(state.request_id)]};
   if(state.status==='cancelled'&&!v.read&&!v.cancelled_by_owner) return {group:'cancelled_unread',...base,...failure,...(v.failure_type==='expired'?{expired:true}:{}),status:state.status,reason:v.cancelled_reason,updated_at:v.cancelled_at,next:[get]};
   if (v.waiting_on_answer) {
     const q=v.waiting_on_answer, waiting=v.waiting_on_answers??[q];

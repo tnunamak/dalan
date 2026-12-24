@@ -92,6 +92,17 @@ store.decide(rid(21), 'applied'); assert.equal(store.latestDecision(rid(21)).dec
 assert.deepEqual(rowsOf(21).map(r => r.decision), ['stale', 'applied']);
 add(23, { finishedAt: new Date(t0 + 1 * 86400000).toISOString() }); store.sweepStaleDecisions(7, { now: clock });
 
+// A corrected result that was read asks for no decision and is not filed as stale, until its correction is cancelled.
+add(24, { finishedAt: new Date(t0 + 1 * 86400000).toISOString() }); add(25);
+db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason) VALUES(?,'consumed','2026-10-02T00:00:00.000Z','owner','live','get')").run(rid(24));
+assert.equal(inboxItem(state(24)).group, 'undecided');
+db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,1,?)').run(rid(25), rid(24), new Date(clock).toISOString());
+assert.equal(inboxItem(state(24)), null, 'a corrected result asks for no decision');
+assert.ok(!store.sweepStaleDecisions(7, { now: clock }).includes(rid(24)), 'nor is it filed as stale once its correction has finished');
+db.prepare("UPDATE assignments SET status='cancelled' WHERE request_id=?").run(rid(25));
+assert.equal(inboxItem(state(24)).group, 'undecided');
+assert.ok(store.sweepStaleDecisions(7, { now: clock }).includes(rid(24)));
+
 // A correction supersedes automatic acceptance, not an explicit owner judgment.
 for (const n of [31, 32, 33, 34]) add(n);
 store.decide(rid(31), 'accepted', {actor:'system',via:'consumed',actorKind:'policy'});
