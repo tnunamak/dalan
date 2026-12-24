@@ -662,16 +662,17 @@ function namesCredential(value, separator, before, after) {
   if (member && isCredentialField(member[1])) return true;
   return declared && (value.startsWith('/') || !bareWords(value, after)) && ((expressionStart.test(value) && (value.startsWith('/') || !bracketedValue(value))) || plainName.test(value));
 }
-export function maskCredentialFields(text) {
+// `code: false` also hides what reads as source code after a credential name.
+export function maskCredentialFields(text, { code = true } = {}) {
   return String(text)
     .replace(headerText, (match, key, _separator, value) => {
       const cookie = /cookie$/i.test(key);
-      return (cookie ? realCookie(value) : realValue(value, 1) && !templatedHeader.test(value)) ? `${key}=[redacted secret]` : match;
+      return (cookie ? realCookie(value) : realValue(value, 1) && !(code && templatedHeader.test(value))) ? `${key}=[redacted secret]` : match;
     })
     // Header names were judged by the header rule, which reads the whole header value.
     .replace(labelText, (match, prefix, key, separator, value, at, whole) => !headerName.test(key) && isCredentialField(key) && realValue(value) &&
-      !(fieldName(key) === 'pass' && outcome.test(value)) &&
-      !namesCredential(value, separator, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 16)) ? `${prefix}${key}=[redacted secret]` : match)
+      !(code && fieldName(key) === 'pass' && outcome.test(value)) &&
+      !(code && namesCredential(value, separator, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 16))) ? `${prefix}${key}=[redacted secret]` : match)
     .replace(bearerText, '$1[redacted secret]')
     .replace(basicText, '$1[redacted secret]');
 }
@@ -908,8 +909,12 @@ function splitSiblings(raws, cleaned) {
   const kept = text => text.replaceAll('[redacted secret]', '').length;
   // Join the pieces after each is masked on its own: a secret that is complete in one piece is already a mask and
   // cannot absorb its neighbour, so only a secret that needs two pieces is found.
-  const masked = texts.map(maskCore), remasked = masked.map(maskCore);
-  const hides = (parts, clean, glue) => kept(maskCore(parts.join(glue))) < kept(clean.join(glue));
+  // Code after a credential name counts as hidden here, so that it is no name for the piece after it.
+  const strict = text => maskCredentialFields(redactSecrets(text).text, { code: false });
+  const masked = texts.map(strict), remasked = masked.map(strict);
+  const hides = (parts, clean, glue) => kept(strict(parts.join(glue))) < kept(clean.join(glue));
+  // Nothing to find in the pieces together: the usual case, and the end for a record such as { route: "token", method: "POST" }.
+  if (!['', ' ', '='].some(glue => hides(masked, remasked, glue))) return cleaned;
   // A name in one piece and its value in the next (empty pieces aside). A sentence that ends in a word such as "pass" or
   // "session" is no name for the sentence after it; a value is one word, starts with letters and digits mixed, or is up to
   // eight words without punctuation (a passphrase). An identifier such as a request_id neither names a value nor is one.

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
-import { maskText, redactOutput } from './redaction.mjs';
+import { maskText, redactLogEntry, redactOutput } from './redaction.mjs';
 
 const secret = ['hunter2', 'Zx9', 'kQ7'].join('-');
 
@@ -85,6 +85,18 @@ test('a name in one field and its value in the next is still hidden', () => {
   // The identifiers of a job name nothing.
   const claim = { request_id: 'review-refresh-token', claim_id: 'claim_c5f89281b4754ed7', worker: 'dot', status: 'claimed' };
   assert.deepEqual(redactOutput(claim), claim);
+});
+
+test('a record with a word such as "token" or "pass" in a field stays readable', () => {
+  for (const entry of [
+    { at: '2026-01-01T00:00:00.000Z', kind: 'as_request', route: 'token', http_method: 'POST', status: 200, ua: 'node' },
+    { kind: 'as_token_detail', grant_type: 'refresh_token', client: 'claude-code' }, { tool: 'claim', phase: 'session', auth_outcome: 'success' },
+    { name: 'unit', status: 'pass', detail: 'finished in 3 s' }, { detail: 'token: string', status: 'ok' }, { route: 'token', detail: 'token: string', status: 'ok' },
+    { lines: ['const token = plainObject(body);', 'const session = await read();', 'return token;'] },
+  ]) {
+    assert.deepEqual(redactLogEntry(entry), entry);
+    assert.deepEqual(redactOutput(entry), entry);
+  }
 });
 
 test('a very long word costs no more than its length', () => {

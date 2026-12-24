@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "rv-117b at this head, rv-117 for the parts before; the credential filter: sec-117-rule2 at this head against the written rule, and seven rounds before it",
-    "head_sha": "13b4b0c896a80739c1964842141341e213d0707c",
+    "review_id": "rv-117d for the whole release one commit before this head, after which only the place of one test in the list changed; the credential filter: sec-117-subset, sec-117-rule2 and eight rounds before them",
+    "head_sha": "d18efaed4c7e5843b61feb1b1ec6f3dae86d4853",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.117",
     "release_id": "v0.9.117",
-    "commit": "13b4b0c896a80739c1964842141341e213d0707c"
+    "commit": "d18efaed4c7e5843b61feb1b1ec6f3dae86d4853"
   },
   "rollback_proof": {
     "status": "not_observed",
