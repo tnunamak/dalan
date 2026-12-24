@@ -2,11 +2,27 @@
 
 ## 0.9.115
 
-A job no longer waits for ever for a worker that is gone only because `workers.json` does not say what that worker can do.
+In a public trial you can name the agent you connected: "npm test fails. Have Muse fix it with Dalan." If you name another one, nothing is sent and you are told who is connected.
 
-- **The 0.9.113 update did not write the entry it announced.** A worker on an older install could still be without `"unmediated_effects"`, and its jobs stayed with it.
-- **Now nothing needs to be written.** A worker without the entry counts as able to act outside Dalan, for example to push to GitHub. A job it goes quiet on or that you cancel is handled as if you had set `true`, and the job's record says that the old run may have acted. Jobs already held for this reason are freed after the update.
-- **What you may want to do:** set `"unmediated_effects": false` for a worker that cannot act outside Dalan. Dalan keeps a `true` or `false` that you set.
+### Changes
+
+- **In a trial, the name you use for the connected agent works.** Dalan goes by the address that agent signed in from. An installed Dalan takes worker names as before.
+- **A trial that you start with `npx` sets up your coding agent so that it finds Dalan.** Before, the setup wrote the command `dalan`, which does not exist without an installation. After the first job, the trial says what to do next.
+- **After a crash or a restart, `dalan worker run` puts the job it had back in the queue at once.** Before, the job could wait for up to an hour. It does this only when the old run is proved to have ended.
+- **When nobody takes your job, a wait says how to start the worker,** and the answer to a finished change says how to apply it.
+- **A job does not wait for a worker that is gone only because `workers.json` lacks `"unmediated_effects"`.** The 0.9.113 update announced that entry but did not write it. Now none is needed: a worker without it counts as able to act outside Dalan, for example to push to GitHub, and the job's record says that the old run may have acted. Jobs already held for this reason are freed after the update. Set `false` for a worker that cannot act outside Dalan; Dalan keeps a `true` or `false` that you set.
+- **An update leaves your finished database backups where they are.** It no longer copies them or asks for disk space for them, and going back keeps every one. This starts with the update after this one, because the installed version runs the update.
+- **An undo of a failed update that was cut off is finished at the next start.**
+- **You can continue a cancelled job** with `--follows`, unless its worker refused it.
+- **While you have paused Dalan, it sends no warnings about waiting jobs.**
+- **Removing a worker also ends its wake address.**
+- **An empty value (`null`) in `limits.json` is refused by name.** Before, Dalan used the default without telling you. If you have one, give it a value or remove the line before you update.
+- **`dalan connect approve` prints a text for Muse** that asks it to look for jobs every 15 minutes. This way of working ran on one account; it is not proved for every Muse plan.
+- **A chat with a worker says within seconds that Dalan is not answering.** Before, it could stay silent for up to two and a half minutes.
+- **The same job sent twice stays one job,** also when your agent writes it in the other form the second time.
+- **`dalan get` shows it when a worker calls its own result partial,** also further down in its report.
+- **`dalan wait --drained` says that the time is over** when it is, and not that Dalan cannot be reached.
+- **`dalan try --public` ends when you stop it,** also when a name lookup hangs.
 
 ## 0.9.114
 
