@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.118
+
+`dalan status` counts only what still waits for somebody.
+
+### Changes
+
+- **The status numbers no longer include work that is settled.** A job counts as on hold only while it is held. A message or an alert leaves the count when its job was decided or cancelled, or when its cause has ended. Nothing leaves it by age. Before, an old installation could show hundreds of jobs on hold and thousands of unread results that needed nobody.
+- **The line about results tells two things apart:** how many have no decision, and how many of those nobody has read.
+- **A text with the word "end-to-end" reaches the worker complete.** Before, Dalan could take the word for the edge of a private key and hide the lines around it. Private keys are still hidden.
+
 ## 0.9.117
 
 Jobs and code that only look as if they held a password now reach the worker readable.

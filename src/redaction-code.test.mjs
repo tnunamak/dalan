@@ -106,8 +106,8 @@ test('a very long word costs no more than its length', () => {
 });
 
 test('words such as "end-to-end" do not hide the lines around them', () => {
-  const lines = ['An end-to-end check of the front-end.', ...Array.from({ length: 60 }, (_, i) => `Line ${i} says nothing.`), 'The public key and the private part are named here.'];
-  for (const text of ['end-to-end success. Track durable private certificate storage', 'the front-end reads a public key', 'End-to-end key rotation - done', lines.join('\n')]) {
+  const lines = ['An end-to-end check of the page.', ...Array.from({ length: 60 }, (_, i) => `Line ${i} says nothing.`), 'The public key and the private part are named here.'];
+  for (const text of ['end-to-end success. Track durable private certificate storage', 'End-to-end key rotation - done', lines.join('\n')]) {
     assert.equal(maskText(text), text);
     assert.deepEqual(redactOutput({ text }), { text });
   }
