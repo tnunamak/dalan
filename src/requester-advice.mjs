@@ -55,7 +55,7 @@ const facts = new Map(Object.entries({
   unknown_scope_path:['admission','A requested scope path is not at the pinned revision.','Check the revision. A file the job must create is not a scope path: list it in output_paths (exact new files, builds only). To review a head that adds files, give the base and the head in inputs [{github_repo,base_sha,head_sha}].'],
   ambiguous_path:['admission','A path reference is ambiguous.','Use the full repository-relative path.'],
   unknown_path:['admission','A referenced file could not be located at the pin.','Check the pinned revision and use the full repository-relative path.'],
-  undeclared_path:['admission','The brief references a path outside its declared scope.','Remove the reference or declare the permitted path explicitly.'],
+  undeclared_path:['admission','The brief contains an invalid or host path.','Remove the reference or use a permitted repository-relative path.'],
   contradictory_scope:['admission','The scope declarations disagree.','Use one consistent set of permitted paths.'],
   diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
   sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. For an authorized read-only review of a whole repository, leave scope_paths out; the bridge withholds secret files automatically. For a build, name only permitted files in scope_paths.'],

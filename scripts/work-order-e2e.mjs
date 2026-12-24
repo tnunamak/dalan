@@ -89,7 +89,7 @@ try {
     assert.equal(wrongCapability.code, 200); assert.equal(wrongCapability.body.verdict, 'reject'); assert.match(wrongCapability.body.reasons[0].message, /request_id conflict/);
   }
 
-  // 2. clarify: probable typo with its candidate, ambiguous bare filename with its candidates, missing inputs.
+  // 2. clarify: probable typo with its candidate, unknown scope path with candidate, advisory ambiguous name, missing inputs.
   const verdictOf = async (a, extraArgs = []) => { const r = await cli(['submit', '--stdin', '--dry-run', '--json', ...extraArgs], JSON.stringify(a)); return { code: r.code, out: JSON.parse(r.stdout) }; };
   const refusal = async (a, extraArgs = []) => { const r = await cli(['submit', '--stdin', '--json', ...extraArgs], JSON.stringify(a)); return { code: r.code, err: JSON.parse(r.stderr || r.stdout), stderr: r.stderr }; };
   {
@@ -103,8 +103,8 @@ try {
     assert.equal(hasRow(typo.request_id), false);
 
     const ambiguous = scoped({ brief: 'Look at dup.txt and tell me what it holds' });
-    const amb = await verdictOf(ambiguous); assert.equal(amb.code, 3); const ar = amb.out.reasons.find(r => r.code === 'ambiguous_path');
-    assert.ok(ar && ar.candidates.length === 2 && ar.candidates.includes('src/dup.txt') && ar.candidates.includes('docs/dup.txt'), JSON.stringify(amb.out.reasons));
+    const amb = await verdictOf(ambiguous); assert.equal(amb.code, 0); assert.equal(amb.out.verdict,'admissible');
+    assert.match(amb.out.submission_warnings.join(),/ambiguous bare filename "dup\.txt".*docs\/dup\.txt/);
 
     const noInputs = assignment({ output_paths: ['notes.md'] });
     const ni = await verdictOf(noInputs); assert.equal(ni.code, 3); assert.equal(ni.out.reasons[0].code, 'missing_inputs'); assert.match(ni.out.reasons[0].fix, /inputs/);

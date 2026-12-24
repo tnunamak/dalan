@@ -58,19 +58,12 @@ for(const mention of ['~/.codex/config.toml','$HOME/.codex/config.toml','$'+'{HO
 test('plain absolute POSIX paths stay refused (pinned by submission-policy-e2e: /etc/hosts)',()=>{
   assert.throws(()=>check('Describe the client setting at /etc/client/config.toml.'),/undeclared instruction path/);
 });
-test('a missing bare filename still refuses (pinned by submission-policy-e2e)',()=>{
-  assert.throws(()=>check('Explain how the client uses client.toml.'),/unknown bare filename/);
-});
-test('an ambiguous bare filename still refuses',()=>{
-  assert.throws(()=>check('Describe config.toml.'),/ambiguous bare filename/);
-});
-test('an ambiguous abbreviated path still refuses',()=>{
-  assert.throws(()=>check('Describe app/config.toml.'),/ambiguous abbreviated path/);
-});
-for(const brief of ['Edit client.toml.']) {
-  test('missing direct edit target still refuses: '+brief,()=>{
-    assert.throws(()=>check(brief,{scope_paths:['docs/guide.md','src']}),
-      /unknown bare filename|undeclared instruction path/);
+for(const [brief,pattern] of [['Explain how the client uses client.toml.',/unknown bare filename/],['Describe config.toml.',/ambiguous bare filename/],['Describe app/config.toml.',/ambiguous abbreviated path/],['Edit client.toml.',/unknown bare filename/]]) {
+  test('unresolved prose name warns without access: '+brief,()=>{
+    const {value,warnings}=check(brief);
+    assert.deepEqual(value.scope_paths,['docs/guide.md']);
+    assert.match(warnings.join(),pattern);
+    assert.match(warnings.join(),/cannot read or change.*scope_paths/);
   });
 }
 for(const mention of ['~/.ssh/id_rsa','$HOME/.ssh/id_rsa','$'+'{CONFIG_DIR}/credentials.json',

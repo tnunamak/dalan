@@ -15,6 +15,7 @@ In a public trial you can name the agent you connected: "npm test fails. Have Mu
 - **An update leaves your finished database backups where they are.** It no longer copies them or asks for disk space for them, and going back keeps every one. This starts with the update after this one, because the installed version runs the update.
 - **An undo of a failed update that was cut off is finished at the next start.**
 - **You can continue a cancelled job** with `--follows`, unless its worker refused it.
+- **A file name in the text of a job no longer stops it.** "Do not touch CHANGELOG.md" was refused, because that file is outside the job's files. Now the job is sent, and the answer says that the worker cannot read or change that file; `scope_paths` decides. Names of secret files and paths outside the repository are refused as before.
 - **While you have paused Dalan, it sends no warnings about waiting jobs.**
 - **Removing a worker also ends its wake address.**
 - **An empty value (`null`) in `limits.json` is refused by name.** Before, Dalan used the default without telling you. If you have one, give it a value or remove the line before you update.
