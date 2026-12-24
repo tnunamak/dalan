@@ -27,7 +27,7 @@ import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias, repositoryInput } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
-import { dalanCommand } from './connect-cli.mjs';
+import { dalanCommand, ownCommands } from './connect-cli.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
@@ -421,12 +421,26 @@ function capped(value,allowOwnerExact=false,ownerHistory=false,reportNotice=fals
 // A worker's words stand in the value itself or, in the history of a continuing worker, in its rows.
 const repeatsReport = value => hasReportText(value) || Array.isArray(value?.work) && value.work.some(hasReportText);
 
+// The advice in a result, with commands that this person can run. It rewrites only fields that Dalan fills with its own fixed text,
+// in the result and in each of its rows; a report or a question of a worker is never touched.
+const ownText = text => Array.isArray(text) ? text.map(ownText) : ownCommands(text, process.env, CLI);
+function withOwnCommands(value, rows = true) {
+  if (!isRecord(value)) return value;
+  const out = { ...value };
+  for (const key of ['fix', 'next_step', 'next']) if (typeof out[key] === 'string' || Array.isArray(out[key])) out[key] = ownText(out[key]);
+  if (Array.isArray(out.requester_advice)) out.requester_advice = out.requester_advice.map(item => isRecord(item) ? { ...item, fix: ownText(item.fix) } : item);
+  if (isRecord(out.inbox_continuation)) out.inbox_continuation = { ...out.inbox_continuation, next: ownText(out.inbox_continuation.next) };
+  if (rows) for (const key of ['items', 'jobs', 'work']) if (Array.isArray(out[key])) out[key] = out[key].map(row => withOwnCommands(row, false));
+  return out;
+}
+
 // The one exit for tool results: every message and value is redacted, success or error.
 const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false, reportNotice=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
   if (isError && typeof value?.code === 'string')
     value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
+  value = withOwnCommands(value);
   const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&repeatsReport(value));
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };

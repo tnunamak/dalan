@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import util from 'node:util';
-import { cliCommand } from './cli-name.mjs';
+import { cliCommand, NPX_DALAN, onlyThroughNpx } from './cli-name.mjs';
 import { readDefaultHome } from './default-home.mjs';
 import { TOOLS_ENV } from './mcp-short-list.mjs';
 import {
@@ -252,9 +252,9 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
   for (const [name, value] of [['--command', options.command], ['--home', options.home]]) {
     if (value !== undefined && !literalAbsolutePath(value)) throw new Error(`${name} needs a literal absolute path; ${CLIENT_SETUP_USAGE}`);
   }
-  const npx = cliCommand(process.argv[1], env).startsWith('npx ');
+  const cli = cliCommand(process.argv[1], env), npx = cli === NPX_DALAN || onlyThroughNpx(process.argv[1], env);
   const detected = options.home === undefined && !env.DALAN_HOME ? detectBridgeHome(env) : null;
-  let entry = serverEntry(profile, { env, command: options.command, home: options.home ?? detected?.home, npx });
+  let entry = serverEntry(profile, { env, command: options.command, home: options.home ?? detected?.home, npx, platform });
   const agent = profile.agentFile?.({ env });
   const needsFull = Boolean(agent) && fs.existsSync(agent);
   if (needsFull) {
@@ -269,7 +269,7 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
     return { client: profile.id, changed: false };
   }
   if (profile.config.format !== 'json') {
-    throw new Error(`${profile.name} stores servers in ${profile.config.format.toUpperCase()}, which Dalan does not edit. Run \`${npx ? 'npx @tnunamak/dalan' : 'dalan'} setup --client ${profile.id}\`, then merge the printed entry by hand.`);
+    throw new Error(`${profile.name} stores servers in ${profile.config.format.toUpperCase()}, which Dalan does not edit. Run \`${npx ? NPX_DALAN : cli} setup --client ${profile.id}\`, then merge the printed entry by hand.`);
   }
   const file = path.resolve(options.path ?? configFilePath(profile, { env, platform }));
   const snapshot = snapshotConfigFile(file);

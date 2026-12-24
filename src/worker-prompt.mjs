@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
 
 // The sentence a user gives their worker so it does one Dalan job and no other. `dalan try`, `dalan submit --brief` and
@@ -43,13 +45,16 @@ export function configuredStandingWorkerPrompt(profile, worker) {
 const MANUAL_LINE = 'Take the next Dalan job.';
 const STOP_LINE = 'Stop checking for Dalan jobs';
 export const PICKUP_MINUTES = 15;
+// What the trial tells a person to call its connector. Somebody can have both connectors, so the text names the right one.
+export const TRIAL_CONNECTOR_NAME = 'Dalan Trial';
+export const isTrialHome = home => Boolean(home) && fs.existsSync(path.join(home, '.dalan-trial'));
 const PICKUP = {
   muse: {
     name: 'Muse',
-    prompt: [
+    prompt: connector => [
       'Please set up a recurring task that takes my Dalan jobs, so that I do not have to ask you each time.',
       '',
-      `Every ${PICKUP_MINUTES} minutes, use the Dalan connector and do this:`,
+      `Every ${PICKUP_MINUTES} minutes, use the ${connector} connector and do this:`,
       '1. Call list_pending. If no job is ready, stop there. Do nothing else and do not message me.',
       '2. If a job is ready, claim one job, read it with get and do what its brief asks. Send progress notes with its claim_id while you work.',
       '3. Call finish with the claim_id, the result and anything you could not do. Then stop. Take one job in each run.',
@@ -67,21 +72,21 @@ const PICKUP = {
 };
 export const PICKUP_APPS = Object.keys(PICKUP);
 
-export function pickupPrompt(app) {
+export function pickupPrompt(app, { trial = false } = {}) {
   const known = Object.hasOwn(PICKUP, app) ? PICKUP[app] : null;
   if (!known) throw new Error(`unknown app "${app}"; use one of: ${PICKUP_APPS.join(', ')}`);
-  return { app, every_minutes: known.prompt ? PICKUP_MINUTES : null, prompt: known.prompt, manual: MANUAL_LINE, ...(known.why ? { why: known.why } : {}) };
+  return { app, every_minutes: known.prompt ? PICKUP_MINUTES : null, prompt: known.prompt?.(trial ? TRIAL_CONNECTOR_NAME : 'Dalan') ?? null, manual: MANUAL_LINE, ...(known.why ? { why: known.why } : {}) };
 }
 
 // The app behind a sign-in, by the label Dalan gives its exact redirect origin; null when this file says nothing about it.
 export const pickupAppFor = label => PICKUP_APPS.find(app => PICKUP[app].name === label) ?? null;
 
 // The words around the text, for the person who pastes it.
-export function pickupLines(app) {
-  const { prompt, why } = pickupPrompt(app), { name } = PICKUP[app];
+export function pickupLines(app, { trial = false } = {}) {
+  const { prompt, why } = pickupPrompt(app, { trial }), { name } = PICKUP[app];
   if (!prompt) return `A ${name} chat does not take Dalan jobs by itself. ${why} For each job, tell ${name}: "${MANUAL_LINE}"`;
   return [
-    `${name} can check for Dalan jobs by itself. When it is connected, paste this into ${name} once:`,
+    `This text asks ${name} to look for Dalan jobs every ${PICKUP_MINUTES} minutes. When ${name} is connected, paste it there once:`,
     '',
     prompt.replace(/^(?=.)/gm, '  '),
     '',

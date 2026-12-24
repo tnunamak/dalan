@@ -64,7 +64,7 @@ dalan connect list
 
 Complete the sign-in in the browser and return to Muse. Do not add `--replace` to resolve a conflict casually: it transfers this worker's queued and future jobs to the new connection.
 
-**Check:** approval prints `Approved "CODE" for worker "muse".` with your actual code, then the text that makes Muse check for jobs by itself. The connection list contains worker `muse` with `revoked_at: null`. Ask Muse to list pending Dalan jobs; a successful reply, even an empty list, confirms tool access.
+**Check:** approval prints `Approved "CODE" for worker "muse".` with your actual code, then a text that asks Muse to look for jobs every 15 minutes, which has worked on one account. The connection list contains worker `muse` with `revoked_at: null`. Ask Muse to list pending Dalan jobs; a successful reply, even an empty list, confirms tool access.
 
 ## 3. Add the local requester to Codex
 

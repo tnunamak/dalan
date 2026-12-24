@@ -4,7 +4,7 @@ Most cloud agents cannot receive a push from your bridge. They act only when som
 
 Worker support depends on the client and its scheduling features. See [Workers](workers/README.md).
 
-Start a new [ChatGPT worker](chatgpt-worker-onboarding.md) or [Claude worker](claude-worker-onboarding.md) with a manual, repository-free, execution-none smoke. These recipes do not establish background-worker availability. Leave schedules and hooks off until that first job works. For Muse, Dalan then prints one text to paste, which makes it check by itself ([Muse](workers/muse.md#let-muse-check-by-itself)). The other patterns below are optional.
+Start a new [ChatGPT worker](chatgpt-worker-onboarding.md) or [Claude worker](claude-worker-onboarding.md) with a manual, repository-free, execution-none smoke. These recipes do not establish background-worker availability. Leave schedules and hooks off until that first job works. For Muse, Dalan then prints one text to paste, which asks it to look for jobs every 15 minutes; this has worked on one account ([Muse](workers/muse.md#let-muse-check-by-itself)). The other patterns below are optional.
 
 ## What one run does
 

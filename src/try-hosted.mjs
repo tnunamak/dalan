@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { terminalSafe, workerLines } from './terminal-safe.mjs';
+import { TRIAL_CONNECTOR_NAME } from './worker-prompt.mjs';
 import { waitForChildExit } from './child-exit.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
 import { registerSecret } from './redaction.mjs';
@@ -31,7 +32,7 @@ export function isTrialRevocationAbsent(error) {
     .test(String(error?.message ?? '').trim());
 }
 const PUBLIC_READY_MS = 60_000;
-export const CONNECTOR_NAME = 'Dalan Trial';
+export const CONNECTOR_NAME = TRIAL_CONNECTOR_NAME;
 const STEPS = [
   'In your MCP client, add a custom MCP server (a custom connector).',
   `Name it "${CONNECTOR_NAME}", paste the URL above, choose OAuth (automatic client registration if asked) and create it.`,

@@ -19,6 +19,7 @@ import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
 import { cliCommand, typedCommand } from './cli-name.mjs';
+import { ownCommands } from './connect-cli.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
@@ -1224,7 +1225,7 @@ export async function serviceMain(argv, seams = {}) {
   }
   if (o.json) (seams.out ?? console.log)(JSON.stringify(result));
   else {
-    const out = seams.out ?? console.log;
+    const print = seams.out ?? console.log, out = line => print(ownCommands(line, seams.env ?? process.env));
     if(result.started)out('Local setup recorded. Managed readiness is unqualified; the serving artifact and both MCP roles still need verification. Run dalan doctor.');
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);

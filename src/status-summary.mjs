@@ -179,7 +179,8 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const workers = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([name, w]) => {
     const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
     return { name: terminalSafeLine(name), queued: countOf(w.counts, 'queued'), claimed: countOf(w.counts, 'claimed'), finished: countOf(w.counts, 'finished'),
-      sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled' };
+      sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
+      push: w.wake_mode?.evidenced_mode === 'push' };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
   const oldestMs = status?.oldest_queue_age_ms ?? null;
@@ -196,14 +197,16 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   else if (late.length) {
     const names = late.map(w => w.name).join(', ');
     state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
-    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, start one: ${elsewhere} worker run ${late[0].name} -- COMMAND, or connect one: ${cli} connect start --worker ${late[0].name}`;
+    todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, ${late[0].push ? '' : `start one: ${elsewhere} worker run ${late[0].name} -- COMMAND, or `}connect one: ${cli} connect start --worker ${late[0].name}`;
   }
 
   // A call by `dalan doctor`, or by an agent whose access has ended, looks like a worker that was here. Only a job in its hands
   // proves that somebody works, so a job that waits for an idle worker is never "nothing to do".
   else if (waiting.some(w => w.claimed === 0)) {
-    const { name } = waiting.find(w => w.claimed === 0);
-    todo = `wait for ${name} to take its job. If it does not, start it: ${elsewhere} worker run ${name} -- COMMAND. For an agent that you connected yourself, see: ${cli} connect list`;
+    // A worker that Dalan wakes with a push has an agent already: a second one under its name would only compete for its jobs.
+    const { name, push } = waiting.find(w => w.claimed === 0);
+    todo = `wait for ${name} to take its job. ${push ? `If it does not, see if its agent is connected: ${cli} connect list`
+      : `If it does not, start it: ${elsewhere} worker run ${name} -- COMMAND. For an agent that you connected yourself, see: ${cli} connect list`}`;
   }
 
   const unseen = status?.owner_attention?.unseen, counts = unseen?.counts ?? {};

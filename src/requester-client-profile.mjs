@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ownPathFolders } from './cli-name.mjs';
 import { TOOLS_ENV } from './mcp-short-list.mjs';
 
 // The one capability table for local requester clients: agents that run `dalan mcp` on the bridge computer.
@@ -26,7 +28,8 @@ import { TOOLS_ENV } from './mcp-short-list.mjs';
 //   launch        'path'     the entry runs `dalan`, or npx when setup itself runs under npx, and relies on the client's
 //                            PATH (override with `--command`).
 //                 'absolute' the client starts the command without a shell or a useful PATH, so the entry names this
-//                 Node and this Dalan launcher by absolute path (override with `--command`).
+//                 Node and this Dalan launcher by absolute path (override with `--command`). When setup runs under npx, that
+//                 launcher is in npx's cache, which can be cleaned at any time: the entry names npx by absolute path instead.
 //   config        where the entry goes: `format` json|toml, `key` the object path that holds the servers, `file`
 //                 the user-level file, and `entry` the builder for the Dalan server value.
 //   reload        words that end the sentence "Restart NAME to load it", for a client that needs more than that.
@@ -35,6 +38,7 @@ import { TOOLS_ENV } from './mcp-short-list.mjs';
 const DEFAULT_COMMAND = 'dalan';
 // For a person who runs Dalan with npx: npx leaves no `dalan` on PATH, so the client starts it the same way. -y: nobody can
 // answer npx's question there.
+const SYSTEM_PATH = ['/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
 const NPX_COMMAND = { command: 'npx', args: ['-y', '@tnunamak/dalan'] };
 // What a new entry asks of `dalan mcp`: the short tool list. An older Dalan ignores it, which an option would not be.
 const entryEnv = home => ({ [TOOLS_ENV]: 'short', ...(home ? { DALAN_HOME: home } : {}) });
@@ -174,10 +178,22 @@ export function literalAbsolutePath(value) {
     && !value.includes('${') && !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
+// npx by absolute path, for a client that starts it with a short PATH. npx, and Dalan after it, are scripts that look up `node` on
+// PATH, so the entry carries a PATH that starts with this Node's folder. Without an npx to name, no entry is better than one that breaks.
+function absoluteNpx(profile, env, platform, tail) {
+  const nodeFolder = path.dirname(process.execPath);
+  const runs = file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+  const command = platform === 'win32' ? undefined
+    : [nodeFolder, ...ownPathFolders(env)].map(dir => path.join(dir, NPX_COMMAND.command)).find(file => literalAbsolutePath(file) && runs(file));
+  if (!command || !literalAbsolutePath(nodeFolder) || nodeFolder.includes(path.delimiter))
+    throw new Error(`${profile.name} needs the absolute path of a program that stays in place, and setup found no npx that it can name. Install Dalan with "npm install -g @tnunamak/dalan", then run: dalan setup --client ${profile.id}`);
+  return { command, args: [...NPX_COMMAND.args, ...tail], path: [...new Set([nodeFolder, ...SYSTEM_PATH])].join(path.delimiter) };
+}
+
 // The Dalan server value for one client. `command` and `home` come from `--command` and `--home`. Without them the
-// command is `dalan`, or npx with `npx: true` (or this Node and launcher by absolute path for a `launch: 'absolute'` row), and
+// command is `dalan`, or npx with `npx: true` (for a `launch: 'absolute'` row: this Node and launcher, or npx, by absolute path), and
 // the home is the caller's DALAN_HOME, made absolute.
-export function serverEntry(profile, { env = process.env, command, home, npx = false } = {}) {
+export function serverEntry(profile, { env = process.env, command, home, npx = false, platform = process.platform } = {}) {
   let launchHome = home, source = '--home';
   if (launchHome === undefined && env.DALAN_HOME) { launchHome = path.resolve(env.DALAN_HOME); source = 'DALAN_HOME'; }
   // Every source of the home is checked the same way: a passed or detected home is written into the client config too.
@@ -186,8 +202,9 @@ export function serverEntry(profile, { env = process.env, command, home, npx = f
   const tail = ['mcp', '--client', profile.id];
   const launch = command !== undefined ? { command, args: tail }
     : profile.launch === 'path' ? npx ? { command: NPX_COMMAND.command, args: [...NPX_COMMAND.args, ...tail] } : { command: DEFAULT_COMMAND, args: tail }
-    : { command: process.execPath, args: [dalanLauncher, ...tail] };
+    : npx ? absoluteNpx(profile, env, platform, tail) : { command: process.execPath, args: [dalanLauncher, ...tail] };
   const entry = profile.config.entry({ ...launch, home: launchHome });
+  if (launch.path) entry.env = { ...entry.env, PATH: launch.path };
   return profile.config.entryDefaults ? { ...entry, ...structuredClone(profile.config.entryDefaults) } : entry;
 }
 
