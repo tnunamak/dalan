@@ -107,3 +107,27 @@ test('a decision retires held result notices without marking a named receipt, an
   assert.deepEqual({...read('legacy-held')},{state:'suppressed',held_kind:null,last_error:'decision recorded'});
   assert.equal(read('open-held').held_kind,'t3');
 });
+
+test('the filing as stale says that nobody decided, so a held notice stays deliverable', t => {
+  const w = world(t);
+  w.add(1, 8);
+  w.store.db.prepare("INSERT INTO notifications(id,kind,request_id,state,held_kind,created_at) VALUES('held-old','wait',?,'pending','t3',?)").run(id(1), new Date(w.now).toISOString());
+  const held = () => w.store.db.prepare("SELECT state,held_kind FROM notifications WHERE id='held-old'").get();
+  assert.deepEqual(w.store.sweepStaleDecisions(7, { now: w.now }), [id(1)]);
+  assert.deepEqual({ ...held() }, { state: 'pending', held_kind: 't3' });
+  const file = w.store.db.prepare('PRAGMA database_list').all().find(r => r.name === 'main').file;
+  w.store.db.close();
+  w.store = new Store(file, { now: () => w.now });
+  assert.deepEqual({ ...held() }, { state: 'pending', held_kind: 't3' }, 'also after a start');
+  w.store.decide(id(1), 'not_useful');
+  assert.equal(held().state, 'suppressed', 'a person\'s later decision settles it');
+});
+
+test('a result of the last three hours is shown as unread before it counts as undecided', t => {
+  const w = world(t);
+  w.add(1, 0.04); w.add(2, 0.04);
+  const status = { workers: [], ...w.store.statusUnreadStatus() }, at = { home: '/h', now: w.now };
+  assert.equal(status.result_decisions.undecided, 0);
+  assert.match(formatStatusScreen(status, at), /2 finished results nobody has read/);
+  assert.match(formatStatusSummary(status, at), /Unread results by reader/);
+});

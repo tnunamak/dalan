@@ -1,5 +1,6 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
+import { decidedSql } from './consumption.mjs';
 import { progressType } from './lifecycle.mjs';
 import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
@@ -40,7 +41,7 @@ export const UNSEEN_SQL=Object.freeze({
       AND NOT EXISTS(SELECT 1 FROM owner_notes o WHERE o.request_id=p.request_id AND o.at>=p.created_at)
       AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.request_id=p.request_id AND n.kind IN ('blocker','t3') AND n.state='delivered' AND n.created_at>=p.created_at)`,
   // Finished with outcome blocked that the asker has not taken in (the unreceiptedResults pattern). Starts from the blocked
-  // reports, which are a fraction of the finished jobs.
+  // reports, which are a fraction of the finished jobs. One that was filed as stale has a count of its own.
   blocked_results:`SELECT count(*) n,min(r.created_at) oldest FROM reports r CROSS JOIN assignments a ON a.request_id=r.request_id
     WHERE r.outcome='blocked' AND a.status='finished'
       AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
@@ -65,7 +66,7 @@ export const UNSEEN_SQL=Object.freeze({
       WHEN key GLOB 'alert:attention:*' THEN substr(key,17,length(key)-41) WHEN key GLOB 'alert:dispatch_deadline:*' THEN substr(key,7,length(key)-31) END condition FROM alert)
     SELECT count(*) n,min(reserved_ms) oldest FROM episode p WHERE NOT EXISTS(SELECT 1 FROM alert_episodes a WHERE a.condition=p.condition AND (a.active=0 OR a.started_at>p.started))
       AND NOT (p.event_id GLOB 'alert:uncertain:*' AND EXISTS(SELECT 1 FROM notifications n JOIN assignments a ON a.request_id=n.request_id
-        WHERE n.id=substr(p.event_id,17) AND (a.status='cancelled' OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=n.request_id))))
+        WHERE n.id=substr(p.event_id,17) AND (a.status='cancelled' OR ${decidedSql('n.request_id')})))
       AND NOT (p.event_id GLOB 'claim-offer-stalled:*:*' AND COALESCE((SELECT c.claimed_at FROM claims c
         WHERE CAST(c.worker AS TEXT)=substr(p.event_id,21,length(p.event_id)-57) ORDER BY c.claimed_at DESC LIMIT 1),'')>strftime('%Y-%m-%dT%H:%M:%fZ',p.reserved_ms/1000.0,'unixepoch'))`,
   parked_effects:`SELECT count(*) n,min(reserved_ms) oldest FROM w2_effects e WHERE e.owner_ref='owner' AND e.action_kind<>'attention' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}`,

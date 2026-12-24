@@ -37,6 +37,6 @@ export async function applyLocalAttachmentResult({id,dir,request,now=Date.now}) 
     const undone=!delta.length||git(['apply','-R','--whitespace=nowarn','-']).status===0;
     throw Object.assign(new Error(`${error.message}\nThe bridge did not record the apply, so ${undone?'the change was removed again':'the change is still in '+checkout+'; remove it with git apply -R'}.`),{local_code:error.local_code??error.code});
   }
-  const files=spawnSync('git',['apply','--numstat','-'],{input:delta,env:gitEnv(),encoding:'utf8',timeout:10000}).stdout.split('\n').filter(Boolean).map(line=>line.split('\t')[2]);
+  const files=spawnSync('git',['-c','core.quotePath=false','apply','--numstat','-'],{input:delta,env:gitEnv(),encoding:'utf8',timeout:10000}).stdout.split('\n').filter(Boolean).map(line=>line.split('\t')[2]);
   return {request_id:id,applied:true,dir:checkout,files,decision:recorded.decision,local_attachment:recorded.local_attachment};
 }

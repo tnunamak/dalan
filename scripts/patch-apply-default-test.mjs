@@ -1073,7 +1073,7 @@ test('a resumed apply confirms an already-present patch whose artifact records n
     refuseUnknownOptions: () => id, indexArtifacts: () => {},
     download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
     resolveUploadedApplyPatch: () => assert.fail('the recorded patch artifact is downloaded directly'),
-    patchMatchesWorktree: () => true, worktreeRoot: () => checkout, listPatchFiles: () => [], warnLater,
+    patchMatchesWorktree: () => true, worktreeRoot: () => checkout, listPatchFiles: () => ['package.json'], warnLater,
     applyPatch: () => assert.fail('an already-present tree is confirmed, never rewritten'),
     request: async (route, method, body) => {
       if (route === '/get?id=' + id) return got;
@@ -1085,6 +1085,7 @@ test('a resumed apply confirms an already-present patch whose artifact records n
   const result = await cli('apply', [id, '--dir', checkout], fakes);
   assert.deepEqual(events, ['reserve', 'confirm']);
   assert.equal(result.already_present, true);
+  assert.deepEqual(result.runs_later, ['package.json'], 'the run that wrote the patch may not have said so');
   assert.equal(result.decision, 'applied');
   // A recorded digest that does not match is still refused.
   got.report.workspace_evidence.patch_artifact.sha256 = 'f'.repeat(64);

@@ -2079,6 +2079,7 @@ async function main() {
               +`To undo it: git -C ${worktreeRoot(dir)??dir} apply -R ${keep}\n`
               +`Or run dalan apply ${id} --release (it changes no file), then revert the files by hand.`),{local_code:'stale_revision'});
           }
+          try { files=listPatchFiles(dir,patch); } catch { files=[]; } // for the warning below only
           if(reserved.state!=='applied') { const decided=await confirm(reserved.attempt); result={request_id:id,applied:true,dir,files,already_present:true,decision:decided.decision}; }
           else result={request_id:id,applied:true,dir,files,already_present:true,decision:'applied'};
         } else {

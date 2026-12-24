@@ -57,12 +57,15 @@ export function settleConsumedWaitNotices(db, at, id = null) {
     .run(...[at, CONSUMED_REASON, ...(id === null ? [] : [id])]).changes;
 }
 
+// Somebody decided this result. The hourly filing as stale only says that nobody did, so it settles nothing.
+export const decidedSql = id => `EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=${id} AND NOT (d.decision='stale' AND d.via='sweep'))`;
+
 // A recorded decision settles any held notice for that result, without fabricating a read or delivery receipt.
 // Same terminal disposition as Store.retireHeld: retain the row and its reason. The startup pass is idempotent.
 export function settleDecidedHeldNotices(db,id=null) {
   return db.prepare(`UPDATE notifications SET held_kind=NULL,state='suppressed',last_error='decision recorded'
     WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
-      AND EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=notifications.request_id)${id===null?'':' AND request_id=?'}`)
+      AND ${decidedSql('notifications.request_id')}${id===null?'':' AND request_id=?'}`)
     .run(...(id===null?[]:[id])).changes;
 }
 
