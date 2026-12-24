@@ -423,7 +423,8 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
   // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
   if (isError && typeof value?.code === 'string')
     value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
-  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,reportNotice&&!isError&&hasReportText(value));
+  const { text, structured } = capped(value,allowOwnerExact,ownerHistory,
+    reportNotice&&!isError&&(hasReportText(value)||ownerHistory&&Array.isArray(value?.work)&&value.work.some(hasReportText)));
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
@@ -1217,7 +1218,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
+        return asResult({allowOwnerExact:true,reportNotice:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
           ...(readable.length?{requester_advice:readable}:{}),...(notice?{session_notice:notice}:{})}});
       }
       const root=a?.request_id;
@@ -1287,7 +1288,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
         const result=await history(handle,token,args.after);
-        return asResult({value:result,allowOwnerExact:true,ownerHistory:true});
+        return asResult({value:result,allowOwnerExact:true,ownerHistory:true,reportNotice:true});
       }
       const work=args.request_id, suffix='?id='+esc(work), holder={token};
       if(name==='dalan_work_recover') {
@@ -1318,12 +1319,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
+        return asResult({allowOwnerExact:true,reportNotice:true,value:{...pick(result,['request_id','status','waiting_on_answer','waiting_on_answers','report','progress','selected_worker','moved_notice','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
           ...(result.subagent_id===handle?{subagent_id:handle}:{}),...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }
       if(name==='dalan_work_artifact') return await readArtifact(work,args.artifact_id,token,handle,holder);
-      if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
+      if(name==='dalan_work_questions') return asResult({reportNotice:true,value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
         try {

@@ -8,7 +8,8 @@ import { ownerToken } from './owner-capability.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { readDefaultHome } from './default-home.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
-import { quoted } from './terminal-safe.mjs';
+import { workerLines } from './terminal-safe.mjs';
+import { REPORT_NOTICE_LINE } from './owner-report-return.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { liveClaimQuestions } from './live-claim-questions.mjs';
 
@@ -183,7 +184,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
           // Put the report ahead of the assignment and progress history so the tool cap preserves its opening.
           const { request_id, status, target_worker, report, ...history } = row;
           // Keep the owner-exact result framing (v3:405, v3:407), including capped()'s over-frame pointer.
-          return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history, native_return:nativeReturn }, allowOwnerExact: true }) } };
+          return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history, native_return:nativeReturn }, allowOwnerExact: true, reportNotice: true }) } };
         }
         if (task.status === 'cancelled' || !questions.length) return task;
         const inputRequests = Object.fromEntries(questions
@@ -191,7 +192,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
           .map(question => [question.question_id, {
             method: 'elicitation/create',
             params: {
-              mode: 'form', message: safeDiagnostic(`Work ${requestId}, question ${question.question_id}: ${quoted(question.text)}`, 4500),
+              mode: 'form', message: safeDiagnostic(`Work ${requestId}, question ${question.question_id}. ${REPORT_NOTICE_LINE}\n${workerLines(question.text)}`, 4500),
               requestedSchema: { type: 'object', properties: { answer: { type: 'string', minLength: 1, maxLength: MAX_ANSWER_BYTES } }, required: ['answer'] },
             },
           }]));
