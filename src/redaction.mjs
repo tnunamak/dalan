@@ -624,20 +624,29 @@ const headerName = /^(?:proxy-authorization|authorization|set-cookie|cookie)$/i;
 const bearerText = /\b(Bearer\s+)(?!\[redacted)([A-Za-z0-9._~+/=-]{16,})/gi;
 const basicText = /\b(Basic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])/g;
 // Source code names credentials without holding one: `const token = plainObject(body)`, `token: string`, `token: grant.token`.
-// Three shapes are never a secret value. A quoted or backquoted literal is none of them and stays masked.
-const codeWord = /^(?:string|number|boolean|unknown|any|never|void|object|str|bytes|bool|int|await|async|new|typeof|function|readonly)(?:\[\]|\|\w+|[)\]}>|?:])*$/;
-const codeCall = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\(/;
+// These shapes are not a secret value. A quoted or backquoted literal is none of them and stays masked, and so does
+// everything in the `NAME=value` form of settings files and shell commands.
+const typeWord = 'string|number|boolean|unknown|any|never|void|object|str|bytes|bool|int|null|undefined';
+const codeWord = new RegExp(`^(?:${typeWord}|await|async|new|typeof|function|readonly)(?:\\[\\]|\\|(?:${typeWord})|[)\\]}>|?:])*$`);
+const codeName = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*/;
 const codeMember = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\??\.([A-Za-z_$][\w$]*)[)\]}]*$/;
-// `Bearer ${token}` in a template, and the outcome of a check named "pass".
-const templatedHeader = /^["'`]?(?:Bearer|Basic|Token)\s+\$\{[^{}"'`]*\}["'`]?[\s,;)}\]]*$/i;
-const outcome = /^["'`]?(?:fail(?:ed|ure)?|not-run|skip(?:ped)?|warn(?:ing)?)["'`]?[)\]}]*$/i;
+const mixedRun = /(?=[\w+/=-]*\d)(?=[\w+/=-]*[A-Za-z])[\w+/=-]{6,}/; // letters and digits: may be a value
+const expressionStart = /^(?:[({[!]|\/[(\[\\^])/;
+const plainName = /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)*[)\]}]*$/;
 const declaration = /(?:^|[^\w$.])(?:const|let|var)\s+$/;
-function namesCredential(value, before) {
-  if (/^["'`]/.test(value)) return false;
-  if (codeWord.test(value) || codeCall.test(value)) return true;
+// `Bearer ${token}` in a template: a name only. A shell default, as in ${TOKEN:-value}, holds a value.
+const templatedHeader = /^["'`]?(?:Bearer|Basic|Token)\s+\$\{[A-Za-z_$][\w$.]*\}["'`]?[\s,;)}\]]*$/i;
+// The outcome of a check that is named "pass".
+const outcome = /^["'`]?(?:fail(?:ed|ure)?|not-run|skip(?:ped)?|warn(?:ing)?)["'`]?[)\]}]*$/i;
+function namesCredential(value, separator, before) {
+  const declared = declaration.test(before);
+  if (/^["'`]/.test(value) || (!declared && /^["']?=$/.test(separator))) return false;
+  if (codeWord.test(value)) return true;
+  const callee = codeName.exec(value)?.[0];
+  if (callee && value[callee.length] === '(') return !mixedRun.test(value.slice(callee.length));
   const member = codeMember.exec(value);
-  // After const, let or var, an unquoted value is an expression.
-  return Boolean(member && isCredentialField(member[1])) || declaration.test(before);
+  if (member && isCredentialField(member[1])) return true;
+  return declared && ((expressionStart.test(value) && !(mixedRun.test(value) && !value.startsWith('/'))) || plainName.test(value));
 }
 export function maskCredentialFields(text) {
   return String(text)
@@ -646,9 +655,9 @@ export function maskCredentialFields(text) {
       return (cookie ? realCookie(value) : realValue(value, 1) && !templatedHeader.test(value)) ? `${key}=[redacted secret]` : match;
     })
     // Header names were judged by the header rule, which reads the whole header value.
-    .replace(labelText, (match, prefix, key, _separator, value, at, whole) => !headerName.test(key) && isCredentialField(key) && realValue(value) &&
+    .replace(labelText, (match, prefix, key, separator, value, at, whole) => !headerName.test(key) && isCredentialField(key) && realValue(value) &&
       !(fieldName(key) === 'pass' && outcome.test(value)) &&
-      !namesCredential(value, whole.slice(Math.max(0, at - 12), at) + prefix) ? `${prefix}${key}=[redacted secret]` : match)
+      !namesCredential(value, separator, whole.slice(Math.max(0, at - 12), at) + prefix) ? `${prefix}${key}=[redacted secret]` : match)
     .replace(bearerText, '$1[redacted secret]')
     .replace(basicText, '$1[redacted secret]');
 }
@@ -887,10 +896,19 @@ function splitSiblings(raws, cleaned) {
   // cannot absorb its neighbour, so only a secret that needs two pieces is found.
   const masked = texts.map(maskCore), remasked = masked.map(maskCore);
   const hides = (parts, clean, glue) => kept(maskCore(parts.join(glue))) < kept(clean.join(glue));
-  // A name in one piece and its value in the next. A sentence that ends in a word such as "pass" or "session" is no
-  // name for the sentence after it, and an identifier such as a request_id names nothing.
-  const named = masked.some((label, i) => i + 1 < masked.length && !isSafeField(cleaned[at[i]][0]) &&
-    !(/\s/.test(label.trim()) && /\s/.test(masked[i + 1].trim())) && hides([label, masked[i + 1]], [remasked[i], remasked[i + 1]], '='));
+  // A name in one piece and its value in the next (empty pieces aside). A sentence that ends in a word such as "pass" or
+  // "session" is no name for the sentence after it; a value starts with letters and digits mixed, or is a few words
+  // after a short name. An identifier such as a request_id neither names a value nor is one.
+  const words = text => text.trim().split(/\s+/);
+  const prose = (label, next) => words(label).length > 1 && words(next).length > 1 && !mixedRun.test(words(next)[0]) &&
+    !(words(label).length <= 3 && words(next).length <= 4);
+  const correlation = i => correlationFields.has(fieldName(cleaned[at[i]][0]));
+  const filled = masked.flatMap((text, i) => text.trim() ? [i] : []);
+  const named = filled.slice(0, -1).some((i, n) => {
+    const next = filled[n + 1];
+    return !correlation(i) && !correlation(next) && !prose(masked[i], masked[next]) &&
+      hides([masked[i], masked[next]], [remasked[i], remasked[next]], '=');
+  });
   if (!named && !['', ' '].some(glue => hides(masked, remasked, glue))) return cleaned;
   for (const i of at) cleaned[i][1] = '[redacted secret]';
   return cleaned;

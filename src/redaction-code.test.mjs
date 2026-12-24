@@ -34,8 +34,15 @@ test('a secret in the same places is still hidden', () => {
     `let password="${secret}"`, `token: ${secret}`, `password=${secret}`, `  secret: "${secret}",`,
     `PASSWORD = ${secret}`, `export API_KEY=${secret}`, `pass: ${secret}`, `pass: "${secret}"`,
     `Authorization: Bearer ${secret}`, 'Authorization: `Bearer ' + secret + '`', `Authorization: Basic ${secret}`,
-    'Authorization: Bearer ${prefix}' + secret,
+    'Authorization: Bearer ${prefix}' + secret, `Authorization: Bearer \${API_TOKEN:-${secret}}`, `Authorization: Basic \${user:=${secret}}`,
+    `const api_key = ${secret}`, `let password = ${secret.replaceAll('-', '')};`, `password: string|${secret}`,
+    `api_key: decode(${secret})`, `const token = decode(${secret});`, `const token = (${secret})`,
   ]) assert.ok(!maskText(line).includes(secret), line);
+});
+
+test('the form of a settings file is never taken for code', () => {
+  for (const line of ['password=correct.horse.password', 'token=prod.eu.secret', 'API_KEY=decode(abc)', 'password=string'])
+    assert.notEqual(maskText(line), line);
 });
 
 test('a sentence that ends in a credential word does not hide the job', () => {
@@ -51,10 +58,15 @@ test('a name in one field and its value in the next is still hidden', () => {
   for (const value of [
     { label: 'password', value: secret }, { label: 'Database password', value: secret },
     { label: 'password', value: 'correct horse battery staple' }, { first: 'password=', second: secret },
-    { a: 'pass', b: 'word=', c: secret }, { status: 'Bearer', detail: secret + secret },
+    { a: 'pass', b: 'word=', c: secret }, { label: 'api token', value: `${secret} (production)` },
+    { msg: 'the auth token', detail: `${secret} rotated weekly by hand` }, { kind: 'api_key', value: secret },
+    { label: 'Database password', value: 'correct horse battery staple' }, ['api_token', '', secret], { status: 'Bearer', detail: secret + secret },
   ]) {
     const text = JSON.stringify(redactOutput(value));
     assert.ok(!text.includes(secret) && !text.includes('correct horse'), text);
   }
   assert.ok(!JSON.stringify(redactOutput(['token', secret])).includes(secret));
+  // The identifiers of a job name nothing.
+  const claim = { request_id: 'review-refresh-token', claim_id: 'claim_c5f89281b4754ed7', worker: 'dot', status: 'claimed' };
+  assert.deepEqual(redactOutput(claim), claim);
 });
