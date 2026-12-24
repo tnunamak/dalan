@@ -10,6 +10,7 @@ import { parseWorkers } from '../src/workers.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
 import { attentionEventId,attentionRoute,bindOwnerAttention,ownerAttention } from '../src/owner-attention.mjs';
 import { runPickupDigests, classifyDisposition, DIGEST_CHUNK_IDS, DIGEST_CHUNK_BYTES, DIGEST_SPACING_MS } from '../src/pickup-digest.mjs';
+import {formatStatusScreen,formatStatusSummary} from '../src/status-summary.mjs';
 
 process.env.DALAN_ALERTS_FILE=join(tmpdir(),'pickup-digest-test-no-alerts.env');
 const S=1000, MIN=60*S, BOUND=3_600_000, origin=Date.parse('2026-12-15T08:00:00Z');
@@ -70,6 +71,35 @@ function fixture(t,{file}={}) {
   return h;
 }
 const stage180=/pickup_stall 180s/;
+
+test('a verified full worker does not page a pending pickup digest, and resumes on a free place',async t=>{
+  const h=fixture(t); h.add(2);
+  h.advance(181*S); h.sweep();
+  assert.equal(h.rows().length,2,'a valid prior stall is retained');
+  h.store.deadlineCapacity=()=>({state:'known',free_lanes:0,lane_capacity:2});
+  h.store.allDeadlineLanesStarted=()=>true;
+  await h.digest();
+  assert.equal(h.sender.pages(stage180).length,0,'no pickup page when every place is held');
+  h.store.deadlineCapacity=()=>({state:'known',free_lanes:1,lane_capacity:2});
+  h.store.allDeadlineLanesStarted=()=>false;
+  await h.digest();
+  assert.equal(h.sender.pages(stage180).length,1,'the previously eligible wait was not lost');
+});
+
+test('status reads background jobs waiting their turn, not a missed pickup, while the worker is full',t=>{
+  const h=fixture(t); const ids=h.add(2);
+  for(const id of ids) h.store.db.prepare("UPDATE assignments SET priority='background' WHERE request_id=?").run(id);
+  h.store.allDeadlineLanesStarted=worker=>worker==='dot';
+  const pickup=h.store.status().by_worker.dot.pickup;
+  assert.equal(pickup.waiting_turn,2); assert.equal(pickup.capacity_full,true);
+  const status={oldest_queue_age_ms:20*MIN,by_worker:{dot:{counts:[{status:'queued',count:2},{status:'claimed',count:2}],last_call_at:new Date(origin-2*MIN).toISOString(),pickup,start:{}}}};
+  const opts={home:'/fixture',now:origin};
+  assert.match(formatStatusScreen(status,opts),/2 (waiting|queued) \(oldest 20 min; 2 background, waiting their turn\)/);
+  assert.doesNotMatch(formatStatusScreen(status,opts),/not come for work/);
+  status.by_worker.dot.last_call_at=new Date(origin-20*MIN).toISOString();
+  assert.match(formatStatusScreen(status,opts),/not come for work/,'a silent worker that holds every place is not healthy');
+  assert.match(formatStatusSummary(status,opts),/2 (waiting|queued) \(oldest 20 min; 2 background, waiting their turn\)/);
+});
 
 test('5 jobs cross 180 s in one tick: one page naming all 5, exactly those 5 rows marked',async t=>{
   const h=fixture(t);

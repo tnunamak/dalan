@@ -122,7 +122,10 @@ export class PickupEvidence {
     for(const row of rows) {
       let banked=row.confirmed_capacity_ms,since=row.capacity_since,seen=row.capacity_seen_at;
       const counts=row.stage_state==='eligible'&&!row.paused_since;
-      if(Number.isInteger(freeSlots)&&freeSlots>0) {
+      if(row.paused_since) {
+        // A poll during a verified full interval cannot renew positive capacity evidence.
+        since=null; seen=null;
+      } else if(Number.isInteger(freeSlots)&&freeSlots>0) {
         const last=ms(seen);
         if(counts&&last!==null&&now>=last) banked+=Math.min(FRESH_CAPACITY_MS,now-last);
         since=since??at;

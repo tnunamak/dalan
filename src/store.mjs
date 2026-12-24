@@ -10657,16 +10657,14 @@ export class Store {
     const sets=new Map(),blocked=this.destinationBlockRecheck();
     return worker=>{ if(!sets.has(worker))sets.set(worker,new Set(this.deadlineEligibleJobs(worker,blocked).map(row=>row.request_id))); return sets.get(worker); };
   }
-  allDeadlineLanesStarted(worker) {
-    const capacity=this.deadlineCapacity(worker);
-    if(capacity.state!=='known'||capacity.free_lanes!==0||!(capacity.lane_capacity>0))return false;
-    const active=this.db.prepare(`SELECT c.*,s.started_at,s.observable FROM assignments a CROSS JOIN claims c USING(request_id)
-      LEFT JOIN start_deadlines s ON c.claim_id=s.claim_id
+  // The historical method name refers to pickup only: a held place prevents another pickup even before its start is observed.
+  // Pending starts have their own independent deadline and still warn there.
+  allDeadlineLanesStarted(worker,capacity=this.deadlineCapacity(worker)) {
+    if(capacity.state!=='known'||capacity.free_lanes!==0||!Number.isSafeInteger(capacity.lane_capacity)||capacity.lane_capacity<=0)return false;
+    const active=this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id)
       WHERE c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(worker)
-      .filter(claim=>!this.leaseExpired(claim)&&(capacity.scope!=='principal'||claim.lane_key===capacity.principal));
-    // A job with no workspace can never show a start, and a claim made before start deadlines existed has no row: either way
-    // its lane is held, so it does not keep the pickup clock running.
-    return active.length>=capacity.lane_capacity&&active.every(claim=>claim.started_at||claim.observable!==1);
+      .filter(claim=>!this.leaseExpired(claim)&&(capacity.scope!=='principal'||claim.lane_scope==='worker'||claim.lane_key===capacity.principal));
+    return active.length>=capacity.lane_capacity;
   }
   updatePickupClock(worker,at=this.stamp()) {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
@@ -10714,7 +10712,7 @@ export class Store {
     if(this.paused()) return 'held';
     const capacity=capacityOf(row.worker);
     if(capacity.state!=='known') return 'unknown';
-    if(!(capacity.free_lanes>0)) return this.allDeadlineLanesStarted(row.worker)?'held':'full';
+    if(!(capacity.free_lanes>0)) return this.allDeadlineLanesStarted(row.worker,capacity)?'held':'full';
     return 'eligible';
   }
   // Bounded due scan for the 180 s / 360 s pickup notices. It records notice intents only; it never moves work.
@@ -10951,6 +10949,11 @@ export class Store {
       stallEligibleByWorker.set(worker,{count:eligibleJobs.length,oldest:oldestEligible});
       const deadlines=this.deadlines.view(worker,eligibleJobs,workerCapacity,statusNow,
         row=>this.pickupDeadlineClosure(row,()=>eligibleIds),row=>this.deadlineClaimActive(row));
+      // A background job can be waiting its turn without a missed pickup; this is status only, not a wake or a page.
+      if(!pause.paused_at&&this.allDeadlineLanesStarted(worker,workerCapacity)) {
+        deadlines.pickup.capacity_full=true;
+        deadlines.pickup.waiting_turn=liveQueued.filter(row=>row.priority==='background').length;
+      }
       if(deadlines.pickup.eligible_not_woken>0){
         // Name the gate holding each not-woken job, not just the count.
         const woken=new Set(this.db.prepare('SELECT request_id FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL').all(worker).map(row=>row.request_id));
