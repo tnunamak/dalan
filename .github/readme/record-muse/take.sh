@@ -18,7 +18,8 @@ for name in $(env | grep -oE '^(DALAN_|T3CODE_|T3_|CLAUDE)[A-Z0-9_]*' || true); 
 old() { [ "$(printf '%s\n' "$NEED_VERSION" "$1" | sort -V | head -1)" != "$NEED_VERSION" ]; }
 stop_old() { echo "stop: this recording needs Dalan $NEED_VERSION or later, and $1 is $2"; exit 1; }
 
-mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd); TAKE=$WORK/take; PORT=${PORT:-8971}; S=pair-$$
+mkdir -p "$WORK"; chmod 700 "$WORK" # raw pictures and logs: for this user only
+WORK=$(cd "$WORK" && pwd); TAKE=$WORK/take; PORT=${PORT:-8971}; S=pair-$$
 NEUTRAL=${NEUTRAL:-/tmp/pair}; YOU=$NEUTRAL/you; PROJECT=$NEUTRAL/example
 TOOL=${TOOL:-$WORK/tool} # Dalan and the drawing libraries; set it to reuse them between takes
 exec > >(tee "$WORK/log") 2>&1
@@ -26,7 +27,7 @@ tell() { python3 "$HERE/ask.py" say "$WORK" "$1"; }
 ask() { python3 "$HERE/ask.py" ask "$WORK" "$1" "${2:-600}"; } # prints the agent's answer
 t() { tmux -L "$S" "$@"; }
 screen() { t capture-pane -p -t asker; }
-BRIDGE_PID=; STANDIN_PID=; PAGE_PID=; MADE=
+BRIDGE_PID=; STANDIN_PID=; PAGE_PID=; MADE=; RECORDING=
 finish() {
   status=$?
   local shells; shells=$(t list-panes -a -F '#{pane_pid}' 2>/dev/null) || true
@@ -35,6 +36,7 @@ finish() {
   [ -z "$STANDIN_PID" ] || kill "$STANDIN_PID" 2>/dev/null || true
   [ -z "$PAGE_PID" ] || kill "$PAGE_PID" 2>/dev/null || true
   [ -z "$BRIDGE_PID" ] || { kill "$BRIDGE_PID" 2>/dev/null; wait "$BRIDGE_PID" 2>/dev/null; } || true
+  [ -z "$RECORDING" ] || tell "STOP THE RECORDING of the tab now (preview_recording_stop) and delete that video: the take ended before it was stopped."
   sleep 1; [ -z "$MADE" ] || mv "$NEUTRAL" "$WORK/neutral"
   tell "END: take.sh ended with status $status. $(grep -E '^(void take|stop|warning)' "$WORK/log" || true) The log is $WORK/log"
 }
@@ -162,8 +164,10 @@ done
 page_url=$url
 
 if [ -n "$BEFORE_COMMAND" ]; then say "$BEFORE_COMMAND" .02; wait_for '✖|fail' 30 'the failing tests'; sleep 1.5; fi
+RECORDING=1 # set before the question: an answer that never comes may still have started it
 started_at=$(ask 'Start the recording of that tab (preview_recording_start). Answer: <startedAt>')
-mark start; sleep 2.5
+mark start; screen >> "$TAKE/screens.txt" # also what was on the screen before the start
+sleep 2.5
 mark typing; say "$SENTENCE" .02; mark sent; echo 'the job is asked for'
 
 state=
@@ -189,7 +193,7 @@ if [ -n "$AFTER_COMMAND" ]; then say "$AFTER_COMMAND" .05; sleep 4; fi
 mark end
 screen | tee "$TAKE/left.txt"; screen >> "$TAKE/screens.txt"
 read -r video url <<< "$(ask 'Stop the recording (preview_recording_stop) and read the tab URL (preview_status). Answer: <video path> <URL>')"
-printf '%s\n' "$video" > "$WORK/video"
+printf '%s\n' "$video" > "$WORK/video"; RECORDING=
 python3 -c 'import json,sys,urllib.parse as u; print(json.dumps(sorted({"%s://%s" % u.urlsplit(x)[:2] for x in sys.argv[1:]})))' "$page_url" "$url" > "$TAKE/pages.json"
 python3 "$HERE/frames.py" take "$TAKE" "$video" "$started_at"
 
@@ -209,7 +213,7 @@ if grep -qiE 'weekly ?limit|session ?limit|usage ?limit|you.?ve ?used ?[0-9]+ ?%
   [ "$MODE" = rehearsal ] || { echo 'void take: a notice about this account was on the screen'; exit 1; }
   echo 'warning: a notice about this account is in the picture; a real take with it would be void'
 fi
-if grep -niE "$(id -un)|$(hostname)|$(basename "${CLAUDE_CONFIG_DIR:-no-such-name}")|/home/|/Users/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}|https?://[^ ]+/mcp${PRIVATE_WORDS:+|$PRIVATE_WORDS}" "$TAKE/words.txt"; then
+if grep -niE "$(id -un)|$(hostname)|$(basename "${CLAUDE_CONFIG_DIR:-no-such-name}")|/home/|/Users/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}|https?://[^ ]+/mcp|trycloudflare${PRIVATE_WORDS:+|$PRIVATE_WORDS}" "$TAKE/words.txt"; then
   echo 'void take: a private name, address or path was on a screen'; exit 1
 fi
 

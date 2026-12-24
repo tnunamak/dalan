@@ -23,12 +23,15 @@ Muse, do not remove, rename or edit any connector other than `Dalan Trial`.
 A time marked "measured" was measured in a rehearsal with the stand-in, unless the line says otherwise. All other times
 are estimates.
 
+**If you have to stop halfway, at any step:** stop a recording that still runs (`preview_recording_stop`), then do all of
+step 9. The recurring task and the pause of the everyday Dalan do not end by themselves.
+
 ### 0. Before (3 minutes)
 
 1. The person's Muse account may also do jobs for their everyday Dalan. Wait until whoever runs that Dalan says
    **"Muse is held"**: new jobs for Muse wait there, and the running ones have finished.
    For whoever runs it: first let the running Muse jobs finish, then `dalan pause --reason "recording"`, and
-   `dalan resume` at the end. Do not use `dalan break --worker muse` for this: any call from Muse ends that break,
+   `dalan resume` at the end (not if it was paused before you came). Do not use `dalan break --worker muse` for this: any call from Muse ends that break,
    also the call that looks for jobs. A pause hands out no jobs to any agent.
 2. Choose a Claude account that is not near its weekly limit (`CLAUDE_CONFIG_DIR=...` in step 6). A notice about usage
    on the screen voids a take.
@@ -102,6 +105,8 @@ into Claude Code itself. Answer each with `ask.py did`.
 - `void take: <reason>`: fix what it names and run again with `take2`, in a new Muse chat.
 - Look at `take1/out/muse-end.png`, `muse-phone-end.png` and both `-sheet.png` files. The request on the left, the line
   to Muse on the right, three passing tests, nothing private, no `REHEARSAL` mark, no line about a refused job.
+- Then watch the whole film once (`muse.mp4` and `muse-phone.mp4`). The check for private words reads the pictures by
+  machine and can miss small text, a photo or a chat title that appears late.
 - **If any picture, or the chat, shows a job that is not from the trial:** stop the take (and the recording), delete the
   take's folder, the video named in `take1/video` and the screenshots you saved for it, and tell whoever holds Muse.
 
