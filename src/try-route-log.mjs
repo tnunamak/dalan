@@ -38,7 +38,25 @@ const get = (url, { signal, ...options } = {}) => new Promise((resolve, reject) 
 });
 
 // Every request ends after 5 s, and at once when the watch ends.
-const withLimit = signal => AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])]);
+const REQUEST_LIMIT_MS = 5000;
+const withLimit = (signal, timeoutMs = REQUEST_LIMIT_MS) => AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
+
+// The platform resolver may not support cancellation. Bound our wait and ignore
+// a late result, while always removing our timer and abort listener.
+function lookupWithLimit(lookup, name, signal, timeoutMs) {
+  return new Promise((resolve,reject) => {
+    let settled=false,timer;
+    const finish=(deliver,value)=>{
+      if(settled)return;
+      settled=true;clearTimeout(timer);signal.removeEventListener('abort',abort);deliver(value);
+    };
+    const abort=()=>finish(reject,signal.reason??new Error('DNS lookup cancelled'));
+    if(signal.aborted){abort();return;}
+    signal.addEventListener('abort',abort,{once:true});
+    timer=setTimeout(()=>finish(reject,new Error('DNS lookup timed out')),timeoutMs);timer.unref?.();
+    Promise.resolve().then(()=>lookup(name,{all:true})).then(value=>finish(resolve,value),error=>finish(reject,error));
+  });
+}
 
 // Gozar proves an address as an outsider would reach it: it asks the public resolver at 1.1.1.1 over HTTPS and connects
 // to the answer, not to what this computer's own resolver says. This asks the same way and says where it stopped.
@@ -57,14 +75,15 @@ export async function asGozarSees(origin, getImpl = get, signal = undefined) {
   } catch (error) { return `${said}: failed (${reason(error)})`; }
 }
 
-export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup, publicCheck = lookup === systemLookup ? asGozarSees : null, intervalMs = 5000, now = () => performance.now() }) {
+export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup, publicCheck = lookup === systemLookup ? asGozarSees : null, intervalMs = 5000, timeoutMs = REQUEST_LIMIT_MS, now = () => performance.now() }) {
   const started = now();
   // One line, whatever the text holds. A log that cannot be written must not decide anything about the route.
   const note = text => {
+    if(ended.signal.aborted)return;
     const line = safeDiagnostic(String(text).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' '), 500);
     try { write(`route check +${((now() - started) / 1000).toFixed(1)}s ${new Date().toISOString()}: ${line}\n`); } catch { /* the trial goes on */ }
   };
-  let timer = null, confirmed = false, last = null, probing = false;
+  let timer = null, confirmed = false, last = null, probing = null;
   const ended = new AbortController();
   const timed = async run => {
     const from = now();
@@ -73,9 +92,9 @@ export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup,
   const probe = async origin => {
     const name = new URL(origin).hostname;
     const [dns, http, outside] = await Promise.all([
-      timed(async () => `${(await lookup(name, { all: true })).length} addresses`),
+      timed(async () => `${(await lookupWithLimit(lookup,name,ended.signal,timeoutMs)).length} addresses`),
       timed(async () => {
-        const response = await fetchImpl(`${origin}/.well-known/oauth-authorization-server`, { headers: { connection: 'close' }, redirect: 'manual', signal: withLimit(ended.signal) });
+        const response = await fetchImpl(`${origin}/.well-known/oauth-authorization-server`, { headers: { connection: 'close' }, redirect: 'manual', signal: withLimit(ended.signal,timeoutMs) });
         void response.body?.cancel().catch(() => {});
         return `HTTP ${response.status}`;
       }),
@@ -96,13 +115,14 @@ export function routeCheckLog({ write, fetchImpl = fetch, lookup = systemLookup,
       last = news;
     },
     watch(origin) {
+      if(ended.signal.aborted)return;
       timer ??= setInterval(() => {
         if (confirmed || probing) return;
-        probing = true;
-        void probe(origin).finally(() => { probing = false; });
+        probing = probe(origin).finally(() => { probing = null; });
+        void probing.catch(()=>{});
       }, intervalMs);
       timer.unref();
     },
-    stop() { clearInterval(timer); timer = null; ended.abort(); },
+    stop() { clearInterval(timer); timer = null; ended.abort(); return probing??Promise.resolve(); },
   };
 }
