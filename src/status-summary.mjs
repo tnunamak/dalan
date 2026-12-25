@@ -194,9 +194,9 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   if(decisions?.undecided>0||decisions?.filed_as_stale>0) lines.push(undecidedWords(decisions));
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
-  // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
+  // A held wake is invisible in the queue counts: it left the send queue. Its agent stopped, or this bridge has no way to start it.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
-  if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);
+  if (held > 0) lines.push(`${plural(held, 'message')} not sent: Dalan could not start the agent that asked (read the results, and why: ${cli} inbox --all)`);
   if (status?.trust) lines.push(...trustLines(status.trust));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push(cancelled);
@@ -298,7 +298,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(!(decisions?.undecided > 0) && unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
     ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),
-    ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' held because the asking thread stopped'] : []),
+    ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' not sent, because Dalan could not start the agent that asked'] : []),
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
 
