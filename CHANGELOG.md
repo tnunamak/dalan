@@ -1,8 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.9.126
+
+A finished and tested change can open its own draft pull request, and work goes past a worker that cannot do it. New ways of working are off until you turn them on.
 
 - **Finished and tested work can open its own draft pull request.** You can turn on `auto_draft` for a repository in `steward.json`. When a job that asked for no publication passes your check, Dalan then opens a draft against the branch you listed, and the person who handed the job over is told so beforehand. The draft shows the changed files and the check result, and nothing from the request. **Your workflows run the code of such a draft before anyone reads it, so look first at which of them get secrets.** It is off by default, needs the publishing permission you already gave, never merges, and stops at 5 open drafts unless you choose another number. See [Drafts for jobs that ask for nothing](docs/features/steward.md#drafts-for-jobs-that-ask-for-nothing). **If the steward's timer is on and a repository has `"publish": true`, the steward now also opens the drafts that jobs asked for by name.** Before, it only said why it could not. It leaves alone every result that you already applied or declined, and every patch that changes files under `.github`. When it will not publish a job, you now get the message about it; before, that message was never sent. It waits for a check that still runs, and finishes a pull request that a restart interrupted, without opening a second one. `dalan get` shows the link of the draft.
+- **A job that needs commands goes past a worker whose computer is full.** When a worker's newest failed job says that its disk is full, the next job that has to run something goes to another allowed worker for up to an hour. Reading jobs still go to it. `dalan status` and the reply to a send say it.
+- **A waiting job can go to a worker that is free.** Off by default: set `"take_waiting_jobs": true` in `limits.json` and restart Dalan. A job that nobody started for five minutes may then go to another worker that you allow for it and that asks for work. A job for a named worker stays there, unless you send it with `--also-worker NAME`. The reply to a send says who will probably do the job and who else may get it.
+- **An attempt that nobody started no longer uses up a try,** and a job can return to its first worker.
+- **A result that says it is only partly done is marked as such** in more of the wordings that workers use, and `dalan inbox` says how many parked notices it does not list.
+- **You are no longer told again about a result that you have read** when the job ended without a patch. Each repeated message also used up one of the automatic starts of a T3 thread.
+- **`dalan status` counts only unsent messages that still matter,** and says that the agent could not be started.
+- **The first page shows one trial that everyone can finish.** The steps for Muse and ChatGPT and for a lasting install have pages of their own.
+- **Only the last step of a release can publish to npm.** It runs after all checks, and installs no packages of Dalan and runs no tests.
 
 ## 0.9.125
 
