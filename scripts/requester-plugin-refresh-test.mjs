@@ -225,6 +225,13 @@ test('a new folder keeps the Dalan home and the context folder that a plugin set
   assert.equal(f.status().claude_code.matches_bridge,true);
 }));
 
+test('a new folder does not keep the home of another Dalan, which would run that Dalan\'s program',byHand(async f=>{
+  const context=path.join(f.home,'requester-context');
+  for(const h of ['claude','codex']) f.put(path.join(f.folder[h],'plugins/dalan/.mcp.json'),{mcpServers:{dalan:{command:'dalan',args:['mcp'],env:{DALAN_HOME:path.join(f.account,'another-dalan'),DALAN_REQUESTER_CONTEXT_ROOT:context}}}});
+  await f.prepare();
+  for(const h of ['claude','codex']) assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.home,'requester-integrations/0.9.124',h,'plugins/dalan/.mcp.json'),'utf8')).mcpServers.dalan.env,{DALAN_TOOLS:'full',DALAN_REQUESTER_CONTEXT_ROOT:context});
+}));
+
 test('a folder that cannot be built for the person\'s settings is a warning; for Dalan\'s own home it stops the update',byHand(async f=>{
   const warnings=[], build=(home,account)=>prepareRequesterPlugins({home,candidate,version:'0.9.124',account,warn:text=>warnings.push(text)});
   fs.chmodSync(path.join(f.home,'requester-integrations'),0o775);

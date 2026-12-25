@@ -28,11 +28,11 @@ const readSmall=file=>{
 };
 const parse=raw=>{try { return raw===null?null:JSON.parse(raw); } catch { return null; }};
 // A plugin set up by hand can name its Dalan home and its folder of local context files. A new folder keeps those two paths and no other
-// value, so nothing that could hold a key is copied.
+// value, so nothing that could hold a key is copied. The home also decides which Dalan program runs, so only this Dalan's own home is kept.
 const carriedNames=['DALAN_HOME','DALAN_REQUESTER_CONTEXT_ROOT'];
-function carryPaths(body,oldText) {
+function carryPaths(body,oldText,home) {
   const old=parse(oldText)?.mcpServers?.dalan?.env??{}, server=parse(body??null)?.mcpServers?.dalan;
-  const kept=carriedNames.filter(name=>typeof old[name]==='string'&&old[name].length<=1024&&path.isAbsolute(old[name])&&!/[\0-\x1f]/.test(old[name]));
+  const kept=carriedNames.filter(name=>typeof old[name]==='string'&&old[name].length<=1024&&path.isAbsolute(old[name])&&!/[\0-\x1f]/.test(old[name])&&(name!=='DALAN_HOME'||old[name]===home));
   if(!server||!kept.length) return body;
   return json({mcpServers:{dalan:{...server,env:{...server.env,...Object.fromEntries(kept.map(name=>[name,old[name]]))}}}});
 }
@@ -111,7 +111,7 @@ function entries(h,text) {
 }
 // The registrations in the settings under `settings` whose marketplace folder belongs to the Dalan in `home`. Only what is never
 // rewritten may be read with the less strict `ownText`.
-const registered=(home,h,settings=home,read=readSmall)=>entries(h,read(fileFor(settings,h))).flatMap(row=>{
+const registered=(home,h,settings=home,read=readSmall,rows=entries(h,read(fileFor(settings,h))))=>rows.flatMap(row=>{
   const market=marketAt(home,h,row.source,row.name,read);
   // Only repoint an already local marketplace; a separate install directory must also be verifiably owned by this local account,
   // contain the same single Dalan entry and be under Claude's own marketplace directory.
@@ -170,7 +170,7 @@ async function buildBundles({home,candidate,version,targets}) {
       data[pluginManifest[h]]=json({...manifest,version});
       if(h==='claude_code') for(const name of claudeScripts)
         data[name]=fs.readFileSync(path.join(source,'claude',name),'utf8');
-      if(data['.mcp.json']) data['.mcp.json']=carryPaths(data['.mcp.json'],(repoint?readSmall:ownText)(path.join(row.source,market.plugin,'.mcp.json')));
+      if(data['.mcp.json']) data['.mcp.json']=carryPaths(data['.mcp.json'],(repoint?readSmall:ownText)(path.join(row.source,market.plugin,'.mcp.json')),home);
       for(const [relative,body] of Object.entries(data)) asset(plugin,relative,body);
       const oldEntry=market.doc.plugins[0];
       asset(loc,market.relative,json({...market.doc,plugins:[{...oldEntry,...(Object.hasOwn(oldEntry,'version')?{version}:{})}]}));
@@ -279,10 +279,10 @@ function installedPlugin(settings,h,{name,source,market},read) {
 const claudeScripts=['session-start-inbox.mjs','user-prompt-present.mjs'];
 const expectedFiles={codex:codexFiles,claude_code:()=>({...claudeFiles(),
   ...Object.fromEntries(claudeScripts.map(name=>[name,fs.readFileSync(new URL('../integrations/harnesses/claude/'+name,import.meta.url),'utf8')]))})}, expected={};
-function sameFiles(h,folder,read) {
+function sameFiles(h,folder,read,home) {
   try { expected[h]??=Object.entries(expectedFiles[h]()).filter(([name])=>name!==pluginManifest[h]); } catch { return null; }
   const found=expected[h].map(([name,body])=>{const {text,unreadable}=read(path.join(folder,name));return unreadable?null:
-    name==='.mcp.json'&&text!==undefined?isDeepStrictEqual(parse(text),JSON.parse(carryPaths(body,text))):text===body;});
+    name==='.mcp.json'&&text!==undefined?isDeepStrictEqual(parse(text),JSON.parse(carryPaths(body,text,home))):text===body;});
   return found.includes(false)?false:found.includes(null)?null:true;
 }
 const looksLikeDalan=(h,text)=>h==='codex'?/^[ \t]*\[marketplaces\.[^\]\n]*dalan/m.test(text):Object.keys(parse(text)??{}).some(name=>name.includes('dalan'));
@@ -310,11 +310,12 @@ export function requesterPluginStatus(home,bridgeVersion,{account=accountHome(ho
     const [row]=rows, offered=parse(textOf(path.join(row.source,row.market.plugin,pluginManifest[h])))?.version;
     const installed=installedPlugin(settings,h,row,read), target=pathParts(home,bridgeVersion,h);
     const comparable=installed&&versionOK(bridgeVersion)&&compareVersions(installed.version,bridgeVersion)<=0;
-    const matches=!installed?null:comparable?installed.version===bridgeVersion:sameFiles(h,installed.folder,read);
+    const matches=!installed?null:comparable?installed.version===bridgeVersion:sameFiles(h,installed.folder,read,home);
     return {state:'found',marketplace:row.name,marketplace_version:versionOK(offered)?offered:null,installed_version:installed?.version??null,matches_bridge:matches,
       ...(versionOK(offered)&&offered!==bridgeVersion?{marketplace_differs_from_bridge:true}:{}),...(installed?.saved?.length?{saved_copy_versions:installed.saved}:{}),
       ...(comparable&&!matches?{installed_older_than_bridge:true}:{}),...(installed&&!comparable?{numbered_above_bridge:true}:{}),
-      ...(registered(home,h,settings,settings===home?readSmall:ownText).length===1?{update_builds_folder:true}:{}),
+      // The row found above, read as strictly as the update reads it.
+      ...((settings!==home||readSmall(file)!=null)&&registered(home,h,settings,settings===home?readSmall:textOf,[row]).length===1?{update_builds_folder:true}:{}),
       // The folder of this release, when the update has built it: refresh from there.
       ...(row.source!==target&&dalanMarket(h,target,row.name,textOf)?{refresh_folder:target}:{})};
   };
