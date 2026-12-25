@@ -19,6 +19,7 @@ You can try Dalan with the agent that you have, install it with two commands, an
 - **`dalan delete` takes one job at a time.** With two IDs it used to delete the first and say nothing about the second. Now it refuses and deletes nothing.
 - **`dalan apply` can put in a change that turns a file into a folder, or a folder into a file.**
 - **Jobs on your own private repository work with your normal GitHub sign-in.** Sign in once with `gh auth login`; Dalan finds that login, also when it is in the Mac Keychain. Before, such a job was refused unless you signed in a second time for Dalan. An SSH key alone is not enough. A separate login for the service still comes first.
+- **The sign-in page of an agent on your own computer names a command that works.** It tells you to run the line that `dalan connect pending` prints after `APPROVE`. Before, it showed a shorter command, which Dalan then refused.
 
 ## 0.9.119
 
