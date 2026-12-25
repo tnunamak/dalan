@@ -1411,7 +1411,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
     catch (error) { if (error.code === 'config_migration_refused') { error.updateOutcome = 'config_migration_refused'; error.detail = error.message; } throw error; }
     // Generate from the authenticated candidate before the service stops; enrollment pointers still have not moved.
     phase = 'requester_plugins';
-    const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version });
+    const requesterRefreshWarnings = [];
+    const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version, warn: reason => requesterRefreshWarnings.push(reason) });
     const recoveryDb=defaultPath(home,'.local/share/dot-bridge/bridge.db');
     const verifyUpgradeCustody=()=>{
       try { return requireUpgradeCustody(recoveryDb,rehearsal); }
@@ -1490,8 +1491,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       select(home, candidate);
       // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
       // without touching unrelated harness settings. Do not move the final update commit before health verification.
-      const requesterRefreshWarnings = switchRequesterPlugins(home, tx.requester_plugins).map(({h,name,reason}) =>
-        `requester integration refresh skipped${h ? ': ' + h + '/' + name : ''} (${reason})`);
+      requesterRefreshWarnings.push(...switchRequesterPlugins(home, tx.requester_plugins).map(({h,name,reason}) =>
+        `requester integration refresh skipped${h ? ': ' + h + '/' + name : ''} (${reason})`));
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
