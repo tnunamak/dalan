@@ -15,7 +15,7 @@ npm install -g @tnunamak/dalan
 dalan service install --worker muse --enable-workspace
 ```
 
-**3. Connect Muse.** The first command allows a sign-in for the next ten minutes. The second prints your private link. Within that time, add it to Muse as in [step 2 of the trial](connect-muse-or-chatgpt.md#2-add-the-link-to-muse-or-chatgpt), but name it `Dalan`. You approve it differently, as shown below.
+**3. Connect Muse.** The first command allows a sign-in for the next ten minutes. The second prints your private link from the default folder; if you chose another one, use the path that the installer printed. Within that time, add it to Muse as in [step 2 of the trial](connect-muse-or-chatgpt.md#2-add-the-link-to-muse-or-chatgpt), but name it `Dalan`. You approve it differently, as shown below.
 
 ```sh
 dalan connect start --worker muse

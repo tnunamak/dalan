@@ -28,7 +28,7 @@ This trial shows the whole way there and back, on an example project and without
 
 You need Claude Code, or opencode in its place. On Windows, use WSL.
 
-**1. Start Dalan.** Leave it running after `✔ Self-check passed`.
+**1. Start Dalan.** Leave it running after `✔ Self-check passed`. Its first line names the trial's folder, normally `~/.local/share/dalan-trial`; if yours is different, use it in the commands below.
 
 ```sh
 npx @tnunamak/dalan try --local
@@ -43,7 +43,7 @@ DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local
 
 Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report.
 
-**3. Ask from Claude Code.** In a third terminal, go to the example project that Dalan has put on your computer. It is a small shop where two of three tests fail.
+**3. Ask from Claude Code.** In a third terminal, go to the example project that Dalan has put on your computer. It is a small shop. In a new trial, two of its three tests fail.
 
 ```sh
 cd ~/.local/share/dalan-trial/example
