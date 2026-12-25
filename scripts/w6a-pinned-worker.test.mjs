@@ -132,7 +132,7 @@ test('a stated-length refusal carries the configured minutes and no other worker
     const r=bridge.cli(['submit','--stdin','--json','--worker','alpha','--minutes','20','--consumer','owner-digest',...flags],job('req_r15_long'+flags.length));
     assert.notEqual(r.code,0,r.stdout+r.stderr);
     assert.match(r.stdout+r.stderr,/up to 5 minutes/);
-    assert.match(r.stdout+r.stderr,/No other worker here/);
+    assert.match(r.stdout+r.stderr,/No other worker that may take this job accepts that length/);
   }
   assert.deepEqual(rows(bridge),[]);
   const fit=bridge.cli(['submit','--stdin','--json','--worker','alpha','--minutes','5','--consumer','owner-digest'],job('req_r15_fits'));
@@ -150,7 +150,7 @@ test('requester advice names the limit and the checked workers, and no text of t
   assert.match(JSON.stringify(answer),/at most 5 minutes/);
   assert.match(JSON.stringify(answer),/Name another worker \(beta\)/);
   assert.doesNotMatch(JSON.stringify(answer),/untrusted prose|not a worker/);
-  assert.match(JSON.stringify(said([])),/No other worker here/);
+  assert.match(JSON.stringify(said([])),/No other worker that may take this job accepts that length/);
   assert.doesNotMatch(JSON.stringify(said(undefined)),/other worker/i,'nobody has looked for one');
 });
 
