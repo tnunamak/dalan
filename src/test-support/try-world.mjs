@@ -23,25 +23,26 @@ export const scrub = text => String(text).replace(/[0-9a-f]{64}/g, '<secret>');
 export const tryUrl = async run => {
   const file = (await run.until(/^  MCP URL file: (.+)$/m))[1];
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  // The guide link sits beside the URL file, before the waiting line, so the reader knows how to use the file.
-  await run.until(/^  How to connect Claude Code, Codex or another client: https:\/\/github\.com\/tnunamak\/dalan\/blob\/v[^/\s]+\/README\.md#connect-your-own-worker$/m);
+  // The guide link sits right above the URL file, so the reader knows how to use the file.
+  await run.until(/^To connect an agent by hand instead: https:\/\/github\.com\/tnunamak\/dalan\/blob\/v[^/\s]+\/docs\/worker-clients\.md\n  MCP URL file: /m);
   return fs.readFileSync(file, 'utf8').trim();
 };
 export const sleepMs = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// An `opencode` that only says its version, so that the printed line does not depend on what this machine has.
-export function fakeOpenCode(name, script) {
+// A folder for PATH with programs that look like agents, so that the printed lines do not depend on what this machine has.
+// A trial only looks them up. One that is started leaves a file `started` in the folder.
+export function fakeAgents(name, programs) {
   const dir = path.join(tmp, name);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'opencode'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  for (const program of programs) fs.writeFileSync(path.join(dir, program), `#!/bin/sh\necho started >> '${path.join(dir, 'started')}'\n`, { mode: 0o755 });
   return dir;
 }
 
 // `runTry` in this process with its input and output captured. `finished` settles with {} or { error }.
-export async function liveTry(name, { clock, beforeCommand, opencode = 'echo "opencode v2.5.0"' } = {}) {
+export async function liveTry(name, { clock, beforeCommand, argv = [] } = {}) {
   const run = { port: null, out: '', fullOut: '', errorContext: { started: false, shellCli: `'${path.resolve(dalanBin)}'` }, input: new PassThrough(), controller: new AbortController(), home: path.join(tmp, name) };
   run.finished = runTry({
-    argv: ['--home', run.home], env: { PATH: `${fakeOpenCode(`${name}-opencode`, opencode)}${path.delimiter}${process.env.PATH}`, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) },
+    argv: ['--home', run.home, ...argv], env: { PATH: `${fakeAgents(`${name}-agents`, ['claude'])}${path.delimiter}${process.env.PATH}`, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) },
     out: { write: text => { run.out += text; run.fullOut += text; const match=run.out.match(/Bridge up on http:\/\/127\.0\.0\.1:(\d+)/);if(match)run.port=Number(match[1]); } }, input: run.input, signal: run.controller.signal, clock, beforeCommand, errorContext: run.errorContext,
   }).then(() => ({}), error => ({ error }));
   run.until = async (pattern, ms = 60_000) => {

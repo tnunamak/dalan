@@ -1,4 +1,4 @@
-// `dalan try --public`: the same trial, reached by a hosted MCP client. It starts a public route, a bridge whose
+// `dalan try --public`: the same trial, reached by a hosted agent. It starts a public route, a bridge whose
 // OAuth issuer is that route's address, queues one demo job, prints the connector URL and the clicks, asks the owner to approve the
 // sign-in, and calls the trial a success only when the hosted client finishes that job. The local flow in try.mjs is unchanged.
 import { execFile, spawn } from 'node:child_process';
@@ -9,6 +9,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { REPORT_NOTICE, terminalSafe, workerLines } from './terminal-safe.mjs';
 import { TRIAL_CONNECTOR_NAME } from './worker-prompt.mjs';
+import { displayFor } from './client-convenience.mjs';
+import { docsUrl } from './docs-url.mjs';
 import { ownCommands } from './connect-cli.mjs';
 import { waitForChildExit } from './child-exit.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
@@ -34,16 +36,37 @@ export function isTrialRevocationAbsent(error) {
 }
 const PUBLIC_READY_MS = 60_000;
 export const CONNECTOR_NAME = TRIAL_CONNECTOR_NAME;
+// Where the button is, in the words of docs/workers/. Every known app is shown, because the trial does not ask which one it is.
 const STEPS = [
-  'In your MCP client, add a custom MCP server (a custom connector).',
-  `Name it "${CONNECTOR_NAME}", paste the URL above, choose OAuth (automatic client registration if asked) and create it.`,
-  `Open a chat, enable "${CONNECTOR_NAME}", start sign-in, and approve the matching code in this terminal.`,
+  `Add a connector in the agent that will do the jobs:
+   - ChatGPT on the web: open Plugins, then +, then Add custom MCP server.
+   - Claude: open Customize, then Connectors, then add a custom connector.
+   - Muse has no button for this. Ask it in the chat: "Create a custom connector for a remote MCP server, with OAuth. Name it ${CONNECTOR_NAME}. Ask me for the URL in a form." Put the URL in the form, not in the chat. Tell Muse that you are done, then press Connect on the card.
+   - Another agent: add a custom MCP server (a custom connector).`,
+  `Name it "${CONNECTOR_NAME}", paste the URL above, choose OAuth (automatic client registration if asked) and create it. In Muse, the form and Connect do this.`,
+  'Start the sign-in. A page opens and shows a code. If the same code appears in this terminal, answer y here.',
+  `Open a new chat with "${CONNECTOR_NAME}" turned on. After your y, this terminal shows the text to paste there.`,
 ];
 const WORKER_WROTE = `The lines below that start with "|" are ${REPORT_NOTICE}.`;
 export const hostedPrompt = (requestId, requestPhrase) =>
   `Use ${CONNECTOR_NAME} to list pending jobs, claim only ${requestId}, read its brief, and finish it with the requested report (${requestPhrase}). Stop if the job is missing or cancelled. Do not read files, run commands, or call other services.`;
 // `url` is a credential, so the caller writes this text to the owner's terminal only, never to a log.
 export const handoffText = ({ url }) => [`Connector name: ${CONNECTOR_NAME}`, 'Paste this URL into your connector (it is a secret; it stays on this terminal and in the private resource-url file):', url, '', ...STEPS.map((step, i) => `${i + 1}. ${step}`)].map(line => terminalSafe(line)).join('\n');
+// After the demo: the person sends real jobs into this same trial, from the agent that they work in. `worker` is the name of the
+// signed-in app when its address is known, else null. `left` is null for a saved address, which has no time limit.
+export function realJobSteps({ worker, left, connect, claude, question }) {
+  const who = worker ?? 'the connected agent';
+  return `
+It works: ${who} did a job for you. ${left === null ? 'Until you stop this trial' : `For at most ${left} more`}, you can send it real jobs:
+1. Connect the agent that you work in. ${connect}
+${claude ? '   If Claude Code says that "dalan" exists already, run this first, then the line above again:\n  claude mcp remove dalan\n' : ''}   Other agents: ${docsUrl('docs/clients/README.md')}
+2. Start that agent there and ask it: ${question(worker ?? 'another agent')}
+3. In the chat with ${who}, say: "Take the next Dalan job."
+Whoever provides the address may be able to read what passes through it, so keep private code out of this trial.
+${left === null ? '' : `After that, the address stops working. For every day, you need one that stays the same: ${docsUrl('docs/service-setup.md')}
+It starts fresh, so save the results that you need first.
+`}Leave this terminal open. Ctrl-C stops the trial.`;
+}
 // Files that hold a credential of a finished trial. The job history stays.
 // A home that a restart reuses keeps the bridge's own config (its path secret); the others lose it.
 export function removeTrialSecrets(home, configDir, { keepConfig = false, skipHandoff = false } = {}) {
@@ -116,7 +139,7 @@ export async function chooseMode({ input, out, signal }) {
     }
   };
   try {
-    out.write(`Where will your worker run?\n  1. A hosted MCP client\n  2. Only on this computer\n`);
+    out.write('Which agent will do the jobs?\n  1. ChatGPT, Claude or Muse, in the cloud. This opens a public address.\n  2. One on this computer, such as Claude Code or opencode\n');
     const where = await pick('Choose [1]: ', 2);
     return where === 1 ? { mode: 'public' } : { mode: 'local' };
   } finally { lines.close(); }
@@ -190,7 +213,7 @@ export async function runHosted(args) {
 
 async function runHostedAttempt({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }, attempt) {
   attempt.retry = false;
-  const { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
+  const { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -600,7 +623,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     let reminded = 0, retryNow = false, stage = 'signin';
     let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
     const stageNote = () => ({
-      signin: `No sign-in request yet. Add ${CONNECTOR_NAME} in your MCP client and start sign-in. Type help here to see the steps again.`,
+      signin: `No sign-in request yet. Add ${CONNECTOR_NAME} in your agent and start the sign-in. Type help here to see the steps again.`,
       approved: 'Approval succeeded, but the client has not claimed the job. Finish sign-in and send this prompt in a chat with the connector enabled.',
       claimed: 'The demo is claimed. Check the chat for a tool approval or a stopped response.',
     }[stage]);
@@ -644,11 +667,15 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
         }
         say('Hosted worker completed the demo.');
         say(`${WORKER_WROTE} Report:\n${workerLines(result)}`);
-        if (trialEndsAt !== null) say(nextStep('This address is temporary (3 hours at most). To keep using Dalan: dalan service install. It starts fresh: save results you need, stop the trial and connect your hosted agent again.'));
         const answer = await askOnce('Accept this result? [y/N] ');
-        if (answer?.trim().toLowerCase() === 'y') { await keepTrying(() => dalan(['decide', requestId, 'accepted'])); /* the same decision again records nothing new */ say(`Recorded as accepted. The trial stays available until you press Ctrl-C.`); }
+        if (answer?.trim().toLowerCase() === 'y') { await keepTrying(() => dalan(['decide', requestId, 'accepted'])); /* the same decision again records nothing new */ say('Recorded as accepted.'); }
         else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the trial runs:\n${commandLine(ownCommand('decide', requestId, 'accepted'))}`);
-        if (!stopRequested() && !routeDied && !exited && !trialOver()) await untilStopRequested();
+        if (!stopRequested() && !routeDied && !exited && !trialOver()) {
+          const agent = installedAgent(env);
+          say(realJobSteps({ worker: displayFor(connection.redirect_uri)?.name ?? null, left: trialEndsAt === null ? null : timeLeft(trialEndsAt - clock.now()),
+            connect: connectAgent({ agent, home, cli, ownCommand }), claude: agent?.program !== 'opencode', question: firstQuestion }));
+          await untilStopRequested();
+        }
         break;
       }
       if (current.status === 'queued') {
@@ -683,14 +710,14 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
             }
             if (result !== 'gone') { approvedConnection = result.connection_id ?? (await liveConnection())?.connection_id ?? null; stage = 'approved'; say('Connection approved.'); showPrompt(); }
             else {
-              say(`That attempt is no longer current or expired (attempts last ${PAIRING_MINUTES} minutes). Start the sign-in again in your MCP client; its new code appears here.`);
+              say(`That attempt is no longer current or expired (attempts last ${PAIRING_MINUTES} minutes). Start the sign-in again in your agent; its new code appears here.`);
               retryNow = (await pendingSoon()).pending.some(p => !seen.has(p.code));
             }
             break;
           }
           if (stopRequested()) { say('\nNot approved.'); break; }
           if ((await pendingSoon()).pending.some(p => !seen.has(p.code))) say('Not approved.');
-          else say(`Not approved. Start sign-in again in your MCP client; approve the new matching code here to get the demo prompt.`);
+          else say(`Not approved. Start the sign-in again in your agent; approve the new matching code here to get the demo prompt.`);
         }
       } else if (stage !== 'claimed') { stage = 'claimed'; say(`Hosted worker claimed ${requestId}.`); }
       if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) { say(`\n${stageNote()}${trialLeft()}`); if (stage === 'approved') showPrompt(); reminded++; remindAt = clock.now() + DIAGNOSE_EVERY_MS; }
