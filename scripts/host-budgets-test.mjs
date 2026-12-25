@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import childProcess, { spawn } from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import http from 'node:http';
@@ -126,6 +126,8 @@ test('seccomp installation failure refuses to launch', { skip: !linux && 'Linux 
   // M-049: src/publisher-credential.mjs binds reserved_namespace to qualification/publication-routes.mjs, so the copy needs it too.
   fs.cpSync(new URL('../qualification/',import.meta.url),path.join(copy,'qualification'),{recursive:true});
   fs.cpSync(new URL('../package.json',import.meta.url),path.join(copy,'package.json'));
+  // An installed program has its packages beside it.
+  fs.symlinkSync(path.resolve(createRequire(import.meta.url).resolve('yaml/package.json'),'../..'),path.join(copy,'node_modules'));
   fs.writeFileSync(path.join(copy,'src','host-budget-seccomp.py'),"def install():\n    raise RuntimeError('seccomp unavailable: simulated failure')\n");
   const backend=await import(path.join(copy,'src','host-budget.mjs'));
   const result=await backend.runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}]});
