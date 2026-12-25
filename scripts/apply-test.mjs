@@ -624,6 +624,22 @@ try {
   r = await run('apply', RID, '--dir', looked, '--dry-run'); assert.notEqual(r.code, 0); assert.match(r.stderr, /git apply --check failed/, 'a patch that does not fit is said before the write');
   r = await run('apply', RID, '--dry-run', '--release'); assert.notEqual(r.code, 0); assert.match(r.stderr, /cannot go together/);
   served = PATCH; evidenceSha = beforeEvidence;
+  // The owner's own edits in the way: the message names them, nothing is written, and the steps it prints work as printed.
+  const mine = clone('own edits'); write(mine, 'a.txt', 'changed\ntwo\n'); reservation = null; at = decided.length;
+  r = await run('apply', RID, '--dir', mine); assert.equal(r.code, 1);
+  assert.match(r.stderr, /not applied: the patch does not fit the files in .*own edits as they are now\. You have changes there that are not committed: a\.txt\. No file was changed\. \(git apply --check failed: /);
+  assert.deepEqual(phases(at), [], 'nothing is reserved'); assert.equal(fs.readFileSync(path.join(mine, 'a.txt'), 'utf8'), 'changed\ntwo\n');
+  const printed = [...r.stderr.matchAll(/^dalan: fix: (?:put your changes aside|bring your changes back): (.*)$/gm)].map(m => m[1]); assert.equal(printed.length, 2, r.stderr);
+  assert.equal(spawnSync('sh', ['-c', printed[0]]).status, 0);
+  assert.ok(r.stderr.includes(`apply ${RID} --dir '${mine}'\n`), r.stderr);
+  r = await run('apply', RID, '--dir', mine); assert.equal(r.code, 0, r.stderr);
+  spawnSync('sh', ['-c', printed[1]]); // git exits 1 for a conflict it has marked
+  const merged = fs.readFileSync(path.join(mine, 'a.txt'), 'utf8'); assert.match(merged, /<<<<<<<[\s\S]*=======[\s\S]*changed[\s\S]*>>>>>>>/);
+  // A new file of the owner's with the name of one that the patch creates, and a checkout with other commits.
+  const extra = clone('own-file'); write(extra, 'new.txt', 'mine\n'); reservation = null;
+  r = await run('apply', RID, '--dir', extra); assert.equal(r.code, 1);
+  assert.match(r.stderr, /not committed: new\.txt\./); assert.match(r.stderr, /fix: give your own new files another name, .*: new\.txt\n/); assert.doesNotMatch(r.stderr, /stash/);
+  assert.equal(fs.readFileSync(path.join(extra, 'new.txt'), 'utf8'), 'mine\n');
   reservation = 'applied';
   // A prior build can match the working tree even though the owner rejected it.
   // Drive the real next-prompt path with persisted session state and a fake bridge.

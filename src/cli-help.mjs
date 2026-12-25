@@ -358,7 +358,20 @@ export function resolveHelp(argv, { freeTextCommandHelp = false } = {}) {
   return null;
 }
 
+// Words that people try first, for things that Dalan does under another name.
+const OTHER_NAMES = new Map([
+  ['stop', `Dalan has no "stop". Use the command for what you want to stop:
+  the trial:                    press Ctrl-C in the terminal where dalan try runs
+  one job:                      dalan cancel REQUEST_ID
+  taking new jobs, for a while: dalan pause --reason TEXT
+  the installed service:        dalan service uninstall (your data is kept)`],
+  ['uninstall', `Dalan has no "uninstall". To remove the installed service: dalan service uninstall (your data is kept)
+To remove the dalan command itself afterwards: npm uninstall -g @tnunamak/dalan`],
+]);
+
 function unknown(name, json) {
+  const other = OTHER_NAMES.get(name);
+  if (other) return { stream: 'stderr', code: 1, text: json ? JSON.stringify({ error: `unknown command "${name}". ${other}`, kind: 'local' }) : `dalan: unknown command "${name}". ${other}\nRun 'dalan --help' for usage.` };
   const hint = suggest(name);
   if (json) return { stream: 'stderr', code: 1, text: JSON.stringify({ error: `unknown command "${name}"${hint ? `; did you mean "${hint}"?` : ''}`, kind: 'local' }) };
   return { stream: 'stderr', code: 1, text: `dalan: unknown command "${name}"${hint ? `. Did you mean "${hint}"?` : ''}\nRun 'dalan --help' for usage.` };

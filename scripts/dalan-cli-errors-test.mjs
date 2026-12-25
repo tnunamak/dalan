@@ -42,6 +42,45 @@ test('a blank operator key is reported before trying the bridge',()=>{
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
+test('a command that needs an installation says that there is none and how to install, and writes nothing', () => {
+  const empty=fs.mkdtempSync(path.join(tmp,'not-installed-')), config=path.join(empty,'.config/dalan');
+  const commands=[['connect','start','--worker','muse'],['connect','pending'],['connect','approve','CODE','--worker','muse'],['worker','allow','muse','you/shop']];
+  // What an install that stopped early leaves behind is not an installation.
+  fs.mkdirSync(path.join(config,'route-installs'),{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(config,'route-installs/x.json.lock.sqlite'),'');
+  const before=fs.readdirSync(empty,{recursive:true}).sort();
+  for(const args of commands) {
+    const run=dalan(args,{DALAN_HOME:empty});
+    assert.equal(run.status,1,run.stderr);
+    assert.ok(run.stderr.startsWith(`dalan: Dalan is not installed here: there is no bridge in ${empty}\ndalan: fix: install it: `),run.stderr);
+    assert.match(run.stderr,/ service install --worker NAME\n/);
+    assert.doesNotMatch(run.stderr,/ENOENT|operator\.key|repos-only/);
+    const json=JSON.parse(dalan([...args,'--json'],{DALAN_HOME:empty}).stderr);
+    assert.equal(json.kind,'local');
+    assert.match(json.error,/^Dalan is not installed here/);
+  }
+  assert.deepEqual(fs.readdirSync(empty,{recursive:true}).sort(),before);
+  // An installation with a lost or unsafe key file, or with no list of workers, is another problem and keeps its own message.
+  fs.writeFileSync(path.join(config,'env'),'BRIDGE_PATH_SECRET=fixture\n',{mode:0o600});
+  assert.match(dalan(['connect','pending'],{DALAN_HOME:empty}).stderr,/ENOENT.*operator\.key/);
+  assert.match(dalan(['worker','allow','muse','you/shop'],{DALAN_HOME:empty}).stderr,/no seeded repos-only policy/);
+  fs.writeFileSync(path.join(config,'operator.key'),'fixture\n',{mode:0o644});fs.chmodSync(path.join(config,'operator.key'),0o644);
+  assert.match(dalan(['connect','pending'],{DALAN_HOME:empty}).stderr,/operator key must be mode 0600/);
+});
+
+test('a full disk is said in plain words, with the raw text beside it', () => {
+  const home=fs.mkdtempSync(path.join(tmp,'disk-full-')), preload=path.join(home,'full.mjs');
+  // Every file made below this home fails as it does on a full disk.
+  fs.writeFileSync(preload,`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+for (const name of ['openSync','writeFileSync','mkdirSync']) { const real=fs[name]; fs[name]=(file,...rest)=>{ if(name!=='openSync'||/[wa]/.test(String(rest[0]))) if(String(file).startsWith(${JSON.stringify(path.join(home,'new'))})) throw Object.assign(new Error('ENOSPC: no space left on device, write'),{code:'ENOSPC'}); return real(file,...rest); }; }
+syncBuiltinESMExports();`);
+  const env={DALAN_HOME:path.join(home,'new'),NODE_OPTIONS:`--import=${preload}`};
+  const run=dalan(['init','--worker','local'],env);
+  assert.equal(run.status,1,run.stderr);
+  assert.match(run.stderr,/dalan: the disk is full, so Dalan could not finish\. Free some space on it, then run the command again\. \(ENOSPC: no space left on device, write\)/);
+  assert.equal(JSON.parse(dalan(['init','--worker','local','--json'],env).stderr).kind,'local');
+});
+
 test('a stopped trial bridge is reported as not running, with the command that starts it', () => {
   for (const args of [['status'], ['submit', '--file', job, '--consumer', 'owner-digest']]) {
     const run = dalan(args);

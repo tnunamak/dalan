@@ -55,6 +55,12 @@ export function defaultPath(home, relative, ...tail) {
   }
   return path.join(root,...parts.slice(index+1),...tail);
 }
+// Whether a bridge was ever set up in this home: one file that a bridge keeps is enough. Lock files, empty folders and the
+// record of the default home do not count, and neither do request receipts, which a sender can have without a bridge.
+export function hasInstallation(home) {
+  return areas.some(area=>[...components[area],...(area==='.config'?['service-install.json']:[])]
+    .some(name=>name!=='receipts'&&['dalan','dot-bridge'].some(root=>populated(path.join(home,area,root,name)))));
+}
 export function workspaceRoot(home=os.homedir(),env=process.env) {
   return readEnv('DALAN_WORKSPACE_ROOT',env)||defaultPath(home,'.tmp/dot-bridge');
 }

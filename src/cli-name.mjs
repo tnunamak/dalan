@@ -3,8 +3,10 @@
 // program, and a project's node_modules/.bin is not the user's own PATH. Otherwise use node and the absolute path.
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const defaultBin = path.resolve(import.meta.dirname, '..', 'bin/dalan.mjs');
+// Not import.meta.dirname: Node 18 lacks it, and this file loads before the Node check.
+const defaultBin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 // A command with its arguments, as the user can paste it.

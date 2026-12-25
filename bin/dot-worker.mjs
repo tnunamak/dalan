@@ -10,7 +10,7 @@ import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-su
 import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-problems.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
-import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
+import { defaultPath,hasInstallation,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
 import { producerReceipts } from '../src/receipt-index.mjs';
 import { fixtureOAuthHttpAllowed, readEnv } from '../src/env.mjs';
 import { parseResumeAddress } from '../src/destinations/index.mjs';
@@ -75,10 +75,10 @@ import {entryRouteHeader} from '../src/requester-route.mjs';
 import {w2ReturnStatement} from '../src/w2-return-journal.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { parseDelivery, routeQualification } from '../src/destinations/index.mjs';
-import { cliCommand } from '../src/cli-name.mjs';
+import { cliCommand } from '../src/cli-name.mjs'; import { isDiskFull,plainDiskFull } from '../src/disk-full.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
-import {REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
+import {REFUSED_BEFORE_WRITE, applyConflict, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch} from '../src/patch-apply.mjs';
 import {assertPatchToApply, patchEvidenceHttpFields} from '../src/patch-evidence-binding.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs'; import { holdsWorkerWords, REPORT_NOTICE_LINE } from '../src/owner-report-return.mjs'; import { warnLater } from '../src/runs-later.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, earlierWorkerRefusal, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE, lenderRecord, forgetLenderName, lenderNames, ownWorkers } from '../src/workers.mjs';
@@ -237,7 +237,7 @@ const shellQuote=value=>`'${String(value).replaceAll("'","'\\''")}'`;
 const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-result'), JOB_EXAMPLE_URL=FIRST_JOB_URL;
 // The commands that plain output tells the user to run next use the form they ran: `npx @tnunamak/dalan`, `dalan` or node and a path.
 // --json output keeps `dalan`, so scripts see the same text as before.
-const cli=json?'dalan':cliCommand(process.argv[1]);
+const cli=json?'dalan':cliCommand(process.argv[1]); const ONLINE_FIX='check the internet connection of this computer, then run the same command again';
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 // One line naming where a job's patch would be published (M-509): the branch selected at submit, or none. A branch or draft job with
 // none was admitted on the owner's enrolled pr_base for the repository, which publication reads itself.
@@ -438,7 +438,7 @@ function writeReceipt(id, token, body, delivery, review=false, background=false,
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
 }
-function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
+function notInstalled() { return Object.assign(new Error(`Dalan is not installed here: there is no bridge in ${home}`),{code:'ENOENT',fix:[`install it: ${cli} service install --worker NAME`,`or try it first, without an installation: ${cli} try`,`if your bridge is in another folder, name it: export DALAN_HOME=DIR`]}); } function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); let mode; try { mode=fs.statSync(file).mode&0o777; } catch(error) { if(error.code==='ENOENT'&&!hasInstallation(home)) throw notInstalled(); throw error; } if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
 // Only local operator reads can recover facade handles without copying its host's secret.
 // A saved receipt always keeps its own authority; this never applies to writes or waits.
 function getReadHeaders(id) {
@@ -1050,7 +1050,7 @@ async function main() {
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
-      const workerDb=path.join(root,'bridge.db');
+      const workerDb=path.join(root,'bridge.db'); if(!fs.existsSync(file)&&!hasInstallation(home)) throw notInstalled();
       if(action==='allow') {
         const db=openBridgeDatabaseIfPresent(workerDb);
         try {
@@ -1140,7 +1140,7 @@ async function main() {
         let completed;
         try { completed=await completeRequest({repo,...(revision!==undefined?{base:revision}:{}),assignment:{...body,...(parsedArgs.has('--change')?{execution_scope:'implementation'}:{})}},{say:value=>`--base ${value}`,preview:parsedArgs.has('--dry-run')}); }
         catch(e) { if(e.code==='build_input_unpublished') e.message+='\nIf you sent this job before, it may exist already: look with `'+cli+' jobs --json`.';
-          if(!e.code||e.request_certainty==='not_sent') throw e; throw jobFix(`${e.message}; nothing was sent`, 'check the repository and branch name, or name a branch that is pushed with --base BRANCH'); }
+          if(!e.code||e.request_certainty==='not_sent') throw e; throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:'check the repository and branch name, or name a branch that is pushed with --base BRANCH'); }
         const {assignment,...plain}=completed.args;
         body=plain.repo===undefined?assignment:{...assignment,inputs:[repositoryInput(plain)]};
         excludeSensitive=completed.excludeSensitive===true; filledIn=completed.filled;
@@ -1180,7 +1180,7 @@ async function main() {
         try { pinned=await pinRepositoryInputs(body.inputs,{change:body.execution_scope==='implementation',preview:parsedArgs.has('--dry-run'),jobFile:true,
           accepted:async()=>typeof body.request_id==='string'&&(await request('/admission?id='+encodeURIComponent(body.request_id)).catch(()=>null))?.exists===true}); }
         catch(e) { if(!['base_unresolved','invalid_repo','invalid_base'].includes(e.code)) throw e;
-          throw jobFix(`${e.message}; nothing was sent`, 'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
+          throw jobFix(`${e.message}; nothing was sent`, e.unreachable?ONLINE_FIX:'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
         body.inputs=pinned.inputs;
         for(const line of pinned.filled) if(!sharing(line)) process.stderr.write(`dalan: pinned ${line}\n`); else shared.push(`dalan: pinned ${line}\n`);
         // A working-tree input of a job file: its review gets the whole repository, secret files left out.
@@ -2100,7 +2100,7 @@ async function main() {
           try { applyPatch({...patchArgs,checkOnly:true}); }
           catch(e) {
             // An open reservation and a tree that fits neither the base nor the patch: a run may have died mid-write.
-            if(!open||!/git apply --check failed/.test(e.message)) throw e;
+            if(!open||!/git apply --check failed/.test(e.message)) throw open?e:applyConflict(e,{dir,patch,again:`${cli} apply ${id}${args.includes('--dir')?` --dir ${shellQuote(dir)}`:''}`});
             let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
             const top=worktreeRoot(dir)??dir;
             const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');
@@ -2444,4 +2444,4 @@ function humanError(e) {
   }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

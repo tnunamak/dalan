@@ -5,7 +5,8 @@ import { defaultPath } from './paths.mjs';
 
 export const SAME_UID_ISOLATION = 'same_uid_operator_trusted';
 export const OWNER_OPERATION = 'owner_operated';
-export const SAME_UID_PLAN_LINE = "Same-UID standalone, operator-trusted: model tools running as this user can reach the bridge's owner key. Not tenant-isolated.";
+// What the owner accepts before an install, in their words. It must not sound safer than it is: same user account, no isolation.
+export const SAME_UID_PLAN_LINE = "Dalan will run under your own user account and trusts everything that runs there. Coding agents, their tools and any other program that runs as you can read Dalan's owner key, and with that key can act as you in Dalan. Dalan does not keep people or teams who share this installation apart.";
 
 // A --public-url address is owner-managed; a Gozar-allocated route is Gozar's. Dalan verifies neither.
 export function installTrust({ local = false, ownerManagedOrigin, optIn }) {

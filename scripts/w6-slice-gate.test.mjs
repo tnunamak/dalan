@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import test from 'node:test';
@@ -129,6 +129,32 @@ test('ServeSharedHomeTwice: lock holds across a same-home alias, not a distinct 
     assert.throws(() => lock(home), { message: busy });
   } finally { release(); }
   lock(alias)();
+});
+
+test('a lock that its holder deletes never leaves a second caller with the deleted file', t => {
+  const file = join(privateFixture(t), 'lock.sqlite'), busy = 'fixture busy', lock = () => acquirePrivateLock(file, busy, { removable: true });
+  const release = lock();
+  assert.throws(lock, { message: busy });
+  unlinkSync(file); release();
+  lock()();
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  // The holder deletes it after the caller saw it: before the caller opens it, or after, alone or with a successor's new file.
+  const { lstatSync } = fs;
+  for (const [step, successor] of [['before', false], ['after', false], ['after', true]]) {
+    let looks = 0;
+    const seen = t.mock.method(fs, 'lstatSync', (...args) => {
+      if (args[0] !== file) return lstatSync(...args);
+      const remove = () => { unlinkSync(file); if (successor) fs.writeFileSync(file, '', { mode: 0o600 }); };
+      if (++looks === 2 && step === 'after') remove();
+      const info = lstatSync(...args);
+      if (looks === 1 && step === 'before') remove();
+      return info;
+    });
+    assert.throws(lock, { message: busy }, `${step} ${successor}`);
+    seen.mock.restore();
+    assert.equal(existsSync(file), successor, 'no file is made again with other permissions');
+    lock()();
+  }
 });
 
 test('ServeSharedHomeTwice: supported local, observed shared and unknown storage stay distinct', t => {
