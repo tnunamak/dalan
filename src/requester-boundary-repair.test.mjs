@@ -41,7 +41,7 @@ test('real CLI HTTP wrapper sees one committed effect and an aborted reply, reta
   await assert.rejects(request('/submit','POST',{assignment:{request_id:'original_fixture_01'}}),error=>{
     assert.equal(error.request_certainty,'unconfirmed');assert.equal(error.action,'submit');
     assert.equal(error.request_id,'original_fixture_01');assert.equal(error.local_code,'owner_result_unconfirmed');
-    assert.match(error.fix[0],/Recover the original request/);
+    assert.match(error.fix[0],/Look with dalan_result and the same request_id/);
     assert.match(humanError(error),/unconfirmed.*submit.*original_fixture_01/);
     assert.doesNotMatch(humanError(error),/nothing was queued/);
     return true;

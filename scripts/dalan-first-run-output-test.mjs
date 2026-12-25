@@ -465,8 +465,8 @@ test('a person who has Dalan through npx only reads npx commands in advice, on t
     input: [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } }], ['tools/call', { name: 'dalan_status', arguments: {} }]]
       .map(([method, params], id) => `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`).join('') }).stdout;
   const fix = env => JSON.parse(ask(env).split('\n').find(line => JSON.parse(line).id === 1)).result.structuredContent.requester_advice[0].fix;
-  assert.match(fix(npx), /`npx @tnunamak\/dalan service status`.*`npx @tnunamak\/dalan service install --worker NAME`/);
-  assert.match(fix(onPath), /`dalan service status`.*`dalan service install --worker NAME`/, 'an installed Dalan keeps the plain command');
+  assert.match(fix(npx), /`npx @tnunamak\/dalan service status`.*tell your user; do not install it yourself/);
+  assert.match(fix(onPath), /`dalan service status`.*tell your user/, 'an installed Dalan keeps the plain command');
 });
 
 test('help --all marks accept and reject as decide shorthands; command help points to --all and --internal', () => {

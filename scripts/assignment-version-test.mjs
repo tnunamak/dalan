@@ -76,7 +76,7 @@ try {
   const route = createRequesterWorkRoute({ credential: () => { sent++; return 'inert owner'; }, capture: () => { sent++; }, call: async () => { sent++; return {}; } });
   const stdio = async messages => {
     const out = [];
-    await main({ input: Readable.from(messages.map(x => Buffer.from(JSON.stringify(x) + '\n'))), output: { write(text) { out.push(JSON.parse(text)); } }, requesterWork: route });
+    await main({ input: Readable.from(messages.map(x => Buffer.from(JSON.stringify(x) + '\n'))), output: { write(text) { out.push(JSON.parse(text)); } }, requesterWork: route, env: { DALAN_TOOLS: 'full' } });
     return out;
   };
   const offer = (id, version) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'dalan_work_offer', arguments: { assignment: job(version, 'fixture-version-offer') } } });

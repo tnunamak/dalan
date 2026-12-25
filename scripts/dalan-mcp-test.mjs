@@ -507,7 +507,7 @@ try {
   await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace']);
   const workerCall = await openSession(mcpUrl, await pairing.complete());
 
-  mcp = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
+  mcp = spawn(process.execPath, [path.join(repo, 'bin/dalan.mjs'), 'mcp'], { env: { ...env, DALAN_TOOLS: 'full' }, cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
   mcp.stderr.on('data', chunk => stderrChunks.push(String(chunk)));
   readline.createInterface({ input: mcp.stdout }).on('line', line => {
     stdoutLines.push(line);

@@ -320,7 +320,7 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   // The agent that asked reads how to put the change into a checkout, as a command that finds this bridge.
   const frames = [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'sender', version: '1' } }],
     ...['dalan_wait', 'dalan_result'].map(name => ['tools/call', { name, arguments: { request_id: id } }])];
-  const ask = (env, launcher = bin) => execFileSync(node, [launcher, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user, ...env }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
+  const ask = (env, launcher = bin) => execFileSync(node, [launcher, 'mcp'], { env: { ...w.cliEnv, DALAN_HOME: w.home, HOME: w.user, DALAN_TOOLS: 'full', ...env }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'],
     input: frames.map(([method, params], i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method, params })}\n`).join('') })
     .split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(reply => reply.id > 0);
   const replies = ask({});

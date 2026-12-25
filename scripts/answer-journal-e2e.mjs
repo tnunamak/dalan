@@ -273,7 +273,7 @@ try {
     assert.equal(fs.readFileSync(journalFile(job.id), 'utf8'), before, 'the saved attempt is untouched');
     writeReceipt(job.id, 'wrong-capability');
     const wrong = await runCli([job.id, 'Q', 'pending answer']);
-    assert.notEqual(wrong.code, 0); assert.match(parse(wrong.stderr).error, /unavailable to this requester/);
+    assert.notEqual(wrong.code, 0); assert.match(parse(wrong.stderr).error, /no job with this ID that you can read/);
     assert.equal(fs.readFileSync(journalFile(job.id), 'utf8'), before); assert.equal(receipts(job.id), 0);
     assert.equal(answerCalls(wrong).length, 0, 'nothing is sent without authority');
     assert(!wrong.calls.some(c => c.route.startsWith('/get?')), 'a saved attempt is never re-prepared');

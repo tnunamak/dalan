@@ -270,7 +270,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal(refused.status,400,JSON.stringify(refused.value));
     assert.equal(refused.value.request_certainty,'declined');
     assert.deepEqual(refused.value.reasons.map(r=>r.code),['pinned_source_unavailable'],JSON.stringify(refused.value));
-    // The requester sees the closed cause, not the generic "No supported refusal detail" fallback.
+    // The requester sees the closed cause, not the generic "gave no reason" fallback.
     const fields=requesterErrorFields(Object.assign(new Error(refused.value.error),
       {kind:'http',http_status:refused.status,...refused.value}),{mutationSent:true});
     assert.equal(fields.cause_code,'pinned_source_unavailable');

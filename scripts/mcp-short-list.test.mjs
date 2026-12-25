@@ -1,4 +1,4 @@
-// The short tool list (DALAN_TOOLS=short). It changes what `dalan mcp` shows and never what a direct call does, and
+// The short tool list, the default of `dalan mcp`. It changes what `dalan mcp` shows and never what a direct call does, and
 // dalan_more cannot send, cancel, publish or remove a job, or record a verdict.
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { handleFrame, advertisedToolNames } from '../src/mcp-stdio.mjs';
-import { MORE_RUNS, SHORT_LIST, shortListHandler } from '../src/mcp-short-list.mjs';
+import { MORE_RUNS, SHORT_LIST, shortListHandler, shortListOn } from '../src/mcp-short-list.mjs';
 import { REQUESTER_CLIENTS, requesterClientProfile, serverEntry } from '../src/requester-client-profile.mjs';
 import { mergeClientConfig } from '../src/requester-client-setup.mjs';
 
@@ -39,13 +39,20 @@ const call = (name, args, { handler = short, meta, ...options } = {}) =>
 const more = (tool, args, options) => call('dalan_more', { ...(tool === undefined ? {} : { tool }), ...(args === undefined ? {} : { arguments: args }) }, options);
 const textOf = reply => reply.result.content[0].text;
 
-test('without the variable, or with another value, the list and the start text are the full ones', () => {
+test('without the variable, or with an unknown value, the short list is shown; full shows every tool', () => {
   const plain = serve(START);
-  for (const tools of ['', 'SHORT', 'full', 'short ']) assert.equal(serve(START, { tools }).bytes, plain.bytes, JSON.stringify(tools));
-  const names = plain.replies.get(2).result.tools.map(tool => tool.name);
+  for (const tools of ['', 'FULL', 'short']) assert.equal(serve(START, { tools }).bytes, plain.bytes, JSON.stringify(tools));
+  assert.deepEqual(plain.replies.get(2).result.tools.map(tool => tool.name), [...SHORT_LIST]);
+  // Someone whose agent names a tool that is now hidden is told where to look.
+  assert.match(plain.replies.get(1).result.instructions, /a Dalan tool that you do not see, tell your user: .*sets DALAN_TOOLS to full/);
+  // A Claude Code plugin installed before its entry asked for the full list keeps it; an explicit choice wins.
+  assert.equal(shortListOn({ CLAUDE_PLUGIN_ROOT: '/plugin' }), false);
+  assert.equal(shortListOn({ CLAUDE_PLUGIN_ROOT: '/plugin', DALAN_TOOLS: 'short' }), true);
+  const full = serve(START, { tools: 'full' });
+  const names = full.replies.get(2).result.tools.map(tool => tool.name);
   assert.equal(names.length, 27);
   assert.ok(!names.includes('dalan_more'));
-  assert.match(plain.replies.get(1).result.instructions, /dalan_work_offer/);
+  assert.match(full.replies.get(1).result.instructions, /dalan_work_offer/);
 });
 
 test('the short list is eleven tools under 10,000 bytes, with one way to send, for every client', () => {
@@ -282,11 +289,11 @@ test('consumer and tools given to the short dalan_submit reach the job as from t
   assert.deepEqual(sent[0], sent[1]);
 });
 
-test('an unknown value of the setting is named once on stderr, and the full list is shown', () => {
+test('an unknown value of the setting is named once on stderr, and the short list is shown', () => {
   for (const [value, warned] of [['Short', true], ['compact', true], ['full', false], ['short', false], ['', false]]) {
     const run = spawnSync(process.execPath, [bin, 'mcp'], { env: { ...env, DALAN_TOOLS: value }, encoding: 'utf8', timeout: 20_000, input: JSON.stringify(request(1, 'tools/list')) + '\n' });
     assert.equal(run.stderr.split('\n').filter(line => line.includes('DALAN_TOOLS')).length, warned ? 1 : 0, `${value}: ${run.stderr}`);
-    assert.equal(JSON.parse(run.stdout).result.tools.length, value === 'short' ? 11 : 27, value);
+    assert.equal(JSON.parse(run.stdout).result.tools.length, value === 'full' ? 27 : 11, value);
   }
 });
 
@@ -309,7 +316,7 @@ test('an entry in the client\'s old place moves as it is', () => {
   }
 });
 
-test('setup leaves the full list where the packaged @dalan agent is installed', () => {
+test('setup asks for the full list where the packaged @dalan agent is installed', () => {
   const rows = REQUESTER_CLIENTS.filter(row => row.agentFile);
   assert.deepEqual(rows.map(row => row.id).sort(), ['opencode', 'vscode-copilot']);
   for (const row of rows) {
@@ -322,7 +329,7 @@ test('setup leaves the full list where the packaged @dalan agent is installed', 
     fs.writeFileSync(file, 'agent');
     const run = setup();
     assert.equal(run.status, 0, run.stderr);
-    assert.doesNotMatch(run.stdout, /DALAN_TOOLS/, row.id);
+    assert.match(run.stdout, /"DALAN_TOOLS": "full"/, row.id);
     assert.match(run.stderr, /needs the full list/, row.id);
 
     // An entry that already asks for the short list is not up to date beside the agent file, and each way out works.
@@ -336,14 +343,15 @@ test('setup leaves the full list where the packaged @dalan agent is installed', 
     const kept = write();
     assert.equal(kept.status, 0, kept.stderr);
     assert.doesNotMatch(kept.stdout, /Already up to date/, row.id);
-    assert.match(kept.stdout, /sets DALAN_TOOLS to short.*Remove DALAN_TOOLS from the entry, or run this command again with --replace-existing\./s, row.id);
+    assert.match(kept.stdout, /does not set DALAN_TOOLS to full.*Set it in the entry, or run this command again with --replace-existing\./s, row.id);
     const short = fs.readFileSync(config, 'utf8');
     assert.equal(write('--replace-existing').status, 0, row.id);
-    assert.equal((read().env ?? read().environment)?.DALAN_TOOLS, undefined, row.id);
+    assert.equal((read().env ?? read().environment)?.DALAN_TOOLS, 'full', row.id);
+    assert.match(write().stdout, /Already up to date/, row.id);
     const removed = JSON.parse(short);
     delete (holder(removed).env ?? holder(removed).environment).DALAN_TOOLS;
     fs.writeFileSync(config, JSON.stringify(removed));
-    assert.match(write().stdout, /Already up to date/, row.id);
+    assert.match(write().stdout, /does not set DALAN_TOOLS to full/, row.id);
 
     // A conflict does not promise the short list there.
     fs.writeFileSync(config, JSON.stringify(row.config.key.reduceRight((inner, key) => ({ [key]: inner }), { dalan: { command: 'other' } })));

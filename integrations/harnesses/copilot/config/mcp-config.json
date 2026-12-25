@@ -5,6 +5,9 @@
       "args": [
         "mcp"
       ],
+      "env": {
+        "DALAN_TOOLS": "full"
+      },
       "type": "local",
       "tools": [
         "dalan_work_offer",
