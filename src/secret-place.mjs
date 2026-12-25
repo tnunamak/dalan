@@ -24,7 +24,9 @@ export function checkedSecretPlace(place,safePath) {
   const file=safePath(place.file), line=Number.isSafeInteger(place.line)&&place.line>0?place.line:null;
   return {field:place.field,...(file?{file}:{}),...(line?{line}:{}),...(['added','removed','context'].includes(place.change)?{change:place.change}:{}),rule:place.rule};
 }
-export const secretPlaceText=({field,file,line,change,rule})=>`${line?`Line ${line} of ${file??field}`:file??field}${change==='removed'?' (a line that the change removes)':change==='added'?' (a line that the change adds)':''} holds what looks like ${secretRules[rule]}.`;
+// A file name is chosen by whoever wrote the change. One with more than plain letters stands in quotes, so it never reads as a sentence.
+const named=file=>/^[\w./@+-]+$/.test(file)?file:JSON.stringify(file);
+export const secretPlaceText=({field,file,line,change,rule})=>`${line?`Line ${line} of ${file?named(file):field}`:file?named(file):field}${change==='removed'?' (a line that the change removes)':change==='added'?' (a line that the change adds)':''} holds what looks like ${secretRules[rule]}.`;
 // A finished patch or file that Dalan does not hand out: the place that the bridge found, checked again by whoever repeats it, and
 // what helps. A value that the change adds goes with a correction; one that it removes or only touches is in the repository already.
 export function checkedHeldPlace(place,safePath) {
@@ -37,4 +39,4 @@ export const heldPlaceNext=(place,correct)=>place.rule==='unscannable'
   ?`Ask the worker for a correction with ${correct}: leave that file out, or add what is in it as plain files.`
   :['removed','context'].includes(place.change)
   ?'That line is in the repository already, so a correction does not help: make this change by hand, and replace the value where it is still in use.'
-  :`Ask the worker for a correction with ${correct}: put a made-up value in that place, and in every other place like it.`;
+  :`Ask the worker for a correction with ${correct}: replace the whole value with a placeholder in angle brackets, such as <token>, there and in every other place like it. Replace a web address with a password as a whole.${place.line?'':' If the value stands in a line that the change removes, a correction does not help: make this change by hand.'}`;

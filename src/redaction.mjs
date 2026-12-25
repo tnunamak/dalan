@@ -1065,7 +1065,7 @@ export function artifactSecretPlace(bytes,spot=artifactSecretSpot(bytes)) {
   return spot?` in ${spot.file}, line ${spot.line}${spot.change==='removed'?' (removed)':''}`:'';
 }
 // A file name of a patch that may be repeated: short, on one line, and with nothing in it that looks like a secret.
-const safePatchName=name=>typeof name==='string'&&name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
+const safePatchName=name=>typeof name==='string'&&name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
 // The same place as fields: {file, line, change}, or null.
 export function artifactSecretSpot(bytes) {
   const lines=Buffer.from(bytes).toString('utf8').split('\n');

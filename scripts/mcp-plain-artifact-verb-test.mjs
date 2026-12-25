@@ -94,7 +94,7 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     const typed=await promisify(execFile)(process.execPath,['bin/dalan.mjs','artifact','art_fixture_held','--output',out],{env,timeout:15_000}).then(()=>assert.fail('held'),e=>e);
     assert.equal(typed.code,1);await assert.rejects(readFile(out),{code:'ENOENT'});
     assert.match(typed.stderr,/Line 3 of src\/login\.mjs \(a line that the change adds\) holds what looks like a login token\. \(artifact_secret_content\)/);
-    assert.ok(typed.stderr.includes(`correct ${work}: put a made-up value in that place`),typed.stderr);
+    assert.ok(typed.stderr.includes(`correct ${work}: replace the whole value with a placeholder in angle brackets`),typed.stderr);
     for(const said of [JSON.stringify(none),typed.stderr]) assert.ok(!said.includes('k7Q2'));
     const other=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_other'});
     assert.equal(other.isError,true);assert.equal(other.structuredContent.code,'work_artifact_unavailable');
