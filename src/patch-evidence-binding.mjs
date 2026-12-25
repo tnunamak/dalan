@@ -17,6 +17,9 @@ export function assertNamedFinishPatch(evidence,digests) {
     throw patchEvidenceMismatch('the captured patch differs from a sealed patch named at finish');
 }
 
+/** The job ended with its files as they were: Dalan sealed an empty patch, and the worker named no other one. That is no patch. */
+export const endedUnchanged=evidence=>evidence?.patch_artifact?.size===0&&evidence.diff_bytes===0&&!evidence.named_finish_patch_digests?.length;
+
 // Only bridge-produced structured fields identify a patch. Report prose may
 // still help find a genuinely legacy upload, but cannot override these pins.
 export function assertPatchEvidenceBinding(report) {

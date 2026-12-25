@@ -250,3 +250,28 @@ test('CLI guard recognizes the structured named-patch mismatch and typed reserve
   for(const effect of ['workspace.adoptUploadedPatch(','workspace.checkBeforeFinish('])
     assert.ok(beforeSnapshot.indexOf(effect)>heldGate,effect);
 });
+
+test('the digest of a result: an empty patch is no patch, a real or a contradicted one stays as it was',()=>{
+  const store=new Store(':memory:'); const at='2026-01-05T12:00:00.000Z';
+  const empty=createHash('sha256').update('').digest('hex'), real=createHash('sha256').update('real').digest('hex');
+  let n=0;
+  const digestOf=(evidence,candidate)=>{
+    const id=`fixture-digest-${++n}`, receipt=`report-${n}`;
+    store.db.prepare("INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at) VALUES(?,'{}','x','','','finished',?)").run(id,at);
+    store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,workspace_evidence) VALUES(?,'c','blocked','s','r',?,?,?)").run(id,receipt,at,JSON.stringify(evidence));
+    store.db.exec('PRAGMA foreign_keys=OFF');
+    store.db.prepare('INSERT INTO delegated_result_receipts(report_id,request_id,body) VALUES(?,?,?)').run(receipt,id,JSON.stringify({candidate}));
+    store.db.exec('PRAGMA foreign_keys=ON');
+    return store.exactResultDigest(id);
+  };
+  const patch=(size,sha256)=>({diff_bytes:size,diff_sha256:sha256,patch_artifact:{artifact_id:'p',size,sha256}});
+  const words=digestOf(null,'none');
+  assert.match(words,/^[a-f0-9]{64}$/);
+  assert.equal(digestOf(patch(0,empty),'none'),words,'no change, and the worker says so');
+  assert.equal(digestOf(patch(4,real),{artifact_id:'p',size:4,sha256:real}),real,'a real patch');
+  assert.equal(digestOf(patch(4,real),'none'),null,'files changed, but the worker named no patch');
+  assert.equal(digestOf(patch(0,empty),{artifact_id:'p',size:4,sha256:real}),null,'the worker named a patch, but nothing was captured');
+  assert.equal(digestOf({...patch(0,empty),named_finish_patch_digests:[real]},'none'),null);
+  assert.equal(digestOf({...patch(0,empty),patch_association_note:{code:'ambiguous_sealed_patches'}},'none'),null);
+  store.db.close();
+});

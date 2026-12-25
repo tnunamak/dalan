@@ -58,6 +58,8 @@ function world(t,{quiet=[]}={}) {
   store.transaction(()=>sealOwnerPolicy(store.db,{owner:W2_OWNER,timeZone:'UTC',quiet,presenceRequired:false,now}));
   return w;
 }
+/** What the bridge records when a worker with a workspace ends: the captured change, which may be empty. */
+const evidence=size=>({base_sha:'a'.repeat(40),diff_bytes:size,diff_sha256:(size?'b':'e').repeat(64),patch_artifact:{artifact_id:'fixture-patch',size,sha256:(size?'b':'e').repeat(64)}});
 const decide=(w,id)=>w.store.transaction(()=>w.store.recordDecision(id,'accepted',{actor:'owner',via:'fixture'}));
 const done=(w,thread)=>w.finish(w.submit(thread));
 
@@ -373,9 +375,10 @@ test('the message text: new, not history, no worker words, a fixed set of outcom
 });
 
 test('which thread waits for a job',()=>{
-  const env={T3CODE_THREAD_ID:A}, consumer='session:claude:x';
+  const env={T3CODE_THREAD_ID:A}, consumer='session:claude:x', own={...env,CLAUDE_CODE_SESSION_ID:'x'};
+  assert.equal(returnThread({consumer,env:own,delivery:'resume:claude:x'}),A,'the route to its own session');
   assert.equal(returnThread({consumer,env}),A); assert.equal(returnThread({consumer:'subagent:sg_x',env}),A); assert.equal(returnThread({consumer:`t3:${B}`,env}),B); assert.equal(returnThread({consumer,delivery:`t3:${B}`,env}),B);
-  for(const none of [{consumer,env:{}},{consumer:'owner-digest',env},{consumer:'steward',env},{consumer:null,env},{consumer,env,optedOut:true},{consumer,env,delivery:'resume:claude:x'},{consumer,env:{T3CODE_THREAD_ID:'a b'}}]) assert.equal(returnThread(none),null);
+  for(const none of [{consumer,env:{}},{consumer:'owner-digest',env},{consumer:'steward',env},{consumer:null,env},{consumer,env,optedOut:true},{consumer,env,delivery:'resume:claude:x'},{consumer:'session:claude:y',env:own,delivery:'resume:claude:x'},{consumer,env:own,delivery:'resume:claude:y'},{consumer,env:own,delivery:'resume:claude:x',optedOut:true},{consumer,env:{T3CODE_THREAD_ID:'a b'}}]) assert.equal(returnThread(none),null);
 });
 
 test('what a message would do in a thread now',()=>{
@@ -387,4 +390,17 @@ test('what a message would do in a thread now',()=>{
   const asks=(secretStatus,status='running')=>threadView({thread:{id:A,providerInstanceId:'acc'},runs:[run(status)],messages:[],turnItems:[{type:'secret_request',runId:'r1',secretStatus}]}).state;
   assert.deepEqual([asks('pending'),asks('saved'),asks('pending','completed')],['held','open','open'],'a message would close the card for the secret');
   for(const field of ['deletedAt','archivedAt','settledAt']) assert.equal(view([run('completed')],{[field]:'2026-01-01T00:00:00Z'}),'gone');
+});
+
+test('a result that ended without a change is told once: its reader is recorded, also when Dalan sealed an empty patch',async t=>{
+  const w=world(t); w.part.on(); w.at(1);
+  const ended=(outcome,size)=>{ const id=w.submit(); w.store.finish(id,w.claim(id),outcome,'WORKER WORDS','WORKER WORDS',subject,size===null?null:evidence(size)); return id; };
+  const consumer=id=>w.store.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(id).consumer;
+  for(const outcome of ['blocked','completed']) for(const size of [0,null]) {
+    const id=ended(outcome,size); w.store.db.prepare("UPDATE assignments SET consumer='session:claude:fixture' WHERE request_id=?").run(id); w.at(1000);
+    w.store.recordConsumed(id,'get',[consumer(id)]);
+    const receipt=w.store.consumptionFor(id); assert.equal(receipt.length,1,`${outcome}, empty patch: ${size}`);
+    assert.equal(receipt[0].result_digest,w.store.resultDigest(id),'the status compares the two');
+  }
+  await w.look(HOUR); assert.equal(w.texts(A).length,0,'it was read, so nothing is told');
 });
