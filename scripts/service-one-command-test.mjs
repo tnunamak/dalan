@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from '../src/paths.mjs';
 import { managedEntries, mergeManagedEntries } from '../src/service-manifest.mjs';
 import { installService, serviceMain, uninstallService } from '../src/service.mjs';
@@ -241,9 +242,19 @@ try {
     const text = lines.join('\n');
     assert.match(text, /Address: http:\/\/127\.0\.0\.1:8789 \(this computer only\)/);
     assert.doesNotMatch(text, /Public address|route service/);
-    assert.match(text, /claude mcp add --transport http/);
-    assert.match(text, /connect approve CODE --worker assistant --confirm-redirect URI/);
-    assert.match(text, /let Dalan start the agent for each job.*: dalan worker run assistant -- opencode run --standalone --auto/);
+    // `worker run` opens its own sign-in: a window from `connect start` would send its approval to another terminal.
+    assert.match(text, /^Dalan is installed and running\.$/m, 'who is connected cannot be read here, so nothing is said about it');
+    assert.match(text, /^Next: start the agent .*\n {2}dalan worker run assistant -- claude -p --permission-mode acceptEdits$/m);
+    assert.doesNotMatch(text, /connect start|connect approve|unqualified/);
+    assert.match(text, /^ {2}claude mcp add --scope user dalan -- "\$\(command -v dalan\)" mcp$/m);
+    // What the running service records about connections decides whether the screen says that nobody is connected.
+    const signIns = new DatabaseSync(path.join(defaultPath(local.home, '.config/dot-bridge'), 'as.sqlite'));
+    signIns.exec('CREATE TABLE connections(worker TEXT, revoked_at INTEGER); CREATE TABLE static_clients(client_id TEXT)');
+    lines.length = 0; await install();
+    assert.match(lines.join('\n'), /^Dalan is installed and running\. No agent is connected yet\.$/m);
+    signIns.exec("INSERT INTO connections VALUES('assistant', NULL)"); signIns.close();
+    lines.length = 0; await install();
+    assert.match(lines.join('\n'), /^Dalan is installed and running\.$/m);
     // A rerun without the flag keeps the service local; a public address never replaces it silently.
     assert.equal((await install()).already_installed, true);
     assert.equal(receiptAt(local.home).origin, 'http://127.0.0.1:8789');
