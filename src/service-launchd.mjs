@@ -4,7 +4,7 @@
 //
 // Rules this backend keeps:
 // - The agent runs node by absolute path. `nodePath()` in service.mjs picks the stable Homebrew or mise symlink when node is one of those, so a
-//   node upgrade keeps working; any other node is recorded as is, and a move of that binary needs `dalan service install` again.
+//   node upgrade keeps working; any other node is recorded as is, and a move of that binary needs `dalan service install` again, which writes the new path.
 // - It runs the package through the home's `current` symlink, so the updater switches versions by repointing that link and restarting.
 // - launchd has no pre-start step, so the agent runs `dalan service recover` first in a shell, and starts the server only if that succeeds.
 // - KeepAlive restarts after a crash or an error exit, never after a clean exit. Logs live under the service home.
