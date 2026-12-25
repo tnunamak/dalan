@@ -10,6 +10,7 @@ import { confined, noProtection, programRoots, removeAgentFolder } from './agent
 import { sandboxRefusal } from './host-sandbox-probe.mjs';
 import { artifactSecretPlace, artifactSecretRule } from './redaction.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
+import { setAside } from './worker-folder.mjs';
 
 const PROGRAM = fileURLToPath(new URL('./confined-reading-child.mjs', import.meta.url));
 const ANSWER_BYTES = { folderPatch: 256 * 1024 * 1024 }, FEW_BYTES = 1024 * 1024, LONGEST_MS = 900_000;
@@ -26,7 +27,7 @@ const names = value => Array.isArray(value) && value.every(name => typeof name =
 const SHAPES = {
   folderPatch: value => /^[0-9a-f]{40,64}$/.test(value?.tree) && names(value.files) && typeof value.patch === 'string' && typeof value.withheld === 'boolean' && typeof value.place === 'string',
   folderLeft: value => names(value?.kept) && typeof value.ignored === 'string',
-  disarm: value => typeof value?.aside === 'boolean' && typeof value.project === 'string' && typeof value.whole === 'boolean' && names(value.moved),
+  disarm: value => typeof value?.aside === 'boolean' && typeof value.project === 'string' && typeof value.whole === 'boolean' && names(value.moved) && value.moved.every(setAside),
 };
 const failed = (message, more = {}) => Object.assign(new Error(message), { code: 'READING_FAILED', ...more });
 
