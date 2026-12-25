@@ -183,6 +183,8 @@ const leftIn = marks => {
 
 // The units an install of one service folder makes, by the name Dalan gives them.
 export const unitOf = folder => `dalan-${createHash('sha256').update(folder).digest('hex').slice(0, 10)}`;
+// The version in `@tnunamak/dalan@1.2.3`, or null when the package is a file: a folder's name may begin with a digit too.
+export const askedVersion = spec => spec.startsWith(`${PACKAGE}@`) ? spec.slice(PACKAGE.length + 1) : null;
 export const ownsUnit = (file, unit) => new RegExp(`^(org\\.dalan\\.)?${unit}(-target|-update|-steward)?\\.(service|timer|socket|plist)$`).test(file);
 
 // What an earlier Dalan left in an account. The walk neither counts such an account as new nor touches it.
@@ -257,7 +259,7 @@ function walker({ spec, home, commands, markdown, account }) {
       const installed = JSON.parse(fs.readFileSync(path.join(home, '.local/lib/node_modules', PACKAGE, 'package.json'), 'utf8')).version;
       expect(version.text.trim().split(/\s+/).includes(installed), `dalan --version did not print the installed version ${installed}`);
       walk.version = installed;
-      if (/^\d/.test(spec.slice(PACKAGE.length + 1))) expect(spec === `${PACKAGE}@${installed}`, `asked for ${spec} and got ${installed}`);
+      if (askedVersion(spec)) expect(spec === `${PACKAGE}@${installed}`, `asked for ${spec} and got ${installed}`);
       const status = dalan('dalan status');
       const code = await finish(status, 60_000);
       expect(code === 1 && status.text.includes('cannot reach the bridge') && status.text.includes('No worker is configured in this bridge home'),

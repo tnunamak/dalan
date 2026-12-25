@@ -8,6 +8,7 @@ const PERIOD_SECONDS = 300;
 const STALE_PERIODS = 3;
 const FUTURE_SKEW_MS = 60_000;
 const MAX_ERRORS = 5;
+const MAX_REFUSED = 200;
 const MAX_TEXT = 300;
 
 function readJson(file) {
@@ -31,7 +32,7 @@ const DISABLED = { enabled: false, last_pass_at: null, age_seconds: null, ok: nu
 // Jobs the last pass ended because their owner checks are absent or failed, or because their patch changes files under .github. Only a short request id and a known reason are kept.
 const cleanRefused = list => (Array.isArray(list) ? list : [])
   .filter(entry => /^[-\w]{8,128}$/.test(entry?.object ?? '') && ['check_receipt_absent', 'check_failed', 'github_files_changed'].includes(entry?.reason))
-  .slice(0, MAX_ERRORS).map(({ object, reason }) => ({ object, reason }));
+  .slice(0, MAX_REFUSED).map(({ object, reason }) => ({ object, reason }));
 
 // What the bridge knows about the steward schedule: is it on, and did its last pass finish recently and cleanly.
 // Two small file reads. The bridge is a separate process from the pass, so it can notice when the pass stops.

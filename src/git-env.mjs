@@ -1,4 +1,6 @@
 import { isUtf8 } from 'node:buffer';
+import fs from 'node:fs';
+import path from 'node:path';
 // Environment for the bridge's own git calls on mirrors and workspaces. They run outside the check sandbox, so neither the host's
 // git configuration nor repository content may choose code for them to run: no system or global config (hooks via core.hooksPath,
 // filter and LFS drivers, fsmonitor, external diff, url rewrites), no system attributes, and hooks and fsmonitor are off even if a
@@ -7,13 +9,39 @@ import { isUtf8 } from 'node:buffer';
 // every config file. Mirror-local config is bridge-owned: the bridge creates it, and neither a worker nor the check sandbox can reach it.
 // Git reads $XDG_CONFIG_HOME/git/ignore and git/attributes (default <config>/git/) even with no global config file, so both are
 // pointed at /dev/null: a host ignore pattern such as CLAUDE.md must not drop a worker-written file from the patch.
+// Only whole paths of PATH stay: an empty or relative one names the folder a call runs in, and a worker writes in that folder.
 const kept=new Set(['GIT_ASKPASS','GIT_TERMINAL_PROMPT']);
 export function gitEnv(base=process.env) {
   const env=Object.fromEntries(Object.entries(base).filter(([key])=>!key.startsWith('GIT_')||kept.has(key)));
+  if(env.PATH!==undefined) env.PATH=env.PATH.split(path.delimiter).filter(entry=>path.isAbsolute(entry)).join(path.delimiter)||'/usr/bin:/bin';
   return {...env,GIT_PAGER:'cat',GIT_EDITOR:'false',GIT_SEQUENCE_EDITOR:'false',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_ATTR_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',
     GIT_CONFIG_COUNT:'4',GIT_CONFIG_KEY_0:'core.hooksPath',GIT_CONFIG_VALUE_0:'/dev/null',GIT_CONFIG_KEY_1:'core.fsmonitor',GIT_CONFIG_VALUE_1:'false',
     GIT_CONFIG_KEY_2:'core.excludesFile',GIT_CONFIG_VALUE_2:'/dev/null',GIT_CONFIG_KEY_3:'core.attributesFile',GIT_CONFIG_VALUE_3:'/dev/null'};
 }
+
+// Dalan does not enter submodules when it reads a worker's changes: a submodule's folder has git settings of its own, which are
+// not Dalan's. A call that compares files (diff, status) says so with this option; a change of the recorded commit still shows.
+export const OUTSIDE_SUBMODULES='--ignore-submodules=dirty';
+// `git add` has no such option. It passes over an entry with the skip-worktree mark, so a caller marks `folders` in an index of its
+// own first. `listing` is `git ls-files --stage -z` of that index, as bytes. `filled` names those that hold something, or that
+// cannot be read: what is in them is not looked at, so a caller must say it. A file or a link in the place of a submodule is
+// not marked: git sees that change without entering anything. Where something can still change the folder meanwhile, a caller takes
+// those entries (`gone`) out of its index: then git enters nothing, whatever it finds there later.
+export function submoduleFolders(dir,listing) {
+  const folders=[],filled=[],gone=[];
+  for(let start=0,end;(end=listing.indexOf(0,start))>=0;start=end+1) {
+    const row=listing.subarray(start,end);
+    if(row.toString('latin1',0,7)!=='160000 ') continue;
+    const name=row.subarray(row.indexOf(9)+1),at=Buffer.concat([Buffer.from(dir+path.sep),name]);
+    if(!fs.lstatSync(at,{throwIfNoEntry:false})?.isDirectory()) { gone.push(name); continue; }
+    folders.push(name);
+    let empty=false;try{empty=fs.readdirSync(at).length===0;}catch{ /* not readable, so not known to be empty */ }
+    if(!empty) filled.push(name.toString());
+  }
+  return {folders,filled,gone};
+}
+export const SKIP_FOLDERS=['update-index','--skip-worktree','-z','--stdin'];
+export const skipInput=folders=>Buffer.concat(folders.flatMap(name=>[name,Buffer.from([0])]));
 
 // The names whose part in this patch is not UTF-8 text, each with its part, or null when the parts cannot be told apart by
 // their order: git writes them in the order of its list of names, two for a file that became a link or a folder.

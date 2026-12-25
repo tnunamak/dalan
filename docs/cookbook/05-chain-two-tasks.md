@@ -13,20 +13,20 @@ dalan submit --worker WORKER --execution none --consumer owner-digest --after FI
 
 From an MCP agent, call `dalan_submit` for the first job, then again for the second with `after` set to the first request ID and `pass_result` set to `true`.
 
-The second submit answers `status: "held"`. No worker sees the job yet. Then wait for the chain to run:
+While the first job is still open, the second submit answers `status: "held"`. No worker sees the job yet. Then wait for the chain to run:
 
 ```sh
 dalan wait SECOND_REQUEST_ID
 dalan get SECOND_REQUEST_ID --json
 ```
 
-`dalan wait` on the held job keeps waiting through the release and returns when the second job finishes.
+`dalan wait` on the held job keeps waiting through the release and returns when the second job finishes. It stops waiting after 300 seconds unless you give `--timeout SECONDS`; the jobs go on, so run it again.
 
 What happens when the first job ends:
 
 - **Completed:** the second job is submitted through the normal checks and records `follows` the first job. With `--pass-result`, its brief ends with a `prior-result.md` section: the first job's summary and result, up to 64 KiB, cut with a marker line that names `dalan get FIRST_REQUEST_ID` when it is longer.
 - **Blocked, failed or cancelled:** the second job is cancelled with `predecessor_not_completed: FIRST_REQUEST_ID ended OUTCOME`. Add `--on-failure run` to run it anyway after a blocked or failed job.
-- **Already ended when you submit:** the second job starts at once.
+- **Already ended when you submit:** the same rules apply at once: the second job is submitted now, or cancelled.
 
 `dalan cancel SECOND_REQUEST_ID` cancels a held job. Rules: the second job must be a new request ID, the first job must come from this bridge home, a chain holds at most 16 jobs after the first, and `--after` cannot be combined with `--follows`, `--revises`, routing, `--tool` or `--dry-run`. `--pass-result` needs a literal `brief` in the assignment.
 
@@ -95,7 +95,7 @@ When the second job replaces a wrong result rather than building on it, use a co
 dalan correct FIRST_REQUEST_ID --file second-job.json
 ```
 
-`dalan correct` runs `dalan submit --revises FIRST_REQUEST_ID`. It cancels nothing: a worker still on the first job is told, and the first job's result can no longer be accepted or applied.
+`dalan correct` runs `dalan submit --revises FIRST_REQUEST_ID`. It cancels nothing: a worker still on the first job is told, and the first job's result can no longer be accepted or applied. A first job that already ended with a patch cannot be corrected this way: decide that patch instead.
 
 ## Keeping the same subagent handle
 
@@ -108,4 +108,4 @@ The continuing-work route keeps one named subagent across jobs ([requester guide
 
 ## What you see
 
-`submit --after` prints one request ID and `status: "held"` (or `queued` when the first job had ended). `get` on the held job shows `after`, the first job's ID. After release, `get` shows `follows` and the normal job state. `dalan correct` prints the new request ID, and `dalan get FIRST_REQUEST_ID` then shows its result as no longer acceptable.
+`submit --after` prints one request ID and `status: "held"` (or `queued` when the first job had already completed). `get` on the held job shows `after`, the first job's ID. After release, `get` shows `follows` and the normal job state. `dalan correct` prints the new request ID, and `dalan get FIRST_REQUEST_ID` then shows its result as no longer acceptable.

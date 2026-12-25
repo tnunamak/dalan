@@ -13,7 +13,7 @@ import { adminRequest } from './admin-http-client.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { agentSignIn, confined, confinementRefusal, makeAgentHome, removeAgentFolder } from './agent-confinement.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { readConfined } from './confined-reading.mjs';
+import { readConfined, removeOldReadings } from './confined-reading.mjs';
 import { connectCommand } from './connect-cli.mjs';
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
 import { beginPairing, DEMO_REDIRECT, openSession, refreshTokens } from './demo-worker.mjs';
@@ -33,7 +33,7 @@ import { AGENTS, NO_WORK_YET, filesChanged, logReader, saidSomething, signsEnv, 
 import { signInEnding } from './client-approval.mjs';
 import { tryCommand } from './try-command.mjs';
 import { passingStop } from './w4-clock.mjs';
-import { NOT_HANDED_OUT, anything, fault, folderCalls, folderKeeper, patchPieces, prepareFolder, some } from './worker-folder.mjs';
+import { NOT_HANDED_OUT, anything, fault, folderKeeper, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
 // How long the computer has worked since the start, in ms. A clock on the wall also runs while a closed laptop sleeps, and on a Mac so
@@ -300,9 +300,17 @@ export async function runWorker(options, deps = {}) {
   const save = change => { state = { ...state, ...change }; writeAtomic(stateFile, `${JSON.stringify(state)}\n`); };
   const forget = () => { state = null; fs.rmSync(stateFile, { force: true }); };
   const userHome = yours.HOME || os.homedir();
-  // A folder that a shut-in agent wrote in is read inside the same protection, also the one of an earlier run.
-  const ask = async (record, call, ...args) => record.shut_in ? readConfined(call, args, { folder: record.folder, mine, env: commandEnv(yours), userHome }) : folderCalls[call](...args, yours);
-  const { inspect, settle } = folderKeeper({ mine, env: yours, report, ask });
+  // A folder that a shut-in agent wrote in is read inside the same protection. A reading that runs at Ctrl-C has a few seconds to end; one
+  // that starts later, for what is left, ends at the second Ctrl-C.
+  const confinedly = async (call, args, folder) => {
+    const over = new AbortController(), end = () => over.abort(), soon = () => { timer = setTimeout(end, timing.stopMs); };
+    let timer;
+    force.addEventListener('abort', end); if (!stop.aborted) stop.addEventListener('abort', soon);
+    if (force.aborted) end();
+    try { return await readConfined(call, args, { folder, mine, env: commandEnv(yours), userHome, signal: over.signal }); }
+    finally { clearTimeout(timer); force.removeEventListener('abort', end); stop.removeEventListener('abort', soon); }
+  };
+  const { ask, inspect, note, settle } = folderKeeper({ mine, env: yours, report, confinedly });
   // In a trial, when the agent met its limit: another one that this computer has. Only its command is shown, because it would
   // use the person's own plan; running it is their yes.
   const offerAnother = () => {
@@ -602,6 +610,7 @@ export async function runWorker(options, deps = {}) {
     };
     const secrets = () => [signIn.access_token, signIn.refresh_token, operator(), pathSecret];
     const folder = path.join(jobs, `${job.request_id.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)}-${randomBytes(4).toString('hex')}`);
+    note(folder, shutIn);
     save({ folder });
     // What Dalan has of the folder, until a report is stored: nothing. So whatever goes wrong, work stays.
     let fate = {}, refusedForTools = false;
@@ -621,7 +630,7 @@ export async function runWorker(options, deps = {}) {
       if (stop.aborted) { await stopping(); return; }
       const stdout = capture(), stderr = capture();
       if (!cause) {
-        save({ start, shut_in: shutIn });
+        save({ start });
         const cwd = path.join(folder, 'work');
         let box = { argv: [program, ...command.slice(1), text], env: commandEnv(yours, secrets(), cwd), filter: null };
         try {
@@ -751,7 +760,7 @@ export async function runWorker(options, deps = {}) {
       let files = [], have = null, unsent = false, withheld = false, place = '';
       if (running && input && changesCode(assignment)) {
         try {
-          const made = await ask(state, 'folderPatch', folder, start);
+          const made = await ask('folderPatch', folder, start);
           files = made.files;
           if (made.patch) {
             const foreign = notFromThisRun(await answered('workspace_result', ids(job)), input.input_patch, start.known);
@@ -848,6 +857,7 @@ export async function runWorker(options, deps = {}) {
     const left = state;
     if (left?.command) await stopped(left.command);
     dropAgentHome();
+    removeOldReadings(mine);
     await decideShutIn();
     if (!signIn || signIn.resource !== address) await doSignIn();
     // A sign-in that has ended is asked for again here. Any other trouble is met by the calls below.

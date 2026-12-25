@@ -74,7 +74,7 @@ Codex uses standard input and output, not the public worker URL. Find the instal
 command -v dalan
 ```
 
-Add this entry to `~/.codex/config.toml`. Replace both paths with absolute paths from your computer. Do not leave `~` or `$HOME` in the example values.
+Add this entry to `~/.codex/config.toml`. Replace the path with the absolute path from your computer. Do not leave `~` or `$HOME` in the example values.
 
 ```toml
 [mcp_servers.dalan]
@@ -93,20 +93,12 @@ The local server has the access of the Unix user running it. It uses the bridge'
 
 ## 4. Send one small job and read the result
 
-Ask Codex to call `dalan_submit` with this object. Replace the request ID with a fresh `req_` plus UUID for each new job; keep the same ID when retrying that same submission.
+Ask Codex to call `dalan_submit` with this object. Dalan makes the request ID; to send the same job again after an unclear answer, add `request_id` with that ID.
 
 ```json
 {
   "worker": "muse",
-  "execution": "none",
-  "assignment": {
-    "schema_version": 1,
-    "request_id": "req_REPLACE_WITH_NEW_UUID",
-    "brief": "Write one sentence explaining why a finished job still needs owner review. Do not read files, run commands or call external services other than Dalan job tools.",
-    "inputs": [],
-    "expected_output": "One plain-text sentence.",
-    "execution_scope": "read-only"
-  }
+  "brief": "Write one sentence explaining why a finished job still needs owner review. Do not read files, run commands or call external services other than Dalan job tools."
 }
 ```
 
@@ -122,7 +114,7 @@ A wait can stop for a question, blocker or cancellation as well as a result. Rea
 
 ## 5. Accept or reject the result
 
-Ask Codex to call `dalan_accept` with the same `request_id` and `verdict: "accept"` or `verdict: "reject"`. Or use one of the commands below in your owner shell, replacing `REQUEST_ID`.
+The verdict is yours, so Codex has no tool for it here. Use one of the commands below in your owner shell, replacing `REQUEST_ID`.
 
 Accept a satisfactory answer:
 

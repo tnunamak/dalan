@@ -41,20 +41,12 @@ For a remembered service home, omit `DALAN_HOME` unless you need to select a dif
 
 ## 3. Send one small job and read it back
 
-Ask Cursor to call `dalan_submit` with this payload. Change `worker` if you are using a different worker, and replace the example request ID with a new one for each distinct job.
+Ask Cursor to call `dalan_submit` with this payload. Change `worker` if you are using a different worker. Dalan makes the request ID; to send the same job again after an unclear answer, add `request_id` with that ID.
 
 ~~~json
 {
   "worker": "local",
-  "execution": "none",
-  "assignment": {
-    "schema_version": 1,
-    "request_id": "req_REPLACE_WITH_NEW_UUID",
-    "brief": "In one sentence, explain what a database index does. Use Dalan job tools only; do not read files, run commands, or call other services.",
-    "inputs": [],
-    "expected_output": "One plain-text sentence.",
-    "execution_scope": "read-only"
-  }
+  "brief": "In one sentence, explain what a database index does. Use Dalan job tools only; do not read files, run commands, or call other services."
 }
 ~~~
 

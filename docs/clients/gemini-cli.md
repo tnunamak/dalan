@@ -11,20 +11,12 @@ Gemini CLI runs Dalan as a local MCP requester. It can submit a job to your conn
 
 ## Send one job and read its result
 
-1. Ask Gemini CLI to call `dalan_submit` with the input below. Replace `WORKER` with the connected worker’s name and `NEW_REQUEST_ID` with a fresh ID for this job.
+1. Ask Gemini CLI to call `dalan_submit` with the input below. Replace `WORKER` with the connected worker’s name. Dalan makes the request ID; to send the same job again after an unclear answer, add `request_id` with that ID.
 
 ```json
 {
   "worker": "WORKER",
-  "execution": "none",
-  "assignment": {
-    "request_id": "NEW_REQUEST_ID",
-    "request_id": "gemini-first-job-001",
-    "brief": "Name one reason to index a database column and one tradeoff.",
-    "inputs": [],
-    "expected_output": "Two bullets, with no repository or external work.",
-    "execution_scope": "read-only"
-  }
+  "brief": "Name one reason to index a database column and one tradeoff."
 }
 ```
 
