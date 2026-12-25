@@ -19,12 +19,13 @@ import { defaultPath } from './paths.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { PAIRING_MINUTES, writeAtomic } from './as-files.mjs';
 import { checkPublicIdentity, identityMatches, verifyPublicReady, watchPublicIdentity } from './try-exposure.mjs';
-import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, monitorRoute, waitForPublication, onlyUnconfirmed, resolveRouteWord, buildQuery, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError, gozarHomeFor, resolveGozar, sharedFolderRefusal, startSessionRoute } from './gozar-routes.mjs';
+import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, monitorRoute, waitForPublication, onlyUnconfirmed, resolveRouteWord, buildQuery, describeCandidate, describeDisclosure, describeTemporaryAddress, ensureDurableRoute, explainRouteError, gozarHomeFor, resolveGozar, sharedFolderRefusal, startSessionRoute } from './gozar-routes.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
+import { placeExample } from './trial-example.mjs';
 import { describeProofFailure, describeRouteError, routeCheckLog } from './try-route-log.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -41,7 +42,7 @@ const STEPS = [
   `Add a connector in the agent that will do the jobs:
    - ChatGPT on the web: open Plugins, then +, then Add custom MCP server.
    - Claude: open Customize, then Connectors, then add a custom connector.
-   - Muse has no button for this. Ask it in the chat: "Create a custom connector for a remote MCP server, with OAuth. Name it ${CONNECTOR_NAME}. Ask me for the URL in a form." Put the URL in the form, not in the chat. Tell Muse that you are done, then press Connect on the card.
+   - Muse: ask it in the chat: "Create a custom connector for a remote MCP server, with OAuth. Name it ${CONNECTOR_NAME}. Ask me for the URL in a form." Put the URL in the form, not in the chat. Tell Muse that you are done, then press Connect on the card.
    - Another agent: add a custom MCP server (a custom connector).`,
   `Name it "${CONNECTOR_NAME}", paste the URL above, choose OAuth (automatic client registration if asked) and create it. In Muse, the form and Connect do this.`,
   'Start the sign-in. A page opens and shows a code. If the same code appears in this terminal, answer y here.',
@@ -54,15 +55,17 @@ export const hostedPrompt = (requestId, requestPhrase) =>
 export const handoffText = ({ url }) => [`Connector name: ${CONNECTOR_NAME}`, 'Paste this URL into your connector (it is a secret; it stays on this terminal and in the private resource-url file):', url, '', ...STEPS.map((step, i) => `${i + 1}. ${step}`)].map(line => terminalSafe(line)).join('\n');
 // After the demo: the person sends real jobs into this same trial, from the agent that they work in. `worker` is the name of the
 // signed-in app when its address is known, else null. `left` is null for a saved address, which has no time limit.
-export function realJobSteps({ worker, left, connect, claude, question }) {
+export function realJobSteps({ worker, left, connect, claude, question, folder }) {
   const who = worker ?? 'the connected agent';
   return `
 It works: ${who} did a job for you. ${left === null ? 'Until you stop this trial' : `For at most ${left} more`}, you can send it real jobs.
 Whoever provides the address may be able to read what passes through it, so keep private code out of this trial.
-1. Connect the agent that you work in. ${connect}
+1. Open another terminal and go to a small example project, where two of three tests fail:
+${folder}
+2. Connect the agent that you work in. ${connect}
 ${claude ? '   If Claude Code says that "dalan" exists already, run this first, then the line above again:\n  claude mcp remove dalan --scope local\n' : ''}   Other agents: ${docsUrl('docs/clients/README.md')}
-2. Start that agent there and ask it: ${question(worker ?? 'another agent')}
-3. In the chat with ${who}, say: "Take the next Dalan job."
+3. Start that agent there and ask it: ${question(worker ?? 'another agent')}
+4. In the chat with ${who}, say: "Take the next Dalan job."
 ${left === null ? '' : `After that, the address stops working. For every day, you need one that stays the same: ${docsUrl('docs/service-setup.md')}
 It starts fresh, so save the results that you need first.
 `}Leave this terminal open. Ctrl-C stops the trial.`;
@@ -426,8 +429,8 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     const agreed = async candidate => {
       const terms = approvedTerms(asked, candidate);
       if (attempt.approved === terms) { say('Using the route and terms you approved above.'); return true; }
-      say(describeCandidate(candidate).join('\n'));
-      say(describeDisclosure(candidate).join('\n'));
+      say((durable ? [...describeCandidate(candidate), ...describeDisclosure(candidate)]
+        : describeTemporaryAddress(candidate, { ends: `press Ctrl-C here. It also ends by itself after ${timeLeft(asked.usage.lifetimeMs)}.` })).join('\n'));
       const yes = /^y(es)?$/i.test(String(await askRoute('Use this route? [y/N]') ?? '').trim());
       if (yes) attempt.approved = terms;
       return yes;
@@ -679,7 +682,8 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
           const agent = installedAgent(env);
           claudeShown = agent?.program !== 'opencode';
           say(realJobSteps({ worker: displayFor(connection.redirect_uri)?.name ?? null, left: trialEndsAt === null ? null : timeLeft(trialEndsAt - clock.now()),
-            connect: connectAgent({ agent, home, cli, ownCommand }), claude: claudeShown, question: firstQuestion }));
+            connect: connectAgent({ agent, home, cli, ownCommand }), claude: claudeShown, question: firstQuestion,
+            folder: commandLine(`cd ${shellQuote(placeExample(home))}`) }));
           await untilStopRequested();
         }
         break;

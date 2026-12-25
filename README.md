@@ -29,7 +29,10 @@ About 20 seconds, with no account and no install. You need macOS or Linux (on Wi
 npx @tnunamak/dalan try --local
 ```
 
-The first time, npx asks whether it may download Dalan. `✔ Self-check passed` means that a job went out to a small built-in demo agent and its report came back. No AI took part, and nothing left your computer. Press Ctrl-C to stop it, then connect a real agent.
+The first time, npx asks whether it may download Dalan. `✔ Self-check passed` means that a job went out to a small built-in demo agent and its report came back. No AI took part, and nothing left your computer. Now choose who does your first job:
+
+- **You have Muse, or ChatGPT in a Business, Enterprise or Edu workspace:** press Ctrl-C and go to the next section.
+- **You have neither:** leave it running and [start with opencode](#other-agents), another agent on this computer. It needs no account, no sign-in and no public address. On a new Linux computer, it took about 6 minutes to a fix that passes its tests.
 
 <a id="connect-your-own-worker"></a>
 <a id="next-steps"></a>
@@ -40,11 +43,11 @@ The first time, npx asks whether it may download Dalan. `✔ Self-check passed` 
 
 You need:
 
-- Claude Code
+- Claude Code, on your computer. The Muse or ChatGPT app alone is not enough: Dalan starts from an agent or a terminal there.
 - Muse, which Meta doesn't offer everywhere yet, or a ChatGPT workspace where you may add custom MCP servers, which connect it to outside tools. OpenAI [names](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) Business, for owners and admins, and Enterprise and Edu, if your admin allows it.
-- a project without secrets, such as the example in step 3. The trial uses a free temporary web address from an outside service, and in most cases that service could read or change what passes through it. Dalan names the service and says this before you agree.
+- a project without secrets, such as the example that Dalan brings along. The trial uses a free temporary web address from an outside service, and in most cases that service could read or change what passes through it. Dalan names the service and says this before you agree.
 
-**1. Start Dalan.** It explains the temporary address and asks `Use this route?` Type `y`, and within half a minute it prints a private link. An agent gets in only with this link and after you approve its code. Leave this terminal open.
+**1. Start Dalan.** It says who can read the temporary address and how to close it, and asks `Use this route?` Type `y`, and within half a minute it prints a private link. An agent gets in only with this link and after you approve its code. Leave this terminal open.
 
 ```sh
 npx @tnunamak/dalan try --public --home ~/dalan-trial
@@ -52,31 +55,24 @@ npx @tnunamak/dalan try --public --home ~/dalan-trial
 
 **2. Add the link to the other agent.**
 
-- In Muse: **Settings → Connectors → Add custom connector**. If you don't see that button, ask in a chat: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan Trial. Ask me for the URL in a form." Then put the link in the form.
+- In Muse, ask in a chat: "Create a custom connector for a remote MCP server, with OAuth. Name it Dalan Trial. Ask me for the URL in a form." Put the link in the form, not in the chat. Tell Muse that you are done, then press Connect on the card.
 - In ChatGPT, in a browser: open [Plugins](https://chatgpt.com/plugins), then **+ → Add custom MCP server**. Accept the warning and choose **Create as a plugin**.
 
-Name it `Dalan Trial`, paste the link, and choose OAuth if you are asked how to sign in. Your browser opens a page with a code, and your terminal shows one too. If the two are the same, type `y` in the terminal. If they differ, type `n` and start the sign-in again.
+In ChatGPT, name it `Dalan Trial`, paste the link, and choose OAuth if you are asked how to sign in. Your browser opens a page with a code, and your terminal shows one too. If the two are the same, type `y` in the terminal. If they differ, type `n` and start the sign-in again.
 
 The terminal now prints a message with a small test job. Paste it into a new chat with that agent; in ChatGPT, first type `@` and choose Dalan Trial. If the agent asks whether it may use Dalan, allow it. When the agent's report appears in the terminal, the two are connected; type `y` to accept it.
 
-**3. Ask from Claude Code.** Open a second terminal. This gets the small shop from the picture, where two of three tests fail. It needs no `npm install`.
+**3. Ask from Claude Code.** Open a second terminal. The trial has put the small shop from the picture in its folder. Two of its three tests fail. Start Claude Code with Dalan there, and give it the request below. It collects the files itself.
 
 ```sh
-curl -fsSL https://codeload.github.com/tnunamak/dalan/tar.gz/main |
-  tar xz --strip-components=3 dalan-main/.github/readme/example
-cd example
-```
-
-Start Claude Code with Dalan in that folder, and give it the request below. It collects the files itself.
-
-```sh
+cd ~/dalan-trial/example
 claude mcp add dalan --env DALAN_HOME="$HOME/dalan-trial" -- npx -y @tnunamak/dalan mcp
 claude
 ```
 
 > npm test fails. Have Muse fix it with Dalan.
 
-With ChatGPT, say ChatGPT instead of Muse.
+With ChatGPT, say ChatGPT instead of Muse. If Claude Code is set to ask before it uses a tool, it asks about four times for one job (counted with version 2.1.358). The question for "Submit a job" shows the text that goes out.
 
 While Claude Code waits, go back to the chat with Muse or ChatGPT and say:
 
@@ -86,7 +82,67 @@ The fix arrives in Claude Code, which puts it in and runs the tests. To look at 
 
 The same works in a project of your own. Run the `claude mcp add` line in its folder first, and pick a small problem: your request and the files that Claude Code adds must fit in 16 KB. For a second opinion, ask: "Have Muse review my uncommitted change with Dalan. Send the diff as text."
 
-**To stop,** press Ctrl-C in the first terminal, which closes the address. It also closes by itself after three hours. In each folder where you added Dalan, run `claude mcp remove dalan --scope local`. Then delete `example` and `~/dalan-trial`, and remove Dalan Trial from Muse or ChatGPT. To try again later, do all of that first: the link is new each time.
+**To stop,** press Ctrl-C in the first terminal, which closes the address. It also closes by itself after three hours. In each folder where you added Dalan, run `claude mcp remove dalan --scope local`. Then delete `~/dalan-trial`, and remove Dalan Trial from Muse or ChatGPT. To try again later, do all of that first: the link is new each time.
+
+<a id="other-agents"></a>
+
+## Or use another agent on this computer
+
+Dalan can also start an agent that you have installed, such as [opencode](https://opencode.ai). Here nobody has to say "take the next job": Dalan starts the agent for each one.
+
+**1. Let opencode do the jobs.** Keep `npx @tnunamak/dalan try --local` running in one terminal. In a second one:
+
+```sh
+DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --auto
+```
+
+With opencode 2, write `opencode run --standalone --auto`. Both terminals now show a code. If it is the same, answer `y` in the first one. opencode then does a small first job; answer `y` to accept its report. Without an account, opencode uses a free model on the internet, so keep private code out of this trial.
+
+**2. Connect the agent you work in.** In a third terminal, go to the small shop that the trial brings along, where two of three tests fail:
+
+```sh
+cd ~/.local/share/dalan-trial/example
+```
+
+For Claude Code, run this there:
+
+```sh
+claude mcp add dalan --env DALAN_HOME="$HOME/.local/share/dalan-trial" -- npx -y @tnunamak/dalan mcp
+```
+
+If you work in opencode, run this instead. For other agents, see [the list](docs/clients/README.md).
+
+```sh
+DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan setup --client opencode --write
+```
+
+**3. Hand over the fix.** Start `claude` or `opencode` there and say:
+
+> npm test fails. Have another agent fix it with Dalan.
+
+Your agent puts the answer in and runs the tests again. The same works in a small project of your own.
+
+An agent on your own computer is not locked in: it can do what it can do when you start it yourself. So do not send it jobs that hold text from people you do not trust, such as an issue that a stranger wrote. To leave this trial, press Ctrl-C in the first two terminals and delete `~/.local/share/dalan-trial`. If you connected opencode in step 2, also take `dalan` out of `~/.config/opencode/opencode.json`.
+
+<details>
+<summary><b>For a whole repository</b>, and for other agents</summary>
+
+<br>
+
+<picture>
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/demo-phone.gif">
+  <img src="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/demo.gif" width="100%" alt="Two terminals. In the first, a person asks Claude Code to have another agent fix a failing test. In the second, opencode, which Dalan started, takes the job and sends back a patch. Claude Code applies the patch and all three tests pass.">
+</picture>
+
+You need git and Python 3.8 or newer, and the code must be pushed to GitHub. Allow the repository, then ask for the change in your copy of it:
+
+```sh
+DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker allow local OWNER/REPO
+```
+
+[More about `worker run`, and other agents](docs/worker-run.md)
+
+</details>
 
 ## Keep it, for whole repositories
 
@@ -147,50 +203,6 @@ npm uninstall -g @tnunamak/dalan
 </details>
 
 [Getting started](docs/getting-started.md) has the same steps in more detail, and says how Dalan can open a draft pull request from a patch.
-
-<a id="other-agents"></a>
-
-## Or use another agent on this computer
-
-Dalan can also start an agent that you have installed, such as [opencode](https://opencode.ai), and that needs no public address. Here Dalan starts the agent by itself for each job.
-
-<details>
-<summary><b>Steps for opencode</b></summary>
-
-<br>
-
-<picture>
-  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/demo-phone.gif">
-  <img src="https://raw.githubusercontent.com/tnunamak/dalan/main/.github/readme/demo.gif" width="100%" alt="Two terminals. In the first, a person asks Claude Code to have another agent fix a failing test. In the second, opencode, which Dalan started, takes the job and sends back a patch. Claude Code applies the patch and all three tests pass.">
-</picture>
-
-**1. Start opencode as the agent that does the jobs.** Keep `npx @tnunamak/dalan try --local` running in one terminal. In a second one:
-
-```sh
-DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --auto
-```
-
-With opencode 2, write `opencode run --standalone --auto`. Both terminals now show a code. If it is the same, answer `y` in the first one. opencode then does a small first job; answer `y` to accept its report. [More about this command, and other agents](docs/worker-run.md)
-
-**2. Connect the agent you work in.** In a third terminal, in your project:
-
-```sh
-claude mcp add dalan --env DALAN_HOME="$HOME/.local/share/dalan-trial" -- npx -y @tnunamak/dalan mcp
-```
-
-**3. Hand over a job.** Start `claude` there and say:
-
-> Use Dalan to have another agent explain what a database index does, in two sentences. Show me its answer.
-
-**For a change to your own code,** you need git and Python 3.8 or newer, and the code must be pushed to GitHub. Allow the repository, then ask for the change:
-
-```sh
-DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker allow local OWNER/REPO
-```
-
-An agent on your own computer is not locked in: it can do what it can do when you start it yourself. So do not send it jobs that hold text from people you do not trust, such as an issue that a stranger wrote. To leave this trial, stop it and delete `~/.local/share/dalan-trial`.
-
-</details>
 
 <a id="ask-from-somewhere-else"></a>
 

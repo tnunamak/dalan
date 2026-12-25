@@ -25,6 +25,7 @@ import { beginPairing, DEMO_REDIRECT, workJob, workRepositoryJob } from './demo-
 import { writeWorkerInstructions } from './worker-instructions.mjs';
 import { adminSocketPath, adminSocketPathError } from './admin-socket.mjs';
 import { waitForChildExit } from './child-exit.mjs';
+import { placeExample } from './trial-example.mjs';
 import { githubCloneOverrideKey } from './projects.mjs';
 import { clockStopRemedy, W4_CLOCK_REQUALIFY_MS } from './w4-clock.mjs';
 
@@ -444,21 +445,23 @@ export function installedAgent(env) {
 // How the agent that a person works in gets Dalan's tools, with this trial's home.
 export function connectAgent({ agent, home, cli, ownCommand }) {
   if (agent?.program === 'opencode') return commandBlock('For opencode:', ownCommand('setup', '--client', 'opencode', '--write'));
-  return commandBlock('For Claude Code, in your project:', `claude mcp add dalan --env DALAN_HOME=${shellQuote(home)} -- ${cli === NPX_DALAN ? 'npx -y @tnunamak/dalan' : cli} mcp`);
+  return commandBlock('For Claude Code, in that folder:', `claude mcp add dalan --env DALAN_HOME=${shellQuote(home)} -- ${cli === NPX_DALAN ? 'npx -y @tnunamak/dalan' : cli} mcp`);
 }
 // For the end of a trial that printed the Claude Code line. Claude Code keeps that entry for the one project, and there it comes
 // before the entry of an installed Dalan.
 export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. In that project, run:\n  claude mcp remove dalan --scope local';
-// A first real job that needs no repository. `who` does it.
-export const firstQuestion = who => `"Use Dalan to have ${who} explain what a database index does, in two sentences. Show me its answer."`;
+// A first real job: the example project's failing tests. The sender's agent puts the files in the job, so it needs no repository.
+export const firstQuestion = who => `"npm test fails. Have ${who} fix it with Dalan."`;
 
 // After the first job, when the worker is proved: what is left before the agent that a person works in can send it a real job.
-export const nextSteps = ({ agent, home, cli, ownCommand }) => `
-Next, send it real work from the agent that you work in:
-1. Connect that agent. ${connectAgent({ agent, home, cli, ownCommand })}
+export const nextSteps = ({ agent, home, cli, ownCommand, example }) => `
+Next, have it fix something. Open another terminal:
+1. Go to a small example project, where two of three tests fail:
+${commandLine(`cd ${shellQuote(example)}`)}
+2. Connect the agent that you work in. ${connectAgent({ agent, home, cli, ownCommand })}
    Other agents: ${docsUrl('docs/clients/README.md')}
-2. Start that agent there and ask it: ${firstQuestion('another agent')}
-3. For jobs about code, first let jobs use a repository of yours on GitHub:
+3. Start that agent there and ask it: ${firstQuestion('another agent')}
+The same works in a small project of your own. For a whole repository, let jobs read it on GitHub first:
 ${commandLine(ownCommand('worker', 'allow', WORKER, 'OWNER/REPO'))}
    Then tell that agent, in a checkout of the repository: "Use Dalan to make this change: ..."
 Leave this terminal and the worker's terminal open.`;
@@ -767,7 +770,14 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say('\nInput ended, so nobody can approve a worker. Stopping the bridge. To connect your worker, run:');
       say(`  ${cli} try --home ${shellHome}`);
     } else {
-      const jobId = await submit();
+      // The job of an earlier start that no worker took would be done first, and its report would turn up as an unread result.
+      const firstJobFile = path.join(home, '.first-job');
+      let earlier = null;
+      try { earlier = /^req_[0-9a-f-]{36}$/.exec(fs.readFileSync(firstJobFile, 'utf8'))?.[0]; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (earlier) await dalan(['cancel-if-queued', earlier]).catch(error => { if (signal?.aborted) throw error; }); // a worker may have it, or have finished it
+      const jobId = `req_${randomUUID()}`;
+      fs.writeFileSync(firstJobFile, jobId, { mode: 0o600 });
+      await submit(jobId);
       let promptShown = false;
       const sayPrompt = lead => { promptShown = true; say(`${lead}\n  "${workerPrompt(jobId)}"`); };
       say('');
@@ -817,7 +827,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) { claudeShown = agent?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand })}`); await untilStopRequested(); }
+          if (!stopRequested()) { claudeShown = agent?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand, example: placeExample(home) })}`); await untilStopRequested(); }
           break;
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and

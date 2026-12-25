@@ -47,6 +47,7 @@
     "scripts/a2a-live-config-check.mjs",
     "scripts/live-trial/common.mjs",
     "docs/",
+    ".github/readme/example/",
     "CONTRIBUTING.md",
     "systemd/",
     "CHANGELOG.md",

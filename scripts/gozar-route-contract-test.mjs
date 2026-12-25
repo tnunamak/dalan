@@ -8,7 +8,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import {
-  FROZEN_CODES as DALAN_CODES, RouteError, approvalFor, buildQuery, canonicalHost, dalanRequirements, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError,
+  FROZEN_CODES as DALAN_CODES, RouteError, approvalFor, buildQuery, canonicalHost, dalanRequirements, describeCandidate, describeDisclosure, describeTemporaryAddress, ensureDurableRoute, explainRouteError,
   closeExactRoute, monitorRoute, normalizeRequestHost, pickCandidate, resolveGozar, startSessionRoute, targetFor,
 } from '../src/gozar-routes.mjs';
 import { FROZEN_CODES, FakeGozarError, createFakeGozar, requestChecks } from '../src/test-support/gozar-fake.mjs';
@@ -421,6 +421,25 @@ test('a candidate is described from returned data only: reach, readers, stabilit
   const catalog = await gozar.catalogRoutes(buildQuery({ home: HOME, target: targetFor(8799), usage: { kind: 'session', lifetimeMs: 1 } }));
   const text = catalog.candidates.flatMap((c, i) => describeCandidate(c, i)).join('\n');
   for (const word of ['reach:', 'traffic readers:', 'address:', 'cost:', 'account needed:', 'lifetimes:', 'setup:']) assert.match(text, new RegExp(word));
+});
+
+test('the question before a temporary address says who can read it, the cost and the end first, and leaves out no consent fact', async () => {
+  const gozar = createFakeGozar();
+  const { candidates } = await gozar.catalogRoutes(buildQuery({ home: HOME, target: targetFor(8799), usage: { kind: 'session', lifetimeMs: 1 } }));
+  const shown = (candidate, change = {}) => describeTemporaryAddress({ ...candidate, properties: { ...candidate.properties, ...change } }, { ends: 'press Ctrl-C here.' });
+  for (const candidate of candidates) {
+    const lines = shown(candidate), text = lines.join('\n');
+    assert.match(lines[0], /this computer can be reached from the internet/);
+    assert.ok(['- Who can read it: ', '- Cost: ', '- How to end it: press Ctrl-C here.'].every(start => lines.slice(1, 5).some(line => line.startsWith(start))), text);
+    for (const line of describeDisclosure(candidate)) assert.ok(text.includes(line), line);
+    for (const condition of candidate.properties.address.conditions) assert.ok(text.includes(condition), condition);
+    assert.ok(text.includes(`ends TLS at: ${candidate.properties.traffic.tlsTermination}`), 'the release walk looks for these words');
+  }
+  const [candidate] = candidates, traffic = candidate.properties.traffic;
+  const reads = providerCanReadPayload => shown(candidate, { traffic: { ...traffic, providerCanReadPayload } })[1];
+  assert.match(reads(true), /can read and change/);
+  assert.match(reads(undefined), /not known/);
+  assert.match(reads(false), /cannot read/);
 });
 
 test('approval displays typed cost, including paid zero and known free or unknown terms', () => {

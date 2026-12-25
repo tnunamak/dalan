@@ -23,6 +23,8 @@ The check knows the settings of Claude Code, OpenCode, Codex, Gemini and Cursor 
 
 The code of a stranger's pull request can still do harm when your agent runs its tests. For such jobs, use a container or a separate account.
 
+Leave about 1 GB of memory free for each OpenCode that runs at the same time. When the computer runs out of memory, the system kills the command, and the runner says so.
+
 ## First start
 
 The first start for a worker asks you to type six characters, as every sign-in of a worker does. It is not asked again while the sign-in lasts.

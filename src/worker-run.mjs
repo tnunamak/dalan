@@ -125,6 +125,11 @@ function projectPath(home, from) {
   return file => inside(real(file), project) || inside(path.resolve(file), project);
 }
 
+// A command that was killed from outside had no last word, so what it said before is no reason. 137 is how a shell or a wrapper
+// passes the same signal on. A stop by the runner itself (time limit, cancelled job, Ctrl-C) is told before this is asked.
+const KILLED = 'It was killed (SIGKILL) and Dalan did not do that; often it means that memory ran out.';
+const wasKilled = exit => exit.signal === 'SIGKILL' || exit.code === 137;
+
 // Read once: the folder can be deleted while the runner works on, and then nothing can say any more which one it was.
 const STARTED_IN = (() => { try { return process.cwd(); } catch { return null; } })();
 
@@ -622,22 +627,22 @@ export async function runWorker(options, deps = {}) {
         else if ((exit.error || exit.code !== 0 || atLimit) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
-          const said = lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
+          const said = wasKilled(exit) ? KILLED : lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
           const what = atLimit ? COMMAND_AT_LIMIT : 'The command ended at once with an error';
           await tellSender(job, state);
           await handBack(job, `${what}.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
           // With --quiet none of the command's words are shown, and with --show-output they have been shown.
           const repeat = !quiet && !showOutput;
-          report(`${what}. The job is back in the queue, and no job is taken until you start the runner again.${repeat ? ' The command said:' : ''}`);
+          report(`${what}. The job is back in the queue, and no job is taken until you start the runner again.${wasKilled(exit) ? ` ${KILLED}` : repeat ? ' The command said:' : ''}`);
           const last = repeat ? lastLines(output, errors) : [];
-          if (repeat) say(indented(last.length ? last : [said]));
+          if (repeat && !wasKilled(exit)) say(indented(last.length ? last : [said]));
           say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
           halt = true;
           return;
         }
         else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
         else if (atLimit) cause = undone(`printed only a usage-limit message after ${span(elapsed)}`, output, errors);
-        else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
+        else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}${wasKilled(exit) ? `. ${KILLED.slice(0, -1)}` : ''}`, output, errors);
       }
       let files = [], have = null, unsent = false, withheld = false, place = '';
       if (running && input && changesCode(assignment)) {

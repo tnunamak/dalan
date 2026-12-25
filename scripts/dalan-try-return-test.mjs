@@ -116,3 +116,19 @@ test('busy trial names a list only when a claimed job exists or the read is unkn
   assert.doesNotMatch(none.said[0],/jobs --json|To see it/);
   for(const result of [open,none,unknown,malformed]) assert.deepEqual(result.calls,[['cancel','fixture-demo'],['jobs','--json','--status','claimed','--worker','local','--since','all','--limit','1']]);
 });
+
+test('a first job that no worker took is withdrawn at the next start, so a worker gets one job and no old report turns up', { timeout: 120_000 }, async () => {
+  const ids = [];
+  let statuses;
+  for (let round = 0; round < 2; round++) {
+    const run = await liveTry('first-job-left');
+    try {
+      await Promise.race([run.until(/Waiting for your worker/), run.finished.then(({ error }) => { throw error ?? new Error('the trial ended'); })]);
+      ids.push(/Job (req_[-\w]+) is queued for your worker/.exec(run.fullOut.split('Dalan trial. Home:').at(-1))[1]);
+      statuses = ids.map(id => JSON.parse(spawnSync(process.execPath, [dalanBin, 'get', id, '--consumer', 'owner-digest', '--json'],
+        { env: { PATH: process.env.PATH, HOME: run.home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.port) }, cwd: runCwd, encoding: 'utf8' }).stdout).status);
+    } finally { await run.close(); }
+  }
+  assert.notEqual(ids[0], ids[1]);
+  assert.deepEqual(statuses, ['cancelled', 'queued']);
+});

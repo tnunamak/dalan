@@ -182,7 +182,7 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     const handoff = run.out.slice(run.out.indexOf('Connector name:'));
     assert.doesNotMatch(handoff, /<[A-Za-z _-]+>|PATTERN|NAME|PORT|HOME_PATH|YOUR_/, 'the handoff has no placeholder');
     assert.match(handoff, /Connector name: Dalan Trial/);
-    for (const step of ['open Plugins, then +, then Add custom MCP server', 'Muse has no button for this', 'paste the URL above, choose OAuth', 'If the same code appears in this terminal, answer y here']) assert.ok(handoff.includes(step), step);
+    for (const step of ['open Plugins, then +, then Add custom MCP server', 'Muse: ask it in the chat:', 'paste the URL above, choose OAuth', 'If the same code appears in this terminal, answer y here']) assert.ok(handoff.includes(step), step);
     assert.doesNotMatch(handoff, /Paste this into the chat:|claim only req_|bridge first report/);
     const origin = new URL(url).origin;
     assert.notEqual(Number(new URL(origin).port), run.errorContext.bindPort, 'the public origin is not the bridge bind address');
@@ -211,6 +211,8 @@ test('a bare `try --public`: end to end with a stand-in hosted client through a 
     await run.until(/Recorded as accepted\.\n\nIt works: ChatGPT did a job for you\.[\s\S]*Ctrl-C stops the trial\./);
     // A person with npx only: the command they get does not need an installed `dalan`.
     assert.ok(run.out.includes(`\n  claude mcp add dalan --env DALAN_HOME='${run.home}' -- npx -y @tnunamak/dalan mcp\n`), 'the way to send it real jobs');
+    assert.ok(run.out.includes(`\n  cd '${path.join(run.home, 'example')}'\n`) && fs.existsSync(path.join(run.home, 'example/test/cart.test.js')), 'the example project is there');
+    assert.match(run.out, /ask it: "npm test fails\. Have ChatGPT fix it with Dalan\."/);
     assert.match(run.out, /After that, the address stops working\. For every day, you need one that stays the same: https:.*\nIt starts fresh/);
     // The URL is a credential: it is on the terminal handoff once, and in the private file, nowhere else.
     const secret = secretPath = new URL(url).pathname.split('/')[1];

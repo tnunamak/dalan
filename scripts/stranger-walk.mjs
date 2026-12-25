@@ -9,7 +9,7 @@
 // The `service` step installs a real service, which the system's service manager only reads from the account's own home,
 // so it needs --throwaway-account and an account that has no Dalan data.
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -228,6 +228,24 @@ function walker({ spec, home, commands, markdown, account }) {
     return code;
   };
 
+  // The agent that the person works in puts the failing file in a job, another agent answers with the repaired file, and the tests
+  // decide. Both agents are played here: `work` is the other one. Everything between them is Dalan's.
+  const fixShop = async (shop, trial, work) => {
+    const file = path.join(shop, 'src/cart.js'), broken = fs.readFileSync(file, 'utf8');
+    const tests = async () => { const run = shell('npm test', { cwd: shop }); const code = await finish(run, 60_000); return `${code === 0} ${/pass (\d+)/.exec(run.text)?.[1]}`; };
+    expect(await tests() === 'false 1', 'the example project does not start with two failing tests of three');
+    const id = `req_${randomUUID()}`, jobFile = path.join(home, 'walk-shop.json');
+    fs.writeFileSync(jobFile, JSON.stringify({ schema_version: 1, request_id: id, brief: `npm test fails. Send back src/cart.js, repaired.\n\n${broken}`, inputs: [], expected_output: 'The whole file.', execution_scope: 'read-only' }));
+    const inTrial = command => dalan(`env DALAN_HOME='${trial}' dalan ${command}`);
+    expect(await finish(inTrial(`submit --worker local --execution none --consumer owner-digest --file '${jobFile}' --json`), 60_000) === 0, 'the job for the example project was not taken');
+    const repaired = broken.replace('return total - total * coupon.value / 100', 'return Math.round(total - total * coupon.value / 100)').replace('return total - coupon.value', 'return Math.max(0, total - coupon.value)');
+    await work(id, repaired);
+    const got = inTrial(`get ${id} --json`);
+    expect(await finish(got, 60_000) === 0, 'the answer could not be read');
+    fs.writeFileSync(file, JSON.parse(got.text).report.result);
+    expect(await tests() === 'true 3', 'the three tests do not pass with the answer');
+  };
+
   const steps = {
     async install() {
       const line = readmeCommand(commands, `npm install -g --prefix "$HOME/.local" ${PACKAGE}`);
@@ -253,7 +271,7 @@ function walker({ spec, home, commands, markdown, account }) {
       expect(code === 0, `exit status ${code}`);
     },
 
-    // The person at the terminal, and a scripted MCP client where their agent would be.
+    // The person at the terminal, and a scripted MCP client where their agent would be. It ends with a tested change.
     async agent() {
       const run = dalan(readmeCommand(commands, 'dalan try --local'), { terminal: true });
       const [, urlFile] = await run.until(/MCP URL file: (.+)$/m, 120_000);
@@ -268,14 +286,20 @@ function walker({ spec, home, commands, markdown, account }) {
       // The code on the sign-in page must be the code the terminal asks about.
       await run.until(new RegExp(`code\\s+${pairing.code}\\b[\\s\\S]*\\[y/N\\] `), 60_000);
       run.type('y\r');
-      await workJob(url, await pairing.complete(), jobId, { claimant: 'stranger-walk', report: REPORT, signal });
+      const token = await pairing.complete();
+      await workJob(url, token, jobId, { claimant: 'stranger-walk', report: REPORT, signal });
       await run.until(new RegExp(`Your worker finished ${jobId}\\. Report:\\s+\\| ${REPORT}[\\s\\S]*Accept this result\\? \\[y/N\\] `), 60_000);
       run.type('y\r');
-      await run.until(/Recorded as accepted\.[\s\S]*The bridge stays up/, 60_000);
+      await run.until(/Recorded as accepted\.[\s\S]*The bridge stays up[\s\S]*Leave this terminal/, 60_000);
+      // The first real job that the terminal names: the example's failing tests. Dalan before 0.9.125 has no example.
+      const shop = /^ {2}cd '(.+\/example)'$/m.exec(run.text)?.[1];
+      expect(shop || walk.version.localeCompare('0.9.125', 'en', { numeric: true }) < 0, 'the terminal names no example project');
+      if (shop) await fixShop(shop, path.dirname(urlFile.trim()), async (id, report) => workJob(url, token, id, { claimant: 'stranger-walk', report, signal }));
       run.type('\x03');
       const code = await finish(run, 60_000);
       expect(run.text.includes('Stopped.'), 'no "Stopped."');
       expect(code === 0, `exit status ${code}`);
+      return shop ? 'the example project: two failing tests, a job, its answer put in, three passing tests' : undefined;
     },
 
     // The lasting setup: a service, one connected worker, the guide's first job and its result.

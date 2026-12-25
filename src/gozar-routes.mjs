@@ -139,6 +139,23 @@ export function describeDisclosure(candidate) {
   return [...(costLine ? [costLine] : []), ...describeFacts(candidate.consent?.facts ?? []), d.text, ...d.links.map(l => `${l.label}: ${l.href}`)];
 }
 
+// The question before a trial's temporary address. First what a person has to know to say yes or no, in plain words, then the
+// provider's own terms. Every consent fact and disclosure of Gozar is shown, and what only repeats one of them is left out.
+export function describeTemporaryAddress(candidate, { ends }) {
+  const p = candidate.properties, cost = candidate.consent?.disclosures?.cost;
+  const readers = p.traffic.readers.length ? p.traffic.readers.join(', ') : 'the provider';
+  const reads = p.traffic.providerCanReadPayload === false ? 'The provider cannot read what passes through it.'
+    : `${p.traffic.providerCanReadPayload === true ? 'This service can read and change what passes through it' : 'It is not known whether this service can read what passes through it'}: ${readers}. Keep private code out of this trial.`;
+  const price = cost?.kind === 'free' ? 'Free' : cost?.kind === 'paid' ? `${cost.amount} ${cost.currency} per ${cost.period}` : 'See the terms below';
+  const account = p.needsAccount === false ? 'no account needed' : p.needsAccount === true ? 'an account is needed' : 'an account may be needed';
+  return ['If you say yes, this computer can be reached from the internet at one address, so that an agent in the cloud can get its jobs from Dalan.',
+    `- Who can read it: ${reads}`, '  An agent gets in only with the private link and after you approve its code here.',
+    `- Cost: ${price}; ${account}.`, `- How to end it: ${ends}`,
+    '', `The terms of ${candidate.display.label}:`,
+    `Address: ${p.address.stability} (${p.address.scope}${p.address.conditions.length ? `; ${p.address.conditions.join('; ')}` : ''}); ends TLS at: ${p.traffic.tlsTermination}`,
+    ...describeDisclosure(candidate), ''];
+}
+
 export const describeFacts = facts => facts.map(fact => `${fact.label}: ${fact.known ? String(fact.value) : `unknown (${fact.reason})`}`);
 
 // Translate common route errors and display safe guidance returned by Gozar.
