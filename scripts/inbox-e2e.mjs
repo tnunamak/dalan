@@ -77,7 +77,8 @@ import { startAdapter } from './acp-client.mjs';
   const parked={...lost,unknown:[],inbox_gaps:[{requestId:'gap-fixture',reason:'unavailable'}],
     inbox_parked_effects:[{requestId:'parked-fixture',state:'parked',kind:'notice',reason:'unknown'}],inbox_parked_more:3};
   assert.match(formatInbox(parked),/parked-fixture[^\n]*\nand 3 more parked$/);
-  for(const summary of ['Partially addressed','Partially resolved','Partially working','Partial results','Partial fixes','Partial/incomplete','Partial [2/3]','Partial implementation of the parser','PARTIAL done, tests are now green'])
+  for(const summary of ['Partially addressed','Partially resolved','Partially working','Partial results','Partial fixes','Partial/incomplete','Partial [2/3]','Partial implementation of the parser','PARTIAL done, tests are now green',
+    'Partial implementation is now blocked on the remaining work','PARTIAL work was already incomplete'])
     assert.ok(completionFacts({report:{outcome:'completed',summary}}).partial,summary);
   for(const summary of ['Partial fix for refunds was already there','Partially completed orders can now be cancelled','Partial progress is now shown'])
     assert.equal(completionFacts({report:{outcome:'completed',summary}}).partial,null,summary);

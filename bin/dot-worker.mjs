@@ -692,6 +692,8 @@ const inboxStreamRoute=path=>parsedArgs?.has('--installation')?`${path}?installa
 // stream, or a missing operator key, leaves the receipt-based inbox as the only source and says so.
 async function readOwnerInboxStream() {
   const out={pages:[],states:[],gaps:[],held:[],parked:[]};
+  // The newest page read counts, also when the walk ends before one is shown. `gaps`: those of the page that are listed.
+  const showParked=(page,gaps=[])=>{ out.parked=page.parked_effects??[]; out.parkedMore=Math.max(0,(page.parked_total??0)-gaps.length-out.parked.length); };
   try {
     const headers={'x-operator-key':operator()};
     for(let i=0;i<inboxStreamPageCap;i++) {
@@ -701,13 +703,12 @@ async function readOwnerInboxStream() {
       const seen=new Set(out.held.map(h=>h.request_id));
       if(page.events.length||page.gaps?.some(g=>!g.standing)||!page.hasMore) {
         // Shown page: acknowledged only after the listing is built, so a crash before display loses nothing.
-        out.parked=page.parked_effects??[];
-        out.parkedMore=Number.isSafeInteger(page.parked_total)?Math.max(0,page.parked_total-(page.gaps??[]).length-out.parked.length):0;
+        showParked(page,page.gaps);
         out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id))); out.more=page.hasMore;
         break;
       }
       out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id)));
-      if(!out.parked.length) out.parked=page.parked_effects??[];
+      showParked(page);
       // Rows the audience filter hides: advance the stored position over them, nobody has anything to read there.
       if(!await acknowledgeOwnerInboxPage(page,headers)) break;
     }

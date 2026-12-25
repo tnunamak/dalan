@@ -23,7 +23,7 @@ function checkText(label,exit,count) {
 // refunds are now supported" is a finished change.
 const PARTIAL_WORK=/^partial(?:ly)?\**(?:\s*(?:$|[:;,.(–—/[]|-\s)|\s+(?:slice|patch|results?|work|change|implementation|delivery|review|report|answer|solution|fix(?:es)?|progress|completion|success|coverage|only|done|complete|completed|implemented|finished|reviewed|tested|verified|fixed|addressed|resolved|working|still)\b)/i;
 // "Partial progress is now shown": what follows says that something partial is there now, so the change itself is finished.
-const NOW_THERE=/^[^:;,.(–—/[]*\b(?:(?:is|are|can) now|(?:was|were) already)\b/i;
+const NOW_THERE=/^[^:;,.(–—/[]*\b(?:(?:is|are|can) now|(?:was|were) already)\b(?!\s+(?:not|blocked|broken|failing|incomplete|missing|pending|stuck|waiting|behind)\b)/i;
 const saysPartial=line=>{ const text=line.replace(/^[-+*# \t]+/,''); return !NOW_THERE.test(text)&&(/^PARTIAL(?:LY)?\b/.test(text)||PARTIAL_WORK.test(text)); };
 
 // A worker may summarize completed parts before naming the part still missing.
