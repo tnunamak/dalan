@@ -10255,12 +10255,25 @@ export class Store {
     // on this read and keep scanning, even for a reader with an old cursor.
     const current=()=>this.db.prepare(`SELECT a.status,c.epoch,c.claimed_at,c.last_successful_work_at
       FROM assignments a LEFT JOIN claims c ON c.request_id=a.request_id WHERE a.request_id=?`).get(requestId);
-    let row;
-    for(const candidate of this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid`).iterate(requestId,cursor)) {
-      if(!currentWaitNotice(candidate,current))continue;
-      row=candidate;break;
+    // Read a page completely before suppression can update notifications.
+    // A private scan position advances over every skipped row without changing
+    // the caller's delivery cursor (including old pending wait-only notices).
+    const pageSize=64;
+    const nextPage=this.db.prepare(`SELECT rowid AS scan_rowid,* FROM notifications
+      WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending'
+        AND (rowid>? OR kind='wait') AND rowid>? AND ${RESULT_SETTLED}
+      ORDER BY rowid LIMIT ?`);
+    let row,after=0;
+    while(!row) {
+      const page=nextPage.all(requestId,cursor,after,pageSize);
+      for(const {scan_rowid,...candidate} of page) {
+        after=scan_rowid;
+        if(!currentWaitNotice(candidate,current)||this.suppressStaleQuestion(candidate))continue;
+        row=candidate;break;
+      }
+      if(page.length<pageSize)break;
     }
-    if(!row||this.suppressStaleQuestion(row)) return null;
+    if(!row) return null;
     const attemptId='wait:'+JSON.stringify({...waiterProcessIdentity(),nonce:randomUUID()});
     const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,row.id);
     return changed.changes===1?{...row,state:'waiting',attempt_id:attemptId}:null;
