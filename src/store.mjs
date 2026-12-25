@@ -465,8 +465,9 @@ const leaseExpiry=({claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadlin
   ({actor:'system',reason:'lease_expired',fence:{claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms}});
 // One shared rule for list, claim and sweep: an accepted answer ends the old deadline's effect (the job was started
 // in time and the answerer wants the work), so a job whose questions are all answered does not expire on valid_until.
-const expired=nowMs=>`(valid_until IS NOT NULL AND valid_until<='${iso(nowMs)}' AND NOT (COALESCE(valid_until_source,'')='queue_p90' AND request_id IN (SELECT request_id FROM claims)) AND NOT (request_id IN (SELECT request_id FROM job_questions WHERE answered_at IS NOT NULL) AND request_id NOT IN (SELECT request_id FROM job_questions WHERE answered_at IS NULL)))`;
-const live=nowMs=>`NOT ${expired(nowMs)} AND (request_id NOT IN (SELECT request_id FROM protocol_jobs) OR request_id IN (
+// `table` is the name that the query gives to assignments: each question is then looked up by its one job.
+const expired=(nowMs,table='assignments')=>`(valid_until IS NOT NULL AND valid_until<='${iso(nowMs)}' AND NOT (COALESCE(valid_until_source,'')='queue_p90' AND request_id IN (SELECT request_id FROM claims)) AND NOT (EXISTS (SELECT 1 FROM job_questions q WHERE q.request_id=${table}.request_id AND q.answered_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM job_questions q WHERE q.request_id=${table}.request_id AND q.answered_at IS NULL)))`;
+const live=(nowMs,table)=>`NOT ${expired(nowMs,table)} AND (request_id NOT IN (SELECT request_id FROM protocol_jobs) OR request_id IN (
   SELECT p.request_id FROM protocol_jobs p JOIN job_retention_policy r ON r.job=p.request_id
   WHERE CAST(json_extract(p.settings,'$.retain_until_ms') AS INTEGER)>'${nowMs}'
     AND NOT EXISTS (SELECT 1 FROM job_retention_tombstones t WHERE t.job=p.request_id)
@@ -2427,7 +2428,7 @@ export class Store {
     const now=this.stamp();
     const row=this.db.prepare(`SELECT r.*,a.payload FROM admission_reservations r JOIN assignments a USING(request_id)
       WHERE r.worker=? AND a.target_worker=r.worker AND a.status='queued'
-        AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}
+        AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs(),'a')}
         AND ${claimable('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
         AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).get(worker,now,now);
@@ -3889,7 +3890,7 @@ export class Store {
   }
   admissionQueueCounts(worker,priority,callerWaiting,excludeId=null) {
     const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.execution,a.target_worker,a.delivery
-      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs())}
+      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs(),'a')}
       AND ${claimable('a')}${this.legacyClosedSql('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker,excludeId);
@@ -3905,7 +3906,7 @@ export class Store {
   // Queued assignments in list_pending order (normal before background, oldest first within each priority) with queued_at (see queuedAt).
   queuedRows(blocked=this.destinationBlockRecheck()) {
     // W1.1: re-wakes name work in the chooser's service order, the order claim() grants.
-    return this.w1Arrange(this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.required_capabilities,a.service_sequence,a.reserve_hold,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('a')}${this.legacyClosedSql('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
+    return this.w1Arrange(this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.required_capabilities,a.service_sequence,a.reserve_hold,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs(),'a')} AND ${claimable('a')}${this.legacyClosedSql('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
       .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker)),{fillerOpen:true});
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
@@ -3923,7 +3924,7 @@ export class Store {
   // sending owner delivery are left out: they wait for reconcile, not for the worker. Derived only: a requeue restarts the clock.
   unclaimedAfterReannounce(limits=this.limits,worker='dot') {
     const now=this.nowMs(), windowMs=limits.rewakeWindowMs??defaultRedeliveryLimits.rewakeWindowMs, breaks=this.breakIntervals(worker);
-    const rows=this.db.prepare(`SELECT a.request_id,${queuedAt} queued_at FROM assignments a WHERE a.target_worker=? AND a.status='queued' AND ${live(now)} AND ${claimable('a')}${this.legacyClosedSql('a')} ORDER BY queued_at`).all(worker).filter(r=>this.queuedAgeMs(r.queued_at,now,breaks)>=windowMs&&!this.uncertainDeliveries(r.request_id));
+    const rows=this.db.prepare(`SELECT a.request_id,${queuedAt} queued_at FROM assignments a WHERE a.target_worker=? AND a.status='queued' AND ${live(now,'a')} AND ${claimable('a')}${this.legacyClosedSql('a')} ORDER BY queued_at`).all(worker).filter(r=>this.queuedAgeMs(r.queued_at,now,breaks)>=windowMs&&!this.uncertainDeliveries(r.request_id));
     return {count:rows.length,oldest_age_ms:rows.length?now-Date.parse(rows[0].queued_at):null,request_ids:rows.slice(0,10).map(r=>r.request_id)};
   }
   // Honest classification of queued work after its first event 2xx. Observations only: nothing here reclaims or cancels a claim.
@@ -5934,7 +5935,7 @@ export class Store {
   }
   sweepPrClaimMismatches(limit=100) { return this.transaction(()=>{
     const rows=this.db.prepare(`SELECT a.request_id FROM pr_claim_blocks b JOIN assignments a USING(request_id)
-      WHERE a.status='queued' AND ${live(this.nowMs())} ORDER BY b.checked_at LIMIT ?`).all(limit);
+      WHERE a.status='queued' AND ${live(this.nowMs(),'a')} ORDER BY b.checked_at LIMIT ?`).all(limit);
     return rows.map(row=>row.request_id).filter(id=>this.cancelQueuedPrClaimMismatch(id));
   }); }
   clearPrClaimMismatch(id,{head_sha,checked_at}) {
@@ -6496,7 +6497,7 @@ export class Store {
   // This worker's expired claims, eligible only after verified host cessation.
   idleClaims(worker) {
     if(this.resumeIdleMs()<=0) return [];
-    return this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())}
+    return this.db.prepare(`SELECT c.* FROM assignments a CROSS JOIN claims c USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs(),'a')}
       AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.claim_id=c.claim_id) ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c)&&this.fenceReleases(c));
   }
   workerClaimGapMs(worker) {
@@ -8531,7 +8532,7 @@ export class Store {
     const reserve=this.callerReserve(worker);
     if(!(reserve>0)) return 0;
     const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.execution,a.target_worker
-      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.reserve_hold=1 AND ${live(this.nowMs())}
+      FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.reserve_hold=1 AND ${live(this.nowMs(),'a')}
         AND ${claimable('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
         AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker);
@@ -9814,7 +9815,7 @@ export class Store {
   // paused. Returns the cancelled request ids, with the requeued ids on the returned array's `requeued` property for the
   // request log.
   sweepExpired(limit=100) { return this.transaction(() => {
-    const at=this.stamp(), nowMs=this.nowMs(), rows=this.db.prepare(`SELECT a.request_id,a.valid_until_source,a.expiry_requeues,a.created_at,a.target_worker,${queueKindSql} kind FROM assignments a WHERE status='queued' AND NOT ${OPEN_PARK_SQL('a')} AND ${expired(nowMs)} ORDER BY valid_until LIMIT ?`).all(limit);
+    const at=this.stamp(), nowMs=this.nowMs(), rows=this.db.prepare(`SELECT a.request_id,a.valid_until_source,a.expiry_requeues,a.created_at,a.target_worker,${queueKindSql} kind FROM assignments a WHERE status='queued' AND NOT ${OPEN_PARK_SQL('a')} AND ${expired(nowMs,'a')} ORDER BY valid_until LIMIT ?`).all(limit);
     const cancelled=[], requeued=[];
     for(const row of rows) {
       this.deadlines.closePickup(row.request_id,'expired',at);
@@ -10771,7 +10772,7 @@ export class Store {
   // Use the live queue and delivery eligibility, not the IDs mentioned in a grouped wake.
   deadlineEligibleJobs(worker,blocked=this.destinationBlockRecheck()) {
     const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery,a.created_at FROM assignments a
-      WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('a')}${this.legacyClosedSql('a')}
+      WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs(),'a')} AND ${claimable('a')}${this.legacyClosedSql('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
       .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
@@ -10828,7 +10829,7 @@ export class Store {
   pickupDeadlineClosure(row,eligible=null) {
     const a=this.db.prepare(`SELECT target_worker,status,cancelled_at,cancelled_reason,
       EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id) withdrawn,
-      ${expired(this.nowMs())} expired FROM assignments a WHERE request_id=?`).get(row.request_id);
+      ${expired(this.nowMs(),'a')} expired FROM assignments a WHERE request_id=?`).get(row.request_id);
     if(!a||a.withdrawn)return 'withdrawn';
     if(a.target_worker!==row.worker)return 'rerouted';
     if(a.expired||a.cancelled_reason==='expired')return 'expired';
@@ -11106,7 +11107,7 @@ export class Store {
     const liveQueuedRows=this.queuedRows(blocked);
     for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,a.execution,a.payload,a.created_at
         FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
-          AND ${live(statusNow)} AND ${claimable('a')}${this.legacyClosedSql('a')}
+          AND ${live(statusNow,'a')} AND ${claimable('a')}${this.legacyClosedSql('a')}
           AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
           AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
       if(blocked(row.request_id,row)||!this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker))continue;

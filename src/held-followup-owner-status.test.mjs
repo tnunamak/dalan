@@ -5,11 +5,11 @@ import { assertHeldNotCancelled, cancelHeld, heldOwnerState, heldOwnerView, migr
 
 function fixture(status, heldState = 'held') {
   const db = new DatabaseSync(':memory:');
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT, target_worker TEXT)');
   migrateHeldFollowups(db);
   db.prepare('INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at) VALUES(?,?,?,?,?,?,?,?)')
     .run('fixture-job','fixture-prior','fixture-owner','{}',0,'cancel',heldState,'2026-12-01T00:00:00.000Z');
-  if (status) db.prepare('INSERT INTO assignments VALUES(?,?)').run('fixture-job',status);
+  if (status) db.prepare('INSERT INTO assignments(request_id,status,target_worker) VALUES(?,?,?)').run('fixture-job',status,'fixture-worker');
   const store = {db, transaction(fn) {
     db.exec('BEGIN');
     try { const result = fn(); db.exec('COMMIT'); return result; }

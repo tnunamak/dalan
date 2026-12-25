@@ -42,7 +42,7 @@ const flat = sql => sql.replace(/\s+/g, ' ').trim();
 // The expiry predicate and the protocol-retention predicate (src/store.mjs expired() and live()) sit inside most queue
 // statements; each is replaced by a marker so an entry names the statement around them. A statement that changes either
 // predicate no longer matches.
-const EXPIRED = /\(valid_until IS NOT NULL AND valid_until<='\?' AND NOT \(COALESCE\(valid_until_source,''\)='queue_p90' AND request_id IN \(SELECT request_id FROM claims\)\)\)/g;
+const EXPIRED = /\(valid_until IS NOT NULL AND valid_until<='\?' AND NOT \(COALESCE\(valid_until_source,''\)='queue_p90' AND request_id IN \(SELECT request_id FROM claims\)\) AND NOT \(EXISTS \(SELECT 1 FROM job_questions q WHERE q\.request_id=(?:assignments|a)\.request_id AND q\.answered_at IS NOT NULL\) AND NOT EXISTS \(SELECT 1 FROM job_questions q WHERE q\.request_id=(?:assignments|a)\.request_id AND q\.answered_at IS NULL\)\)\)/g;
 const PROTOCOL_LIVE = /\(request_id NOT IN \(SELECT request_id FROM protocol_jobs\) OR request_id IN \( SELECT p\.request_id FROM protocol_jobs p JOIN job_retention_policy r ON r\.job=p\.request_id WHERE CAST\(json_extract\(p\.settings,'\$\.retain_until_ms'\) AS INTEGER\)>'\?' AND NOT EXISTS \(SELECT 1 FROM job_retention_tombstones t WHERE t\.job=p\.request_id\) \)\)/g;
 export const normalize = sql => flat(sql).replace(/'\d{4}-\d\d-\d\dT[\d:.]+Z'/g, "'?'").replace(/'\d{9,}'/g, "'?'")
   .replace(EXPIRED, '<EXPIRED>').replace(PROTOCOL_LIVE, '<PROTOCOL_LIVE>');

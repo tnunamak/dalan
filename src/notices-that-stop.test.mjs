@@ -6,14 +6,14 @@ import {checkAlerts} from './alerts.mjs';
 test('a deleted finished job waiting notices do not block a newer notice',()=>{
   const db=new Store(':memory:');
   try{
-    const job=db.db.prepare("INSERT INTO assignments(request_id,status,payload,payload_hash,thread_id,environment_id,created_at) VALUES(?,?,'{}','fixture','','','2026-01-01')");
+    const job=db.db.prepare("INSERT INTO assignments(request_id,status,payload,payload_hash,thread_id,environment_id,created_at,target_worker) VALUES(?,?,'{}','fixture','','','2026-01-01','fixture-worker')");
     job.run('deleted-job','finished');job.run('newer-job','finished');
     const insert=db.db.prepare("INSERT INTO notifications(id,kind,request_id,created_at,state,body) VALUES(?,?,?,'2026-01-01',?,?)");
     // Enough waiting notices to fill both caps (due: 10, uncertainBatch: 25).
-    for(let i=0;i<12;i++)insert.run('old-pending-'+i,'t3','deleted-job','pending','resume: fixture');
-    for(let i=0;i<30;i++)insert.run('old-uncertain-'+i,'t3','deleted-job','uncertain','resume: fixture');
-    insert.run('newer-pending','t3','newer-job','pending','newer notice');
-    insert.run('newer-uncertain','t3','newer-job','uncertain','newer notice');
+    for(let i=0;i<12;i++)insert.run('old-pending-'+i,'blocker','deleted-job','pending','resume: fixture');
+    for(let i=0;i<30;i++)insert.run('old-uncertain-'+i,'blocker','deleted-job','uncertain','resume: fixture');
+    insert.run('newer-pending','blocker','newer-job','pending','newer notice');
+    insert.run('newer-uncertain','blocker','newer-job','uncertain','newer notice');
     db.db.prepare("INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES('deleted-job','2026-01-02','finished')").run();
     assert.deepEqual(db.due().map(n=>n.id),['newer-pending']);
     assert.deepEqual(db.uncertainBatch().map(n=>n.id),['newer-uncertain']);
