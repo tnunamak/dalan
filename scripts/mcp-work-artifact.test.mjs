@@ -55,7 +55,10 @@ test('a file that Dalan holds back: the answer names file, line, reason and what
   assert.equal(added.isError,true);assert.equal(added.structuredContent.code,'artifact_held');assert.match(added.structuredContent.error,/Line 4 of src\/a\.mjs \(a line that the change adds\) holds what looks like a login token\./);
   assert.match(added.structuredContent.next_step,/correction with dalan_correct: put a made-up value/);
   const removed=await ask({file:'src/a.mjs',line:4,change:'removed',rule:'private_key_armor'});assert.match(removed.structuredContent.next_step,/in the repository already.*by hand/);
-  for(const r of [added,removed]) {assert.ok(!r.content.some(x=>x.type==='resource'));assert.ok(!JSON.stringify(r).includes('not repeated'));}
+  for(const file of ['app/[id]/my page.tsx','docs/übersicht.md']) assert.ok((await ask({file,line:2,change:'added',rule:'token_format'})).structuredContent.error.includes(`Line 2 of ${file} (`));
+  for(const file of ['a\nb','ghp_'+'a1B2'.repeat(9)+'.txt','x'.repeat(301)]) assert.match((await ask({file,line:2,change:'added',rule:'token_format'})).structuredContent.error,/gives no part of it\. It holds what looks like a token/);
+  const packed=await ask({rule:'unscannable'});assert.match(packed.structuredContent.error,/packed data that Dalan cannot look into/);assert.match(packed.structuredContent.next_step,/leave that file out/);
+  for(const r of [added,removed,packed]) {assert.ok(!r.content.some(x=>x.type==='resource'));assert.ok(!JSON.stringify(r).includes('not repeated'));}
 });
 test('foreign, wrong work or handle, unlisted and invalid metadata have one opaque error',async()=>{
   let opaque;
