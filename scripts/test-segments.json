@@ -1,4 +1,5 @@
 [
+  "node --test src/worker-results.test.mjs",
   "node --test scripts/release-keeps-main-test.mjs",
   "node --test scripts/test-shard-plan-test.mjs",
   "node --test scripts/release-end-context-test.mjs",
