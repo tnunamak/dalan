@@ -113,7 +113,7 @@ Every refusal before a write has the same three facts, also in `--json`: `outcom
 
 | Code | What to do |
 |---|---|
-| `gh_missing` | Install the GitHub CLI (https://cli.github.com) and run `gh auth login`. |
+| `gh_missing` | Install the GitHub CLI (https://cli.github.com), then sign the publisher login in: `GH_CONFIG_DIR=<publisher-gh folder> gh auth login --insecure-storage --with-token < TOKEN_FILE`. |
 | `gh_not_signed_in` | Sign the publisher login in again: `GH_CONFIG_DIR=<publisher-gh folder> gh auth login --insecure-storage --with-token < TOKEN_FILE`. |
 | `no_push_remote` | The clone has no single GitHub push URL for the job's repository. The message lists the remotes found. Run `git -C DIR remote set-url --push origin git@github.com:OWNER/REPO.git`, or `git -C DIR remote add origin ...` when there is no remote. An ssh alias such as `git@ALIAS:OWNER/REPO.git` is accepted when `ssh -G ALIAS` resolves to github.com. |
 | `push_remote_ambiguous` | More than one remote matches. Remove all but one. |

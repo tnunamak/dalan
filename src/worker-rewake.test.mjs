@@ -333,6 +333,60 @@ test('a never-sent wake for a job that left the queue does not hold re-wakes shu
   assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(kept.id).state,'pending');
 });
 
+test('a job put back in the queue after its unsent wake was retired can be woken again',t=>{
+  const f=fixture(t),gone='fixture_released_job';
+  const initial=f.list()[0], sent=f.store.startAttempt(initial.id,null);
+  f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
+  assert(f.store.claim(request,'fixture-claimant',subject,6,null,'dot','fixture-acq-head',60000,null,connection).claim_id);
+  f.advance(1);f.submit(gone);
+  const grant=f.store.claim(gone,'fixture-claimant',subject,6,null,'dot','fixture-acq-gone',3_600_000,null,connection);
+  assert(grant.claim_id);
+  // Retirement runs only while some job is queued.
+  f.advance(1);f.submit('fixture_other_queued_job');
+  f.advance(100_000);f.observe(2);f.tick();
+  assert.equal(f.list(gone)[0].state,'suppressed');
+  f.store.releaseWorkerClaim(gone,grant.claim_id,grant.epoch??1,'fixture release',{subject,worker:'dot',connectionId:connection});
+  // The fresh wake on release is skipped when the subscription cannot take it
+  // then (inactive, repository pin not ready); model that by removing it.
+  f.store.db.prepare("DELETE FROM notifications WHERE request_id=? AND state='pending'").run(gone);
+  assert.equal(f.store.ordinaryRewakeGate(f.store.activeSubscriptions()[0],gone,{...f.store.limits,rewakeMs:0}),null);
+  f.advance(100_000);f.observe(2);
+  assert.equal(f.tick(),1);
+  assert.equal(f.list(gone).at(-1).wake_kind,'rewake');
+});
+
+test('an unsent wake that names a queue head which left the queue does not hold re-wakes shut',t=>{
+  const f=fixture(t),next='fixture_next_job';
+  f.advance(1);f.submit(next);
+  const row=f.list(next)[0];
+  assert.equal(row.state,'pending');
+  // A bridge before this one could write the queue head's ID into another job's wake.
+  f.store.db.prepare("UPDATE notifications SET body=json_set(body,'$.data.request_id',?) WHERE id=?").run(request,row.id);
+  assert(f.store.claim(request,'fixture-claimant',subject,6,null,'dot','fixture-acq-head',60000,null,connection).claim_id);
+  f.advance(100_000);f.observe(1);
+  assert.equal(f.tick(),1,'the retired row no longer fills the wave');
+  assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(row.id).state,'suppressed');
+  assert.equal(f.list(next).at(-1).wake_kind,'rewake');
+});
+
+test('a re-wake dropped as stale before it was sent does not fence the job forever',t=>{
+  const f=fixture(t), initial=f.list()[0], sent=f.store.startAttempt(initial.id,null);
+  f.store.finishAttempt(initial.id,sent.attempt_id,'delivered');
+  f.advance(100_000);f.observe(1);
+  assert.equal(f.tick(),1);
+  const rewake=f.list().at(-1);
+  assert.equal(rewake.wake_kind,'rewake');
+  // The worker reports no free lane before the re-wake is sent.
+  f.observe(0);
+  assert.equal(f.store.startAttempt(rewake.id,null),null);
+  const dropped=f.store.db.prepare('SELECT state,attempt_id,last_error FROM notifications WHERE id=?').get(rewake.id);
+  assert.equal(dropped.state,'suppressed');assert.equal(dropped.attempt_id,null);
+  assert.match(dropped.last_error,/^re-wake not sent: /);
+  f.advance(100_000);f.observe(1);
+  assert.equal(f.tick(),1,'the job is woken again once a lane is free');
+  assert.equal(f.list().at(-1).wake_kind,'rewake');
+});
+
 // A worker that keeps its own list of running jobs must be able to tell, from get and from a wake, which jobs use its
 // slots. Otherwise it counts finished or lapsed jobs as full slots and stops claiming while work waits.
 function slotFixture(t){

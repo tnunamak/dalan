@@ -803,7 +803,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   const readLoginCount=()=>{
     const gh = spawnSync(ghBinary,['auth','status','--hostname','github.com'],{cwd:temp,env:publisherGhEnv(publisher),encoding:'utf8',
       timeout:Math.min(10000,budget.remaining()),killSignal:'SIGKILL'});
-    if(gh.error?.code==='ENOENT') throw prerequisiteError('gh_missing','the GitHub CLI (gh) was not found','install the GitHub CLI (https://cli.github.com) and run gh auth login');
+    if(gh.error?.code==='ENOENT') throw prerequisiteError('gh_missing','the GitHub CLI (gh) was not found','install the GitHub CLI (https://cli.github.com), then sign the publisher login in: GH_CONFIG_DIR='+shellWord(publisher.dir)+' gh auth login --insecure-storage --with-token < TOKEN_FILE');
     if(gh.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: gh auth status could not run (timed out)',gh.error);
     if(gh.error || gh.status!==0) {
       const said=redactSinkText(String(gh.stderr??'').trim()).replace(/\s+/g,' ').slice(-600);
