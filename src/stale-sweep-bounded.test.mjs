@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {test} from 'node:test';
+import {noticeUnclaimed} from './same-job-attempts.mjs';
 import {Store} from './store.mjs';
 
 test('ordinary stale sweep bounds examined active rows and reaches an eligible tail',t=>{
@@ -74,5 +75,39 @@ test('every question about the jobs held now starts from the open jobs, not from
     }
   // Exact, so that a statement this search no longer sees fails here. Added or removed one on purpose: change the number.
   assert.equal(seen,28,'statements about the jobs held now');
+  assert.deepEqual(bad,[]);
+});
+
+// Seen live: 94 waiting jobs and 101,000 past "queued" events. Each look at the waiting jobs took 8 seconds and nothing else got an answer.
+test('the look at the jobs that nobody took stays quick with many of them and a long history',t=>{
+  const s=new Store(':memory:'); t.after(()=>s.db.close());
+  Object.assign(s.limits,{carryJobs:true,claimSilenceMs:60_000}); s.startedMs=0;
+  const old='2020-01-01T00:00:00.000Z';
+  const job=s.db.prepare("INSERT INTO assignments(request_id,payload_hash,payload,created_at,status,thread_id,environment_id,target_worker) VALUES(?,?,'{}',?,?,'','','dot')");
+  const claim=s.db.prepare("INSERT INTO claims(request_id,claimant,claim_id,claimed_at,abandoned_at,state,worker) VALUES(?,'fixture',?,?,?,'abandoned','dot')");
+  s.transaction(()=>{
+    for(let i=0;i<120;i++){ const id='waiting-'+i; job.run(id,id,old,'queued'); claim.run(id,id,old,old); }
+    for(let i=0;i<1000;i++) job.run('finished-'+i,'finished-'+i,old,'finished');
+    s.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<99999)
+      INSERT INTO lifecycle_events(request_id,type,at,actor,source) SELECT 'finished-'||(i%1000),'queued',?,'owner','live' FROM n`).run(old);
+  });
+  const began=performance.now();
+  noticeUnclaimed(s);
+  assert.ok(s.unclaimedPassAt>0,'the look took place');
+  const took=performance.now()-began;
+  assert.ok(took<2000,`one look took ${Math.round(took)} ms`);
+});
+
+// Without a hint SQLite answers "the first or last time of this job's event" from the index of all events of that type, and walks
+// them until it meets one of this job: for a job without such an event, that is all of them.
+test('a question for the first or last time of one job\'s event names the index of the job',()=>{
+  const src=new URL('./',import.meta.url), bad=[]; let seen=0;
+  for(const file of fs.readdirSync(src).filter(name=>name.endsWith('.mjs')&&!name.endsWith('.test.mjs')))
+    for(const [text] of fs.readFileSync(new URL(file,src),'utf8').matchAll(/SELECT [^`;]{0,120}?FROM lifecycle_events\b[^`;]*?(?=\)|["`;]|\.get\()/g)) {
+      if(!/\brequest_id=/.test(text)||!/^SELECT (?:max|min)\((?:\w+\.)?at\)|ORDER BY (?:\w+\.)?at\b/.test(text)) continue;
+      seen++;
+      if(!text.includes('INDEXED BY lifecycle_events_request')&&!/\+\w+\.type=/.test(text)) bad.push(`${file}: ${text.replace(/\s+/g,' ')}`);
+    }
+  assert.ok(seen>=6,`${seen} seen`);
   assert.deepEqual(bad,[]);
 });

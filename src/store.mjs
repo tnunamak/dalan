@@ -10370,7 +10370,7 @@ export class Store {
   // Combines typed facts already recorded; a missing ledger is not evidence of zero spend or never held.
   ownerWakeAccounting(id) {
     const ledger=this.w2Effects.jobAccounting(W2_OWNER,id);
-    const wake=this.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND type='wake_held' AND reason IS NOT NULL ORDER BY at DESC,id DESC LIMIT 1").get(id);
+    const wake=this.db.prepare("SELECT reason,at FROM lifecycle_events INDEXED BY lifecycle_events_request WHERE request_id=? AND type='wake_held' AND reason IS NOT NULL ORDER BY at DESC,id DESC LIMIT 1").get(id);
     const time=Date.parse(wake?.at), last=ledger?.last_held??null;
     const latest=Number.isSafeInteger(time)&&(!last||time>last.recorded_at_ms)
       ?{kind:'wake',state:'held',reason:wake.reason,recorded_at_ms:time}:last;

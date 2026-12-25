@@ -2,8 +2,9 @@
 
 ## 0.9.129
 
-Harmless text no longer looks like a secret so often, and when Dalan does hold something back, it says where and what to do.
+Dalan keeps answering when many jobs wait. Harmless text no longer looks like a secret so often, and when Dalan does hold something back, it says where and what to do.
 
+- **Dalan keeps answering when many jobs wait.** With about a hundred waiting jobs and a long history, each look at the waiting jobs took several seconds, and `dalan status` and `dalan get` got no answer. It now takes a few milliseconds.
 - **Fewer false alarms about secrets.** A worker that reads your files finds far fewer ordinary lines hidden, and a file usually keeps its line breaks when something in it is hidden. A review of a folder goes ahead without the one file that may hold a secret, and you read which file was left out and why. A secret in a file that you named still stops the job.
 - **A refusal names the place.** It gives the kind of secret and, when they are known and safe to repeat, the file and the line. It never gives the secret itself. When a finished patch is held back, it also says what to ask the worker for.
 - **A lost reply is no longer a riddle.** When you send a job and the reply gets lost, Dalan looks whether the job arrived and tells you. When nothing was sent, it says so. The same job sent twice at the same moment is one job, and both senders get a good answer.
