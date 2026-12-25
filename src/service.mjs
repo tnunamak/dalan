@@ -18,7 +18,7 @@ import { forgetWakeAddress, keepWakeAddress } from './signal.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
-import { cliCommand, onlyThroughNpx, typedCommand } from './cli-name.mjs';
+import { cliCommand, onlyThroughNpx, shellQuote, typedCommand } from './cli-name.mjs';
 import { ownCommands } from './connect-cli.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
@@ -609,21 +609,26 @@ export const noLastingRouteMessage = (worker = 'assistant', lacksOnlySetup = [])
   'To try a hosted agent first, without an account for the address: dalan try --public',
 ].join('\n');
 
-// `dalan worker run` opens its own sign-in, so nothing stands between the install and this line. `connect start` here would
-// open a window that `worker run` then leaves to another terminal.
-export const localNextLines = ({ worker, sender }) => [
-  'Next: start the agent that will do the jobs, and leave it running in a terminal:',
-  `  dalan worker run ${worker} -- claude -p --permission-mode acceptEdits`,
-  '  With opencode 2, put this after the two dashes: opencode run --standalone --auto (opencode 1: without --standalone)',
-  '  The first time, it asks you to type six characters that it shows.',
-  'Then let the agent you work in send it jobs. For Claude Code:',
-  `  ${sender}`,
-  '  For another agent: dalan setup --client NAME (names: dalan setup --help)',
-  `Codex CLI, or another agent that signs in to Dalan by itself, as the worker: ${docsUrl('docs/worker-clients.md')}`,
-];
-
-// The line that adds Dalan's own tools to Claude Code (docs/clients/claude-code.md). It names the home when a plain `dalan` uses another one.
-const claudeCodeLine = (home, env) => `claude mcp add --scope user dalan ${readDefaultHome(env) === home ? '' : `--env DALAN_HOME=${home} `}-- ${onlyThroughNpx(process.argv[1], env) ? 'npx -y @tnunamak/dalan' : '"$(command -v dalan)"'} mcp`;
+// The last screen of a local install. `dalan worker run` opens its own sign-in, so no `connect start` stands before it. The
+// lines name the home when a plain `dalan` uses another one.
+export const localNextLines = ({ worker, home, env = process.env }) => {
+  const other = readDefaultHome(env) === home ? '' : `DALAN_HOME=${SAFE_PATH.test(home) ? home : shellQuote(home)}`;
+  const dalan = other ? `${other} dalan` : 'dalan', npx = onlyThroughNpx(process.argv[1], env);
+  return [
+    'Next: start the agent that will do the jobs, and leave it running in a terminal:',
+    `  ${dalan} worker run ${worker} -- claude -p --permission-mode acceptEdits`,
+    '  With opencode 2, put this after the two dashes: opencode run --standalone --auto (opencode 1: without --standalone)',
+    '  The first time, it asks you to type six characters that it shows.',
+    'Then let the agent you work in send it jobs. For Claude Code:',
+    // docs/clients/claude-code.md
+    `  claude mcp add --scope user dalan ${other ? `--env ${other} ` : ''}-- ${npx ? 'npx -y @tnunamak/dalan' : '"$(command -v dalan)"'} mcp`,
+    '  If you added a trial of Dalan to Claude Code before, that entry still wins in its project. In that project, run:',
+    '  claude mcp remove dalan --scope local',
+    `  For another agent: ${dalan} setup --client NAME (names: dalan setup --help)`,
+    `Codex CLI, or another agent that signs in to Dalan by itself, as the worker: ${docsUrl('docs/worker-clients.md')}`,
+    `If something does not work: ${dalan} doctor`,
+  ].map(line => ownCommands(line, { ...env, DALAN_HOME: undefined }));
+};
 
 async function installServiceLocked(o, seams) {
   const env = seams.env ?? process.env;
@@ -1244,7 +1249,7 @@ export async function serviceMain(argv, seams = {}) {
     if (result.started) {
       // The install ends only after the service took a connection. Who is connected is read, and left out when it cannot be read.
       const { workers: connected } = readRolesLeftActive(defaultPath(result.home, '.config/dot-bridge'));
-      out(`Dalan is installed and running.${Array.isArray(connected) && !connected.length ? ' No agent is connected yet.' : ''}`);
+      out(`Dalan is installed and running.${Array.isArray(connected) && !connected.length ? ' No worker is connected yet.' : ''}`);
     }
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
@@ -1262,8 +1267,7 @@ export async function serviceMain(argv, seams = {}) {
       out(result.auto_update ? 'Updates: automatic, once a day' : 'Dalan does not update itself. To turn that on: dalan service auto-update on');
       const worker = o.workers?.[0] ?? result.workers?.[0] ?? 'WORKER';
       if (result.local) {
-        for (const line of localNextLines({ worker, sender: claudeCodeLine(result.home, seams.env ?? process.env) })) out(line);
-        out('If something does not work: dalan doctor');
+        for (const line of localNextLines({ worker, home: result.home, env: seams.env ?? process.env })) print(line);
       } else {
         out(`Next: dalan connect start --worker ${worker}`);
         out('Check: dalan doctor --auth');

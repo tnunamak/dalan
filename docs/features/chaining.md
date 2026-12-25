@@ -9,6 +9,8 @@ Most work is more than one job: investigate, then fix, then review. Dalan has fo
 | A new job that records which finished or cancelled job it builds on, submitted when you choose | `dalan submit --follows PRIOR_ID`, or `dalan_submit` with `follows` | Any worker |
 | To replace a job's brief because it was wrong | `dalan correct PRIOR_ID`, or `dalan_correct` | Any worker; the old result can no longer be accepted |
 
+`dalan_work_offer`, `dalan_work_follow` and `dalan_correct` are not in [the short list](../local-agent-mcp.md#the-short-list) of `dalan mcp`: an agent needs `DALAN_TOOLS=full` in its settings to see them.
+
 ## Example: start the next job when the first one ends
 
 Submit the first job as usual. Then submit the second one with `--after`, naming the first. You can do this at once, while the first job is still queued or running:

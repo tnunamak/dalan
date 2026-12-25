@@ -7,6 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { TEST_HUMAN_FLAG, markTestHuman } from './human-confirmation.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -332,6 +333,7 @@ test('a job is taken, done in a new folder with the exact commit, and handed bac
   assert.equal(replies.length, 2);
   for (const { result } of replies) {
     const { apply_command: apply } = result.structuredContent;
+    assert.match(result.structuredContent.apply_next, /^apply_command writes .* Show your user what changed and ask first; /);
     assert.ok(apply?.startsWith(`DALAN_HOME='${w.home}' `) && apply.endsWith(` apply ${id}`), JSON.stringify(result.structuredContent));
   }
   for (const { result } of replies) assert.match(result.structuredContent.decide_next ?? '', new RegExp(`call dalan_accept with request_id ${id}, verdict accept or reject`), 'the reply that carries the result names the step after it');
@@ -559,7 +561,7 @@ test('a job whose agent printed only a usage-limit message and ended without an 
   assert.match(run.out(), /The command printed only a usage-limit message\. The job is back in the queue.*until you start the runner again\. The command said:\n {2}You've hit your session limit · resets 3:45pm/);
   const job = await w.job(id);
   assert.equal(job.status, 'queued');
-  assert.match(job.dalan_notice, /You've hit your session limit/);
+  assert.match(job.dalan_notice, /^w1's command printed only a usage-limit message: "You've hit your session limit/);
   await w.cli('cancel', id);
 });
 
@@ -917,12 +919,29 @@ async function signedOut(t, w) {
   return file;
 }
 
-test('a sign-in window for this worker that is open already is used, and approved by the person', async t => {
-  const w = await world(), file = await signedOut(t, w);
+test('with a sign-in window open already, the runner asks in its own terminal and leaves the window open', async t => {
+  const w = await world(); await signedOut(t, w);
   await w.cli('connect', 'stop');
   await w.cli('connect', 'start', '--worker', 'w1');
   const run = runner(t, w);
-  await run.says(/Approve this program in another terminal:\n {2}\S.*connect approve .*\nWaiting until \d\d:\d\d\./);
+  await run.says(/Check number \(digest\): /);
+  await run.says(/Waiting for jobs for "w1"/);
+  assert.match(run.out(), /without a sandbox\.\n.*can come from outside/);
+  assert.doesNotMatch(run.out(), /connect approve/, 'nothing to do in another terminal');
+  assert.equal(JSON.parse(await w.cli('connect', 'pending', '--json')).window.worker, 'w1', 'whoever opened the window closes it');
+  run.child.kill('SIGINT');
+  assert.equal(await run.exited, 0);
+});
+
+test('where nobody can type, an open sign-in window does not approve the runner: a person does it in a terminal', async t => {
+  const w = await world(), file = await signedOut(t, w);
+  await w.cli('connect', 'stop');
+  await w.cli('connect', 'start', '--worker', 'w1');
+  const person = path.join(w.user, TEST_HUMAN_FLAG);
+  fs.rmSync(person);
+  t.after(() => markTestHuman(w.user));
+  const run = runner(t, w);
+  await run.says(/nobody can type here\. Approve this program in a terminal:\n {2}\S.*connect approve .*\nWaiting until \d\d:\d\d\./);
   assert.match(run.out(), /without a sandbox\.\n.*can come from outside/);
   assert.equal(fs.existsSync(file), false, 'it does not approve itself');
   const words = /dalan (connect approve [^\n]*)/.exec(run.out())[1].split(' ').map(word => word.replace(/^'|'$/g, ''));
@@ -979,7 +998,7 @@ test('beside `dalan try --local`, one answer signs the runner in and the trial\'
   await both.runSays(/done: answer sent, not tested by Dalan/);
   await both.says(/Your worker finished req_.*Report:\n  \| The trial job is done\./);
   // The trial prints the whole line for the second terminal, with its own home.
-  assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- (?:claude -p --permission-mode acceptEdits|opencode run --auto)$/m);
+  assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- (?:claude -p --permission-mode acceptEdits|opencode run --standalone --auto)$/m);
   assert.doesNotMatch(both.out(), /send it:/, 'the runner fetches the job itself');
   assert.doesNotMatch(both.runOut(), /type the first|connect approve/, 'one thing to do, not two');
   assert.equal(both.out().match(/Approve this connection/g).length, 1);

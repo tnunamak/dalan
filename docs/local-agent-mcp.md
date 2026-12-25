@@ -38,9 +38,15 @@ Your agent sees eleven tools: `dalan_submit`, `dalan_wait`, `dalan_result`, `dal
 
 `dalan_more` lists the other tools, says how to use one, and runs one with the same checks as a direct call. It reads, or adds a note or a message to a job (a message only with the job's `request_id`). It does not send or cancel a job, answer a question, remove a message or record a verdict: it says which tool or command does that, and for a verdict it tells the agent to ask you.
 
-The packaged `@dalan` agents need the full list, and the settings that come with them ask for it. `dalan setup --client` does the same for OpenCode and VS Code Copilot when the packaged agent is in your user agents folder. If you copied such an agent earlier and typed the entry yourself, add `DALAN_TOOLS=full` to it.
+The packaged `@dalan` agents need the full list, and the settings that come with them ask for it. `dalan setup --client` does the same for OpenCode and VS Code Copilot when the packaged agent is in your user agents folder.
 
-A [Claude Code](clients/claude-code.md) plugin that was installed before this change keeps the full list, and so does a session that `dalan wake` resumes.
+**If you installed an agent package of Dalan before version 0.9.120,** its `dalan` entry has no `DALAN_TOOLS`, so the agent loses the tools for work in several rounds until you renew it:
+
+- **Codex.** `dalan service update` renews the plugin's source when Codex uses it from a `requester-integrations` folder in your home. Then update the plugin in Codex. `dalan status` shows the installed version and the version of the source. If you added the entry to Codex's settings yourself, add `DALAN_TOOLS = "full"` to its `env`.
+- **Amp, Copilot, Cursor, Factory, Goose, Kiro, OpenCode and Pi.** `dalan service update` does not change these. Add `DALAN_TOOLS=full` to the environment of the `dalan` entry yourself, and restart the agent.
+- **Claude Code.** A plugin that is installed already keeps the full list. An entry that you added by hand with `claude mcp add` shows the short list; `dalan_delegate` needs `DALAN_TOOLS=full` in it.
+
+A session that `dalan wake` resumes gets the full list.
 
 ## Results after you close the session
 

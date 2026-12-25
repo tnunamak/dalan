@@ -19,7 +19,7 @@ import { humanSeam } from './human-confirmation.mjs';
 import { defaultPath } from './paths.mjs';
 import { shellWord } from './patch-apply.mjs';
 import { redactOutput, registerSecret } from './redaction.mjs';
-import { COMMAND_SAID } from './release-end-context.mjs';
+import { COMMAND_AT_LIMIT, COMMAND_SAID } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -293,8 +293,8 @@ export async function runWorker(options, deps = {}) {
   };
   const pendingSignIns = () => owner('/connect/pending', 'GET', null, { 'x-operator-key': operator() });
   // Signs in as the worker. With no sign-in window open, this opens one and asks for the typed confirmation that every
-  // sign-in needs. A window already open for this worker (`dalan try` holds one) is used as it is: whoever opened it
-  // approves, and this program neither approves, extends nor closes it.
+  // sign-in needs. A window already open for this worker is used as it is, and this program neither extends nor closes it.
+  // `dalan try` holds one and asks in its own terminal. With any other, the same typed confirmation is asked for here.
   const doSignIn = async () => {
     say(`Signing in as "${name}". This is asked once.`);
     const open = (await pendingSignIns()).window;
@@ -322,11 +322,11 @@ export async function runWorker(options, deps = {}) {
       ...(lasts && !trial ? signInEnding(name, lasts, dalan).map(line => `  ${line}`) : []),
     ];
     const approve = ['approve', pairing.code, '--worker', name, '--confirm-redirect', DEMO_REDIRECT, '--replace'];
-    if (!open) await connect(approve, { ...humanSeam, show: () => say([...covers, `  Check number (digest): ${request?.plan_digest_short}\n`].join('\n')) });
+    if (!open || !trial && humanSeam.interactive()) await connect(approve, { ...humanSeam, show: () => say([...covers, `  Check number (digest): ${request?.plan_digest_short}\n`].join('\n')) });
     else {
       const line = `${dalan} ${['connect', ...approve].map(shellWord).join(' ')}`;
       const until = `Waiting until ${clock(Date.now() + waitMs)}.`;
-      if (!trial) say([...covers, '', 'A sign-in window for this worker is open already. Approve this program in another terminal:', `  ${line}`, until].join('\n'));
+      if (!trial) say([...covers, '', 'A sign-in window for this worker is open already, and nobody can type here. Approve this program in a terminal:', `  ${line}`, until].join('\n'));
       else {
         // The code of this program's own request, as Dalan answered it: what the person compares with the other terminal.
         say([...covers, '', `Code ${pairing.code}. Answer y in the terminal where "dalan try" runs, if it shows this code.`, until].join('\n'));
@@ -592,7 +592,7 @@ export async function runWorker(options, deps = {}) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
           const said = lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
-          const what = atLimit ? 'The command printed only a usage-limit message' : 'The command ended at once with an error';
+          const what = atLimit ? COMMAND_AT_LIMIT : 'The command ended at once with an error';
           await tellSender(job, state);
           await handBack(job, `${what}.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
           // With --quiet none of the command's words are shown, and with --show-output they have been shown.

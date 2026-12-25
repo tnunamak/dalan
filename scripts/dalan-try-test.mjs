@@ -318,7 +318,8 @@ const attempt = extra => ({ code: 'ABCD-1234', client_id: 'cid', client_name: 'a
 test('the trial names the agent that is on the PATH, Claude Code first, and never starts it', () => {
   const found = programs => { const dir = fakeAgents(`agents-${randomUUID()}`, programs), agent = installedAgent({ PATH: dir }); assert.equal(fs.existsSync(path.join(dir, 'started')), false); return agent?.run ?? null; };
   assert.equal(found(['claude', 'opencode']), 'claude -p --permission-mode acceptEdits');
-  assert.equal(found(['opencode']), 'opencode run --auto');
+  assert.equal(found(['opencode']), 'opencode run --standalone --auto');
+  assert.equal(installedAgent({ PATH: fakeAgents('agents-older', ['opencode']) }).older.run, 'opencode run --auto', 'opencode 1 does not know --standalone');
   assert.equal(found([]), null);
   // A folder and a file that cannot run are no programs, and npx's own folders are not on the person's PATH.
   const dir = path.join(tmp, 'not-agents'), own = path.join(tmp, 'project', 'node_modules', '.bin');
@@ -980,6 +981,8 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
   }
   // "Undo: stop the trial" is true: the worker's sign-in ended with it.
   assert.match(run.stdout, /Stopped\. Trial home kept at .* The demo grant and files are removed\. Your worker's sign-in has ended\./);
+  // Claude Code would go on using the entry of a trial that is gone, also after an install.
+  assert.equal(run.stdout.match(/In that project, run:\n {2}claude mcp remove dalan --scope local\n/g)?.length, 1);
   const db = new DatabaseSync(spawnSync('find', [home, '-name', 'as.sqlite'], { encoding: 'utf8' }).stdout.trim(), { readOnly: true });
   try { assert.equal(db.prepare('SELECT count(*) AS n FROM connections WHERE revoked_at IS NULL').get().n, 0, 'no sign-in outlives the trial'); } finally { db.close(); }
   assert.ok(await bridgeClosed(run.home), 'this trial bridge stopped with the command');

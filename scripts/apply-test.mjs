@@ -648,11 +648,23 @@ try {
   write(moved, 'a.txt', 'changed\ntwo\n'); as('commit', '-qam', 'later'); reservation = null;
   r = await run('apply', RID, '--dir', moved); assert.equal(r.code, 1);
   assert.match(r.stderr, /They are not the files that the job started from\. No file was changed\./);
+  const refused = r.stderr;
+  // The commands name the home of this bridge when a plain `dalan` uses another one, as in a trial. Programs still read the plain form.
+  const named = await runWithEnv({ DALAN_HOME: home, DALAN_CALLER_HOME: base }, 'apply', RID, '--dir', moved);
+  assert.match(named.stderr, /&& DALAN_HOME='[^']+' .* apply req_applycli0001 --dir /);
   const line = /^dalan: fix: apply it in a new folder, on the commit that the job started from: (git .* && )\S.* apply \S+ --dir (.*)$/m.exec(r.stderr); assert.ok(line, r.stderr);
   assert.equal(spawnSync('sh', ['-c', `${line[1]}true`]).status, 0);
   const folder = spawnSync('sh', ['-c', `printf %s ${line[2]}`], { encoding: 'utf8' }).stdout;
   r = await run('apply', RID, '--dir', folder); assert.equal(r.code, 0, r.stderr); assert.ok(fs.existsSync(path.join(folder, 'new.txt')));
   assert.equal(fs.readFileSync(path.join(moved, 'a.txt'), 'utf8'), 'changed\ntwo\n');
+  // The next line brings the change back as a commit. Here both changed one line, so git marks it and the owner can undo it all.
+  const back = refused.match(/^dalan: fix: bring the change back from there as a commit: (.*)$/m)[1];
+  const ids = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@localhost', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@localhost' };
+  assert.equal(spawnSync('sh', ['-c', back], { env: ids }).status, 1);
+  assert.match(fs.readFileSync(path.join(moved, 'a.txt'), 'utf8'), /<<<<<<<[\s\S]*changed[\s\S]*>>>>>>>/); assert.ok(fs.existsSync(path.join(moved, 'new.txt')));
+  as('cherry-pick', '--abort'); assert.equal(fs.readFileSync(path.join(moved, 'a.txt'), 'utf8'), 'changed\ntwo\n');
+  const fits = clone('fits'); assert.equal(spawnSync('sh', ['-c', back.replaceAll(moved, fits).replace(/^.*?&& (?=git -C \S+ cherry-pick)/, `git -C ${fits} fetch -q ${folder} HEAD && `)], { env: ids }).status, 0);
+  assert.ok(fs.existsSync(path.join(fits, 'new.txt')), 'the same command where nothing is in the way');
   as('checkout', '-q', '--orphan', 'other'); as('commit', '-qm', 'other history'); reservation = null;
   r = await run('apply', RID, '--dir', moved); assert.equal(r.code, 1);
   assert.match(r.stderr, /is not an ancestor of HEAD/); assert.match(r.stderr, /fix: apply it in a new folder, .*worktree add --detach /);

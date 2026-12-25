@@ -265,7 +265,7 @@ Of these messages a job gets one, besides its result: the first. What happens la
 | `blocked` with `reason: scope_denied`, with any `failure_type` | permission was denied: this is the job's report, and no other worker gets it |
 | `failed`, `completed`, or any finish with a patch | this is the job's report |
 | a release with `run_ending`, `unspecified` or no `end_context` | handed back, not a refusal |
-| a release with `no_worker_started` (the runner's command ended at once with an error) | the job stays with its worker, and you are told at once what the command said and which other workers are free |
+| a release with `no_worker_started` (the runner's command ended at once with an error, or printed only a usage-limit message) | the job stays with its worker, and you are told at once what the command said and which other workers are free |
 | a release with `checkpoint_partial` | the run saved its progress: the job waits for the same worker and this does not count as a hand-back |
 
 

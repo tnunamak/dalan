@@ -432,10 +432,10 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
 // The agents that `dalan try` has a command for, best known first. `run` is the README's command for the agent that does the jobs.
 const AGENTS = [
   { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits' },
-  { program: 'opencode', name: 'opencode', run: 'opencode run --auto', note: ' With opencode 2, add --standalone after run.' },
+  { program: 'opencode', name: 'opencode', run: 'opencode run --standalone --auto', older: { name: 'opencode 1', run: 'opencode run --auto' } },
 ];
 // The first of them on the person's own PATH, or null. The program is only looked up: starting somebody's agent to ask its
-// version can update it, sign it in or take seconds, so opencode's two forms are both said.
+// version can update it, sign it in or take seconds, so the lines for both versions of opencode are printed.
 export function installedAgent(env) {
   const executable = file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
   return AGENTS.find(({ program }) => ownPathFolders(env).some(dir => executable(path.join(dir, program)))) ?? null;
@@ -446,6 +446,9 @@ export function connectAgent({ agent, home, cli, ownCommand }) {
   if (agent?.program === 'opencode') return commandBlock('For opencode:', ownCommand('setup', '--client', 'opencode', '--write'));
   return commandBlock('For Claude Code, in your project:', `claude mcp add dalan --env DALAN_HOME=${shellQuote(home)} -- ${cli === NPX_DALAN ? 'npx -y @tnunamak/dalan' : cli} mcp`);
 }
+// For the end of a trial that printed the Claude Code line. Claude Code keeps that entry for the one project, and there it comes
+// before the entry of an installed Dalan.
+export const removeFromClaude = 'If you added this trial to Claude Code, remove it there when you no longer use the trial, also if you install Dalan. In that project, run:\n  claude mcp remove dalan --scope local';
 // A first real job that needs no repository. `who` does it.
 export const firstQuestion = who => `"Use Dalan to have ${who} explain what a database index does, in two sentences. Show me its answer."`;
 
@@ -630,7 +633,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     return true;
   };
 
-  let cleanupOnExit = false, failure;
+  let cleanupOnExit = false, failure, claudeShown = false;
   // What the bridge says about the sign-in it ends as it stops.
   let signInEnded = false, signInNotEnded = null;
   const stoppedByOwner = Symbol('trial stopped');
@@ -769,9 +772,11 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say('');
       const agent = installedAgent(env);
       say(`Job ${jobId} is queued for your worker. Now let a real agent do it. Open a second terminal and run:`);
-      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${(agent ?? AGENTS[0]).run}`));
+      const runLine = command => commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${command}`);
+      say(runLine((agent ?? AGENTS[0]).run));
+      if (agent?.older) say(`With ${agent.older.name}, run this instead:\n${runLine(agent.older.run)}`);
       if (!agent) say('This line starts Claude Code, but Dalan did not find Claude Code or opencode on your PATH.');
-      say(`For another agent, put its command after the two dashes.${agent?.note ?? ''} More: ${docsUrl('docs/worker-run.md')}`);
+      say(`For another agent, put its command after the two dashes. More: ${docsUrl('docs/worker-run.md')}`);
       say('');
       say(`To connect an agent by hand instead: ${docsUrl('docs/worker-clients.md')}`);
       say(`  MCP URL file: ${urlFile}`);
@@ -811,7 +816,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) { say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand })}`); await untilStopRequested(); }
+          if (!stopRequested()) { claudeShown = agent?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand })}`); await untilStopRequested(); }
           break;
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
@@ -894,6 +899,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   }
   if (signInNotEnded) say(`Could not end your worker's sign-in (${safeDiagnostic(signInNotEnded, 300)}). The next start of this trial ends it.`);
   if (killed) say("The trial's Dalan did not stop in time and was killed. Its sign-in is still recorded; nothing can use it now, and the next start of this trial ends it.");
+  if (claudeShown) say(removeFromClaude);
   if (failure) throw failure;
   say(`Stopped. Trial home kept at ${home}; delete it to start over.${killed ? '' : ' The demo grant and files are removed.'}${signInEnded ? ' Your worker\'s sign-in has ended.' : ''}`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
@@ -902,7 +908,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion };
+export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion, removeFromClaude };
 
 export async function main() {
   const controller = new AbortController();

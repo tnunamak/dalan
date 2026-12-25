@@ -1470,11 +1470,15 @@ export function applyConflict(error, { dir, patch, again, aside }) {
   // `aside`: the job's commit, the command that applies the job, and the name of a new folder next to this checkout.
   const elsewhere = root => {
     const folder = quote(path.join(path.dirname(root), aside.name));
-    return `apply it in a new folder, on the commit that the job started from: git -C ${quote(root)} worktree add --detach ${folder} ${aside.base} && ${aside.apply} --dir ${folder}`;
+    return [
+      `apply it in a new folder, on the commit that the job started from: git -C ${quote(root)} worktree add --detach ${folder} ${aside.base} && ${aside.apply} --dir ${folder}`,
+      'if that folder exists already, use another name for it, everywhere in that line and in the next one',
+      `bring the change back from there as a commit: git -C ${folder} add -A && git -C ${folder} commit -m 'Change from Dalan' && git -C ${quote(root)} cherry-pick "$(git -C ${folder} rev-parse HEAD)"`,
+    ];
   };
   const quote = value => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
   const resend = 'or send the job again, so that the worker starts from the files as they are now';
-  if (/^not applied: base \S+ is not an ancestor of HEAD /.test(error.message)) return Object.assign(error, { fix: [elsewhere(worktreeRoot(dir)), resend] });
+  if (/^not applied: base \S+ is not an ancestor of HEAD /.test(error.message)) return Object.assign(error, { fix: [...elsewhere(worktreeRoot(dir)), resend] });
   const detail = /^not applied: (git apply --check failed: [\s\S]*)$/.exec(error.message)?.[1];
   const root = detail && worktreeRoot(dir);
   if (!root) return error;
@@ -1502,7 +1506,7 @@ export function applyConflict(error, { dir, patch, again, aside }) {
       `apply the patch: ${again}`,
       // Without the "add", git refuses to bring back changes to a file that the patch changed too.
       ...(edited ? [`bring your changes back: ${inRepo} add -A -- ${edited} && ${inRepo} stash pop`, 'where both changed the same lines, git marks them in the file and keeps your copy in the stash'] : []),
-    ] : [elsewhere(root), resend],
+    ] : [...elsewhere(root), resend],
   });
 }
 

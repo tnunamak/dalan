@@ -57,12 +57,12 @@ export const handoffText = ({ url }) => [`Connector name: ${CONNECTOR_NAME}`, 'P
 export function realJobSteps({ worker, left, connect, claude, question }) {
   const who = worker ?? 'the connected agent';
   return `
-It works: ${who} did a job for you. ${left === null ? 'Until you stop this trial' : `For at most ${left} more`}, you can send it real jobs:
+It works: ${who} did a job for you. ${left === null ? 'Until you stop this trial' : `For at most ${left} more`}, you can send it real jobs.
+Whoever provides the address may be able to read what passes through it, so keep private code out of this trial.
 1. Connect the agent that you work in. ${connect}
-${claude ? '   If Claude Code says that "dalan" exists already, run this first, then the line above again:\n  claude mcp remove dalan\n' : ''}   Other agents: ${docsUrl('docs/clients/README.md')}
+${claude ? '   If Claude Code says that "dalan" exists already, run this first, then the line above again:\n  claude mcp remove dalan --scope local\n' : ''}   Other agents: ${docsUrl('docs/clients/README.md')}
 2. Start that agent there and ask it: ${question(worker ?? 'another agent')}
 3. In the chat with ${who}, say: "Take the next Dalan job."
-Whoever provides the address may be able to read what passes through it, so keep private code out of this trial.
 ${left === null ? '' : `After that, the address stops working. For every day, you need one that stays the same: ${docsUrl('docs/service-setup.md')}
 It starts fresh, so save the results that you need first.
 `}Leave this terminal open. Ctrl-C stops the trial.`;
@@ -139,9 +139,9 @@ export async function chooseMode({ input, out, signal }) {
     }
   };
   try {
-    out.write('Which agent will do the jobs?\n  1. ChatGPT, Claude or Muse, in the cloud. This opens a public address.\n  2. One on this computer, such as Claude Code or opencode\n');
+    out.write('Which agent will do the jobs?\n  1. One on this computer, such as Claude Code or opencode\n  2. ChatGPT, Claude or Muse, in the cloud. This opens a public address.\n');
     const where = await pick('Choose [1]: ', 2);
-    return where === 1 ? { mode: 'public' } : { mode: 'local' };
+    return where === 2 ? { mode: 'public' } : { mode: 'local' }; // Enter, or an input that ends, opens no public address
   } finally { lines.close(); }
 }
 
@@ -213,7 +213,7 @@ export async function runHosted(args) {
 
 async function runHostedAttempt({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }, attempt) {
   attempt.retry = false;
-  const { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion } = helpers;
+  const { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion, removeFromClaude } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -343,7 +343,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
 
   let gozar, route = null, routeStopped = null, cleaned = true;
   const earlyStop = Symbol('hosted trial stopped');
-  let cleanupError, cleanupStep, trialError, trialFailed = false, handoffAnnounced = false;
+  let cleanupError, cleanupStep, trialError, trialFailed = false, handoffAnnounced = false, claudeShown = false;
   const stopResult = { workerAccessRevocationWarning: null };
   let approvedConnection = null, revocationUnconfirmed = false;
   const referenceFile = path.join(home, '.route-reference.json');
@@ -672,8 +672,9 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
         else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the trial runs:\n${commandLine(ownCommand('decide', requestId, 'accepted'))}`);
         if (!stopRequested() && !routeDied && !exited && !trialOver()) {
           const agent = installedAgent(env);
+          claudeShown = agent?.program !== 'opencode';
           say(realJobSteps({ worker: displayFor(connection.redirect_uri)?.name ?? null, left: trialEndsAt === null ? null : timeLeft(trialEndsAt - clock.now()),
-            connect: connectAgent({ agent, home, cli, ownCommand }), claude: agent?.program !== 'opencode', question: firstQuestion }));
+            connect: connectAgent({ agent, home, cli, ownCommand }), claude: claudeShown, question: firstQuestion }));
           await untilStopRequested();
         }
         break;
@@ -806,6 +807,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       out.write(`dalan: ${cleanupError.message}\n`);
     }
   }
+  if (claudeShown) say(removeFromClaude); // also when the time limit ends the trial, which is reported as an error
   if (trialFailed) {
     const why = outOfTime ? TOO_LITTLE_TIME : attempt.number === 2 && (unconfirmed || refused) ? NOT_CONFIRMED_TWICE : null;
     if (why && cleaned && !cleanupError && !revocationUnconfirmed) trialError = Object.assign(new Error(why, { cause: trialError }), { tryKind: 'unconfirmed' });

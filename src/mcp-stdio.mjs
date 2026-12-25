@@ -760,8 +760,16 @@ const decideNext = (id, via = `dalan_accept with request_id ${id}, verdict accep
 // The same from a job's own record, for the replies of the recovery tool.
 const decisionOpen = job => job?.status === 'finished' && !!job.report && !job.decision && !job.superseded_by && !job.revised_by;
 const applyCommand = id => `${dalanCommand(process.env,CLI)} apply ${id}`;
-const applyFields = id => ({apply_command:applyCommand(id),
-  apply_next:'Run apply_command in your shell, in the checkout of your user. If you have no shell, give the command to your user.'});
+// The command changes the user's files and is recorded as the user's own decision, so the user is asked first. `job` is the reply of
+// `dalan wait` or of `dalan get`; both can carry a change of a job that did not complete, or whose checks failed.
+const failedCheck = check => check?.phase === 'check' && check.diff_relation === 'delivered' && (check.timed_out === true || Number.isSafeInteger(check.exit_code) && check.exit_code !== 0);
+export function applyNext(job) {
+  const delegated=job.report?.delegated_result??job.delegated_result, outcome=job.report?.outcome??job.outcome??delegated?.legacy_projection?.outcome;
+  const problem=typeof outcome==='string'&&!['completed','done'].includes(outcome)?'This job did not complete'
+    :delegated?.verification?.state==='failed'||(Array.isArray(job.checks)&&job.checks.some(failedCheck))?'A check of this change failed':null;
+  return `${problem?`${problem}: tell your user that first. `:''}apply_command writes this change into a checkout and records it as applied for your user. Show your user what changed and ask first; if they have already asked you to apply it, that counts. With --dry-run it lists the files and writes nothing. If you have no shell, give the command to your user.`;
+}
+const applyFields = (id, job) => ({apply_command:applyCommand(id), apply_next:applyNext(job)});
 const unusableWait = id => `Dalan's reply was not usable. Call dalan_result with request_id ${id}. Do not send the job again.`;
 
 const handlers = {
@@ -809,14 +817,14 @@ const handlers = {
     if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
     // Agents stop at this reply and do not read dalan_result, so the command that applies the change is here too.
     const patch=finished&&value.delegated_result?.receipts?.candidate?.artifact_id;
-    const first={...(patch?applyFields(args.request_id):{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
+    const first={...(patch?applyFields(args.request_id,value):{}),...(finished&&value.decision_open===true?{decide_next:decideNext(args.request_id)}:{})};
     return asResult({value:Object.keys(first).length?{status:value.status,request_id:value.request_id,...first,...value}:value,
       reportNotice:true,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) {
     const job=await readJob(args.request_id), id=job.value?.request_id;
     if(job.value?.report?.workspace_evidence?.patch_artifact&&id===args.request_id)
-      job.value={...job.value,...applyFields(id)};
+      job.value={...job.value,...applyFields(id,job.value)};
     // The command line has worked out that a decision is open; an agent with only these tools needs the call.
     if(typeof job.value?.decide_command==='string'&&id===args.request_id) job.value={...job.value,decide_next:decideNext(id)};
     return asResult({...job,allowOwnerExact:true,reportNotice:true});

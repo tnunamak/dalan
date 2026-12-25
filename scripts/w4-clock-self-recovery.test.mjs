@@ -190,7 +190,10 @@ test('a wall clock below the protected time never recovers by waiting, and the m
     assert.deepEqual([row(s).state, row(s).reason, row(s).high_water_ms], ['unverified', 'wall_below_high_water', T0 + DAY]);
     assert.equal(s.settlement.status().clock.recovery_action, 'dalan settlement attest-clock');
     assert.match(s.settlement.pendingIncidentNotices().find(p => p.kind === 'clock').message, /dalan settlement attest-clock/);
-    assert.equal(refusal(() => s.settlement.attestClock('test'))?.code, 'clock_unverified', 'the command does not move it back either');
+    const refused = refusal(() => s.settlement.attestClock('test'));
+    assert.equal(refused?.code, 'clock_unverified', 'the command does not move it back either');
+    assert.match(refused.message, /Correct the host clock, then run `dalan settlement attest-clock` again\.$/);
+    assert.doesNotMatch(refused.message, /Wait 90 seconds/, 'waiting does not help here');
     // Just below: the same rule as the command, one uncertainty wide. The wall clock then passes the protected time.
     c.wall = T0 + DAY - 30 * SEC; round(s);
     let waited = 0;

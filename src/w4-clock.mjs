@@ -412,7 +412,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           refuseUnverified({ status:'unverified',reason:'elapsed_or_wall_unreadable' }, 'cannot re-anchor');
         }
         if (belowHighWater(row, s)) {
-          throw Object.assign(new Error(refusalText('clock_unverified', `Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock first.`)), { code: 'clock_unverified' });
+          throw Object.assign(new Error(`clock_unverified: Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock, then run \`dalan settlement attest-clock\` again.`), { code: 'clock_unverified' });
         }
         const L = reanchorInTransaction(row, s, `attested:${by}`, row.incident_id);
         return { status: 'draining', restored_cutoff: new Date(L).toISOString() };

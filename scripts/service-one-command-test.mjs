@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from '../src/paths.mjs';
 import { managedEntries, mergeManagedEntries } from '../src/service-manifest.mjs';
-import { installService, serviceMain, uninstallService } from '../src/service.mjs';
+import { installService, localNextLines, serviceMain, uninstallService } from '../src/service.mjs';
 import { migrateWorkers } from '../src/service-migrate-workers.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { servicePlist, updatePlist, controlLaunchd, launchdLabels, MARKER } from '../src/service-launchd.mjs';
@@ -217,6 +217,13 @@ try {
     assert.equal(callsFrom(before).some(enabling),false,'opt-out persists without an enabling flag');
   }
 
+  // Where a plain `dalan` uses another home, every line names this one, and a shell reads a space in it as part of the name.
+  for (const [home, word] of [['/srv/dalan-two', '/srv/dalan-two'], ['/srv/dalan two', "'/srv/dalan two'"]]) {
+    const next = localNextLines({ worker: 'assistant', home, env: { HOME: path.join(root, 'nobody'), PATH: '' } }).join('\n');
+    assert.ok(next.includes(`\n  DALAN_HOME=${word} `) && / worker run assistant -- claude -p /.test(next), next);
+    assert.ok(next.includes(`claude mcp add --scope user dalan --env DALAN_HOME=${word} -- `), next);
+  }
+
   // ---- an agent on this computer: no route, no public address, on both systems ----------------------------------------------------------
   for (const platform of ['linux', 'darwin']) {
     const box = seamsFor(`${platform}-local`, platform);
@@ -247,11 +254,14 @@ try {
     assert.match(text, /^Next: start the agent .*\n {2}dalan worker run assistant -- claude -p --permission-mode acceptEdits$/m);
     assert.doesNotMatch(text, /connect start|connect approve|unqualified/);
     assert.match(text, /^ {2}claude mcp add --scope user dalan -- "\$\(command -v dalan\)" mcp$/m);
+    // The entry of a trial, which Claude Code keeps for one project, comes before this one there.
+    assert.match(text, /that entry still wins in its project\. In that project, run:\n {2}claude mcp remove dalan --scope local$/m);
+    assert.doesNotMatch(text, /DALAN_HOME/, 'a plain dalan finds this home');
     // What the running service records about connections decides whether the screen says that nobody is connected.
     const signIns = new DatabaseSync(path.join(defaultPath(local.home, '.config/dot-bridge'), 'as.sqlite'));
     signIns.exec('CREATE TABLE connections(worker TEXT, revoked_at INTEGER); CREATE TABLE static_clients(client_id TEXT)');
     lines.length = 0; await install();
-    assert.match(lines.join('\n'), /^Dalan is installed and running\. No agent is connected yet\.$/m);
+    assert.match(lines.join('\n'), /^Dalan is installed and running\. No worker is connected yet\.$/m);
     signIns.exec("INSERT INTO connections VALUES('assistant', NULL)"); signIns.close();
     lines.length = 0; await install();
     assert.match(lines.join('\n'), /^Dalan is installed and running\.$/m);

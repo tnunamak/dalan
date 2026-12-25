@@ -36,7 +36,7 @@ const commandsOf = current => {
 };
 
 for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) describe(`only ${signedIn} is signed in`, () => {
-  let run, call, address, signIn;
+  let run, call, address, signIn, shown = false;
   const { cli, submit } = commandsOf(() => run);
   const waiting = async () => (await call('list_pending', {})).assignments.map(job => job.request_id);
   before(async () => {
@@ -51,7 +51,11 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
     call = await openSession(url, token);
     [address, signIn] = [url, token];
   });
-  after(async () => { assert.equal((await run.close()).error, undefined); });
+  after(async () => {
+    assert.equal((await run.close()).error, undefined);
+    // Claude Code keeps the trial's entry after the trial, so the end names the command that removes it, once.
+    if (shown) assert.equal(run.out.match(/In that project, run:\n {2}claude mcp remove dalan --scope local\n/g)?.length, 1, run.out);
+  });
 
   test('its own name reaches it, and the reply names it', async () => {
     const sent = await submit('for-the-agent-1', signedIn.toLowerCase());
@@ -90,9 +94,10 @@ for (const [signedIn, other] of [['Muse', 'ChatGPT'], ['ChatGPT', 'Muse']]) desc
   test('after the demo, the printed command lets another agent on this computer send a real job into the same trial', async t => {
     await run.until(/Accept this result\? \[y\/N\] /);
     run.input.write('y\n');
+    shown = true;
     const [, steps] = await run.until(/Recorded as accepted\.\n([\s\S]*Ctrl-C stops the trial\.)\n/);
-    assert.match(steps, new RegExp(`^\\nIt works: ${signedIn} did a job for you\\. For at most (2 h \\d\\d|3 h 00) min more, you can send it real jobs:\\n`));
-    assert.match(steps, new RegExp(`In the chat with ${signedIn}, say: "Take the next Dalan job\\."\\nWhoever provides the address may be able to read what passes through it, so keep private code out of this trial\\.`));
+    assert.match(steps, new RegExp(`^\\nIt works: ${signedIn} did a job for you\\. For at most (2 h \\d\\d|3 h 00) min more, you can send it real jobs\\.\\nWhoever provides the address may be able to read what passes through it, so keep private code out of this trial\\.\\n1\\. `), 'the warning stands before the first step');
+    assert.match(steps, new RegExp(`In the chat with ${signedIn}, say: "Take the next Dalan job\\."\\n`));
     const question = new RegExp(`ask it: "Use Dalan to have ${signedIn} (.+?) Show me its answer\\."`).exec(steps)[1];
     // The command as a shell reads it. Its program runs in the person's own home, outside the trial's process.
     const typed = /^ {2}(claude mcp add dalan .+)$/m.exec(steps)[1];

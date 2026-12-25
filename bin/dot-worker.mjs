@@ -2112,8 +2112,9 @@ async function main() {
           try { applyPatch({...patchArgs,checkOnly:true}); }
           catch(e) {
             // An open reservation and a tree that fits neither the base nor the patch: a run may have died mid-write.
-            if(!open||!/git apply --check failed/.test(e.message)) throw open?e:applyConflict(e,{dir,patch,again:`${cli} apply ${id}${args.includes('--dir')?` --dir ${shellQuote(dir)}`:''}`,
-              aside:{base:patchArgs.baseSha,apply:`${cli} apply ${id}`,name:`dalan-${id.replace(/[^A-Za-z0-9]/g,'').slice(-8)}`}});
+            const own=json?cli:dalanCommand(); // in a trial it names the trial's home
+            if(!open||!/git apply --check failed/.test(e.message)) throw open?e:applyConflict(e,{dir,patch,again:`${own} apply ${id}${args.includes('--dir')?` --dir ${shellQuote(dir)}`:''}`,
+              aside:{base:patchArgs.baseSha,apply:`${own} apply ${id}`,name:`dalan-${id.replace(/[^A-Za-z0-9]/g,'').slice(-8)}`}});
             let names; try { names=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { names=[]; }
             const top=worktreeRoot(dir)??dir;
             const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');

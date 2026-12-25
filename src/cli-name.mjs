@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 // Not import.meta.dirname: Node 18 lacks it, and this file loads before the Node check.
 const defaultBin = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
-const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+export const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 // A command with its arguments, as the user can paste it.
 export const typedCommand = (command, args) => [command, ...args.map(arg => /^[A-Za-z0-9_./:=@-]+$/.test(arg) ? arg : shellQuote(arg))].join(' ');

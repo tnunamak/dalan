@@ -625,14 +625,14 @@ test('option parsing: local and public modes, routes and conflicts; no client en
   assert.equal(parseTryArgs(['--public', '--route', 'brand-x']).route, 'brand-x', 'any name is just a name; Gozar judges it');
 });
 
-test('the mode question: Enter chooses an agent in the cloud; no route is asked', async () => {
+test('the mode question: Enter chooses an agent on this computer, 2 one in the cloud; no route is asked', async () => {
   const enter = await answerMode(['\n']);
-  assert.deepEqual(enter.choice, { mode: 'public' });
-  assert.match(enter.out, /1\. ChatGPT, Claude or Muse, in the cloud\. This opens a public address\.\n  2\. One on this computer, such as Claude Code or opencode\n/);
+  assert.deepEqual(enter.choice, { mode: 'local' });
+  assert.match(enter.out, /1\. One on this computer, such as Claude Code or opencode\n  2\. ChatGPT, Claude or Muse, in the cloud\. This opens a public address\.\n/);
   assert.doesNotMatch(enter.out, /route|MCP/i, 'progressive disclosure: no route question, no inner words');
-  assert.deepEqual((await answerMode(['2\n'])).choice, { mode: 'local' });
+  assert.deepEqual((await answerMode(['2\n'])).choice, { mode: 'public' });
   const retyped = await answerMode(['9\n', '\n']);
-  assert.deepEqual(retyped.choice, { mode: 'public' });
+  assert.deepEqual(retyped.choice, { mode: 'local' });
   assert.match(retyped.out, /Type 1 to 2, or press Enter for 1\./);
 });
 

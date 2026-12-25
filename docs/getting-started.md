@@ -95,7 +95,7 @@ The second lets Dalan start your agent for each job. Leave it running in a termi
 dalan worker run assistant -- claude -p --permission-mode acceptEdits
 ```
 
-For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. The command runs with your own rights; read [Let Dalan start your agent for each job](worker-run.md) first. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. If it says that a sign-in window is open already, stop it with Ctrl-C, run `dalan connect stop` and start it again. Then go on with [step 4](#send-jobs-from-your-local-agent).
+For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. The command runs with your own rights; read [Let Dalan start your agent for each job](worker-run.md) first. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. Then go on with [step 4](#send-jobs-from-your-local-agent).
 
 **If your agent is hosted** (ChatGPT, Claude, Muse), it reaches Dalan over a public HTTPS address:
 

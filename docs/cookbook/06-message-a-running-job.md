@@ -10,7 +10,7 @@ An owner note goes to the job itself. The worker sees it the next time it reads 
 dalan note REQUEST_ID "Prefer the staging database for this run." --json
 ```
 
-In any ordinary MCP client using `dalan mcp`, call `dalan_note` with `request_id` and `text`. It uses your saved owner receipt, just as the CLI does. If the acknowledgment is lost, read the job with `dalan_result` before sending more: each accepted note is a new entry. The worker can post `progress` on its current claim; read it with `dalan get REQUEST_ID --json` or `dalan_result`.
+In any ordinary MCP client using `dalan mcp`, call `dalan_note` with `request_id` and `text`. It uses your saved owner receipt, just as the CLI does. If the acknowledgment is lost, read the job with `dalan_result` before sending more: each accepted note is a new entry. The worker can post `progress` on its current claim; read it with `dalan get REQUEST_ID --json` or `dalan_result`. `dalan_note` is not in [the short list](../local-agent-mcp.md#the-short-list): there the agent reaches it through `dalan_more`, or you set `DALAN_TOOLS=full` in the environment of `dalan mcp`.
 
 Limits: at most 4096 UTF-8 bytes per note, 16384 bytes total per assignment. On a claimed job the note also shows under `attention` in the worker's `list_pending` until the worker reads it. An identified worker question needs `dalan answer` or `dalan_answer`, not a note.
 
@@ -38,7 +38,7 @@ dalan correct REQUEST_ID --brief "Same task, but target the staging environment 
 
 `dalan correct` is `dalan submit --revises REQUEST_ID`. It cancels nothing: the worker still on the job is told, and the earlier job's result can no longer be accepted or applied. The correction gets its own new request ID.
 
-With MCP, `dalan_correct` does the same: pass `revises` (the earlier `request_id`) and the new `assignment`.
+With MCP, `dalan_correct` does the same: pass `revises` (the earlier `request_id`) and the new `assignment`. It is not in [the short list](../local-agent-mcp.md#the-short-list), so it needs `DALAN_TOOLS=full` in the environment of `dalan mcp`.
 
 ## What you see
 

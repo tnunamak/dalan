@@ -48,6 +48,8 @@ The continuing-work tools are built for this pattern ([docs/local-agent-requeste
 - `dalan_work_offer` submits and returns durable work IDs (`subagent_id` and `request_id`) immediately, without waiting.
 - `dalan_work_recover` with both IDs reads the job back after your session ended; with only `subagent_id` it lists the jobs on the handle.
 
+The two `dalan_work` tools are not in [the short list](../local-agent-mcp.md#the-short-list): to call them directly, set `DALAN_TOOLS=full` in the environment of `dalan mcp`.
+
 ## What you see
 
 The submit prints one request ID and nothing else happens on your screen. When you check later, `inbox` lists the finished job under `finished_unread`, and `get` prints its state and report. `wait --drained` prints one JSON line naming the stop state.

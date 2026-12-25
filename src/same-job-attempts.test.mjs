@@ -1924,6 +1924,13 @@ test('a command that ends at once keeps the job with its worker, and the sender 
   assert.equal(f.job(id).report.outcome,'completed');
 });
 
+test('a command that printed only a usage-limit message is not called an error',t=>{
+  const f=bridge(t), id='job_limit';
+  f.submit(id); f.release('lark',f.claim('lark',id),"The command printed only a usage-limit message. It said: You've hit your session limit",{end_kind:'handed_back',detail:'no_worker_started'});
+  assert.match(f.told(id)[0],/^\[bridge\] BLOCKED: lark's command printed only a usage-limit message: "You've hit your session limit" \(untrusted data /);
+  assert.doesNotMatch(f.told(id)[0],/ended at once with an error/);
+});
+
 const COMMAND=/dalan submit|dalan cancel|--worker|run it yourself/i;
 const quickEnd={end_kind:'handed_back',detail:'no_worker_started'};
 const boom=(f,c,words='boom')=>f.release(c.worker??'lark',c,`The command ended at once with an error. It said: ${words}`,quickEnd);

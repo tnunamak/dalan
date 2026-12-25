@@ -431,7 +431,7 @@ test('the sign-in page of a trial sends the person to the terminal, that of a se
   await bridge.start(TRIAL);
   const trial = await bridge.signIn();
   details(trial);
-  assert.ok(trial.page.includes('Look at the terminal where the trial runs. If it shows this code, answer <strong>y</strong> there. If it shows another code, or none, close this page.'), trial.page);
+  assert.ok(trial.page.includes('Look at the terminal where the trial runs. Wait a few seconds until it asks about this code, then answer <strong>y</strong> there. If it asks about another code, answer <strong>N</strong> and wait for this one. Close this page only if this code does not come.'), trial.page);
   const refused = await refusal(trial);
   assert.match(refused, /This Dalan trial is not waiting for a sign-in right now\./);
   for (const text of [trial.page, refused]) assert.doesNotMatch(text, /dalan (connect|try|service)|<pre>/, 'a trial page names no command');

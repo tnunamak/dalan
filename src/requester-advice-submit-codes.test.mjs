@@ -7,7 +7,7 @@ import path from 'node:path';
 import { requesterErrorFields, adviceFor } from './requester-advice.mjs';
 import { retryWord } from './refusal-acceptability.mjs';
 import { adminRequest } from './admin-http-client.mjs';
-import { handleFrame } from './mcp-stdio.mjs';
+import { applyNext, handleFrame } from './mcp-stdio.mjs';
 
 function adviceCodeEndingIn(ending) {
   const code = /\b([a-z0-9]+_metadata_timeout)\b/.exec(fs.readFileSync(new URL('./admin-http-client.mjs', import.meta.url), 'utf8'))?.[1];
@@ -175,6 +175,30 @@ test('every refusal text has a next action and no inner word', () => {
   const wrong = codes.map(code => [code, adviceFor(code)]).filter(([, text]) => !text.cause || !SOMETHING_TO_DO.test(text.fix) ||
     INNER_WORDS.test(`${text.cause} ${text.fix}`.replace(/`[^`]*`|\S*\/\S*/g, '')));
   assert.deepEqual(wrong.map(([code, text]) => `${code}: ${text.cause} ${text.fix}`), []);
+});
+
+// Commands that change what a worker may do, how Dalan is set up, or the person's own files. An agent never runs these by itself.
+const USERS_COMMAND = /dalan (?:worker|approve|connect|service (?!status)|settlement|resume|pause|checks|tool save|apply|decide|accept|reject)\b/;
+test('every refusal text that names a command about rights or settings says "your user"', () => {
+  const codes = [...read('./requester-advice.mjs').matchAll(/^  ([a-z0-9_]+):\['(?:admission|activation|runner|delivery|response)'/gm)].map(match => match[1]);
+  const named = codes.map(code => [code, adviceFor(code).fix]).filter(([, fix]) => USERS_COMMAND.test(fix));
+  assert.ok(named.length >= 10, `only ${named.length} texts were found`);
+  assert.deepEqual(named.filter(([, fix]) => !/\byour user\b/i.test(fix)), []);
+});
+
+test('the text beside apply_command asks the user first, and says first when the job or a check of it failed', () => {
+  const completed = [{ report: { outcome: 'completed' } }, { outcome: 'completed' }, { delegated_result: { legacy_projection: { outcome: 'completed' }, verification: { state: 'passed' } } }, {},
+    { checks: [{ phase: 'check', diff_relation: 'earlier', exit_code: 1 }, { phase: 'check', diff_relation: 'delivered', exit_code: 0 }] }];
+  const incomplete = [...['failed', 'blocked', 'refused_by_provider'].map(outcome => ({ report: { outcome } })), { delegated_result: { legacy_projection: { outcome: 'failed' } } }];
+  const failedChecks = [{ report: { outcome: 'completed', delegated_result: { verification: { state: 'failed' } } } }, { delegated_result: { legacy_projection: { outcome: 'completed' }, verification: { state: 'failed' } } },
+    { report: { outcome: 'completed' }, checks: [{ phase: 'check', diff_relation: 'delivered', exit_code: 1 }] }];
+  for (const [jobs, start] of [[completed, /^apply_command writes this change into a checkout and records it as applied for your user\./],
+    [incomplete, /^This job did not complete: tell your user that first\. apply_command writes /], [failedChecks, /^A check of this change failed: tell your user that first\. apply_command writes /]]) for (const job of jobs) {
+    const text = applyNext(job);
+    assert.match(text, start, JSON.stringify(job));
+    assert.match(text, /Show your user what changed and ask first; if they have already asked you to apply it, that counts\. With --dry-run it lists the files and writes nothing\./);
+    assert.doesNotMatch(text, /\bRun apply_command\b/);
+  }
 });
 
 test('a send refused for a cause without its own code still says the cause, under the same code', () => {
