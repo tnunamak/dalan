@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { mock } from 'node:test';
 import { createRequestLog, listGenerations, readLines } from '../src/request-log.mjs';
 import { redactLogEntry } from '../src/redaction.mjs';
 import armorEvasionCases from './armor-evasion-corpus.mjs';
@@ -113,6 +114,33 @@ try {
   assert.deepEqual([...reader].map(JSON.parse), [row(1)]);
   assert.deepEqual(entries(live), [row(2), row(3)]);
   console.log('PASS request log reader keeps its snapshot across concurrent rotation and eviction');
+
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-01-01T00:00:00Z') });
+  try {
+    const flood = file('flood.jsonl'), note = createRequestLog(flood);
+    const stray = i => note({ kind: 'mcp_inbound', status: 404, route: 'other', http_method: 'GET', path_shape: `/<${i}>`, ua: `client-${i}` });
+    const count = kind => entries(flood).filter(entry => entry.kind === kind).length;
+    for (let i = 0; i < 100; i++) stray(i);
+    mock.timers.tick(60_000);
+    assert.equal(count('mcp_inbound'), 100, 'up to a hundred in a minute are written as they are');
+    assert.equal(entries(flood).length, 100, 'and get no line with a count');
+    for (let i = 0; i < 5000; i++) stray(i);
+    for (let i = 0; i < 150; i++) note({ kind: 'mcp_outcome', http_status: 401, call_id: `call-${i}` });
+    for (let i = 0; i < 150; i++) note({ kind: 'signal', status: 200, worker: 'dot' });
+    note({ kind: 'mcp_inbound', status: 421, route: 'host' });
+    assert.equal(count('mcp_inbound'), 201, 'another refusal has its own hundred');
+    assert.equal(count('mcp_outcome'), 150, 'a request with the secret path always has its line');
+    assert.equal(count('signal'), 150);
+    mock.timers.tick(60_000);
+    assert.deepEqual(entries(flood).at(-1), { at: '2026-01-01T00:02:00.000Z', kind: 'repeated_requests', repeated_kind: 'mcp_inbound', route: 'other', status: 404, count: 4900, since: '2026-01-01T00:01:00.000Z' });
+    const before = entries(flood).length;
+    for (let minute = 0; minute < 10; minute++) { for (let i = 0; i < 500; i++) stray(i); mock.timers.tick(60_000); }
+    assert.equal(entries(flood).length, before + 10, 'a flood that goes on costs one line a minute');
+    mock.timers.tick(60_000);
+    stray(1);
+    assert.equal(entries(flood).at(-1).path_shape, '/<1>', 'after a quiet minute every line is written again');
+  } finally { mock.timers.reset(); }
+  console.log('PASS request log counts repeated requests of strangers instead of writing each one');
 
   for (const [key, option] of [['maxBytes', 'DALAN_LOG_MAX_BYTES'], ['keep', 'DALAN_LOG_KEEP']]) {
     for (const value of ['', 'no', 0, -1, 1.5, Infinity]) {

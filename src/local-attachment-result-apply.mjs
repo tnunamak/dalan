@@ -9,7 +9,7 @@ const fail=(local_code,message)=>{throw Object.assign(new Error(`${local_code}: 
 // `dalan apply` for a job bound to a local attachment (v2 §15.3 D3/D15, §15.4). The caller's checkout must still hold
 // exactly the sealed input; otherwise this is a typed conflict and nothing is written or recorded. The delta is written
 // first, then the bridge settles the verified acceptance and records applied; if the bridge refuses, the write is undone.
-export async function applyLocalAttachmentResult({id,dir,request,now=Date.now}) {
+export async function applyLocalAttachmentResult({id,dir,request,now=Date.now,dryRun=false}) {
   const top=spawnSync('git',['-C',dir,'rev-parse','--show-toplevel'],{encoding:'utf8',env:gitEnv(),timeout:10000});
   if(top.status!==0) fail('attachment_caller_conflict',`${dir} is not a git checkout; nothing was applied.`);
   const checkout=fs.realpathSync(top.stdout.trim());
@@ -27,6 +27,7 @@ export async function applyLocalAttachmentResult({id,dir,request,now=Date.now}) 
   }
   if(!proof.caller_matches) fail('attachment_caller_conflict',`${checkout} no longer matches the files sent with ${id}. Nothing was applied or recorded, and the job and its evidence are unchanged. Reconcile your changes yourself, or verify with dalan attachment verify --work ${id}.`);
   const files=delta.length?listPatchFiles(checkout,delta,gitEnv()):[];
+  if(dryRun) return {dir:checkout,files};
   const git=(args)=>spawnSync('git',['-C',checkout,...args],{input:delta,env:gitEnv(),timeout:30000,encoding:'utf8'});
   if(delta.length) {
     proof.assertCallerUnchanged();

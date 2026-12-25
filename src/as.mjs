@@ -587,7 +587,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     stop() { return { closed: store.closeWindow() }; },
     pending() {
       const window = store.window();
-      return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString() } : null, pending: window ? store.pendingPairings().filter(p => p.worker === window.worker).map(p => ({ ...pendingView(p), ...planView(p, window) })) : [] };
+      return { authorization_endpoint_fingerprint: fingerprint(issuer + '/auth'), window: window ? { worker: window.worker, expires_at: new Date(window.expires_at).toISOString(), ...(store.windowFull(window) ? { full: true } : {}) } : null, pending: window ? store.pendingPairings().filter(p => p.worker === window.worker).map(p => ({ ...pendingView(p), ...planView(p, window) })) : [] };
     },
     // Read-only: the connection an earlier approval of this code made, so a repeated approval after a lost reply can be answered.
     approvedPairing({ code }) {

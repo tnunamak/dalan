@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { ownerCheck } from '../src/projects.mjs';
 import { randomBytes } from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -893,6 +894,67 @@ test('a handoff cleanup error does not prevent trial shutdown or revocation repo
   } finally {
     mock.mock.restore();
   }
+});
+
+test('after a hard kill at a lasting address, the next start ends the old connection before it shows the link', async () => {
+  const connections = home => {
+    const file = ['.config/dalan/as.sqlite', '.config/dot-bridge/as.sqlite'].map(name => path.join(home, name)).find(name => fs.existsSync(name));
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare('SELECT connection_id, revoked_at FROM connections ORDER BY rowid').all(); } finally { db.close(); }
+  };
+  let bridge;
+  const start = () => hostedRun('hard-kill', { route: savedSetting('hard-kill'), spawnServer: (...args) => bridge = spawn(...args) });
+  const killed = await start();
+  let token, url;
+  try {
+    const opened = await approveAs(killed);
+    url = opened.url;
+    token = await opened.pairing.complete();
+    await killed.until(/Connection approved/);
+    bridge.kill('SIGKILL');
+    await killed.finished;
+  } finally { await killed.close(); }
+  assert.deepEqual(connections(killed.home).map(row => row.revoked_at), [null], 'the kill left the connection as it was');
+
+  const next = await start();
+  try {
+    assert.equal((await next.handoff()).url, url, 'the same address and the same secret');
+    const [old] = connections(next.home);
+    assert.notEqual(old.revoked_at, null, 'the old connection has ended');
+    const answer = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
+    assert.equal(answer.status, 401, 'the old app gets nothing');
+    const again = await approveAs(next);
+    await again.pairing.complete();
+    await next.until(/Connection approved/);
+  } finally { await next.close(); }
+});
+
+test('the notice of a full sign-in window comes once each time the window fills', () => {
+  const said = [], look = tryInternals.fullWindowNotice(line => said.push(line), 'the reset command');
+  for (const window of [undefined, { registrations: 4 }, { full: true }, { full: true }]) look(window);
+  assert.equal(said.filter(line => /window is full/.test(line)).length, 1);
+  assert.ok(said.join('\n').includes('the reset command'));
+  look({ registrations: 0 }); look({ full: true });
+  assert.equal(said.filter(line => /window is full/.test(line)).length, 2, 'a window that fills again says it again');
+});
+
+test('a full sign-in window says so in the terminal, and the printed command makes room again', async () => {
+  const run = await hostedRun('window-full');
+  try {
+    const { url } = await run.handoff();
+    await run.until(/Waiting for sign-in/);
+    const register = () => fetch(url.replace(/\/mcp$/, '/oauth/reg'), { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [CHATGPT_CALLBACK], client_name: 'Someone', token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] }) });
+    for (let i = 0; i < 5; i++) assert.equal((await register()).status, 201);
+    assert.equal((await register()).status, 429);
+    const command = (await run.until(/The sign-in window is full, so Dalan refuses any new sign-in\.[^\n]*\n  (DALAN_HOME=[^\n]+ connect reset)\n/))[1];
+    const reset = spawnSync('sh', ['-c', command], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: os.homedir() } });
+    assert.equal(reset.status, 0, reset.stderr);
+    const { pairing } = await approveAs(run);
+    await pairing.complete();
+    await run.until(/Connection approved/);
+  } finally { await run.close(); }
 });
 
 test('route loss during approval revokes connections and closes bridge and gate', async () => {

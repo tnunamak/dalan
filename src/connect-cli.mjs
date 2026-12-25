@@ -51,7 +51,8 @@ export function ownCommands(text, env = process.env, argv1 = process.argv[1]) {
 export function formatPending(result, { verbose = false, command = dalanCommand() } = {}) {
   if (!result.window) return `No pairing window is open. Run: ${command} connect start --worker NAME`;
   const open = `Pairing window open for worker ${result.window.worker} until ${result.window.expires_at}`;
-  if (!result.pending.length) return `${open}\nNo pending connections.`;
+  const noRoom = result.window.full ? `\nThe window is full, so a new sign-in is refused. To drop the waiting ones and make room: ${command} connect reset` : '';
+  if (!result.pending.length) return `${open}\nNo pending connections.${noRoom}`;
   const lines = [];
   for (const p of result.pending) {
     const full = verbose || !p.approval;
@@ -68,7 +69,7 @@ export function formatPending(result, { verbose = false, command = dalanCommand(
     if ((p.native || p.approval) && p.plan_facts?.replaces_connection) lines.push('            add --replace to end the current sign-in');
   }
   if (result.pending.length > 1) lines.push('', severalWaiting(command));
-  lines.push('', verbose ? open : `${open} (--verbose: all IDs)`);
+  lines.push('', `${verbose ? open : `${open} (--verbose: all IDs)`}${noRoom}`);
   return lines.join('\n');
 }
 

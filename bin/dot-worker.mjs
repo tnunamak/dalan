@@ -1990,12 +1990,15 @@ async function main() {
       break;
     }
     case 'apply': {
-      const id=refuseUnknownOptions('apply',{flags:['--json','--release'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
+      const id=refuseUnknownOptions('apply',{flags:['--json','--release','--dry-run'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
         if(!value||value.startsWith('--')) throw new Error('--dir requires a path');
       }});
-      if(!id) throw new Error('apply requires request id (optional --dir PATH, default the current directory; --release gives up an uncertain apply)');
+      if(!id) throw new Error('apply requires request id (optional --dir PATH, default the current directory; --dry-run writes nothing; --release gives up an uncertain apply)');
+      const dryRun=args.includes('--dry-run');
+      if(dryRun&&args.includes('--release')) throw new Error('--dry-run and --release cannot go together');
       const headers={'x-owner-capability':receipt(id).token};
-      const got=await request('/get?id='+encodeURIComponent(id),'GET',null,headers);
+      // A dry run only peeks: a normal read would mark the result as read.
+      const got=await request('/get?id='+encodeURIComponent(id)+(dryRun?'&peek=1':''),'GET',null,headers);
       const open=got.apply?.state==='applying';
       if(args.includes('--release')) {
         // Gives up an uncertain apply on purpose, without writing or restoring any file. The job stays not applied.
@@ -2008,9 +2011,17 @@ async function main() {
       assertPatchToApply(got.report,id);
       indexArtifacts(id,got);
       const dir=path.resolve(option('--dir')??process.cwd());
+      // Says which files an apply would write, and which of them can run later, while nothing is written or recorded.
+      const preview=(top,files,artifact)=>{
+        result={request_id:id,applied:false,dry_run:true,dir:top,files,...(artifact?{artifact_id:artifact}:{})};
+        const warning=warnLater(result);
+        if(!json) { result=`would apply ${files.length} file${files.length===1?'':'s'} in ${top}; nothing was written or recorded\n${files.map(f=>'  '+f).join('\n')}${warning}`
+          +(artifact?`\nTo read the patch first: dalan artifact ${artifact} --output NEW_FILE`:''); plainOutput=true; }
+      };
       if(got.report?.workspace_evidence?.local_attachment) {
         // A job that used sent local changes applies only onto a checkout that still holds exactly those changes.
-        result=await applyLocalAttachmentResult({id,dir,request:(route,method,payload)=>request(route,method,payload,headers)});
+        result=await applyLocalAttachmentResult({id,dir,dryRun,request:(route,method,payload)=>request(route,method,payload,headers)});
+        if(dryRun) { preview(result.dir,result.files,got.report.workspace_evidence.patch_artifact?.artifact_id); break; }
         const warning=warnLater(result);
         if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}${warning}`; plainOutput=true; }
         break;
@@ -2039,6 +2050,7 @@ async function main() {
           ({artifact:art,patch}=selected);
         }
         const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
+        if(dryRun) { preview(dir,applyPatch({...patchArgs,checkOnly:true}),art.artifact_id); break; }
         // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
         // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
         // share one transaction, so a correction that landed since any earlier read makes it refuse and nothing is written. The

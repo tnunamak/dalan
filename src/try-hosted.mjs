@@ -190,7 +190,7 @@ export async function runHosted(args) {
 
 async function runHostedAttempt({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }, attempt) {
   attempt.retry = false;
-  const { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
+  const { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -474,6 +474,9 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     errorContext.started = true;
     const secret = readSecret();
     registerSecret(secret);
+    // A trial that was killed did not end its connection. With the same address the app of that run could go on without a new
+    // approval, so end it before anything else. A normal stop has done this already.
+    if (!freshHome) await dalan(['connect', 'revoke', HOSTED_WORKER]).catch(error => { if (!isTrialRevocationAbsent(error)) throw error; });
     const mcpUrl = `${origin}/${secret}/mcp`;
     const shownResource = `${origin}/<secret>/mcp`;
     const urlFile = path.join(home, 'resource-url');
@@ -585,6 +588,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
 
     const showPrompt = () => say(`Finish sign-in in its browser tab, then enable "${CONNECTOR_NAME}" in a chat. Paste this into the chat:\n${hostedPrompt(requestId, phrase)}`);
     const seen = new Set();
+    const tellWhenFull = fullWindowNotice(say, ownCommand('connect', 'reset'));
     let reminded = 0, retryNow = false, stage = 'signin';
     let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
     const stageNote = () => ({
@@ -633,6 +637,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       if (current.status === 'queued') {
         let view = await pendingNow();
         if (!view.window) { await openSignIn({ dalan, worker: HOSTED_WORKER, say, clock }); view = await pendingNow(); }
+        if (stage === 'signin') tellWhenFull(view.window);
         for (const attempt of view.pending) {
           if (seen.has(attempt.code)) continue;
           seen.add(attempt.code);

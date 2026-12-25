@@ -10,6 +10,32 @@ function positiveInteger(value, name) {
   return n;
 }
 
+const REPEATS = 100, MINUTE = 60_000;
+// Anyone who finds the public address can cause these lines without the secret. Without a limit a flood of them pushes the
+// owner's own lines out of the retained files. The path and the client name are not part of what is equal: the sender picks them.
+const fromStranger = ({ kind, status }) => status >= 400 && (kind === 'mcp_inbound' || kind === 'signal');
+function countRepeats(write) {
+  const runs = new Map();
+  const startMinute = (key, about, room) => {
+    const run = { room, left: 0, since: new Date().toISOString() };
+    runs.set(key, run);
+    setTimeout(() => {
+      runs.delete(key);
+      if (!run.left) return;
+      startMinute(key, about, 0); // a flood that goes on gets one line a minute, not another hundred
+      try { write({ kind: 'repeated_requests', ...about, count: run.left, since: run.since }); } catch { /* no request waits for this line */ }
+    }, MINUTE).unref();
+    return run;
+  };
+  return entry => {
+    if (!fromStranger(entry)) return write(entry);
+    const { kind, route, status } = entry, key = JSON.stringify([kind, route, status]);
+    const run = runs.get(key) ?? startMinute(key, { repeated_kind: kind, route, status }, REPEATS);
+    if (run.room > 0) { run.room--; return write(entry); }
+    run.left++;
+  };
+}
+
 // One writer per bridge. Rotation and the complete append run synchronously, so no other
 // log call can interleave them. No open descriptor survives a rename.
 export function createRequestLog(file, {
@@ -21,7 +47,7 @@ export function createRequestLog(file, {
   keep = positiveInteger(keep, 'DALAN_LOG_KEEP');
   let bytes = 0;
   try { bytes = fs.statSync(file).size; } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return entry => {
+  return countRepeats(entry => {
     const line = JSON.stringify(redactLogEntry({ at: new Date().toISOString(), ...entry })) + '\n';
     // The crossing line stays whole; the next append starts a fresh file. This also
     // rotates an oversized existing log on the first write after a restart.
@@ -37,7 +63,7 @@ export function createRequestLog(file, {
     }
     fs.appendFileSync(file, line, { mode: 0o600 });
     bytes += Buffer.byteLength(line);
-  };
+  });
 }
 
 // Discover retained history independently of the writer's current KEEP setting.

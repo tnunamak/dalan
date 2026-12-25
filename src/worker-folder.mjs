@@ -18,7 +18,7 @@ export const NOT_HANDED_OUT = 'Dalan does not hand out this change, because it h
 // Beside the working folder `work`, what this program itself puts into a job's folder has a folder of its own, with these
 // names in it. Anything else in either place is the command's.
 const OWN = 'dalan';
-const OWN_FILES = new Set(['source.git', 'branches.git', 'index', 'sender.patch', 'changes.patch', 'check.index']);
+const OWN_FILES = new Set(['source.git', 'branches.git', 'index', 'sender.patch', 'changes.patch', 'check.index', 'check.git']);
 const run = promisify(execFile);
 const named = files => `${files.slice(0, NAMES_SHOWN).join(', ')}${files.length > NAMES_SHOWN ? ` and ${files.length - NAMES_SHOWN} more` : ''}`;
 const firstLine = text => String(text).split('\n').find(line => line.trim())?.trim() ?? '';
@@ -144,13 +144,20 @@ export async function prepareFolder(assignment, folder, env, { allowAgentSetting
   }
 }
 
-// Git on a folder after the command. The repository is named, so nothing that the command left chooses another one, and
-// the index is this program's own, so nothing that the command told its index hides a change.
-function checker(folder, env) {
-  const work = path.join(folder, 'work'), index = path.join(folder, OWN, 'check.index');
+// Git on a folder after the command. The files are read with a repository of this program's own: git runs the programs
+// that a repository's settings name (filters), and the command wrote the settings of the one in `work`. That one is only
+// asked for its objects, and with `theirs` for its commits, which runs none of them. The index is this program's own too, so
+// nothing that the command told its index hides a change. `again` goes on with the repository that `folderPatch` made.
+async function checker(folder, env, again = false) {
+  const work = path.join(folder, 'work'), index = path.join(folder, OWN, 'check.index'), repository = path.join(folder, OWN, 'check.git');
+  // A link here would lead what is read or written below out of the job's folder.
+  for (const dir of [work, path.join(folder, OWN)]) if (!fs.lstatSync(dir).isDirectory()) throw new Error(`${dir} is not a folder any more`);
   // LC_ALL: git's warnings are read below.
-  const settings = { ...gitEnv(env), LC_ALL: 'C', GIT_CEILING_DIRECTORIES: folder, GIT_DIR: path.join(work, '.git'), GIT_WORK_TREE: work, GIT_INDEX_FILE: index };
-  const config = ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.quotePath=false', '-c', 'core.fileMode=true'];
+  const settings = { ...gitEnv(env), LC_ALL: 'C', GIT_CEILING_DIRECTORIES: folder, GIT_DIR: repository, GIT_WORK_TREE: work, GIT_INDEX_FILE: index };
+  const config = ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.quotePath=false', '-c', 'core.fileMode=true',
+    '-c', 'log.showSignature=false']; // it would start the program that the settings name for signatures
+  const theirs = async args => (await git(work, [...config, ...args], { ...settings, GIT_DIR: path.join(work, '.git') })).trim();
+  if (!again) await make();
   const raw = (args, encoding) => git(work, [...config, ...args], settings, encoding);
   const text = async args => (await raw(args)).trim();
   // Git leaves out a folder that it cannot open and only warns. What it cannot see must not count as not there.
@@ -164,7 +171,17 @@ function checker(folder, env) {
   const indexOf = async commit => { fs.rmSync(index, { force: true }); await raw(['read-tree', commit]); };
   // The files as they are now, as a tree of git. Files that the repository ignores are not in it.
   const now = async base => { await indexOf(base); await whole(['add', '-A']); return text(['write-tree']); };
-  return { work, raw, text, list, indexOf, now };
+  return { work, repository, raw, text, list, theirs, indexOf, now };
+
+  async function make() {
+    const [objects, ...lists] = (await theirs(['rev-parse', '--git-path', 'objects', '--git-path', 'info/exclude', '--git-path', 'info/attributes'])).split('\n').map(name => path.resolve(work, name));
+    fs.rmSync(repository, { recursive: true, force: true });
+    await run('git', ['init', '-q', '--bare', '--template=', repository], { env: { ...gitEnv(env), GIT_CEILING_DIRECTORIES: folder } });
+    fs.writeFileSync(path.join(repository, 'objects', 'info', 'alternates'), `${objects}\n`);
+    // What the command or its agent chose to leave out of git stays left out. These two lists name no program.
+    fs.mkdirSync(path.join(repository, 'info'), { recursive: true });
+    for (const list of lists) if (fs.lstatSync(list, { throwIfNoEntry: false })?.isFile()) fs.copyFileSync(list, path.join(repository, 'info', path.basename(list)));
+  }
 }
 
 const DIFF = ['diff', '--binary', '--full-index', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
@@ -173,7 +190,7 @@ const DIFF = ['diff', '--binary', '--full-index', '--no-renames', '--no-color', 
 // sent as text, so git writes a file that is not UTF-8 as a binary patch. The patch is then tried on the start: it must
 // give exactly the folder's files, or nothing of it is sent.
 export async function folderPatch(folder, start, env) {
-  const { work, raw, list, text, indexOf, now } = checker(folder, env);
+  const { repository, raw, list, text, indexOf, now } = await checker(folder, env);
   const tree = await now(start.base);
   const files = await list(['diff', '--name-only', '--no-renames', '-z', start.base, tree, '--']);
   const diff = only => raw([...DIFF, start.base, tree, '--', ...only], 'buffer');
@@ -187,16 +204,15 @@ export async function folderPatch(folder, start, env) {
     const parts = unreadableParts(bytes, files);
     const unreadable = parts ? [...parts.keys()] : [];
     if (!parts) for (const file of files) if (!isUtf8(await diff([`:(literal)${file}`]))) unreadable.push(file);
-    const info = path.join(work, '.git', 'info');
-    fs.mkdirSync(info, { recursive: true });
-    fs.appendFileSync(path.join(info, 'attributes'), `\n${unreadable.map(binaryAttribute).join('')}`);
+    fs.appendFileSync(path.join(repository, 'info', 'attributes'), `\n${unreadable.map(binaryAttribute).join('')}`);
     bytes = await diff([]);
     if (!isUtf8(bytes)) throw fault('patch_does_not_apply', 'a changed file is not UTF-8 text, and git would not write it as a binary patch');
   }
   const patch = bytes.toString('utf8');
   if (patch) {
     const file = path.join(folder, OWN, 'changes.patch');
-    fs.writeFileSync(file, patch);
+    fs.rmSync(file, { force: true }); // it may be a link of the command's
+    fs.writeFileSync(file, patch, { flag: 'wx' });
     await indexOf(start.base);
     await raw(['apply', '--cached', '--whitespace=nowarn', file]);
   }
@@ -209,7 +225,7 @@ const few = names => names.length > NAMES_SHOWN ? `${names.slice(0, NAMES_SHOWN)
 // What in the folder differs from the start and is not in `have`, the tree of the files that Dalan has (null: none).
 // `kept` says it in words; `ignored` names the files that the repository ignores, by their first folder.
 export async function folderLeft(folder, start, have, env) {
-  const { work, raw, text, list, now } = checker(folder, env);
+  const { work, text, list, theirs, now } = await checker(folder, env, have !== null);
   const tree = await now(start.base), atStart = await text(['rev-parse', `${start.base}^{tree}`]);
   const kept = [];
   if (tree !== atStart && tree !== have) kept.push(`changed files: ${few(await list(['diff', '--name-only', '--no-renames', '-z', have ?? atStart, tree, '--']))}`);
@@ -217,13 +233,13 @@ export async function folderLeft(folder, start, have, env) {
   // Commits that the patch stands for are those the folder is on, and only when what they give is what Dalan has, and
   // differs from the start: a commit whose content was changed again since is not in the patch. When one of them puts a
   // file back as it was at the start, the work of an earlier one is gone from the patch: it then stands for the last only.
-  const covered = have !== null && have !== atStart && await text(['rev-parse', 'HEAD^{tree}']) === have;
-  const last = covered && await tookBack() ? await text(['rev-parse', 'HEAD']) : null;
-  const stashed = await text(['rev-parse', '-q', '--verify', 'refs/stash'])
-    .then(async () => (await text(['rev-list', '-g', 'refs/stash'])).split('\n'), error => { if (error.code !== 1) throw error; return []; });
-  const made = (await text(['rev-list', '--all', '--reflog', 'HEAD', '--not', ...start.commits, ...stashed, ...(covered && !last ? ['HEAD'] : [])])).split('\n').filter(commit => commit && commit !== last);
+  const covered = have !== null && have !== atStart && await theirs(['rev-parse', 'HEAD^{tree}']) === have;
+  const last = covered && await tookBack() ? await theirs(['rev-parse', 'HEAD']) : null;
+  const stashed = await theirs(['rev-parse', '-q', '--verify', 'refs/stash'])
+    .then(async () => (await theirs(['rev-list', '-g', 'refs/stash'])).split('\n'), error => { if (error.code !== 1) throw error; return []; });
+  const made = (await theirs(['rev-list', '--all', '--reflog', 'HEAD', '--not', ...start.commits, ...stashed, ...(covered && !last ? ['HEAD'] : [])])).split('\n').filter(commit => commit && commit !== last);
   if (made.length) {
-    const tips = (await text(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads', 'refs/tags'])).split('\n')
+    const tips = (await theirs(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads', 'refs/tags'])).split('\n')
       .map(line => line.split(' ')).filter(([commit, name]) => made.includes(commit) && !/^dalan-(base|head)$/.test(name)).map(([, name]) => name);
     kept.push(`${made.length} commit${made.length === 1 ? '' : 's'}${tips.length ? ` (${few(tips)})` : ''}`);
   }
@@ -246,7 +262,7 @@ export async function folderLeft(folder, start, have, env) {
 
   async function tookBack() {
     const first = new Map((await list(['ls-tree', '-r', '-z', start.base])).map(line => [line.slice(line.indexOf('\t') + 1), line.slice(0, line.indexOf('\t')).replace(/ \w+ /, ' ')]));
-    const steps = await list(['log', '--raw', '--no-abbrev', '--no-renames', '-m', '-z', '--format=', 'HEAD', '--not', ...start.commits]);
+    const steps = (await theirs(['log', '--raw', '--no-abbrev', '--no-renames', '-m', '-z', '--format=', 'HEAD', '--not', ...start.commits])).split('\0').filter(Boolean);
     // Two entries for each file of each commit: what it became, and its name.
     for (let at = 0; at < steps.length; at += 2) {
       const [, mode, , id] = steps[at].trim().split(' '), name = steps[at + 1];

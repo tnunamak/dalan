@@ -476,6 +476,8 @@ export class AsStore {
   // ---- pairings --------------------------------------------------------------------------------------------------
   // Idempotent for one interaction: a page reload shows the same code.
   interactionsFull() { return this.db.prepare("SELECT count(*) n FROM oidc WHERE model='Interaction' AND expires_at>?").get(this.now()).n >= this.limits.interactions; }
+  // The next app or sign-in is refused, although the window is open: anyone with the connector URL can use up its places.
+  windowFull(window) { return window.registrations >= this.limits.registrations || this.interactionsFull(); }
   // Unapproved attempts (pending pairings and their interactions). Attempts being approved or already approved are kept.
   purgeUnapproved() { return this.tx(() => this.#purgeUnapproved()); }
   #purgeUnapproved() {
