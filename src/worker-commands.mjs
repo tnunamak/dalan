@@ -1,0 +1,30 @@
+// A worker whose own computer has no room left can still read and write code, but its shell does not start. A job that it is
+// sent to run something comes back empty. Until it shows a command that ran, or an hour has passed, such jobs go elsewhere.
+import { isDiskFull } from './disk-full.mjs';
+
+export const CANNOT_RUN_MS = 60 * 60_000;
+// Only a job whose worker runs the commands: the checks of `host` run on the owner's computer, and `none` asks for no run.
+export const needsCommands = execution => execution === 'worker';
+
+// {at, reason} or null, from the newest report of the last hour in which this worker gave up a job as impossible for it. A report
+// that completed is no proof either way: reviews of code quote the same error, and a job can be done without any command.
+export function cannotRunCommands(db, worker, nowMs) {
+  const blocked = db.prepare(`SELECT created_at,summary,result FROM reports
+    WHERE created_at>=? AND worker=? AND outcome='blocked' AND (summary GLOB 'reason: other*' OR summary GLOB 'reason: tests_not_runnable*' OR summary GLOB 'reason: pin_unavailable*')
+    ORDER BY created_at DESC,request_id DESC LIMIT 1`).get(new Date(nowMs - CANNOT_RUN_MS).toISOString(), worker);
+  if (!blocked || !isDiskFull(blocked.summary) && !isDiskFull(blocked.result)) return null;
+  // The worker lists what it ran with its exit code. One such command since then shows that its shell works again.
+  const ran = db.prepare(`SELECT 1 FROM reports r WHERE r.created_at>? AND r.worker=?
+    AND EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=r.request_id AND w.claim_id=r.claim_id) LIMIT 1`).get(blocked.created_at, worker);
+  return ran ? null : { at: blocked.created_at, reason: 'no space left' };
+}
+
+const clock = at => `${new Date(at).toISOString().slice(11, 16)} UTC`;
+export const cannotRunWords = (worker, { at, reason }) => `${worker} could not run commands at ${clock(at)} (${reason})`;
+
+// What the reply to a send says when the job needs commands and its worker cannot run them. `other`: a worker that could take it.
+export function cannotRunWarning(worker, state, other = null) {
+  return `${cannotRunWords(worker, state)}, and this job needs them. It can still read and write code. ` + (other
+    ? `Worker "${other}" can run them; you may name it for a new send.`
+    : 'Free space on its computer, or send a job that needs no command.');
+}

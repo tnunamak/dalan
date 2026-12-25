@@ -82,6 +82,7 @@ import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor 
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { cannotRunWarning, needsCommands } from './worker-commands.mjs';
 import {resolveContinuingWorker,choosableWorkers,earlierWorkerRefusal,pickupWarningFor} from './workers.mjs';
 import {publicTitleWarnings} from './public-text.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -3933,16 +3934,19 @@ const adminServer=http.createServer(async(req,res)=>{
       const unnamed=!continuingSelection&&redeliveryLimits.carryJobs&&body.worker===undefined&&body.relationship_id===undefined&&
         body.subagent_id===undefined&&subagentGrant===null&&revises===null&&follows===null&&supersedes===null&&
         !Object.hasOwn(payload,'protocol')&&!workers.legacy&&ownWorkers(workers).length>1;
+      // A worker that cannot run commands now gets no job that needs them while another one fits.
+      const lacksCommands=name=>needsCommands(executionFor(name).effective)?store.cannotRunCommands(name):null;
+      const ableFirst=(list,nameOf=x=>x)=>{ const able=list.filter(x=>!lacksCommands(nameOf(x))); return able.length?able:list; };
       const pickWorker=()=>{
         const names=choosableWorkers(workers,payload.execution_scope);
         const who={consumer:consumer??null,scope:payload.execution_scope};
         const ranked=preferredWorkers(store,names,who).map(w=>candidate(w,true)).filter(Boolean);
-        if(ranked.length) return resolveContinuingWorker({candidates:ranked,refusals});
+        if(ranked.length) return resolveContinuingWorker({candidates:ableFirst(ranked,c=>c.worker),refusals});
         // Nothing is connected yet: queue for a worker that is allowed, as a named submit would.
         const fits=preferredWorkers(store,names,who).filter(w=>!tooLongFor(redeliveryLimits.workerLongestStatedMinutes,w,statedMinutes)&&
           allowedNow(store,w,payload,{execution:executionFor(w).effective,requiredCapabilities}));
         // One whose relationship ended is picked only when no other fits; the send then says why it is refused.
-        const allowed=fits.find(w=>!relationshipEnded(w))??fits[0];
+        const allowed=ableFirst(fits.filter(w=>!relationshipEnded(w)))[0]??fits[0];
         if(allowed) return allowed;
         const why=[...refusals].map(([w,m])=>`${w}: ${m}`).join('; ');
         throw new Error(`no worker is allowed for this job${why?` (${why})`:''}; allow one with dalan worker allow NAME OWNER/REPO, or name a worker with --worker NAME`);
@@ -3957,7 +3961,7 @@ const adminServer=http.createServer(async(req,res)=>{
         : continuingSelection&&!legacyContinuing
         ? resolveContinuingWorker({pin:body.worker,boundTarget:routingBinding,autoAllowed,refusals,
             candidates:routingBinding?[]:body.worker!==undefined?[candidate(body.worker)].filter(Boolean):
-              autoAllowed?preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean):[],
+              autoAllowed?ableFirst(preferredWorkers(store,autoCandidates(),{consumer,scope:payload.execution_scope}).map(w=>candidate(w,true)).filter(Boolean),c=>c.worker):[],
             unavailableCandidate,
             pinnedEnded:!routingBinding&&body.worker!==undefined?pinnedEnded(body.worker):undefined,
             unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
@@ -4155,7 +4159,15 @@ const adminServer=http.createServer(async(req,res)=>{
       const submissionWarnings=[...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
-      if(dryRun)warnUntested();
+      const warnNoCommands=()=>{
+        const state=!retry&&needsCommands(jobExecution)?store.cannotRunCommands(assignedWorker):null;
+        if(!state)return;
+        let other=null; // a name to offer; a failed look offers none
+        try { other=preferredWorkers(store,ownWorkers(workers).filter(w=>w!==assignedWorker&&!lacksCommands(w)),{consumer:consumer??null,scope:payload.execution_scope})
+          .map(w=>candidate(w,true,false)).find(c=>c&&['push','poll'].includes(c.evidenced_mode)&&c.free_lanes>0)?.worker??null; } catch {}
+        submissionWarnings.push(cannotRunWarning(assignedWorker,state,other));
+      };
+      if(dryRun){warnUntested();warnNoCommands();}
       if(dryRun) {
         // This request is still identified and authorized as an exact retry by
         // checkRetry above. A hypothetical preference is never stored or usable
@@ -4226,6 +4238,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const hostProposal=chooseImplicitHost();
       if(hostProposal){applyImplicitHost(hostProposal);readiness=order?.check_readiness??null;}
       else warnUntested();
+      warnNoCommands();
       mutationMayHaveCommitted=true;
       let result;
       try {

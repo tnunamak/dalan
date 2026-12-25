@@ -1,6 +1,7 @@
 // The short, plain `dalan status` output. Pure: it reads the /status document and returns text. `dalan status --json`
 // prints the full document instead, so nothing here is a contract for scripts.
 
+import { cannotRunWords } from './worker-commands.mjs';
 import path from 'node:path';
 import { docsUrl } from './docs-url.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -170,6 +171,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const mode = w.wake_mode;
     if (mode) lines.push(`Worker ${terminalSafeLine(name)} wake mode: ${terminalSafeLine(mode.evidenced_mode)}${mode.declared_mode ? ` (owner declared ${terminalSafeLine(mode.declared_mode)})` : ''}${mode.unattended ? '' : ', not unattended'}. ${terminalSafeLine(mode.evidence)}`);
   }
+  for(const [name,w] of byWorker) if(w.cannot_run_commands) lines.push(`Worker ${terminalSafeLine(cannotRunWords(name,w.cannot_run_commands))}. Jobs that need them go to another worker if one is allowed.`);
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
@@ -243,7 +245,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
       sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
       waitingTurn:w.pickup?.waiting_turn??0,
       capacityFull:w.pickup?.capacity_full===true,
-      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true };
+      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true, noCommands: w.cannot_run_commands ?? null };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
   const oldestMs = status?.oldest_queue_age_ms ?? null;
@@ -305,6 +307,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   if (workers.length) lines.push('', 'Workers', ...workers.map(w => `  ${w.name.padEnd(width)}  ${[
     w.sinceCall === null ? 'never connected' : `last seen ${age(w.sinceCall)} ago`, `${w.queued} waiting${waitingDetail(w.queued && waiting.length === 1 ? oldestMs : null, w.waitingTurn)}`,
     `${w.claimed} in progress`, `${w.finished} finished`].join(' · ')}`));
+  for (const w of workers) if (w.noCommands) lines.push(terminalSafeLine(`${cannotRunWords(w.name, w.noCommands)}. It still gets jobs that only read or write code.`));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push('', cancelled);
   // With a long history the results are counted only every few minutes; say so instead of a plain "nothing".
