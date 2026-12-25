@@ -915,11 +915,11 @@ export class Store {
       this.ensureReadIndexes();
       this.ensureMessageRepeatColumns();
       this.pullQueue=new PullQueue(this);
-      this.initializeLeaseClock();
       this.initializeSubscriptionStorage();
       // An injected wall clock with no injected elapsed clock has no elapsed witness for the W4 authority clock.
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),elapsedWitness:!(options.now&&!options.elapsedNow),...options.settlement});
       installClockWitness(this.db);
+      this.initializeLeaseClock();
       this.inputs=createInputs(this,{repoObject:options.inputRepoObject??defaultInputRepoObject()});
       this.inputAuthority=createInputAuthority(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
@@ -2099,6 +2099,7 @@ export class Store {
     } catch { throw new Error('subscription encrypted storage could not be opened'); }
   }
   initializeLeaseClock() {
+    this.startedUnsure=this.settlement.readClock().status==='unverified';
     // A claim in flight across the upgrade has no persisted deadline. Write the one its activity and lease imply, so a
     // break extends it and every reader judges it by the same deadline.
     // Only claims whose assignment is still claimed are in flight. A claim row keeps state 'active' after its job
@@ -2110,13 +2111,28 @@ export class Store {
         const deadline=Date.parse(this.normalLeaseExpiresAt(claim));
         if(Number.isFinite(deadline)) this.db.prepare('UPDATE claims SET lease_deadline_at=? WHERE request_id=? AND lease_deadline_at IS NULL').run(iso(deadline),claim.request_id);
       }
-      if(!this.leaseBootId) return;
-      const current=this.monotonicNow();
-      for(const claim of this.db.prepare(`SELECT * FROM claims WHERE ${inFlight} AND (lease_boot_id IS NULL OR lease_boot_id<>?)`).all(this.leaseBootId)) {
-        const deadline=Date.parse(this.normalLeaseExpiresAt(claim));
-        const remaining=Number.isFinite(deadline)?Math.max(0,deadline-this.nowMs()):0;
-        this.db.prepare('UPDATE claims SET lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=?')
-          .run(this.leaseBootId,current+remaining,claim.request_id);
+      // After a computer restart the elapsed clock starts again and the wall clock can be wrong. While the time is not
+      // confirmed, no wall reading shows that a lease ended: the job stays reserved for its own lease from this start (or
+      // the shorter worker_post_start_hold_ms, as in the sweep). With a confirmed time the written deadline stands.
+      // Neither is longer than the lease itself, so a deadline written under a wrong clock cannot hold a job.
+      // Without a boot id a restart does not show, so every start looks at every open lease.
+      const now=this.nowMs(), holds=this.limits.workerPostStartHoldMs??{}, caps=this.limits.workerRunCapMs??{};
+      const redate=(deadline,full,floor=full)=>Math.min(now+full,this.startedUnsure?Math.max(deadline,now+floor):deadline);
+      const monotonic=deadline=>this.leaseBootId?this.monotonicNow()+Math.max(0,deadline-now):null;
+      for(const claim of this.db.prepare(`SELECT * FROM claims WHERE ${inFlight} AND (? IS NULL OR lease_boot_id IS NULL OR lease_boot_id<>?)`).all(this.leaseBootId,this.leaseBootId)) {
+        const written=Date.parse(this.normalLeaseExpiresAt(claim)), pending=this.handoffAwaitingStart(claim);
+        // A malformed deadline carries no authority; an open hold already keeps the job from a second worker.
+        const kept=!Number.isFinite(written)||!!this.stopUnprovedHold(claim.request_id,claim.claim_id);
+        const full=pending?written-Date.parse(claim.claimed_at):Math.min(this.claimLeaseMs(claim),claim.run_timeout_ms??Infinity);
+        const deadline=kept?written:redate(written,full,Math.min(full,holds[claim.worker]??Infinity));
+        if(this.leaseBootId) this.db.prepare('UPDATE claims SET lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=?')
+          .run(this.leaseBootId,monotonic(deadline||0),claim.request_id);
+        // The sweep reads the start window of a pending handoff from its written deadline, so that text stays.
+        if(!kept&&!pending&&deadline!==written) this.db.prepare('UPDATE claims SET lease_deadline_at=? WHERE request_id=?').run(iso(deadline),claim.request_id);
+        if(kept||!claim.run_cap_deadline_at) continue;
+        const capEnd=Date.parse(claim.run_cap_deadline_at), newCapEnd=redate(capEnd,caps[claim.worker]??this.claimLeaseMs(claim));
+        if(newCapEnd!==capEnd&&Number.isFinite(newCapEnd)) this.db.prepare('UPDATE claims SET run_cap_deadline_at=?,run_cap_boot_id=?,run_cap_monotonic_ms=? WHERE request_id=?')
+          .run(iso(newCapEnd),this.leaseBootId,monotonic(newCapEnd),claim.request_id);
       }
     });
   }
@@ -4298,7 +4314,9 @@ export class Store {
   claimUnworked(c) {
     const windowMs=this.startWindowMs(c.worker);
     if(windowMs===null||c.state!=='active'||!c.claim_id||c.run_timeout_ms!=null||this.isProtocolJob(c.request_id)||this.handoffAwaitingStart(c))return false;
-    if(this.nowMs()<Date.parse(c.claimed_at)+windowMs||this.callsInFlight.get(c.claim_id)>0||Date.parse(c.declared_expected_end_at)>this.nowMs())return false;
+    // A start that could not confirm the time counts the window from that start (see initializeLeaseClock).
+    const claimedMs=Date.parse(c.claimed_at), since=this.startedUnsure?Math.max(claimedMs,this.startedMs):claimedMs;
+    if(this.nowMs()<since+windowMs||this.callsInFlight.get(c.claim_id)>0||Date.parse(c.declared_expected_end_at)>this.nowMs())return false;
     return !this.claimWorkEvidence(c,windowMs);
   }
   // Cheap hand-back: an unworked claim goes back to the queue (reason unworked:, which spends no max_claim_expiries_per_job and
@@ -4362,13 +4380,15 @@ export class Store {
       throw Object.assign(new Error(`unstarted_claim_limit: ${this.unstartedClaimAdvice(subject,worker,id)}`),{code:'unstarted_claim_limit'});
   }
   refreshClaimActivity(id,claimId) {
-    const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+    const at=this.stamp(), claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
     if(this.db.prepare('SELECT 1 FROM pending_handoff_starts WHERE request_id=? AND claim_id=?').get(id,claimId)) {
       this.observeClaimActivity(id,claimId);
       return null;
     }
     const leaseMs=Math.min(claim?.lease_ms??this.limits.leaseMs,this.workerClaimLeaseCap(claim?.worker));
-    const deadline=Math.min(Date.parse(at)+leaseMs,claim.run_timeout_ms==null?Infinity:Date.parse(claim.claimed_at)+claim.run_timeout_ms);
+    // A restart with an unconfirmed time can have moved the run's end past claimed_at plus its limit; it stays where it was put.
+    const deadline=Math.min(Date.parse(at)+leaseMs,claim.run_timeout_ms==null?Infinity:
+      Math.max(Date.parse(claim.claimed_at)+claim.run_timeout_ms,this.leaseDeadlineClockMs(claim)||0));
     if(this.isProtocolJob(id)) {
       this.db.prepare('UPDATE claims SET last_claim_activity_at=? WHERE request_id=? AND claim_id=?').run(at,id,claimId);
       return null;
