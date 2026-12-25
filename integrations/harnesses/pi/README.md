@@ -6,7 +6,7 @@ command on PATH; use its trusted absolute path in place of `dalan` if needed.
 The owner makes these changes, once:
 
 ```sh
-pi mcp add dalan --exposure codemode -- dalan mcp
+pi mcp add dalan --exposure codemode -- env DALAN_TOOLS=full dalan mcp
 pi mcp list
 pi -e /absolute/trusted/dalan/integrations/harnesses/pi/dalan.mjs
 ```

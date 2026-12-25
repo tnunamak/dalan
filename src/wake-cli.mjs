@@ -165,7 +165,8 @@ export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env
   // session's own HOME, with CLAUDE_CONFIG_DIR removed.
   // Either way the turn gets the session's own HOME, so its tools (git, gh, ssh) see the owner's files, not the bridge home.
   const named=explicit!==false&&configDir, {CLAUDE_CONFIG_DIR:_inherited,...base}=env;
-  const childEnv={...base,...(home&&path.isAbsolute(home)?{HOME:home}:{}),...(named?{CLAUDE_CONFIG_DIR:configDir}:{})};
+  // The wake prompt names dalan_work_recover, which only the full tool list shows. The session's own servers inherit this.
+  const childEnv={...base,DALAN_TOOLS:'full',...(home&&path.isAbsolute(home)?{HOME:home}:{}),...(named?{CLAUDE_CONFIG_DIR:configDir}:{})};
   const from=fs.statSync(file).size, marker=wakeMarker(effectId);
   let failed=null, exited=false;
   const sawMarker=markerWatcher(file,from,marker);

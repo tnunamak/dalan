@@ -29,7 +29,7 @@ test('every refusal this change covers names its cause and the next step', () =>
   assert.doesNotMatch(adviceFor('relationship_ended').fix, /worker allow/);
   assert.match(adviceFor('sensitive_policy_unavailable').fix, /chmod 600/);
   assert.match(adviceFor('owner_request_refused').fix, /dalan get ID/);
-  assert.match(refusalText('capability_not_enabled', 'Tool x needs workspace tools.'), /^capability_not_enabled: Tool x needs workspace tools\. .*DALAN_ENABLE_WORKSPACE/);
+  assert.match(refusalText('capability_not_enabled', 'Tool x needs workspace tools.'), /^capability_not_enabled: Tool x needs workspace tools\. .*Ask your user to run `dalan service workspace on`/);
 });
 
 test('host checks on a platform other than Linux say so before asking for the opt-in', () => {

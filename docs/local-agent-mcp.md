@@ -34,13 +34,13 @@ On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot
 
 ## The short list
 
-With `DALAN_TOOLS=short` in the environment of `dalan mcp`, your agent sees eleven tools: `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_inbox`, `dalan_jobs`, `dalan_cancel`, `dalan_publish`, `dalan_status` and `dalan_more`. `dalan setup --client NAME` writes it into a new entry; to change an entry that already exists, add the variable or use `--replace-existing`. Without it you get the full list below.
+Your agent sees eleven tools: `dalan_submit`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_inbox`, `dalan_jobs`, `dalan_cancel`, `dalan_publish`, `dalan_status` and `dalan_more`. To show all the tools below, set `DALAN_TOOLS` to `full` in the environment of `dalan mcp`, in your agent's settings, and restart the agent. Up to version 0.9.119 an entry without the setting showed all tools.
 
 `dalan_more` lists the other tools, says how to use one, and runs one with the same checks as a direct call. It reads, or adds a note or a message to a job (a message only with the job's `request_id`). It does not send or cancel a job, answer a question, remove a message or record a verdict: it says which tool or command does that, and for a verdict it tells the agent to ask you.
 
-`dalan setup --client` leaves the setting out for OpenCode and VS Code Copilot when the packaged `@dalan` agent is in your user agents folder, because that agent needs the full list. `DALAN_TOOLS=full` says the same by hand.
+The packaged `@dalan` agents need the full list, and the settings that come with them ask for it. `dalan setup --client` does the same for OpenCode and VS Code Copilot when the packaged agent is in your user agents folder. If you copied such an agent earlier and typed the entry yourself, add `DALAN_TOOLS=full` to it.
 
-[Claude Code](clients/claude-code.md) entries typed by hand keep the full list, because a session that `dalan wake` resumes calls a tool that the short list does not show.
+A [Claude Code](clients/claude-code.md) plugin that was installed before this change keeps the full list, and so does a session that `dalan wake` resumes.
 
 ## Results after you close the session
 

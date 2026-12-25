@@ -12,7 +12,7 @@ test('Claude consumes the shared type and exact generated package',()=>{
   assert.deepEqual(readdirSync(join(root,'claude','agents')),['dalan.md']);
   for(const [path,bytes] of Object.entries(files))assert.equal(readFileSync(join(root,'claude',path),'utf8'),bytes);
   assert.equal(JSON.parse(files['.claude-plugin/plugin.json']).name,c.type);
-  assert.deepEqual(JSON.parse(files['.mcp.json']).mcpServers,{dalan:{type:'stdio',command:'dalan',args:['mcp']}});
+  assert.deepEqual(JSON.parse(files['.mcp.json']).mcpServers,{dalan:{type:'stdio',command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'}}});
   const agent=files['agents/dalan.md'];
   const yaml=agent.split('---')[1];
   assert.match(yaml,/model: haiku/);

@@ -10,10 +10,10 @@ export function claudeFiles({waitSeconds=120}={}){
   const json=value=>JSON.stringify(value,null,2)+'\n';
   const t=c.type,tools=c.tools.map(x=>'mcp__plugin_'+t+'_'+t+'__'+x).join(', ');
   if(t!=='dalan'||new Set(c.tools).size!==c.tools.length)throw Error('invalid canonical agent contract');
-  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine without paid quota; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
+  const description="Use Dalan proactively for self-contained GitHub repository tasks such as code changes, reviews, investigations, or test runs. A configured remote worker runs the task on its own machine, with that agent's own account and limits; you can keep working and collect the exact result later. Keep work local when it needs this machine's services or devices.";
   return {
     '.claude-plugin/plugin.json':json({name:t,description,version:'1.0.0'}),
-    '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp']}}}),
+    '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'}}}}),
     // Session start shows this session’s unread results once; session-start-inbox.mjs is quiet on any failure. Each prompt
     // the owner types records their presence for automatic continuation; user-prompt-present.mjs prints nothing and never blocks.
     'hooks/hooks.json':json({description:'Show finished Dalan results from earlier sessions once, at session start, and record that the owner is present when they type.',
