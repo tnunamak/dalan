@@ -37,11 +37,13 @@ npx @tnunamak/dalan try --local
 **2. Let opencode do the jobs.** Run this in a second terminal. With `--auto`, opencode works without asking you, but Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer.
 
 ```sh
-npm install -g opencode-ai
-DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --auto
+npm install -g --allow-scripts=@opencode/cli @opencode/cli
+DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --standalone --auto
 ```
 
-With opencode 2, write `opencode run --standalone --auto`; without `--standalone`, Dalan cannot stop its work.
+This installs opencode 2. `--allow-scripts` lets its package finish the installation, which npm 12 otherwise prevents. Without `--standalone`, Dalan cannot stop its work.
+
+If you already have opencode 1, the first line stops with `EEXIST`. Remove the old one with `npm uninstall -g opencode-ai` and run the line again. Or keep it, and use only the second line, without `--standalone`.
 
 Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report. The free model has a usage limit; when it is reached, Dalan says so in both places, and you can wait or let another agent do the job.
 
