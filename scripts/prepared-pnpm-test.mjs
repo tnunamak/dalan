@@ -129,6 +129,64 @@ test('a package resolution names one registry hash and nothing else, however it 
   for (const key of ["'x@https://example.invalid/x.tgz'", 'x@runtime:22.0.0', "'x@git+ssh://git@example.invalid/x.git#abc'", "'x@link:../x'", 'x', "'@../x@1.0.0'"])
     assert.ok(reasonOf(base({ 'pnpm-lock.yaml': packageWith('  ' + key + ':\n    resolution: {integrity: sha512-aaa}\n') })), key);
 });
+test('a field that pnpm does not write in that place of a lock is refused', () => {
+  const snapshot = entry => reasonOf(base({ 'pnpm-lock.yaml': lockText(['.']) + 'snapshots:\n  x@1.0.0:\n' + entry }));
+  assert.equal(snapshot('    dependencies: {z: 1.0.0}\n    optionalDependencies: {v: 1.0.0}\n    transitivePeerDependencies: [w]\n    optional: true\n'), null);
+  // pnpm joins a snapshot over its package, so each of these would replace the source that was checked.
+  for (const bad of ['resolution: {integrity: sha512-bbb, tarball: https://example.invalid/x.tgz}', 'resolution: {type: directory, directory: ../x}', 'resolution: {integrity: sha512-aaa}', 'id: y@1.0.0', 'patched: true'])
+    assert.match(snapshot('    ' + bad + '\n'), /unsupported \w+ field in a snapshot/, bad);
+  for (const bad of ['dependencies: {z: 1.0.0}', "dependencies: {z: 'link:../../x'}", 'optionalDependencies: {z: 1.0.0}', 'version: 1.0.0', 'patched: true', 'bin: x', 'name: y'])
+    assert.match(reasonOf(base({ 'pnpm-lock.yaml': packageWith('  x@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    ' + bad + '\n') })), /unsupported \w+ field in a package/, bad);
+  for (const bad of ['publishDirectory: ../x', 'dependenciesMeta: {x: {injected: true}}'])
+    assert.match(reasonOf(base({ 'pnpm-lock.yaml': importerWith(importerLine + '    ' + bad + '\n') })), /unsupported \w+ field in an importer/, bad);
+  for (const key of ['y@1.0.0', 'x@1.0.1', 'x@1.0.1(z@1.0.0)']) assert.match(reasonOf(base({ 'pnpm-lock.yaml': lockText(['.']) + `snapshots:\n  ${key}: {}\n` })), /snapshot without its package/, key);
+  assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lockText(['.']) + 'snapshots:\n  x@1.0.0(z@1.0.0(y@1.0.0)): {}\n' })), null);
+});
+test('a dependency name that is a path is refused in every place that names a dependency', () => {
+  const places = {
+    importer: name => importerWith(`    dependencies:\n      ${name}:\n        specifier: npm:x@1.0.0\n        version: x@1.0.0\n`),
+    snapshot: name => lockText(['.']) + `snapshots:\n  x@1.0.0:\n    dependencies:\n      ${name}: x@1.0.0\n`,
+    'optional snapshot': name => lockText(['.']) + `snapshots:\n  x@1.0.0:\n    optionalDependencies:\n      ${name}: x@1.0.0\n`,
+  };
+  for (const [place, lock] of Object.entries(places)) {
+    for (const name of ["'@types/node'", 'lodash.merge', 'JSONStream', 'a_b', "'@a-b/c.d_e'"]) assert.equal(reasonOf(base({ 'pnpm-lock.yaml': lock(name) })), null, place + ' ' + name);
+    for (const name of ["'../../../../planted'", "'../x'", "'..'", "'.'", "'.bin'", "'.pnpm'", "'/x'", "'a/b'", "'@a/../b'", "'@a/..'", "'@../b'", "'@a/b/c'", "'@/b'", "'@a/'", "'a\\b'", "'a b'", "''", "'_x'", 'node_modules', 'Node_Modules', "'@a/node_modules'"])
+      assert.match(reasonOf(base({ 'pnpm-lock.yaml': lock(name) })), /unsupported dependency name/, place + ' ' + name);
+  }
+  assert.ok(reasonOf(base({ 'pnpm-lock.yaml': packageWith("  'node_modules@1.0.0':\n    resolution: {integrity: sha512-aaa}\n") })));
+});
+test('a link in package.json must stand in the lock too, in the same group and letter for letter', () => {
+  const lock = respelled('specifier: 1.0.0\n        version: 1.0.0', "specifier: 'link:packages/w1'\n        version: 'link:packages/w1'");
+  const withManifest = manifest => reasonOf(base({ 'pnpm-lock.yaml': lock, 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0', ...manifest }) }));
+  assert.equal(withManifest({ dependencies: { x: 'link:packages/w1' } }), null);
+  for (const group of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) for (const value of ['link:../outside', 'portal:../outside', ' link:../outside', 'LINK:../outside'])
+    assert.match(withManifest({ [group]: { x: value } }), /does not match the importer lock/, group + value);
+  assert.match(withManifest({ peerDependencies: { x: 'link:packages/w1' } }), /does not match the importer lock/);
+  assert.match(withManifest({ dependencies: { y: 'link:packages/w1' } }), /does not match the importer lock/);
+});
+test('devEngines may only repeat the pinned pnpm release', () => {
+  const engine = packageManager => reasonOf(base({ 'package.json': JSON.stringify({ packageManager: 'pnpm@12.0.0', devEngines: { runtime: { name: 'node', version: '24' }, packageManager } }) }));
+  assert.equal(engine(undefined), null);
+  assert.equal(engine({ name: 'pnpm', version: '12.0.0', onFail: 'download' }), null);
+  for (const bad of [{ name: 'pnpm', version: '12.0.1' }, { name: 'pnpm', version: '^12.0.0' }, { name: 'pnpm' }, { name: 'yarn', version: '12.0.0' }, [{ name: 'pnpm', version: '12.0.0' }], 'pnpm@12.0.1', null])
+    assert.match(engine(bad), /another package manager/, JSON.stringify(bad));
+});
+test('the first document of a lock names only exact releases of pnpm', () => {
+  const release = ({ dep = 'pnpm', specifier = '12.0.0', version = '12.0.0', more = '', key = 'pnpm@12.0.0', field = '', snapshot = "optionalDependencies: {'@pnpm/exe.linux-x64': 12.0.0}" } = {}) =>
+    parseLock(`---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      '${dep}':\n        specifier: '${specifier}'\n        version: '${version}'\n${more}packages:\n  '${key}':\n    resolution: {integrity: sha512-aaa}\n${field}snapshots:\n  '${key}': {${snapshot}}\n---\n` + lockText()).error;
+  assert.equal(release(), undefined);
+  assert.equal(release({ dep: '@pnpm/exe', key: '@pnpm/exe@12.0.0-rc.1' }), undefined);
+  for (const [name, bad] of Object.entries({
+    'another package': { dep: 'evil' }, 'an alias': { version: 'evil@12.0.0' }, 'an alias specifier': { specifier: 'npm:evil@12.0.0' }, 'a range': { specifier: '^12.0.0' }, 'a path as name': { dep: '@pnpm/../../x' },
+    'a link': { specifier: 'link:../x', version: 'link:../x' }, 'another importer field': { more: '    dependencies: {}\n' }, 'another package key': { key: 'evil@12.0.0' }, 'another package field': { field: '    dependencies: {}\n' },
+    'another snapshot field': { snapshot: 'resolution: {integrity: sha512-bbb}' }, 'a snapshot dependency': { snapshot: 'dependencies: {evil: 1.0.0}' }, 'a snapshot alias': { snapshot: 'dependencies: {pnpm: evil@1.0.0}' },
+  })) assert.ok(release(bad), name);
+});
+test('a workspace glob that can reach outside the repository is refused', () => {
+  const globs = value => workspaceYamlReason(`packages: ['${value}']\n`);
+  for (const good of ['packages/*', './packages/*', '.', '**', '!**/test/**', 'packages/{a,b}', 'apps/*.site']) assert.equal(globs(good), null, good);
+  for (const bad of ['../*', 'packages/../../x', '!../x', '/etc/*', '!/etc', '~/x', 'C:/x', '.{.,}/x', '[.][.]/x', '@(.)./x', '..', 'a\\b']) assert.match(globs(bad), /outside the repository/, bad);
+});
 test('patches, settings and unknown sections of a lock are seen however they are spelled', () => {
   for (const key of ['patchedDependencies:', "'patchedDependencies':", '"patchedDependencies":', 'patchedDependencies :', 'patchedDependencies:\n ']) {
     const lock = lockText() + '\n' + key + ' {x@1.0.0: {hash: abc, path: patches/x.patch}}\n';
