@@ -4,14 +4,14 @@
 
 Harmless text no longer looks like a secret so often, and when Dalan does hold something back, it says where and what to do.
 
-- **Fewer false alarms about secrets.** A worker that reads your files finds far fewer ordinary lines hidden, and a file keeps its lines. A review of a folder goes ahead without the one file that may hold a secret, and you read which file was left out and why. A secret in a file that you named still stops the job.
-- **A refusal names the place.** It gives the file, the line and the kind of secret, never the secret itself. When a finished patch is held back, it also says what to ask the worker for.
+- **Fewer false alarms about secrets.** A worker that reads your files finds far fewer ordinary lines hidden, and a file usually keeps its line breaks when something in it is hidden. A review of a folder goes ahead without the one file that may hold a secret, and you read which file was left out and why. A secret in a file that you named still stops the job.
+- **A refusal names the place.** It gives the kind of secret and, when they are known and safe to repeat, the file and the line. It never gives the secret itself. When a finished patch is held back, it also says what to ask the worker for.
 - **A lost reply is no longer a riddle.** When you send a job and the reply gets lost, Dalan looks whether the job arrived and tells you. When nothing was sent, it says so. The same job sent twice at the same moment is one job, and both senders get a good answer.
 - **You hear when a worker's results get clearly worse.** You get one message with the numbers and two jobs to look at.
 - **An agent that waits gets the next question at once,** also when an older one no longer counts.
 - **Refusals that you can act on:** an unknown consumer name lists the accepted forms; when Dalan cannot tell which workers were made for other people's computers, it says so and lists none; a worker that finishes a cancelled job is asked to release it when it still takes a place.
-- **Dalan asks GitHub only once about a pull request that is merged.** Before, it asked every five minutes.
-- **`dalan wake threads status` names no thread whose helpers have all ended.**
+- **Dalan stops asking GitHub about a pull request that was merged as Dalan published it.** Before, it asked every five minutes.
+- **`dalan wake threads status` names no thread whose helpers are all settled in T3.**
 
 ## 0.9.128
 

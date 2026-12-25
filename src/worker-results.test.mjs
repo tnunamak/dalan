@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { historyState } from './restore-witness.mjs';
 import { Store } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { compareWorkerResults, workerResultRows, workerResultsAlerts } from './worker-results.mjs';
@@ -68,7 +72,7 @@ test('one message for a fall, again only after the results were steady',async t=
   const bad=[]; for(let i=0;i<20;i++) bad.push(f.add(i<7?'completed':'failed'));
   await f.look(false); assert.equal(f.sent.length,0,'the owner has switched alerts off');
   await f.look(true,HOUR); assert.equal(f.sent.length,0,'one look in three hours');
-  for(const key of ['worker_results_checked','worker_results:local']) f.store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,'damaged');
+  for(const name of ['worker_results_checked','worker_results_fall:local']) f.store.db.prepare('UPDATE alert_cursors SET value=? WHERE name=?').run('damaged',name);
   await f.look(); await f.look();
   assert.equal(f.sent.length,1);
   assert.equal(f.sent[0].message,`Results of local got worse: 7 of 20 (35%) of its latest code jobs came back whole, before that 80 of 100 (80%). Look at: dalan get ${bad[19]} and dalan get ${bad[18]}`);
@@ -76,4 +80,14 @@ test('one message for a fall, again only after the results were steady',async t=
   await f.look(); assert.equal(f.sent.length,1);
   for(let i=0;i<20;i++) f.add('failed');
   await f.look(); assert.equal(f.sent.length,2); assert.notEqual(f.sent[0].key,f.sent[1].key);
+});
+
+test('looking and telling leave the facts of a backup unchanged, so it can still be restored',async t=>{
+  const f=bridge(t);
+  for(let i=0;i<120;i++) f.add(i<100?(i%5?'completed':'failed'):(i<107?'completed':'failed'));
+  const dir=mkdtempSync(join(tmpdir(),'worker-results-')); t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const facts=name=>{const file=join(dir,name);f.store.db.prepare('VACUUM INTO ?').run(file);return historyState(file).fact_digest;};
+  const before=facts('before.db');
+  await f.look();
+  assert.equal(f.sent.length,1); assert.ok(before); assert.equal(facts('after.db'),before);
 });

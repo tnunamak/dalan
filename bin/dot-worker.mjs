@@ -1418,7 +1418,8 @@ async function main() {
           if(activeW2||error.request_certainty!=='unconfirmed') throw error;
           error.arrived=await sendArrived(id);
           if(error.arrived!==true) throw error;
-          const reply=await sendOnce(10000).catch(()=>{ throw error; });
+          // The stored job can be another one under the same ID; then that refusal is the answer.
+          const reply=await sendOnce(10000).catch(again=>{ throw again.http_status===400&&/^request_id conflict/.test(again.message)?again:error; });
           console.error(`dalan: the first reply was lost; the job was sent once, as ${id}`);
           return reply;
         }
@@ -1467,7 +1468,7 @@ async function main() {
           if(!dryRun&&error.kind==='http') error.unconfirmedSubmit={id,recovery};
         }
         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
-        if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
+        if(fresh&&!activeW2&&error.kind==='http'&&error.arrived!==true&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         // No answer came back, so the job may be there, and with it what was to be said about your files.

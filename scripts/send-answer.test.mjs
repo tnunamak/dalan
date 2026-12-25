@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {adminRequest} from '../src/admin-http-client.mjs';
+import {ownerReceiptFile} from '../src/paths.mjs';
 import {requesterErrorFields} from '../src/requester-advice.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
@@ -15,7 +16,7 @@ const env=(home,more={})=>{const e={...process.env,HOME:home,DALAN_HOME:home,NO_
   for(const key of ['DALAN_WORKERS_FILE','npm_command','CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete e[key];return e;};
 
 // `lose` replies to a send are lost after the job was stored (`stores`) or before.
-async function bridge(t,{lose=0,stores=true,notStored=false,silent=false}) {
+async function bridge(t,{lose=0,stores=true,notStored=false,silent=false,unclear=false,conflict=false}) {
   const home=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'sa-'));
   const once=(...args)=>spawnSync(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env:env(home,{DALAN_LOOPBACK:'1'}),encoding:'utf8'});
   assert.equal(once('init','--worker','local','--public-url','http://127.0.0.1:8799').status,0);
@@ -29,6 +30,8 @@ async function bridge(t,{lose=0,stores=true,notStored=false,silent=false}) {
     const id=JSON.parse(body).assignment.request_id;sends++;
     if(notStored) return say(503,{error:'Dalan could not get this job ready',stored:false,request_certainty:'declined',code:'DOT_BRIDGE_INFRASTRUCTURE',reason:'GitHub mirror fetch failed'});
     const duplicate=jobs.has(id);if(stores) jobs.set(id,(jobs.get(id)??0)+1);
+    if(conflict&&sends>1) return say(400,{error:'request_id conflict'});
+    if(unclear) return say(400,{error:'something failed',request_certainty:'unconfirmed'});
     if(sends<=lose) return req.socket.destroy();
     say(200,{request_id:id,status:'queued',duplicate,execution:'none'});
   });});
@@ -38,7 +41,8 @@ async function bridge(t,{lose=0,stores=true,notStored=false,silent=false}) {
   const submit=()=>new Promise(done=>{const child=spawn(process.execPath,['bin/dalan.mjs','submit','--stdin','--json','--worker','local','--consumer','owner-digest'],{cwd:repo,env:env(home)});
     let stdout='',stderr='';child.stdout.on('data',b=>{stdout+=b;});child.stderr.on('data',b=>{stderr+=b;});child.on('close',code=>done({code,stdout,stderr,error:()=>JSON.parse(stderr.trim().split('\n').at(-1))}));
     child.stdin.end(JSON.stringify({schema_version:1,request_id:'send_answer_fixture',brief:'one fixture',inputs:[],expected_output:'one result',execution_scope:'read-only'}));});
-  return {jobs,submit,socket,sends:()=>sends};
+  const receipt=()=>fs.existsSync(ownerReceiptFile(path.join(root,'receipts'),'send_answer_fixture'));
+  return {jobs,submit,socket,receipt,sends:()=>sends};
 }
 
 test('the job is there and only its reply was lost: the sender gets the reply',async t=>{
@@ -50,6 +54,14 @@ test('the job is there and no reply gets through: the sender is told that it was
   const b=await bridge(t,{lose:9}),r=await b.submit(),e=r.error();
   assert.equal(r.code,1);assert.match(e.error,/^The job was sent and Dalan has it, as send_answer_fixture/);assert.equal(e.request_certainty,undefined);
   assert.equal(e.fix.length,1);assert.match(e.fix[0],/^do not send it again; read it with: dalan get send_answer_fixture$/);
+});
+test('the job is there and each reply is an unclear failure: the local record that reads it stays',async t=>{
+  const b=await bridge(t,{unclear:true}),r=await b.submit();
+  assert.equal(r.code,1);assert.match(r.error().error,/^The job was sent and Dalan has it, as send_answer_fixture/);assert.equal(b.receipt(),true);
+});
+test('the ID belongs to another job: the sender reads that, not that the job was sent',async t=>{
+  const b=await bridge(t,{lose:1,conflict:true}),r=await b.submit();
+  assert.equal(r.code,1);assert.match(r.error().error,/request_id conflict/);assert.doesNotMatch(r.stderr,/The job was sent/);assert.equal(b.receipt(),false);
 });
 test('the job is not there yet: the sender is told how to find out and which ID to keep',async t=>{
   const b=await bridge(t,{lose:9,stores:false}),r=await b.submit(),e=r.error();

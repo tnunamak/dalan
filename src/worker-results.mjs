@@ -40,23 +40,22 @@ const words=(worker,view)=>`Results of ${terminalSafeLine(worker)} got worse: ${
   `Look at: ${view.examples.map(id=>`dalan get ${terminalSafeLine(id)}`).join(' and ')}`;
 
 // One message for each fall. It is over when the latest jobs are about as good as those before them: the worker is itself again,
-// or this is what it now does. The key is kept before the message goes out, so a try after a restart is the same message.
+// or this is what it now does. The start of the fall is kept before the message goes out, so a try after a restart is the same message.
+// The times stand in alert_cursors: a row in bridge_state counts as a decision, and then no older backup could be restored.
 export async function workerResultsAlerts(store,send) {
-  // A damaged row counts as none: at worst the owner hears of a fall again.
-  const read=key=>{ try { return JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value)??{}; } catch { return {}; } };
-  const write=(key,value)=>store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,JSON.stringify(value));
-  const now=store.nowMs(), last=read('worker_results_checked').at;
+  const db=store.db, time=name=>Number(db.prepare('SELECT value FROM alert_cursors WHERE name=?').get(name)?.value)||0; // a damaged time counts as none
+  const keep=(name,at)=>db.prepare('INSERT INTO alert_cursors(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value').run(name,at);
+  const now=store.nowMs(), last=time('worker_results_checked');
   if(last<=now&&now-last<LOOK) return;
-  write('worker_results_checked',{at:now});
-  const rows=workerResultRows(store.db);
+  keep('worker_results_checked',now);
+  const rows=workerResultRows(db);
   for(const worker of ownWorkers(store.workers)) {
     const view=compareWorkerResults(rows.filter(row=>row.worker===worker),now);
     if(!view) continue;
-    const key=`worker_results:${worker}`, told=read(key);
-    if(told.since&&view.over) { write(key,{}); continue; }
-    if(!told.since&&!view.drop) continue;
-    const fall=told.since?told:{since:now,message:words(worker,view),sent:false};
-    if(!told.since) write(key,fall);
-    if(!fall.sent&&await send('Dalan attention',fall.message,`alert:${key}:${fall.since}`,{routine:true})) write(key,{...fall,sent:true});
+    const fall=`worker_results_fall:${worker}`, told=`worker_results_told:${worker}`;
+    let since=time(fall);
+    if(since&&view.over) { db.prepare('DELETE FROM alert_cursors WHERE name IN (?,?)').run(fall,told); continue; }
+    if(!since) { if(!view.drop) continue; since=now; keep(fall,since); }
+    if(time(told)!==since&&await send('Dalan attention',words(worker,view),`alert:worker_results:${worker}:${since}`,{routine:true})) keep(told,since);
   }
 }
