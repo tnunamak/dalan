@@ -30,7 +30,10 @@ const workspaceSettingReason = key => 'pnpm-workspace.yaml has an unsupported ' 
 // A rule about a setting takes only a real true or false: the text 'false' counts as true in some versions of pnpm.
 const isBoolean = value => value === true || value === false;
 // pnpm also looks for packages outside the repository when a glob says so. A group such as `.{.,}/x` can spell `..` too, so a group and a full stop together count.
-const leavesRepository = glob => /^!?\s*(?:\/|~|[A-Za-z]:)|\\|\.\./.test(glob) || /[{([]/.test(glob) && glob.includes('.');
+const leavesRepository = spec => {
+  const glob = spec.replace(/^(!?)\.\/(?!\/)/, '$1'); // `./packages/*` is the same as `packages/*`
+  return /^!?\s*(?:\/|~|[A-Za-z]:)|\\|\.\./.test(glob) || /[{([]/.test(glob) && glob.includes('.');
+};
 function parseWorkspaceYaml(yaml) {
   const { docs, error } = readYaml(String(yaml));
   if (error) return { error: workspaceShapeReason + ': ' + error };
@@ -87,7 +90,7 @@ function localArchive(value, importer = '.', allowPeerSuffix = false) {
   // An importer's specifier is relative to the importer and may climb to a tarball elsewhere in the repository
   // (`file:../../vendor/x.tgz`); after joining, the path must still be a plain repository-relative path.
   const file = suffix && importer !== '.' && !suffix.startsWith('/') ? path.posix.normalize(importer + '/' + suffix) : suffix;
-  if (!file?.endsWith('.tgz') || !safeImporter(file) || name && !PACKAGE_NAME.test(name))
+  if (!file?.endsWith('.tgz') || !safeImporter(file) || name && !isDependencyName(name))
     throw new Error(UNSUPPORTED_RESOLUTION + ': a file: dependency must name a relative in-tree .tgz');
   if (file.split('/').some(part => part.startsWith('.') || part.toLowerCase() === 'node_modules') || withheldRepoPath(file))
     throw new Error('local .tgz archive paths cannot be hidden or sensitive');
@@ -121,12 +124,13 @@ const LOCK_BYTES = 8 * 1024 * 1024;
 const REGISTRY_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*(?:\([A-Za-z0-9@/._+~()=-]*\))?$/;
 // pnpm makes a directory with the name of each dependency, so a name such as `../x` would be written outside the prepared tree.
 const DEPENDENCY_NAME = /^(?:@(?!\.)[A-Za-z0-9_.~-]+\/)?(?![._])[A-Za-z0-9_.~-]+$/;
+const isDependencyName = name => DEPENDENCY_NAME.test(name) && !name.split('/').some(part => part.toLowerCase() === 'node_modules');
 const checkDependencyName = name => {
-  if (!DEPENDENCY_NAME.test(name) || name.split('/').some(part => part.toLowerCase() === 'node_modules')) throw new Error('the pnpm lock has an unsupported dependency name: ' + JSON.stringify(name.slice(0, 80)));
+  if (!isDependencyName(name)) throw new Error('the pnpm lock has an unsupported dependency name: ' + JSON.stringify(name.slice(0, 80)));
 };
 const registryKey = value => {
   const at = value.indexOf('@', 1), name = value.slice(0, at);
-  return at > 0 && DEPENDENCY_NAME.test(name) && name.toLowerCase() !== 'node_modules' && REGISTRY_VERSION.test(value.slice(at + 1));
+  return at > 0 && isDependencyName(name) && REGISTRY_VERSION.test(value.slice(at + 1));
 };
 // The fields that pnpm writes for a package and for a snapshot. pnpm joins the two entries of one package, the snapshot last, so a field in the
 // wrong place (a `resolution` in a snapshot, `dependencies` in a package) would replace what was checked here.
@@ -134,6 +138,10 @@ const PACKAGE_FIELDS = new Set(['resolution', 'engines', 'cpu', 'os', 'libc', 'h
 const SNAPSHOT_GROUPS = ['dependencies', 'optionalDependencies'];
 const SNAPSHOT_FIELDS = new Set([...SNAPSHOT_GROUPS, 'transitivePeerDependencies', 'optional']);
 const checkFields = (entry, allowed, where) => { for (const field of entry.keys()) if (!allowed.has(field)) throw new Error('the pnpm lock has an unsupported ' + field + ' field in a ' + where); };
+// Two settings that pnpm copies from a package.json into its importer. `publishDirectory` names a folder inside the package; `built` counts for
+// nothing here, because no build script runs. `injected` would copy a workspace package from its folder, so it stays refused.
+const importerSettingAllowed = (field, value) => field === 'publishDirectory' ? safeImporter(value) :
+  field === 'dependenciesMeta' && value instanceof Map && [...value].every(([name, meta]) => isDependencyName(name) && meta instanceof Map && [...meta].every(([key, on]) => key === 'built' && isBoolean(on)));
 // A lock that names one package in `snapshots` and not in `packages` gives no checked source for it.
 const checkSnapshotKey = (key, packages) => {
   if (!registryKey(key)) throw new Error(UNSUPPORTED_RESOLUTION);
@@ -163,7 +171,8 @@ function projectLock({ docs, text }) {
   const release = mapAt(docs[0], 'first document');
   for (const key of release.keys()) if (!['lockfileVersion', 'importers', 'packages', 'snapshots'].includes(key)) throw new Error('the first document of the pnpm lock has an unsupported ' + key + ' section');
   const checkRelease = (name, version) => {
-    if (!/^(?:pnpm|@pnpm\/[a-z0-9][a-z0-9.-]*)$/.test(name) || typeof version !== 'string' || !PLAIN_VERSION.test(version)) throw new Error('the first document of the pnpm lock may name only releases of pnpm');
+    // `@pnpm/exe` of pnpm 11 needs `detect-libc` and `@reflink/*`.
+    if (!/^(?:pnpm|detect-libc|@(?:pnpm|reflink)\/[a-z0-9][a-z0-9.-]*)$/.test(name) || typeof version !== 'string' || !PLAIN_VERSION.test(version)) throw new Error('the first document of the pnpm lock may name only a release of pnpm and what it needs');
   };
   for (const [name, content] of mapAt(release.get('importers'), 'importers')) {
     const importer = mapAt(content, 'importer');
@@ -235,6 +244,7 @@ export function parseLock(lockText) {
     for (const [importer, content] of mapAt(lock.get('importers'), 'importers')) {
       importers.push(importer);
       for (const [group, dependencies] of mapAt(content, 'importer')) {
+        if (importerSettingAllowed(group, dependencies)) continue;
         if (!DEPENDENCY_GROUPS.includes(group)) throw new Error('the pnpm lock has an unsupported ' + group + ' field in an importer');
         for (const [dep, entry] of mapAt(dependencies, group)) {
           const { specifier, version, ...rest } = Object.fromEntries(mapAt(entry, 'dependency'));
