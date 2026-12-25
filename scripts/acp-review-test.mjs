@@ -1128,7 +1128,8 @@ registerCase(41, async () => fixture(async f => {
     Object.assign(f.rows.get(id), {request_id:id, status:'finished', report:{outcome, result:refusal, summary:'summary'}});
     assert.equal((await bounded(p)).result.stopReason, 'end_turn');
     const message = a.updates.at(-1).content.text;
-    if (outcome === 'refused_by_provider') assert.equal(message, `[worker outcome: refused_by_provider]\n${refusal}`);
+    // The provider's words, whole. Only the line ends are the chat's: a bare carriage return could hide the line before it.
+    if (outcome === 'refused_by_provider') assert.equal(message, `[worker outcome: refused_by_provider]\n${refusal.replaceAll('\r\n', '\n')}`);
     else assert.match(message, /^\[worker outcome: blocked\]/);
   }
 }));

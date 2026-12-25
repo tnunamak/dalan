@@ -224,6 +224,7 @@ describe('an ordinary worker whose sign-in is revoked during a call', () => {
       if (name !== 'claim') assert.match(text, /was not carried out/, name);
     }
     assert.equal(job(world, 'job-after-the-end').status, 'queued', 'nobody took the job');
+    world.must('connect', 'stop'); // the first sign-in's window is still open and cannot be extended
     const again = await pairHostedWorker(world, 'local');
     assert.ok((await rpc(world, workPath(world), again, 'tools/call', { name: 'list_pending', arguments: {} })).text.includes(NOTE), 'the note is still unread');
   });
@@ -249,6 +250,7 @@ describe('an ordinary worker whose sign-in is revoked during a call', () => {
     assert.match(refusal(await finishing), /was carried out: do not send it again, and do not do its work again/);
     assert.equal(job(world, next).status, 'queued', 'the next job was not taken for the ended sign-in');
     // What the worker does next: it signs in again, looks, and finds the job finished.
+    world.must('connect', 'stop'); // the first sign-in's window is still open and cannot be extended
     const call = await openSession(world.origin + workPath(world), await pairHostedWorker(world, 'local'));
     const seen = await call('get', { request_id: first });
     assert.equal(seen.status, 'finished');

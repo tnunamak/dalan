@@ -323,12 +323,14 @@ const timer=setInterval(()=>{
   // Killing the guardian alone must not release Node's inherited ownership.
   process.env.FETCH_FAULT = 'timeout';
   const guardianCrash = spawn(process.execPath, [new URL('../src/mirror-fetch.mjs', import.meta.url).pathname, '--fetch'], { env: gitEnv(), stdio: ['pipe', 'ignore', 'pipe'] });
+  let guardianSaid = '';
+  guardianCrash.stderr.on('data', data => { guardianSaid += data; });
   const guardianExit = new Promise(resolve => guardianCrash.once('close', resolve));
   const priorCount = fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8').trim().split('\n').length;
   guardianCrash.stdin.end(JSON.stringify({ mirror, url: 'file://' + src, timeoutMs: 1500 }));
   const guardianDeadline = performance.now() + 5000;
   while (fs.readFileSync(path.join(home, 'causal.jsonl'), 'utf8').trim().split('\n').length === priorCount) {
-    assert(performance.now() < guardianDeadline); await delay(10);
+    assert(performance.now() < guardianDeadline, `the fetch never started writing (exit ${guardianCrash.exitCode}): ${guardianSaid.slice(-2000)}`); await delay(10);
   }
   signal(proveOwner(guardianCrash).guardian, 'SIGKILL');
   assert.throws(() => prepareGithubRepo(input, { worker: 'test' }), /already in progress/);

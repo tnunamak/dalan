@@ -176,9 +176,16 @@ test('a public trial outlives slow reads, a lost approval and a lost decision', 
 });
 
 test('a public trial whose bridge exits ends at once, with that reason and the log', { timeout: 60_000 }, async () => {
-  let bridge = null, dead = false; // the failed read is the first sign of it
+  let bridge = null, dead = false, closed = null; // the failed read is the first sign of it
   const ending = await hostedRun('gone-public', { clock: madeUpClock(), spawnServer: (...args) => (bridge = spawn(...args)),
-    beforeCommand: async args => { if (dead) { bridge.kill('SIGKILL'); throw new Error('cannot reach the bridge'); } } });
+    beforeCommand: async () => {
+      if (!dead) return;
+      // The end of a real process takes real time, and a wait on the made-up clock takes none: a minute of failed reads could
+      // pass before the news of it. So the second read lasts until then.
+      if (closed) await closed;
+      else { closed = new Promise(resolve => bridge.once('close', resolve)); bridge.kill('SIGKILL'); }
+      throw new Error('cannot reach the bridge');
+    } });
   try {
     await ending.handoff();
     dead = true;

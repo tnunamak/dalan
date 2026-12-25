@@ -75,10 +75,11 @@ test('a full disk is said in plain words, with the raw text beside it', () => {
 for (const name of ['openSync','writeFileSync','mkdirSync']) { const real=fs[name]; fs[name]=(file,...rest)=>{ if(name!=='openSync'||/[wa]/.test(String(rest[0]))) if(String(file).startsWith(${JSON.stringify(path.join(home,'new'))})) throw Object.assign(new Error('ENOSPC: no space left on device, write'),{code:'ENOSPC'}); return real(file,...rest); }; }
 syncBuiltinESMExports();`);
   const env={DALAN_HOME:path.join(home,'new'),NODE_OPTIONS:`--import=${preload}`};
-  const run=dalan(['init','--worker','local'],env);
+  const init=['init','--public-url','https://dalan.example','--worker','local'];
+  const run=dalan(init,env);
   assert.equal(run.status,1,run.stderr);
   assert.match(run.stderr,/dalan: the disk is full, so Dalan could not finish\. Free some space on it, then run the command again\. \(ENOSPC: no space left on device, write\)/);
-  assert.equal(JSON.parse(dalan(['init','--worker','local','--json'],env).stderr).kind,'local');
+  assert.equal(JSON.parse(dalan([...init,'--json'],env).stderr).kind,'local');
 });
 
 test('a stopped trial bridge is reported as not running, with the command that starts it', () => {

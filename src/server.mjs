@@ -4045,7 +4045,7 @@ const adminServer=http.createServer(async(req,res)=>{
         payload=order.payload;
       }
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
-      await refreshForecast();
+      if(payload) await refreshForecast(); // a preview that refuses the job has none
       // An awaited repository/destination lookup may outlive a host policy edit.
       assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload,scopeApproval);
       // Who the requester allowance applies to (v3 W6.2): a continuing offer for a text job from a caller without the owner key.

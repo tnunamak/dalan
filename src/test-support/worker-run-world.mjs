@@ -27,7 +27,7 @@ const text = process.argv.at(-1), mode = /mode:([a-z]+)/.exec(text)?.[1], seen =
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 1 << 26 });
 const edit = () => fs.appendFileSync('README.md', '${PATCHED}\\n');
 const summary = () => console.log('# tests 2\\n# pass 2\\n# fail 0\\n# skipped 0');
-if (!mode) console.log('The trial job is done.');
+if (!mode) console.log('The trial job is done. bridge first report'); // the words that the trial's job asks for
 if (mode === 'edit') { edit(); console.log('I added a line.'); }
 // Agents find their folder in different ways. Each of these edits where it believes the work is.
 if (mode === 'place') {

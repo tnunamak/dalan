@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { wakeCommand } from './wake-cli.mjs';
+import { isDiskFull, plainDiskFull } from './disk-full.mjs';
 
 const cli = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
 const slice = (from, to) => {
@@ -14,7 +15,7 @@ const slice = (from, to) => {
 async function interceptedWake(args, expectedRoute, response) {
   const logs = [], process = {};
   // Exercise the installed CLI's actual terminal error path with an injected command and output sink.
-  const invoke = new Function('main', 'json', 'console', 'process', 'VERDICT_EXIT', 'humanError',
+  const invoke = new Function('main', 'json', 'console', 'process', 'VERDICT_EXIT', 'humanError', 'isDiskFull', 'plainDiskFull',
     `return ${cli.slice(cli.indexOf('main().catch('))}`);
   await invoke(() => wakeCommand(args,{
     request:async (route,method) => {
@@ -22,7 +23,7 @@ async function interceptedWake(args, expectedRoute, response) {
       assert.equal(method, 'POST');
       return response;
     },
-  }), true, {error:text => logs.push(JSON.parse(text))}, process, {}, () => assert.fail('expected JSON'));
+  }), true, {error:text => logs.push(JSON.parse(text))}, process, {}, () => assert.fail('expected JSON'), isDiskFull, plainDiskFull);
   return { status:process.exitCode??0, errors:logs };
 }
 

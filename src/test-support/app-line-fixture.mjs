@@ -196,10 +196,10 @@ export async function workResult(world, token, method, params) {
 export async function heldRequest(world, path_, { token, body, type = 'application/json' }) {
   const socket = net.connect(world.port, '127.0.0.1');
   const bytes = Buffer.from(body);
-  let reply = '';
+  let reply = ''; // one character for each byte: the lengths below count bytes
   const closed = new Promise(resolve => socket.once('close', resolve));
   const continued = new Promise((resolve, reject) => {
-    socket.on('data', data => { reply += data; if (reply.includes('\r\n\r\n')) resolve(); });
+    socket.on('data', data => { reply += data.toString('latin1'); if (reply.includes('\r\n\r\n')) resolve(); });
     socket.once('error', reject);
     socket.once('close', resolve);
   });
@@ -212,9 +212,20 @@ export async function heldRequest(world, path_, { token, body, type = 'applicati
     async finish() {
       socket.write(bytes.subarray(1));
       await closed;
-      const last = reply.slice(reply.lastIndexOf('HTTP/1.1 '));
-      return { status: Number(last.slice(9, 12)), text: last.slice(last.indexOf('\r\n\r\n') + 4) };
+      const last = reply.slice(reply.lastIndexOf('HTTP/1.1 ')), at = last.indexOf('\r\n\r\n');
+      const sent = last.slice(at + 4), body = /^transfer-encoding: *chunked *$/im.test(last.slice(0, at)) ? unchunked(sent) : sent;
+      return { status: Number(last.slice(9, 12)), text: Buffer.from(body, 'latin1').toString('utf8') };
     },
   };
+}
+function unchunked(sent) {
+  let body = '';
+  for (let at = 0, end; (end = sent.indexOf('\r\n', at)) >= 0;) {
+    const size = parseInt(sent.slice(at, end), 16);
+    if (!size) return body;
+    body += sent.slice(end + 2, end + 2 + size);
+    at = end + 2 + size + 2;
+  }
+  throw new Error(`the reply was cut: ${sent.slice(0, 300)}`);
 }
 export const toolBody = (name, args = {}) => JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });

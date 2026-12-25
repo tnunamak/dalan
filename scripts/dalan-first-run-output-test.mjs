@@ -8,7 +8,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { COMMANDS } from '../src/cli-help.mjs';
-import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.mjs';
+import { formatStatusScreen, formatStatusSummary, statusVerdict } from '../src/status-summary.mjs';
 import { tryCommand } from '../src/try-command.mjs';
 import { startLine } from '../src/worker-prompt.mjs';
 import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';

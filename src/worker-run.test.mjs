@@ -166,16 +166,18 @@ test('an ended first process that nobody collected does not hide what lives belo
 
 test('a chain in which each process starts the next one and ends is never said to be over while it goes on', { skip: linuxOnly }, async t => {
   // Each link leaves the group, and the last one ends by itself.
-  const link = `const [left]=process.argv.slice(1),until=Date.now()+40;while(Date.now()<until);if(+left)require('node:child_process').spawn(process.execPath,['-e',process.env.LINK,String(left-1)],{stdio:'inherit',detached:true}).unref();`;
+  const link = `const [left]=process.argv.slice(1),until=Date.now()+40;while(Date.now()<until);if(+left)require('node:child_process').spawn(process.execPath,['-e',process.env.LINK,String(left-1)],{stdio:'inherit',detached:true}).unref();else require('node:fs').writeSync(1,'last '+Date.now());`;
   const run = startCommand([node, '-e', link, '40'], { cwd: process.cwd(), env: { ...process.env, LINK: link, NODE_OPTIONS: '' }, marker: randomUUID() });
   t.after(async () => { await endCommand(run.record, { own: true, graceMs: 100 }); });
   const over = new Promise(resolve => run.child.once('close', () => resolve(true)));
-  const looks = [];
-  // The last link holds the pipe until it ends, so every look that is over before that must find one.
-  while (!await Promise.race([over, new Promise(resolve => setImmediate(() => resolve(false)))])) looks.push(whatIsLeft(run.record).state);
-  looks.pop(); // the last look can fall together with the end
-  assert.ok(looks.length > 5, `${looks.length} looks`);
-  assert.ok(!looks.includes('ended'), looks.join(' '));
+  const said = collected(run.child.stdout), looks = [];
+  while (!await Promise.race([over, new Promise(resolve => setImmediate(() => resolve(false)))])) looks.push({ state: whatIsLeft(run.record).state, at: Date.now() });
+  // The last link says when it is done. Some looks can fall between that and the news that its pipe is closed.
+  const last = Number(/^last (\d+)$/.exec(said())?.[1]);
+  assert.ok(last > 0, said());
+  const during = looks.filter(look => look.at < last).map(look => look.state);
+  assert.ok(during.length > 5, `${during.length} looks`);
+  assert.ok(!during.includes('ended'), during.join(' '));
 });
 
 test('a living process that hides its mark holds the job after a crash, and is not signalled', { skip: linuxOnly }, async t => {
@@ -1120,12 +1122,15 @@ test('a runner removes a job\'s folder only when the sender cancelled it: Dalan 
     session[name] = await openSession(stored.resource, stored.access_token, { timeoutMs: 60_000 });
     await session[name]('list_pending', {});
   }
-  const other = scratchDir('wr-seen2-'), second = runner(t, w, { worker: 'w2', env: { SEEN: other } });
-  await second.says(/Waiting for jobs/);
+  const other = scratchDir('wr-seen2-');
+  let second;
   // A job that w1 takes and cannot do, which w2's runner then has, with a changed file in its folder.
   const passed = async () => {
     const id = await w.send(t, 'keep', undefined, null);
+    // No runner runs at the send. Dalan prefers a worker whose runner runs, so w2's starts after it.
     assert.equal((await w.job(id)).target_worker, 'w1');
+    second = runner(t, w, { worker: 'w2', env: { SEEN: other } });
+    await second.says(/Waiting for jobs/);
     const run = await session.w1('claim', { request_id: id, claimant: 'w1', acquisition_id: `a-${id}` });
     await session.w1('release', { request_id: id, claim_id: run.claim_id, epoch: run.epoch, end_context: { end_kind: 'tool_unavailable', detail: 'required_tool_missing' } });
     await pidOfCommand({ seen: other });
@@ -1143,6 +1148,8 @@ test('a runner removes a job\'s folder only when the sender cancelled it: Dalan 
   assert.equal(lines(fs.readFileSync(path.join(kept, 'work', 'README.md'), 'utf8')), 1);
   assert.equal(second.out().includes('cancelled by the sender'), false, second.out());
   assert.deepEqual([await bySender('w1', stopped.id), await bySender('w2', stopped.id)], [false, false]);
+  second.child.kill('SIGINT');
+  await second.exited;
   const cancelled = await passed();
   const [folder] = cancelled.folders().filter(one => one !== kept);
   await w.cli('cancel', cancelled.id);
