@@ -209,13 +209,13 @@
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
     "review_id": "independent reviews of each part (#1111, #1112, #1113, #1114, #1116), then of all of them joined with the changelog and the version; GitHub runs the whole test suite; no blocking finding left",
-    "head_sha": "a836e975859bd81ef37be3d3721bd93e0688fe83",
+    "head_sha": "a6f07aa3216cf55408d932feb58d7022c1cbecdf",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.125",
     "release_id": "v0.9.125",
-    "commit": "a836e975859bd81ef37be3d3721bd93e0688fe83"
+    "commit": "a6f07aa3216cf55408d932feb58d7022c1cbecdf"
   },
   "rollback_proof": {
     "status": "not_observed",
