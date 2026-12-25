@@ -366,8 +366,8 @@ test('sensitive path advice explains a whole-repository read-only review and a b
   const {adviceFor}=await import('./requester-advice.mjs');
   const {fix}=adviceFor('sensitive_path');
   assert.doesNotMatch(fix,/\bexclusion\b/);
-  assert.match(fix,/read-only review of a whole repository, leave scope_paths out/);
-  assert.match(fix,/Dalan withholds secret files automatically/);
+  assert.match(fix,/To read a whole directory or repository, name the directory or leave scope_paths out/);
+  assert.match(fix,/Dalan leaves secret files out and tells you which/);
   assert.match(fix,/For a build, name only permitted files in scope_paths/);
 });
 

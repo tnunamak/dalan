@@ -13,7 +13,7 @@
 import { acceptabilityOf } from './refusal-acceptability.mjs';
 import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage, taskHiddenPattern } from './hidden-text.mjs';
 import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
-import { HOST_CHECK_SCOPE_FIX, safeAcceptanceCheckDetail, safeExcludedScopePath } from './requester-advice.mjs';
+import { HOST_CHECK_SCOPE_FIX, safeAcceptanceCheckDetail, safeExcludedScopePath, safeSecretPlace } from './requester-advice.mjs';
 import { admitInputKinds } from './w4-route.mjs';
 import { PUBLICATION_TARGET_FIX } from './delegated-frozen-requirements.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
@@ -56,15 +56,15 @@ const rules = [
     if(!field) return unattributedPathReason('sensitive_path',error);
     return { verdict: 'reject', code: 'sensitive_path', field,
     message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} matches the sensitive-path rules${m[2] ? ` (${m[2]})` : ''}`,
-    fix: `remove ${m[1]} from ${field}, or for read-only work submit with exclude_sensitive (--exclude-sensitive) to drop sensitive files from a directory scope` }; }],
+    fix: `remove ${m[1]} from ${field}, or name the directory instead: Dalan leaves such files out of a directory and tells you which` }; }],
   [/^hard sensitive patch content exclusion(?:: (.+) \((.+)\))?$/, m => ({ verdict: 'reject', code: 'secret_content', field: 'inputs',
     message: m[1] ? `the change to ${m[1]} holds what looks like a secret value (${m[2]})` : 'the pinned change holds what looks like a secret value (key, token or password URL)',
-    fix: 'if it is a real credential, remove it from the change and rotate it; otherwise, for read-only work, submit with exclude_sensitive (--exclude-sensitive) to leave that file out and review the rest' })],
+    fix: 'if it is a real credential, remove it from the change and rotate it; if it is made up, write it so that it says so, for example with EXAMPLE in it' })],
   [/^hard sensitive content exclusion(?:: (\S+) \((.+)\))?$/, m => {
     const field=secretDiagnosticField(m[1]);
     return { verdict:'reject',code:'secret_content',field,
       message:m[1]?`${field} holds what looks like a secret value (${m[2]})`:'the assignment contains what looks like a secret value (key, token or password URL)',
-      fix:'remove the secret and refer to it by name' };
+      fix:'if it is real, take it out and refer to it by name; if it is made up, write it so that it says so, for example with EXAMPLE in it' };
   }],
   [taskHiddenPattern, m => {
     const at={field:secretDiagnosticField(m[1]),label:safeHiddenLabel(m[2])};
@@ -86,7 +86,7 @@ const rules = [
   [/^scope_paths require pinned repository input$/, () => ({ verdict: 'clarify', code: 'missing_inputs', field: 'inputs', message: 'scope_paths are set but the assignment pins no repository', fix: 'add inputs: [{github_repo, base_sha}], or remove scope_paths' })],
   [/^contradictory (read_paths|read_list|brief read-list) and scope_paths: (.+)$/s, m => ({ verdict: 'clarify', code: 'contradictory_scope', field: m[1], message: m.input, fix: `make ${m[1]} equal scope_paths, or drop ${m[1]}` })],
   [/^(?:diff|patch) outside scope_paths: (.+)$/, m => ({ verdict: 'clarify', code: 'diff_outside_scope', field: 'scope_paths', message: m.input, fix: `add ${m[1]} to scope_paths` })],
-  [/^symlink in (?:repository scope|input patch scope): ?(.*)$/, m => ({ verdict: 'reject', code: 'symlink_in_scope', field: 'scope_paths', message: m.input, fix: 'name the real files, or exclude the symlink (read-only work can use exclude_sensitive)' })],
+  [/^symlink in (?:repository scope|input patch scope): ?(.*)$/, m => ({ verdict: 'reject', code: 'symlink_in_scope', field: 'scope_paths', message: m.input, fix: 'name the real files, or name the directory: Dalan leaves links out of a directory' })],
   [/^scope growth limit: /, m => ({ verdict: 'reject', code: 'scope_too_wide', field: 'scope_paths', message: m.input, fix: 'list the files in scope_paths' })],
   [/^incomplete input patch/, m => ({ verdict: 'reject', code: 'invalid_input_patch', field: 'inputs', message: m.input, fix: 'send a complete `git diff` as input_patch' })],
   [/^head_sha_unsupported: /, m => ({ verdict: 'reject', code: 'head_sha_unsupported', field: 'inputs', message: m.input, fix: 'pin base_sha to the revision to work on, or use --review or read-only scope for head_sha' })],
@@ -163,7 +163,8 @@ export function reasonsFromError(error) {
     m.input = message;
     const built = build(m, error);
     const excluded_path=safeExcludedScopePath(error?.sensitive_path);
-    return (Array.isArray(built) ? built : [built]).map(reason=>
+    const secret_place=safeSecretPlace(error?.secret_place);
+    return (Array.isArray(built) ? built : [built]).map(reason=>reason.code==='secret_content'&&secret_place?{...reason,secret_place}:
       (reason.code==='sensitive_path'||reason.code==='sensitive_path_hard')&&excluded_path
         ? {...reason,excluded_path} : reason);
   }

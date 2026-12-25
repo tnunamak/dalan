@@ -20,7 +20,7 @@ import { workspaceDiskFloor } from './disk-floor.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
-import { artifactSecretRule, artifactSecretRuleEpoch, hasSecretContent, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
+import { SCREENED, artifactSecretRule, artifactSecretRuleEpoch, hasSecretContent, maskFile, redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
 import {leftOutFiles} from './implementation-patch-guidance.mjs';
 import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
@@ -1238,10 +1238,12 @@ const noHostChecks=execution=>({execution,cause:'job_execution_mode',
 export const endedCheckAvailability=execution=>execution==='host'?{execution,cause:'job_ended'}:noHostChecks(execution);
 const maskedFiles=new Map(),MASKED_FILES_KEPT=16;
 /** A worker reads one file in many windows, and masking a large file holds up everyone, so the masked text of the last
- * files is kept. The key is the exact content and the secret rules, so a new known secret masks the file again. */
-export function maskedFile(bytes) {
-  const key=`${artifactSecretRuleEpoch()}:${createHash('sha256').update(bytes).digest('hex')}`;
-  const masked=maskedFiles.get(key)??redactSecrets(bytes.toString('utf8'));
+ * files is kept. The key is the exact content, the kind of file and the secret rules, so a new known secret masks the file
+ * again. The whole file is judged at once, by its grammar where the path tells it (maskFile), so `redacted` counts all hidden places. */
+export function maskedFile(bytes,file='') {
+  const key=`${artifactSecretRuleEpoch()}:${path.extname(file).toLowerCase()}:${createHash('sha256').update(bytes).digest('hex')}`;
+  const screen=()=>{const text=maskFile(file,bytes.toString('utf8'));return {text,redacted:text.split('[redacted secret]').length-1};};
+  const masked=maskedFiles.get(key)??screen();
   maskedFiles.delete(key);maskedFiles.set(key,masked);
   if(maskedFiles.size>MASKED_FILES_KEPT) maskedFiles.delete(maskedFiles.keys().next().value);
   return masked;
@@ -1550,7 +1552,7 @@ export class Workspace {
       } finally {fs.closeSync(fd);}
     } finally {fs.closeSync(rootFd);}
     // Names no longer gate code files (submission-policy codeFile), so content does: every secret value is replaced before the line window and the 32 KiB cut, so no fragment of one reaches the worker. `redacted` tells the worker a value was masked.
-    const {text:clean,redacted}=maskedFile(whole);
+    const {text:clean,redacted}=maskedFile(whole,p);
     const lines=clean.split('\n'),window=lines.slice(start-1,start-1+max);
     let value=window.join('\n'),end=start+window.length-1;
     const truncated=Buffer.byteLength(value)>32768;
@@ -1566,7 +1568,7 @@ export class Workspace {
       }
       end=start+value.split('\n').length-1;
     }
-    return {path:p,start_line:start,end_line:end,total_lines:lines.length,text:value,truncated,...(redacted?{redacted}:{})}; }
+    return {[SCREENED]:true,path:p,start_line:start,end_line:end,total_lines:lines.length,text:value,truncated,...(redacted?{redacted,hidden_note:`${redacted} place${redacted===1?' in this file looks':'s in this file look'} like a password or a key, so ${redacted===1?'it is':'they are'} hidden from you. If the job needs what is there, name this file in your result, so that whoever asked knows why.`}:{})}; }
   // `only` (the output_paths of a read-only assignment): the diff is the job's own change against the checkout (HEAD), and its
   // exact changed-file set (both sides of any rename, deletions, mode changes, untracked files) must lie inside `only`. Git
   // pathspecs are not used for this: they also match descendants of a path. Any other change refuses with output_paths_violation

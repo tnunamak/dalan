@@ -1,4 +1,6 @@
 import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
+import {CODE,isCodePath,markCode} from './code-places.mjs';
+import {replaceInJson} from './json-layout.mjs';
 
 // One content policy for admission and every worker-visible text path.
 // Known-prefix families match even glued to a word character; the generic shapes keep a leading word boundary.
@@ -12,6 +14,11 @@ import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
 const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b|(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])|hf_[A-Za-z0-9]{30,40}(?![A-Za-z0-9_])/i;
 const passwordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])(?![^ \/?#]*@))[^\s\/]+/i;
 const refusablePasswordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)\.?(?=$|[\/:?#\s"'`)\]>,;]))(?![^ \/?#]*@))[^\s\/]+/i;
+// A token in a known format that says itself that it is made up, as guides write it (EXAMPLE, sample, placeholder). Such a word does
+// not occur by chance in a random one. Only a refusal asks this. What a worker reads still has every such text hidden.
+const saysExample=/example|sample|synthetic|placeholder/i;
+const everyTokenFamily=new RegExp(tokenFamilies.source,'gi');
+const hasRealToken=text=>{for(const match of text.matchAll(everyTokenFamily)) if(!saysExample.test(match[0])) return true;return false;};
 const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'i');
 
 function dashEnd(input,start) {
@@ -343,9 +350,9 @@ function* legacyArmorMarkers(input) {
     if(start<0) return;
     const leftEnd=dashEnd(input,start),left=leftEnd-start,kind=controlAt(leftEnd);
     if(!kind||!(input[kind.end]==='-'||/\s/.test(input[kind.end]??''))) {cursor=leftEnd;continue;}
-    // "end-to-end", "front-end" and "back-end" are phrases, no markers, unless "private key" comes next, a row of key text
-    // follows or a long hex key is on the line.
-    const phrase=left===1&&kind.end-leftEnd===3&&input[kind.end]!=='-'&&/(?:^|[^A-Za-z0-9-])(?:end-to|front|back)$/i.test(input.slice(Math.max(0,start-7),start));
+    // One hyphen between a letter and "end" joins a word ("end-to-end", "items-end", "source-end") and opens no marker, unless
+    // "private key" comes next, a row of key text follows or a long hex key is on the line.
+    const phrase=left===1&&kind.end-leftEnd===3&&input[kind.end]!=='-'&&/[A-Za-z]/.test(input[start-1]??'');
     if(phrase&&!/^\s+(?:\S+\s+){0,4}private[\s_-]*key/i.test(input.slice(kind.end,kind.end+120))) {
       const limit=kind.end+4000,hex=hexKey(kind.end);
       if(keyText(kind.end)>=limit&&(hex>=limit||input.slice(kind.end,hex).includes('\n'))) {cursor=leftEnd;continue;}
@@ -372,13 +379,13 @@ export const privateKeyHeader=Object.freeze({test(value) {
   for(const marker of legacyArmorMarkers(input)) if(marker.kind==='BEGIN') return true;
   return false;
 }});
-export const secretContent=Object.freeze({test(value) {const text=String(value);return knownSecretRanges(text).length>0||privateKeyHeader.test(text)||tokenFamilies.test(text)||refusablePasswordUrl.test(text);}});
+export const secretContent=Object.freeze({test(value) {const text=String(value);return knownSecretRanges(text).length>0||privateKeyHeader.test(text)||hasRealToken(text)||refusablePasswordUrl.test(text);}});
 // The rule secretContent matched, for a refusal that must say why without echoing the value.
 export function secretContentRule(value) {
   const text=String(value);
   if(knownSecretRanges(text).length) return 'registered_credential';
   if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
-  if(tokenFamilies.test(text)) return 'token_format';
+  if(hasRealToken(text)) return 'token_format';
   if(refusablePasswordUrl.test(text)) return 'password_url';
   return null;
 }
@@ -732,11 +739,13 @@ function namesCredential(value, separator, before, after) {
 }
 // OLD_PWD=$(pwd) and start_pwd="/srv/app" keep a folder.
 const folder = (key, value) => /_pwd$/i.test(key) && /^["']?(?:\$\(pwd\)|~?\/[\w./-]*)["']?$/.test(value) && !mixedRun(value);
-const isValue = (key, value) => !headerName.test(key) && isCredentialField(key) && realValue(value) && !folder(key, value);
+const isValue = (key, value) => !value.startsWith(CODE) && !headerName.test(key) && isCredentialField(key) && realValue(value) && !folder(key, value);
 // True when the value reads as code. The text on both sides of the match says whether it is a declaration or goes on.
 // A block such as "auth:\n  password: ...": the value is the next name.
 const nextName = value => isCredentialField(/^["']?([A-Za-z][\w.-]*)["']?:$/.exec(value)?.[1] ?? '');
 const readsAsCode = (key, separator, value, before, after) => nextName(value) || (fieldName(key) === 'pass' && outcome.test(value)) || namesCredential(value, separator, before, after);
+// A value on the line after its name is hidden without its line break, so the break is put back: every line keeps its number.
+const lineBreaks = separator => separator.replace(/[^\n]/g, '');
 // A second look for values the first search jumps over, because an ordinary label stands before the name: in
 // "See:\npassword=..." the password line is the value of "See". It only adds to what is hidden. Inside a bracket, as in
 // `{ options: { token: current } }`, the rest is code: only a quoted value or KEY=value counts there. Each value is read
@@ -758,7 +767,7 @@ function maskMissedLabels(text) {
     if (!nextName(value)) label.lastIndex = Math.max(at - 1, end - 1);
     if (!isValue(key, value) || (m.index < inner && !/^\\*["'`]/.test(value) && separator !== '=') ||
       readsAsCode(key, separator, value, text.slice(Math.max(0, m.index - 12), m.index) + prefix, text.slice(end, end + 40))) continue;
-    out += `${text.slice(from, m.index)}${prefix}${key}=[redacted secret]`;
+    out += `${text.slice(from, m.index)}${prefix}${key}=[redacted secret]${lineBreaks(separator)}`;
     from = end;
   }
   return out + text.slice(from);
@@ -863,7 +872,7 @@ function maskValueShape(text, { at, word: plain = word, afterColon, hide }) {
     if (!read) continue;
     const closed = read[0].length > read[1].length + read[2].length, colon = afterColon ? read[2].indexOf(':') + 1 : 0;
     const start = read.index + read[1].length + colon, end = read.index + read[1].length + read[2].length;
-    if ((!afterColon || colon) && hide(m.groups ?? {}, text.slice(start, end), closed, text.slice(end, end + 40))) {
+    if ((!afterColon || colon) && text[read.index] !== CODE && hide(m.groups ?? {}, text.slice(start, end), closed, text.slice(end, end + 40))) {
       out += `${text.slice(from, start)}[redacted secret]`;
       from = at.lastIndex = end;
     } else if (!closed) at.lastIndex = Math.max(at.lastIndex, end);
@@ -892,9 +901,9 @@ function maskBlocks(text) {
   }
   return out + text.slice(from);
 }
-// "back-end key: VALUE". The phrase is no edge of a private key, so the line stays, but not a value in it or in the next line.
+// "back-end key: VALUE". The word is no edge of a private key, so the line stays, but not a value in it or in the next line.
 // A commit ID or the path of a source file stays readable.
-const afterPhrase = /(?<![A-Za-z0-9-])(?:front|back|end-to)-end(?=\s)[^\n]*(?:\n[^\n]*)?/gi;
+const afterPhrase = /(?<=[A-Za-z])-end(?=\s)[^\n]*(?:\n[^\n]*)?/gi;
 const maskAfterPhrase = part => !/key|private/i.test(part) ? part : part.replace(/[^\s"'`,;()<>[\]{}=]{12,}/g, value =>
   !/^(?!\d+$)(?:[0-9a-f]{7,12}|[0-9a-f]{40})$|^(?:[\w@.~-]+\/)+[\w.-]+\.(?:[cm]?[jt]sx?|json|md|py|go|rs|css|html|sh)[.:]?$/i.test(value) && (likelyValue(value) || /\d{16}|[a-z]{24}|[A-Za-z]{32}/.test(value)) ? '[redacted secret]' : value);
 const maskOtherShapes = text => maskBlocks(valueShapes.reduce(maskValueShape, text.replace(afterPhrase, maskAfterPhrase)))
@@ -902,13 +911,13 @@ const maskOtherShapes = text => maskBlocks(valueShapes.reduce(maskValueShape, te
   .replace(/(=\[redacted secret\][ \t]{1,9})([^\s[\]]{6,})(?=\])/g, (match, before, value) => /^[a-z]{1,15}$/.test(value) ? match : `${before}[redacted secret]`);
 // `code: false` also hides what reads as source code after a credential name.
 export function maskCredentialFields(text, { code = true } = {}) {
-  const headers = String(text).replace(headerText, (match, key, _separator, value) => {
+  const headers = String(text).replace(headerText, (match, key, separator, value) => {
     const cookie = /cookie$/i.test(key);
-    return (cookie ? realCookie(value) : realValue(value, 1) && !(code && templatedHeader.test(value))) ? `${key}=[redacted secret]` : match;
+    return !value.startsWith(CODE) && (cookie ? realCookie(value) : realValue(value, 1) && !(code && templatedHeader.test(value))) ? `${key}=[redacted secret]${lineBreaks(separator)}` : match;
   });
   // Header names were judged by the header rule, which reads the whole header value.
   const labels = headers.replace(labelText, (match, prefix, key, separator, value, at, whole) => isValue(key, value) &&
-    !(code && readsAsCode(key, separator, value, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 40))) ? `${prefix}${key}=[redacted secret]` : match);
+    !(code && readsAsCode(key, separator, value, whole.slice(Math.max(0, at - 12), at) + prefix, whole.slice(at + match.length, at + match.length + 40))) ? `${prefix}${key}=[redacted secret]${lineBreaks(separator)}` : match);
   const known = labels.replace(bearerText, '$1[redacted secret]').replace(basicText, (match, basic, value, at, whole) => isBasicLogin(value, whole.slice(Math.max(0, at - 80), at)) ? `${basic}[redacted secret]` : match);
   // Last, so that it can only add to what the rules before it hide.
   return code ? maskOtherShapes(maskMissedLabels(known)) : known;
@@ -1133,6 +1142,14 @@ function artifactTextRule(bytes,scanEncoded=true) {
 // structural split check, so a credential split across its fields or elements is masked like a structured one.
 const maskCore = text => maskCredentialFields(redactSecrets(text).text);
 export const maskText = text => maskCore(splitSafeJson(text) ?? String(text));
+// A whole file whose path is known. In JavaScript and TypeScript the grammar says what is a name and what stands in quotes, so
+// `token: grant.value` stays readable and `token: "..."` is hidden. Every other file, and one whose grammar is in doubt, gets the
+// ordinary rules. The caller cuts the result into windows; SCREENED on a record keeps its `text` as it is.
+export function maskFile(path, text) {
+  const marked = isCodePath(path) ? markCode(redactSecrets(text).text) : null;
+  return marked === null ? maskText(text) : maskCredentialFields(marked).replaceAll(CODE, '');
+}
+export const SCREENED = Symbol('text screened as a whole file');
 
 // A credential may be split across sibling strings ("Bearer" / value, "password=" / value). If scanning the
 // siblings joined masks more than scanning each alone, none of them can be trusted.
@@ -1228,6 +1245,10 @@ function joinSiblings(raws, cleaned) {
   // One is enough: whether a piece is a name does not depend on which value follows. So a long list costs no more than its length.
   const valueField = real.findLast(i => /^(?:value|val|default|example)$/i.test(name(i)) ||
     (/^\d+$/.test(name(i)) && words(masked[i]).length === 1 && mixedRun(masked[i])));
+  // The goal of a job may end in "every check pass". The text after it is a task when it has more than one word and none that
+  // mixes letters and digits.
+  const goalOfAJob = (i, next) => name(i) === 'objective' && ordinaryPass.test(words(masked[i]).slice(-2).join('_').toLowerCase().replace(/\W+$/, '')) &&
+    words(masked[next]).length > 1 && !mixedRun(masked[next]) && !randomLetters(masked[next]);
   const pair = (i, j) => hides([masked[i], masked[j]], [remasked[i], remasked[j]], '=');
   const values = real.filter(i => !correlation.has(i));
   let nextValue = 0;
@@ -1236,7 +1257,7 @@ function joinSiblings(raws, cleaned) {
     // "true" or a very short piece between the two is no value. A field that is called "value" is one, also after a note.
     while (values[nextValue] <= i) nextValue++;
     const next = values[nextValue];
-    return (next !== undefined && !prose(masked[i], masked[next]) && pair(i, next)) || (valueField > i && pair(i, valueField));
+    return (next !== undefined && !prose(masked[i], masked[next]) && !goalOfAJob(i, next) && pair(i, next)) || (valueField > i && pair(i, valueField));
   });
   if (!named && !['', ' '].some(glue => hides(masked, remasked, glue))) return cleaned;
   for (const i of at) cleaned[i][1] = '[redacted secret]';
@@ -1369,8 +1390,18 @@ function splitSafeJson(value) {
   const cleaned = JSON.stringify(splitJson(parsed));
   // The text scans below read escape sequences literally. Serialized again, the parsed value spells every key and
   // string in its decoded form, so a secret written with a \u escape is found. Clean JSON keeps its own formatting.
-  return cleaned === JSON.stringify(parsed) && maskCore(cleaned) === cleaned ? undefined : cleaned;
+  const screened = maskCore(cleaned);
+  if (cleaned === JSON.stringify(parsed) && screened === cleaned) return undefined;
+  // The same values in the text as it was laid out, unless the layout would show a word that the one-line text hides.
+  const laidOut = replaceInJson(text, parsed, JSON.parse(cleaned));
+  return laidOut !== null && hidesAsMuch(maskCore(laidOut), screened, cleaned) ? laidOut : cleaned;
 }
+const hidesAsMuch = (shown, strict, source) => {
+  const words = text => new Set(text.match(/[^\s"\\,:[\]{}]{3,}/g));
+  const allowed = words(strict), seen = words(shown);
+  for (const word of words(source)) if (!allowed.has(word) && seen.has(word)) return false;
+  return true;
+};
 
 // Free text bound for an outside sink (alerts, owner reports, MCP error text).
 export function redactSinkText(value) {
@@ -1383,6 +1414,7 @@ export function redactSinkText(value) {
 
 function redactEntry(value,key,item,depth,seen) {
   // A credential-bearing container is private as a whole; numeric token usage is not.
+  if(key==='text'&&value[SCREENED]===true&&typeof item==='string') return item;
   if(isCredentialField(key)&&(
     (item!==null&&typeof item==='object')||
     ((typeof item==='string'||(typeof item==='number'&&!/(?:^|_)tokens$/.test(fieldName(key))))&&explicitValue(item))
