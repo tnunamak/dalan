@@ -42,7 +42,7 @@ You need:
 
 - Claude Code
 - Muse, which Meta doesn't offer everywhere yet, or a ChatGPT workspace where you may add custom MCP servers, which connect it to outside tools. OpenAI [names](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) Business, for owners and admins, and Enterprise and Edu, if your admin allows it.
-- a project without secrets, such as the example in step 3. The trial uses a free temporary web address from tunnl.gg, and tunnl.gg could read or change what passes through it. (If you use Tailscale, the trial offers its address instead, which nobody else can read.)
+- a project without secrets, such as the example in step 3. The trial uses a free temporary web address from an outside service, and in most cases that service could read or change what passes through it. Dalan names the service and says this before you agree.
 
 **1. Start Dalan.** It explains the temporary address and asks `Use this route?` Type `y`, and within half a minute it prints a private link. An agent gets in only with this link and after you approve its code. Leave this terminal open.
 
@@ -99,7 +99,7 @@ The trial sends only the text that Claude Code puts in the job. Once installed, 
 
 These steps are for Muse. For ChatGPT, type `chatgpt` wherever a command says `muse`.
 
-**1. Get a web address that stays the same.** One free way is [Tailscale](https://tailscale.com/download) on its Personal plan: install it, sign in, and allow [Funnel](https://tailscale.com/docs/features/tailscale-funnel). [Other ways](docs/service-setup.md#how-your-bridge-gets-a-public-address)
+**1. Get a web address that stays the same.** If you have none, start with step 2: the installer then changes nothing and prints your choices. [How this works](docs/service-setup.md#how-your-bridge-gets-a-public-address)
 
 **2. Install Dalan.** The installer asks you to accept that any program you run on this computer can use Dalan, and then to approve the address from step 1. `--enable-workspace` lets the other agent work on repositories you allow. On Linux, Dalan needs systemd.
 
@@ -222,7 +222,7 @@ Dalan keeps the list of jobs, checks what the other agent may read, and holds th
 
 **Who starts Muse or ChatGPT?** You do, by telling it to take the next job. Dalan cannot start an agent in the cloud.
 
-**Where does your code go?** Dalan has no server of its own, and nothing you send goes to its makers. What the other agent reads goes to Meta or OpenAI, as if you had pasted it into the chat. In the trial, tunnl.gg could read or change it too, unless you use Tailscale.
+**Where does your code go?** Dalan has no server of its own, and nothing you send goes to its makers. What the other agent reads goes to Meta or OpenAI, as if you had pasted it into the chat. In the trial, the service that gives you the temporary address could in most cases read or change it too.
 
 ## What the other agent can see and do
 
