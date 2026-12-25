@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.127
+
+When you try Dalan, the agent that does the jobs stays inside the folder of its job, and you are told within seconds when that agent has used up its limit.
+
+- **The trial's agent can change only the folder of its job.** It cannot change your other files or read your home folder, so your SSH keys and sign-ins are out of its reach. It can still use the network and servers on your computer. This needs no account and no administrator. If your computer cannot protect you like this, Dalan says why, what to install, and asks before anything runs. `--unconfined` says yes beforehand. An installed service works as before.
+- **An agent at its limit no longer leaves you waiting.** The terminal and the agent that asked both read that the usage limit is reached. The job goes back into the queue, no further job is taken until you start the runner again, and in a trial you see the command for another agent on your computer. When nothing can be seen of the work after a minute, the one who waits is told so and the job goes on.
+- **The first job that you send from a new trial is accepted at once.** Before, it was refused and had to be sent again. A public trial waits up to 130 seconds for its address, and says after 20 that it is still waiting.
+- **You hear about every finished job that Dalan refuses to publish.** Until now you heard about five at most.
+- **No more "nobody picks up this job" for a worker that is simply full** by its own limit.
+- **The list of waiting jobs no longer fails with "database is locked"** when something else writes at the same moment.
+- **A review job with `base "#12"` gets what the pull request changes,** not only the finished files.
+- **Dalan does not enter submodules when it reads a worker's changes.** A change of the submodule's recorded commit still shows.
+- **The guides say what the program does.** Among others, the Claude Code guide left out a step without which `dalan wake on` is refused.
+- **A message for an agent that is only stopped reads "not sent yet",** and not as if it had failed.
+
 ## 0.9.126
 
 A finished and tested change can open its own draft pull request, and work goes past a worker that cannot do it. New ways of working are off until you turn them on.
