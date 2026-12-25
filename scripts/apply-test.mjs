@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
+import { appliedBefore, applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
 import { fixtureMaterialize } from './lib/w4-publication-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
@@ -564,6 +564,26 @@ try {
   const again = clone('again'); const n = decided.length;
   r = await run('apply', RID, '--dir', again); assert.equal(r.code, 0, r.stderr); assert.equal(decided.length, n, 'an already applied job is not reserved or confirmed again');
   assert.equal(fs.readFileSync(path.join(again, 'a.txt'), 'utf8'), 'uno\ntwo\n');
+  // The same command again, where the change is in already: the job's record says so, nothing is written, and the exit code stays.
+  const twice = async (dir, reason) => {
+    const before = worktreeSnapshot(dir), count = decided.length;
+    for (const more of [[], ['--dry-run']]) {
+      const second = await run('apply', RID, '--dir', dir, ...more);
+      assert.equal(second.code, 1, second.stdout);
+      assert.match(second.stderr, new RegExp(`${RID} is already recorded as applied(?:, on \\d{4}-\\d\\d-\\d\\d)?\\. Nothing was written now\\. ${reason}`));
+      assert.match(second.stderr, /git apply --check failed/); assert.doesNotMatch(second.stderr, /not applied:|stash|worktree add/);
+    }
+    assert.deepEqual(worktreeSnapshot(dir), before); assert.equal(decided.length, count, 'nothing is recorded');
+  };
+  await twice(again, 'The files in .*again already hold this change\\.');
+  git(again, 'add', '-A'); git(again, 'commit', '-qm', 'the change');
+  await twice(again, 'The files in .*again already hold this change\\.');
+  write(again, 'a.txt', 'eins\ntwo\n');
+  await twice(again, 'The change does not fit the files in .*again as they are now\\.');
+  // The day comes from the record, and a refusal of another kind stays as it is.
+  const misfit = new Error('not applied: git apply --check failed: error: a.txt: patch does not apply');
+  assert.match(appliedBefore(misfit, { id: RID, at: '2026-12-24T10:00:00.000Z', dir: again, patch: PATCH }).message, /is already recorded as applied, on 2026-12-24\. /);
+  assert.equal(appliedBefore(new Error('not applied: something else'), { id: RID, dir: again, patch: PATCH }).message, 'not applied: something else');
   // ---- Two-phase: the reservation, the write and the confirm are separate steps, each with its own failure.
   const phases = from => decided.slice(from).map(d => d.phase);
   // A correction that lands after the reservation is new work: the apply goes on and the bridge confirms.
