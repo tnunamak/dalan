@@ -626,12 +626,12 @@ try {
   const [patch]=reasonsFromError(new Error('hard sensitive patch content exclusion: src/a.ts (removed line 11, rule password_url)'));
   assert.equal(patch.code,'secret_content'); assert.equal(patch.field,'inputs');
   assert.equal(patch.message,'the change to src/a.ts holds what looks like a secret value (removed line 11, rule password_url)');
-  assert.match(patch.fix,/--exclude-sensitive/);
+  assert.match(patch.fix,/if it is made up, write it so that it says so/);
   const [brief]=reasonsFromError(new Error('hard sensitive content exclusion: expected_output (line 2, rule token_format)'));
   assert.equal(brief.field,'expected_output'); assert.match(brief.message,/^expected_output holds .* \(line 2, rule token_format\)$/);
   assert.equal(reasonsFromError(new Error('hard sensitive content exclusion: inputs[0].input_patch (line 3, rule password_url)'))[0].field,'inputs[0].input_patch');
   const [bare]=reasonsFromError(new Error('hard sensitive content exclusion'));
-  assert.equal(bare.field,'brief'); assert.equal(bare.fix,'remove the secret and refer to it by name');
+  assert.equal(bare.field,'brief'); assert.match(bare.fix,/^if it is real, take it out and refer to it by name; if it is made up,/);
   log('secret_content refusals name the file or field, line and rule');
 }
 } finally { fs.rmSync(home,{recursive:true,force:true}); }

@@ -2,6 +2,7 @@ import { NO_WORK_YET } from './worker-signs.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
+import { checkedSecretPlace, secretPlaceText } from './secret-place.mjs';
 import { STATED_MINUTES_TOO_LONG, otherWorkers, validStatedMinutes } from './stated-minutes.mjs';
 import { acceptabilityOf, retryWord, withAcceptability } from './refusal-acceptability.mjs';
 import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage } from './hidden-text.mjs';
@@ -61,9 +62,9 @@ const facts = new Map(Object.entries({
   undeclared_path:['admission','The brief contains an invalid path, or one with `..`.','Remove the reference or use a permitted repository-relative path.'],
   contradictory_scope:['admission','The fields of this job that list files disagree.','Use the same files in scope_paths, output_paths and the brief.'],
   diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
-  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. For an authorized read-only review of a whole repository, leave scope_paths out; Dalan withholds secret files automatically. For a build, name only permitted files in scope_paths.'],
+  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. To read a whole directory or repository, name the directory or leave scope_paths out: Dalan leaves secret files out and tells you which. For a build, name only permitted files in scope_paths.'],
   sensitive_path_hard:['admission','The job names a file that Dalan never sends, such as a key or a credential file.','Remove that path and its contents from scope_paths and the brief.'],
-  secret_content:['admission','A part of the job text looks like a password or a key, so Dalan did not take the job.','Take the secret out and refer to it by name. If it is not a secret, reword that part.'],
+  secret_content:['admission','A part of the job text looks like a password or a key, so Dalan did not take the job.','Take the secret out and refer to it by name. If it is made up, write it so that it says so, for example with EXAMPLE in it.'],
   task_hidden:['admission','The worker could not read this task: a part of its text looks like a secret, and Dalan hides it from workers.','Reword the task so that nothing in it looks like a password or a key, and do not end a text with such a word. If it is a real secret, take it out and refer to it by name.'],
   authority_claim:['admission','The job text says that something is approved, and Dalan cannot confirm that.','Take that sentence out. If the approval is needed, ask your user.'],
   scope_too_wide:['admission','The repository scope is too broad.','Narrow it to the files needed for the result.'],
@@ -188,10 +189,13 @@ export function safeExcludedScopePath(value) {
   if(!/^[A-Za-z0-9_.()@/-]+$/.test(rest)||rest.split('/').some(part=>!part||part==='.'||part==='..')||secretContentRule(value)) return null;
   return value;
 }
+export const safeSecretPlace=place=>checkedSecretPlace(place,safeExcludedScopePath);
 const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
 // The assignment fields a refused path can be reported in. Anything else is not echoed.
 const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);
-function scopedAdvice(code, path, field, hiddenAfter) {
+function scopedAdvice(code, path, field, hiddenAfter, secretPlace) {
+  const secret_place=code==='secret_content'?safeSecretPlace(secretPlace):null;
+  if(secret_place) return {...adviceFor(code),field:secret_place.field,secret_place,cause:`${secretPlaceText(secret_place)} Dalan did not take the job.`};
   if(code==='task_hidden'&&pathFields.has(field)) {
     const label=safeHiddenLabel(Array.isArray(hiddenAfter)?hiddenAfter[0]:null), at={field,label};
     return {...adviceFor(code),field,...(label?{hidden_after:[label]}:{}),cause:taskHiddenMessage(at),fix:taskHiddenFix(at)};
@@ -226,7 +230,7 @@ function statedMinutesAdvice(item,raw) {
 function reasonsToAdvice(items,max) {
   const picked=new Map();
   for(const raw of items.slice(0,max)) {
-    const found=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field,raw?.hidden_after);
+    const found=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field,raw?.hidden_after,raw?.secret_place);
     const advice=found&&statedMinutesAdvice({...found,...namedCause(raw)},raw);
     if(advice&&(!picked.has(advice.code)||!picked.get(advice.code).excluded_path))
       picked.set(advice.code,advice);

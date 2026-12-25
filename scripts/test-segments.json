@@ -1044,6 +1044,7 @@
   "node --test src/open-results.test.mjs",
   "node --test scripts/dalan-try-agent-name-test.mjs",
   "node --test src/redaction-code.test.mjs",
+  "node --test src/screened-files.test.mjs",
   "node --test src/patch-mode.test.mjs",
   "node scripts/forecast-history-test.mjs",
   "node scripts/owner-states-give-way-test.mjs",
