@@ -315,8 +315,8 @@ export function requesterPluginStatus(home,bridgeVersion,{account=accountHome(ho
       ...(versionOK(offered)&&offered!==bridgeVersion?{marketplace_differs_from_bridge:true}:{}),...(installed?.saved?.length?{saved_copy_versions:installed.saved}:{}),
       ...(comparable&&!matches?{installed_older_than_bridge:true}:{}),...(installed&&!comparable?{numbered_above_bridge:true}:{}),
       // The same choice as the update makes: Dalan's own home first, and the person's account only when that home has no plugin of this Dalan.
-      ...((settings===home?readSmall(file)!=null&&registered(home,h,home,readSmall,[row]).length===1
-        :!registered(home,h).length&&registered(home,h,settings,ownText,[row]).length===1)?{update_builds_folder:true}:{}),
+      ...((settings===home?readSmall(file)!=null&&registered(home,h,home,readSmall,listed).length===1
+        :!registered(home,h).length&&registered(home,h,settings,ownText,listed).length===1)?{update_builds_folder:true}:{}),
       // The folder of this release, when the update has built it: refresh from there.
       ...(row.source!==target&&dalanMarket(h,target,row.name,textOf)?{refresh_folder:target}:{})};
   };

@@ -351,7 +351,7 @@ export async function completeRequest(args, { resolve, resolveChange=resolveGith
       out.assignment.inputs = [{ github_repo: out.repo, base_sha: change.base_sha, head_sha: change.head_sha, ...(out.base_ref !== undefined ? { base_ref: out.base_ref } : {}) }];
       delete out.repo; delete out.base; delete out.base_ref;
       plain = true;
-    } else withoutChange = '. GitHub did not tell what the pull request changes, so the worker gets only its finished files; to send the change, give base_sha and head_sha in inputs';
+    } else withoutChange = '. Dalan could not find out what the pull request changes, so the worker gets only its finished files; to send the change, give base_sha and head_sha in inputs';
   }
   if (out.repo !== undefined && !fullShaAnyCase(out.base)) {
     const ref = out.base;

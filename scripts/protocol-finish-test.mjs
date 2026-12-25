@@ -73,6 +73,15 @@ try {
     assert.deepEqual(say(),receipt);
   }
   {
+    // The same when the reason stands for a rejected patch, with letters of two bytes at the cut.
+    const id='rejected-long-words',claim=submit(id,'implementation'),cmd=context(id,'finish-rejected-long',claim.epoch),summary='\u00e9'.repeat(2048);
+    store.recordPatchAttempt(id,claim.claim_id,'rejected','rejected fixture',subject,'dot');
+    const say=()=>finishProtocol(store,id,claim.claim_id,'completed',summary,body,subject,null,'dot',cmd);
+    const receipt=say(), stored=store.get(id).report.summary;
+    assert.ok(Buffer.byteLength(stored)<=4096&&stored.endsWith('\u00e9')&&stored!==summary);
+    assert.deepEqual(say(),receipt);
+  }
+  {
     const id='strict-patches-rejected',claim=submit(id,'implementation'),cmd=context(id,'finish-once',claim.epoch);
     store.recordPatchAttempt(id,claim.claim_id,'rejected','rejected fixture',subject,'dot');
     const got=finish(id,claim,cmd);
