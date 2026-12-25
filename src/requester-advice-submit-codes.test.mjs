@@ -82,7 +82,9 @@ test('every code a send can be refused with has a plain cause and a next step', 
     assert.doesNotMatch(JSON.stringify(reply), /raw bridge text/, code);
     if (NOT_CONFIRMED.has(code)) { assert.equal(reply.request_certainty, 'unconfirmed', code); continue; }
     assert.equal(reply.request_certainty, 'declined', code);
-    if (!(reply.requester_advice?.[0]?.fix ?? reply.error) || /gave no reason|no text for/.test(reply.error)) empty.push(code);
+    // `refused` is the code for a cause that has none, so its own text says that no reason can be shown, and what to do then.
+    if (code === 'refused') assert.deepEqual([reply.cause_code, reply.error, reply.requester_advice[0].fix], [code, adviceFor(code).cause, adviceFor(code).fix]);
+    else if (!(reply.requester_advice?.[0]?.fix ?? reply.error) || /gave no reason|no text for/.test(reply.error)) empty.push(code);
     // The same code among the reasons of a verdict reads as well.
     if (status === 400 && !read400({ verdict: 'reject', reasons: [{ code }] }).requester_advice?.[0]?.fix) empty.push(code);
   }
