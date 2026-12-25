@@ -4479,7 +4479,8 @@ const adminServer=http.createServer(async(req,res)=>{
       got.protocol_revision=store.isProtocolJob(requestId)?store.protocolRevision(requestId):null;
       Object.assign(got,store.ownerMaterialRevisionProjection(requestId,req.headers['x-owner-capability'],{operatorPeek}));
       Object.assign(got,artifactHostProjection);
-      if(!workspaceEnabled||got.assignment?.execution_scope!=='implementation'||got.available_checks_error==='repository_policy_denied'||jobEnded(got)) return json(res,200,got);
+      // The stored status too: a finished job whose result is still being checked shows `checking`, and nothing can run for it.
+      if(!workspaceEnabled||got.assignment?.execution_scope!=='implementation'||got.available_checks_error==='repository_policy_denied'||jobEnded(got)||jobEnded(row)) return json(res,200,got);
       try { return json(res,200,{...got,check_metadata:workspace.checkMetadataFor(got.assignment,got.target_worker)}); }
       catch(error) { return json(res,200,{...got,check_metadata:null,check_metadata_error:publicErrorText(error,'check metadata')}); }
     }
