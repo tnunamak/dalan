@@ -9183,6 +9183,8 @@ export class Store {
   static resultAuthority(late) { return {result_authority:!late,status:late?'cancelled':'finished',terminal:true}; }
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
+  // Dalan may put a reason or a refused patch in front of the worker's summary. Those words count towards the limit too.
+  static summaryWithin(summary,sent) { return summary===sent||typeof summary!=='string'?summary:Store.clipBytes(summary,4096); }
   finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null,replayArtifactIds=[],noteAcks=[],failureType=undefined,{move=true}={}) {
     validateWorkerFailureType(failureType,outcome);
     // Never let a finish under a revoked worker enter withdrawal, check, or late-output handling.
@@ -9429,6 +9431,7 @@ export class Store {
       }
     }
     if(outcome==='blocked'&&!refused) summary=blockedSummary(summary,result);
+    if(!refused) summary=Store.summaryWithin(summary,submittedSummary);
     const unread=refused?null:this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
     if(!refused) checkBlockedReportReason(outcome,summary);

@@ -225,7 +225,8 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
           }});
         // The result is typed JSON, so only the summary can carry the worker's words.
         const said=outcome==='blocked'?blockedSummary(summary):summary;
-        const effective=store.finishPatchOutcome(id,claimId,outcome,said);
+        const changed=store.finishPatchOutcome(id,claimId,outcome,said);
+        const effective={...changed,summary:store.constructor.summaryWithin(changed.summary,summary)};
         const bound=bindings.bind({job:id,subject,worker,claim:claimId,epoch:claim.epoch,
           source:parsed.source,policy:parsed.policy,...effective,result,artifacts:refs},()=>{
             // A newly committed report cannot already have an owner decision.

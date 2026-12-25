@@ -65,6 +65,16 @@ test('intentional text, explicit blocked legacy output and exact historical rece
  assert.equal(a.s.finish(a.id,a.c,'completed','undefined',placeholder).receipt_id,receipt.receipt_id);
 });
 
+test('a reason put in front of the summary keeps it within 4096 bytes',t=>{
+ const {s,id,c}=fixture(t), summary='The hunks do not fit. '+'\u00e9'.repeat(2037);
+ assert.equal(Buffer.byteLength(summary),4096);
+ const receipt=s.finish(id,c,'blocked',summary,'The hunks were rejected.');
+ const stored=s.get(id).report.summary;
+ assert.ok(stored.startsWith('reason: other, The hunks do not fit.')&&stored.endsWith('\u00e9'));
+ assert.ok(Buffer.byteLength(stored)<=4096,`${Buffer.byteLength(stored)} bytes`);
+ assert.deepEqual(s.finish(id,c,'blocked',summary,'The hunks were rejected.'),{...receipt,duplicate:true});
+});
+
 test('explicit execution-risk refusals stay terminal and retain the original report',t=>{
  const texts=[
   'BLOCKED: execution-risk check on the cloned tnunamak/dalan checkout content (base d111cc55...) bars editing, building, testing or applying patches to that content in this worker',
