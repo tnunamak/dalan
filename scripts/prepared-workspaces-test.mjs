@@ -16,7 +16,7 @@ process.env.HOME = path.join(root, 'home'); // the default prepared store lives 
 fs.mkdirSync(process.env.HOME, { recursive: true, mode: 0o700 });
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
 process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
-const { npmCliPath, prepareNodeModules, resolvePreparedNodeModules, addScratchMountpoints, unsupportedDependencies, localInputFiles } = await import('../src/prepared-node-modules.mjs');
+const { npmCliPath, prepareNodeModules, resolvePreparedNodeModules, addScratchMountpoints, unsupportedDependencies, classifyNpmDependencies } = await import('../src/prepared-node-modules.mjs');
 const { rememberBridgePreparation, pruneBridgePreparedStore } = await import('../src/bridge-prepared-retention.mjs');
 const { runHostBudget } = await import('../src/host-budget.mjs');
 const linux = process.platform === 'linux';
@@ -46,7 +46,7 @@ const read = file => fs.readFileSync(path.join(source, file));
 
 test('workspaces and local tarballs are supported; links, link: specs and escaping paths are not', () => {
   assert.equal(unsupportedDependencies(read('package.json'), read('package-lock.json')), null);
-  assert.deepEqual(localInputFiles(read('package-lock.json')), ['packages/a/package.json', 'packages/b/package.json', 'vendor/tarpkg-1.0.0.tgz', 'vendor/tarpkg-2.0.0.tgz']);
+  assert.deepEqual(classifyNpmDependencies(read('package.json'), read('package-lock.json')).localFiles, ['packages/a/package.json', 'packages/b/package.json', 'vendor/tarpkg-1.0.0.tgz', 'vendor/tarpkg-2.0.0.tgz']);
   const lock = JSON.parse(read('package-lock.json'));
   const mutate = change => { const copy = structuredClone(lock); change(copy.packages); return JSON.stringify(copy); };
   assert.match(unsupportedDependencies(read('package.json'), mutate(p => { p['node_modules/c'] = { resolved: 'elsewhere/c', link: true }; })), /local or link/, 'a link that is not a workspace');
