@@ -549,7 +549,7 @@ const credentialKeys = new Set(['auth', 'authorization', 'proxy_authorization', 
   'apikey', 'code_verifier', 'auth_code', 'authorization_code']);
 const credentialSuffix = /(?:^|_)(?:tokens?|secrets?|passwords?|passwd|api_?key|private_?key|access_?key|secret_?key|signing_?key|encryption_?key|credentials?|cookies?|auth_ident)$/;
 // Short endings, as in DB_PASS, MYSQL_PWD, admin_pw and SECRET_KEY_BASE. A "pass" is also a step or an outcome (render_pass,
-// tests_pass), and these words say so. Only the part after the last dot counts: result.pass is no DB_PASS.
+// tests_pass), and these words say so. Only the part after the last "." counts: result.pass is no DB_PASS.
 // Joined names count too, as in PGPASSWORD and DBPASS. No ordinary word ends in "password" or "passwd"; those that end in
 // "pass" (compass, bypass) are in the list, with or without a "_" before the "pass".
 const shortSecretName = /[a-z0-9]_(?:pwd|pw)$|[a-z0-9]_?pass$|[a-z0-9]passw(?:or)?d$|(?:^|_)key_base$/;
