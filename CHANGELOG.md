@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.121
+
+### Changes
+
+- **`dalan status` says why a worker with free places took no job,** for example because it holds jobs that it has not started. Before, only the worker read the reason.
+
 ## 0.9.120
 
 You can try Dalan with the agent that you have, install it with two commands, and read in plain words what to do when something is refused.

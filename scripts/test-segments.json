@@ -969,6 +969,7 @@
   "node --test scripts/w2-attention-measure-test.mjs",
   "node --test scripts/confined-workspace.test.mjs",
   "node --test src/worker-usage.test.mjs",
+  "node --test src/worker-empty-look.test.mjs",
   "node --test src/route-authz.test.mjs",
   "node --test src/lent-run-manifest.test.mjs",
   "node --test src/lent-time-normalize.test.mjs",
