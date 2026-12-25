@@ -11201,7 +11201,7 @@ export class Store {
     const stallEligibleByWorker=new Map();
     // An open episode of the alert for a worker that asked for jobs regularly and stopped (alerts.mjs).
     const stoppedAsking=this.db.prepare('SELECT 1 FROM alert_episodes WHERE condition=? AND active=1');
-    const asks=this.asksPerJob();
+    const asks=this.cachedStatusRead('worker_asks',()=>this.asksPerJob()).value;
     const by_worker=Object.fromEntries([...workerNames].sort().map(worker=>{
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
