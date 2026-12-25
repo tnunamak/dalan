@@ -241,8 +241,7 @@ const orItsBackup=(file,test)=>{
 };
 const hardPath=file=>orItsBackup(file,knownSecretPath);
 // Settings, key files and database dumps, known by the file name alone. A directory of such a name withholds nothing.
-// In the text of a job these names say little (process.env, env.production), so there they refuse nothing: the file
-// itself stays withheld. Each pattern reads a name once from its start; none may repeat a part that can match in two ways.
+// Each pattern reads a name once from its start; none may repeat a part that can match in two ways.
 const stage=String.raw`(?:prod(?:uction)?|stag(?:e|ing)|dev(?:elopment)?|local|test(?:ing)?|qa|uat|preprod|preview|live|ci|docker|secrets?|private)`;
 const templateName=/(?:^|[-_.])(?:example|sample|template)(?:\.[a-z]+)?$/i;
 const secretFileName=new RegExp(String.raw`^(?:${[
@@ -265,8 +264,6 @@ const secretFile=file=>{
   return !templateName.test(name)&&(secretFileName.test(name)||(firebaseKeyName.test(name)&&/\.json$/i.test(name)));
 };
 const withheldName=file=>hardPath(file)||orItsBackup(file,secretFile);
-// A name that withholds the file but does not refuse a job whose text mentions it. A path on the host is judged as before.
-const mentionOnly=file=>!hostPath.test(file)&&!file.split('/').includes('..')&&!hardPath(file)&&withheldName(file);
 // A host path the worker is told to read (never a repository path); other leading-slash tokens in prose are routes (/v1, /me).
 // A token shaped like a file (a path, a dotfile, a home path or a known file extension), not an identifier like input.privateKey.
 const fileShaped=file=>/[\/~$]/.test(file)||file.startsWith('.')||sourceExtension.test(file);
@@ -375,8 +372,11 @@ export function scanGit(mirror,args,spawn=spawnSync) {
 const git=scanGit;
 // Said of every name that is only a name in the text: true for each kind of job and each worker.
 const namingGivesNoAccess='Naming it gives no access; scope_paths and output_paths decide.';
-// A bare word (no `/`, no extension) is prose, not a path: `web`, `data`, `tests`. Only a sensitive name that exists in
-// the tree (credentials, id_rsa, kubeconfig) is still refused. A bare filename (README.md) names a path only when it
+const namingChangesNothing='naming it in the text changes nothing.';
+// Code for the environment, and hardly ever a file of that name: no warning. Such a file stays withheld.
+const environmentObject=/^(?:process|import\.meta|Deno|Bun)\.env$/;
+// A bare word (no `/`, no extension) is prose, not a path: `web`, `data`, `tests`. Only a secret name
+// (credentials, id_rsa, kubeconfig) gets a warning of its own. A bare filename (README.md) names a path only when it
 // resolves to exactly one file in the tree; ambiguous or absent names, and in-scope matches, are not rejections.
 const bareToken=file=>!file.includes('/')&&!/^(?:~|\$HOME)/.test(file);
 const bareWord=file=>bareToken(file)&&!file.slice(1).includes('.')&&!file.startsWith('.');
@@ -804,15 +804,32 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   function inspectPath(file,{directory=false}={}) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
     if(hardSensitiveRepoPath(file,{directory})) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+    inspectChosen(file);
+  }
+  // What someone chose to protect: configured name terms, files that an earlier round left out, the owner's sensitive_paths.
+  function inspectChosen(file,{earlierRounds=true}={}) {
     if(matchesCredentialPathTerm(file,denyTerms)&&!isTrackedAtBase(file)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
     const parts=outputPathKeys[3](file).split('/');
-    if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
+    if(earlierRounds&&priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
       throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   }
-  // A name that fits several files refuses when one of them is sensitive. The refusal is about the name in the text: only that can be changed.
-  const inspectMatches=(name,matches)=>{
-    for(const match of matches) try { inspectPath(match); } catch(error) {
+  const warnOutside=(file,inRepository)=>warn(`the brief names ${file}, a path on a computer and not in the repository. Dalan gives the worker no such file; ${namingChangesNothing}${inRepository?` For the file in the repository, write ${inRepository}.`:''}`);
+  const warnKeptAway=file=>environmentObject.test(file)?undefined:hostPath.test(file)||file.startsWith('/')?warnOutside(file):warn(`the brief names ${file}. Dalan keeps files with this name away from the worker; ${namingChangesNothing}`);
+  // A name in the text gives no access: the fields decide (scope_paths, output_paths, read lists, the files of a pull request).
+  // So a secret file that the text only names is a warning to the sender. It never enters a scope, and the warning is the same
+  // whether the file exists or not. What someone chose to protect still refuses, and so does a secret name behind "..".
+  // Returns true for a secret name: the caller must then leave the name alone.
+  const inspectMention=(file,{directory=false,quiet=false}={})=>{
+    if(!hardSensitiveRepoPath(file,{directory})||file.split('/').includes('..')) { inspectPath(file,{directory});return false; }
+    // An earlier round leaves out every secret file by itself, so that alone is nobody's choice.
+    inspectChosen(file,{earlierRounds:false});
+    if(!quiet) warnKeptAway(file);
+    return true;
+  };
+  // A name that fits several files refuses when one of them is protected by choice. The refusal is about the name in the text: only that can be changed.
+  const inspectMatches=(name,matches,{quiet=false}={})=>{
+    for(const match of matches) try { inspectMention(match,{quiet}); } catch(error) {
       if(!error.sensitive_path) throw error;
       throw sensitivePathError(`${error.message.split(': ')[0]}: ${name} (this name also fits ${match}; write the full path of the file you mean${matches.includes(name)?`, or ./${name} for the one in the repository root`:''})`,name);
     }
@@ -855,7 +872,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   // a well-formed, actually sensitive name from instruction references.
   // Only a standalone quoted path is a display note. It cannot grant access.
   const scopedBrief=inertOwnerProse?'':rendered.brief.replace(/^[ \t]*note:[ \t]+(["'`])((?:~\/|\$(?:HOME|\{HOME\})[/\\]|\/|\.\.\/)[^"'`\r\n]+)\1[ \t]*$/gm,(_line,_quote,file)=>{
-    inspectPath(file.replaceAll('\\','/'));
+    inspectMention(file.replaceAll('\\','/'));
     return 'note: [external path, not an input]';
   });
   const instructionBrief=scopedBrief.replace(/^(?:---|\+\+\+) \/dev\/null$/gm,'').replace(/^omitted: (.+) \(sensitive\)$/gm,(line,file)=>{
@@ -865,9 +882,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   });
   // input_patch is a diff, linted as one below (numstat paths, sensitive names, secrets), not instruction prose.
   // A name in code is a reference, not a read. The worker reads only scope files, and every scope and diff file gets inspectPath.
-  // A code token refuses only when it points at host secret material (for example, ~/.ssh/id_rsa) or a policy-listed path.
-  const inspectCode=(file,raw=file)=>{
-    if(hostPath.test(raw)&&hardPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);
+  // A code token refuses only when it is a policy-listed path or, in a patch, host secret material (for example, ~/.ssh/id_rsa).
+  const inspectCode=(file,raw=file,{patch=false}={})=>{
+    if(hostPath.test(raw)&&hardPath(file)) { if(patch) throw sensitivePathError(`hard sensitive path exclusion: ${raw}`,raw);inspectMention(raw); }
     if(policyEntry(file)&&(!exception||file!==exception.path)) throw sensitiveRefusal(file);
   };
   const prose=codeInDiffFences(instructionBrief,inspectCode);
@@ -876,7 +893,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const contextOnly=prose.replace(/(?<![A-Za-z0-9_.\/@:-])external:([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)(?![A-Za-z0-9_.\/@:\\-])/gu,(match,label)=>{
     const file=label.replace(/\.+$/u,'');
     if(!file||file.split('/').some(part=>part==='.'||part==='..')) return match;
-    inspectPath(file); // Sensitive names are still checked; no host spelling is recognized here.
+    inspectMention(file); // Sensitive names are still checked; no host spelling is recognized here.
     return 'external reference';
   });
   const text=[prose,...otherText].join('\n\n');
@@ -895,6 +912,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
         if(!within(file,scope)) throw new Error(`contradictory brief read-list and scope_paths: ${file} is read-listed but outside scope_paths`);
       }
     }
+    // A list under one of Dalan's own headings reads like a grant to the worker, so no secret file may stand in it.
+    for(const heading of [allowListHeading,outputPathsHeading]) for(const list of text.split(`${heading}\n`).slice(1))
+      for(const file of list.split(/\n\s*\n/,1)[0].split('\n').map(line=>line.trim())) if(hardSensitiveRepoPath(file)) inspectPath(file);
   }
   const repositoryImplementation=rendered.execution_scope==='implementation'&&scope.includes('.');
   // Every implementation directory keeps its write grant while withholding sensitive files.
@@ -911,8 +931,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
     if(bare&&bareWord(file)&&!hardPath(file)) continue;
     // Repository work resolves every mention against the tree below; without a repository, mentions are only inspected.
-    if(input||mentionOnly(file)) continue;
-    inspectPath(file);
+    if(!input) inspectMention(file);
   }
   if(input) {
     const scan=loadScan();
@@ -947,33 +966,29 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     for(const file of [...scope,...declaredReads]) inspectPath(file,{directory:isTreeDir(file)});
     for(const file of treePass) {
       if(file===input.github_repo||outputSet.has(file)) continue;
-      if(mentionOnly(file)&&!isTreeDir(file)&&!policyEntry(file)&&!priorExcluded.has(outputPathKeys[3](file))) { warn(`the brief names ${file}. Dalan withholds files of this name from the worker.`); continue; }
       if(treePass.external.has(file)) {
-        inspectPath(file.replaceAll('\\','/'));
-        warn(`the brief mentions external path ${file}; this does not grant repository or host-file access`);
+        if(!inspectMention(file.replaceAll('\\','/'))) warn(`the brief mentions external path ${file}; this does not grant repository or host-file access`);
         continue;
       }
-      if(file.startsWith('$HOME/')) inspectPath(file);
+      if(file.startsWith('$HOME/')&&inspectMention(file)) continue;
       const bare=bareToken(file)&&!treePass.explicit.has(file);
       // Actual tree names keep their existing interpretation and scope rules, even on a label collision.
       if(nonRepositoryNames.has(file)&&!treeFiles.has(file)&&!isTreeDir(file)&&!suffixMatches.get(file)?.length) {
-        inspectPath(file);
+        inspectMention(file);
         continue;
       }
       if(bare&&bareWord(file)&&!hardPath(file)) { if(!within(file,scope)) warn(`bare word "${file}" matches a repository path outside scope_paths; it is not treated as a path reference`); continue; }
       // In scope, or a directory that holds scope entries (`gateway` for gateway/x.py): context, not a new read.
-      if(within(file,scope)) { inspectPath(file,{directory:isTreeDir(file)});continue; }
+      if(within(file,scope)) { inspectMention(file,{directory:isTreeDir(file)});continue; }
       if(scope.some(s=>s.startsWith(`${file}/`))) continue;
       // A bare filename (README.md) names a file only when it resolves to exactly one tree path.
       if(bare) {
         const matches=suffixMatches.get(file)??[];
+        if(withheldName(file)&&inspectMention(file)) { inspectMatches(file,matches,{quiet:true});continue; }
         if(matches.some(f=>within(f,scope))) continue;
-        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0]);continue; }
-        // A file name the tree lacks (gh-tokens.txt, secrets.yaml) may point the worker at a host file: full inspect. An identifier
-        // (input.privateKey) is not file-shaped and passes.
-        // A known secret name (signing.p12, app.secrets) refuses whatever its extension.
-        if(fileShaped(file)||hardPath(file)) inspectPath(file);
-        // Keep sensitive names refused, including ambiguous matches.
+        if(matches.length===1) { if(!inspectMention(matches[0],{directory:isTreeDir(matches[0])})) want(matches[0]);continue; }
+        // A file name the tree lacks is inspected too. An identifier (input.privateKey) is not file-shaped and passes.
+        if(fileShaped(file)) inspectPath(file);
         inspectMatches(file,matches);
         // The job already declares a new file of this name.
         if(outputs.some(output=>output.endsWith(`/${file}`))) continue;
@@ -981,35 +996,37 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
         continue;
       }
       if(!hostPath.test(file)) {
-        if(treeFiles.has(file)) { inspectPath(file);want(file);continue; }
-        if(isTreeDir(file)) { inspectPath(file,{directory:true});warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
+        if(treeFiles.has(file)) { if(!inspectMention(file)) want(file);continue; }
+        if(isTreeDir(file)) { if(!inspectMention(file,{directory:true})) warn(`the brief mentions directory ${file}, outside scope_paths; the worker cannot read it`);continue; }
       }
       // Not in the tree: an identifier, route or URL path (input.privateKey, secrets.API_TOKEN, /v1) names no file the worker could
-      // read. A file-shaped secret name (/home/u/credentials, .env, secrets.yaml) still refuses, and so do host paths, parent
-      // traversal and an absolute spelling of a repository path (/README.md never inherits scope).
+      // read. A file-shaped secret name (.env, secrets.yaml), a host path and an absolute spelling of a repository path
+      // (/README.md never inherits scope) warn; parent traversal refuses.
       // A router group cannot hide a sensitive name: web/(x).env is checked as web/.env.
-      if(fileShaped(file)&&hardSensitiveRepoPath(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
+      if(fileShaped(file)&&hardSensitiveRepoPath(file)) { inspectMention(file);continue; }
       const rest=file.replace(/^\/+/,''),unrouted=file.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'');
       // A relative path the tree lacks is usually abbreviated (bin/x.ts for packages/p/bin/x.ts) or not a path (a branch name):
       // it resolves like a bare filename, by suffix, and otherwise warns. Invalid syntax, traversal and router segments the tree
-      // lacks (x/$(id)/y.ts) refuse. Leading-slash routes (/v1, /me) pass; a file extension makes it a host file (/y.ts).
+      // lacks (x/$(id)/y.ts) refuse. Leading-slash routes (/v1, /me) pass; a file extension makes it a host file (/y.ts), which warns.
       // A bare host directory in prose ("use ~/.tmp, not /tmp") names no file: it warns.
-      if(/^~\/\.(?:docker|kube)\/?$/.test(file)) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
       if(/^(?:\/(?:tmp|home|var|etc|usr|opt)|~|~\/\.?\w[\w-]*|\$HOME)\/?$/.test(file)) { warn(`the brief mentions host directory ${file}; the worker cannot read host paths`);continue; }
+      const traversal=file.split('/').includes('..');
+      if(hostPath.test(file)&&!traversal) { warnOutside(file);continue; }
       if(hostPath.test(file)||hostPath.test(unrouted)) { undeclared.push(file);continue; }
       if(!file.startsWith('/')) {
-        const invalid=hasRouterSyntax(file)||file.split('/').includes('..')||(()=>{try{paths([file],'mention');return false;}catch{return true;}})();
+        const invalid=hasRouterSyntax(file)||traversal||(()=>{try{paths([file],'mention');return false;}catch{return true;}})();
         if(invalid) { undeclared.push(file);continue; }
         const matches=suffixMatches.get(file)??[];
         if(matches.some(f=>within(f,scope))) continue;
-        if(matches.length===1) { inspectPath(matches[0],{directory:isTreeDir(matches[0])});want(matches[0]);continue; }
+        if(matches.length===1) { if(!inspectMention(matches[0],{directory:isTreeDir(matches[0])})) want(matches[0]);continue; }
         if(matches.length) { inspectMatches(file,matches);warn(`ambiguous abbreviated path "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). ${namingGivesNoAccess} If the job needs one of them, add its full path to scope_paths.`);continue; }
         warn(`the brief names ${file}, which is not in the repository tree`);
         continue;
       }
       // A leading-slash token with no file extension whose remainder is a tree directory (/showcase/docs) is a URL route.
-      if(!file.split('/').includes('..')&&!/\.[^/]*$/.test(file)&&!treeFiles.has(rest)&&isTreeDir(rest)) { warn(`the brief mentions ${file}, read as a route; the worker cannot read it`);continue; }
-      if(hostPath.test(file)||(file.startsWith('/')&&sourceExtension.test(file))||hostPath.test(unrouted)||file.split('/').includes('..')||(file.startsWith('/')&&(treeFiles.has(rest)||isTreeDir(rest)))) undeclared.push(file);
+      if(!traversal&&!/\.[^/]*$/.test(file)&&!treeFiles.has(rest)&&isTreeDir(rest)) { warn(`the brief mentions ${file}, read as a route; the worker cannot read it`);continue; }
+      if(traversal) undeclared.push(file);
+      else if(sourceExtension.test(file)||treeFiles.has(rest)||isTreeDir(rest)) warnOutside(file,treeFiles.has(rest)?rest:null);
     }
     for(const file of scan.diffFiles) { inspectPath(file);if(!within(file,scope)) { if(growable&&input.head_sha) { scope.push(file);added.push(file); } else throw new Error(`diff outside scope_paths: ${file}`); } }
     if(undeclared.length) throw new Error(`undeclared instruction path: ${[...new Set(undeclared)].join(', ')}`);
@@ -1126,7 +1143,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       throw secretPatchRefusal(hit??{path:null,line:null,change:null,rule:secretContentRule(kept)});
     }
     // The PR diff and input_patch are code under review: path-shaped tokens get the hard and policy checks, like an inlined diff.
-    codeInDiffFences(patch,inspectCode);
+    codeInDiffFences(patch,(file,raw)=>inspectCode(file,raw,{patch:true}));
     for(const m of patch.matchAll(/^(?:diff --git a\/(.+) b\/(.+)|(?:---|\+\+\+) [ab]\/(.+)|(?:rename (?:from|to)|copy (?:from|to)) (.+))$/gm)) for(const file of m.slice(1).filter(Boolean)) {
       inspectPatchPath(file);
     }
