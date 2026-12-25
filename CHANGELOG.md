@@ -6,7 +6,7 @@ Dalan tells you when a worker stops asking for jobs, and a cancelled job reads a
 
 ### Changes
 
-- **You get a message when a worker goes silent.** A worker that asked for jobs regularly and stopped was noticed only when a job waited for it. Now you get one message about 20 minutes after its last call, also when no job waits, and one when it is back. `dalan status` says it in its first line. Workers that Dalan wakes, workers that you paused, gave a break or declared manual, and `dalan worker run` do not cause this message.
+- **You get a message when a worker goes silent.** A worker that asked for jobs regularly and stopped was noticed only when a job waited for it. Now you get one message about 20 minutes after its last call, also when no job waits, and one when it is back. `dalan status` says it in its first line. A worker with a job in its hands does not cause this message, and neither does one that Dalan wakes, that you removed or declared manual, or that `dalan worker run` runs. During a pause or a break it waits.
 - **A cancelled job reads as cancelled.** When the reason you gave ended in a word such as "session" or "token", your agent saw "[redacted secret]" in place of the job's ID and status.
 - **A follow-up without a worker is refused at once,** and the message names the worker that had the first job. Before, Dalan took the follow-up and cancelled it when the first job ended.
 - **A job that a worker refuses because it is not allowed stays refused,** also when the worker writes the reason with other punctuation. In rare cases such a job was offered to another worker.
