@@ -67,25 +67,25 @@ async function fixture(run) {
   }
 }
 
-await test('an owner thread gets the uncertain deliveries from after it was set, also after a restart; another thread starts anew',()=>fixture(async h=>{
-  const sent=[],uncertain=id=>{
+await test('a message whose arrival is unknown is one line in the log, never an alert, also one that waited for a place before an update',()=>fixture(async h=>{
+  const sent=[],logged=[],uncertain=id=>{
     const at=new Date(h.now).toISOString();h.queue(id);h.store.db.prepare("INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,'message',?,?,'uncertain_terminal')").run(`notice-${id}`,id,at);
     h.store.db.prepare("INSERT INTO uncertain_delivery_alerts(notification_id,request_id,created_at,reason) VALUES(?,?,?,'fixture')").run(`notice-${id}`,id,at);
   };
-  const tick=async threadId=>{ // what a start of the service does, then one pass
-    const {store}=h;store.transaction(()=>store.alertsStartHere(bindOwnerAttention(store.db,store.w2Effects,threadId)));
-    const alerts=ownerAttention({db:store.db,threadId,log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
-      sanitize:(title,message)=>({title,message}),send:async({threadId,message})=>{const id=/uncertain_delivery: request (\S+),/.exec(message)?.[1];if(id)sent.push(`${threadId} ${id}`);return {accepted:true};}});
-    await checkAlerts(store,()=>{},alerts);
+  const tick=async()=>{ // what a start of the service does, then one pass
+    const {store}=h;store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,'owner-thread'));
+    const alerts=ownerAttention({db:store.db,threadId:'owner-thread',log:()=>{},stamp:()=>new Date(h.now).toISOString(),effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+      sanitize:(title,message)=>({title,message}),send:async({message})=>{sent.push(message);return {accepted:true};}});
+    await checkAlerts(store,event=>logged.push(event),alerts);
   };
+  const lines=()=>logged.filter(event=>event.alert_class==='uncertain_delivery').length;
   for(let i=0;i<30;i++)uncertain(`old-${i}`);
-  h.advance(MIN);await tick('first');assert.deepEqual(sent,[]);
-  h.advance(MIN);uncertain('new-1');await tick('first');assert.deepEqual(sent,['first new-1']);
-  uncertain('new-2');h.reopen();h.advance(MIN);await tick('first');assert.deepEqual(sent,['first new-1','first new-2']);
-  uncertain('new-3');h.advance(MIN);await tick('second');h.advance(MIN);uncertain('new-4');await tick('second');assert.deepEqual(sent.slice(2),['second new-4']);
-  assert.equal(h.store.db.prepare('SELECT count(*) n FROM uncertain_delivery_alerts WHERE published_at IS NULL').get().n,31,'the old ones stay in the record');
-  h.advance(-60*MIN);uncertain('new-5');h.reopen();await tick('second');assert.deepEqual(sent.slice(3),['second new-5'],'the clock was set back, and the alert is new all the same');
-  h.advance(120*MIN);uncertain('new-6');await tick('second');assert.deepEqual(sent.slice(4),['second new-6']);
+  await tick();assert.equal(lines(),25);await tick();assert.equal(lines(),30);
+  // The version before this one logged it, then tried to send it and found no free place.
+  uncertain('waiting');h.store.db.prepare("UPDATE uncertain_delivery_alerts SET logged_at=created_at WHERE notification_id='notice-waiting'").run();
+  uncertain('new');h.reopen();h.advance(MIN);await tick();await tick();
+  assert.equal(lines(),31);
+  assert.deepEqual(sent.filter(message=>/uncertain_delivery/.test(message)),[]);
 }));
 
 await test('ntfy basic auth uses the configured owner publisher',()=>fixture(async h=>{

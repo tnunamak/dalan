@@ -174,7 +174,7 @@ async function dispatchDeadlineAlerts(store,status,send) {
       const pending=growth.pending??count;
       if(growth.pending===undefined)writeGrowth({...growth,pending});
       if(await send('Dalan attention',`${worker}: this lapse reached ${pending} missed pickup or start deadlines, up from the previous alert at ${growth.sent}. Inspect with dalan status --json for the current count.`,
-        `alert:${condition}:${started}:growth:${growth.sent}`)) {
+        `alert:${condition}:${started}:growth:${growth.sent}`,{routine:true})) {
         writeGrowth({started,sent:pending});
       }
       continue;
@@ -278,7 +278,7 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
   try {
     accepted=(await sendResult('Dalan attention',
       `dot_pickup_stall: job ${liveness.request_id} remained ready with a free Dot lane in successive samples over ${minutes(liveness.observed_ms)} min. Continuity between samples is unknown. See the requester inbox or dalan status --json.`,
-      `alert:dot_liveness:${liveness.id}`)).ok;
+      `alert:dot_liveness:${liveness.id}`,{routine:true})).ok;
   } catch { log({kind:'dot_liveness_alert_unconfirmed'}); }
   finally { settleDotLiveness(store.db,liveness.id,accepted); }
 }
@@ -295,7 +295,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   const limits=loadRedeliveryLimits();
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
-  const send=ownerAttention?.alert??((title,message,key,{logged=false}={})=>{if(!logged)logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
+  const send=ownerAttention?.alert??((title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
   const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
   // Pickup digests run first and isolate their own errors, so an earlier throwing alert cannot starve them.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
@@ -346,14 +346,10 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
     if(await send(n.title,n.message,n.key)) store.settlement.markIncidentNotice(n.incident_id,n.stage,n.monitor);
-  for(const alert of store.pendingDeliveryAlerts()) {
-    const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
-    if(!alert.logged_at) {
-      log({kind:'alert',alert_class:'uncertain_delivery'});
-      store.deliveryAlertLogged(alert.notification_id);
-    }
-    if(await send('Dalan attention',message,`alert:uncertain:${alert.notification_id}`,{logged:true}))
-      store.deliveryAlertPublished(alert.notification_id);
+  // A message whose arrival is unknown asks nothing of the owner, so it is a line here and in the status (uncertain_terminal_deliveries).
+  for(const {notification_id} of store.unloggedUncertainDeliveries()) {
+    log({kind:'alert',alert_class:'uncertain_delivery'});
+    store.uncertainDeliveryLogged(notification_id);
   }
   await breakAlerts(store,send,limits);
   // Episodes opened under the old condition name continue under the current one.
@@ -373,7 +369,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   const conditions={
     claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported a claim denial for ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}.${denied.capacity_hold_until?` A bridge re-wake hold is active (at most until ${denied.capacity_hold_until}).`:''} Inspect with dalan get ID.`},
     skipped_by_worker:{active:status.skipped_by_worker.count>0,message:()=>`skipped_by_worker: the worker listed but did not claim ${status.skipped_by_worker.count} queued assignment(s) despite free lanes: ${status.skipped_by_worker.request_ids.join(', ')}. They now list after their peers; cancel and re-issue, or take the work yourself.`},
-    usage_over_estimate:{active:over.length>0,message:()=>`usage_over_estimate: ${over.map(o=>`${o.name} ${o.used}/${o.limit}${o.learned!==undefined?` (configured ${o.configured}, learned ${o.learned} from break ${o.break_id}${o.learned<o.limit?', floored':''})`:''}`).join('; ')}. Estimates only; the bridge holds no work for them. Inspect with dalan learned.`},
+    usage_over_estimate:{routine:true,active:over.length>0,message:()=>`usage_over_estimate: ${over.map(o=>`${o.name} ${o.used}/${o.limit}${o.learned!==undefined?` (configured ${o.configured}, learned ${o.learned} from break ${o.break_id}${o.learned<o.limit?', floored':''})`:''}`).join('; ')}. Estimates only; the bridge holds no work for them. Inspect with dalan learned.`},
     subscription_lapse:{active:status.subscriptions_active>0&&expiresAt&&expiresAt-store.nowMs()<=lead},
     subscription_inactive:{active:status.subscriptions_active===0},
     callback_auth:{active:status.subscription.auth_failures>=3},
@@ -388,7 +384,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   if(['held','verified','not_required'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
     message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
   Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status));
-  for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false}] of Object.entries(conditions)) {
+  for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS,hold=false,unsaid=false,routine=false}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();
     if(active) {
@@ -397,7 +393,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
       if(store.nowMs()-Date.parse(started)>=delayMs&&!old?.attention_sent_at&&!hold) {
         // The episode start is stored before publishing; use it to reproduce the same key after any retry or restart.
         const idempotencyKey=`alert:attention:${name}:${started}`;
-        const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey);
+        const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey,{routine});
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {

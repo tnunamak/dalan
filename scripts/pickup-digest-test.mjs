@@ -18,7 +18,8 @@ const S=1000, MIN=60*S, BOUND=3_600_000, origin=Date.parse('2026-12-15T08:00:00Z
 // A fake owner attention ledger: an accepted key replays as accepted and is never delivered twice.
 function fakeSender() {
   const s={calls:[],accepted:new Map(),mode:()=>'ok',during:null};
-  s.send=async(_title,text,key)=>{
+  s.send=async(_title,text,key,options)=>{
+    assert.deepEqual(options,{routine:true},'the page about waiting jobs leaves places for real faults');
     s.calls.push({key,text});
     if(s.accepted.has(key)) return {ok:true,disposition:'host_accepted'};
     const mode=s.mode(key,text);

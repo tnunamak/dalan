@@ -764,7 +764,6 @@ export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM 
   WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
     AND n.wake_kind IN ('submit','rewake','owner_note')
     AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
-const ALERTS_START_KEY='attention:alerts_start';
 const STOP_UNPROVED_PLACE='until the stop of its run is proved';
 export class Store {
   // Workers whose questions stay inside their claim instead of parking the job (v3 W2.3): a relay adapter bound to a remote
@@ -10753,22 +10752,8 @@ export class Store {
     }
     return released;
   }); }
-  /** The chosen owner thread is told only of uncertain deliveries that are stored after it was chosen. The last one before
-   *  that is remembered by its ID, not by a time: a computer clock that is set back must not make a new one look old.
-   *  The same choice after a restart changes nothing; no owner thread, no limit. */
-  alertsStartHere(binding) {
-    if(!binding) {this.db.prepare('DELETE FROM bridge_state WHERE key=?').run(ALERTS_START_KEY);return;}
-    const choice=`${binding.binding_id}:${binding.generation}`;
-    if(this.alertsStart()?.choice===choice) return;
-    const last=this.db.prepare('SELECT notification_id FROM uncertain_delivery_alerts ORDER BY rowid DESC LIMIT 1').get();
-    this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-      .run(ALERTS_START_KEY,JSON.stringify({choice,after:last?.notification_id??null}));
-  }
-  alertsStart() { return JSON.parse(this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(ALERTS_START_KEY)?.value??'null'); }
-  /** Uncertain deliveries that nobody was told of. Those from before the owner thread was chosen stay in the record only. */
-  pendingDeliveryAlerts() { return this.db.prepare('SELECT x.*,n.message_id FROM uncertain_delivery_alerts x JOIN notifications n ON n.id=x.notification_id WHERE x.published_at IS NULL AND x.rowid>COALESCE((SELECT rowid FROM uncertain_delivery_alerts WHERE notification_id=?),0) ORDER BY x.created_at,x.notification_id LIMIT 25').all(this.alertsStart()?.after??null); }
-  deliveryAlertLogged(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET logged_at=? WHERE notification_id=? AND logged_at IS NULL').run(this.stamp(),id); }
-  deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
+  unloggedUncertainDeliveries() { return this.db.prepare('SELECT notification_id FROM uncertain_delivery_alerts WHERE logged_at IS NULL ORDER BY created_at,notification_id LIMIT 25').all(); }
+  uncertainDeliveryLogged(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET logged_at=? WHERE notification_id=? AND logged_at IS NULL').run(this.stamp(),id); }
   // Use the live queue and delivery eligibility, not the IDs mentioned in a grouped wake.
   deadlineEligibleJobs(worker,blocked=this.destinationBlockRecheck()) {
     const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery,a.created_at FROM assignments a
