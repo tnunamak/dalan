@@ -68,6 +68,7 @@ TakeCommit(w) ==
   /\ UNCHANGED <<live,claimPc,results>>
 
 \* The regular pass: a job left unstarted for the silence limit goes back to "first", which need not ask or have a free place.
+\* A send naming "first" was accepted, so no comparison with the worker that has the job may close this way.
 GiveBack ==
   /\ Fault#"no-way-back" /\ Takeable("first")
   /\ target'="first" /\ attempts'=MoveTo("first") /\ rev'=rev+1

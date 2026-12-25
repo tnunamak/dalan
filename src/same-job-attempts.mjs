@@ -86,6 +86,8 @@ export function parseCarrySettings(value) {
   // take_waiting_jobs: a worker that asks for work and has none may take a job that another has left unstarted.
   const takeWaitingJobs=value.take_waiting_jobs??false;
   if(typeof takeWaitingJobs!=='boolean') throw new Error('invalid take_waiting_jobs');
+  // The silence limit is what returns a job that was taken and not started.
+  if(carried&&takeWaitingJobs&&claimSilenceMs===0) throw new Error('invalid take_waiting_jobs: it needs a claim_silence_ms above 0');
   return {carryJobs:carried,takeWaitingJobs:carried&&takeWaitingJobs,claimSilenceMs,handbackCap,claimSilenceDefault:value.claim_silence_ms===undefined};
 }
 export const carrying=store=>store.limits?.carryJobs===true;
@@ -530,24 +532,28 @@ const tooLong=(store,worker,minutes)=>tooLongFor(store.limits?.workerLongestStat
 const hasJobTools=(db,id)=>!!db.prepare(`SELECT 1 FROM tool_grants WHERE substr(worker,1,1)='@'
   AND CASE WHEN json_valid(scope) THEN json_extract(scope,'$.request_id') END=? LIMIT 1`).get(id);
 
+// A job of a worker that cannot act outside Dalan never goes to one that may. A worker that is gone, or that says nothing
+// about it, counts as one that cannot.
+const outsideBars=(store,from,to)=>store.workerUnmediatedEffects(from)!==true&&store.workerUnmediatedEffects(to)!==false;
+// The worker the job was sent to.
+const firstWorker=ledger=>ledger?.attempts[0].route.worker;
 // Why `to` may not take this job from `from`; null when it may: a send that named it would be taken, it is reachable, it has
 // no narrower way to work on the job and it gets no wider grant. Where a right of the two is what differs, the words say
-// which, for the sender of a job that stays; anything else is ''.
+// which, for the sender of a job that stays; anything else is ''. A job may always go back to the worker it was sent to when a
+// send naming it would be taken now: what that worker may do more, or cannot do, was accepted with the send.
 function whyNot(store,a,payload,from,to) {
-  if(!choosableWorkers(store.workers,payload.execution_scope).includes(to)) return '';
+  const back=firstWorker(readRow(store.db,a.request_id)?.ledger)===to;
+  if(!(back?ownWorkers(store.workers):choosableWorkers(store.workers,payload.execution_scope)).includes(to)) return '';
   if(tooLong(store,to,statedMinutes(store.db,a.request_id))||hasJobTools(store.db,a.request_id)) return '';
   if(!allowedNow(store,to,payload,claimContext(a))) {
     const repo=(payload.inputs??[]).find(input=>input?.github_repo!==undefined)?.github_repo, profile=profileOf(store);
     return repo&&!profile.legacy&&!profile.allowsRepo(to,repo)&&!repoConfirmed(store.db,a.request_id,to,repo)?`${to} is not allowed for ${repo}`:'';
   }
   if(store.holdingBreak(to)||!heard(store,to)) return '';
-  // A job of a worker that cannot act outside Dalan never goes to one that may. A worker that is gone, or that says nothing
-  // about it, counts as one that cannot.
-  const outside=store.workerUnmediatedEffects(from);
-  if(outside!==true&&store.workerUnmediatedEffects(to)!==false)
-    return `${to} may change things outside Dalan, ${outside===false?`which ${from} may not`:`and nothing says that ${from} may`}`;
+  if(!back&&outsideBars(store,from,to))
+    return `${to} may change things outside Dalan, ${store.workerUnmediatedEffects(from)===false?`which ${from} may not`:`and nothing says that ${from} may`}`;
   try {
-    if(usesRepo(payload)&&!store.workers.legacy) {
+    if(!back&&usesRepo(payload)&&!store.workers.legacy) {
       const reads=worker=>profileOf(store).workers.get(worker)?.workspaceAllowed===true;
       if((payload.execution_scope==='implementation'||reads(from))&&!reads(to)) return `${to} has no repository tools`;
     }
@@ -592,18 +598,18 @@ function movePlan(store,old,how) {
 }
 export const mayMove=(store,claim,how)=>movePlan(store,claim,how)!==null;
 
-// The limit on the queue that the sender put on its send holds for a move too.
-const queueFull=(store,ledger,a,to)=>ledger?.maxQueued!==undefined&&
+// The limit on the queue that the sender put on its send holds for a move too, but not for the way back.
+const queueFull=(store,ledger,a,to)=>ledger?.maxQueued!==undefined&&to!==firstWorker(ledger)&&
   store.admissionQueueCounts(to,a.priority,a.caller_waiting===1,a.request_id).queued_same_priority>=ledger.maxQueued;
 // Both actual moves and free-worker suggestions use the same current eligibility checks.
 // A job without a route plan still has eligible workers; it simply has no attempt ledger.
 const eligibleNow=(store,ledger,a,payload,from,to)=>(!ledger||mayAttempt(ledger,to))&&
   mayReceive(store,a,payload,from,to)&&!queueFull(store,ledger,a,to);
-// The workers not tried yet that may take the job now, those that listen first.
-function nextRoutes(store,ledger,a,payload,from) {
+// The workers not tried yet that may take the job now, those that listen first. only: look at this one worker.
+function nextRoutes(store,ledger,a,payload,from,only) {
   const listening=worker=>['push','poll'].includes(store.workerMode(worker).evidenced_mode);
   if(refusedOf(store.db,a.request_id)) return [];
-  return ledger.routes.filter(route=>eligibleNow(store,ledger,a,payload,from,route.worker))
+  return ledger.routes.filter(route=>(!only||route.worker===only)&&eligibleNow(store,ledger,a,payload,from,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));
 }
 
@@ -915,7 +921,7 @@ const called=(store,worker,ms)=>!!store.db.prepare('SELECT 1 FROM worker_calls W
 // once it has waited this long (ms). Nothing ran, so there is nothing to stop or set aside. The job's target worker changes in
 // one transaction that reads the ledger and the job again, and a claim is refused to every other worker, so a late first call
 // of the worker it leaves cannot take it too. 'copying': the next worker's copy of the repository is being made.
-function passUnclaimed(store,id,since,{ms,may,end}) {
+function passUnclaimed(store,id,since,{ms,may,end,only}) {
   const db=store.db, held=readRow(db,id), a=assignmentRow(db,id);
   if(!held||held.ledger.terminal||held.ledger.handOver!==true||a.status!=='queued'||!ordinary(store,a)) return false;
   const {ledger}=held, cur=ledger.attempts.at(-1), from=a.target_worker;
@@ -924,7 +930,7 @@ function passUnclaimed(store,id,since,{ms,may,end}) {
   if(db.prepare("SELECT 1 FROM question_parks WHERE request_id=? AND state='parked'").get(id)) return false;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return false; }
-  for(const route of nextRoutes(store,ledger,a,payload,from)) {
+  for(const route of nextRoutes(store,ledger,a,payload,from,only)) {
     if(!may(route.worker,{from,ledger,a,payload})) continue;
     if(usesRepo(payload)&&store.copyRepositoryPin) {
       if(copyRests(store,id,route.worker)) continue;
@@ -956,7 +962,7 @@ const TAKE_AFTER_MS=5*60_000;
 const onlyStated=(store,to)=>Object.hasOwn(store.limits?.workerLongestStatedMinutes??{},to);
 const knownToFit=(store,ledger,to)=>ledger.minutes!==undefined||!onlyStated(store,to);
 // Whether this worker lately could not run a command on its own computer (for example a full disk), so that a job that runs there
-// is not for it now. The store answers it, when it can tell.
+// is not for it now. The store answers it, when it can tell. The answer must end with time: until then no job goes back to it.
 const cannotRun=(store,worker)=>!!store.cannotRunCommands?.(worker);
 const canRun=(store,to,a)=>a.execution!=='worker'||!cannotRun(store,to);
 // A job whose pull request changed since it was sent is in nobody's list.
@@ -969,8 +975,8 @@ export function takeWaiting(store,worker,hasRoom) {
   if(!carrying(store)||store.limits.takeWaitingJobs!==true) return null;
   // While the bridge was down no worker could start its jobs, so that time does not count.
   const now=store.nowMs(), before=now-store.startedMs<TAKE_AFTER_MS?'':new Date(now-TAKE_AFTER_MS).toISOString();
-  const unable=[...store.workers.workers.keys()].filter(name=>cannotRun(store,name));
-  const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since,a.execution='worker' AND a.target_worker IN (SELECT value FROM json_each(?)) stuck FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+  const unable=[...store.workers.workers.keys()].filter(name=>cannotRun(store,name)), barred=new Map();
+  const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since,a.execution='worker' AND a.target_worker IN (SELECT value FROM json_each(?)) stuck,a.target_worker holder,json_extract(l.body,'$.attempts[0].route.worker') first FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
     WHERE a.status='queued' AND a.target_worker<>? AND (stuck OR a.created_at<=?) AND json_extract(l.body,'$.handOver')=1
       AND json_extract(l.body,'$.attempts[#-1].grant') IS NULL AND (stuck OR ${waitsFor}<=?)${onlyStated(store,worker)?"\n      AND json_extract(l.body,'$.minutes') IS NOT NULL":''}
       AND EXISTS(SELECT 1 FROM json_each(l.body,'$.routes') r WHERE json_extract(r.value,'$.worker')=?)
@@ -979,10 +985,13 @@ export function takeWaiting(store,worker,hasRoom) {
     ORDER BY a.priority='background',a.created_at`).all(JSON.stringify(unable),worker,before,before,worker);
   if(!rows.length||!hasRoom()) return null;
   // One that lately gave this sender's jobs of this kind back undone does not take more of them unasked.
-  const may=(to,{from,a,payload})=>to===worker&&canRun(store,to,a)&&
+  const may=(to,{from,a,payload})=>canRun(store,to,a)&&
     preferredWorkers(store,[from,to],{consumer:a.consumer,scope:payload.execution_scope}).includes(to);
   for(const row of rows) {
-    const passed=passUnclaimed(store,row.request_id,row.since,{ms:row.stuck?0:TAKE_AFTER_MS,may,end:'not_started'});
+    // One look for each holder, so that many jobs this worker may not have cost little.
+    if(!barred.has(row.holder)) barred.set(row.holder,outsideBars(store,row.holder,worker));
+    if(row.first!==worker&&barred.get(row.holder)) continue;
+    const passed=passUnclaimed(store,row.request_id,row.since,{ms:row.stuck?0:TAKE_AFTER_MS,may,end:'not_started',only:worker});
     if(passed===true) return row.request_id;
     if(passed) return null;
   }
@@ -994,7 +1003,7 @@ export function handOverNote(store,id) {
   const ledger=readRow(store.db,id)?.ledger, a=assignmentRow(store.db,id), payload=JSON.parse(a.payload), worker=a.target_worker;
   const others=!ledger||ledger.terminal||ledger.handOver!==true?[]:nextRoutes(store,ledger,a,payload,worker).map(route=>route.worker);
   const refused=(payload.attempts?.allow??[]).filter(to=>to!==worker&&!others.includes(to));
-  const without=refused.length?`Dalan may not give this job to ${refused.join(' or ')}, although you allowed it.`:'';
+  const without=refused.length?`Dalan cannot give this job to ${refused.join(' or ')} now, although you allowed it.`:'';
   if(!others.length) return without?{worker,others,refused,note:`${worker} will probably do this job. ${without}`}:null;
   const unsure=store.limits.takeWaitingJobs===true?others.filter(to=>!knownToFit(store,ledger,to)):[];
   return {worker,others,...(without?{refused}:{}),note:`${worker} will probably do this job. If it does not start it or cannot do it, Dalan may give it to ${others.join(' or ')}.${
@@ -1051,7 +1060,8 @@ export function noticeUnclaimed(store,limit=20) {
     if(passed>=limit) break;
     const from=assignmentRow(store.db,row.request_id).target_worker, there=called(store,from,ms);
     if(there&&(store.limits.takeWaitingJobs!==true||prBlocked(store.db,row.request_id))) continue;
-    const may=(to,{ledger,a})=>called(store,to,ms)&&(!there||canRun(store,to,a)&&(to===ledger.attempts[0].route.worker||freePlace(to)&&knownToFit(store,ledger,to)));
+    const may=(to,{ledger,a})=>called(store,to,ms)&&canRun(store,to,a)&&
+      (!there||to===firstWorker(ledger)||freePlace(to)&&knownToFit(store,ledger,to));
     if(passUnclaimed(store,row.request_id,row.since,{ms,may,end:there?'not_started':'never_taken'})===true) passed++;
   }
   passAbandoned(store,before,ms,limit);
@@ -1068,7 +1078,12 @@ export function noticeUnclaimed(store,limit=20) {
     if(news(claim)&&ordinary(store,assignmentRow(store.db,claim.request_id))) rows.push(claim);
     if(rows.length>=limit) break;
   }
-  // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody.
+  // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody. A job that
+  // waits this long for a worker that took it, and cannot go back now, is told too.
+  const leftThere=job=>{
+    const ledger=store.limits.takeWaitingJobs===true&&readRow(store.db,job.request_id)?.ledger;
+    return !!ledger&&ledger.attempts.length>1&&firstWorker(ledger)!==job.worker;
+  };
   const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker,max(a.created_at,${MOVED_AT}) waiting_since,${TOLD_WAITS} told FROM assignments a
     WHERE a.status='queued' AND a.created_at<=? AND ${MOVED_AT}<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
     AND NOT ${TOLD_ENDED}
@@ -1077,7 +1092,7 @@ export function noticeUnclaimed(store,limit=20) {
     ORDER BY a.created_at`);
   for(const job of untaken.iterate(before,before)) {
     if(rows.length>=limit) break;
-    if(news(job)&&ordinary(store,assignmentRow(store.db,job.request_id))&&!called(store,job.worker,ms)) rows.push(job);
+    if(news(job)&&ordinary(store,assignmentRow(store.db,job.request_id))&&(!called(store,job.worker,ms)||leftThere(job))) rows.push(job);
   }
   if(!rows.length) return;
   store.inTransaction(()=>{
