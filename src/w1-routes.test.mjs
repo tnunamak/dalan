@@ -5,6 +5,7 @@
 //   C. Store.resume of an expired, stop-proved claim takes a new tail sequence and passes the chooser;
 //   D. the pull acquisition route types a lost write race allocation_contended, like the claim route.
 import assert from 'node:assert/strict';
+import { REPOSITORY_READ_GUIDANCE } from './implementation-patch-guidance.mjs';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -128,6 +129,18 @@ test('W1-08: a native child whose discovery is still in progress keeps no receip
   let answer = 'scan_in_progress';
   for (let i = 0; i < 4 && answer === 'scan_in_progress'; i++) answer = code(native);
   assert.equal(answer, 'granted', 'the retry continues the persisted pass and is granted');
+});
+
+test('a resumed repository read tells the worker the same about where to read as its first claim did', t => {
+  const f = ordinary(t, { resumeIdleMs: 1 }, 1);
+  const row = f.store.db.prepare("SELECT payload FROM assignments WHERE request_id='job-1'").get();
+  f.store.db.prepare("UPDATE assignments SET payload=? WHERE request_id='job-1'").run(JSON.stringify({ ...JSON.parse(row.payload), execution_scope: 'read-only', inputs: [{ github_repo: 'example/project' }] }));
+  f.store.workspaceReads = () => true;
+  const first = f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-held', 60000);
+  f.tick(60000 + 1000);
+  f.store.listPending(worker, { generation: pollGeneration({ subject }) });
+  const again = f.store.resume('job-1', subject);
+  for (const answer of [first, again]) assert.ok(answer.guidance.includes(REPOSITORY_READ_GUIDANCE), answer.guidance);
 });
 
 // ---- C / W1-08: Store.resume of an expired, stop-proved claim ----------------------------------------------------------------

@@ -8115,7 +8115,7 @@ export class Store {
       this.protocolEventInTransaction(id,'claimed',{claim_id:claimId,resumed:true},old.epoch+1);
     }
     const assignment=JSON.parse(a.payload);
-    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,{...this.storedMode(id),...this.publicationGuidanceOptions(old.worker,assignment,claimId)}),...this.destinationGrantedInTransaction(id)};
+    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,{workspaceReads:this.workspaceReadsAvailable(old.worker,id),...this.storedMode(id),...this.publicationGuidanceOptions(old.worker,assignment,claimId)}),...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
   // A refused retirement (an owner abandon of a held run) rolls back; its typed disposition is then journaled on the review.
