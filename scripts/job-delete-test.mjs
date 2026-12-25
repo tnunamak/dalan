@@ -116,6 +116,27 @@ try {
     let out = '', err = ''; child.stdout.on('data', b => out += b); child.stderr.on('data', b => err += b);
     child.on('close', code => resolve({ code, out, err }));
   });
+  // Two IDs in one delete: nothing is deleted, and the message names the command to run.
+  const pair = [];
+  for (let i = 0; i < 2; i++) {
+    const one = h.fixture(); await h.submit(one); pair.push(one);
+    const held = h.inspect(s => s.claim(one.id, 'dot'));
+    h.inspect(s => s.finish(one.id, held.claim_id, 'completed', 'pair summary', 'pair result'));
+    fs.writeFileSync(ownerReceiptFile(receipts, one.id), JSON.stringify({ request_id: one.id, token: one.owner, body: 'x', delivery: 'none' }) + '\n');
+  }
+  const deletions = id => row('SELECT count(*) n FROM job_deletions WHERE request_id=?', id).n;
+  const both = await cli(['delete', pair[0].id, pair[1].id]);
+  assert.notEqual(both.code, 0, 'two IDs are refused, not half done: ' + both.out);
+  assert.match(both.err, /delete takes one request ID, so nothing was deleted/);
+  assert.ok(both.err.includes(`dalan delete ${pair[0].id}`), both.err);
+  assert.deepEqual(pair.map(one => deletions(one.id)), [0, 0]);
+  const wrongOption = await cli(['delete', pair[0].id, '--all']);
+  assert.match(wrongOption.err, /delete: unknown option "--all"/);
+  assert.equal(deletions(pair[0].id), 0);
+  const single = await cli(['delete', '--json', pair[0].id]);
+  assert.equal(single.code, 0, single.err);
+  assert.deepEqual(pair.map(one => deletions(one.id)), [1, 0]);
+
   const viaCli = await cli(['get', f.id, '--json']);
   assert.notEqual(viaCli.code, 0, viaCli.out + viaCli.err);
   const shown = JSON.parse((viaCli.err.trim() || viaCli.out.trim()).split('\n').filter(l => l.startsWith('{')).at(-1));
