@@ -477,6 +477,21 @@ test('the sender is told once when a job was taken, is not started, and cannot g
   assert.equal(f.told(id).length,1); assert.match(f.told(id)[0],/has waited \d+ min for heron and heron has not taken it/);
 });
 
+test('the sender is not woken for a job that passed into the queue of a busy worker',t=>{
+  const f=taking(t,{capacity:1}), id='job_in_a_queue', calls=()=>{f.store.recordWorkerCall(subject,'list_pending','heron');f.store.sweepStaleLeases();};
+  f.submit('job_running',{to:'heron',named:true}); const c=f.claim('heron','job_running'); f.submit(id);
+  for(let i=0;i<12;i++) { f.tick(8*MINUTE); f.store.progress('job_running',c.claim_id,`step ${i}`,subject,false,'heron',null,null,conn.heron); calls(); }
+  assert.equal(f.job(id).target_worker,'heron'); assert.deepEqual(f.told(id),[]);
+  f.finish('heron',c,'completed','done'); f.tick(MINUTE); calls();
+  assert.equal(f.told(id).length,1,'a free worker that leaves it is news');
+});
+
+test('a started job passes to a worker that can run it, not to one that cannot now',t=>{
+  const f=taking(t,{names:['lark','heron','kite']}); f.store.cannotRunCommands=name=>name==='heron';
+  f.submit('job_started'); f.claim('lark','job_started'); f.tick(31*MINUTE); f.store.sweepStaleLeases();
+  assert.equal(f.job('job_started').target_worker,'kite');
+});
+
 test('a job that nobody may start now, or that its sender took back, is not taken; many a worker may not have do not hide one it may',t=>{
   const f=taking(t,{names:['lark','heron','kite'],worker:{kite:{unmediated_effects:true},heron:{unmediated_effects:true}}});
   for(let i=0;i<25;i++) f.submit(`job_not_for_kite_${i}`);

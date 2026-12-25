@@ -535,6 +535,9 @@ const hasJobTools=(db,id)=>!!db.prepare(`SELECT 1 FROM tool_grants WHERE substr(
 // A job of a worker that cannot act outside Dalan never goes to one that may. A worker that is gone, or that says nothing
 // about it, counts as one that cannot.
 const outsideBars=(store,from,to)=>store.workerUnmediatedEffects(from)!==true&&store.workerUnmediatedEffects(to)!==false;
+// Whether this worker lately could not run a command on its own computer (for example a full disk), so that a job that runs there
+// is not for it now. The store answers it, when it can tell. The answer must end with time: until then no job goes back to it.
+const cannotRun=(store,worker)=>!!store.cannotRunCommands?.(worker);
 // The worker the job was sent to.
 const firstWorker=ledger=>ledger?.attempts[0].route.worker;
 // Why `to` may not take this job from `from`; null when it may: a send that named it would be taken, it is reachable, it has
@@ -550,6 +553,7 @@ function whyNot(store,a,payload,from,to) {
     return repo&&!profile.legacy&&!profile.allowsRepo(to,repo)&&!repoConfirmed(store.db,a.request_id,to,repo)?`${to} is not allowed for ${repo}`:'';
   }
   if(store.holdingBreak(to)||!heard(store,to)) return '';
+  if(a.execution==='worker'&&cannotRun(store,to)) return `${to} cannot run commands now`;
   if(!back&&outsideBars(store,from,to))
     return `${to} may change things outside Dalan, ${store.workerUnmediatedEffects(from)===false?`which ${from} may not`:`and nothing says that ${from} may`}`;
   try {
@@ -961,10 +965,6 @@ const TAKE_AFTER_MS=5*60_000;
 // A worker that is given only jobs up to a stated length gets no waiting job whose length nobody stated.
 const onlyStated=(store,to)=>Object.hasOwn(store.limits?.workerLongestStatedMinutes??{},to);
 const knownToFit=(store,ledger,to)=>ledger.minutes!==undefined||!onlyStated(store,to);
-// Whether this worker lately could not run a command on its own computer (for example a full disk), so that a job that runs there
-// is not for it now. The store answers it, when it can tell. The answer must end with time: until then no job goes back to it.
-const cannotRun=(store,worker)=>!!store.cannotRunCommands?.(worker);
-const canRun=(store,to,a)=>a.execution!=='worker'||!cannotRun(store,to);
 // A job whose pull request changed since it was sent is in nobody's list.
 const prBlocked=(db,id)=>!!db.prepare('SELECT 1 FROM pr_claim_blocks WHERE request_id=?').get(id);
 const waitsFor=`max(a.created_at,COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),''))`;
@@ -985,7 +985,7 @@ export function takeWaiting(store,worker,hasRoom) {
     ORDER BY a.priority='background',a.created_at`).all(JSON.stringify(unable),worker,before,before,worker);
   if(!rows.length||!hasRoom()) return null;
   // One that lately gave this sender's jobs of this kind back undone does not take more of them unasked.
-  const may=(to,{from,a,payload})=>canRun(store,to,a)&&
+  const may=(to,{from,a,payload})=>
     preferredWorkers(store,[from,to],{consumer:a.consumer,scope:payload.execution_scope}).includes(to);
   for(const row of rows) {
     // One look for each holder, so that many jobs this worker may not have cost little.
@@ -1051,6 +1051,7 @@ export function noticeUnclaimed(store,limit=20) {
   const before=new Date(store.nowMs()-ms).toISOString();
   // Only queued jobs that may still pass on: few, and looked at whether or not their sender has been told.
   let passed=0;
+  const copying=new Set();
   // A worker that calls Dalan and still leaves the job is busy, or only looks: with take_waiting_jobs the job passes to one with
   // a free place, or back to its first worker, free or not, so that it never stays with one that took it and does not start it.
   const freePlace=to=>store.freeLanes(store.activeSubscriptions().find(sub=>sub.worker===to)?.principal??'local-principal',to)>0;
@@ -1060,9 +1061,10 @@ export function noticeUnclaimed(store,limit=20) {
     if(passed>=limit) break;
     const from=assignmentRow(store.db,row.request_id).target_worker, there=called(store,from,ms);
     if(there&&(store.limits.takeWaitingJobs!==true||prBlocked(store.db,row.request_id))) continue;
-    const may=(to,{ledger,a})=>called(store,to,ms)&&canRun(store,to,a)&&
-      (!there||to===firstWorker(ledger)||freePlace(to)&&knownToFit(store,ledger,to));
-    if(passUnclaimed(store,row.request_id,row.since,{ms,may,end:there?'not_started':'never_taken'})===true) passed++;
+    const may=(to,{ledger})=>called(store,to,ms)&&(!there||to===firstWorker(ledger)||freePlace(to)&&knownToFit(store,ledger,to));
+    const moved=passUnclaimed(store,row.request_id,row.since,{ms,may,end:there?'not_started':'never_taken'});
+    if(moved===true) passed++;
+    else if(moved) copying.add(row.request_id);
   }
   passAbandoned(store,before,ms,limit);
   const query=store.db.prepare(`SELECT c.*,max(c.abandoned_at,${MOVED_AT}) waiting_since,${TOLD_WAITS} told FROM assignments a JOIN claims c USING(request_id)
@@ -1079,10 +1081,10 @@ export function noticeUnclaimed(store,limit=20) {
     if(rows.length>=limit) break;
   }
   // Jobs no worker ever took: told only when their worker shows no sign of listening, so a busy queue wakes nobody. A job that
-  // waits this long for a worker that took it, and cannot go back now, is told too.
+  // waits this long for a later worker that has a free place and does not start it, and cannot go back now, is told too.
   const leftThere=job=>{
     const ledger=store.limits.takeWaitingJobs===true&&readRow(store.db,job.request_id)?.ledger;
-    return !!ledger&&ledger.attempts.length>1&&firstWorker(ledger)!==job.worker;
+    return !!ledger&&ledger.attempts.length>1&&firstWorker(ledger)!==job.worker&&!copying.has(job.request_id)&&freePlace(job.worker);
   };
   const untaken=store.db.prepare(`SELECT a.request_id,a.target_worker worker,max(a.created_at,${MOVED_AT}) waiting_since,${TOLD_WAITS} told FROM assignments a
     WHERE a.status='queued' AND a.created_at<=? AND ${MOVED_AT}<=? AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
