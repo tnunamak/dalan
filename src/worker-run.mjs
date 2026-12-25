@@ -891,7 +891,12 @@ export async function runWorker(options, deps = {}) {
       forget();
     }
     // Folders that an earlier run could not read for want of the protection: looked at once in each start.
-    for (const { record, fate } of waiting) if (!stop.aborted) await settle(record, fate);
+    // It can take minutes, so it is said first; a fault with one of them must not keep the runner from its jobs.
+    for (const { record, fate } of waiting) if (!stop.aborted) {
+      say(`Looking at a folder that an earlier job left: ${record.folder}`);
+      try { await settle(record, fate); }
+      catch (error) { report(`Dalan could not look at ${record.folder}: ${String(error.message).split('\n')[0]}. The folder stays.`); }
+    }
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
     if (toolsOff()) say(`Repository tools are off for "${name}": it can answer, but not change code. ${turnOn}`);
     let told = '';
