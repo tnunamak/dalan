@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
 // The release suite runs these with this preload and consumer (the brief's NODE_OPTIONS and DALAN_CONSUMER); a plain
@@ -175,4 +176,29 @@ test('a page of earlier held requeues cannot hide a later eligible assignment',t
      assert.equal(f.store.listPending('dot',mode).find(item=>item.kind==='assignment'&&!item.blocked)?.request_id,'behind-all-holds');
   }
   assert.equal(f.code(()=>f.claim('behind-all-holds')),'granted');
+});
+
+// Another process (a second command, the backup) may write at any moment. The listing reads first and then writes what it takes
+// back again; SQLite answers such a late write at once with "database is locked", however long it was told to wait.
+test('a write from another process in the middle of the job list does not fail it',t=>{
+  w1(t,true);
+  const f=fixture(t);
+  f.submit('first'); f.submit('second');
+  const other=new DatabaseSync(f.store.db.location());
+  t.after(()=>other.close());
+  other.exec('PRAGMA busy_timeout=0');
+  const gate=f.store.w1GateInTransaction;
+  let tries=0;
+  f.store.w1GateInTransaction=function(...args) {
+    const choice=gate.apply(this,args);
+    tries++;
+    try { other.exec("INSERT INTO bridge_state(key,value) VALUES('fixture_other_writer','1') ON CONFLICT(key) DO UPDATE SET value=value||'1'"); }
+    catch(error) { assert.match(error.message,/locked/); }
+    return choice;
+  };
+  assert.deepEqual([...f.store.offerRefusals([{kind:'assignment',request_id:'first'},{kind:'assignment',request_id:'second'}],'dot')],[]);
+  assert.ok(tries>0,'the other process never tried to write');
+  assert.equal(f.store.db.isTransaction,false);
+  assert.deepEqual(f.store.db.prepare('SELECT status FROM assignments ORDER BY request_id').all().map(row=>row.status),['queued','queued'],'nothing of the simulation stays');
+  other.exec("INSERT INTO bridge_state(key,value) VALUES('fixture_after','1')"); // the lock is free again
 });
