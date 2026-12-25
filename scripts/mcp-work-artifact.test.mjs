@@ -12,7 +12,7 @@ const handle='sg_'+'h'.repeat(43), work='fixture_artifact_job', art='art_fixture
 const bytes=Buffer.from('B7-PARITY-1545\n'),sha256=createHash('sha256').update(bytes).digest('hex');
 const command={jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'dalan_work_artifact',
   arguments:{subagent_id:handle,request_id:work,artifact_id:art}}};
-function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false,badDigest=false,legacyOwner=false,httpWork=work,httpArtifact=art,omitIdentity=false,failGet=null,failArtifact=null}={}){
+function fixture({held,wrongWork=false,wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false,badDigest=false,legacyOwner=false,httpWork=work,httpArtifact=art,omitIdentity=false,failGet=null,failArtifact=null}={}){
   const calls=[];
   const alternateOwnerAccess=()=> 'fixture-home-authority';
   const run=createRequesterWorkRoute({credential:value=>value===handle?'fixture-authority':'no authority',
@@ -25,6 +25,7 @@ function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false
     if(route==='/get?id='+work+'&peek=1')return {request_id:wrongWork?'other_fixture_artifact_job':work,
       ...(wrongHandle?{subagent_id:'sg_'+'f'.repeat(43)}:legacyOwner?{}:{subagent_id:handle}),status:'claimed',
       artifacts:missing?[]:[{id:art,size:large?512*1024+1:wrongSize?14:15,sha256:badDigest?'fixture-not-a-digest':sha256}]};
+    if(held&&route==='/artifact?id='+art+'&work='+work+'&part=rest')return {bytes:held.bytes,sha256:createHash('sha256').update(held.bytes).digest('hex'),requestId:httpWork,artifactId:httpArtifact};
     assert.ok(['/artifact?id='+art,'/artifact?id='+art+'&work='+work].includes(route));
     assert.equal(options.responseType,'artifact');
     assert.equal(options.maxResponseBytes,512*1024);
@@ -48,6 +49,18 @@ test('MCP requester advertises exact work artifact and returns original sealed b
   assert.equal(v.resource.mimeType,'application/octet-stream');
   assert.deepEqual(Buffer.from(v.resource.blob,'base64'),bytes);
   assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/artifact?id='+art+'&work='+work]);
+});
+test('a patch with a held file: the other files come back, marked as a part; a part that does not match is no answer',async()=>{
+  const rest=Buffer.from('diff --git a/b b/b\n'),digest=createHash('sha256').update(rest).digest('hex');
+  const facts={files:2,held:1,held_files:[{file:'src/a.mjs',line:4,rule:'bearer_credential'}]};
+  const ask=(more,flags={})=>fixture({failArtifact:Object.assign(new Error('held'),{kind:'http',http_status:422,code:'artifact_secret_content',held_patch:{...facts,...more}}),held:{bytes:rest},...flags}).dispatch().then(x=>x.result);
+  const part=await ask({rest_sha256:digest});
+  assert.equal(part.isError,undefined,JSON.stringify(part));assert.equal(part.structuredContent.partial,true);assert.deepEqual(part.structuredContent.held_files,facts.held_files);
+  assert.equal(part.structuredContent.subagent_id,handle);assert.match(part.content[0].text,/line 4 of src\/a\.mjs holds what looks like a login token/);
+  assert.deepEqual(Buffer.from(part.content[1].resource.blob,'base64'),rest);
+  const none=await ask({});assert.equal(none.isError,true);assert.equal(none.structuredContent.code,'artifact_held_files');
+  const changed=await ask({rest_sha256:'0'.repeat(64)});assert.equal(changed.isError,true);assert.equal(changed.structuredContent.code,'work_artifact_changed');
+  for(const r of [none,changed]) assert.ok(!r.content.some(x=>x.type==='resource'));
 });
 test('foreign, wrong work or handle, unlisted and invalid metadata have one opaque error',async()=>{
   let opaque;

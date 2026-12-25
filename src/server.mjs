@@ -91,6 +91,7 @@ import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.m
 import {validateWorkerFailureType,workerFailureTypes} from './failure-type.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
+import {artifactBytesDigest} from './artifact-journal.mjs'; import {heldFields,splitHeldPatch} from './patch-parts.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { pauseLength } from './operator-pause.mjs';
@@ -3536,7 +3537,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let controlRequestId=null, rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null;
+  let controlRequestId=null, rejected=null, sentId=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null;
   try {
     const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
     if(operation){
@@ -3711,6 +3712,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(typeof body.assignment?.request_id==='string'&&store.pullQueue.row(body.assignment.request_id))throw new Error('request_id reserved for policy work; retry with routing');
       // Set before any check below, so every refusal carries typed reasons, answers a dry run with a verdict and is logged.
       rejected=submissionLogLabels(body);
+      if(url.pathname==='/submit'&&typeof body.assignment?.request_id==='string') sentId=body.assignment.request_id;
       if(body.assignment?.request_id===absentId) throw new Error('invalid assignment');
       const commandKey=body.command_key===undefined?null:body.command_key;
       const w2Horizon=normalizeW2Horizon(body.w2_return);
@@ -4314,7 +4316,7 @@ const adminServer=http.createServer(async(req,res)=>{
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
             return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
-    if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
+    if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row||hasHeldFollowup(store.db,requestId),...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
       const requestId=id(url.searchParams.get('id')), owner=req.headers['x-owner-capability'];
       res.setHeader('Cache-Control','no-store');
@@ -4487,19 +4489,26 @@ const adminServer=http.createServer(async(req,res)=>{
       const ownerRow=store.get(row.request_id);
       if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       if(!workspaceHost.available)throw confinedWorkspaceUnavailable();
-      let artifact;
+      const part=url.searchParams.get('part');
+      if(part!==null&&part!=='rest') throw new Error('part must be rest');
+      let artifact, rest=null;
       try {
         artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
         if(!isExactOwnerArtifact(artifact.row,ownerRow.report,artifact.bytes))
           guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
       } catch(error) {
-        if(error.code==='artifact_secret_content') return json(res,422,{code:error.code,error:error.message});
         if(error.code===ARTIFACT_INTEGRITY_FAILURE) return json(res,400,{code:error.code,error:error.message});
-        throw error;
+        if(error.code!=='artifact_secret_content') throw error;
+        // The files that are not held are a patch of their own, which has passed the same scan.
+        const split=splitHeldPatch(artifact.bytes);
+        if(part!=='rest'||!split?.rest) return json(res,422,{code:error.code,error:error.message,...heldFields(split,artifactBytesDigest)});
+        rest=split.rest;
       }
-      res.writeHead(200,{'content-type':'application/octet-stream','content-length':artifact.bytes.length,'x-artifact-sha256':artifact.row.sha256,
+      if(part==='rest'&&!rest) return json(res,400,{error:'no file of this artifact is held back; read it without part'});
+      const sent=rest??artifact.bytes;
+      res.writeHead(200,{'content-type':'application/octet-stream','content-length':sent.length,'x-artifact-sha256':rest?artifactBytesDigest(rest):artifact.row.sha256,
         ...(projection?{'cache-control':'no-store','x-dalan-artifact-work':row.request_id,'x-dalan-artifact-id':artifactId}:{})});
-      res.end(artifact.bytes);return;
+      res.end(sent);return;
     }
     if(['/protocol/wait','/protocol/inbox','/protocol/ack'].includes(url.pathname)&&req.method==='POST') {
       if(catalogProfile!=='protocol-v0') throw new Error('protocol owner routes require DALAN_CATALOG_PROFILE=protocol-v0');
@@ -5239,9 +5248,14 @@ const adminServer=http.createServer(async(req,res)=>{
     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',error_class:'service_unavailable'});
     if(e.code==='invalid_cancel_reason') return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
     const shown=publicErrorText(e,'admin request');
-    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
+    // The bridge failed before it stored this job (GitHub did not answer, for example): that is a clear "not sent". It stays
+    // unconfirmed when an earlier send stored the job, or when the store cannot be read.
+    let notStored=false;
+    if(infrastructure&&sentId!==null&&!mutationMayHaveCommitted)
+      try { notStored=!store.hasAssignment(sentId)&&!store.pullQueue.row(sentId)&&!hasHeldFollowup(store.db,sentId); } catch { /* unreadable store: stay unconfirmed */ }
+    const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:notStored?[adviceFor('send_not_stored')]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
-      ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+      ...(rejected?{request_certainty:(infrastructure&&!notStored)||mutationMayHaveCommitted?'unconfirmed':'declined',...(notStored?{stored:false}:{})}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:notStored?adviceFor('send_not_stored').cause:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   } finally { if(tracked)admittedInFlight--; }
 });
 

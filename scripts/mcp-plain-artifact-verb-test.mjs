@@ -57,6 +57,11 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     await writeFile(join(artifactDir,'art_fixture_patch'),patch,{mode:0o600});
     const sealed=Buffer.from('SEALED-CHANGED\n');
     await writeFile(join(artifactDir,'art_fixture_changed'),sealed,{mode:0o600});
+    // Two finished patches that hold a made-up login: one has another file as well, one has not.
+    const section=(name,line)=>`diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -3 +3 @@\n-old\n+${line}\n`;
+    const login=section('src/login.mjs',`use ${'Bea'}rer ${'k7Q2'.repeat(9)}`),other_file=section('src/other.mjs','new');
+    const held={art_fixture_held:Buffer.from(login+other_file),art_fixture_only_held:Buffer.from(login)};
+    for(const [id,data] of Object.entries(held)) await writeFile(join(artifactDir,id),data,{mode:0o600});
     const claim=await h.tool('claim',{request_id:work,claimant:'fixture runner'});
     assert.ok(claim.claim_id,claim.error);
     h.inspect(s=>{
@@ -64,10 +69,11 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
       add.run('art_fixture_plain',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_plain'),bytes.length,sha256,s.stamp());
       add.run('art_fixture_large',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_large'),big.length,bigSha,s.stamp());
       add.run('art_fixture_changed',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_changed'),sealed.length,createHash('sha256').update(sealed).digest('hex'),s.stamp());
+      for(const [id,data] of Object.entries(held)) add.run(id,work,claim.claim_id,'upload',join(artifactDir,id),data.length,createHash('sha256').update(data).digest('hex'),s.stamp());
       const {origin_epoch:epoch}=s.db.prepare('SELECT epoch origin_epoch FROM claims WHERE claim_id=?').get(claim.claim_id);
       s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,origin_claim_id,origin_epoch,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,'patch',?,?,?,1,?)`)
         .run('art_fixture_patch',work,claim.claim_id,claim.claim_id,epoch,join(artifactDir,'art_fixture_patch'),patch.length,patchSha,s.stamp());
-      s.finish(work,claim.claim_id,'completed','Done','Fixture result.','local-principal',{artifacts:[{id:'art_fixture_plain'},{id:'art_fixture_large'},{id:'art_fixture_changed'}]});
+      s.finish(work,claim.claim_id,'completed','Done','Fixture result.','local-principal',{artifacts:[{id:'art_fixture_plain'},{id:'art_fixture_large'},{id:'art_fixture_changed'},...Object.keys(held).map(id=>({id}))]});
     });
     const r=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_plain'});
     assert.equal(r.isError,undefined,JSON.stringify(r));
@@ -81,6 +87,24 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     const change=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_patch'});
     assert.equal(change.isError,undefined,JSON.stringify(change));
     assert.deepEqual(Buffer.from(change.content[0].resource.blob,'base64'),patch);
+    // A held file does not take the others with it. The answer says first that it is a part, and names file, line and reason.
+    const part=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_held'});
+    assert.equal(part.isError,undefined,JSON.stringify(part));
+    assert.match(part.content[0].text,/^Dalan holds back 1 of the 2 files of this patch: line 3 of src\/login\.mjs holds what looks like a login token\. The patch here has the other 1 only\./);
+    assert.equal(part.structuredContent.partial,true);
+    assert.deepEqual(part.structuredContent.held_files,[{file:'src/login.mjs',line:3,rule:'bearer_credential'}]);
+    assert.equal(Buffer.from(part.content[1].resource.blob,'base64').toString(),other_file);
+    const none=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_only_held'});
+    assert.equal(none.isError,true);assert.equal(none.structuredContent.code,'artifact_held_files');assert.equal(none.structuredContent.partial,false);
+    assert.match(none.structuredContent.error,/line 3 of src\/login\.mjs/);assert.ok(!none.content.some(x=>x.type==='resource'));
+    // The command line: exit code 1, the other files in a file of its own name, and nothing under the name that was asked for.
+    const out=join(h.home,'finished.patch');
+    const typed=await promisify(execFile)(process.execPath,['bin/dalan.mjs','artifact','art_fixture_held','--output',out],{env,timeout:15_000}).then(()=>assert.fail('a part is no success'),e=>e);
+    assert.equal(typed.code,1);
+    assert.match(typed.stderr,/line 3 of src\/login\.mjs holds what looks like a login token\. The other files are in .*finished\.patch\.without-held\.patch/);
+    assert.equal(await readFile(out+'.without-held.patch','utf8'),other_file);
+    await assert.rejects(readFile(out),{code:'ENOENT'});
+    for(const said of [JSON.stringify(part),JSON.stringify(none),typed.stderr]) assert.ok(!said.includes('k7Q2'));
     const other=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_other'});
     assert.equal(other.isError,true);assert.equal(other.structuredContent.code,'work_artifact_unavailable');
     assert.match(other.structuredContent.next_step,/dalan apply REQUEST_ID/);
@@ -103,6 +127,11 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     const read=token=>adminRequest(socket,'/artifact?id=art_fixture_changed&work='+work,{token,responseType:'artifact'}).then(()=>assert.fail('no bytes'),e=>e);
     const {token}=JSON.parse(await readFile(ownerReceiptFile(join(data,'receipts'),work),'utf8'));
     assert.equal((await read(token)).code,'artifact_integrity_failure');
+    const rest=await adminRequest(socket,'/artifact?id=art_fixture_held&work='+work+'&part=rest',{token,responseType:'artifact'});
+    assert.equal(rest.bytes.toString(),other_file);
+    for(const [query,by] of [['art_fixture_held&work='+work+'&part=whole',token],['art_fixture_held&work='+work+'&part=rest','f'.repeat(64)],
+      ['art_fixture_only_held&work='+work+'&part=rest',token],['art_fixture_plain&work='+work+'&part=rest',token]])
+      await assert.rejects(adminRequest(socket,'/artifact?id='+query,{token:by,responseType:'artifact'}),query);
     const denied=await read('f'.repeat(64));
     assert.equal(denied.code,undefined);assert.equal(denied.owner_access_unavailable,true);
 

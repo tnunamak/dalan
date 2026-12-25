@@ -35,7 +35,9 @@ This route supports recovery by ID after a requester exits. Its calls work with 
 
 The bridge can accept work even when the local CLI receipt cannot be saved. An accepted `dalan offer --json` reply with `cli_receipt: unavailable` keeps exit `0` and includes `receipt_recovery`. Save the confirmed `request_id` and `subagent_id` together. Use `dalan_work_recover` with those exact IDs from the same bridge home and authorized requester. The IDs identify the work; they do not grant access. Do not offer it again.
 
-If the offer reply is `unconfirmed` instead, use its original-ID recovery instructions to check whether it landed. Do not treat it as accepted or submit it again just because the reply was lost. A `declined` or `not_sent` reply does not provide an accepted handle.
+If the offer reply is `unconfirmed` instead, use its original-ID recovery instructions to check whether it landed. Do not treat it as accepted or submit it again just because the reply was lost. A `declined` or `not_sent` reply does not provide an accepted handle. `send_not_stored` is such a reply: Dalan could not get the job ready, so no job exists, and the same offer can go out again after a minute.
+
+When the reply to `dalan submit` is lost, the command asks the bridge whether the job is there. If it is, you get the normal reply. If not, the message names `dalan get REQUEST_ID` to find out. The same `request_id` never makes a second job.
 
 For files returned by the worker, use `dalan get REQUEST_ID --json` to obtain and index the artifact ID for `dalan artifact ARTIFACT_ID --output FILE` once a local CLI receipt is available. If it could not be saved, recover the exact work through the authorized handle first.
 

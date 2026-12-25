@@ -61,11 +61,14 @@ process.stdout.write(JSON.stringify(observation));
   const claimed=await get(accepted.request_id);assert.deepEqual(claimed.body.pr_preflights.map(f=>f.phase),['submit','claim']);for(const fact of claimed.body.pr_preflights) {assert.equal(fact.github_repo,'test/fixture');assert.equal(fact.pr_number,7);assert.equal(fact.head_sha,head);assert(Number.isFinite(Date.parse(fact.checked_at)));}
   const finished=await rpc('finish',{request_id:accepted.request_id,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'findings'});assert(finished.receipt_id,JSON.stringify(finished));
 
-  await rejectSubmit(assignment(),/^admin service unavailable$/,503);
-  observe({});await rejectSubmit(assignment(),/^admin service unavailable$/,503);
+  // GitHub gives no usable answer: the reply says that nothing was sent, so that nobody has to guess.
+  const notSent=/^Dalan could not get this job ready, so nothing was sent and no job exists/;
+  const unsent=await submit(assignment());assert.equal(unsent.code,503);assert.equal(unsent.body.request_certainty,'declined');assert.equal(unsent.body.stored,false);
+  await rejectSubmit(assignment(),notSent,503);
+  observe({});await rejectSubmit(assignment(),notSent,503);
   observe(open);
   fs.writeFileSync(path.join(home,'bin','git'),'#!/bin/sh\nexit 9\n',{mode:0o755});
-  try {await rejectSubmit(assignment(),/^admin service unavailable$/,503);}
+  try {await rejectSubmit(assignment(),notSent,503);}
   finally {fs.unlinkSync(path.join(home,'bin','git'));}
   observe({...open,state:'closed'});await rejectSubmit(assignment(),/open/);
   observe({...open,head:{...open.head,sha:'a'.repeat(40)}});await rejectSubmit(assignment(),/mismatch/);

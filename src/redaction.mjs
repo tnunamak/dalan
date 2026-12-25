@@ -299,6 +299,8 @@ function* armorMarkers(input) {
 }
 
 // Original main-branch armor scanner, retained for main-parity.
+// The rest of a line, and then a line that is one run of key characters.
+const rowNext=/^[^\n]{0,120}\n[+\- \t]*[A-Za-z0-9+/=]{12,}[ \t]*\r?(?:\n|$)/;
 function* legacyArmorMarkers(input) {
   const control=/\s*(BEGIN|END)\b/iy;
   const controlAt=start=>{
@@ -349,10 +351,12 @@ function* legacyArmorMarkers(input) {
     if(start<0) return;
     const leftEnd=dashEnd(input,start),left=leftEnd-start,kind=controlAt(leftEnd);
     if(!kind||!(input[kind.end]==='-'||/\s/.test(input[kind.end]??''))) {cursor=leftEnd;continue;}
-    // One hyphen between a letter and "end" joins a word ("end-to-end", "items-end", "source-end") and opens no marker, unless
-    // "private key" comes next, a row of key text follows or a long hex key is on the line.
-    const phrase=left===1&&kind.end-leftEnd===3&&input[kind.end]!=='-'&&/[A-Za-z]/.test(input[start-1]??'');
-    if(phrase&&!/^\s+(?:\S+\s+){0,4}private[\s_-]*key/i.test(input.slice(kind.end,kind.end+120))) {
+    // One hyphen before "begin" or "end" is a joined word ("items-end"), a list item ("- Begin with the key", "-- Begin" where a
+    // patch removes it) or a removed line of a patch, and opens no marker, unless a key's title comes next, the next line is one run of
+    // key characters, a row of key text follows or a long hex key is on the line.
+    const listed=left===2&&(start===0||input[start-1]==='\n')&&/\s/.test(input[leftEnd]??'');
+    const phrase=(left===1||listed)&&input[kind.end]!=='-'&&!rowNext.test(input.slice(kind.end,kind.end+200)),after=input.slice(kind.end,kind.end+120);
+    if(phrase&&!/^\s+(?:\S+\s+){0,4}private[\s_-]*key/i.test(after)&&!/^\s+(?:[A-Z0-9]+[\s_-]+){0,4}(?:KEY|PRIVATE)\b/.test(after)) {
       const limit=kind.end+4000,hex=hexKey(kind.end);
       if(keyText(kind.end)>=limit&&(hex>=limit||input.slice(kind.end,hex).includes('\n'))) {cursor=leftEnd;continue;}
     }
@@ -1058,19 +1062,33 @@ export function artifactSecretRule(bytes) {
 // Where in a patch the scan above finds something, for the person who has to change it: " in FILE, line N", and never the
 // text. Empty when the bytes are no patch, or when what was found lies in no single line or is the file name itself.
 export function artifactSecretPlace(bytes) {
+  const spot=artifactSecretSpot(bytes);
+  return spot?` in ${spot.file}, line ${spot.line}${spot.removed?' (removed)':''}`:'';
+}
+// A file name of a patch that may be repeated: short, on one line, and with nothing in it that looks like a secret.
+const safePatchName=name=>name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
+const nameOfHeader=line=>line.slice(4).replace(/\t?\r?$/,'').replace(/^("?)[ab]\//,'$1');
+export function patchFileName(text) {
+  const head=text.slice(0,text.search(/^(?:@@ |GIT binary patch)/m)>>>0);
+  const names=[...head.matchAll(/^(?:---|\+\+\+) .*$/gm)].map(match=>nameOfHeader(match[0])).filter(name=>name!=='/dev/null');
+  const name=names.at(-1)??/^diff --git a\/(.+) b\/\1\r?$/m.exec(head)?.[1];
+  return name===undefined?null:safePatchName(name);
+}
+// The same place as fields: {file, line, removed}, or null.
+export function artifactSecretSpot(bytes) {
   const lines=Buffer.from(bytes).toString('utf8').split('\n');
   const found=(from,to)=>artifactTextRule(Buffer.from(lines.slice(from,to).join('\n')))!==null;
   let from=0,to=lines.length;
-  if(!found(from,to)) return '';
+  if(!found(from,to)) return null;
   while(to-from>1) {
     const middle=(from+to)>>1;
-    if(found(from,middle)) to=middle; else if(found(middle,to)) from=middle; else return '';
+    if(found(from,middle)) to=middle; else if(found(middle,to)) from=middle; else return null;
   }
   let file=null,oldLine=0,newLine=0,oldLeft=0,newLeft=0;
   for(let i=0;i<=from;i++) {
     const line=lines[i],mark=line[0];
     if(oldLeft>0||newLeft>0) {
-      if(i===from) return file?` in ${file}, line ${mark==='-'?`${oldLine} (removed)`:newLine}`:'';
+      if(i===from) return file?{file,line:mark==='-'?oldLine:newLine,removed:mark==='-'}:null;
       if(mark!=='+'&&mark!=='\\') { oldLine++;oldLeft--; }
       if(mark!=='-'&&mark!=='\\') { newLine++;newLeft--; }
       continue;
@@ -1079,11 +1097,11 @@ export function artifactSecretPlace(bytes) {
     if(hunk) { oldLine=+hunk[1];oldLeft=+(hunk[2]??1);newLine=+hunk[3];newLeft=+(hunk[4]??1); }
     else if(line.startsWith('diff --git ')) file=null;
     else if(/^(?:---|\+\+\+) /.test(line)) {
-      const name=line.slice(4).replace(/\t?\r?$/,'').replace(/^("?)[ab]\//,'$1');
-      if(name!=='/dev/null') file=name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
+      const name=nameOfHeader(line);
+      if(name!=='/dev/null') file=safePatchName(name);
     }
   }
-  return '';
+  return null;
 }
 
 const opaqueChallengeValue=value=>/[A-Za-z0-9_.~+\/=:\-]{16,}/.test(value);
@@ -1103,26 +1121,47 @@ export function publicChallengeParameterValue(name,value) {
   return /^error_description=$/i.test(name)&&!opaqueChallengeValue(value);
 }
 
+// What stands after "Bearer" is a login challenge with public values only: `error=invalid_token`, or a quoted parameter that
+// publicChallengeParameterValue accepts, and so for every parameter after it. An address may begin with a variable, as in
+// `resource_metadata="${origin}/.well-known/..."`.
+function challengeParameter(found,after) {
+  const values=[];let rest=after;
+  if(!/^error=(?:invalid_request|invalid_token|insufficient_scope)\.?$/i.test(found)) {
+    const first=/^"([^"\r\n]*)"/.exec(rest);
+    if(!first) return false;
+    values.push([found,first[1]]);rest=rest.slice(first[0].length);
+  }
+  for(let next;(next=/^\s*,\s*([A-Za-z_]{1,40}=)(?:"([^"\r\n]*)"|([^\s"',]*))/.exec(rest));rest=rest.slice(next[0].length)) values.push([next[1],next[2]??next[3]]);
+  return values.every(([name,value],i)=>{
+    if(i>0&&!/^resource_metadata=$/i.test(name)) return !opaqueChallengeValue(value);
+    const address=value.replace(/^\$\{[A-Za-z_$][\w$.]{0,60}\}(?=\/)/,'https://unit.invalid');
+    // The parts of an address are also read together, so that "/" does not hide a key.
+    return publicChallengeParameterValue(name,address)&&(!/^resource_metadata=$/i.test(name)||
+      !opaqueChallengeValue(decodeURIComponent(new URL(address).pathname).split('/').filter(part=>!standardMetadataSegments.has(part)).join('')));
+  });
+}
+
+// A test value that says so: lower-case words only, without a digit, and one of them says that it is made up.
+const madeUpWord=/^(?:dummy|example|fake|fixture|placeholder|sample|test)$/;
+function madeUpValue(value) {
+  const words=value.split(/[-_.]/);
+  return words.length>1&&words.length<=6&&words.every(word=>/^[a-z]{2,10}$/.test(word))&&words.some(word=>madeUpWord.test(word));
+}
+
 function artifactTextRule(bytes,scanEncoded=true) {
   const text=bytes.toString('utf8');
   if(knownPattern&&text.search(knownPattern)!==-1) return 'registered_credential';
   if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
   for(const match of text.matchAll(bearerText)) {
-    // A quoted public parameter name in the WWW-Authenticate challenge is
-    // not itself a bearer value. Other headers and every other scanner still
-    // see the original text, including the parameter's value.
-    const prefix=text.slice(Math.max(0,match.index-48),match.index);
-    const publicName=/^(?:resource_metadata|error_description)=$/i.test(match[2]);
-    const inChallenge=/(?:^|[,{; \t\n])['"]?www-authenticate['"]?\s*:\s*['"]?$/i.test(prefix);
-    const opening=match.index+match[0].length;
-    if(scanEncoded&&publicName&&inChallenge&&text[opening]==='"') {
-      const end=text.indexOf('"',opening+1);
-      if(end!==-1&&publicChallengeParameterValue(match[2],text.slice(opening+1,end))) continue;
-    }
+    // A parameter of a login challenge (RFC 6750: `Bearer error="..."`) is not itself a bearer value, and neither is a text that
+    // says that it is made up. Every other scanner still sees the original text, including the parameter's value.
+    if(scanEncoded&&(challengeParameter(match[2],text.slice(match.index+match[0].length,match.index+match[0].length+2000))||
+      madeUpValue(match[2].replace(/\.$/,'')))) continue;
     return 'bearer_credential';
   }
   for(const match of text.matchAll(basicText)) if(basicLogin(match)) return 'basic_credential';
-  if(tokenContent.test(text)) return 'token_format';
+  if(hasRealToken(text)) return 'token_format';
+  if(refusablePasswordUrl.test(text)) return 'password_url';
   if(scanEncoded) for(const match of text.matchAll(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_-])/g)) {
     const encoded=match[0];
     if(encoded.length>1024*1024) continue;

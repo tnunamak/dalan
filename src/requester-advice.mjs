@@ -113,6 +113,7 @@ const facts = new Map(Object.entries({
   owner_response_unavailable:['response','Dalan did not answer, so this request changed nothing.','Call dalan_status. If that fails too, tell your user that Dalan does not answer.'],
   dalan_not_running:['response','Dalan is not running on this computer, so nothing was sent.','If you use the trial, it was stopped: ask your user to start it again in its own terminal (`npx @tnunamak/dalan try --local`). For an installed service, look with `dalan service status`. If neither is there, tell your user; do not install it yourself. Try again when Dalan runs.'],
   owner_result_unconfirmed:['response','Dalan did not confirm this request. It may have arrived.','Look with dalan_result and the same request_id, or with dalan_jobs, before you send anything.'],
+  send_not_stored:['response','Dalan could not get this job ready, so nothing was sent and no job exists. Most often GitHub did not answer.','Wait a minute, then send the same job with the same request_id. If it fails three times, tell your user.'],
   owner_request_refused:['response','Dalan refused this request and gave no reason that can be shown.','If this was about a job, read it with dalan_result (or `dalan get ID`). If that does not explain it, tell your user and show them `dalan status`.'],
   action_required:['admission','This job does not say what its consumer will do with the result.','Add a one-line action (top-level `action` in the tool call, or --action TEXT) and submit again.'],
   invalid_action:['admission','The action is not 1 to 280 characters of non-blank plain text.','Send a one-line, non-blank plain-text action of at most 280 characters, with no control characters.'],
@@ -352,7 +353,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
       error:'Dalan takes no new work until a backup is checked. Ask your user to run `dalan backup`; Dalan then checks it by itself.'};
   }
   if(error?.kind==='http'&&error.action==='submit'&&error.request_certainty==='declined') {
-    const metadata=error.http_status===503&&error.code==='t3_metadata_timeout';
+    const metadata=error.http_status===503&&['t3_metadata_timeout','send_not_stored'].includes(error.code);
     const deferred=error.http_status===409&&error.code==='admission_deferred'&&error.verdict==='defer';
     if(metadata||deferred) {
       const item=adviceFor(error.code);
