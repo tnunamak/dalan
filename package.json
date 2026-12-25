@@ -1,7 +1,7 @@
 {
   "name": "@tnunamak/dalan",
   "version": "0.9.121",
-  "description": "Let your coding agent hand a job to another agent, and get the finished work back.",
+  "description": "Let Claude Code hand work to Muse or ChatGPT. The fix comes back into your terminal.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tnunamak/dalan.git"

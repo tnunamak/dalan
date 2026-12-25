@@ -22,9 +22,9 @@ def arrow(x1, x2, y, label, c, above=True):
             f'<text x="{(x1 + x2) / 2}" y="{y - 12 if above else y + 28}" font-size="17" fill="{c["text"]}" text-anchor="middle">{label}</text>')
 
 for name, c in THEMES.items():
-    body = [box(4, 260, 'Your agent', ['Claude Code, Cursor,', 'Codex, a terminal ...'], c),
+    body = [box(4, 260, 'Claude Code', ['or Codex, Cursor,', 'a terminal ...'], c),
             box(400, 280, 'Dalan', ['on your computer', 'the list of jobs', 'what may be read'], c, mid=True),
-            box(816, 260, 'Another agent', ['opencode, ChatGPT,', 'Muse, Claude ...'], c),
+            box(816, 260, 'Muse or ChatGPT', ['on their own computers', 'and your plan there'], c),
             arrow(270, 394, 105, 'a job', c), arrow(394, 270, 150, 'the result', c, False),
             arrow(810, 686, 105, 'takes the job', c), arrow(810, 686, 150, 'sends it back', c, False)]
-    (HERE / f'how-{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" {FONT} role="img" aria-label="Your agent sends a job to Dalan on your computer; another agent takes it and sends the result back">\n' + '\n'.join(body) + '\n</svg>\n')
+    (HERE / f'how-{name}.svg').write_text(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 250" {FONT} role="img" aria-label="Claude Code sends a job to Dalan on your computer; Muse or ChatGPT takes it and sends the result back">\n' + '\n'.join(body) + '\n</svg>\n')
