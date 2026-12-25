@@ -235,6 +235,20 @@ export async function resolveRepositoryPin(repo, ref, {resolve=resolveGithubComm
   checkRepository(repo,allowRepository);
   return resolved.toLowerCase();
 }
+
+// What pull request #N changes: its merge base and head, or null when GitHub does not tell. The head of a pull request from a fork
+// is in the named repository too.
+export async function resolveGithubPullRequestChange(repo, ref) {
+  const number = /^#([1-9]\d{0,8})$/.exec(ref ?? '')?.[1];
+  if (!REPO.test(repo ?? '') || !number || process.env.DALAN_TEST_NO_GITHUB === '1') return null;
+  const read = async (path, jq) => { try { return JSON.parse(await run('gh', ['api', `repos/${repo}/${path}`, '--jq', jq])); } catch { return null; } };
+  const pr = await read(`pulls/${number}`, '{base: .base.sha, head: .head.sha, files: .changed_files}');
+  if (!fullShaAnyCase(pr?.base) || !fullShaAnyCase(pr?.head) || !Number.isSafeInteger(pr.files) || pr.files < 1) return null;
+  const merge = await read(`compare/${pr.base}...${pr.head}`, '{base: .merge_base_commit.sha}');
+  if (!fullShaAnyCase(merge?.base) || merge.base.toLowerCase() === pr.head.toLowerCase()) return null;
+  return { base_sha: merge.base.toLowerCase(), head_sha: pr.head.toLowerCase(), files: pr.files };
+}
+
 const inputRepo = input => repositoryAlias(input)?.github_repo ?? input?.github_repo;
 
 // The bridge admits only typed inputs and refuses a repository named by a branch, tag or short name (src/w4-route.mjs).
@@ -310,7 +324,7 @@ function bridgeWidensReadOnly(a) {
   return a.execution_scope === 'read-only' && a.read_paths === undefined && a.read_list === undefined && a.scope_text === undefined &&
     a.protocol === undefined && !(Array.isArray(a.output_paths) && a.output_paths.length) && inputs.length <= 1 && inputs[0]?.input_patch === undefined;
 }
-export async function completeRequest(args, { resolve, allowRepository=requesterRepositoryAllowance(), ...local } = {}) {
+export async function completeRequest(args, { resolve, resolveChange=resolveGithubPullRequestChange, allowRepository=requesterRepositoryAllowance(), ...local } = {}) {
   const filled = [];
   local.change = args.assignment?.execution_scope === 'implementation';
   const context = requesterContext(local);
@@ -327,6 +341,18 @@ export async function completeRequest(args, { resolve, allowRepository=requester
     delete out.repo; delete out.base; delete out.base_ref;
     plain = true;
   }
+  // A read-only job for a pull request is about its change, so it gets the merge base and the head. A build starts at the head.
+  let withoutChange = '';
+  if (out.repo !== undefined && /^#[1-9]\d{0,8}$/.test(out.base ?? '') && out.assignment?.execution_scope === 'read-only' && (given === undefined || Array.isArray(given) && !given.length)) {
+    const change = await resolveChange(out.repo, out.base);
+    if (change) {
+      checkRepository(out.repo, allowRepository);
+      filled.push(`base: ${out.base} -> its change, ${count(change.files, 'file')} (${change.base_sha} to ${change.head_sha})`);
+      out.assignment.inputs = [{ github_repo: out.repo, base_sha: change.base_sha, head_sha: change.head_sha, ...(out.base_ref !== undefined ? { base_ref: out.base_ref } : {}) }];
+      delete out.repo; delete out.base; delete out.base_ref;
+      plain = true;
+    } else withoutChange = '. GitHub did not tell what the pull request changes, so the worker gets only its finished files; to send the change, give base_sha and head_sha in inputs';
+  }
   if (out.repo !== undefined && !fullShaAnyCase(out.base)) {
     const ref = out.base;
     const notes = ref === undefined ? await lookBeforeDefault(out.repo, context) : null;
@@ -334,7 +360,7 @@ export async function completeRequest(args, { resolve, allowRepository=requester
     if (notes) filled.push(...await notes(out.base));
     // An explicit target branch (base_ref) is the requester's selection and wins over the branch the work starts from.
     if (out.base_ref === undefined) Object.assign(out, namedBranch(ref));
-    filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}`);
+    filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}${withoutChange}`);
   } else if (out.repo !== undefined) out.base = out.base.toLowerCase();
   const a = out.assignment;
   if (a && Array.isArray(a.inputs)) {

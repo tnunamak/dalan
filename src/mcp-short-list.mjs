@@ -22,7 +22,7 @@ const submitForm = {
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
     brief: text('The job, used exactly as written.'),
     repo: text('GitHub owner/repo, if the job is about one.'),
-    base: text('Commit SHA, branch or #N to start at; needs repo. Left out: the default branch; the send stops with choices if your checkout has changes or commits it lacks. "working-tree" (read-only) sends your tracked changes and unpushed commits; use it only when your user asked for that work to be sent. Not where the repo has its own Git filter.'),
+    base: text('Commit SHA, branch or #N for a pull request (read-only jobs get its change, builds start at its head); needs repo. Left out: the default branch; the send stops with choices if your checkout has changes or commits it lacks. "working-tree" (read-only) sends your tracked changes and unpushed commits; use it only when your user asked for that work to be sent. Not where the repo has its own Git filter.'),
     execution_scope: { type: 'string', enum: ['read-only', 'implementation'], description: 'Left out: read-only.' },
     publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'Set draft, with base_ref, when the user asks for a pull request; dalan_publish opens it later. Left out: nothing is published, unless the reply has automatic_draft.' },
     base_ref: text('Target branch of the pull request, such as main. Needs repo.'),
