@@ -64,6 +64,15 @@ try {
     assert.deepEqual(say('I cannot read the brief.'),receipt);
   }
   {
+    // The reason that Dalan adds in front keeps the bound result and the stored report within 4096 bytes, with the same words.
+    const id='native-long-words',claim=submit(id),cmd=context(id,'finish-long',claim.epoch),summary='No access. '+'x'.repeat(4085);
+    const say=()=>finishProtocol(store,id,claim.claim_id,'blocked',summary,body,subject,null,'dot',cmd);
+    const receipt=say(), stored=store.get(id).report.summary;
+    assert.ok(stored.startsWith('reason: other, No access. x'));
+    assert.equal(Buffer.byteLength(stored),4096);
+    assert.deepEqual(say(),receipt);
+  }
+  {
     const id='strict-patches-rejected',claim=submit(id,'implementation'),cmd=context(id,'finish-once',claim.epoch);
     store.recordPatchAttempt(id,claim.claim_id,'rejected','rejected fixture',subject,'dot');
     const got=finish(id,claim,cmd);

@@ -224,7 +224,8 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             return row?{status:row.status,late:false,compute_stopped:false}:null;
           }});
         // The result is typed JSON, so only the summary can carry the worker's words.
-        const said=outcome==='blocked'?blockedSummary(summary):summary;
+        // A reason put in front must not make the stored report longer than a summary may be.
+        const said=store.constructor.summaryWithin(outcome==='blocked'?blockedSummary(summary):summary,summary);
         const changed=store.finishPatchOutcome(id,claimId,outcome,said);
         const effective={...changed,summary:store.constructor.summaryWithin(changed.summary,summary)};
         const bound=bindings.bind({job:id,subject,worker,claim:claimId,epoch:claim.epoch,
