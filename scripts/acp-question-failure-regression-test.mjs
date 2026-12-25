@@ -1,5 +1,6 @@
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { quoted, REPORT_NOTICE_LINE, workerLines } from '../src/owner-report-return.mjs';
+import { terminalSafe } from '../src/terminal-safe.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,12 +16,14 @@ function questionHandler(deps = {}) {
   const start = source.indexOf('let elicitationUnsupported');
   const end = source.indexOf('\nasync function readRowOrThrow(', start);
   assert.ok(start >= 0 && end > start);
+  const chatSafe = /^const chatSafe = .*?\)\);/m.exec(source)?.[0];
+  assert.ok(chatSafe, 'the adapter defines chatSafe');
   const fixture = { epoch:1, claim_id:'fixture-claim', question_id: 'q', text: 'Fixture question', purpose: 'clarification' };
-  return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','answerThroughJournal','liveClaimQuestions','ownerQuestionReadback','quoted','REPORT_NOTICE_LINE','workerLines',
-    source.slice(start, end) + '\nreturn handleQuestions;')(
+  return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','answerThroughJournal','liveClaimQuestions','ownerQuestionReadback','quoted','REPORT_NOTICE_LINE','workerLines','terminalSafe',
+    chatSafe + '\n' + source.slice(start, end) + '\nreturn handleQuestions;')(
     deps.path ?? {join: () => 'fixture'}, {stateDir:deps.stateDir ?? 'fixture'}, deps.call ?? (async () => ({questions:[fixture]})),
     deps.readRow ?? (async () => ({status:'claimed',claim:{state:'active',epoch:1,claim_id:'fixture-claim',lease_expires_at:new Date(Date.now()+60000).toISOString()}})), deps.readJournal ?? (() => null), deps.journalPath ?? (() => 'fixture'),
-    {methods:{client:{elicitation:{create:'fixture'}}}}, answerThroughJournal, liveClaimQuestions, ownerQuestionReadback, quoted, REPORT_NOTICE_LINE, workerLines,
+    {methods:{client:{elicitation:{create:'fixture'}}}}, answerThroughJournal, liveClaimQuestions, ownerQuestionReadback, quoted, REPORT_NOTICE_LINE, workerLines, terminalSafe,
   );
 }
 
