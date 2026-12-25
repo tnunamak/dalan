@@ -1583,6 +1583,7 @@ test('a worker that will not do a job ends it at the first report, also in a rep
 test('a worker that says in its own words that it cannot do the job ends it, and the sender gets those words',t=>{
   const said=[
     ['job_plain','The brief arrived with every line blacked out.','R','reason: other, The brief arrived with every line blacked out.'],
+    ['job_file','scope_denied.py is missing','R','reason: other, scope_denied.py is missing'],
     ['job_near','Reason: not_a_code - no access','R','reason: other, Reason: not_a_code - no access'],
     ['job_code_only','reason: scope_denied','no access','reason: other, reason: scope_denied'],
     ['job_comma',', I stop here','R','reason: other, I stop here'],

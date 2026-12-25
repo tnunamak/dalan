@@ -42,7 +42,7 @@ const exactReason=summary=>{
 // A known code with other punctuation (`scope_denied: ...`, `Reason: scope_denied - ...`) still says that reason. Read as
 // `other`, a refusal by policy could pass the job on to another worker.
 const nearReason=summary=>{
-  const match=/^\s*(?:reason\s*:\s*)?([a-z_]+)\s*[,:;.\u2013\u2014-][\s,:;.\u2013\u2014-]*([\s\S]+)$/i.exec(summary), code=match?.[1].toLowerCase();
+  const match=/^\s*(?:reason\s*:\s*)?([a-z_]+)(?:\s*[,:;]|[.-](?=\s)|\s+[\u2013\u2014-])[\s,:;.\u2013\u2014-]*([\s\S]+)$/i.exec(summary), code=match?.[1].toLowerCase();
   return BLOCKED_CODES.has(code)&&match[2].trim()?{code,summary:`reason: ${code}, ${match[2]}`}:null;
 };
 const readReason=summary=>typeof summary==='string'?exactReason(summary)??nearReason(summary):null;
