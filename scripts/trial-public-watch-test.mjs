@@ -145,14 +145,20 @@ test('identity probes cancel oversized metadata without reading an unbounded res
   assert.equal(cancelled, true, 'the oversized metadata stream is cancelled');
 });
 
-test('the wait for a public address covers two checks of Gozar, and a slow one is said once', async () => {
+test('the wait for a public address covers two checks of Gozar, and a slow one is said once', async t => {
   assert.ok(ROUTE_CONFIRM_MS > 2 * 60_500, 'a second check fits after a first one that failed');
-  const said = [], say = line => said.push(line), slow = ms => () => new Promise(resolve => setTimeout(resolve, ms, 'open'));
-  assert.equal(await withWaitNotice(slow(1), say, 1000), 'open');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const said = [], say = line => said.push(line);
+  // An address that is there in time, and one that fails: nothing is said, also not later.
+  assert.equal(await withWaitNotice(async () => 'open', say), 'open');
+  await assert.rejects(withWaitNotice(async () => { throw new Error('no address'); }, say), /no address/);
+  t.mock.timers.tick(60_000);
   assert.deepEqual(said, []);
-  assert.equal(await withWaitNotice(slow(60), say, 10), 'open');
+  const address = Promise.withResolvers(), wait = withWaitNotice(() => address.promise, say);
+  t.mock.timers.tick(19_999);
+  assert.deepEqual(said, []);
+  t.mock.timers.tick(60_000);
   assert.deepEqual(said, [STILL_CONFIRMING]);
-  await assert.rejects(withWaitNotice(async () => { throw new Error('no address'); }, say, 10), /no address/);
-  await slow(30)();
-  assert.equal(said.length, 1);
+  address.resolve('open');
+  assert.equal(await wait, 'open');
 });

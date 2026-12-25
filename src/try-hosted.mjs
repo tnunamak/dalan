@@ -36,8 +36,8 @@ export function isTrialRevocationAbsent(error) {
     .test(String(error?.message ?? '').trim());
 }
 const PUBLIC_READY_MS = 60_000;
-// How long Gozar has to confirm the address. After a check that failed, it checks a temporary tunnl.gg address again only 60.5 s
-// later (half of the time after which that relay drops a silent connection). So this covers two checks that take up to half a minute each.
+// How long Gozar has to confirm the address. After a check that failed, it checks a temporary address again only 60.5 s
+// later (half of the time after which its relay drops a silent connection). So this covers two checks that take up to half a minute each.
 export const ROUTE_CONFIRM_MS = 130_000;
 export const STILL_CONFIRMING = 'Still waiting: the public address is not confirmed yet. It is checked about once a minute, so this can take two more minutes.';
 // Says so once when `wait` takes longer than `afterMs`.
