@@ -30,7 +30,7 @@ const OMISSION_REPORT_INTERVAL = 5;
 const MAX_SCOPE_RETRIES = 24;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
-const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
+const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable', 'automatic_draft_off']);
 // An apply that cannot work however often it is tried: the patch itself.
 const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty']);
 // A publisher setting only the owner can change. The owner is told with the repair; the apply is tried again when the retry is due
@@ -85,6 +85,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const settleRetry = (key, reason, extra = {}, options) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }), options);
   // Reset the row's attempt counter in the same write; the independent retry budgets live in detail.
   const waitRetry = (key, reason, extra = {}) => settleRetry(key, reason, extra, { resetAttempts:true });
+  const pullOpen = new Map(); // One answer of GitHub per recorded draft and pass.
   const pullsByRepo = new Map(), baseFailuresByRepo = new Map(), baseTips = new Map();
   const pullsOf = async repo => { if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, await ops.listPulls(repo)); return pullsByRepo.get(repo); };
   const baseFailures = async (repo, branch) => {
@@ -242,7 +243,6 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
 
   // How many drafts opened by the owner's setting may be open in this repository now, and the most the owner allows. null: GitHub did not
   // say, so none is opened. Every such publication left a prepared record before its first write; one still under way counts as open.
-  const pullOpen = new Map();
   async function ownerDraftsOpen(repo) {
     let open = 0;
     for (const row of record.byAction('publication_prepared')) {

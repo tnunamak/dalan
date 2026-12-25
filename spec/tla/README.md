@@ -27,6 +27,19 @@ npx -y everystate@0.4.2 -config PublicationProof.cfg PublicationProof.tla
 | `PublicationProofBlindRetry`, `PublicationProofForgeNotUnique` | `OneOfEach` violated: a retry without a read-back, or a paused publisher, on a forge that accepts a second pull request |
 | `PublicationProofPublishedWitness`, `PublicationProofHalfwayWitness` | violated on purpose: the model reaches a draft, and a branch whose draft was withdrawn |
 
+### The steward's record on top of it
+
+`StewardPublication.tla` models one finished job that the steward publishes by the owner's `auto_draft` setting: the steward's own record, a computer that can stop between any two steps (at most three times), and an owner who takes the setting out and puts it back. Run it the same way with `StewardPublication.cfg`.
+
+| Configuration | Expected |
+| --- | --- |
+| `StewardPublication`, `StewardPublicationForgeNotUnique` | no error: 386 distinct states. One branch, one draft, the setting read before every write, and every job ends |
+| `StewardPublicationBlindResume` | `OneOfEach` violated: a later pass sends again without looking |
+| `StewardPublicationLateFreeze` | `PatchIsSilent` violated: the candidate is recorded after the push, so a branch is left behind for a job called a patch |
+| `StewardPublicationNoResume` | `CanFinish` violated: a stop between the branch and the draft is never finished |
+| `StewardPublicationTrustAdmission` | `SettingAtEveryWrite` violated: the setting is not read again |
+| `StewardPublicationResumedWitness`, `StewardPublicationHalfwayWitness` | violated on purpose: the model reaches a resumed draft, and a branch without its draft |
+
 ## Current status
 
 This directory records which authority rules hold in the code and which are known limits. Run the Node suites and the TLC configs below to check it. Nothing here depends on an earlier baseline.

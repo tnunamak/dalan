@@ -4384,6 +4384,11 @@ const adminServer=http.createServer(async(req,res)=>{
       else if(got.progress_history)delete got.progress_history.next_before;
       got.status=requesterStatus(got.status,requestId);
       if(got.status==='finished') Object.assign(got,verificationFields(requestId));
+      if(got.status==='finished'&&['branch','draft'].includes(got.report?.delegated_result?.requirements?.publication)) {
+        // The newest publication record of this job, by its key: where the requester finds the draft that was opened for it.
+        const op=store.publication.latestForRequest(requestId);
+        if(op?.pr_url&&op.stage==='observed_draft') got.published_draft={url:op.pr_url,target_branch:op.intent_fields?.[6]?.replace('refs/heads/','')??null};
+      }
       if(!operatorPeek) {
         Object.assign(got,store.ownerQuestionFields(requestId));
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
