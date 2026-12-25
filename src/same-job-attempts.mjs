@@ -408,6 +408,9 @@ export function lateRefusalNotice(db,id) {
 export const MISSING_TOOL_RELEASE="If a tool this job needs is missing here, do not finish it as blocked: next time call release with end_context {end_kind:'tool_unavailable', detail:'required_tool_missing'}, so that the job can pass to another worker.";
 export const lateRefusalReply=(id,claimId,why='safety')=>({request_id:id,claim_id:claimId,terminal:true,result_authority:false,
   guidance:`Your report was recorded and Dalan passes this job to no other worker. Nothing more is needed from you for it; call list_pending for your next job.${why==='unclear'?` ${MISSING_TOOL_RELEASE}`:''}`});
+// heldUntil: in words, how long the place of this ended run stays taken; null when it is free.
+export const lateReleaseReply=(id,claimId,epoch,heldUntil)=>({...lateRefusalReply(id,claimId),epoch,released:heldUntil===null,
+  ...(heldUntil===null?{}:{place_held:heldUntil,guidance:`Your report was recorded and Dalan passes this job to no other worker. Dalan itself keeps the place of this ended run ${heldUntil}, and nothing more is needed from you for it, also no other release; call list_pending for your next job.`})});
 
 // A used-up allowance reported by a run that takes no more calls. The job it still has goes back to the sender, as when a
 // live run reports it; one that has passed on or ended keeps only the fact, in its history. Null leaves the call to finish.

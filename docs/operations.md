@@ -80,7 +80,7 @@ For `start_now`, the five-minute denominator includes observed timely and late s
 
 ### Event fields
 
-Each event returns `id`, `request_id`, `claim_id`, `epoch`, `type`, `at`, `actor`, `source`, `reason`, `worker`, `scope`, and `outcome`. `source` is the lifecycle provenance (`live` or `backfill`), not the job's submitter source. Optional event details are `null` when absent. Use IDs for continuation; multiple events may have the same timestamp.
+Each event returns `id`, `request_id`, `claim_id`, `epoch`, `type`, `at`, `actor`, `source`, `reason`, `worker`, `scope`, and `outcome`. `source` is the lifecycle provenance (`live` or `backfill`), not the job's submitter source. Optional event details are `null` when absent. Use IDs for continuation; multiple events may have the same timestamp. An event whose `reason` can quote the worker (why it gave the job back, the last error of its tools, the names of skipped tests) carries `text_is`, the same warning as on a job report. Bare codes such as `worker_released` and the owner's own notes are not marked. The `reason` itself is unchanged.
 
 Consumers must check `schema_version` and ignore added fields. Incompatible field meanings or removals require a new JSON schema version. This version is independent of the private SQLite schema number and package release number.
 

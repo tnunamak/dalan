@@ -272,6 +272,5 @@ export function poolsView(store) {
     .map(r=>({...r,previous:r.previous===null?null:JSON.parse(r.previous),next:JSON.parse(r.next)}));
   // W1-42: the owner's check that every seat is accounted for. Counts for every state; the names only of what is a violation
   // (unmarked, unaccounted), so a long history does not flood the view.
-  const accounting=pool=>{ const a=store.chargeAccounting(pool); return {counts:Object.fromEntries(Object.entries(a).map(([k,v])=>[k,v.length])),unmarked:a.unmarked,unaccounted:a.unaccounted}; };
-  return {pools:[...names].sort().map(pool=>({...poolStatus(store,pool),charge_accounting:accounting(pool)})),audit};
+  return {pools:[...names].sort().map(pool=>({...poolStatus(store,pool),charge_accounting:store.chargeAccountingSummary(pool)})),audit};
 }

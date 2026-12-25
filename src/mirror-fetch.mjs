@@ -103,7 +103,14 @@ function removeMissingRefs(mirror, refs) {
   return healthy.length ? healthy.join('\n') + '\n' : '';
 }
 
-async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = false }) {
+function requireGuardian(guardian) {
+  if (!Number.isSafeInteger(guardian) || guardian <= 1 || process.ppid !== guardian) {
+    throw new Error('mirror fetch worker has no verified guardian');
+  }
+}
+
+async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = false }, guardian) {
+  requireGuardian(guardian);
   if(revisions!==null&&(!Array.isArray(revisions)||!revisions.length||revisions.some(sha=>typeof sha!=='string'||!/^[a-f0-9]{40}$/.test(sha)))) throw new Error('full pinned revisions required');
   const deadline=performance.now()+timeoutMs;
   const remaining=()=>{const ms=Math.floor(deadline-performance.now());if(ms<=0)throw new Error('mirror fetch timed out');return ms;};
@@ -111,7 +118,12 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
   fs.mkdirSync(lock, { mode: 0o700 });
   const state = { settled: true };
   try {
-    fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, guardian: process.ppid, mirror }), { mode: 0o600 });
+    requireGuardian(guardian);
+    // Record the original guard, never a subsequently adopted parent.
+    fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, guardian, mirror }), { mode: 0o600 });
+    // If the guard disappeared during publication, retire this empty attempt.
+    // Later loss is handled by the existing inherited kernel locks.
+    requireGuardian(guardian);
     // A mirror directory that lost HEAD or config is not a repository to git, but its objects and refs are intact.
     // `git init --bare` on an existing directory only adds what is missing, so it repairs the mirror in place.
     if (!fs.existsSync(mirror) || !fs.existsSync(path.join(mirror, 'HEAD')) || !fs.existsSync(path.join(mirror, 'config'))) {
@@ -175,6 +187,10 @@ if (process.argv[1] === file && process.argv[2] === '--fetch') {
 }
 if (process.argv[1] === file && process.argv[2] === '--owned-fetch') {
   lockFd = Number(process.argv[3]);
-  try { await prepare(JSON.parse(fs.readFileSync(0, 'utf8'))); }
+  const guardian = Number(process.argv[4]);
+  try {
+    requireGuardian(guardian);
+    await prepare(JSON.parse(fs.readFileSync(0, 'utf8')), guardian);
+  }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

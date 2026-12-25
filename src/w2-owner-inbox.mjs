@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {OWNER_ACTION_NOTE_FILTER_SQL} from './owner-notice-truth.mjs';
 import {isSessionNoticeConsumer} from './consumer.mjs';
 import {ownerAccessError} from './requester-advice.mjs';
 import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
@@ -246,7 +247,7 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,co
       UNION ALL SELECT request_id,created_at,0 FROM progress WHERE created_at>=?1
       UNION ALL SELECT a.request_id,a.created_at,1 FROM assignments a WHERE a.status NOT IN ('finished','cancelled')
         AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.request_id=a.request_id)
-        AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE ?2 OR p.note LIKE ?3))
+        AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE ?2 OR p.note LIKE ?3) AND ${OWNER_ACTION_NOTE_FILTER_SQL})
       UNION ALL SELECT request_id,created_at,0 FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
       ${hasLiveness?"UNION ALL SELECT request_id,strftime('%Y-%m-%dT%H:%M:%fZ',requester_ms/1000.0,'unixepoch'),0 FROM worker_liveness WHERE requester_ms IS NOT NULL AND closed_ms IS NULL":''}
       ${hasPolicy?'UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}

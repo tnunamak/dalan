@@ -485,6 +485,28 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   finally { release(); }
 }
 
+// Clock-driven seam for testing the startup wait without starting a bridge.
+export async function waitForListening({ clock, signal, isListening, isExited, exitStatus, say, startedAt = clock.now() }) {
+  const limitMs = 60_000;
+  let told = false;
+  for (;;) {
+    signal?.throwIfAborted();
+    const waitedMs = clock.now() - startedAt;
+    if (isExited()) {
+      const { exitCode, signalCode } = exitStatus();
+      const status = signalCode ? `signal ${signalCode}` : Number.isInteger(exitCode) ? `exit code ${exitCode}` : 'exit status unavailable';
+      return { ready: false, waitedMs, detail: `the server process ended (${status})` };
+    }
+    if (isListening()) return { ready: true, waitedMs };
+    if (waitedMs >= limitMs) return { ready: false, waitedMs, detail: 'the server did not start listening within 60 seconds' };
+    if (waitedMs >= 5_000 && !told) {
+      say('The bridge is still starting. A slow computer may need up to 60 seconds.');
+      told = true;
+    }
+    await clock.sleep(Math.min(100, limitMs - waitedMs));
+  }
+}
+
 async function runLocalTrial({ home, options, env, out, input, signal, pickPort, errorContext, clock, beforeCommand, spawnServer }) {
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // Commands the user is told to run: the checkout's own CLI by absolute path (dalan need not be on PATH), with the trial home.
@@ -624,14 +646,6 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     await Promise.race([stopped, sleep(5000)]);
     if (!exited) { killed = true; server.kill('SIGKILL'); await stopped; }
   };
-  const waitForListening = async () => {
-    for (let waited = 0; !listening; waited += 100) {
-      if (exited || waited > 20_000) return false;
-      signal?.throwIfAborted();
-      await sleep(100);
-    }
-    return true;
-  };
 
   let cleanupOnExit = false, failure, claudeShown = false;
   // What the bridge says about the sign-in it ends as it stops.
@@ -648,21 +662,34 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     // The probe for a free port can lose a race with another process, so a bind failure on a port this command chose
     // retries on the next free one. A port the user named, or one a reused home already points at, is not changed.
     const tried = new Set();
+    const seconds = ms => `${(ms / 1000).toFixed(1)}s`;
+    const startupTimings = [`preparation ${seconds(clock.now() - started)}`];
+    const timing = () => `Startup timing: ${startupTimings.join('; ')}; total ${seconds(clock.now() - started)}.`;
     for (let attempt = 1; ; attempt++) {
+      const attemptAt = clock.now();
       port = await pickPort({ requested: options.port, stored: storedPort, skip: tried });
       tried.add(port);
       if (freshHome) await dalan(['init', '--worker', WORKER, '--enable-workspace', '--public-url', `http://127.0.0.1:${port}`]);
+      const serverAt = clock.now();
       startServer();
-      if (await waitForListening()) break;
+      const result = await waitForListening({
+        clock, signal, startedAt: serverAt, say,
+        isListening: () => listening, isExited: () => exited,
+        exitStatus: () => ({ exitCode: server.exitCode, signalCode: server.signalCode }),
+      });
+      startupTimings.push(`attempt ${attempt}: setup ${seconds(serverAt - attemptAt)}, server ${seconds(result.waitedMs)}`);
+      if (result.ready) break;
       const logged = fs.readFileSync(logFile, 'utf8').trim();
       const tail = logged.split('\n').slice(-5).join('\n');
+      const stopAt = clock.now();
       await stop();
+      startupTimings[startupTimings.length - 1] += `, stop ${seconds(clock.now() - stopAt)}`;
       if (attempt < 3 && freshHome && !options.port && addressInUse) {
         fs.rmSync(configDir, { recursive: true, force: true });
         storedPort = null;
         continue;
       }
-      const error = new Error(`the bridge did not start; last log lines:\n${tail}`);
+      const error = new Error(`the bridge did not start: ${result.detail}. ${timing()} Last log lines:\n${tail}`);
       error.tryKind = 'startup';
       throw error;
     }

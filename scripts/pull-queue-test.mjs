@@ -198,6 +198,15 @@ try {
     } finally {store.w1PullHeads=pullHeads;}
     for(const {request_id} of store.db.prepare("SELECT request_id FROM policy_work_orders WHERE state='queued'").all())store.cancel(request_id,'pin checks done');
     console.log('PASS w1 page-one heads past the old eight-head cursor slice are pinned and listed exactly once');
+    // With no order waiting for the worker, page one asks for no write lock: a list must not wait for another process's write.
+    const takenBack=store.takenBack;let locks=0;
+    store.takenBack=function(fn){locks++;return takenBack.call(this,fn);};
+    try {
+      assert.deepEqual(store.w1PullHeads('alpha',admit),[]);assert.equal(locks,0,'no order waits, so nothing is locked');
+      put('req_pull_one_head');
+      assert.deepEqual(store.w1PullHeads('alpha',admit).map(row=>row.request_id),['req_pull_one_head']);assert.equal(locks,1);
+    } finally {store.takenBack=takenBack;}
+    store.cancel('req_pull_one_head','lock check done');
   }
   put('req_pull_race');
   const signal=path.join(root,'go'),workerFile=path.join(root,'racer.mjs');

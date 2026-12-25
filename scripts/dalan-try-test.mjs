@@ -253,7 +253,7 @@ function startTry(args, { cwd = runCwd, env = {} } = {}) {
 async function startAutoTry(home, options) {
   const run = startTry(['--home', home], options);
   try {
-    const match = await run.until(/Bridge up on http:\/\/127\.0\.0\.1:(\d+)\. Loopback only\./);
+    const match = await run.until(/Bridge up on http:\/\/127\.0\.0\.1:(\d+)\. Loopback only\./, 90_000);
     run.home = home;
     return { run, port: Number(match[1]) };
   } catch (error) {
@@ -717,7 +717,7 @@ test('a trial retry forgets the saved port when it discards partial setup', asyn
   assert.deepEqual(picks, [{ stored: port, skip: [] }, { stored: null, skip: [port] }]);
 });
 
-test('a port lost to another process between the check and the bind is retried on the next one', { timeout: 60_000 }, async () => {
+test('a port lost to another process between the check and the bind is retried on the next one', { timeout: 120_000 }, async () => {
   const blocker=await listenOn(0);
   const lost=blocker.address().port;
   let free;
@@ -738,7 +738,7 @@ test('a port lost to another process between the check and the bind is retried o
     for(let waited=0;free===undefined;waited+=100) {
       const ready=/Bridge up on http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
       if(ready){free=Number(ready[1]);break;}
-      if(waited>30_000)throw new Error(`no retry after ${lost}:\n${scrub(out)}`);
+      if(waited>90_000)throw new Error(`no retry after ${lost}:\n${scrub(out)}`);
       await new Promise(resolve=>setTimeout(resolve,100));
     }
     assert.notEqual(free,lost);
@@ -752,7 +752,7 @@ test('a port lost to another process between the check and the bind is retried o
   assert.ok(await portClosed(free));
 });
 
-test('Ctrl-C during the demo stops try promptly', { timeout: 60_000 }, async () => {
+test('Ctrl-C during the demo stops try promptly', { timeout: 120_000 }, async () => {
   const { run } = await startAutoTry(path.join(tmp, 'early-stop'));
   await run.until(/Bridge up on/);
   assert.equal(await bridgeClosed(run.home), false, 'this trial bridge is listening before Ctrl-C');

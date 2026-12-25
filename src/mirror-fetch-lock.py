@@ -56,7 +56,7 @@ def run():
     settle(mirror, nonblocking=True)
     if os.path.exists(attempt):
         shutil.rmtree(attempt)
-    child = subprocess.Popen([sys.argv[1], sys.argv[2], '--owned-fetch', str(fd)],
+    child = subprocess.Popen([sys.argv[1], sys.argv[2], '--owned-fetch', str(fd), str(os.getpid())],
                              stdin=subprocess.PIPE, pass_fds=(fd,),
                              start_new_session=sys.platform == 'darwin')
     child.stdin.write(request)

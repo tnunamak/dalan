@@ -16,6 +16,10 @@ const jobStatuses = ['queued', 'claimed', 'checking', 'finished', 'cancelled'];
 const jobSources = ['agent', 'drainer', 'fix-loop', 'unknown'];
 const defaultKinds = ['build', 'fix-loop', 'review'];
 const eventTypes = lifecycleTypes;
+// The events whose reason can quote the worker: why it gave the job back, the last error of its tools, the names of the
+// tests it skipped. A bare code has no space in it, and the owner's own words are not the worker's.
+const workerReasonTypes = new Set(['abandoned', 'detach', 'revoke_grant', 'check_failed', 'check_skipped']);
+const holdsWorkerReason = row => workerReasonTypes.has(row.type) && !['owner', 'operator'].includes(row.actor) && /\s/.test(row.reason ?? '');
 
 function requireAllowed(flag, value, allowed) {
   if (value !== undefined && !allowed.includes(value)) {
@@ -178,7 +182,7 @@ export function readPage(file, command, options) {
       ...(row.status === 'checking' ? { outcome: null, summary: null, result: null } : {}),
       // A report's text stays as the worker sent it; this says what it is.
       ...(row.status !== 'checking' && (row.summary ?? row.result) !== null ? { text_is: REPORT_NOTICE } : {}),
-    })) : page;
+    })) : page.map(row => holdsWorkerReason(row) ? { ...row, text_is: REPORT_NOTICE } : row);
     return { schema_version: READ_API_SCHEMA_VERSION, [command]: items, next_cursor: next };
   } finally { db.close(); }
 }
