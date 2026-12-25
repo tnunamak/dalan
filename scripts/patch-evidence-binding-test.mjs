@@ -268,6 +268,8 @@ test('the digest of a result: an empty patch is no patch, a real or a contradict
   const words=digestOf(null,'none');
   assert.match(words,/^[a-f0-9]{64}$/);
   assert.equal(digestOf(patch(0,empty),'none'),words,'no change, and the worker says so');
+  for(const odd of [patch(0,real),{...patch(0,empty),diff_sha256:real},{...patch(0,empty),diff_bytes:4},{...patch(0,empty),patch_artifact:{artifact_id:'p',size:0,sha256:real}},{...patch(0,empty),patch_artifact:{size:0,sha256:empty}}])
+    assert.equal(digestOf(odd,'none'),null,'evidence that contradicts itself is refused, as before');
   assert.equal(digestOf(patch(4,real),{artifact_id:'p',size:4,sha256:real}),real,'a real patch');
   assert.equal(digestOf(patch(4,real),'none'),null,'files changed, but the worker named no patch');
   assert.equal(digestOf(patch(0,empty),{artifact_id:'p',size:4,sha256:real}),null,'the worker named a patch, but nothing was captured');

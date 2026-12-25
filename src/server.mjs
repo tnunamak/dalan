@@ -1604,7 +1604,7 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
   // A T3 result or question starts a turn in the requester's thread, so it takes the same W2 gate (v3:61, 64).
   w2Wake,
   inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
-  threadTold:threadMessages.owns,wakeGate:createWakeGate({wakeOn:w2Wake.isOn,parts:w2Wake.parts})});
+  wakeGate:createWakeGate({wakeOn:w2Wake.isOn,parts:w2Wake.parts})});
 w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
   error=>log({kind:'w2_wake_reconcile_failed',reason:error.message}));
 // A woken turn that never reads its result: the effect records resume_no_fetch and wakes stop until `dalan wake on`.

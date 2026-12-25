@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {cpSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -59,7 +60,8 @@ function world(t,{quiet=[]}={}) {
   return w;
 }
 /** What the bridge records when a worker with a workspace ends: the captured change, which may be empty. */
-const evidence=size=>({base_sha:'a'.repeat(40),diff_bytes:size,diff_sha256:(size?'b':'e').repeat(64),patch_artifact:{artifact_id:'fixture-patch',size,sha256:(size?'b':'e').repeat(64)}});
+const sha=size=>createHash('sha256').update('x'.repeat(size)).digest('hex');
+const evidence=size=>({base_sha:'a'.repeat(40),diff_bytes:size,diff_sha256:sha(size),patch_artifact:{artifact_id:'fixture-patch',size,sha256:sha(size)}});
 const decide=(w,id)=>w.store.transaction(()=>w.store.recordDecision(id,'accepted',{actor:'owner',via:'fixture'}));
 const done=(w,thread)=>w.finish(w.submit(thread));
 
@@ -375,10 +377,9 @@ test('the message text: new, not history, no worker words, a fixed set of outcom
 });
 
 test('which thread waits for a job',()=>{
-  const env={T3CODE_THREAD_ID:A}, consumer='session:claude:x', own={...env,CLAUDE_CODE_SESSION_ID:'x'};
-  assert.equal(returnThread({consumer,env:own,delivery:'resume:claude:x'}),A,'the route to its own session');
+  const env={T3CODE_THREAD_ID:A}, consumer='session:claude:x';
   assert.equal(returnThread({consumer,env}),A); assert.equal(returnThread({consumer:'subagent:sg_x',env}),A); assert.equal(returnThread({consumer:`t3:${B}`,env}),B); assert.equal(returnThread({consumer,delivery:`t3:${B}`,env}),B);
-  for(const none of [{consumer,env:{}},{consumer:'owner-digest',env},{consumer:'steward',env},{consumer:null,env},{consumer,env,optedOut:true},{consumer,env,delivery:'resume:claude:x'},{consumer:'session:claude:y',env:own,delivery:'resume:claude:x'},{consumer,env:own,delivery:'resume:claude:y'},{consumer,env:own,delivery:'resume:claude:x',optedOut:true},{consumer,env:{T3CODE_THREAD_ID:'a b'}}]) assert.equal(returnThread(none),null);
+  for(const none of [{consumer,env:{}},{consumer:'owner-digest',env},{consumer:'steward',env},{consumer:null,env},{consumer,env,optedOut:true},{consumer,env,delivery:'resume:claude:x'},{consumer,env:{T3CODE_THREAD_ID:'a b'}}]) assert.equal(returnThread(none),null);
 });
 
 test('what a message would do in a thread now',()=>{

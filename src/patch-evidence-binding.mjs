@@ -17,8 +17,13 @@ export function assertNamedFinishPatch(evidence,digests) {
     throw patchEvidenceMismatch('the captured patch differs from a sealed patch named at finish');
 }
 
-/** The job ended with its files as they were: Dalan sealed an empty patch, and the worker named no other one. That is no patch. */
-export const endedUnchanged=evidence=>evidence?.patch_artifact?.size===0&&evidence.diff_bytes===0&&!evidence.named_finish_patch_digests?.length;
+const EMPTY='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'; // SHA-256 of no bytes
+/** The job ended with its files as they were: Dalan sealed an empty patch, and the worker named no other one. That is no patch.
+ *  Evidence that contradicts itself, such as size 0 with the hash of something else, is not that. */
+export function endedUnchanged(evidence) {
+  const artifact=evidence?.patch_artifact;
+  return !!artifact?.artifact_id&&artifact.size===0&&artifact.sha256===EMPTY&&evidence.diff_bytes===0&&evidence.diff_sha256===EMPTY&&!evidence.named_finish_patch_digests?.length;
+}
 
 // Only bridge-produced structured fields identify a patch. Report prose may
 // still help find a genuinely legacy upload, but cannot override these pins.
