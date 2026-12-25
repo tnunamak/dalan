@@ -42,7 +42,7 @@ function world(t,{quiet=[]}={}) {
         return turn(row.messages,message.messageId);
       }});
   };
-  const make=(extra={})=>createThreadMessages({store,visit,list:async()=>{ if(t3.down) throw new Error('down'); return [...threads].map(([id,row])=>({id,account:row.account,model:row.model??null,parent:row.parent??null})); },...extra});
+  const make=(extra={})=>createThreadMessages({store,visit,list:async()=>{ if(t3.down) throw new Error('down'); return [...threads].map(([id,row])=>({id,account:row.account,model:row.model??null,parent:row.parent??null,settled:row.state==='gone'})); },...extra});
   let part=make();
   const w={store,threads,thread,t3,make,at:ms=>{now+=ms;},texts:id=>threads.get(id).messages.map(m=>m.text),
     get part() { return part; }, restart:(extra={})=>{ part=make(extra); return part; },
@@ -531,6 +531,13 @@ test('the status also names a thread that the only list leaves out, and one two 
   only(w,C); assert.deepEqual(await seen(),[{thread:A,helpers:1}]); only(w,A); assert.equal(await seen(),undefined,'A and C are allowed, and nothing is above A');
   for(const id of [A,C]) w.part.setRule({list:'only',kind:'thread',id,add:false}); w.part.setRule({kind:'thread',id:A}); assert.deepEqual(await seen(),[{thread:A,helpers:2}]);
   w.part.setRule({kind:'thread',id:C}); assert.deepEqual(await seen(),[{thread:C,helpers:1},{thread:A,helpers:1}]);
+});
+
+test('the status does not count a settled helper, but it counts an open one below a settled one',async t=>{
+  const w=family(t), D='thread-dddddddd'; w.part.on({questions:true}); w.part.setRule({kind:'thread',id:A}); const seen=async()=>(await w.part.overview()).excluded_but_has_helpers;
+  w.child.state='gone'; assert.equal(await seen(),undefined,'its only helper is settled');
+  w.thread(D).parent=A; assert.deepEqual(await seen(),[{thread:A,helpers:1}],'one settled, one open');
+  w.threads.get(D).parent=C; assert.deepEqual(await seen(),[{thread:A,helpers:1}],'T3 still starts the settled thread between them');
 });
 
 test('a limit that the owner lowers while T3 answers counts at once, for a first and for a repeated send',async t=>{

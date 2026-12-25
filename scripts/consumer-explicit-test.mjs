@@ -1,5 +1,6 @@
 // ACC-07: an explicit consumer is the caller's claim. A placeholder copied from a tool description, or another session's name,
 // must never be stored as the reader of a job. Real work route with a recording bridge stub; no process is spawned.
+import { maskText } from '../src/redaction.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {resolveExplicitConsumer,consumerPlaceholder,admissionConsumer} from '../src/consumer.mjs';
@@ -111,7 +112,9 @@ test('the placeholder test names placeholders and not real ids',()=>{
 test('M-147 admission refuses a placeholder consumer sent from the CLI or HTTP as invalid_consumer, and keeps real names',()=>{
   // Each of these matches the name pattern, so before M-147 it was admitted.
   for(const p of ['session:claude:current','t3:THREAD','t3:thread','subagent:HANDLE','session:codex:id']) {
-    assert.throws(()=>admissionConsumer(p,2),e=>e.code==='invalid_consumer'&&/placeholder/.test(e.message)&&e.fix.join(' ').includes('session:claude:<session id>'),p);
+    assert.throws(()=>admissionConsumer(p,2),e=>e.code==='invalid_consumer'&&/placeholder/.test(e.message)&&e.fix.join(' ').includes('session, then claude or codex, then its ID'),p);
+    // The filter for secrets takes a word after "session:" for one, so the help names no such form and arrives whole.
+    assert.throws(()=>admissionConsumer(p,2),e=>maskText(e.fix.join(' '))===e.fix.join(' '),p);
   }
   assert.throws(()=>admissionConsumer('t3:<thread>',2),{code:'invalid_consumer'},'a malformed name stays refused');
   for(const real of [DETECTED,'t3:thread-0a1b2c3d','owner-digest','steward','subagent:sg_'+'x'.repeat(22)]) assert.equal(admissionConsumer(real,2),real);

@@ -311,8 +311,11 @@ assert.equal(scanGit('fixture', ['diff'], () => ({ status: 0, stdout: 'ok' })), 
   assert.deepEqual(impl.scope_excluded.map(({path})=>path),['docs/.env']);
 }
 
-// Without the option a hard name still refuses a directory scope.
-assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }), /(?:sensitive scope path|hard sensitive path exclusion): /);
+// A job that only reads needs no option: the secret files leave the directory, and the sender reads which and why.
+{ const warnings = [], read = validateSubmission(task(['codex-rs']), { scanInput: scan, warnings });
+  assert.deepEqual(read, validateSubmission(task(['codex-rs']), { scanInput: scan, excludeSensitive: true }));
+  assert.ok(read.scope_excluded.length > 0);
+  for (const { path, reason } of read.scope_excluded.slice(0, 5)) assert.ok(warnings.some(text => text.startsWith('the worker does not get ') && text.includes(`${path} (${reason})`)), warnings.join('|')); }
 // A linked correction keeps its prior omissions even when current policy would allow the name.
 {
   const original='docs/Résumé.md', alias='docs/re\u0301sume\u0301.md', safe='docs/README.md';
@@ -390,7 +393,7 @@ assert.throws(() => validateSubmission(task(['codex-rs']), { scanInput: scan }),
   for(const host of ['foo.test@evil.com','foo.test_evil.com','localhost@evil.com','x.test:443@evil.com','x.test;@evil.com','x.test,@evil.com','localhost:443@evil.com','x.test\t@evil.com','localhost\n@evil.com','localhost.evil.com','db.evil.com','example.com.evil.com','127.0.0.1.evil.com','host.docker.internal.evil.com','localhost-evil.com','db-prod.acme.com'])
     assert.throws(withDiff('+const url = "https://u:' + 'pw@' + host + '/x";'), /hard sensitive patch content/, host);
   assert.doesNotThrow(withDiff('+const url = "https://u:' + 'pw@foo.test./x";'));
-  assert.throws(withDiff('+const slack = "' + 'xoxb-' + '123456789012-abcdefghij";'), /hard sensitive patch content/);
+  assert.throws(withDiff('+const slack = "' + 'xoxb-' + '840271593618-qzkwvhtrbm";'), /hard sensitive patch content/);
   assert.doesNotThrow(withDiff('+const url = "postgres://postgres:postgres@localhost:5432/test";'));
   // Single-label local service names (compose style) stay exempt; a dotted suffix does not.
   for(const host of ['postgres-db:5432','redis_1','localhost.:8080','db'])
@@ -402,7 +405,7 @@ assert.deepEqual(out.scope_excluded.map(d => d.path).sort(), ['codex-rs/core/.en
 assert.ok(out.scope_excluded.every(d => d.reason && !d.reason.includes('undefined')), JSON.stringify(out.scope_excluded));
 assert.match(out.scope_excluded.find(d => d.path.endsWith('.env')).reason, /hard sensitive/);
 assert.match(out.brief, /Bridge scope note: 1 sensitive file\(s\) are outside scope_paths; do not read them/);
-assert.ok(warnings.some(w => /1 sensitive file\(s\) dropped/.test(w)), warnings.join('|'));
+assert.ok(warnings.some(w => /^the worker does not get 1 file of the scope: codex-rs\/core\/\.env \(/.test(w)), warnings.join('|'));
 // read_paths and read_list follow the narrowed scope, or they would still name the dropped files' directory
 const withReads = validateSubmission(task(['codex-rs'], { read_paths: ['codex-rs'], read_list: ['codex-rs'] }), { scanInput: scan, excludeSensitive: true });
 assert.deepEqual(withReads.read_paths, withReads.scope_paths); assert.deepEqual(withReads.read_list, withReads.scope_paths);
@@ -630,7 +633,8 @@ assert.throws(() => validateSubmission(task(['.']), { scanInput: () => ({ files:
 { const linkScan = () => ({ files: ['web/a.js', 'web/Link'], diffFiles: [], diff: '', symlinks: ['web/Link'] });
   const r = validateSubmission(task(['web']), { scanInput: linkScan, excludeSensitive: true });
   assert.deepEqual(r.scope_paths, ['web/a.js']); assert.equal(r.scope_excluded[0].path, 'web/Link'); assert.match(r.scope_excluded[0].reason, /symlink/);
-  assert.throws(() => validateSubmission(task(['web']), { scanInput: linkScan }), /symlink in repository scope: web\/Link/); }
+  assert.deepEqual(validateSubmission(task(['web']), { scanInput: linkScan }), r);
+  assert.throws(() => validateSubmission(task(['web/Link']), { scanInput: linkScan }), /symlink in repository scope: web\/Link/); }
 console.log('PASS scope narrowing: sensitive files drop from a directory scope with reasons; named paths and empty scopes still refuse; a sprawling scope is refused');
 
 // ---- e2e through the server and CLI, on a fixture repository: the flag, the recorded reason, a retry of the same request
@@ -700,8 +704,9 @@ try {
   }
   assert(ready, stderr);
   const id = `req_${randomUUID()}`, body = JSON.stringify({ schema_version: 1, request_id: id, brief: 'Read the web app and summarize it.', expected_output: 'A summary', execution_scope: 'read-only', inputs: [{ github_repo: 'test/fixture', base_sha: base }], scope_paths: ['web'] });
-  const plain = await cli(['submit', '--stdin', '--json'], body);
-  assert.equal(plain.code, 2); assert.equal(JSON.parse(plain.err).verdict,'reject'); assert.match(plain.out + plain.err, /hard sensitive path exclusion: web\/credentials\.json/, 'without the flag the submit is a typed rejection');
+  // A secret file that the scope names itself refuses. The same file inside the directory is left out (below).
+  const plain = await cli(['submit', '--stdin', '--json'], JSON.stringify({ ...JSON.parse(body), scope_paths: ['web/app.js', 'web/credentials.json'] }));
+  assert.equal(plain.code, 2); assert.equal(JSON.parse(plain.err).verdict,'reject'); assert.match(plain.out + plain.err, /hard sensitive path exclusion: web\/credentials\.json/, 'a named secret file is a typed rejection');
   // a refused submit leaves no local receipt, and the bridge logs the refusal with its reason
   const receiptFor = rid => join(root, 'receipts', createHash('sha256').update(rid).digest('hex') + '.json');
   assert.ok(!fs.existsSync(receiptFor(id)), 'a refused submit kept its local receipt');
@@ -718,12 +723,17 @@ try {
     assert.equal(changed.code, 1); assert.match(changed.out + changed.err, /request_id conflict with local receipt/); }
   { const r = await cli(['rejections', '--json']); assert.equal(r.code, 0, r.err); const j = JSON.parse(r.out);
     assert.ok(j.refused >= 1 && j.accepted >= 1 && j.classes.some(c => c.reason === 'sensitive_path_hard'), 'rejections summary: ' + r.out); }
+  // Without the flag, a read-only job for the directory goes through with the secret file left out and named.
+  { const quiet = await cli(['submit', '--stdin', '--json'], JSON.stringify({ ...JSON.parse(body), request_id: `req_${randomUUID()}` }));
+    assert.equal(quiet.code, 0, quiet.out + quiet.err); const got = JSON.parse(quiet.out);
+    assert.deepEqual(got.scope_excluded.map(d => d.path), ['web/credentials.json']); assert.ok(!got.scope_paths.includes('web/credentials.json'));
+    assert.ok(got.submission_warnings.some(w => w.includes('does not get 1 file') && w.includes('web/credentials.json')), quiet.out); }
   const first = await cli(['submit', '--stdin', '--json', '--exclude-sensitive'], body);
   assert.equal(first.code, 0, first.err); const result = JSON.parse(first.out);
   assert.deepEqual(result.scope_paths, ['web/app.js', 'web/ok']);
   assert.deepEqual(result.scope_excluded.map(d => d.path), ['web/credentials.json']);
   assert.match(result.scope_excluded[0].reason, /hard sensitive path/);
-  assert.ok(result.submission_warnings.some(w => /1 sensitive file\(s\) dropped/.test(w)));
+  assert.ok(result.submission_warnings.some(w => /^the worker does not get 1 file of the scope: web\/credentials\.json \(/.test(w)));
   // the reason is recorded with the assignment the worker receives
   const stored = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: adminSocketPath(root), path: `/get?id=${id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
   assert.deepEqual(stored.assignment.scope_paths, ['web/app.js', 'web/ok']);
@@ -831,8 +841,8 @@ try {
   // a well-formed hunk's code passes, including an npm specifier and a soft-looking property chain
   assert.doesNotThrow(() => validateSubmission(brief(`${D}@@ -1,2 +1,2 @@ fn()\n-import x from "@org/pkg/signing";\n+const a = input.auth; fetch("/me");\n ctx\n-- \n2.47.0`), { scanInput: files })); }
 console.log('PASS inlined diffs: content and hunk context are code; header paths keep scope warnings and actual scope enforcement; a path-shaped hard sensitive name refuses; symlinks drop under excludeSensitive');
-// A secret in the pinned change names its file, line and rule. A read-only job with --exclude-sensitive leaves
-// that file out and reviews the rest; an implementation job, or one without the flag, still refuses.
+// A secret in the pinned change names its file, line and rule. A read-only job leaves
+// that file out and reviews the rest; an implementation job still refuses.
 {
   const pw='hunter2' + 'pass';
   const diff=['diff --git a/src/a.ts b/src/a.ts','--- a/src/a.ts','+++ b/src/a.ts','@@ -10,3 +10,3 @@',' keep',
@@ -841,9 +851,10 @@ console.log('PASS inlined diffs: content and hunk context are code; header paths
   const files=['src/a.ts','src/b c.ts','src/d.ts'];
   const job=(extra={})=>task(['src'],{inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}],...extra});
   const scanDiff=()=>({files,diffFiles:['src/a.ts','src/b c.ts'],diff,symlinks:[]});
-  assert.throws(()=>validateSubmission(job(),{scanInput:scanDiff}),
+  assert.throws(()=>validateSubmission(job({execution_scope:'implementation'}),{scanInput:scanDiff}),
     error=>error.message==='hard sensitive patch content exclusion: src/a.ts (removed line 11, rule password_url)'&&!error.message.includes(pw));
-  const reviewed=validateSubmission(job(),{scanInput:scanDiff,excludeSensitive:true});
+  const warnings=[],reviewed=validateSubmission(job(),{scanInput:scanDiff,warnings});
+  assert.ok(warnings.some(text=>text.includes('src/a.ts (secret content in this change (removed line 11, rule password_url))'))&&!warnings.join().includes(pw),warnings.join('|'));
   assert.deepEqual(reviewed.scope_excluded.map(d=>d.path),['src/a.ts']);
   assert.match(reviewed.scope_excluded[0].reason,/^secret content in this change \(removed line 11, rule password_url\)$/);
   assert.ok(!reviewed.scope_paths.includes('src/a.ts')&&reviewed.scope_paths.includes('src/d.ts'),JSON.stringify(reviewed.scope_paths));

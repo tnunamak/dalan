@@ -1566,7 +1566,10 @@ export class Workspace {
       }
       end=start+value.split('\n').length-1;
     }
-    return {path:p,start_line:start,end_line:end,total_lines:lines.length,text:value,truncated,...(redacted?{redacted}:{})}; }
+    // The reply is screened once more on its way out. The worker reads a hidden place as text, so it is told in words too.
+    const marks=text=>text.split('[redacted secret]').length,hidden=redacted||marks(redactOutput({text:value}).text)>marks(value);
+    return {path:p,start_line:start,end_line:end,total_lines:lines.length,text:value,truncated,...(redacted?{redacted}:{}),
+      ...(hidden?{hidden_note:'Something in this file looks like a password or a key, so it is hidden from you. If the job needs what is there, name this file in your result, so that whoever asked knows why.'}:{})}; }
   // `only` (the output_paths of a read-only assignment): the diff is the job's own change against the checkout (HEAD), and its
   // exact changed-file set (both sides of any rename, deletions, mode changes, untracked files) must lie inside `only`. Git
   // pathspecs are not used for this: they also match descendants of a path. Any other change refuses with output_paths_violation

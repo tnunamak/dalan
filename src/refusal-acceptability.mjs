@@ -4,7 +4,7 @@
 //   unknown        the bridge cannot tell (transport uncertain, outcome unread); never paired with a retry hint
 // A code missing here serializes as "unknown" and fails scripts/refusal-acceptability-test.mjs, so a new code must be classified.
 const classes = {
-  yes_after_fix: ['admission_deferred','implementation_untested','t3_metadata_timeout','missing_scope','missing_inputs','pinned_source_unavailable','invalid_field','invalid_schema','invalid_acceptance_checks','invalid_path','invalid_output_paths',
+  yes_after_fix: ['admission_deferred','send_not_stored','implementation_untested','t3_metadata_timeout','missing_scope','missing_inputs','pinned_source_unavailable','invalid_field','invalid_schema','invalid_acceptance_checks','invalid_path','invalid_output_paths',
     'unknown_scope_path','ambiguous_path','unknown_path','undeclared_path','contradictory_scope','diff_outside_scope','sensitive_path','task_hidden','authority_claim',
     'scope_too_wide','brief_too_large','expected_output_too_large','instructions_too_large','missing_test_scope','invalid_valid_until',
     'head_sha_unsupported','validity_expired','expired','worker_pin_required','no_eligible_worker','agent_not_connected','continuing_worker_conflict','worker_paused',
@@ -25,7 +25,7 @@ const classes = {
   no: ['stale_question','withdrawal_key_conflict','sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','provider_refusal','guardian_denied','owner_access_unavailable','owner_cancelled',
     'input_scope_revoked','input_bytes_unavailable',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required',
-    'bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','deadline_unverified','settlement_deadline','confirmation_declined','blocked_binding_changed','worker_run_cannot_send','work_artifact_changed'],
+    'bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','deadline_unverified','settlement_deadline','confirmation_declined','blocked_binding_changed','worker_run_cannot_send','work_artifact_changed','artifact_held'],
   unknown: ['skipped_by_bridge','check_failed','worker_blocked','no_work_visible','transport_error','adapter_error','lease_expired','delivery_unconfirmed','delivery_failed','owner_response_unavailable',
     'owner_result_unconfirmed','owner_request_refused','refused','cli_deadline','cli_exec_failed','wait_interrupted','wait_reply_invalid',
     'wait_identity_mismatch','work_offer_unverified','work_receipt_unconfirmed','work_artifact_unavailable','work_artifact_inline_limit',

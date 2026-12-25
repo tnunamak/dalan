@@ -6,7 +6,8 @@ import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
-import { requesterTransportFields } from './requester-advice.mjs';
+import { requesterTransportFields, safeHeldPlace, safeSecretPlace } from './requester-advice.mjs';
+import { heldPlaceNext, heldPlaceText, secretPlaceText } from './secret-place.mjs';
 import { withAcceptability } from './refusal-acceptability.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
@@ -43,7 +44,7 @@ import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-rec
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, requesterLocalContextSelection, withRequesterLocalContext } from './requester-local-context.mjs';
-import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
+import { isLiteralScopePath, secretTextPlace, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { returnThread } from './requester-thread.mjs';
 import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
@@ -121,7 +122,9 @@ const ARTIFACT_SLOW = {code:'work_artifact_slow',error:'Dalan did not answer in 
   next_step:'Make the same call again. Reading an artifact changes nothing. After three failures stop and tell your user.'};
 const ARTIFACT_CHANGED = {code:'work_artifact_changed',error:'This artifact is no longer what was sealed for the job. No bytes were returned; do not use a copy of it.',
   next_step:'Ask for the job again with a new request ID.'};
+const heldArtifact = held => ({code:'artifact_held',error:heldPlaceText(held),held,next_step:heldPlaceNext(held,'dalan_correct')});
 const artifactReadFailure = (failure, fallback) => failure?.code===ARTIFACT_INTEGRITY_FAILURE ? ARTIFACT_CHANGED
+  : failure?.code==='artifact_secret_content'&&safeHeldPlace(failure.held) ? heldArtifact(safeHeldPlace(failure.held))
   : failure?.kind==='transport'||failure?.code==='bridge_quiescing' ? ARTIFACT_SLOW : fallback;
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
@@ -1168,8 +1171,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       const offering=name==='dalan_work_offer'||name==='dalan_work_follow'||correcting;
       const portable=(assignment,args)=>{
-        if(hasSecretContent([assignment,args.task,args.action]))
-          throw unavailable('context_sensitive_content_withheld','Recognized sensitive content was withheld. No request was submitted.');
+        if(hasSecretContent([assignment,args.task,args.action])) {
+          const place=safeSecretPlace(secretTextPlace(assignment??{}));
+          throw unavailable('context_sensitive_content_withheld',`${place?secretPlaceText(place):`The ${hasSecretContent(args.task)?'task':hasSecretContent(args.action)?'action':'job'} holds what looks like a secret.`} No request was submitted. If it is real, take it out and refer to it by name; if it is made up, write it so that it says so, for example with EXAMPLE in it.`);
+        }
         try {
           assertPortableRequesterMetadata(assignment);
           assertPortableRequesterMetadata({repo:args.repo,base:args.base,base_ref:args.base_ref});

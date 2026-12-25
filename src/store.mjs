@@ -776,7 +776,7 @@ export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM 
   WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
     AND n.wake_kind IN ('submit','rewake','owner_note')
     AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
-const STOP_UNPROVED_PLACE='until the stop of its run is proved';
+const STOP_UNPROVED_PLACE='until the stop of its run is proved', HOST_CHECK_PLACE='until its host check is stopped';
 // Every claim row with the facts that sort it (Store.chargeBucket). ?1: one worker, or null for all.
 const CHARGE_ROWS=`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
   FROM claims c JOIN assignments a USING(request_id) LEFT JOIN stop_unproved_holds h ON h.request_id=c.request_id AND h.claim_id=c.claim_id
@@ -8830,14 +8830,21 @@ export class Store {
     for(const {request_id} of stops)charged.add(request_id);
     return charged.size;
   }
+  // What a worker still has to do after the finish of a cancelled job: a release, when only its place is left (releaseWorkerClaim).
+  afterCancelledFinish(id,claimId) {
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+    const place=claim&&this.stopUnprovedHold(id,claimId)?this.cancelledPlaceUntil(claim):null;
+    const freedByRelease=place&&place!==HOST_CHECK_PLACE&&!this.ownerAbandonReason(id,claimId)&&!this.endedExecutionUnknown(id);
+    return freedByRelease?`${id} still takes one of your places, so call release for it once your run is over`:`nothing more is needed for ${id}`;
+  }
   // How long a cancelled job's run still takes a place, or null when it takes none. Nobody has confirmed that it stopped.
   cancelledPlaceUntil(claim) {
     if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND claim_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(claim.request_id,claim.claim_id))
-      return 'until its host check is stopped';
+      return HOST_CHECK_PLACE;
     const hold=this.stopUnprovedHold(claim.request_id,claim.claim_id);
     if(!hold) return null;
     if(!this.heldLaneFreesAlone(hold)) return STOP_UNPROVED_PLACE;
-    return this.leaseExpired(claim)?'until the next check of its lease, which is over':`until ${this.leaseExpiresAt(claim)}`;
+    return this.leaseExpired(claim)?'until Dalan next checks its expired lease':`until ${this.leaseExpiresAt(claim)}`;
   }
   // The runs of cancelled jobs among the places in use, one row per job. subject: one lane's only.
   cancelledRuns(worker,subject=null,stops=this.chargesWithoutStopProof(worker)) {
@@ -9294,7 +9301,7 @@ export class Store {
     }
     // Thrown after the transaction commits so the evidence row stays. TERMINAL: the worker has nothing more to do for this request.
     // The stored outcome counts, not the submitted one: finishPatchOutcome turns an implementation whose every patch was refused into a failure.
-    if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); nothing more is needed for ${id}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
+    if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); ${this.afterCancelledFinish(id,claimId)}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
     return done;
   }
   // A committed report retry reads its receipt; the original grant still binds worker and subject, but needs no live lease.
@@ -10255,12 +10262,25 @@ export class Store {
     // on this read and keep scanning, even for a reader with an old cursor.
     const current=()=>this.db.prepare(`SELECT a.status,c.epoch,c.claimed_at,c.last_successful_work_at
       FROM assignments a LEFT JOIN claims c ON c.request_id=a.request_id WHERE a.request_id=?`).get(requestId);
-    let row;
-    for(const candidate of this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid`).iterate(requestId,cursor)) {
-      if(!currentWaitNotice(candidate,current))continue;
-      row=candidate;break;
+    // Read a page completely before suppression can update notifications.
+    // A private scan position advances over every skipped row without changing
+    // the caller's delivery cursor (including old pending wait-only notices).
+    const pageSize=64;
+    const nextPage=this.db.prepare(`SELECT rowid AS scan_rowid,* FROM notifications
+      WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending'
+        AND (rowid>? OR kind='wait') AND rowid>? AND ${RESULT_SETTLED}
+      ORDER BY rowid LIMIT ?`);
+    let row,after=0;
+    while(!row) {
+      const page=nextPage.all(requestId,cursor,after,pageSize);
+      for(const {scan_rowid,...candidate} of page) {
+        after=scan_rowid;
+        if(!currentWaitNotice(candidate,current)||this.suppressStaleQuestion(candidate))continue;
+        row=candidate;break;
+      }
+      if(page.length<pageSize)break;
     }
-    if(!row||this.suppressStaleQuestion(row)) return null;
+    if(!row) return null;
     const attemptId='wait:'+JSON.stringify({...waiterProcessIdentity(),nonce:randomUUID()});
     const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,row.id);
     return changed.changes===1?{...row,state:'waiting',attempt_id:attemptId}:null;
@@ -10350,7 +10370,7 @@ export class Store {
   // Combines typed facts already recorded; a missing ledger is not evidence of zero spend or never held.
   ownerWakeAccounting(id) {
     const ledger=this.w2Effects.jobAccounting(W2_OWNER,id);
-    const wake=this.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND type='wake_held' AND reason IS NOT NULL ORDER BY at DESC,id DESC LIMIT 1").get(id);
+    const wake=this.db.prepare("SELECT reason,at FROM lifecycle_events INDEXED BY lifecycle_events_request WHERE request_id=? AND type='wake_held' AND reason IS NOT NULL ORDER BY at DESC,id DESC LIMIT 1").get(id);
     const time=Date.parse(wake?.at), last=ledger?.last_held??null;
     const latest=Number.isSafeInteger(time)&&(!last||time>last.recorded_at_ms)
       ?{kind:'wake',state:'held',reason:wake.reason,recorded_at_ms:time}:last;

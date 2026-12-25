@@ -2,7 +2,9 @@ import { defaultPath } from './paths.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { secretContent, secretContentRule, hasSecretContent, registerSecret, registeredSecrets } from './redaction.mjs';
 import { hiddenFromWorker, hiddenWarning, taskHiddenMessage } from './hidden-text.mjs';
+import {secretArrayFields,secretDiagnosticField,secretDiagnosticFields,secretInputFields} from './secret-place.mjs';
 import {gitEnv} from './git-env.mjs';
+export {secretDiagnosticField};
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
@@ -759,7 +761,10 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const mismatch=(reads,scope)=>[...reads.filter(p=>!scope.includes(p)),...scope.filter(p=>!reads.includes(p))].join(', ')||'lists differ in length';
   const defaultsToRepository=!!input&&!pagedReadPrior&&inheritedExclusions.length===0&&sensitiveScopeOverride===null&&omittedPinnedReadScope(rendered);
   const scope=defaultsToRepository?['.']:rendered.scope_paths===undefined||rendered.scope_paths?.length===0?[]:[...paths(rendered.scope_paths,'scope_paths')];
-  const narrowSensitive=excludeSensitive||defaultsToRepository;
+  // A job that only reads never stops at a secret file inside a directory or a pull request: the worker gets the rest, and the
+  // sender is told which files were left out and why. A secret file that the scope names itself still refuses.
+  const readsOnly=rendered.execution_scope==='read-only'||(review&&rendered.execution_scope!=='implementation');
+  const narrowSensitive=excludeSensitive||readsOnly;
   if(input&&!scope.length) throw new Error('unknown repository scope; scope_paths required');
   if(rendered.read_paths!==undefined) {
     const reads=paths(rendered.read_paths,'read_paths');
@@ -1067,15 +1072,17 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       throw error;
     }
     // A changed file whose part of the pinned diff holds secret content refuses the job, naming the file, line and rule.
-    // A read-only job submitted with --exclude-sensitive leaves such files out instead and reviews the rest.
+    // A job that only reads leaves such files out instead and reviews the rest, unless the scope names the file itself or no
+    // changed file is left.
     const diffSecrets=diffSecretLocations(scan.diff,scan.diffFiles);
     const secretDropped=new Set();
-    if(diffSecrets.length&&excludeSensitive&&rendered.execution_scope!=='implementation') {
+    if(diffSecrets.length&&narrowSensitive&&rendered.execution_scope!=='implementation') {
       for(const hit of diffSecrets) {
-        if(hit.path===null) throw secretPatchRefusal(hit);
+        if(hit.path===null||(!excludeSensitive&&scope.includes(hit.path)&&!added.includes(hit.path))) throw secretPatchRefusal(hit);
         secretDropped.add(hit.path);
         if(!dropped.some(d=>d.path===hit.path)) dropped.push({path:hit.path,reason:`secret content in this change (${describeSecretHit(hit)})`});
       }
+      if(scan.diffFiles.every(file=>secretDropped.has(file))) throw secretPatchRefusal(diffSecrets[0]);
     }
     // Implementation scopes keep their directory grants and physically withhold unnamed
     // sensitive files. Read-only directory scopes are narrowed to exclude them.
@@ -1163,7 +1170,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);
   if(finalBriefBytes>submissionLimits.brief) throw Object.assign(new Error(`brief: ${finalBriefBytes} UTF-8 bytes exceeds ${submissionLimits.brief}; cut at least ${finalBriefBytes-submissionLimits.brief} bytes`),{expandedPayload:expanded});
-  warn(`${dropped.length} sensitive file(s) dropped from the directory scope (reasons in scope_excluded): ${dropped.slice(0,5).map(d=>d.path).join(', ')}${dropped.length>5?', ...':''}`);
+  warn(`the worker does not get ${dropped.length} file${dropped.length===1?'':'s'} of the scope: ${dropped.slice(0,5).map(d=>`${d.path} (${d.reason})`).join(', ')}${dropped.length>5?`, and ${dropped.length-5} more (scope_excluded lists all)`:''}. If the job needs what is in such a file, put the harmless part of it into the brief.`);
   // read_paths and read_list must keep equalling scope_paths, or they would still name a dropped file's directory.
   const result=expanded;
   checkInstructionSize(result);
@@ -1241,23 +1248,10 @@ function withoutDiffFiles(diff,names,leave) {
 }
 const describeSecretHit=hit=>[hit.line!==null?`${hit.change} line ${hit.line}`:null,`rule ${hit.rule}`].filter(Boolean).join(', ');
 function secretPatchRefusal(hit) {
-  return new Error(`hard sensitive patch content exclusion: ${hit.path??'a changed file'} (${describeSecretHit(hit)})`);
+  return Object.assign(new Error(`hard sensitive patch content exclusion: ${hit.path??'a changed file'} (${describeSecretHit(hit)})`),{secret_place:{field:'inputs',file:hit.path,line:hit.line,change:hit.change,rule:hit.rule}});
 }
-// Diagnostic labels come from the bridge's vocabulary, never from object keys
-// supplied by a requester. The scanner still rejects the same submitted content.
-const secretDiagnosticFields=['brief','expected_output','objective','stop_rule','scope_text','request_id','valid_until'];
-const secretInputFields=['github_repo','base_sha','head_sha','source_sha','input_patch','url','path','artifact_id','text','body'];
-const secretArrayFields=['scope_paths','output_paths','deny_path_terms','required_acceptance_checks'];
-export function secretDiagnosticField(field) {
-  if(typeof field!=='string') return 'brief';
-  if(secretDiagnosticFields.includes(field)||secretArrayFields.includes(field)||field==='inputs') return field;
-  const input=/^inputs\[\d{1,6}\]\.([a-z_]+)$/.exec(field);
-  if(input) return secretInputFields.includes(input[1])?field:'inputs';
-  const indexed=/^([a-z_]+)\[\d{1,6}\]$/.exec(field);
-  if(indexed&&secretArrayFields.includes(indexed[1])) return field;
-  return field.startsWith('inputs[')?'inputs':'brief';
-}
-function secretTextRefusal(rendered) {
+// The first field of a job that holds secret content: {field, line, rule}, or null when no field alone does.
+export function secretTextPlace(rendered) {
   const inputs=Array.isArray(rendered.inputs)?rendered.inputs:[];
   const fields=[
     ...inputs.flatMap((input,i)=>secretInputFields.map(key=>[`inputs[${i}].${key}`,input?.[key]])),
@@ -1269,9 +1263,14 @@ function secretTextRefusal(rendered) {
     if(!hasSecretContent(value)) continue;
     const lines=value.split('\n'),at=lines.findIndex(line=>secretContentRule(line));
     const rule=at>=0?secretContentRule(lines[at]):secretContentRule(value)??'private_key_armor';
-    return new Error(`hard sensitive content exclusion: ${secretDiagnosticField(field)} (${at>=0?`line ${at+1}, `:''}rule ${rule})`);
+    return {field:secretDiagnosticField(field),line:at>=0?at+1:null,rule};
   }
-  return new Error('hard sensitive content exclusion');
+  return null;
+}
+function secretTextRefusal(rendered) {
+  const place=secretTextPlace(rendered);
+  if(!place) return new Error('hard sensitive content exclusion');
+  return Object.assign(new Error(`hard sensitive content exclusion: ${place.field} (${place.line?`line ${place.line}, `:''}rule ${place.rule})`),{secret_place:place});
 }
 export function narrowScope(scope,files,bad) {
   const badSet=new Set(bad),badDirs=new Set(),children=new Map(),add=(dir,child)=>{if(!children.has(dir)) children.set(dir,new Set());children.get(dir).add(child);};
@@ -1314,7 +1313,7 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
     // The worker holds a snapshot of the registry taken when it started. A secret registered later is checked here,
     // in the main thread, before any verdict is returned.
     const lateSecret=()=>{try{return hasSecretContent(renderAssignment(assignment));}catch{return false;}};
-    worker.once('message',message=>{replied=true;clearTimeout(timer);if(message.policy) options.onPolicy?.(message.policy); if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},message.pinnedSourceUnavailable===true?{pinnedSourceUnavailable:true}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
+    worker.once('message',message=>{replied=true;clearTimeout(timer);if(message.policy) options.onPolicy?.(message.policy); if(lateSecret()) { let refusal;try { refusal=secretTextRefusal(renderAssignment(assignment)); } catch { refusal=new Error('hard sensitive content exclusion'); }reject(refusal); }else if(message.error)reject(message.code==='DOT_BRIDGE_INFRASTRUCTURE'?infrastructureError(message.error):Object.assign(new Error(message.error),message.suggested_scope_paths?{suggested_scope_paths:message.suggested_scope_paths}:{},message.candidates?{candidates:message.candidates}:{},message.expandedPayload?{expandedPayload:message.expandedPayload}:{},message.pinnedSourceUnavailable===true?{pinnedSourceUnavailable:true}:{},typeof message.sensitive_path==='string'?{sensitive_path:message.sensitive_path,sensitive_field:typeof message.sensitive_field==='string'?message.sensitive_field:null}:{},message.secret_place?{secret_place:message.secret_place}:{}));else {for(const w of message.warnings||[]) if(options.warnings&&!options.warnings.includes(w)) options.warnings.push(w);resolve(message.assignment);}});
     worker.once('error',error=>{clearTimeout(timer);reject(infrastructureError(error.message));});
     worker.once('exit',code=>{
       clearTimeout(timer);
@@ -1330,5 +1329,5 @@ if(!isMainThread&&workerData?.operation==='submission') setImmediate(()=>{
   for(const secret of workerData.secrets??[]) registerSecret(secret);
   let policy;
   try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings,onPolicy:value=>{policy=value;}}),warnings,policy});}
-  catch(error) {parentPort.postMessage({error:error.message,code:error.code,policy,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true});}
+  catch(error) {parentPort.postMessage({error:error.message,code:error.code,policy,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,secret_place:error.secret_place,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true});}
 });

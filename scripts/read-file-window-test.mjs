@@ -57,6 +57,8 @@ try {
  assert(readText('one\nfixture-value-123\n').text.includes('fixture-value-123'),'not a secret yet');
  registerSecret('fixture-value-123');
  const masked=ws.read(rid,rc,'subject','leak.ts');
+ assert(/^Something in this file looks like a password or a key/.test(masked.hidden_note)&&!('hidden_note' in readText('plain')),'the worker is told that something is hidden');
+ assert('hidden_note' in readText('login({password: "hunter2abc"});\n'),'also when only the last screening hides it');
  assert(!masked.text.includes('fixture-value-123')&&masked.redacted===1,'a secret that became known is masked in the next read of the same file');
  for(let i=0;i<20;i++) maskedFile(Buffer.from(`file ${i}`));
  assert(maskedFile(Buffer.from('file 19'))===maskedFile(Buffer.from('file 19')),'the last file is kept');

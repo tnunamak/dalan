@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { scheduleCommittedVerification } from "../src/delegated-verification-followup.mjs";
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CHECK_EVIDENCE_CLASSES, checkEvidenceClass, deriveResultFields, describeHostCheckObservations, HOST_CHECK_EVIDENCE_SCOPE, projectLegacyResult, withCheckEvidence } from '../src/delegated-result-fields.mjs';
+import { checkEvidenceClass, deriveResultFields, describeHostCheckObservations, HOST_CHECK_EVIDENCE_SCOPE, projectLegacyResult, withCheckEvidence } from '../src/delegated-result-fields.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { parseTestSummary, verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 
@@ -248,7 +248,6 @@ test('a damaged requirements record or missing tree identity never starts verifi
 });
 
 test('a passed or failed check is an attested exit, never observed test cases, and an unrun check has no evidence', () => {
-  assert.deepEqual([...CHECK_EVIDENCE_CLASSES], ['attested_exit', 'observed_cases', 'none']);
   const { verification } = derive([final('unit'), final('integration', 'failed')]);
   assert.deepEqual(verification.checks.map(check => check.evidence), ['attested_exit', 'attested_exit']);
   const unrun = derive([final('unit')]).verification.checks[1];

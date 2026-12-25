@@ -44,7 +44,6 @@ function commandArgs(pid) {
   try { return fs.readFileSync(`/proc/${pid}/cmdline`,'utf8').split('\0').filter(Boolean); }
   catch { const comm=ps(pid,'comm'); return comm?[comm]:[]; }
 }
-function commandName(pid) { return path.basename(commandArgs(pid)[0]??''); }
 const knownStart=value=>value!==null&&value!==undefined&&String(value)!=='';
 /** A live PID is not proof that the recorded session owns it. */
 export function processRecordState(start,observed,{alive=true,zombie=false}={}) {

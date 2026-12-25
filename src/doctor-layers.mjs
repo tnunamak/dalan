@@ -6,8 +6,6 @@ import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 import { clockStopRemedy } from './w4-clock.mjs';
 
 export const DOCTOR_DISK_FLOOR_BYTES = MIN_FREE_BYTES_DEFAULT;
-// v3 order: the first blocked layer in this order is the first blocking layer.
-export const DOCTOR_LAYER_ORDER = Object.freeze(['home_platform_service', 'origin_identity_role', 'tools_attestor', 'scope_capacity_checks', 'w2_readiness']);
 
 // A worker whose last call is older than this is reported unavailable. Same 20-minute silence the service uses to suspect a paused worker.
 export const DOCTOR_WORKER_IDLE_MS = DEFAULT_WORKER_SILENCE_MS;

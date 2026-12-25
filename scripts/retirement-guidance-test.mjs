@@ -17,7 +17,7 @@ test('retirement guidance says it ends the held job rather than requeueing it', 
 
 test('status describes cancelled places with a host check awaiting stop proof', () => {
   const host = { taken: 'until its host check is stopped', freed_by: null };
-  const lease = { taken: 'until the next check of its lease, which is over', freed_by: null };
+  const lease = { taken: 'until Dalan next checks its expired lease', freed_by: null };
   const summary = places => formatStatusSummary({ lease_recovery: { by_worker: {
     fixture: { cancelled_places: places },
   } } }, { home: 'fixture' });

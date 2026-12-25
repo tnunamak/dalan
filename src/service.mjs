@@ -262,6 +262,12 @@ function findProxy() {
   return ['/usr/lib/systemd/systemd-socket-proxyd', '/lib/systemd/systemd-socket-proxyd'].find(file => fs.existsSync(file)) ?? null;
 }
 
+// Format a reinstall refusal without making any worker-selection or grant changes.
+export function reinstallWorkerConflictMessage(file, dropped, lenders) {
+  if (lenders === null) return 'Dalan cannot read which workers were made for other people\'s computers, so it lists none. Run dalan doctor, then try again. A reinstall keeps every configured worker and its repository grants.';
+  return `${file} already exists with worker${dropped.length === 1 ? '' : 's'} ${dropped.join(', ')}; pass the whole worker set or omit --worker. A reinstall keeps every configured worker and its repository grants (remove one with dalan worker remove)`;
+}
+
 function profileFor(home, workers, workspace = false) {
   const file = path.join(defaultPath(home, '.config/dot-bridge'), 'workers.json');
   if (fs.existsSync(file)) {
@@ -277,7 +283,7 @@ function profileFor(home, workers, workspace = false) {
     const lenders = lenderNames(path.dirname(file));
     const dropped = configuredWorkers.filter(name => workers.length && !workers.includes(name) && !lenders?.has(name));
     if (dropped.length) {
-      fail(`${file} already exists with worker${dropped.length === 1 ? '' : 's'} ${dropped.join(', ')}; pass the whole worker set or omit --worker. A reinstall keeps every configured worker and its repository grants (remove one with dalan worker remove)`);
+      fail(reinstallWorkerConflictMessage(file, dropped, lenders));
     }
     const added = workers.filter(name => !configuredWorkers.includes(name));
     return { file, workers: [...configuredWorkers, ...added].sort(), existing: true, added };

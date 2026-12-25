@@ -252,7 +252,10 @@ try {
     if(file.includes('.')||file.includes('/')) {const named=await submit(assignment({brief:`Explain what ${file} is for.`}));assert.equal(named.code,200,JSON.stringify(named.body));assert.ok(named.body.submission_warnings.some(w=>w.includes(`the brief names ${file}`)),JSON.stringify(named.body));}
   }
   for(const file of ['signing.key','private-key.json','credentials.json']) await denied(scoped({scope_paths:[file]}),/hard sensitive/);
-  await denied(scoped({scope_paths:['.']}),/hard sensitive/);
+  // A job that only reads a folder goes through; the reply names each file that stays behind, and the worker cannot read it.
+  {const whole=await submit(scoped({scope_paths:['.']}));assert.equal(whole.code,200,JSON.stringify(whole.body));
+    assert.ok(whole.body.scope_excluded.some(d=>d.path==='.env.fixture'&&/hard sensitive path/.test(d.reason)),JSON.stringify(whole.body));
+    assert.ok(!whole.body.scope_paths.includes('.env.fixture')&&!whole.body.scope_paths.includes('.')&&whole.body.scope_paths.includes('safe.txt'));}
   // a name in patch code is a reference, not a read (the patch that changes .env.fixture is refused above)
   assert.equal((await submit(scoped({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:base,input_patch:'diff --git a/safe.txt b/safe.txt\n--- a/safe.txt\n+++ b/safe.txt\n@@ -1 +1 @@\n-safe\n+// read .env.fixture\n'}]}))).code,200);
   await denied(scoped({execution_scope:'implementation',inputs:[{github_repo:'test/fixture',base_sha:base,input_patch:'diff --git a/safe.txt b/safe.txt\n--- a/safe.txt\n+++ b/safe.txt\n@@ -1 +1 @@\n-safe\n+cat ~/.ssh/id_rsa\n'}]}),/hard sensitive/);
@@ -269,7 +272,9 @@ try {
   for(const [brief,name] of [['Also read /etc/hosts.','/etc/hosts'],[fenced(hunk.replace('/changed','/home/u/.ssh/id_rsa')),'/home/u/.ssh/id_rsa']]) {
     const named=await submit(scoped({brief}));assert.equal(named.code,200,name);
     assert.ok(named.body.submission_warnings.some(w=>w.includes(`the brief names ${name}, a path on a computer`)),JSON.stringify(named.body)); }
-  await denied(scoped({scope_paths:['docs']}),/symlink/);
+  // A link inside a folder stays behind and is named; a link that the scope names itself refuses.
+  {const folder=await submit(scoped({scope_paths:['docs']}));assert.equal(folder.code,200,JSON.stringify(folder.body));
+    for(const link of ['docs/link.txt','docs/abs.txt']) assert.ok(folder.body.scope_excluded.some(d=>d.path===link&&/^symlink/.test(d.reason))&&!folder.body.scope_paths.includes(link),JSON.stringify(folder.body));}
   await denied(scoped({scope_paths:['docs/link.txt']}),/symlink/);
   await denied(scoped({scope_paths:['docs/abs.txt']}),/symlink/);
   assert.equal((await submit(scoped({objective:'Inspect README.md and src/a.ts',stop_rule:'Return findings',scope_paths:['README.md','src']}))).code,200,'managed directory scope');

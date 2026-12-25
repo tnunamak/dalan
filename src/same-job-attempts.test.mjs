@@ -1384,6 +1384,18 @@ test('a worker profile written at install frees the only slot at the cancel itse
   assert.ok(f.claim('lark','job_next'));
 });
 
+test('a finish after a cancel asks for the release only when the place is still taken',t=>{
+  for(const held of [true,false]) {
+    const f=cancelledRun(t,held?{}:{unmediated_effects:true},held?heldAsBefore:()=>{});
+    const said=assert.throws.bind(null,()=>f.finish('lark',f.held,'completed','done'));
+    said(held?/still takes one of your places, so call release for it once your run is over/:/nothing more is needed for job_dropped/);
+    if(!held) continue;
+    assert.throws(()=>f.release('lark',f.held,'done with it'),/its place is free/);
+    assert.ok(f.claim('lark','job_next'));
+    assert.throws(()=>f.finish('lark',f.held,'completed','done'),/nothing more is needed for job_dropped/);
+  }
+});
+
 // A hold made by a release that read a workers.json entry without unmediated_effects as saying nothing.
 const heldAsBefore=g=>{g.store.workerUnmediatedEffects=()=>undefined;};
 test('a release after a cancel says what became of the place, and a full worker names the setting and the cancelled job',t=>{
@@ -1433,7 +1445,7 @@ test('a cancelled run that asked a question frees its place by itself when nothi
   for(const [unmediated_effects,residual] of [[true,'worker_unmediated_effects_possible'],[false,null]]) {
     const f=cancelledRun(t,{unmediated_effects},g=>asks(g,'lark',g.held));
     assert.match(f.cancelled.stop_report,/The lane remains charged until that claim's lease is over\./);
-    assert.match(f.store.cancelledPlaces('lark'),/Job job_dropped was cancelled, .* keeps a place until the next check of its lease, which is over\.$/);
+    assert.match(f.store.cancelledPlaces('lark'),/Job job_dropped was cancelled, .* keeps a place until Dalan next checks its expired lease\.$/);
     f.store.sweepStaleLeases();
     const hold=f.store.db.prepare("SELECT reason,fence_refused,resolution,resolved_by,residual FROM stop_unproved_holds WHERE request_id='job_dropped'").get();
     assert.deepEqual({...hold},{reason:'question_parked',fence_refused:null,resolution:'epoch_fenced_no_outside_effect',resolved_by:"bridge: the cancelled job's lease is over",residual});

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { directoryChanges, until } from '../src/test-support/until.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
@@ -21,7 +22,7 @@ function git(args) { const result=spawnSync('git',args,{encoding:'utf8',env});as
 function observe(value) {fs.writeFileSync(observation,JSON.stringify(value));}
 function calls() {try {return fs.readFileSync(path.join(home,'gh-api.log'),'utf8').trim().split('\n').filter(Boolean).length;}catch {return 0;}}
 function admin(route,body,headers={},method='POST') {return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json',...headers}},res=>{let data='';res.on('data',b=>data+=b);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(data)}));});req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(withConsumer(route,body)));});}
-function submit(assignment) {return admin('/submit',{delivery:'none',assignment,owner_token:owner});}
+function submit(assignment,token=owner) {return admin('/submit',{delivery:'none',assignment,owner_token:token});}
 function get(id) {return admin(`/get?id=${encodeURIComponent(id)}`,undefined,{'x-owner-capability':owner},'GET');}
 function countRows(table,id) {const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));try {return db.prepare(`SELECT count(*) n FROM ${table} WHERE request_id=?`).get(id).n;}finally {db.close();}}
 async function rejectSubmit(assignment,pattern,status=400) {const result=await submit(assignment);assert.equal(result.code,status,JSON.stringify(result));assert.match(result.body.error,pattern);assert.equal(countRows('assignments',assignment.request_id),0,'rejected PR entered queue');assert.equal(countRows('claims',assignment.request_id),0);}
@@ -36,6 +37,7 @@ const fs=require('fs');const args=process.argv.slice(2);
 if(args.length!==4||args[0]!=='api'||args[1]!=='--hostname'||args[2]!=='github.com'||args[3]!=='repos/test/fixture/pulls/7') {console.error('unexpected gh operation or implicit host');process.exit(2);}
 fs.appendFileSync(process.env.HOME+'/gh-api.log',JSON.stringify(args)+'\\n');
 const observation=JSON.parse(fs.readFileSync(process.env.HOME+'/pr-observation.json','utf8'));
+for(const until=Date.now()+20000;observation.hold&&!fs.existsSync(observation.hold)&&Date.now()<until;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
 if(observation.error) {console.error('inert fixture observation unavailable');process.exit(1);}
 process.stdout.write(JSON.stringify(observation));
 `,{mode:0o755});
@@ -61,11 +63,30 @@ process.stdout.write(JSON.stringify(observation));
   const claimed=await get(accepted.request_id);assert.deepEqual(claimed.body.pr_preflights.map(f=>f.phase),['submit','claim']);for(const fact of claimed.body.pr_preflights) {assert.equal(fact.github_repo,'test/fixture');assert.equal(fact.pr_number,7);assert.equal(fact.head_sha,head);assert(Number.isFinite(Date.parse(fact.checked_at)));}
   const finished=await rpc('finish',{request_id:accepted.request_id,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'findings'});assert(finished.receipt_id,JSON.stringify(finished));
 
-  await rejectSubmit(assignment(),/^admin service unavailable$/,503);
-  observe({});await rejectSubmit(assignment(),/^admin service unavailable$/,503);
+  // GitHub gives no usable answer: the reply says that nothing was sent, so that nobody has to guess.
+  const notSent=/^Dalan could not get this job ready, so nothing was sent and no job exists/;
+  const unsent=await submit(assignment());assert.equal(unsent.code,503);assert.equal(unsent.body.request_certainty,'declined');assert.equal(unsent.body.stored,false);
+  await rejectSubmit(assignment(),notSent,503);
+  observe({});await rejectSubmit(assignment(),notSent,503);
+  // Two sends with one ID: the first waits for GitHub, another sender's fails meanwhile. That one must not say that no job exists,
+  // because the first stores it afterwards. The same holds while the bridge still reads another send, whose ID it cannot know.
+  const twice=assignment(),hold=path.join(home,'release-first'),before=calls();
+  observe({...open,hold});const first=submit(twice);await until(()=>calls()===before+1,directoryChanges(home),{timeoutMs:20000,label:'the first send to reach GitHub'});
+  observe({error:true});const second=await submit(twice,randomUUID());
+  const again=submit(twice); // the same sender asks again: it waits for its first send and gets that job, without asking GitHub
+  assert.equal(second.code,503);assert.equal(second.body.request_certainty,'unconfirmed');assert.equal(second.body.stored,undefined);
+  await rejectSubmit(assignment(),notSent,503); // another job is not touched by it
+  fs.writeFileSync(hold,'');assert.equal((await first).code,200);
+  const repeated=await again;assert.equal(repeated.code,200,JSON.stringify(repeated));assert.equal(repeated.body.duplicate,true);assert.equal(countRows('assignments',twice.request_id),1);
+  const half=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}});
+  half.on('error',()=>{});half.write('{"assignment":');
+  const certainty=async()=>{const reply=await submit(assignment());assert.equal(reply.body.stored,reply.body.request_certainty==='declined'?false:undefined);return reply.body.request_certainty;};
+  // The bridge says nothing about a send that it still reads, so the replies to other sends show when it counts and when not.
+  const becomes=async wanted=>{for(let tries=0;tries<100;tries++) if(await certainty()===wanted) return;assert.fail(`never ${wanted}`);};
+  await becomes('unconfirmed');half.destroy();await becomes('declined');
   observe(open);
   fs.writeFileSync(path.join(home,'bin','git'),'#!/bin/sh\nexit 9\n',{mode:0o755});
-  try {await rejectSubmit(assignment(),/^admin service unavailable$/,503);}
+  try {await rejectSubmit(assignment(),notSent,503);}
   finally {fs.unlinkSync(path.join(home,'bin','git'));}
   observe({...open,state:'closed'});await rejectSubmit(assignment(),/open/);
   observe({...open,head:{...open.head,sha:'a'.repeat(40)}});await rejectSubmit(assignment(),/mismatch/);

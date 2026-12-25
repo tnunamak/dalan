@@ -8,7 +8,8 @@ import {INVALID_SUBMIT_CONTROLS,validateSubmitCliEarly,validateSubmitControls} f
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-problems.mjs';
-import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
+import { heldPlaceNext, heldPlaceText } from '../src/secret-place.mjs';
+import { safeHeldPlace, safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,hasInstallation,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
 import { callerHome, readDefaultHome } from '../src/default-home.mjs';
@@ -342,7 +343,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
             ...(certainty===undefined?{}:{request_certainty:certainty}),
             fix:[certainty==='declined'?ownerAction.fix:'Read the original request and its current state before trying again.']}));
         }
-        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...patchEvidenceHttpFields(res.statusCode,value),...forgeObservationHttpErrorFields(res.statusCode,value),...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(res.statusCode===400&&value?.code===INVALID_SUBMIT_CONTROLS&&['/submit','/submit-preview','/owner/v1/job/submit-w2','/owner/v1/job/preview-w2'].includes(route)?{local_code:INVALID_SUBMIT_CONTROLS}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
+        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...patchEvidenceHttpFields(res.statusCode,value),...forgeObservationHttpErrorFields(res.statusCode,value),...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(res.statusCode===503&&value?.stored===false&&value.request_certainty==='declined'?{refusal_code:'send_not_stored'}:{}),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(res.statusCode===400&&value?.code===INVALID_SUBMIT_CONTROLS&&['/submit','/submit-preview','/owner/v1/job/submit-w2','/owner/v1/job/preview-w2'].includes(route)?{local_code:INVALID_SUBMIT_CONTROLS}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
         else resolve(value);
       });
     });
@@ -358,7 +359,20 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
   });
 }
 const submitBridgeRequest=request;
+// Whether the bridge holds this job, asked a few times: a busy bridge may store it some seconds after the sender gave up. Null
+// when the last question got no answer, because an older "no" may be out of date by then.
+async function sendArrived(id) {
+  let there=null;
+  for(const pause of [0,1000,2000,3000]) {
+    if(pause) await new Promise(resolve=>setTimeout(resolve,pause));
+    there=(await request('/admission?id='+encodeURIComponent(id),'GET',undefined,{},1500,true).catch(()=>null))?.exists??null;
+    if(there===true) return true;
+  }
+  return there;
+}
 
+// The job that a listed artifact belongs to, as `get` and `wait` recorded it.
+const jobOfArtifact=id=>{ try { return fs.readFileSync(path.join(root,'artifact-index',id),'utf8').trim(); } catch { return 'REQUEST_ID'; } };
 function download(id,output,ownerHeaders) {
   return new Promise((resolve,reject)=>{
     const socketPathError=adminSocketPathError(socket);
@@ -382,10 +396,11 @@ function download(id,output,ownerHeaders) {
           if(body.length>8192){ body=''; tooLarge=true; }
         });
         res.on('end',()=>{
-          let error, code;
-          try { ({error,code}=JSON.parse(body)); } catch { /* status fallback */ }
+          let error, code, held=null;
+          try { const value=JSON.parse(body); ({error,code}=value); if(code==='artifact_secret_content') held=safeHeldPlace(value.held); } catch { /* status fallback */ }
           fail(Object.assign(new Error(typeof error==='string'&&error.trim() ? error : `HTTP ${res.statusCode}`),
-            ['artifact_integrity_failure','bridge_quiescing'].includes(code)?{local_code:code}:{}));
+            ['artifact_integrity_failure','bridge_quiescing'].includes(code)?{local_code:code}:{},
+            held?{local_code:code,held,message:`${heldPlaceText(held)} (${code})`,fix:[heldPlaceNext(held,`${cli} correct ${jobOfArtifact(id)}`)]}:{}));
         });
         return;
       }
@@ -613,7 +628,7 @@ let readerThread=null;
 function explicitConsumer() {
   const value=option('--consumer');
   if(value===null) return null;
-  if(!isConsumerName(value)||value===UNNAMED_LEGACY) throw Object.assign(new Error(`invalid --consumer ${JSON.stringify(String(value).slice(0,80))}`),{fix:['use owner-digest, steward, t3:THREAD_ID, session:claude:ID or session:codex:ID']});
+  if(!isConsumerName(value)||value===UNNAMED_LEGACY) throw Object.assign(new Error(`invalid --consumer ${JSON.stringify(String(value).slice(0,80))}`),{fix:['use owner-digest, steward, t3:THREAD_ID or subagent:HANDLE; an agent session is written as three words joined by colons: session, then claude or codex, then its ID']});
   return value;
 }
 const consumerNames=()=>consumerCandidates({explicit:explicitConsumer(),thread:readerThread});
@@ -1393,7 +1408,22 @@ async function main() {
       if(parsedArgs.has('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
       const resultThread=dryRun?null:returnThread({consumer,delivery,optedOut:option('--deliver')==='none'}); // the T3 thread to tell when the result is ready
-      const sendOnce=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(minutes===undefined?{}:{minutes}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')||excludeSensitive?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})}); const send=()=>dryRun?sendOnce():sendAfterClockStop(sendOnce,{tell:line=>console.error(`dalan: ${line}`)});
+      const sendOnce=(timeoutMs=30000)=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(minutes===undefined?{}:{minutes}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(resultThread?{requester_thread:resultThread}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')||excludeSensitive?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})},timeoutMs);
+      // No clear answer to a send: ask the bridge whether the job is there. When it is, the same request again returns the reply
+      // that was lost; a request ID never makes a second job.
+      const send=async()=>{
+        if(dryRun) return sendOnce();
+        try { return await sendAfterClockStop(()=>sendOnce(),{tell:line=>console.error(`dalan: ${line}`)}); }
+        catch(error) {
+          if(activeW2||error.request_certainty!=='unconfirmed') throw error;
+          error.arrived=await sendArrived(id);
+          if(error.arrived!==true) throw error;
+          // The stored job can be another one under the same ID; then that refusal is the answer.
+          const reply=await sendOnce(10000).catch(again=>{ throw again.http_status===400&&/^request_id conflict/.test(again.message)?again:error; });
+          console.error(`dalan: the first reply was lost; the job was sent once, as ${id}`);
+          return reply;
+        }
+      };
       try {
         try { result=await send(); }
         catch(error) {
@@ -1423,6 +1453,14 @@ async function main() {
       } catch(error) {
         if(dryRun&&error.kind==='http'&&error.http_status===404) throw new Error('bridge does not support the safe /submit-preview route; no submission was attempted');
         if(error.kind==='http'&&error.http_status===400&&!error.fix&&!error.verdict&&/^invalid assignment\b/.test(error.message)) error.fix=['correct the job, then run the same dalan submit command again',`a valid example: ${JOB_EXAMPLE_URL}`];
+        if(!dryRun&&!activeW2&&error.refusal_code==='send_not_stored') { error.local_code='send_not_stored';error.fix=['wait a minute, then run the same dalan submit command again; if it fails three times, look with dalan doctor']; }
+        else if(!dryRun&&!activeW2&&error.arrived===true) {
+          delete error.request_certainty;
+          Object.assign(error,{message:`The job was sent and Dalan has it, as ${id}. Only its reply was lost.`,fix:[`do not send it again; read it with: ${cli} get ${id}`]});
+        } else if(!dryRun&&!activeW2&&error.request_certainty==='unconfirmed') Object.assign(error,{
+          message:error.arrived===false?`Dalan gave no clear answer. The job is not there yet; it may still arrive, as ${id}.`
+            :`Dalan does not answer. Whether the job arrived is not known; its ID is ${id}.`,
+          fix:[`find out with: ${cli} get ${id}`,`to send it again, keep request_id ${id}: the same ID never makes a second job`]});
         if(activeW2&&error.request_certainty==='unconfirmed') {
           const recovery=`check original admission without resubmitting: ${cli} get ${id} --w2-admission`;
           error.fix=[recovery,...(Array.isArray(error.fix)?error.fix:[])];
@@ -1430,11 +1468,12 @@ async function main() {
           if(!dryRun&&error.kind==='http') error.unconfirmedSubmit={id,recovery};
         }
         // Refused (400): the bridge stored nothing, so a receipt this call created goes too.
-        if(fresh&&!activeW2&&error.kind==='http'&&error.request_certainty!=='unconfirmed'&&
+        if(fresh&&!activeW2&&error.kind==='http'&&error.arrived!==true&&error.request_certainty!=='unconfirmed'&&
           !error.requester_advice?.some(item=>item.code==='owner_access_unavailable')&&
           (error.http_status===400||error.http_status===409&&error.verdict==='defer')) try { fs.unlinkSync(receiptPath(id)); } catch {}
         // No answer came back, so the job may be there, and with it what was to be said about your files.
-        if(error.request_certainty==='unconfirmed') for(const line of shared) process.stderr.write(line.replace('carries your changes','MAY carry your changes'));
+        if(error.arrived===true) for(const line of shared) process.stderr.write(line);
+        else if(error.request_certainty==='unconfirmed') for(const line of shared) process.stderr.write(line.replace('carries your changes','MAY carry your changes'));
         throw error;
       }
       for(const line of shared) process.stderr.write(line);
@@ -2491,6 +2530,6 @@ function humanError(e) {
     const action=e.action&&e.request_id?` (${e.action}, request ${e.request_id})`:'';
     if(e.kind==='transport')return `dalan: ${message} [${e.local_code}, ${e.request_certainty}]${action}${(fix??[]).map(line=>'\ndalan: fix: '+line).join('')}`;
   }
-  return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
+  return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}${e.arrived===true||e.request_certainty==='unconfirmed'?'':'\ndalan: nothing was queued or changed'}`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { if(isDiskFull(e?.message)) e.message=plainDiskFull(e.message); console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.held?{held:e.held}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : ownCommands(humanError(e))); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

@@ -1,6 +1,6 @@
 import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {createArtifactJournal,artifactBytesDigest} from './artifact-journal.mjs';
-import {artifactSecretPlace,artifactSecretRule,artifactSecretRuleEpoch} from './redaction.mjs';
+import {artifactSecretPlace,artifactSecretSpot,artifactSecretRule,artifactSecretRuleEpoch} from './redaction.mjs';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 
 // Digest the exact buffer that will be served: a stale or replaced file cannot
@@ -23,8 +23,9 @@ export function createArtifactDownloadGuard({scan=artifactSecretRule,log=()=>{},
       const refusal=typeof rule==='string'?rule:'artifact_unscannable';
       log({kind:'artifact_download_refused',request_id:requestId,artifact_id:id,rule:refusal});
       // The existing protocol/HTTP route recognizes this classification as 422.
-      const message=typeof rule==='string'?'artifact_secret_content: '+rule+artifactSecretPlace(bytes):'artifact_unscannable: '+rule.unscannable;
-      throw Object.assign(new Error(message),{code:'artifact_secret_content'});
+      const spot=typeof rule==='string'?artifactSecretSpot(bytes):null;
+      const message=typeof rule==='string'?'artifact_secret_content: '+rule+artifactSecretPlace(bytes,spot):'artifact_unscannable: '+rule.unscannable;
+      throw Object.assign(new Error(message),{code:'artifact_secret_content',held:{...spot,rule:typeof rule==='string'?rule:'unscannable'}});
     }
   };
 }

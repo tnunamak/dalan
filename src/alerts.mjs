@@ -12,6 +12,7 @@ import { redactSinkText, registerSecret } from './redaction.mjs';
 import { classifyDisposition, runPickupDigests } from './pickup-digest.mjs';
 import { cannotRunRepeatedly, fullDiskReports, ranCommandSince } from './worker-commands.mjs';
 import { lastSignMinute, watchTick, workerRhythm } from './worker-rhythm.mjs';
+import { workerResultsAlerts } from './worker-results.mjs';
 
 function config() {
   const file=readEnv('DALAN_ALERTS_FILE')||defaultPath(os.homedir(),'.config/dot-bridge/alerts.env');
@@ -489,6 +490,7 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     }
   }
   await stewardRefusedAlerts(store,steward,send);
+  try { await workerResultsAlerts(store,send); } catch { log({kind:'worker_results_alert_error'}); }
   const denials=store.denialNotes();
   if(denials.matches.length) {
     // This diagnostic is journal-only; content remains on the original authenticated job read.

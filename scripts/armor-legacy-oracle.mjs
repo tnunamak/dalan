@@ -13,6 +13,13 @@ function* armorMarkers(input) {
     const match=control.exec(input);
     return match?{kind:match[1].toUpperCase(),end:control.lastIndex}:null;
   };
+  // Where the next long row of characters begins, or `from` when it lies inside one. The places asked for only move forward,
+  // so the text is searched once.
+  const row=/[A-Za-z0-9+/_=-]{32,}/g;let rowAt=-1,rowEnd=-1;
+  const rowAfter=from=>{
+    while(rowEnd<from+32&&rowAt<from) {const found=row.exec(input);rowAt=found?.index??Infinity;rowEnd=found?row.lastIndex:Infinity;if(!found) row.lastIndex=input.length;}
+    return Math.max(rowAt,from);
+  };
   const closing=(from,width)=>{
     let cursor=from,hasKey=false,first=null;
     while(cursor<input.length) {
@@ -41,10 +48,12 @@ function* armorMarkers(input) {
     if(start<0) return;
     const leftEnd=dashEnd(input,start),left=leftEnd-start,kind=controlAt(leftEnd);
     if(!kind||!(input[kind.end]==='-'||/\s/.test(input[kind.end]??''))) {cursor=leftEnd;continue;}
-    // Since 0.9.118 "front-end", "back-end" and "end-to-end" are words, unless a private key is named next or a long row of
-    // characters follows, which may be key text.
-    if(left===1&&kind.kind==='END'&&kind.end===leftEnd+3&&input[kind.end]!=='-'&&/(?:^|[^a-z0-9-])(?:front|back|end-to)$/i.test(input.slice(0,start))&&
-      !/private[\s_-]*key/i.test(input.slice(kind.end,kind.end+120))&&!/[A-Za-z0-9+/_=-]{32,}/.test(input.slice(kind.end))) {cursor=leftEnd;continue;}
+    // One hyphen before "begin" or "end" (or the two of a removed list item of a patch) is a word such as "front-end" (since
+    // 0.9.118), a list item or a removed line, unless a key's title is named next or a long row of characters follows, which may
+    // be key text.
+    const listed=left===2&&(start===0||input[start-1]==="\n")&&/\s/.test(input[leftEnd]??''),after=input.slice(kind.end,kind.end+120);
+    if((left===1||listed)&&input[kind.end]!=='-'&&!/^[^\n]{0,120}\n[+\- \t]*[A-Za-z0-9+/=]{12,}[ \t]*\r?(?:\n|$)/.test(input.slice(kind.end,kind.end+200))&&!/private[\s_-]*key/i.test(after)&&!/^\s+(?:[A-Z0-9]+[\s_-]+){0,4}(?:KEY|PRIVATE)\b/.test(after)&&
+      rowAfter(kind.end)>=kind.end+4000) {cursor=leftEnd;continue;}
     let parsed;
     if(input[kind.end]==='-') {
       const end=dashEnd(input,kind.end);

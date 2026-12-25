@@ -57,6 +57,10 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     await writeFile(join(artifactDir,'art_fixture_patch'),patch,{mode:0o600});
     const sealed=Buffer.from('SEALED-CHANGED\n');
     await writeFile(join(artifactDir,'art_fixture_changed'),sealed,{mode:0o600});
+    // A finished patch with a made-up login in one of its two files.
+    const section=(name,line)=>`diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -3 +3 @@\n-old\n+${line}\n`;
+    const held=Buffer.from(section('src/login.mjs',`use ${'Bea'}rer ${'k7Q2'.repeat(9)}`)+section('src/other.mjs','new'));
+    await writeFile(join(artifactDir,'art_fixture_held'),held,{mode:0o600});
     const claim=await h.tool('claim',{request_id:work,claimant:'fixture runner'});
     assert.ok(claim.claim_id,claim.error);
     h.inspect(s=>{
@@ -64,10 +68,11 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
       add.run('art_fixture_plain',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_plain'),bytes.length,sha256,s.stamp());
       add.run('art_fixture_large',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_large'),big.length,bigSha,s.stamp());
       add.run('art_fixture_changed',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_changed'),sealed.length,createHash('sha256').update(sealed).digest('hex'),s.stamp());
+      add.run('art_fixture_held',work,claim.claim_id,'upload',join(artifactDir,'art_fixture_held'),held.length,createHash('sha256').update(held).digest('hex'),s.stamp());
       const {origin_epoch:epoch}=s.db.prepare('SELECT epoch origin_epoch FROM claims WHERE claim_id=?').get(claim.claim_id);
       s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,origin_claim_id,origin_epoch,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,'patch',?,?,?,1,?)`)
         .run('art_fixture_patch',work,claim.claim_id,claim.claim_id,epoch,join(artifactDir,'art_fixture_patch'),patch.length,patchSha,s.stamp());
-      s.finish(work,claim.claim_id,'completed','Done','Fixture result.','local-principal',{artifacts:[{id:'art_fixture_plain'},{id:'art_fixture_large'},{id:'art_fixture_changed'}]});
+      s.finish(work,claim.claim_id,'completed','Done','Fixture result.','local-principal',{artifacts:[{id:'art_fixture_plain'},{id:'art_fixture_large'},{id:'art_fixture_changed'},{id:'art_fixture_held'}]});
     });
     const r=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_plain'});
     assert.equal(r.isError,undefined,JSON.stringify(r));
@@ -81,6 +86,16 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     const change=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_patch'});
     assert.equal(change.isError,undefined,JSON.stringify(change));
     assert.deepEqual(Buffer.from(change.content[0].resource.blob,'base64'),patch);
+    // Held back as a whole, with file, line, reason and what helps, in the tool and on the command line.
+    const none=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_held'});
+    assert.equal(none.isError,true);assert.equal(none.structuredContent.code,'artifact_held');assert.ok(!none.content.some(x=>x.type==='resource'));
+    assert.deepEqual(none.structuredContent.held,{file:'src/login.mjs',line:3,change:'added',rule:'bearer_credential'});
+    const out=join(h.home,'finished.patch');
+    const typed=await promisify(execFile)(process.execPath,['bin/dalan.mjs','artifact','art_fixture_held','--output',out],{env,timeout:15_000}).then(()=>assert.fail('held'),e=>e);
+    assert.equal(typed.code,1);await assert.rejects(readFile(out),{code:'ENOENT'});
+    assert.match(typed.stderr,/Line 3 of src\/login\.mjs \(a line that the change adds\) holds what looks like a login token\. \(artifact_secret_content\)/);
+    assert.ok(typed.stderr.includes(`correct ${work}: replace the whole value with a placeholder in angle brackets`),typed.stderr);
+    for(const said of [JSON.stringify(none),typed.stderr]) assert.ok(!said.includes('k7Q2'));
     const other=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_other'});
     assert.equal(other.isError,true);assert.equal(other.structuredContent.code,'work_artifact_unavailable');
     assert.match(other.structuredContent.next_step,/dalan apply REQUEST_ID/);

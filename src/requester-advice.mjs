@@ -2,6 +2,7 @@ import { NO_WORK_YET } from './worker-signs.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
+import { checkedHeldPlace, checkedSecretPlace, secretPlaceText } from './secret-place.mjs';
 import { STATED_MINUTES_TOO_LONG, otherWorkers, validStatedMinutes } from './stated-minutes.mjs';
 import { acceptabilityOf, retryWord, withAcceptability } from './refusal-acceptability.mjs';
 import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage } from './hidden-text.mjs';
@@ -61,9 +62,9 @@ const facts = new Map(Object.entries({
   undeclared_path:['admission','The brief contains an invalid path, or one with `..`.','Remove the reference or use a permitted repository-relative path.'],
   contradictory_scope:['admission','The fields of this job that list files disagree.','Use the same files in scope_paths, output_paths and the brief.'],
   diff_outside_scope:['admission','The patch extends beyond the declared scope.','Limit the patch to the permitted scope. New files the job may add must be listed in output_paths; for a review, pin the head with inputs head_sha and scope the files the head changes that exist at the head.'],
-  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. For an authorized read-only review of a whole repository, leave scope_paths out; Dalan withholds secret files automatically. For a build, name only permitted files in scope_paths.'],
+  sensitive_path:['admission','A path is not permitted in the submission.','Narrow scope_paths and the brief to permitted files. To read a whole directory or repository, name the directory or leave scope_paths out: Dalan leaves secret files out and tells you which. For a build, name only permitted files in scope_paths.'],
   sensitive_path_hard:['admission','The job names a file that Dalan never sends, such as a key or a credential file.','Remove that path and its contents from scope_paths and the brief.'],
-  secret_content:['admission','A part of the job text looks like a password or a key, so Dalan did not take the job.','Take the secret out and refer to it by name. If it is not a secret, reword that part.'],
+  secret_content:['admission','A part of the job text looks like a password or a key, so Dalan did not take the job.','Take the secret out and refer to it by name. If it is made up, write it so that it says so, for example with EXAMPLE in it.'],
   task_hidden:['admission','The worker could not read this task: a part of its text looks like a secret, and Dalan hides it from workers.','Reword the task so that nothing in it looks like a password or a key, and do not end a text with such a word. If it is a real secret, take it out and refer to it by name.'],
   authority_claim:['admission','The job text says that something is approved, and Dalan cannot confirm that.','Take that sentence out. If the approval is needed, ask your user.'],
   scope_too_wide:['admission','The repository scope is too broad.','Narrow it to the files needed for the result.'],
@@ -112,11 +113,12 @@ const facts = new Map(Object.entries({
   owner_response_unavailable:['response','Dalan did not answer, so this request changed nothing.','Call dalan_status. If that fails too, tell your user that Dalan does not answer.'],
   dalan_not_running:['response','Dalan is not running on this computer, so nothing was sent.','If you use the trial, it was stopped: ask your user to start it again in its own terminal (`npx @tnunamak/dalan try --local`). For an installed service, look with `dalan service status`. If neither is there, tell your user; do not install it yourself. Try again when Dalan runs.'],
   owner_result_unconfirmed:['response','Dalan did not confirm this request. It may have arrived.','Look with dalan_result and the same request_id, or with dalan_jobs, before you send anything.'],
+  send_not_stored:['response','Dalan could not get this job ready, so nothing was sent and no job exists. Most often GitHub did not answer.','Wait a minute, then send the same job with the same request_id. If it fails three times, tell your user.'],
   owner_request_refused:['response','Dalan refused this request and gave no reason that can be shown.','If this was about a job, read it with dalan_result (or `dalan get ID`). If that does not explain it, tell your user and show them `dalan status`.'],
   action_required:['admission','This job does not say what its consumer will do with the result.','Add a one-line action (top-level `action` in the tool call, or --action TEXT) and submit again.'],
   invalid_action:['admission','The action is not 1 to 280 characters of non-blank plain text.','Send a one-line, non-blank plain-text action of at most 280 characters, with no control characters.'],
-  consumer_required:['admission','This job names no consumer, so nobody is expected to take its result.','Run it from an agent session (Claude Code or Codex), or name the consumer: --consumer owner-digest, --consumer steward or --thread T3_THREAD_ID (in a tool call: consumer session:claude:ID, session:codex:ID, subagent:HANDLE, t3:THREAD, steward or owner-digest).'],
-  invalid_consumer:['admission','The consumer name is not one Dalan knows.','Name the consumer as session:claude:ID, session:codex:ID, subagent:HANDLE, t3:THREAD, steward or owner-digest.'],
+  consumer_required:['admission','This job names no consumer, so nobody is expected to take its result.','Run it from an agent session (Claude Code or Codex), or name the consumer: --consumer owner-digest, --consumer steward or --thread T3_THREAD_ID (in a tool call: consumer t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude or codex, then its ID).'],
+  invalid_consumer:['admission','The consumer name is not one Dalan knows.','Name the consumer as t3:THREAD_ID, subagent:HANDLE, steward or owner-digest; an agent session is written as three words joined by colons: session, then claude or codex, then its ID.'],
   consumer_changed:['admission','This request ID was already used with a different consumer.','If this is another job, use a new request_id. If it is the same job, send it with the same consumer as before.'],
   action_changed:['admission','This request ID was already used with a different action.','If this is another job, use a new request_id. If it is the same job, send it with the same action as before.'],
   consumer_unreachable:['admission','The named consumer cannot receive or read this job\'s result, so it would go unread.','Submit with --wait so this caller takes the result in, or name --consumer owner-digest (in a tool call: consumer owner-digest) and read it with dalan_result or `dalan get ID`.'],
@@ -188,10 +190,16 @@ export function safeExcludedScopePath(value) {
   if(!/^[A-Za-z0-9_.()@/-]+$/.test(rest)||rest.split('/').some(part=>!part||part==='.'||part==='..')||secretContentRule(value)) return null;
   return value;
 }
+export const safeSecretPlace=place=>checkedSecretPlace(place,safeExcludedScopePath);
+// A file name of a finished patch, which may hold blanks, brackets and other letters than a scope path may.
+const safePatchFile=name=>typeof name==='string'&&name.length>0&&name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(name)&&!secretContentRule(name)?name:null;
+export const safeHeldPlace=place=>checkedHeldPlace(place,safePatchFile);
 const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
 // The assignment fields a refused path can be reported in. Anything else is not echoed.
 const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);
-function scopedAdvice(code, path, field, hiddenAfter) {
+function scopedAdvice(code, path, field, hiddenAfter, secretPlace) {
+  const secret_place=code==='secret_content'?safeSecretPlace(secretPlace):null;
+  if(secret_place) return {...adviceFor(code),field:secret_place.field,secret_place,cause:`${secretPlaceText(secret_place)} Dalan did not take the job.`};
   if(code==='task_hidden'&&pathFields.has(field)) {
     const label=safeHiddenLabel(Array.isArray(hiddenAfter)?hiddenAfter[0]:null), at={field,label};
     return {...adviceFor(code),field,...(label?{hidden_after:[label]}:{}),cause:taskHiddenMessage(at),fix:taskHiddenFix(at)};
@@ -226,7 +234,7 @@ function statedMinutesAdvice(item,raw) {
 function reasonsToAdvice(items,max) {
   const picked=new Map();
   for(const raw of items.slice(0,max)) {
-    const found=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field,raw?.hidden_after);
+    const found=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field,raw?.hidden_after,raw?.secret_place);
     const advice=found&&statedMinutesAdvice({...found,...namedCause(raw)},raw);
     if(advice&&(!picked.has(advice.code)||!picked.get(advice.code).excluded_path))
       picked.set(advice.code,advice);
@@ -348,7 +356,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
       error:'Dalan takes no new work until a backup is checked. Ask your user to run `dalan backup`; Dalan then checks it by itself.'};
   }
   if(error?.kind==='http'&&error.action==='submit'&&error.request_certainty==='declined') {
-    const metadata=error.http_status===503&&error.code==='t3_metadata_timeout';
+    const metadata=error.http_status===503&&['t3_metadata_timeout','send_not_stored'].includes(error.code);
     const deferred=error.http_status===409&&error.code==='admission_deferred'&&error.verdict==='defer';
     if(metadata||deferred) {
       const item=adviceFor(error.code);

@@ -340,12 +340,30 @@ test('"Basic" before ordinary words is prose, before a login it is hidden', () =
   for (const line of [`Authorization: Basic ${letters}`, `curl -H "Authorization: Basic ${letters}"`, `auth = "Basic ${letters}"`, `{"authorization":"Basic ${letters}"}`]) assert.equal(artifactSecretRule(Buffer.from(line)), 'basic_credential', line);
 });
 
+test('ordinary text that used to hold a patch back goes through; a value in the same place that is no public one does not', () => {
+  const word = 'Bea' + 'rer', key = '9fK2'.repeat(5), kind = 'PRIVATE', armor = `-----BEGIN ${kind} KEY-----`;
+  const patch = line => Buffer.from(['diff --git a/docs/a.md b/docs/a.md', '--- a/docs/a.md', '+++ b/docs/a.md', '@@ -7 +7 @@', line, '+the key comes later', ''].join('\n'));
+  const open = ['- Begin with the public key of the sender, then compare it.', 'BEGIN;', `'www-authenticate': '${word} error=invalid_token'`,
+    `${word} resource_metadata="\${origin}/.well-known/oauth-protected-resource"`, `${word} error_description="expired", error="invalid_token", scope="read write", realm="api"`];
+  const shut = [`${word} fixture-${key}`, `${word} ${key}`, `${word} correct-horse-battery-staple`, `${word} test` + 'q'.repeat(30), `${word} test_` + 'kqzvwxbn'.repeat(2), `${word} fake-access-token-value`,
+    `${word} error_description="${key}"`, `${word} resource_metadata="https://a.example/${key}"`, armor, `- BEGIN ${kind} KEY`, `-- BEGIN RSA ${kind} KEY --`, `- Begin ${kind.toLowerCase()} key`,
+    // After a public parameter only the names that a challenge has may follow.
+    ...['password', 'token', 'nonce', 'x-key', 'k2'].map(name => `${word} error_description="expired", ${name}="hunter22"`), `${word} error_description="expired", realm="${key}"`];
+  for (const mark of ['+', '-', ' ']) {
+    for (const line of open) assert.equal(artifactSecretRule(patch(mark + line)), null, mark + line);
+    for (const line of shut) assert.notEqual(artifactSecretRule(patch(mark + line)), null, mark + line);
+  }
+});
+
 test('a refused patch names the file and the line, and never the text', () => {
   const login = `Basic ${Buffer.from(`reader:${secret}`).toString('base64')}`;
   const patch = (...rows) => Buffer.from(['diff --git a/x.md b/x.md', '--- a/x.md', '+++ b/x.md', '@@ -1 +1 @@', '-a', '+b', 'diff --git a/docs/my guide.md b/docs/my guide.md', '--- a/docs/my guide.md\t', '+++ b/docs/my guide.md\t', '@@ -10,3 +11,3 @@ head', ' one', ...rows, ''].join('\n'));
   assert.equal(artifactSecretPlace(patch('-two', `+${login}`, ' three')), ' in docs/my guide.md, line 12');
   assert.equal(artifactSecretPlace(patch(`-${login}`, '+two', ' three')), ' in docs/my guide.md, line 11 (removed)');
   assert.equal(artifactSecretPlace(patch('-two', '+++ b/other.md', ` ${login}`)), ' in docs/my guide.md, line 13');
+  // Only LF ends a line of a patch: a header after another sign that some readers take for a line end does not move the place.
+  for (const sign of ['\r', '\u2028', '\u2029', '\v', '\f', '\u0085'])
+    assert.equal(artifactSecretPlace(patch('-two', `+x${sign}diff --git a/q b/q${sign}+++ b/q${sign}@@ -1 +1 @@${sign}${login}`, ' three')), ' in docs/my guide.md, line 12', JSON.stringify(sign));
   const named = `password=${secret}.txt`;
   assert.equal(artifactSecretPlace(Buffer.from([`diff --git a/${named} b/${named}`, `--- a/${named}`, `+++ b/${named}`, '@@ -1 +1 @@', '-a', `+${login}`, ''].join('\n'))), '', 'a file name that holds a password is not shown');
   assert.equal(artifactSecretPlace(patch('-two', '+2', ' three')), '');

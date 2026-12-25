@@ -789,7 +789,7 @@ export function afterRelease(store,old,{disposition,said,parked=false}) {
   if(mine<cap&&disposition?.detail!=='no_worker_started'&&(refusedOf(db,id)||ledger?.handOver===true&&keptBy(db,ledger,id,old.claim_id)))
     tellOnce(store,old,'kept',`${old.worker} gave this job back${noOther(store,old)}. It waits for ${old.worker}.`);
   if(mine<cap) return null;
-  const since=db.prepare("SELECT min(at) at FROM lifecycle_events WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
+  const since=db.prepare("SELECT min(at) at FROM lifecycle_events INDEXED BY lifecycle_events_request WHERE request_id=? AND type='claimed' AND epoch>?").get(id,floor).at;
   const often=`${old.worker} handed this job back ${mine} times in ${minutesBetween(since,store.stamp())} min without finishing it`;
   const moved=tryMove(store,old,'handed_back',{said:words});
   if(moved) {
@@ -970,7 +970,7 @@ const onlyStated=(store,to)=>Object.hasOwn(store.limits?.workerLongestStatedMinu
 const knownToFit=(store,ledger,to)=>ledger.minutes!==undefined||!onlyStated(store,to);
 // A job whose pull request changed since it was sent is in nobody's list.
 const prBlocked=(db,id)=>!!db.prepare('SELECT 1 FROM pr_claim_blocks WHERE request_id=?').get(id);
-const waitsFor=`max(a.created_at,COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),''))`;
+const waitsFor=`max(a.created_at,COALESCE((SELECT max(m.at) FROM lifecycle_events m INDEXED BY lifecycle_events_request WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),''))`;
 // This worker asked for work. When it has room and nothing of its own to start (hasRoom), it gets one job that another worker
 // has left unstarted for five minutes, or for no time at all when that worker cannot run it now. Nobody is woken for it. If it
 // does not claim the job, the same rule frees the job again.
@@ -1036,9 +1036,9 @@ function passAbandoned(store,before,ms,limit) {
 // How often the queued jobs nobody took are looked at.
 const UNCLAIMED_PASS_MS=10_000;
 // When the job `a` last passed to another worker: the wait for that worker starts no earlier.
-const MOVED_AT="COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),'')";
+const MOVED_AT="COALESCE((SELECT max(m.at) FROM lifecycle_events m INDEXED BY lifecycle_events_request WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),'')";
 // Of a lifecycle event `e` of assignment `a`: it is later than the job's last change of worker.
-const SINCE_MOVE="e.id>COALESCE((SELECT max(m.id) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),0)";
+const SINCE_MOVE="e.id>COALESCE((SELECT max(m.id) FROM lifecycle_events m INDEXED BY lifecycle_events_request WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),0)";
 // Whether the sender has read, since that change, that the job waits for its worker. That stops being true when the approval of
 // the worker ends, which is told once more.
 const TOLD=reasons=>`EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='attempt_expired' AND e.reason IN (${reasons}) AND ${SINCE_MOVE})`;

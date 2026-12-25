@@ -289,6 +289,30 @@ test('a cancelled demo job is not called claimed, and the trial says how to get 
   } finally { await run.close(); }
 });
 
+test('a demo job that is cancelled and deleted between two looks: the trial says it is gone and how to get a new one', async () => {
+  let id = null;
+  const run = await hostedRun('deleted', { beforeCommand: async args => {
+    if (!id || args[0] !== 'get' || args[1] !== id) return;
+    const gone = id;
+    id = null;
+    for (const command of ['cancel', 'delete']) {
+      const done = spawnSync(process.execPath, [path.join(repo, 'bin/dalan.mjs'), command, gone], { env: { PATH: process.env.PATH, HOME: run.home, DALAN_AUTH_MODE: 'builtin', DALAN_PORT: String(run.errorContext.bindPort) }, encoding: 'utf8' });
+      assert.equal(done.status, 0, done.stderr);
+    }
+  } });
+  try {
+    const { url } = await run.handoff();
+    const pairing = await beginPairing(url, { redirect: CHATGPT_CALLBACK, clientName: 'ChatGPT' });
+    await run.until(/Approve this connection\? \[y\/N\] /);
+    run.input.write('y\n');
+    await pairing.complete();
+    const { requestId } = await run.prompt();
+    id = requestId;
+    await run.until(new RegExp(`The demo job ${requestId} was deleted, so your agent cannot do it any more\\. For a new one, press Ctrl-C and start the trial again\\.`));
+    assert.doesNotMatch(run.out, /Hosted worker claimed/);
+  } finally { await run.close(); }
+});
+
 test('a blocked report with the right phrase is not a completed demo', async () => {
   const run = await hostedRun('blocked');
   try {

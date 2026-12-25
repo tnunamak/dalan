@@ -75,7 +75,6 @@ const localFilesOf = data => {
   const tarballs = Object.values(data.packages ?? {}).map(entry => tarballPath(entry?.resolved)).filter(Boolean);
   return [...new Set([...workspaceKeys(data).map(name => `${name}/package.json`), ...tarballs])].sort();
 };
-export function localInputFiles(lock) { return localFilesOf(JSON.parse(lock)); }
 const INVALID_JSON = 'manifest or lock is not valid JSON';
 
 // Null represents absent evidence supplied by the caller, not JSON null.
