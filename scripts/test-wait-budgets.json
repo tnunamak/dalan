@@ -185,6 +185,8 @@
   "scripts/workspace-http-e2e.mjs": [2,100],
   "scripts/workspace-nosandbox-e2e.mjs": [1,50],
   "scripts/workspace-policy-held-claim-e2e.mjs": [1,50],
+  "src/answered-job-not-listed.test.mjs": [5,5500],
+  "src/cancel-during-release.test.mjs": [2,1300],
   "src/get-summary-revisions.test.mjs": [1,10],
   "src/inbox-read-budget.test.mjs": [1,0],
   "src/lent-attach.test.mjs": [1,50],
@@ -192,7 +194,8 @@
   "src/lent-tools.test.mjs": [1,100],
   "src/mcp-sdk-binding.test.mjs": [5,480],
   "src/route-publication.test.mjs": [4,940],
+  "src/test-support/try-hosted-world.mjs": [1,50],
   "src/test-support/try-world.mjs": [1,50],
   "src/w1-holds-clock.test.mjs": [1,25],
-  "src/test-support/try-hosted-world.mjs": [1,50]
+  "src/wait-on-withdrawn.test.mjs": [1,500]
 }

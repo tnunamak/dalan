@@ -32,7 +32,7 @@ test('a follow-up whose cancel answered "cancelled" is never handed to a worker'
   await sleep(900);
   const cancel = await b.ok(['cancel', 'req_s1_next']);
   console.log('# cancel reply ->', short(cancel));
-  for (let i = 0; i < 300 && !/followup_(released|cancelled)/.test(b.log); i++) await sleep(100);
+  await b.logged(/followup_(released|cancelled)/);
   console.log('# log ->', b.log.split('\n').filter(l => /followup/.test(l)).join(' | ').slice(0, 300));
   fs.rmSync(marker, { force: true });
   const read = await b.ok(['get', 'req_s1_next']);

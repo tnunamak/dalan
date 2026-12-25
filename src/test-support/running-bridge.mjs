@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 export const repo = path.resolve(process.env.DALAN_REPO ?? path.join(import.meta.dirname, '../..'));
 export const load = file => import(pathToFileURL(path.join(repo, file)).href);
 export const sleep = ms => scheduler.wait(ms);
+const { childOutput, until } = await load('src/test-support/until.mjs');
 const { fixtureEnv } = await load('src/test-support/fixture-env.mjs');
 export const job = (id, extra = {}) => ({ schema_version: 1, request_id: id, brief: 'Read the text.', inputs: [], expected_output: 'One line', execution_scope: 'read-only', ...extra });
 
@@ -22,12 +23,15 @@ export async function bridge(t, { worker = {}, limits = null, env: more = {} } =
   if (limits) for (const d of ['dalan', 'dot-bridge']) { fs.mkdirSync(path.join(home, '.config', d), { recursive: true, mode: 0o700 }); fs.chmodSync(path.join(home, '.config'), 0o700); fs.writeFileSync(path.join(home, '.config', d, 'limits' + '.json'), JSON.stringify(limits), { mode: 0o600 }); }
   const b = { home, env, log: '' };
   let server, port, socket, call = 0;
+  b.onOutput = listener => childOutput(server)(listener);
+  // Waits until the bridge has written a line that fits.
+  b.logged = (pattern, timeoutMs = 30_000) => until(() => pattern.test(b.log), b.onOutput, { timeoutMs, label: `${pattern} in the log` });
   b.start = async () => {
     let out = ''; port = socket = null;
     server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
     server.stdout.on('data', d => { out += d; b.log += d; port ??= /^MCP listening on [\d.]+:(\d+)/m.exec(out)?.[1]; socket ??= /^admin socket (.+)$/m.exec(out)?.[1]; });
     server.stderr.on('data', d => { b.log += d; });
-    for (let i = 0; i < 600 && !(port && socket) && server.exitCode === null; i++) await sleep(25);
+    await until(() => port && socket || server.exitCode !== null, b.onOutput, { timeoutMs: 15_000, label: 'the bridge to start' }).catch(() => {});
     assert.ok(port && socket, b.log.slice(-3000));
   };
   b.stop = async () => { if (server.exitCode === null && server.signalCode === null) { server.kill('SIGTERM'); await new Promise(r => server.once('exit', r)); } };
