@@ -42,8 +42,17 @@ if(process.argv[2]==='--answer-racer') {
     store.db.close();store=open();
     const next=store.claim('durable','W1','subject-1',100);assert.equal(next.epoch,2);
     refused('QUESTION_OPEN',()=>store.finish('durable',next.claim_id,'completed','done','result','subject-1'));
+    // The asking run's repeat gets the same answer also after the next run took the job; other words, another run or another worker do not.
+    const again=state=>{const before=snapshot(),{parked,...rest}=ask('durable',grant);assert.deepEqual(rest,{recorded:true,question_id:'Q',duplicate:true});
+      assert.equal(parked.state,state);assert.equal(snapshot(),before);};
+    const refusedAsk=(pattern,fn)=>{const before=snapshot();assert.throws(fn,pattern);assert.equal(snapshot(),before);};
+    again('input_ready');
+    refusedAsk(/claim_superseded/,()=>ask('durable',grant,'different'));
+    refusedAsk(/invalid claim/,()=>store.askQuestion('durable',grant.claim_id,'Q','choose','subject-2'));
+    refused('STALE_EPOCH',()=>ask('durable',next));
     assert.deepEqual(store.consumeAnswer('durable',next.claim_id,'Q','subject-1'),{question_id:'Q',question:'choose',answer:'use supplied fixture',duplicate:false});
     const consumed=snapshot();assert.equal(store.consumeAnswer('durable',next.claim_id,'Q','subject-1').duplicate,true);assert.equal(snapshot(),consumed);
+    again('consumed');
     assert.equal(store.assertQuestionsResolved('durable',next.claim_id),true);
     store.note('durable','a generic note after the successor started');
     assert.equal(store.finish('durable',next.claim_id,'completed','done','result','subject-1').deferred,true,'generic notes still require a holder read');

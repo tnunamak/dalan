@@ -21,6 +21,16 @@ The line is a **socket pair** that the app makes and Dalan inherits. Dalan takes
 
 In Node, `spawn(node, [server], { env, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })` gives descriptor 3 as one end of a socket pair on Linux and macOS. Dalan refuses a descriptor that is not a socket, because another program of the same user can write into a pipe through `/proc`. It also refuses a socket with a network address (TCP), which could have another computer at its other end. The app's end must close when the app starts another program (close-on-exec), so that no other process holds it.
 
+### Set the limits for your users
+
+The defaults are careful, and they stop an ordinary evening. An agent that sends jobs through Dalan's tools without the owner key gets **one job at a time and three new jobs in ten minutes** for jobs that read no repository. All such agents share that. The next job is refused with `requester_live_text_job` or `requester_rate_limit`. Choose your own numbers in `limits.json` in the config folder of this Dalan (`.config/dalan` in its home, file mode 0600):
+
+```json
+{"requester_allowance":{"max_live":4,"max_per_window":30,"window_minutes":10}}
+```
+
+Dalan reads this setting again for every job, so it needs no restart. The other limits are in [operations](operations.md#use); a lender holds one job at a time, and a job and its follow-ups share two questions.
+
 ## Messages
 
 One JSON object for each line, UTF-8, each line ended by a newline. Every message from the app has an `id` of its own (1 to 64 characters of `A-Z a-z 0-9 _ -`). Dalan answers each message once, with the same `id`, and handles messages strictly one after the other, in the order sent.
