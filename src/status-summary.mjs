@@ -200,9 +200,12 @@ function cancelledPlacesLine(status, cli) {
   const places = by.flatMap(([, list]) => list), n = places.length, stay = places.filter(place => place.freed_by).length;
   if (!n) return null;
   const taken = `${n === 1 ? '1 place is taken by a cancelled job' : `${n} places are taken by cancelled jobs`} (${by.map(([name, list]) => `${name} ${list.length}`).join(', ')}).`;
-  if (!stay) return `${taken} ${n === 1 ? 'It comes free by itself' : 'They come free by themselves'}.`;
+  // A check that ran on this computer keeps the place until its stop is proved; no time limit frees it.
+  const host = places.filter(place => !place.freed_by && place.taken === 'until its host check is stopped').length, free = n - stay - host;
+  const held = !host ? '' : ` ${host < n ? host : host === 1 ? 'It' : 'They'} ${host === 1 ? 'stays' : 'stay'} taken until the host ${host === 1 ? 'check is' : 'checks are'} proved stopped.`;
+  if (!stay) return `${taken}${held}${free ? ` ${free < n ? free : n === 1 ? 'It' : 'They'} ${free === 1 ? 'comes free by itself' : 'come free by themselves'}.` : ''}`;
   const one = stay === 1;
-  return `${taken} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken because nothing proves that ${one ? 'its run' : 'their runs'} stopped; to free ${one ? 'it' : 'them'}: ${cli} retire list, then ${cli} retire decide REVIEW_ID --generation N. If retirement is off for the worker, turn it on first: ${cli} retire policy set --pool WORKER --generation N --enabled true.`;
+  return `${taken}${held} ${stay < n ? stay : one ? 'It' : 'They'} ${one ? 'stays' : 'stay'} taken because nothing proves that ${one ? 'its run' : 'their runs'} stopped; to free ${one ? 'it' : 'them'}: ${cli} retire list, then ${cli} retire decide REVIEW_ID --generation N. If retirement is off for the worker, turn it on first: ${cli} retire policy set --pool WORKER --generation N --enabled true.`;
 }
 // `dalan status` on a terminal: one screen that answers three questions. Is it working? What is waiting? What must I do?
 // Everything else is in `dalan status --all`. Pure, and no contract for scripts.
