@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { workspaceDiskFloor } from './disk-floor.mjs';
 
 const HOUR = 3600000, WALK_LIMIT_MS = 600000;
 const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
@@ -48,6 +49,12 @@ export function measureFolders({ folders, parts = [], database }) {
   }
   return { total_bytes: total, complete,
     parts: [...sizes].map(([name, bytes]) => ({ name, bytes })).sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name)) };
+}
+
+// Free space on the disk with the job folders now, and the point below which the sweep removes unused copies early (workspace.mjs).
+// Null when the disk gives no answer: then the status says nothing about it.
+export function diskRoom(folder, { statfs = fs.statfsSync, floor = workspaceDiskFloor() } = {}) {
+  try { const disk = statfs(folder); return { free_bytes: disk.bavail * disk.bsize, low_below_bytes: floor }; } catch { return null; }
 }
 
 const spawnThread = input => new Worker(new URL(import.meta.url), { workerData: { role: 'dalan-home-size', input }, execArgv: [] });
