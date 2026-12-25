@@ -31,6 +31,11 @@ export function repositoryReadJob(assignment) {
     Array.isArray(assignment.inputs)&&assignment.inputs.some(input=>typeof input?.github_repo==='string');
 }
 
+// Jobs of one cloud computer can share a small /tmp. What earlier jobs left there takes the room that the next one needs for its tests.
+export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own for this job: make one new folder for it on the file system with the most free room (see df; /tmp is often small and shared), and point TMPDIR and the package caches there. Remove that folder before you finish or hand back, also after a failure, and nothing that this job did not make. If a test could not run for lack of room, name the path, its size and the free space in the report.";
+// A job without a repository, or one that is read page by page inside Dalan, needs no folder.
+const mayNeedFolder=assignment=>assignment?.execution_scope==='implementation'||repositoryReadJob(assignment);
+
 // Only for a job the bridge found eligible (src/worker-self-push.mjs): the worker setting is on, the job asked, the repository
 // is on the worker's allowlist and the owner's grant covers it. The branch lies outside refs/heads/dalan/v1/, which W3 publication
 // owns. The worker still returns the sealed patch, and a returned patch is published only through the owner's materialize.
@@ -50,6 +55,7 @@ export function workerPushGuidance(branch,baseRef=null) {
 
 // `execution` is the stored mode of the job. A review has implementation scope but takes no edits, so it is told of none.
 export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush,execution=null,review=false}={}) {
+  if(mayNeedFolder(assignment)) base+=' '+JOB_FOLDER_GUIDANCE;
   if(assignment?.execution_scope==='implementation') {
     if(!review) base+=' '+changeRights(assignment,execution);
     const branch=workerPush?.branch;
