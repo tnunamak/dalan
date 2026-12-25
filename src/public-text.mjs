@@ -14,6 +14,10 @@ export const publicTitle=(title,id,local=localIdentityPattern())=>{
   const line=String(title??'').split(/\r?\n/,1)[0].trim().slice(0,120);
   return line&&!PRIVATE_TEXT.test(line)&&!local.test(line)?line:'Dalan patch '+id;
 };
+/** Said when the job is sent: later nobody can give a title any more, and the commit stays in the repository for good. */
+export const publicTitleWarnings=(assignment,local=localIdentityPattern())=>
+  !['branch','draft'].includes(assignment?.publication)||publicTitle(assignment.title,'x',local)!=='Dalan patch x'?[]:
+    [`${assignment.title?'The title of this job names a folder, a private address or this computer, so it is not published':'This job has no title'}. Its commit and pull request will be called "Dalan patch" and the job's ID. To name them, send the job under a new request ID with a title that says what the change does.`];
 export function addsLocalIdentity(patchText,files,local=localIdentityPattern()) {
   return patchText.split('\n').some(line=>line.startsWith('+')&&local.test(line))||files.some(file=>local.test(file));
 }

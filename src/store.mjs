@@ -4002,6 +4002,19 @@ export class Store {
   workerMode(worker,{record=false}={}) {
     return (record?refreshWorkerMode:readOnlyWorkerMode)(this.db,worker,this.nowMs(),this.runnerState?.(worker)??null);
   }
+  // Advice only: a verified pickup route, recent call, or an active held
+  // claim suppresses the warning. Do not mutate claims; the mode's record
+  // option retains the existing real-send versus preview behavior.
+  workerPickupEvidence(worker,{mode=null,record=false}={}) {
+    mode??=this.workerMode(worker,{record});
+    if(['push','poll'].includes(mode.evidenced_mode))return {mode,recent:false,holding:false,last_seen_at:null};
+    const at=this.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?').get(worker).at??null;
+    const seen=at===null?null:Date.parse(at);
+    if(seen!==null&&!Number.isFinite(seen))throw new Error('worker pickup time unreadable');
+    const recent=seen!==null&&this.nowMs()-seen<(this.limits.silenceMs??defaultRedeliveryLimits.silenceMs);
+    const holding=!recent&&Boolean(this.db.prepare("SELECT 1 FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? LIMIT 1").get(worker));
+    return {mode,recent,holding,last_seen_at:seen===null?null:new Date(seen).toISOString()};
+  }
   recordCompletedPoll(subject,worker='dot') {
     this.db.prepare('UPDATE worker_activity SET last_list_pending_at=? WHERE worker=? AND subject=?')
       .run(this.stamp(),worker,subject);

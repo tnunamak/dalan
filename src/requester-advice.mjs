@@ -1,7 +1,7 @@
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
-import { STATED_MINUTES_TOO_LONG, otherWorkers } from './stated-minutes.mjs';
+import { STATED_MINUTES_TOO_LONG, otherWorkers, validStatedMinutes } from './stated-minutes.mjs';
 import { acceptabilityOf, retryWord, withAcceptability } from './refusal-acceptability.mjs';
 import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage } from './hidden-text.mjs';
 
@@ -212,11 +212,20 @@ function namedCause(raw) {
   const named=raw?.code==='refused'&&typeof raw.message==='string'?adviceFor(/^([a-z][a-z0-9_]{2,63}): /.exec(raw.message)?.[1]):null;
   return named&&!retryWord.test(named.fix)?{cause:named.cause,fix:named.fix}:{};
 }
+// The limit and the workers that could take the job, both checked. No free text of the bridge goes in.
+function statedMinutesAdvice(item,raw) {
+  const limit=raw?.worker_limit_minutes;
+  if(item.code!==STATED_MINUTES_TOO_LONG||!validStatedMinutes(limit)) return item;
+  const checked=Array.isArray(raw.workers), others=otherWorkers({reasons:[raw]}), parts=`cut the job into parts of at most ${limit} minute${limit===1?'':'s'}`;
+  return {...item,worker_limit_minutes:limit,
+    cause:`This worker takes jobs of at most ${limit} minute${limit===1?'':'s'}, and the stated time is longer.${checked&&!others.length?' No other worker here takes a job of that length.':''}`,
+    fix:others.length?`Name another worker (${others.join(', ')}), or ${parts}.`:`${parts[0].toUpperCase()}${parts.slice(1)}.`};
+}
 function reasonsToAdvice(items,max) {
   const picked=new Map();
   for(const raw of items.slice(0,max)) {
     const found=scopedAdvice(raw?.code,raw?.excluded_path,raw?.field,raw?.hidden_after);
-    const advice=found&&{...found,...namedCause(raw)};
+    const advice=found&&statedMinutesAdvice({...found,...namedCause(raw)},raw);
     if(advice&&(!picked.has(advice.code)||!picked.get(advice.code).excluded_path))
       picked.set(advice.code,advice);
   }
@@ -396,6 +405,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
       Number.isSafeInteger(error.retry_after_seconds)&&error.retry_after_seconds>0&&error.retry_after_seconds<=86400?error.retry_after_seconds:undefined;
     const others=advice[0].code===STATED_MINUTES_TOO_LONG?otherWorkers(error):[];
     return {code:'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      ...(advice[0].worker_limit_minutes===undefined?{}:{worker_limit_minutes:advice[0].worker_limit_minutes}),
       ...(others.length?{other_workers:others}:{}),
       ...(retry===undefined?{}:{retry_after_seconds:retry}),
       ...(advice[0].excluded_path?{

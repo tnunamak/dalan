@@ -14,7 +14,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { ClockedBridge } from './w6a-clocked-bridge.mjs';
-import { resolveContinuingWorker } from '../src/workers.mjs';
+import { resolveContinuingWorker, pickupWarningFor } from '../src/workers.mjs';
+import { requesterErrorFields } from '../src/requester-advice.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -46,10 +47,111 @@ test('R-15: a fresh one-worker install admits its first unnamed job and the repl
   assert.equal(reply.pickup_warning?.code, 'worker_not_listening', r.stdout);
   assert.equal(reply.pickup_warning.worker, 'alpha');
   assert.match(reply.pickup_warning.message, /no pickup evidence yet/);
-  // Named explicitly, the same worker is queued with no warning: a pinned offer is unchanged.
+  // A pin is still the selected worker, but the sender learns it is silent.
   const pinned = bridge.cli(['submit', '--stdin', '--json', '--worker', 'alpha', '--consumer', 'owner-digest'], job('req_r15_pinned'));
   assert.equal(pinned.code, 0, pinned.stderr + pinned.stdout);
-  assert.equal(JSON.parse(pinned.stdout).pickup_warning, undefined);
+  const warned = JSON.parse(pinned.stdout).pickup_warning;
+  assert.equal(warned?.code, 'worker_not_listening');
+  assert.equal(warned.worker, 'alpha');
+  assert.equal(warned.last_seen_at, null);
+  assert.match(warned.message, /never been seen/);
+  assert.equal(rows(bridge).find(r => r.request_id === 'req_r15_pinned').target_worker, 'alpha');
+  const preview = bridge.cli(['submit', '--stdin', '--json', '--dry-run', '--worker', 'alpha', '--consumer', 'owner-digest'], job('req_r15_pinned_preview'));
+  assert.deepEqual(JSON.parse(preview.stdout).pickup_warning, warned, preview.stderr);
+  assert.equal(rows(bridge).some(r => r.request_id === 'req_r15_pinned_preview'), false);
+});
+
+test('named stale worker reports its last call and an eligible listening alternative without moving the job', async t => {
+  const { bridge, alpha, beta } = await setup(t);
+  await listing(bridge, alpha.access);
+  const last=new Date(bridge.nowMs-24*60*MIN).toISOString();
+  // Age the synthetic observation rather than the paired access session.
+  const db=new DatabaseSync(path.join(bridge.data,'bridge.db'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    db.prepare('UPDATE worker_activity SET last_call_at=?,last_list_pending_at=? WHERE worker=?').run(last,last,'alpha');
+  } finally { db.close(); }
+  await listing(bridge, beta.access);
+  bridge.advance(5); await bridge.tick();
+  await listing(bridge, beta.access);
+  bridge.advance(5); await bridge.tick();
+  await listing(bridge, beta.access);
+  const r=bridge.cli(['submit','--stdin','--json','--worker','alpha','--consumer','owner-digest'],job('req_r15_stale_named'));
+  assert.equal(r.code,0,r.stderr+r.stdout);
+  const warning=JSON.parse(r.stdout).pickup_warning;
+  assert.equal(warning?.code,'worker_not_listening');
+  assert.equal(warning.last_seen_at,new Date(last).toISOString());
+  assert.match(warning.message,/last seen at/);
+  assert.equal(warning.other_worker,'beta');
+  assert.match(warning.message,/"beta"/);
+  assert.equal(rows(bridge).find(r=>r.request_id==='req_r15_stale_named').target_worker,'alpha');
+});
+
+test('named recent and busy workers do not get a pickup warning', async t => {
+  const { bridge, alpha } = await setup(t);
+  await listing(bridge, alpha.access);
+  const first=bridge.cli(['submit','--stdin','--json','--worker','alpha','--consumer','owner-digest'],job('req_r15_recent'));
+  assert.equal(first.code,0,first.stderr+first.stdout);
+  assert.equal(JSON.parse(first.stdout).pickup_warning,undefined);
+  const claimed=JSON.parse((await bridge.tool(alpha.access,'claim',{request_id:'req_r15_recent',claimant:'run',acquisition_id:'acq-r15-recent'})).text);
+  assert.ok(claimed.claim_id);
+  // Only age the synthetic call record; the active claim remains held.
+  const db=new DatabaseSync(path.join(bridge.data,'bridge.db'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    db.prepare('UPDATE worker_activity SET last_call_at=?,last_list_pending_at=NULL WHERE worker=?')
+      .run(new Date(bridge.nowMs-24*60*MIN).toISOString(),'alpha');
+  } finally { db.close(); }
+  const next=bridge.cli(['submit','--stdin','--json','--worker','alpha','--consumer','owner-digest'],job('req_r15_busy'));
+  assert.equal(next.code,0,next.stderr+next.stdout);
+  assert.equal(JSON.parse(next.stdout).pickup_warning,undefined);
+});
+
+test('pickup warning uses only observed facts and suppresses recent or held jobs', () => {
+  const mode={evidenced_mode:'unknown',declared_mode:'unknown'};
+  const evidence={mode,last_seen_at:'2026-01-01T00:00:00.000Z',recent:false,holding:false};
+  assert.equal(pickupWarningFor('alpha',{...evidence,recent:true}),null);
+  assert.equal(pickupWarningFor('alpha',{...evidence,holding:true}),null);
+  assert.equal(pickupWarningFor('alpha',{...evidence,mode:{evidenced_mode:'poll'}}),null);
+  const stale=pickupWarningFor('alpha',evidence,'beta');
+  assert.equal(stale.last_seen_at,evidence.last_seen_at);
+  assert.equal(stale.other_worker,'beta');
+  assert.match(stale.message,/"beta"/);
+  assert.match(pickupWarningFor('alpha',{...evidence,last_seen_at:null},null).message,/never been seen/);
+  assert.match(pickupWarningFor('alpha',null).message,/could not be read/);
+});
+
+test('a stated-length refusal carries the configured minutes and no other worker on CLI and preview', async t => {
+  const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w6a-minutes-'));
+  const bridge=new ClockedBridge(root,{alpha:{}});
+  t.after(async()=>{await bridge.stop();fs.rmSync(root,{recursive:true,force:true});});
+  fs.mkdirSync(bridge.config,{recursive:true});
+  fs.writeFileSync(path.join(bridge.config,'limits.json'),JSON.stringify({worker_longest_stated_minutes:{alpha:5}}),{mode:0o600});
+  await bridge.start();await bridge.pair('alpha');
+  for(const flags of [[],['--dry-run']]) {
+    const r=bridge.cli(['submit','--stdin','--json','--worker','alpha','--minutes','20','--consumer','owner-digest',...flags],job('req_r15_long'+flags.length));
+    assert.notEqual(r.code,0,r.stdout+r.stderr);
+    assert.match(r.stdout+r.stderr,/up to 5 minutes/);
+    assert.match(r.stdout+r.stderr,/No other worker here/);
+  }
+  assert.deepEqual(rows(bridge),[]);
+  const fit=bridge.cli(['submit','--stdin','--json','--worker','alpha','--minutes','5','--consumer','owner-digest'],job('req_r15_fits'));
+  assert.equal(fit.code,0,fit.stdout+fit.stderr);
+});
+
+test('requester advice names the limit and the checked workers, and no text of the bridge', () => {
+  const error=workers=>({kind:'http',http_status:400,request_certainty:'declined',code:'stated_minutes_too_long',
+    verdict:'reject',reasons:[{code:'stated_minutes_too_long',worker_limit_minutes:5,workers,message:'untrusted prose'}]});
+  const said=workers=>requesterErrorFields(error(workers),{mutationSent:true,action:'submit'});
+  const answer=said(['beta','not a worker!']);
+  assert.equal(answer.request_certainty,'declined');
+  assert.equal(answer.worker_limit_minutes,5);
+  assert.deepEqual(answer.other_workers,['beta']);
+  assert.match(JSON.stringify(answer),/at most 5 minutes/);
+  assert.match(JSON.stringify(answer),/Name another worker \(beta\)/);
+  assert.doesNotMatch(JSON.stringify(answer),/untrusted prose|not a worker/);
+  assert.match(JSON.stringify(said([])),/No other worker here/);
+  assert.doesNotMatch(JSON.stringify(said(undefined)),/other worker/i,'nobody has looked for one');
 });
 
 
