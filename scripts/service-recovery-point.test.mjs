@@ -123,6 +123,37 @@ test('real backup unrelated preview failure retains six-hour cooldown',t=>{
   assert.equal(runs,1);
 });
 
+for(const [what,make] of Object.entries({
+  'another backup before the look':(h,other)=>({preview(db,file,options){other();return restoreDatabase(db,file,options);}}),
+  'another backup during the look':(h,other)=>({preview(db,file,options){const plan=restoreDatabase(db,file,options);other();return plan;}}),
+}))test('the check looks again after fifteen minutes when '+what+' moved the record, and only when it may',t=>{
+  for(const retryChanged of [true,false]) {
+    const h=setup(t);
+    let at=Date.now(),made=false;
+    const other=()=>{if(made)return;made=true;
+      backupDatabase(h.dbFile,{out:h.dbFile+'.backup-20990101T000000Z.bak',configRoot:h.configRoot,witnessRoot:h.witnessRoot});};
+    const check=seams=>verifyServiceRecoveryPoint({...h,reportOnly:true,retryChanged},{now:()=>at,...seams});
+    assert.throws(()=>check(make(h,other)),e=>retryChanged?e.reportRetryKind==='backup_changed'&&e.reportRetryMs===15*60_000:e.reportRetryMs===undefined);
+    at+=15*60_000;
+    if(retryChanged)assert.ok(check().file,'the next look verifies');
+    else assert.throws(()=>check(),e=>e.reportRetryKind==='cooldown'&&e.reportRetryMs===5.75*60*60_000);
+  }
+});
+
+test('a backup that keeps moving gets three quick looks, then one every six hours',async t=>{
+  const h=setup(t),timers=[],allowed=[];
+  const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
+    check:options=>{allowed.push(options.retryChanged);return runIsolatedRecoveryCheck(options,(_node,_args,_opts,done)=>{
+      if(options.retryChanged)done(Object.assign(new Error('fixture'),{code:1}),'',JSON.stringify({kind:'backup_changed',retryAfterMs:15*60_000}));
+      else done(Object.assign(new Error('fixture'),{code:1}),'','fixture refusal');
+    });},schedule:(fn,ms)=>timers.push({fn,ms})});
+  await gate.attempt();
+  assert.match(gate.status().reason,/another backup was made/);
+  for(let n=0;n<4;n++){timers[n].fn();await gate.attempt();}
+  assert.deepEqual(allowed,[true,true,true,false,false]);
+  assert.deepEqual(timers.map(x=>x.ms/60_000),[15,15,15,360,360]);
+});
+
 test('isolated child settings refusal schedules only the remaining short delay',async t=>{
   const h=setup(t),timers=[];
   const gate=createRecoveryPointGate(h,{required:true,enforced:false,canCheck:()=>true,
