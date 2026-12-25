@@ -31,12 +31,10 @@ const parse=raw=>{try { return raw===null?null:JSON.parse(raw); } catch { return
 // value, so nothing that could hold a key is copied.
 const carriedNames=['DALAN_HOME','DALAN_REQUESTER_CONTEXT_ROOT'];
 function carryPaths(body,oldText) {
-  const old=parse(oldText)?.mcpServers?.dalan?.env??{}, doc=JSON.parse(body);
+  const old=parse(oldText)?.mcpServers?.dalan?.env??{}, server=parse(body??null)?.mcpServers?.dalan;
   const kept=carriedNames.filter(name=>typeof old[name]==='string'&&old[name].length<=1024&&path.isAbsolute(old[name])&&!/[\0-\x1f]/.test(old[name]));
-  if(!kept.length) return body;
-  const server=doc.mcpServers.dalan;
-  server.env={...server.env,...Object.fromEntries(kept.map(name=>[name,old[name]]))};
-  return json(doc);
+  if(!server||!kept.length) return body;
+  return json({mcpServers:{dalan:{...server,env:{...server.env,...Object.fromEntries(kept.map(name=>[name,old[name]]))}}}});
 }
 const inside=(home,value)=>typeof value==='string'&&path.isAbsolute(value)&&value.startsWith(home+path.sep)&&path.normalize(value)===value;
 // Claude Code and Codex keep their settings in the home folder of the person's account. Live Dalan may run in a home of its own.
@@ -172,7 +170,7 @@ async function buildBundles({home,candidate,version,targets}) {
       data[pluginManifest[h]]=json({...manifest,version});
       if(h==='claude_code') for(const name of claudeScripts)
         data[name]=fs.readFileSync(path.join(source,'claude',name),'utf8');
-      data['.mcp.json']=carryPaths(data['.mcp.json'],(repoint?readSmall:ownText)(path.join(row.source,market.plugin,'.mcp.json')));
+      if(data['.mcp.json']) data['.mcp.json']=carryPaths(data['.mcp.json'],(repoint?readSmall:ownText)(path.join(row.source,market.plugin,'.mcp.json')));
       for(const [relative,body] of Object.entries(data)) asset(plugin,relative,body);
       const oldEntry=market.doc.plugins[0];
       asset(loc,market.relative,json({...market.doc,plugins:[{...oldEntry,...(Object.hasOwn(oldEntry,'version')?{version}:{})}]}));
