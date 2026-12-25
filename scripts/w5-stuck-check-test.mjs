@@ -27,9 +27,10 @@ function finishedCheckedJob(store, id) {
   const call = () => store.finish(id, claim.claim_id, 'blocked', 'reason: tests_not_runnable, diagnostic fixture', 'exact result', 'fixture-subject', null, 'dot');
   if (call()?.reason === 'sealed_patch_is_completed') call();
 }
-// Reopen the job's check as one still in flight since `openedAt`.
-const openCheck = (db, id, openedAt) => db.prepare(`UPDATE delegated_result_obligations SET state='open',receipt=NULL,created_at=?,updated_at=?
-  WHERE request_id=? AND kind='verification'`).run(openedAt, openedAt, id);
+// Give the job a check still in flight since `openedAt`. The fixture changed no file, so its finish opened none.
+const openCheck = (db, id, openedAt) => db.prepare(`INSERT INTO delegated_result_obligations
+  (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
+  SELECT report_id,request_id,'verification','open',report_id||':verification',NULL,?,? FROM delegated_results WHERE request_id=?`).run(openedAt, openedAt, id);
 const leg = (db, id) => db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE request_id=? AND kind='verification'").get(id);
 
 test('a check open past the limit settles as not run; a check inside the limit stays open', () => {

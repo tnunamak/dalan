@@ -547,7 +547,7 @@ export function projectAdmission(admission) {
 const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: projectAdmission(value.admission) } : {}),
   ...(value.track_record ? { track_record: recordProjection(value.track_record) } : {}) });
 
-const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record','execution','check_preparation']
+const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record','execution','check_preparation','pickup_warning']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 
 function taskInstructionFields(args) {

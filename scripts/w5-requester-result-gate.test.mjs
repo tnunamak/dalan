@@ -19,7 +19,9 @@ function fixture(t) {
   const claim=store.claim(id,'fixture','fixture-subject',10,null,'dot','first',10000);
   store.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, diagnostic fixture','kept result','fixture-subject',null,'dot');
   const setCheck=state=>assert.equal(store.db.prepare("UPDATE delegated_result_obligations SET state=? WHERE request_id=? AND kind='verification'").run(state,id).changes,1);
-  setCheck('open');
+  // The fixture changed no file, so its finish opened no check; give it one in flight.
+  store.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
+    SELECT report_id,request_id,'verification','open',report_id||':verification',NULL,?,? FROM delegated_results WHERE request_id=?`).run(store.stamp(),store.stamp(),id);
   assert.equal(store.get(id).status,'finished','the underlying persisted report exists during its check');
   assert.equal(store.verificationSettling(id),true);
   return {store,setCheck};
