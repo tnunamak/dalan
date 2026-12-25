@@ -24,22 +24,14 @@ When you did not pass `--home`, setup puts the bridge home it finds on this comp
 
 ## 3. Send one text-only job
 
-For a plain question, the shortest call is `{"brief": "Your question", "worker": "assistant"}`: Dalan fills in a new request ID, `schema_version` 1, `inputs` `[]`, a plain-text `expected_output` and a read-only scope, and lists them back in `filled_in`. The full form is below.
+For a plain question, a worker and a brief are enough: Dalan fills in a new request ID, `schema_version` 1, `inputs` `[]`, a plain-text `expected_output` and a read-only scope, and lists them back in `filled_in`.
 
-Ask Codex to call `dalan_submit` with your worker name and a fresh `req_` plus UUID instead of the example ID:
+Ask Codex to call `dalan_submit` with your worker name. Dalan makes the request ID; to send the same job again after an unclear answer, add `request_id` with that ID.
 
 ```json
 {
   "worker": "assistant",
-  "execution": "none",
-  "assignment": {
-    "schema_version": 1,
-    "request_id": "req_REPLACE_WITH_NEW_UUID",
-    "brief": "Write one sentence explaining why queueing a job is not the same as starting it. Do not use files or external services.",
-    "inputs": [],
-    "expected_output": "One sentence.",
-    "execution_scope": "read-only"
-  }
+  "brief": "Write one sentence explaining why queueing a job is not the same as starting it. Do not use files or external services."
 }
 ```
 
