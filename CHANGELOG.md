@@ -15,6 +15,7 @@ Files with passwords and keys are better protected from the agents that work for
 - **The guides say how to remove a trial from your agent.** After you install Dalan, an agent that you had connected to a trial went on asking the stopped trial. The README and two guides now show the command for Claude Code and for Codex.
 - **A second `dalan apply` for the same job says that the job is already recorded as applied,** and on which day. It said only "not applied" before, although the change was in. It also says that nothing was written now, and whether your files already hold the change or no longer fit it.
 - **`dalan status` says why a worker with free places took no job,** for example because it holds jobs that it has not started. Before, only the worker read the reason.
+- **`dalan checks enable` says how to go on without a copy of the repository:** pass `--dir` with a folder, or `--argv` with the test command. Before, it named only the folder.
 
 ## 0.9.120
 
