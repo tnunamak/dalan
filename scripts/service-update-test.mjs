@@ -779,11 +779,13 @@ test('a new service that needs longer to answer is kept while one process stays 
   let next = 1;
   assert.equal(await run({ servicePid: async () => next++ }), 'rolled_back', 'a process that is started again and again gets no extra time');
   assert.equal(await run({ servicePid: async () => 4242, answersAfter: Infinity }), 'rolled_back', 'a service that never answers goes back, also when its process stays up');
-  let asked = 0;
-  const slowAnswer = async () => { asked++; await new Promise(resolve => setTimeout(resolve, 1500)); return 4242; };
-  const begun = performance.now();
-  assert.equal(await run({ servicePid: slowAnswer, answersAfter: Infinity }), 'rolled_back');
-  assert.ok(asked <= 4 && performance.now() - begun < 9000, 'the time of the process looks counts: no look begins after the end');
+  // Each look at the process takes 1.5 s of the 2.1 s, on a clock that is moved instead of waited for.
+  const now = performance.now;
+  let asked = 0, moved = 0;
+  performance.now = () => now.call(performance) + moved;
+  try { assert.equal(await run({ servicePid: async () => { asked++; moved += 1500; return 4242; }, answersAfter: Infinity }), 'rolled_back'); }
+  finally { performance.now = now; }
+  assert.equal(asked, 2, 'the time of the process looks counts: no look begins after the end');
   assert.equal(await run({ servicePid: undefined }), 'rolled_back', 'without a process to ask about, the window is as before');
   assert.equal(await run({ servicePid: async () => 4242, restartTook: updateModule.UPDATE_DEADLINE_MS - 60_000 }), 'rolled_back',
     'the time that going back needs is never used for waiting');

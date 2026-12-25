@@ -989,7 +989,7 @@ export function pickupWarningFor(worker,evidence,alternative=undefined) {
   const detail=mode.declared_mode==='manual'||mode.evidenced_mode==='manual'
     ?'It is declared manual; have someone run it.'
     :mode.runner==='stopped'?'Its runner (dalan worker run) is stopped. Start it again.'
-      :'Tell your agent: "take the next Dalan job", or start that worker so it subscribes or pulls.';
+      :'Tell your agent: "take the next Dalan job." Or start that worker so it subscribes or pulls.';
   const choice=alternative===undefined?'':alternative===null
     ?' No other eligible worker has current pickup evidence and room.'
     :` Worker "${alternative}" has pickup evidence and a free lane; you may name it for a new send.`;
