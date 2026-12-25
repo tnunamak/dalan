@@ -318,7 +318,7 @@ test('"Basic" before ordinary words is prose, before a login it is hidden', () =
   // After a name such as Authorization a short key counts as well: twelve characters are the base64 of eight.
   for (const key of ['q7Rk2' + 'vXz9Lm=', 'kTqWz' + 'RbNxLp', Buffer.from('x9f' + 'K2mQ7').toString('base64')])
     for (const line of [`Authorization: Basic ${key}`, `headers.set("Authorization", "Basic ${key}")`]) assert.equal(artifactSecretRule(Buffer.from(`+${line}\n`)) !== null, true, line);
-  for (const line of ['Authorization: Basic YOUR_TOKEN', 'Authorization: Basic encodedCredentials', 'Authorization: Basic authentication']) assert.equal(artifactSecretRule(Buffer.from(`+${line}\n`)), null, line);
+  for (const line of ['Authorization: Basic YOUR_TOKEN', 'Authorization: Basic encodedCredentials', 'Authorization: Basic base64-encoded-credentials', 'Authorization: Basic YOUR_BASE64_CREDENTIALS', 'Authorization: Basic YOUR-API-KEY', 'Authorization: Basic b64_creds', 'Authorization: Basic authentication']) assert.equal(artifactSecretRule(Buffer.from(`+${line}\n`)), null, line);
   // Letters alone, which may be a word: a header, a credential name or an option before it says that it is a login.
   const letters = 'Operations';
   for (const line of [`Authorization: Basic ${letters}`, `curl -H "Authorization: Basic ${letters}"`, `auth = "Basic ${letters}"`, `{"authorization":"Basic ${letters}"}`]) assert.equal(artifactSecretRule(Buffer.from(line)), 'basic_credential', line);
