@@ -43,6 +43,8 @@ if (mode === 'hold') { fs.writeFileSync(seen + '/pid', String(process.pid)); set
 if (mode === 'keep') { edit(); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('I added a line.'); process.exit(0); } }, 50); }
 if (mode === 'nothing') console.log('I looked and did nothing.');
 if (mode === 'limit') console.log("You've hit your session limit · resets 3:45pm");
+// OpenCode 2 at its limit: its model's name, then the message, and it ends with an error. 'limitlate' is that in the middle of the work.
+if (mode === 'limiterror' || mode === 'limitlate') setTimeout(() => { console.error('> build · some-model\\n\\nError: Free usage limit reached. Connect a provider or switch models.'); process.exit(1); }, mode === 'limitlate' ? 3500 : 0);
 if (mode === 'quota') console.log('The free quota of this account is used up.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
 if (mode === 'killed') fs.writeSync(2, 'File not found\\n'), process.kill(process.pid, 'SIGKILL');
@@ -210,7 +212,7 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
     home, user, seen, sha, lose, lost, silent, unsent, refuse, answers, cli, gitConfig, runnerFiles, command: [node, agent],
     url, cliEnv: env,
     env: { ...shared, HOME: user, SEEN: seen, DALAN_TEST_WORKER_RUN_MS: '100', USER_GIT_CONFIG: path.join(user, '.gitconfig'),
-      NODE_OPTIONS: `${shared.NODE_OPTIONS} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
+      NODE_OPTIONS: `${shared.NODE_OPTIONS ?? ''} --import=data:text/javascript,process.env.GIT_CONFIG_GLOBAL=process.env.USER_GIT_CONFIG` },
     secret: () => /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'env'), 'utf8'))[1],
     // `worker: null` sends without naming one, so Dalan may give the job to another one later.
     async send(t, mode, extra = { inputs: [{ github_repo: 'ex/repo', base_sha: sha }], scope_paths: ['.'], execution_scope: 'implementation' }, worker = 'w1') {

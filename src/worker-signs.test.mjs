@@ -56,6 +56,22 @@ test('a limit in the middle of the work ends the job with a report, and the runn
   assert.equal((await w.job(next)).status, 'queued');
 });
 
+test('an OpenCode that names its limit and ends with an error is at its limit, at once and later', async t => {
+  const w = await world(), id = await w.send(t, 'limiterror', QUESTION), run = runner(t, as(w, 'opencode'));
+  assert.equal(await run.exited, 1);
+  assert.match(run.out(), /The command met its usage limit\. The job is back in the queue/);
+  assert.match(run.out(), /Error: Free usage limit reached\. Connect a provider/);
+  assert.doesNotMatch(run.out(), /ended at once with an error/);
+  assert.equal((await w.job(id)).status, 'queued');
+  assert.equal(told(w, id), 1);
+  await w.cli('cancel', id);
+  const late = await w.send(t, 'limitlate', QUESTION), next = await w.send(t, 'answer', QUESTION), again = runner(t, as(w, 'opencode'));
+  assert.equal(await again.exited, 1);
+  assert.match(again.out(), /The command met its usage limit\. No job is taken until you start the runner again\./);
+  assert.match((await w.job(late)).report.summary, /met its usage limit after/);
+  assert.equal((await w.job(next)).status, 'queued');
+});
+
 test('an agent that quotes a limit message from its job while it works is not stopped', async t => {
   const w = await world(), brief = 'mode:quoting\nThe file says: Free usage limit reached. Connect a provider or switch models.';
   const mark = path.join(w.home, '.dalan-trial');
@@ -123,9 +139,9 @@ test('a trial shows the command of another agent, and starts none', async t => {
   fs.writeFileSync(path.join(tools, 'claude'), `#!/bin/sh\ntouch '${started}'\n`, { mode: 0o755 });
   const env = { PATH: `${tools}${path.delimiter}${w.env.PATH}` }, offer = /Claude Code is on this computer too\. If you are signed in to it.*your own plan.*\n  DALAN_HOME=.*worker run w1 -- claude -p/;
   t.after(() => fs.rmSync(mark, { force: true }));
-  for (const trial of [false, true]) {
+  for (const [mode, trial] of [['loglimit', false], ['loglimit', true], ['limiterror', true]]) {
     if (trial) fs.writeFileSync(mark, '');
-    const id = await w.send(t, 'loglimit', QUESTION), run = runner(t, as(w, 'opencode'), { env });
+    const id = await w.send(t, mode, QUESTION), run = runner(t, as(w, 'opencode'), { env });
     assert.equal(await run.exited, 1);
     assert.equal(offer.test(run.out()), trial, run.out());
     await w.cli('cancel', id);

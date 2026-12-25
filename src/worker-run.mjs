@@ -728,13 +728,15 @@ export async function runWorker(options, deps = {}) {
         if (why?.startsWith('over:')) { fate = { cancelled: why === 'over:cancelled' }; over(why.slice(5), !exited); return; }
         if (why === 'stopped') { await stopping(); return; }
         // Some agents end without an error when their allowance is used up. Their message is then all that they say.
-        const atLimit = why === 'limit' || !why && (log.limit && (exit.code !== 0 || !output) || !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only');
+        // Others end with an error, and the message is the last line that they say.
+        const named = !why && !exit.error && exit.code > 0 ? [errors, output].map(text => lastLine([text])).find(line => limitMessage(line) === 'only') : undefined;
+        const atLimit = why === 'limit' || Boolean(named) || !why && (log.limit && (exit.code !== 0 || !output) || !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only');
         if (why === 'time') cause = undone(`was stopped at the time limit of ${max}`, output, errors);
         else if ((exit?.error || exit?.code !== 0 || atLimit) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
-          const said = log.limit ? LIMIT_IN_LOG : !atLimit && wasKilled(exit) ? KILLED : lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
-          const what = atLimit && log.limit ? COMMAND_MET_LIMIT : atLimit ? COMMAND_AT_LIMIT : 'The command ended at once with an error';
+          const said = log.limit ? LIMIT_IN_LOG : !atLimit && wasKilled(exit) ? KILLED : named || lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
+          const what = atLimit && (log.limit || named) ? COMMAND_MET_LIMIT : atLimit ? COMMAND_AT_LIMIT : 'The command ended at once with an error';
           await tellSender(job, state);
           await handBack(job, `${what}.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
           // With --quiet none of the command's words are shown, and with --show-output they have been shown.
@@ -749,10 +751,10 @@ export async function runWorker(options, deps = {}) {
           return;
         }
         else if (atLimit) {
-          cause = undone(`${log.limit ? 'met its usage limit' : 'printed only a usage-limit message'} after ${span(elapsed)}`, output, errors);
+          cause = undone(`${log.limit || named ? 'met its usage limit' : 'printed only a usage-limit message'} after ${span(elapsed)}`, output, errors);
           // The next job would meet the same limit, whatever becomes of this one's report.
           halt = true;
-          report(`${log.limit ? COMMAND_MET_LIMIT : COMMAND_AT_LIMIT}. No job is taken until you start the runner again.`);
+          report(`${log.limit || named ? COMMAND_MET_LIMIT : COMMAND_AT_LIMIT}. No job is taken until you start the runner again.`);
           offerAnother();
         }
         else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
@@ -855,6 +857,11 @@ export async function runWorker(options, deps = {}) {
   };
 
   try {
+    // A fault with a folder of an earlier job must not keep the runner from its jobs.
+    const lookAt = async (record, fate) => {
+      try { await settle(record, fate); }
+      catch (error) { report(`Dalan could not look at ${record.folder}: ${firstLine(error.message)}. The folder stays.`); }
+    };
     // First what an earlier run left: its command is stopped before anything else happens.
     const left = state, waiting = unread().filter(({ record }) => record.folder !== left?.folder);
     if (left?.command) await stopped(left.command);
@@ -889,15 +896,14 @@ export async function runWorker(options, deps = {}) {
         // The answer to taking a job was lost. Asking again gives the same job, never a second one.
         try { granted.push(await answered('claim', left.claim)); } catch (error) { if (!error.refused) throw error; }
       }
-      await settle(left, { ...(sent || left.confirmed ? { have: left.sent, delivered: left.passing } : {}), cancelled, withheld: left.withheld });
+      await lookAt(left, { ...(sent || left.confirmed ? { have: left.sent, delivered: left.passing } : {}), cancelled, withheld: left.withheld });
       forget();
     }
     // Folders that an earlier run could not read for want of the protection: looked at once in each start.
-    // It can take minutes, so it is said first; a fault with one of them must not keep the runner from its jobs.
+    // It can take minutes, so it is said first.
     for (const { record, fate } of waiting) if (!stop.aborted) {
       say(`Looking at a folder that an earlier job left: ${record.folder}`);
-      try { await settle(record, fate); }
-      catch (error) { report(`Dalan could not look at ${record.folder}: ${String(error.message).split('\n')[0]}. The folder stays.`); }
+      await lookAt(record, fate);
     }
     say(`Waiting for jobs for "${name}". Ctrl-C stops it.`);
     if (toolsOff()) say(`Repository tools are off for "${name}": it can answer, but not change code. ${turnOn}`);
