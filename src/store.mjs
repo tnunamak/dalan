@@ -7328,8 +7328,11 @@ export class Store {
   // (within one discovery window) stands in for it, because any of its orders' claims continues the pass.
   w1PullHeads(worker,admit) {
     const heads=[], {m}=this.w1DiscoveryLimits();
+    // A worker without an order of its own has no head: most pages end here, without asking for the write lock.
+    const waiting=EXECUTIONS.filter(execution=>this.pullQueue.w1OrderHighWater(worker,execution)>0);
+    if(!waiting.length)return heads;
     this.takenBack(()=>{
-      for(const execution of EXECUTIONS) {
+      for(const execution of waiting) {
         const key=this.w1PullDomain(worker,execution), pointer=this.w1Pointer(key);
         const one=id=>{ const c=this.pullQueue.w1Order(id,worker); return c&&c.execution===execution?c:null; };
         const selectable=c=>this.pullQueue.w1OrderSelectable(c,worker,admit);
