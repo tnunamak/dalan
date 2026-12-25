@@ -32,7 +32,8 @@ test('a follow-up whose cancel answered "cancelled" is never handed to a worker'
   await sleep(900);
   const cancel = await b.ok(['cancel', 'req_s1_next']);
   console.log('# cancel reply ->', short(cancel));
-  await b.logged(/followup_(released|cancelled)/);
+  // A release that ignores the cancel says so in the log within a few seconds. One that is refused says nothing.
+  await b.logged(/followup_(released|cancelled)/, 8000).catch(() => {});
   console.log('# log ->', b.log.split('\n').filter(l => /followup/.test(l)).join(' | ').slice(0, 300));
   fs.rmSync(marker, { force: true });
   const read = await b.ok(['get', 'req_s1_next']);
