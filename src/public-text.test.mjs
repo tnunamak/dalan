@@ -23,7 +23,7 @@ test('a title that names a private place is replaced, any other is kept', () => 
 test('a send that may be published says at once that its title will not be', () => {
   const said = (title, publication) => publicTitleWarnings({ title, publication }, local).join();
   for (const publication of ['branch', 'draft']) {
-    assert.match(said(undefined, publication), /has no title.*Dalan patch.*new request ID/);
+    for (const none of [undefined, '  ', '\nAdd x']) assert.match(said(none, publication), /has no title.*Dalan patch.*new request ID/);
     assert.match(said('Tidy /home/x/notes', publication), /names a folder/);
     assert.doesNotMatch(said('Tidy /home/x/notes', publication), /home\/x/);
     assert.equal(said('Fix the login page', publication), '');

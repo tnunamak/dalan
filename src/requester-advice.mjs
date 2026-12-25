@@ -218,7 +218,7 @@ function statedMinutesAdvice(item,raw) {
   if(item.code!==STATED_MINUTES_TOO_LONG||!validStatedMinutes(limit)) return item;
   const checked=Array.isArray(raw.workers), others=otherWorkers({reasons:[raw]}), parts=`cut the job into parts of at most ${limit} minute${limit===1?'':'s'}`;
   return {...item,worker_limit_minutes:limit,
-    cause:`This worker takes jobs of at most ${limit} minute${limit===1?'':'s'}, and the stated time is longer.${checked&&!others.length?' No other worker here takes a job of that length.':''}`,
+    cause:`This worker takes jobs of at most ${limit} minute${limit===1?'':'s'}, and the stated time is longer.${checked&&!others.length?' No other worker that may take this job accepts that length.':''}`,
     fix:others.length?`Name another worker (${others.join(', ')}), or ${parts}.`:`${parts[0].toUpperCase()}${parts.slice(1)}.`};
 }
 function reasonsToAdvice(items,max) {

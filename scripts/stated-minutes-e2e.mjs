@@ -99,7 +99,7 @@ try {
   // A worker removed while the bridge is still running is not recommended by a stale roster.
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{brief:{connections:[{issuer,subject:'W1',client_id:'pull-test'}],repos:[]}}}),{mode:0o600});
   const afterRemoval=job({worker:'brief',minutes:12}),removedRefusal=await a.admin('POST','/submit',afterRemoval);
-  assert.match(removedRefusal.error,/Nothing was queued\. No other worker here takes a job of that length\. Cut the job/);
+  assert.match(removedRefusal.error,/Nothing was queued\. No other worker that may take this job accepts that length\. Cut the job/);
   assert.doesNotMatch(removedRefusal.error,/\(steady\)/);assert.equal(stored(afterRemoval.assignment.request_id),0);
 
   // Muse, and a job without a time: the reply says that a longer one belongs elsewhere, and names only who was here today and may take it.
@@ -118,7 +118,7 @@ try {
   await a.startServer();
   for(const more of [{},{after:{prior_id:long.assignment.request_id,prior_token:'a'.repeat(64)}}]) {
     const sent=job({minutes:12,...more}),answer=await a.admin('POST','/submit',sent);
-    assert.match(answer.error,/takes jobs of up to 5 minutes here, and this job is stated as 12 minutes\. Nothing was queued\. No other worker here takes a job of that length\. Cut the job/);assert.equal(stored(sent.assignment.request_id),0);
+    assert.match(answer.error,/takes jobs of up to 5 minutes here, and this job is stated as 12 minutes\. Nothing was queued\. No other worker that may take this job accepts that length\. Cut the job/);assert.equal(stored(sent.assignment.request_id),0);
   }
   console.log('PASS a job stated as longer than a worker is given never goes to that worker; everything else is as before');
 } finally {await a.close();}

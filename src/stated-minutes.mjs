@@ -14,7 +14,7 @@ export const tooLongFor = (longest, worker, minutes) =>
 export function statedMinutesRefusal(longest, worker, minutes, others) {
   const unit = n => `${n} minute${n === 1 ? '' : 's'}`;
   const message = `${worker} takes jobs of up to ${unit(longest[worker])} here, and this job is stated as ${unit(minutes)}. Nothing was queued.`;
-  const fix = `${others?.length ? `Name another worker (${others.join(', ')}), or cut` : others ? 'No other worker here takes a job of that length. Cut' : 'Cut'} the job into parts of up to ${unit(longest[worker])} and state the time of each part.`;
+  const fix = `${others?.length ? `Name another worker (${others.join(', ')}), or cut` : others ? 'No other worker that may take this job accepts that length. Cut' : 'Cut'} the job into parts of up to ${unit(longest[worker])} and state the time of each part.`;
   return Object.assign(new Error(`${message} ${fix}`), { code: STATED_MINUTES_TOO_LONG, verdict: 'reject',
     reasons: [{ code: STATED_MINUTES_TOO_LONG, field: 'minutes', message, fix, worker_limit_minutes: longest[worker], workers: others }] });
 }
