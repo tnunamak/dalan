@@ -496,6 +496,15 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     ({ context, selected } = await buildRepository(cwd, request.brief, named, options, allowedBuildRepo, refuseNamed));
   } else {
     context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
+    // Outside a repository, the one allowed repository the brief links is what a read works on. A link never replaces the
+    // current checkout: the brief may only refer to it. The requester is told instead (see `linkedOnly`).
+    const [linked, second] = textOnly || context.inputs.length || context.note ? [] : mentionedRepos(request.brief);
+    const repo = linked && !second && allowedName(allowedNamed, linked);
+    if (repo) try {
+      const sha = await resolveRepositoryPin(repo, undefined, {resolve: options?.resolveCommit, allowRepository: name => !!allowedName(allowedNamed, name)});
+      context = { inputs: [{ github_repo: repo, base_sha: sha, head_sha: sha }] };
+      selected = 'default branch';
+    } catch { /* The job goes out without a repository, as before, and the requester is told. */ }
   }
   if (!build && !cwd && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
   // A build patch applies to one published commit: no packed local diff, no text-only fallback and no read-only downgrade.
@@ -529,9 +538,11 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   const localChanges = reportLocalChanges ? await omittedLocalChanges(cwd, base, packedPaths) : '';
   // Say once that a read returns no patch, so a requester that wanted a change can resend it before the worker starts.
   const readOnly = build ? '' : ` Read-only: the worker answers in text and changes no files. For a patch, delegate with role implementation or put ${BUILD_MARKER} on the first line.`;
+  const linkedOnly = build ? [] : mentionedRepos(request.brief).filter(repo => !assignment.inputs.some(item => item.github_repo?.toLowerCase() === repo.toLowerCase()));
+  const notIncluded = linkedOnly.length ? ` Not included: ${linkedOnly.slice(0, 4).join(', ')}, which the brief only links. To have the worker read one, name it as owner/repo@FULL_SHA.` : '';
   if (!input) {
     const candidate = base ? ` The candidate pushed commit was ${base}.` : '';
-    return { assignment, repositoryContext: `No repository input was submitted.${candidate} The worker sees only the local material included in the brief.${readOnly}${localChanges}` };
+    return { assignment, repositoryContext: `No repository input was submitted.${candidate} The worker sees only the local material included in the brief.${notIncluded}${readOnly}${localChanges}` };
   }
   const revision = selected ?? (named?.inputs && !build ? 'pinned' : 'pushed');
   const visibility = context.packBase
@@ -541,7 +552,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   const elsewhere = build && selected && !matchesCheckout
     ? ` The current directory is not a checkout of ${input.github_repo}; apply the result with dalan apply <id> --dir <a checkout of ${input.github_repo}>.` : '';
   const resultLine = build ? ' Patch only; no branch or draft will be created.' : '';
-  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${readOnly}${elsewhere}${resultLine}${localChanges}` };
+  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${notIncluded}${readOnly}${elsewhere}${resultLine}${localChanges}` };
 }
 
 // The repository a build works in (v3, native-route build input). The brief names repositories with a full-SHA pin, a pull
