@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.124
+
+Important alerts are no longer crowded out by routine ones, and the status says why a backup is not verified.
+
+- **Important alerts reach you on the same day.** Dalan sends at most six alerts in 24 hours. Messages that asked nothing of you could use them all, so "a worker stopped asking for jobs" came late or never. Now a message whose arrival is unknown is only a line in the log and the status, and alerts that repeat by themselves can use at most three of the six. One new alert names a job that no worker can take because an earlier message never got an answer, and what to do.
+- **The status says why a backup is not verified,** and since when it waits. For a good backup it says when it was last checked. When a backup changed during its check, for example because another one was made, up to three more tries follow, the first after 15 minutes.
+- **`dalan service update` gives a slow computer more time.** A new version that needs up to about 90 seconds to answer is kept; one that stops or never answers still goes back by itself. The version that runs the update decides this, so it helps from the update after this one.
+- **Sending a job tells you more at once:** if nothing shows that the worker you named is taking jobs, and which other one has room; how long a job may be, when you state a longer time than that worker takes; and what the pull request will be called when the job has no title that can be shown.
+- **A waiting job that nobody picked up is reported on time,** also when every worker was busy before, and old entries no longer hide live ones in the status.
+- **When a job deletes or breaks the project's package list, the failed check names that as the cause.** A job that changed nothing no longer shows a "refused" check.
+- **A worker that takes a job again first reads why it was given back,** not an old note from the middle of the work.
+- **Package files of pnpm are read strictly.** A repository could name a package from outside in a spelling that Dalan did not see, and Dalan prepared it as if it were safe. Now every source is refused that is not a registry version, a package of the same repository or a pinned archive in it. Ordinary spellings that were refused before, such as comments after a setting, now work. Dalan uses the package `yaml` for this.
+- **Package copies that Dalan put aside leave the disk after one to two hours,** also on a quiet day.
+
 ## 0.9.123
 
 Dalan tells you when a worker stops asking for jobs, and a cancelled job reads as cancelled.

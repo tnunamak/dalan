@@ -178,7 +178,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
   const unresolved=new Set(['reserved','sending','uncertain']);
   // One effect: reserve (Store transaction) -> sending (durable, before the call) -> settle from the outcome.
   // Returns {ok,disposition}. Never sends twice for one key: any existing row other than a fresh reservation means no send here.
-  async function effect(eventId,body,route=attentionRoute(threadId),requestId='') {
+  async function effect(eventId,body,route=attentionRoute(threadId),requestId='',routine=false) {
     const eid=attentionEventId(eventId);
     const reservation=transact(()=>{
       // A definite non-send (rejected_before_accept) may be tried again as the next revision of the same occurrence; any other
@@ -197,7 +197,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
       const again=last&&(last.state==='rejected_before_accept'||(last.state==='suppressed'&&String(last.reason).startsWith('suppressed:attention_cap')));
       const revision=last?(again?last.revision+1:last.revision):0;
       return effects.reserve({owner,requestId,revision,eventId:eid,kind:'attention',
-        route,caller:'receiver',bodyDigest:digest(eid),cost:0});
+        route,caller:'receiver',bodyDigest:digest(eid),cost:0,routine});
     });
     if(reservation.replayed) return {ok:accepted.has(reservation.state),disposition:reservation.state};
     if(reservation.state===DELIVERY_PAUSED) return {ok:false,disposition:DELIVERY_PAUSED};
@@ -224,13 +224,14 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     return {ok:true,disposition:'host_accepted'};
   }
   // Same send as alert(), but reports the ledger's disposition so a caller can tell a definite non-send from an unconfirmed one.
-  /** `requestId` names the job an alert is about, so the Store's chain root applies and the per-chain cap (2) can bind. */
-  async function alertResult(title,text,idempotencyKey,{logged=false,requestId=''}={}) {
+  /** `requestId` names the job an alert is about, so the Store's chain root applies and the per-chain cap (2) can bind.
+   *  `routine` marks an alert that repeats by itself while the owner needs to do nothing new: it leaves places for real faults. */
+  async function alertResult(title,text,idempotencyKey,{requestId='',routine=false}={}) {
     const fields=sanitize(title,text);
-    if(!logged)log(localAlertEvent(text));
+    log(localAlertEvent(text));
     // No destination or no transport is a definite non-send: nothing is reserved, so nothing is counted.
     if(!threadId||!available()) return {ok:false,disposition:'no_channel'};
-    return effect(idempotencyKey,`${fields.title}\n${fields.message}`,attentionRoute(threadId),requestId);
+    return effect(idempotencyKey,`${fields.title}\n${fields.message}`,attentionRoute(threadId),requestId,routine);
   }
   async function alert(title,text,idempotencyKey,options) { return (await alertResult(title,text,idempotencyKey,options)).ok; }
   async function notify(worker,text,key) {

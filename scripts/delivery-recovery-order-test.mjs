@@ -99,31 +99,16 @@ try {
       store.db.prepare("UPDATE notifications SET state='uncertain',terminal_at=NULL,terminal_reason=NULL,attempt_started_at=? WHERE request_id=? AND kind='t3'").run(new Date(Date.now()-31*60000).toISOString(),f.id);
       store.db.prepare('DELETE FROM uncertain_delivery_alerts').run();
       assert.equal(store.releaseAgedUncertain().length,1);
-      await writeFile(config,'',{mode:0o600});
-      const logical=[];
-      await checkTestAlerts(store,event=>logical.push(event));await checkTestAlerts(store,event=>logical.push(event));
-      assert.equal(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at,null,'missing external publisher must not count as external acceptance');
-      assert.equal(logical.filter(event=>event.alert_class==='uncertain_delivery').length,1,'one local logical alert episode while publisher is absent');
+      const logical=[], lines=()=>logical.filter(event=>event.alert_class==='uncertain_delivery').length;
+      store.db.exec("CREATE TRIGGER fail_log_mark BEFORE UPDATE OF logged_at ON uncertain_delivery_alerts BEGIN SELECT RAISE(ABORT,'injected log record failure'); END");
+      await assert.rejects(checkTestAlerts(store,event=>logical.push(event)),/injected log record failure/);
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);store.db.exec('DROP TRIGGER fail_log_mark');
+      await Promise.all([checkTestAlerts(store,event=>logical.push(event)),checkTestAlerts(store,event=>logical.push(event))]);
+      assert.equal(lines(),2,'a line whose record was lost is written again');
       store.settlement.drain();store.db.close();store=new Store(h.dbPath);
-      await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
-      await assert.rejects(checkTestAlerts(store,()=>{}),/ntfy HTTP 503/,'the configured publisher never received this alert');
-      const pending=store.db.prepare('SELECT * FROM uncertain_delivery_alerts').get();
-      assert.equal(pending.published_at,null,'failed publisher was recorded as successful');
-      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
-      store.db.exec("CREATE TRIGGER fail_alert_mark BEFORE UPDATE OF published_at ON uncertain_delivery_alerts BEGIN SELECT RAISE(ABORT,'injected publication record failure'); END");
-      await assert.rejects(checkTestAlerts(store,()=>{}),/injected publication record failure/);
-      assert.equal(accepted.length,1,'publisher accepted before the local success-record failure');
-      store.settlement.drain();store.db.close();store=new Store(h.dbPath);store.db.exec('DROP TRIGGER fail_alert_mark');
-      await Promise.all([checkTestAlerts(store,()=>{}),checkTestAlerts(store,()=>{})]);
-      assert.equal(accepted.length,2,'at-least-once retry after lost local success record');
-      assert.equal(attempts.length,3,'one refused transport and two accepted attempts for one episode');
-      assert.match(accepted[0],new RegExp(f.id));
-      assert.ok(accepted.every(text=>text.includes(`notification ${pending.notification_id}`)),'every transport identifies the same notice');
-      assert.equal(store.db.prepare('SELECT count(*) n FROM uncertain_delivery_alerts').get().n,1,'physical retries remain one durable logical episode');
-      assert.ok(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at);
-      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
-      await checkTestAlerts(store,()=>{});
-      assert.equal(accepted.length,2,'retries stop after success is recorded, including restart');
+      await checkTestAlerts(store,event=>logical.push(event));
+      assert.equal(lines(),2,'a recorded line is written once, including after a restart');
+      assert.equal(attempts.length,0,'nothing is sent: the owner has nothing to do about it');
     } finally {
       store?.db.close();
       if(old===undefined)delete process.env.DOT_BRIDGE_ALERTS_FILE;else process.env.DOT_BRIDGE_ALERTS_FILE=old;
@@ -162,7 +147,7 @@ try {
     } finally { await h3.close(); }
   });
 
-  await check('accepted webhook with failed sidecar proof stays uncertain, never retries, then releases and alerts once',async()=>{
+  await check('accepted webhook with failed sidecar proof stays uncertain, never retries, then releases with one line in the log and no alert',async()=>{
     const h2=await harness('ack-write'),accepted=[];
     const receiver=http.createServer(async(req,res)=>{let body='';for await(const part of req)body+=part;const parsed=JSON.parse(body);if(parsed.type==='verification'){res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({challenge:parsed.challenge}));return;}accepted.push(parsed.eventId);res.writeHead(204).end();});
     h2.sockets.add(receiver);
@@ -198,14 +183,15 @@ try {
       const terminal=store.db.prepare('SELECT state,attempt_id,attempt_started_at,terminal_reason FROM notifications WHERE id=?').get(event.id);
       assert.equal(terminal.state,'uncertain_terminal');assert.equal(terminal.attempt_id,event.attempt_id);assert.equal(terminal.attempt_started_at,eventAge);
       assert.match(terminal.terminal_reason,/delivery unknown, not proven undelivered/);
-      assert.deepEqual(store.pendingDeliveryAlerts().map(a=>[a.request_id,a.notification_id]),[[f.id,event.id]],'alert durably links request and notice IDs');
-      const alerts=[],publisher=http.createServer(async(req,res)=>{let body='';for await(const part of req)body+=part;if(body.startsWith('uncertain_delivery:'))alerts.push(body);res.writeHead(200).end();});
+      assert.deepEqual(store.db.prepare('SELECT request_id,notification_id FROM uncertain_delivery_alerts WHERE logged_at IS NULL').all().map(a=>[a.request_id,a.notification_id]),[[f.id,event.id]],'alert durably links request and notice IDs');
+      const alerts=[],logged=[],publisher=http.createServer(async(req,res)=>{let body='';for await(const part of req)body+=part;if(body.startsWith('uncertain_delivery:'))alerts.push(body);res.writeHead(200).end();});
       h2.sockets.add(publisher);await new Promise(resolve=>publisher.listen(0,'127.0.0.1',resolve));
       const config=join(h2.home,'event-alerts.env');await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
       const old=process.env.DOT_BRIDGE_ALERTS_FILE;process.env.DOT_BRIDGE_ALERTS_FILE=config;
-      try { await checkTestAlerts(store,()=>{});await checkTestAlerts(store,()=>{}); }
+      try { await checkTestAlerts(store,event=>logged.push(event));await checkTestAlerts(store,event=>logged.push(event)); }
       finally { if(old===undefined)delete process.env.DOT_BRIDGE_ALERTS_FILE;else process.env.DOT_BRIDGE_ALERTS_FILE=old; }
-      assert.equal(alerts.length,1,'one informational publisher alert requires no operator action');assert.match(alerts[0],/delivery unknown, not proven undelivered/);assert.match(alerts[0],/No action is required/);
+      assert.deepEqual(alerts,[],'a message whose arrival is unknown asks nothing of the owner');
+      assert.equal(logged.filter(event=>event.alert_class==='uncertain_delivery').length,1,'it is one line in the log');
       assert.equal(store.get(f.id).status,'queued','terminal notice does not change request or owner capability state');
       assert.deepEqual(accepted.filter(id=>id===event.id),[event.id],'terminal callback never retries');
       assert.deepEqual(await h2.sends(),[],'quiet webhook recovery must not send a T3 message');
