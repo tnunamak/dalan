@@ -272,17 +272,22 @@ const liveState = dbFile => { try { return historyState(dbFile); } catch { retur
 // file bytes and times, so reading the live file through SQLite (which may create -wal and -shm files beside it) would make them fail
 // the very next comparison. Only version 4 is bound by the token store's own mark and is read through a snapshot.
 function checkStagedConfig(stage, dbFile, configRoot, timeout, { rawTokenStore = false } = {}) {
+  let storageKeyFd;
   try {
     const keyFile = `${path.join(fs.realpathSync(path.dirname(dbFile)),path.basename(dbFile))}.secrets/storage.key`;
-    if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
-    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', ...(rawTokenStore?['--raw-token-store']:[]), stage.stageDir, configRoot], {
-      encoding: 'utf8', timeout, env: { ...process.env, TMPDIR: stage.stageDir },
+    try { storageKeyFd = fs.openSync(keyFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    // The check reads the key through descriptor 3, so no copy of it reaches the disk. Descriptor 4 is a pipe that lives as long as this
+    // process: when it closes, the check ends itself (restore-check-watch.mjs). Nothing else could end it, because spawnSync blocks here.
+    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', ...(rawTokenStore?['--raw-token-store']:[]),
+      '--owned-watchdog', ...(storageKeyFd===undefined?[]:['--storage-key-fd']), stage.stageDir, configRoot], {
+      encoding: 'utf8', timeout, env: { ...process.env, TMPDIR: stage.stageDir }, stdio: ['ignore', 'pipe', 'pipe', storageKeyFd ?? 'ignore', 'pipe'],
     });
     if(check.error?.code==='ETIMEDOUT')throw fail('restore_check_timeout','The staged configuration check reached its time limit. Nothing was changed.');
     const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout)?.trim() ?? '';
     if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
     return output;
-  } finally { fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true }); }
+  } finally { if (storageKeyFd !== undefined) fs.closeSync(storageKeyFd); }
 }
 
 // `dalan restore FILE`: check it and describe the plan; with `apply`, put it in place and keep the database it replaces.

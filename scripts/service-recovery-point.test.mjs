@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {spawnSync} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+import {createServer} from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -687,6 +689,52 @@ test('publishing content identical to an existing copy reuses it instead of addi
   });
   assert.equal(proof.file,first.file);
   assert.equal(listCopies(h.dbFile,supported).length,1,'identical content must not accumulate a second copy');
+});
+
+for(const mode of ['SIGTERM','SIGINT','normal','direct-kill']) test('shutdown stops a nested synchronous restore check: '+mode,{skip:process.platform==='win32'},async t=>{
+  const h=setup(t),socketPath=path.join(h.home,'nested.sock');
+  let peer,supervisor;
+  const server=createServer();
+  t.after(()=>{peer?.destroy();if(supervisor?.exitCode===null&&supervisor.signalCode===null)supervisor.kill();server.close();});
+  server.listen(socketPath);
+  await once(server,'listening');
+  const joined=once(server,'connection',{signal:AbortSignal.timeout(5000)});
+  const verify=new URL('../src/service-recovery-point.mjs',import.meta.url).href;
+  const signals=new URL('../src/shutdown-signal.mjs',import.meta.url).href;
+  const watcher=new URL('../src/restore-check-watch.mjs',import.meta.url).href;
+  const nested=`
+    import {existsSync} from 'node:fs';
+    import {connect} from 'node:net';
+    if(existsSync(new URL(${JSON.stringify(watcher)}))) (await import(${JSON.stringify(watcher)})).watchRestoreParent(4);
+    const socket=connect(process.argv[1],()=>socket.write('ready',()=>{
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,4000);
+      socket.end();
+    }));`;
+  const direct=`
+    import {spawnSync} from 'node:child_process';
+    spawnSync(process.execPath,['--input-type=module','-e',${JSON.stringify(nested)},process.argv[1]],
+      {stdio:['ignore','pipe','pipe','ignore','pipe'],timeout:5000});`;
+  const supervisorSource=`
+    import {execFile} from 'node:child_process';
+    import {runIsolatedRecoveryCheck,stopRecoveryChecks} from ${JSON.stringify(verify)};
+    import {logShutdownSignals} from ${JSON.stringify(signals)};
+    logShutdownSignals(()=>{},{beforeExit:stopRecoveryChecks});
+    let child;
+    runIsolatedRecoveryCheck({},(_file,_args,options,done)=>
+      child=execFile(process.execPath,['--input-type=module','-e',${JSON.stringify(direct)},process.argv[1]],options,done)).catch(()=>{});
+    process.on('message',mode=>{
+      if(mode==='direct-kill'){ child.once('exit',()=>process.exit(0));child.kill('SIGKILL'); }
+      else process.exit(0);
+    });`;
+  supervisor=spawn(process.execPath,['--input-type=module','-e',supervisorSource,socketPath],{stdio:['ignore','ignore','ignore','ipc']});
+  const exited=once(supervisor,'exit',{signal:AbortSignal.timeout(5000)});
+  void exited.catch(()=>{});
+  [peer]=await joined;
+  const [chunk]=await once(peer,'data',{signal:AbortSignal.timeout(5000)});
+  assert.equal(chunk.toString(),'ready');
+  const closed=once(peer,'close',{signal:AbortSignal.timeout(1500)});
+  if(mode==='normal'||mode==='direct-kill')supervisor.send(mode);else supervisor.kill(mode);
+  await Promise.all([exited,closed]);
 });
 
 test('a running backup check child is killed when the service stops', async ()=>{
