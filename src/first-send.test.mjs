@@ -42,6 +42,22 @@ test('a first job is accepted, says how its result comes back, and is not sent t
   assert.equal(JSON.parse(await w.cli('jobs', '--json', '--status', 'queued')).jobs.length, 1);
 });
 
+test('a forecast gives the answer that the send gets, and stores nothing', async t => {
+  const w = await world(), job = { brief: 'mode:answer', worker: 'w1', execution: 'none' };
+  const jobs = async () => JSON.parse(await w.cli('jobs', '--json')).jobs.length;
+  const before = await jobs();
+  const forecast = await call(t, w, 'dalan_forecast', job);
+  assert.equal(forecast.refused, false, JSON.stringify(forecast.value));
+  assert.notEqual(forecast.value.verdict, 'reject', JSON.stringify(forecast.value));
+  assert.doesNotMatch(JSON.stringify(forecast.value), /consumer_unreachable|Nobody is woken/);
+  assert.equal(await jobs(), before);
+  const sent = await call(t, w, 'dalan_submit', job);
+  t.after(() => w.cli('cancel', sent.value.request_id).catch(() => {}));
+  assert.equal(sent.refused, false, JSON.stringify(sent.value));
+  const named = await call(t, w, 'dalan_forecast', { ...job, consumer: `session:claude:${SESSION}` });
+  assert.match(JSON.stringify(named.value), /consumer_unreachable/, 'a wish of its own is refused in the forecast too');
+});
+
 test('a send that itself names the session or how the result returns is still refused when that cannot be done', async t => {
   const w = await world();
   for (const wish of [{ consumer: `session:claude:${SESSION}` }, { return_to: 'none' }, { return_to: `resume:claude:${SESSION}` }]) {
