@@ -1590,7 +1590,7 @@ const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 // A finished job or a worker's question reaches the T3 thread that sent the job (src/thread-messages.mjs). A test may shorten the times.
 const threadMessages=createThreadMessages({store,log,stopping:()=>sealing()||t3DeliveryDryRun(),
   rules:{...THREAD_MESSAGE_RULES,...JSON.parse(readFixtureEnv('DALAN_TEST_THREAD_MESSAGE_RULES')||'{}')}});
-const w2Wake=createW2Wake({store,threadTold:threadMessages.owns,
+const w2Wake=createW2Wake({store,threadRoute:threadMessages.responsible,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   checkHarnessAccount:args=>guardStockHarnessLaunch({dataDir,...args}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
@@ -1604,7 +1604,7 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
   // A T3 result or question starts a turn in the requester's thread, so it takes the same W2 gate (v3:61, 64).
   w2Wake,
   inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
-  wakeGate:createWakeGate({wakeOn:w2Wake.isOn,parts:w2Wake.parts})});
+  threadRoute:threadMessages.responsible,wakeGate:createWakeGate({wakeOn:w2Wake.isOn,parts:w2Wake.parts})});
 w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
   error=>log({kind:'w2_wake_reconcile_failed',reason:error.message}));
 // A woken turn that never reads its result: the effect records resume_no_fetch and wakes stop until `dalan wake on`.
@@ -4944,8 +4944,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const rule=body.rule??{...body.never,list:'never'}, kept=threadMessages.setRule(rule);
         return json(res,200,kept.ok&&rule.add!==false?{...kept,in_t3:await threadMessages.inT3(rule)}:kept);
       }
+      if(action==='threads'&&body.limit) return json(res,200,threadMessages.setLimit(body.limit));
       if(action==='threads'&&typeof body.on!=='boolean') return json(res,400,{error:'on must be true or false'}); // never read an unknown request as "off"
-      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
+      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true,helpers:body.helpers===true}):threadMessages.off());
       return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }

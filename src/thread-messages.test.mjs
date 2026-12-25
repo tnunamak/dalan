@@ -10,6 +10,7 @@ import {threadView,turnOf} from './t3-thread-messages.mjs';
 import {returnThread} from './requester-thread.mjs';
 import {sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {W2_OWNER} from './w2-effects.mjs';
+import {recentSessionNoticeIds} from './w2-owner-inbox.mjs';
 
 const MIN=60_000, HOUR=60*MIN, subject='local-principal', A='thread-aaaaaaaa', B='thread-bbbbbbbb';
 
@@ -31,7 +32,7 @@ function world(t,{quiet=[]}={}) {
   const visit=async(id,work)=>{
     if(t3.down) throw new Error('down');
     const row=threads.get(id), seen=(row?.messages??[]).filter(x=>!x.hidden), turn=(list,m)=>{ const x=list.find(y=>y.messageId===m); return t3.shows&&x?x.started?'started':'joined':null; };
-    return work({view:row?{state:['held','gone'].includes(row.state)?row.state:'open',reason:null,account:row.account,model:row.model??null}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
+    return work({view:row?{state:['held','gone'].includes(row.state)?row.state:'open',reason:null,account:row.account,model:row.model??null,parent:row.parent??null}:{state:'gone',account:null},has:m=>seen.some(x=>x.messageId===m),
       turn:m=>turn(seen,m),
       send:async({allowed,...message})=>{
         await t3.beforeSend?.(message); if(!allowed()) throw Object.assign(new Error('closed'),{notSent:true});
@@ -377,9 +378,10 @@ test('the message text: new, not history, no worker words, a fixed set of outcom
 });
 
 test('which thread waits for a job',()=>{
-  const env={T3CODE_THREAD_ID:A}, consumer='session:claude:x';
+  const env={T3CODE_THREAD_ID:A}, consumer='session:claude:x', own={...env,CLAUDE_CODE_SESSION_ID:'x'};
+  assert.equal(returnThread({consumer,env:own,delivery:'resume:claude:x'}),A,'the route to its own session');
   assert.equal(returnThread({consumer,env}),A); assert.equal(returnThread({consumer:'subagent:sg_x',env}),A); assert.equal(returnThread({consumer:`t3:${B}`,env}),B); assert.equal(returnThread({consumer,delivery:`t3:${B}`,env}),B);
-  for(const none of [{consumer,env:{}},{consumer:'owner-digest',env},{consumer:'steward',env},{consumer:null,env},{consumer,env,optedOut:true},{consumer,env,delivery:'resume:claude:x'},{consumer,env:{T3CODE_THREAD_ID:'a b'}}]) assert.equal(returnThread(none),null);
+  for(const none of [{consumer,env:{}},{consumer:'owner-digest',env},{consumer:'steward',env},{consumer:null,env},{consumer,env,optedOut:true},{consumer,env,delivery:'resume:claude:x'},{consumer:'session:claude:y',env:own,delivery:'resume:claude:x'},{consumer,env:own,delivery:'resume:claude:y'},{consumer,env:own,delivery:'resume:claude:x',optedOut:true},{consumer,env:{T3CODE_THREAD_ID:'a b'}}]) assert.equal(returnThread(none),null);
 });
 
 test('what a message would do in a thread now',()=>{
@@ -404,4 +406,129 @@ test('a result that ended without a change is told once: its reader is recorded,
     assert.equal(receipt[0].result_digest,w.store.resultDigest(id),'the status compares the two');
   }
   await w.look(HOUR); assert.equal(w.texts(A).length,0,'it was read, so nothing is told');
+});
+
+/** A helper thread C that A started, with helpers on. */
+const C='thread-cccccccc';
+const family=t=>{ const w=world(t); const child=w.thread(C); child.parent=A; w.part.on({questions:true,helpers:true}); w.at(1); return Object.assign(w,{child}); };
+
+test('helpers are off by default: a helper is not covered by the thread that started it, and nobody is told in its place',async t=>{
+  const w=family(t); w.part.on({questions:true}); assert.equal(w.part.status().helpers,false); w.part.setRule({list:'only',kind:'thread',id:A});
+  done(w,C); await w.look(HOUR); w.child.state='gone'; await w.look(2*HOUR); assert.equal(w.t3.sends,0);
+});
+
+test('a helper that still exists is told itself, also when only the thread that started it is allowed',async t=>{
+  const w=family(t); w.part.setRule({list:'only',kind:'thread',id:A}); const id=done(w,C), other=done(w,B); await w.look(RULES.graceMs);
+  assert.equal(w.texts(C).length,1); assert.ok(w.texts(C)[0].includes(id)); assert.match(w.texts(C)[0],/This thread sent these jobs/);
+  assert.equal(w.texts(A).length,0); assert.equal(w.texts(B).length,0,other); await w.look(5*HOUR); assert.equal(w.t3.sends,1);
+});
+
+test('a helper that is gone: the nearest thread above it is told once, also when the helper comes back, and its read counts',async t=>{
+  const w=family(t), D='thread-dddddddd'; w.thread(D).parent=C; w.child.state='gone'; w.threads.get(D).state='gone';
+  const id=done(w,D); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1); assert.match(w.texts(A)[0],/A helper that this thread started sent these jobs/); assert.ok(w.texts(A)[0].includes(id));
+  w.child.state='idle'; w.threads.get(D).state='idle'; w.restart(); await w.look(5*HOUR); assert.equal(w.t3.sends,1);
+  w.store.db.prepare("UPDATE assignments SET consumer='session:claude:helper' WHERE request_id=?").run(id);
+  const read=names=>w.store.inTransaction(()=>w.store.receiveInTransaction(id,names,'get'));
+  assert.equal(read([`t3:${B}`]),null); assert.equal(read([`t3:${C}`]),null,'it was not told'); assert.equal(read([`t3:${A}`]).consumer,'session:claude:helper');
+});
+
+test('a question of a job that a gone helper sent reaches the thread above it',async t=>{
+  const w=family(t); w.child.state='gone'; const id=w.submit(C),claim=w.claim(id); w.store.askQuestion(id,claim,'q1','Which?',subject); await w.look(RULES.graceMs);
+  assert.equal(w.texts(A).length,1); assert.ok(w.texts(A)[0].includes(`Request ${id}: the worker has a question`));
+});
+
+test('a helper that was stopped, or whose account is excluded, gets nothing, and nobody is told in its place',async t=>{
+  for(const close of [w=>{ w.child.state='held'; },w=>{ w.child.account='reserved'; w.part.setRule({kind:'account',id:'reserved'}); }]) {
+    const w=family(t); close(w); done(w,C); await w.look(RULES.graceMs); await w.look(5*HOUR); assert.equal(w.t3.sends,0);
+  }
+});
+
+test('the thread above a helper is excluded or stopped: the helper gets nothing, because T3 starts that thread when the helper ends',async t=>{
+  for(const [close,reason] of [[w=>w.part.setRule({kind:'thread',id:A}),'never_thread'],[w=>{ w.threads.get(A).account='reserved'; w.part.setRule({kind:'account',id:'reserved'}); },'never_account'],
+    [w=>{ w.threads.get(A).account=null; },'account_unknown'],[w=>{ w.threads.get(A).state='held'; },'held']]) for(const state of ['idle','gone']) {
+    const w=family(t); w.child.state=state; close(w); done(w,C); await w.look(RULES.graceMs); await w.look(5*HOUR); assert.equal(w.t3.sends,0,`${reason} ${state}`);
+  }
+});
+
+test('T3 does not say who started a thread, or the line is too long or a circle: nothing is sent',async t=>{
+  const w=family(t); w.child.parent='thread-not-in-t3'; done(w,C); await w.look(RULES.graceMs); assert.equal(w.t3.sends,0);
+  const v=family(t); let last=A; for(let i=0;i<=RULES.helperDepth;i++) { const id=`thread-deep-${i}`; v.thread(id).parent=last; last=id; } done(v,last); await v.look(RULES.graceMs); assert.equal(v.t3.sends,0);
+  const c=family(t); c.threads.get(A).parent=C; done(c,C); await c.look(RULES.graceMs); assert.equal(c.t3.sends,0);
+});
+
+test('a message in the place of a gone helper is not sent again after the owner excluded the helper or turned helpers off',async t=>{
+  for(const close of [w=>w.part.setRule({kind:'thread',id:C}),w=>w.part.on({questions:true})]) {
+    const w=family(t); w.child.state='gone'; done(w,C);
+    w.t3.beforeSend=()=>{ throw new Error('lost before T3 took it'); }; await w.look(RULES.graceMs); w.t3.beforeSend=null; close(w); w.restart();
+    await w.look(HOUR); assert.equal(w.t3.sends,0);
+  }
+  const w=family(t); w.child.state='gone'; done(w,C); w.t3.beforeSend=()=>{ w.part.setRule({kind:'thread',id:C}); }; await w.look(RULES.graceMs); assert.equal(w.t3.sends,0,'while T3 answered');
+});
+
+test('messages in the place of a helper count for the thread that gets them: its ten minutes and its limit',async t=>{
+  const w=family(t); w.child.state='gone'; done(w,A); done(w,C); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1); await w.look(RULES.spacingMs); assert.equal(w.texts(A).length,2);
+  w.part.setLimit({per_thread:4}); done(w,C); await w.look(RULES.spacingMs); assert.equal(w.texts(A).length,3); done(w,C); await w.look(HOUR); assert.equal(w.texts(A).length,3,'the last one is for questions');
+});
+
+test("the owner's own limits: kept by a restart, used at once, and a wrong number changes nothing",async t=>{
+  const w=world(t); w.part.on({questions:true}); w.at(1); assert.deepEqual(w.part.status().limits,{per_thread_24h:20,total_24h:100});
+  for(const wrong of [{},{per_thread:0},{total:1001},{per_thread:1.5},{per_thread:null},{per_thread:5,total:'9'}]) assert.equal(w.part.setLimit(wrong).ok,false);
+  assert.equal(w.part.setLimit({per_thread:3,total:4}).ok,true); w.restart(); assert.deepEqual(w.part.status().limits,{per_thread_24h:3,total_24h:4});
+  for(let i=0;i<5;i++) { done(w); await w.look(RULES.spacingMs); } assert.equal(w.texts(A).length,3); done(w,B); await w.look(RULES.spacingMs); assert.equal(w.texts(B).length,0,'one of four is kept for questions');
+  w.part.setLimit({per_thread:40,total:150}); await w.look(); assert.deepEqual([w.texts(A).length,w.texts(B).length],[4,1]);
+});
+
+test('the threads above a helper, as T3 names them',()=>{
+  const of=lineage=>threadView({thread:{id:C,providerInstanceId:'one',lineage}}).parent;
+  assert.equal(of({parentThreadId:A,relationshipToParent:'subagent'}),A); assert.equal(of({parentThreadId:A,relationshipToParent:'fork'}),null);
+  assert.equal(of({parentThreadId:null,relationshipToParent:null}),null); assert.equal(of(undefined),undefined); assert.equal(of({parentThreadId:null,relationshipToParent:'subagent'}),undefined);
+});
+
+/** The other route has taken this result, as its own ledger records it (w2_effects). */
+const takes=(w,id,state='reserved',kind='wait')=>{ const at=w.store.nowMs(), note=`note-${id}`;
+  w.store.w2Effects.bind({owner:W2_OWNER,kind:'continue',route:'resume:claude:x',enabled:true,maxUnitCost:1});
+  w.store.db.prepare("INSERT INTO notifications(id,kind,request_id,state,created_at) VALUES(?,?,?,'pending',?)").run(note,kind,id,new Date(at).toISOString());
+  const binding=w.store.db.prepare("SELECT binding_id FROM w2_bindings WHERE route='resume:claude:x'").get().binding_id;
+  w.store.db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,cost,state,ready_ms,expires_ms,reserved_ms,updated_ms)
+    VALUES(?,?,?,0,?,'continue',?,1,'d',?,'receiver',1,?,?,?,?,?)`).run(`effect-${id}`,W2_OWNER,id,note,binding,id,state,at,at+DAY_MS,at,at); };
+const DAY_MS=24*HOUR;
+
+test('one route tells the agent: the other one waits, stands back when the thread was told, and goes when the thread is gone',async t=>{
+  const w=world(t), who=id=>w.part.responsible(id); let id=done(w); assert.equal(who(id),null,'off'); w.at(1); w.part.on(); assert.equal(who(id),null,'from before it was turned on');
+  w.at(1); id=done(w); assert.equal(who(id),'waits'); await w.look(RULES.graceMs); assert.equal(who(id),'told'); w.restart(); w.part.off(); assert.equal(who(id),'told','also after off'); w.part.on(); w.at(1);
+  const row=w.threads.get(A); row.state='held'; id=done(w); await w.look(HOUR); assert.equal(who(id),'waits','a stop is not a reason to start it another way');
+  row.state='gone'; await w.look(HOUR); assert.equal(who(id),null); w.restart(); assert.equal(who(id),'waits','until the next look'); await w.look(); assert.equal(who(id),null);
+  w.t3.down=true; const other=done(w,B); await w.look(HOUR); assert.equal(who(other),'waits'); assert.equal(w.part.responsible('fixture_job_9999'),null);
+});
+
+test('a result that the other route took is never told as well, also when the thread comes back; one that it could not start is',async t=>{
+  const w=world(t); w.part.on(); w.at(1); const row=w.threads.get(A); row.state='gone'; const id=done(w); await w.look(HOUR); assert.equal(w.part.responsible(id),null);
+  takes(w,id); row.state='idle'; await w.look(2*HOUR); assert.equal(w.t3.sends,0); assert.equal(w.part.responsible(id),null,'and the route that has it goes on');
+  w.store.db.prepare("UPDATE w2_effects SET state='uncertain'").run(); await w.look(HOUR); assert.equal(w.t3.sends,0,'it may have started');
+  w.store.db.prepare("UPDATE w2_effects SET state='suppressed'").run(); await w.look(HOUR); assert.equal(w.texts(A).length,1); assert.equal(w.part.responsible(id),'told');
+});
+
+test('an agent that the owner excluded is not started by the other route either, and an old result starts nobody',async t=>{
+  for(const close of [w=>w.part.setRule({kind:'thread',id:A}),w=>w.part.setRule({list:'only',kind:'thread',id:B}),w=>w.part.setRule({kind:'account',id:'account-one'})]) {
+    const w=world(t); w.part.on(); w.at(1); close(w); const id=done(w); await w.look(RULES.graceMs); assert.equal(w.t3.sends,0); assert.equal(w.part.responsible(id),'told');
+  }
+  const w=world(t); w.part.on(); w.at(1); w.threads.get(A).state='held'; const id=done(w); await w.look(RULES.maxAgeMs+HOUR); assert.equal(w.part.responsible(id),'told');
+});
+
+test('the other route and a question: the result and the question of one job are apart',async t=>{
+  const w=world(t); w.part.on({questions:true}); w.at(1); const id=w.submit(), claim=w.claim(id); w.store.askQuestion(id,claim,'q1','Which?',subject);
+  assert.equal(w.part.responsible(id,'blocker'),'waits'); takes(w,id,'reserved','blocker'); await w.look(RULES.graceMs); assert.equal(w.t3.sends,0); assert.equal(w.part.responsible(id,'blocker'),null);
+  w.store.releaseWorkerClaim(id,claim,1,'',{subject}); w.store.answerQuestion(id,'q1','This'); const again=w.store.claim(id,'fixture-run',subject,40,null,'dot','acq-second',60000).claim_id; w.store.consumeAnswer(id,again,'q1',subject); w.finish(id,again); assert.equal(w.part.responsible(id),'waits'); await w.look(RULES.graceMs); assert.equal(w.texts(A).length,1);
+});
+
+test('a job that a helper outside T3 sent: its own read counts, nobody else\'s does, and until then a resumed session hears of it',t=>{
+  const session='session:claude:cde64b12-4828-4ac5-8b25-3464a8f9ae50', w=world(t), id=done(w,null);
+  w.store.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(session,id);
+  w.store.db.prepare('INSERT INTO continuing_subagents VALUES(?,?,?,?)').run('sg_helper-one','fixture-hash','dot',null);
+  w.store.db.prepare('INSERT INTO continuing_subagent_jobs(subagent_id,request_id) VALUES(?,?)').run('sg_helper-one',id);
+  const read=names=>w.store.recordConsumed(id,'get',names)&&w.store.consumptionFor(id).length, notice=()=>recentSessionNoticeIds(w.store.db,{sinceMs:0,consumer:session}).ids;
+  assert.deepEqual(notice(),[id]);
+  const receive=names=>w.store.receiveResult(id,names,'get');
+  for(const names of [['subagent:sg_helper-two'],['owner-digest'],['session:claude:other'],[`t3:${A}`],[]]) assert.equal(receive(names),null,names.join());
+  assert.equal(read(['subagent:sg_helper-one']),1); assert.equal(w.store.consumptionFor(id)[0].consumer,session); assert.deepEqual(notice(),[]);
 });

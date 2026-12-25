@@ -25,8 +25,14 @@ export function migrateConsumption(db) {
 
 export const consumptionOf = (db, id) => db.prepare('SELECT consumer,at,result_digest,path FROM consumption_receipts WHERE request_id=? ORDER BY at').all(id);
 
-const sentFrom = (db, id, thread) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_returns'").get() &&
-  !!db.prepare('SELECT 1 FROM thread_returns WHERE request_id=? AND thread_id=?').get(id, thread);
+const hasTable = (db, name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+// The thread that sent the job, or the one that Dalan told about it because the helper thread that sent it is gone.
+const awaitedIn = (db, id, thread) => hasTable(db, 'thread_returns') && !!db.prepare(`SELECT 1 FROM thread_returns WHERE request_id=?1 AND thread_id=?2
+  UNION ALL SELECT 1 FROM thread_message_items i JOIN thread_messages m USING(message_id) WHERE i.request_id=?1 AND i.question_id='' AND m.thread_id=?2`).get(id, thread);
+const sentByHelper = (db, id, handle) => hasTable(db, 'continuing_subagent_jobs') &&
+  !!db.prepare('SELECT 1 FROM continuing_subagent_jobs WHERE request_id=? AND subagent_id=?').get(id, handle);
+/** Whether a reader counts for this job although the job names another consumer. */
+const readsFor = (db, id, name) => name.startsWith('t3:') ? awaitedIn(db, id, name.slice(3)) : name.startsWith('subagent:') && sentByHelper(db, id, name.slice(9));
 
 // Records the receipt when `readers` (the names the caller speaks as) include the job's stored consumer and the job has a
 // result. Returns the receipt row that was newly recorded, or null.
@@ -34,9 +40,10 @@ export function recordReceipt(db, { id, readers, path, at, digest }) {
   if (!RECEIPT_PATHS.includes(path)) throw new Error(`unknown consumption path ${path}`);
   const row = db.prepare('SELECT consumer,status FROM assignments WHERE request_id=?').get(id);
   if (!row || row.status !== 'finished' || !isConsumerName(row.consumer)) return null;
-  // The T3 thread that sent the job reads for it too: after a change of account the same thread is another agent session. The caller
-  // has already proved the job's owner key, so this widens who counts as the reader, never who may read.
-  if (!readers.includes(row.consumer) && !readers.some(name => name.startsWith('t3:') && sentFrom(db, id, name.slice(3)))) return null;
+  // The T3 thread that waits for the job reads for it too: after a change of account the same thread is another agent session. So does
+  // the helper that sent it, under the job's own handle. The caller has already proved the job's owner key, so this widens who counts
+  // as the reader, never who may read.
+  if (!readers.includes(row.consumer) && !readers.some(name => readsFor(db, id, name))) return null;
   const result_digest = digest();
   if (!result_digest) return null;
   const done = db.prepare('INSERT OR IGNORE INTO consumption_receipts(request_id,consumer,at,result_digest,path) VALUES(?,?,?,?,?)').run(id, row.consumer, at, result_digest, path);

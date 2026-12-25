@@ -3224,7 +3224,7 @@ export class Store {
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), status=this.requesterResultStatus(request_id,item.status);
       const report=status==='finished'?item.report:null, verified=report?.delegated_result?.verification;
-      return {request_id,selected_worker:item.target_worker,status,...this.ownerQuestionFields(request_id),created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
+      return {request_id,selected_worker:item.target_worker,status,...this.ownerQuestionFields(request_id),created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,consumer:this.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(request_id).consumer,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
           summary:report.summary,result:report.result,created_at:report.created_at,
           ...(verified?{delegated_result:{verification:{state:verified.state,evidence:verified.evidence,reason:verified.reason}}}:{})}:null};

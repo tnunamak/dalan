@@ -25,7 +25,7 @@ function effectLedger(gates={check:()=>null},clock=()=>offeredAt) {
   const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
   return {db,w2Effects,transaction};
 }
-function fixture({config={fixture:command},result={state:'delivered'},target,question,runnerOverride,runnerClaims=false,ledger=true,loseAck=false,effects=effectLedger()}={}) {
+function fixture({config={fixture:command},result={state:'delivered'},target,question,runnerOverride,runnerClaims=false,ledger=true,loseAck=false,threadRoute,effects=effectLedger()}={}) {
   const calls=[], held=new Map(), quieted=[], retired=[], released=[], entries=new Set();
   const row={request_id:terminal.request_id,status:'finished',delivery_mode:'resume:fixture:session-100',thread_id:null,
     created_at:new Date(offeredAt+1).toISOString(),
@@ -50,7 +50,7 @@ function fixture({config={fixture:command},result={state:'delivered'},target,que
   }:null;
   const deps={store,ackLedger,resumeBridgeHome:home,resumeCommands:config,now:()=>offeredAt,
     inspectResumeSession:async()=>target?target(++reads,active()):active(),
-    runnerClaims,
+    runnerClaims,...(threadRoute?{threadRoute}:{}),
     runResume:async args=>{calls.push(args);if(runnerOverride)return runnerOverride(args,row);if(result instanceof Error)throw result;return result;},
   };
   const current=async()=>createDestinations(deps).for(parseDelivery(route));
@@ -105,6 +105,19 @@ test('unconfirmed exit remains inbox-recoverable and is not retried after restar
   assert.equal((await second.send(f.item,{started})).state,'uncertain');
   assert.equal((await second.reconcilePositiveAck(f.item,f.row)).state,'ambiguous');
   assert.equal(f.calls.length,1);
+});
+
+test('an agent that is told in its T3 thread is not resumed as well',async()=>{
+  const asked=[], f=fixture({threadRoute:(...args)=>{asked.push(args);return 'told';}}), dest=await f.current();
+  assert.deepEqual(await dest.send(f.item,{started}),{state:'suppressed',reason:'inbox_only:thread_message',sendStarted:false});
+  assert.deepEqual(asked,[[f.item.request_id,f.item.kind]]);
+  assert.equal(f.calls.length,0); assert.equal(f.held.size,0,'nothing stays held');
+});
+
+test('while its T3 thread may still be told, the resume waits; when that thread is gone, it goes',async()=>{
+  let says='waits'; const f=fixture({threadRoute:()=>says}), dest=await f.current(), waiting=await dest.send(f.item,{started});
+  assert.equal(waiting.state,'pending'); assert.ok(waiting.retryInMs>0); assert.equal(f.held.size,0); assert.equal(f.calls.length,0);
+  says=null; assert.equal((await dest.send(f.item,{started})).state,'delivered'); assert.equal(f.calls.length,1);
 });
 
 test('mute and missing durable proof dependency never dispatch',async()=>{

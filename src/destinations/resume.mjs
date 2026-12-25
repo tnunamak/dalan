@@ -7,6 +7,7 @@ import { W2_OWNER } from '../w2-effects.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 import { MASTER_ROUTE } from '../w2-wake-service.mjs';
 import { isConsumerName, UNNAMED_LEGACY } from '../consumer.mjs';
+import { THREAD_WAIT_MS } from '../requester-thread.mjs';
 import {buildTestSummary} from '../build-test-summary.mjs';
 import {bridgeNotice} from '../same-job-attempts.mjs';
 
@@ -125,7 +126,7 @@ function runOwnerCommand(argv,args) {
 /** The digest of the result a wake points to: outcome, summary and result text. Never the text itself. */
 export const resultDigest=row=>createHash('sha256').update(JSON.stringify([row?.report?.outcome??null,row?.report?.summary??null,row?.report?.result??null])).digest('hex');
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,runnerClaims=false,wakeGate,readWakeBytes=null,notify=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,runnerClaims=false,wakeGate,threadRoute=()=>null,readWakeBytes=null,notify=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -224,6 +225,9 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
     if(stopped(row,item)||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
+    const thread=threadRoute(item.request_id,item.kind); // the same agent, told in its T3 thread (thread-messages.mjs, responsible)
+    if(thread==='waits') return {...answer('pending','its T3 thread is told first'),retryInMs:THREAD_WAIT_MS};
+    if(thread!==null) return answer('suppressed','inbox_only:thread_message');
     if(!started?.attempt_id||!store.deliveryAttemptIsCurrent?.(item.id,started.attempt_id))
       return answer('pending','delivery attempt changed before send');
     return null;

@@ -46,7 +46,7 @@ import { assertPortableRequesterMetadata, assertRequesterContextSelector, captur
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { returnThread } from './requester-thread.mjs';
-import { consumerCandidates, readerNames, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { consumerCandidates, readerNames, resolveExplicitConsumer, sessionNoticeConsumer, CONSUMER_CONTRACT_VERSION, UNNAMED_LEGACY } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 import { programFile } from './follow-current.mjs';
 import { RUN_MARKER } from './worker-command.mjs';
@@ -735,8 +735,17 @@ async function readCli(command, id, flags = []) {
 }
 // A continuing offer names its consumer: the explicit choice, else the agent session this server runs in, else the subagent handle.
 // With no return route bound (return_to none) the subagent reads through dalan_work_recover, so it is the consumer.
-const workConsumer = (args, handle, delivery) => args.consumer ?? (delivery === 'none' ? undefined : consumerCandidates({ env: process.env })[0]) ?? `subagent:${handle}`;
-const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
+// A Claude Code session that this server runs in can be resumed after it ended, and is told then about its own unread results. So a
+// job that its helper sent and that only the transcript follows names that session. A repeated offer keeps the name it was sent with.
+const workConsumer = (args, handle, { route, mode, sealed }) => args.consumer ?? (sealed ? sealedConsumer(sealed, handle) : undefined) ??
+  (route !== 'none' ? consumerCandidates({ env: process.env })[0] : mode === 'native_followed' ? sessionNoticeConsumer() : undefined) ?? `subagent:${handle}`;
+const sealedConsumer = (sealed, handle) => typeof sealed.consumer === 'string' && sealed.consumer !== UNNAMED_LEGACY ? sealed.consumer
+  : sealed.delivery_mode === 'none' ? `subagent:${handle}` : undefined; // an older bridge does not say
+// The helper that sent a job through this server reads its result as that helper. Another program that reads it, such as `dalan get` in
+// a terminal, does not count as the one that waits.
+const sentHere = new Map();
+const readsAs = id => sentHere.has(id) ? ['--consumer', `subagent:${sentHere.get(id)}`] : [];
+const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : readsAs(id));
 const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
   if (args.after === undefined && (args.pass_result !== undefined || args.on_failure !== undefined)) throw fail('pass_result and on_failure need after (the request ID of the job to wait for)');
@@ -800,7 +809,7 @@ const handlers = {
   dalan_accept: args => { if (args.note?.startsWith('-') || args.note?.includes('\u0000')) throw fail('note text must not start with a dash or contain NUL'); return cliMutation(args.verdict, [args.request_id, ...(args.note === undefined ? [] : ['--note', args.note]), '--actor-kind', 'agent', ...(args.expected_result_digest === undefined ? [] : ['--expected-result-digest', args.expected_result_digest])], args.request_id); },
   async dalan_wait(args,{signal}={}) {
     const seconds=requesterWaitSeconds(args.timeout_seconds);
-    const run = await runCli(['wait', args.request_id, '--timeout', String(seconds)], { timeoutMs:requesterWaitChildMs(seconds),signal });
+    const run = await runCli(['wait', args.request_id, '--timeout', String(seconds), ...readsAs(args.request_id)], { timeoutMs:requesterWaitChildMs(seconds),signal });
     const invalidReply=()=>asResult({isError:true,value:{code:'wait_reply_invalid',request_id:args.request_id,error:unusableWait(args.request_id)}});
     // wait exits 3, 4, 5 and 124 for non-finished states; the JSON on stdout is the state, not a failure.
     const value = run.code === null ? undefined : parseJson(run.stdout);
@@ -1324,7 +1333,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           :returnRoute(rawArgs.return_to);
         const binding=typeof selectedReturn==='string'?{route:selectedReturn}:selectedReturn;
         const delivery=binding.route;
-        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:binding.reason??noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle,delivery),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
+        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:binding.reason??noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle,{...binding,sealed}),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
           ...(binding.mode==='native_followed'?{return_mode:'native_followed',return_route:'claude-transcript'}:{}),
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
@@ -1356,6 +1365,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','Dalan did not confirm this job. It may have arrived. Call dalan_work_recover with the same request_id and subagent_id before you send anything.');
         }
+        sentHere.set(a.request_id,handle);
         return asResult({value:{...instead,...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target','worker_record','job_length_note','open_results','submission_warnings','sent_to']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {

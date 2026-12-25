@@ -18,7 +18,7 @@ import { createW2Effects, migrateW2Effects, w2Gates } from '../src/w2-effects.mj
 import { migrateW2Installation } from '../src/w2-installation.mjs';
 import { migrateW2OwnerPolicy } from '../src/w2-owner-policy.mjs';
 import { callTool, createRequesterWorkRoute, handleFrame } from '../src/mcp-stdio.mjs';
-import { defaultPath } from '../src/paths.mjs';
+import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-binding-'));
@@ -104,8 +104,9 @@ async function standIn(home) {
   assert.equal(init.status, 0, init.stderr);
   const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { cwd: repo, env: scrub(fresh('paths'), { DALAN_HOME: home }), encoding: 'utf8' }).stdout.trim();
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const seen = [];
+  const seen = [], urls = [];
   const server = http.createServer((req, res) => {
+    urls.push(req.url);
     let body = ''; req.on('data', b => { body += b; });
     req.on('end', () => {
       res.setHeader('content-type', 'application/json');
@@ -117,7 +118,7 @@ async function standIn(home) {
     });
   });
   await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
-  return { seen, close: () => new Promise(resolve => server.close(resolve)) };
+  return { root, seen, urls, close: () => new Promise(resolve => server.close(resolve)) };
 }
 const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', ...more];
 
@@ -192,6 +193,52 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     // No session and no --consumer: the sender reads it (owner-digest), and the return says why nothing is bound.
     assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: 'owner-digest', reason: 'no_calling_session' });
   } finally { await b.close(); }
+});
+
+// ---- a helper outside T3 that offers continuing work ----
+
+const offered = async (id, { decided = { route: 'none', mode: 'native_followed', reason: 'native_follower_exclusive' }, session = claudeId, work = [], ...args } = {}) => {
+  let sent; const prior = process.env.CLAUDE_CODE_SESSION_ID;
+  if (session) process.env.CLAUDE_CODE_SESSION_ID = session;
+  try {
+    const route = createRequesterWorkRoute({ credential: () => 'fixture owner', returnRoute: () => decided, call: async (url, { payload } = {}) => {
+      if (url.startsWith('/subagent?')) return { subagent_id: new URL(url, 'http://fixture.invalid').searchParams.get('id'), work };
+      if (url === '/submit') { sent = payload; return { request_id: payload.assignment.request_id, subagent_id: payload.subagent_id, status: 'queued', duplicate: false }; }
+      return {};
+    } });
+    const out = await route('dalan_work_offer', { assignment: job(id), ...args });
+    assert.equal(out.isError, undefined, JSON.stringify(out)); return sent;
+  } finally { if (prior === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = prior; }
+};
+
+test('a helper\'s job that only the transcript follows names the session, which hears of it when it is resumed; every other one names the helper', async () => {
+  const own = sent => `subagent:${sent.subagent_id}`, session = `session:claude:${claudeId}`;
+  let sent = await offered('req_helper_followed_1'); assert.equal(sent.consumer, session); assert.equal(sent.return_mode, 'native_followed');
+  sent = await offered('req_helper_inbox_1', { decided: { route: 'none', mode: 'inbox_only', reason: 'session_not_resumable' } }); assert.equal(sent.consumer, own(sent));
+  sent = await offered('req_helper_opted_out', { decided: 'none', return_to: 'none' }); assert.equal(sent.consumer, own(sent));
+  sent = await offered('req_helper_no_session', { session: null }); assert.equal(sent.consumer, own(sent));
+  sent = await offered('req_helper_named', { consumer: 'steward' }); assert.equal(sent.consumer, 'steward');
+  // The name is part of what a repeated offer is compared by, so one that was sent before this change keeps the helper's name.
+  const id = 'req_helper_again_1', kept = extra => ({ work: [{ request_id: id, delivery_mode: 'none', return_mode: 'native_followed', ...extra }] });
+  sent = await offered(id, kept({})); assert.equal(sent.consumer, own(sent), 'a bridge that does not say the name');
+  sent = await offered(id, kept({ consumer: own(sent) })); assert.equal(sent.consumer, own(sent));
+  sent = await offered(id, kept({ consumer: session })); assert.equal(sent.consumer, session);
+});
+
+test('the program that sent a helper\'s job reads its result as that helper; a terminal does not', async () => {
+  const home = terminalHome('helper-reads'), b = await standIn(home), saved = { HOME: process.env.HOME, DALAN_HOME: process.env.DALAN_HOME };
+  try {
+    const mine = 'req_helper_reads_1', other = 'req_helper_reads_2', sent = await offered(mine);
+    fs.mkdirSync(path.join(b.root, 'receipts'), { recursive: true, mode: 0o700 });
+    for (const id of [mine, other]) fs.writeFileSync(ownerReceiptFile(path.join(b.root, 'receipts'), id), JSON.stringify({ request_id: id, token: 'fixture owner', body: '{}', delivery: 'none' }), { mode: 0o600 });
+    process.env.HOME = home; process.env.DALAN_HOME = home;
+    for (const id of [mine, other]) { await callTool('dalan_wait', { request_id: id, timeout_seconds: 1 }); await callTool('dalan_result', { request_id: id }); }
+    await run(['get', mine], home, { DALAN_HOME: home });
+    const readers = id => b.urls.filter(url => url.includes(id) && url.includes('reader=')).map(url => new URL(url, 'http://fixture.invalid').searchParams.get('reader').split(','));
+    const helper = `subagent:${sent.subagent_id}`, [last, ...tools] = readers(mine).reverse();
+    assert.ok(tools.length >= 2, JSON.stringify(b.urls)); assert.ok(tools.every(names => names.includes(helper)), JSON.stringify(tools));
+    assert.ok(!last.includes(helper), 'dalan get in a terminal'); assert.ok(readers(other).length > 0 && readers(other).every(names => !names.some(name => name.startsWith('subagent:'))));
+  } finally { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; await b.close(); }
 });
 
 // ---- bundled caller 2: MCP dalan_submit ----

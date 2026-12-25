@@ -3,6 +3,7 @@
 // stopped Claude Code session once, through the paired installation, under the effect ledger's caps and the owner's quiet hours.
 // Anything that is not proven live leaves the result in the inbox.
 import {createHash,randomUUID} from 'node:crypto';
+import {THREAD_WAIT_MS} from './requester-thread.mjs';
 import {W2_OWNER,continuationCaps,t3RouteOf,w2EffectFence} from './w2-effects.mjs';
 import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed,W2_HOST_RECEIPT_PROTOCOL_VERSION}
   from './w2-host-receipt.mjs';
@@ -88,7 +89,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   // The production observer for worker routes: the serving worker release id, the host receipt protocol, and the paired
   // installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
   observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(servingReleaseOf(servingReleaseId))(inst,route),
-  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{},threadTold=()=>false}) {
+  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{},threadRoute=()=>null}) {
   // `servingReleaseId` is a string or a function returning it, read at each check: the server builds the worker release after this.
   const releaseId=()=>servingReleaseOf(servingReleaseId);
   const switchOn=autoContinuationEnabled===true;
@@ -464,7 +465,9 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     try { assertAutoContinuationEnabled({kind:'t3'},{enabled:switchOn}); }
     catch { return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`}; }
     const route=t3RouteOf(threadId);
-    if(threadTold(requestId,kind)) return {state:'refused',reason:'inbox_only:thread_message'}; // thread-messages.mjs tells this thread
+    const thread=threadRoute(requestId,kind); // thread-messages.mjs tells this thread
+    if(thread==='waits') return {state:'pending',reason:'its T3 thread is told first',retryInMs:THREAD_WAIT_MS};
+    if(thread!==null) return {state:'refused',reason:'inbox_only:thread_message'};
     return tx(()=>{
       if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
       if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};
