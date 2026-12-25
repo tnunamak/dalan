@@ -25,19 +25,20 @@ export const OUTSIDE_SUBMODULES='--ignore-submodules=dirty';
 // `git add` has no such option. It passes over an entry with the skip-worktree mark, so a caller marks `folders` in an index of its
 // own first. `listing` is `git ls-files --stage -z` of that index, as bytes. `filled` names those that hold something, or that
 // cannot be read: what is in them is not looked at, so a caller must say it. A file or a link in the place of a submodule is
-// not marked: git sees that change without entering anything.
+// not marked: git sees that change without entering anything. Where something can still change the folder meanwhile, a caller takes
+// those entries (`gone`) out of its index: then git enters nothing, whatever it finds there later.
 export function submoduleFolders(dir,listing) {
-  const folders=[],filled=[];
+  const folders=[],filled=[],gone=[];
   for(let start=0,end;(end=listing.indexOf(0,start))>=0;start=end+1) {
     const row=listing.subarray(start,end);
     if(row.toString('latin1',0,7)!=='160000 ') continue;
     const name=row.subarray(row.indexOf(9)+1),at=Buffer.concat([Buffer.from(dir+path.sep),name]);
-    if(!fs.lstatSync(at,{throwIfNoEntry:false})?.isDirectory()) continue;
+    if(!fs.lstatSync(at,{throwIfNoEntry:false})?.isDirectory()) { gone.push(name); continue; }
     folders.push(name);
     let empty=false;try{empty=fs.readdirSync(at).length===0;}catch{ /* not readable, so not known to be empty */ }
     if(!empty) filled.push(name.toString());
   }
-  return {folders,filled};
+  return {folders,filled,gone};
 }
 export const SKIP_FOLDERS=['update-index','--skip-worktree','-z','--stdin'];
 export const skipInput=folders=>Buffer.concat(folders.flatMap(name=>[name,Buffer.from([0])]));

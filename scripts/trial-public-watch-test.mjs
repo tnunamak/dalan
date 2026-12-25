@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { checkPublicIdentity, verifyPublicReady, watchPublicIdentity } from '../src/try-exposure.mjs';
+import { ROUTE_CONFIRM_MS, STILL_CONFIRMING, withWaitNotice } from '../src/try-hosted.mjs';
 
 const origin = 'https://trial.example';
 const secret = randomBytes(24).toString('hex');
@@ -142,4 +143,22 @@ test('identity probes cancel oversized metadata without reading an unbounded res
   const result = await checkPublicIdentity({ origin, secret, fetchImpl, timeoutMs: 500 });
   assert.equal(result.kind, 'identity_changed');
   assert.equal(cancelled, true, 'the oversized metadata stream is cancelled');
+});
+
+test('the wait for a public address covers two checks of Gozar, and a slow one is said once', async t => {
+  assert.ok(ROUTE_CONFIRM_MS > 2 * 60_500, 'a second check fits after a first one that failed');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const said = [], say = line => said.push(line);
+  // An address that is there in time, and one that fails: nothing is said, also not later.
+  assert.equal(await withWaitNotice(async () => 'open', say), 'open');
+  await assert.rejects(withWaitNotice(async () => { throw new Error('no address'); }, say), /no address/);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(said, []);
+  const address = Promise.withResolvers(), wait = withWaitNotice(() => address.promise, say);
+  t.mock.timers.tick(19_999);
+  assert.deepEqual(said, []);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(said, [STILL_CONFIRMING]);
+  address.resolve('open');
+  assert.equal(await wait, 'open');
 });
