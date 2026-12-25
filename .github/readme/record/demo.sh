@@ -42,8 +42,10 @@ finish() { # the agents still write to the home folder while they close, so its 
 trap finish EXIT
 
 mkdir -p "$WORK/take" "$WORK/tool"; echo "working in $WORK"
-npm install --silent --prefix "$WORK/tool" "${PACKAGE:-@tnunamak/dalan@$VERSION}" playwright @xterm/xterm
-export PATH="$WORK/tool/node_modules/.bin:$PATH" DALAN_HOME="$WORK/home"
+# Dalan as after `npm install -g`, so that its own messages say `dalan`, as they do for a person who installed it.
+npm install --silent -g --prefix "$WORK/global" "${PACKAGE:-@tnunamak/dalan@$VERSION}"
+npm install --silent --prefix "$WORK/tool" playwright @xterm/xterm
+export PATH="$WORK/global/bin:$WORK/tool/node_modules/.bin:$PATH" DALAN_HOME="$WORK/home"
 if [ "${NOTE:-}" != rehearsal ]; then
   dalan worker run --help 2>&1 | grep -q -- '-- COMMAND' || { echo "$(dalan --version) has no 'dalan worker run' yet"; exit 1; }
 fi
@@ -85,7 +87,11 @@ t new-session -d -s asker -x "$W" -y "$H" "${AS_YOU[@]}" -e COLORTERM=truecolor 
 t pipe-pane -t asker "python3 '$HERE/stamp.py' '$WORK/take/left.jsonl'"
 t send-keys -t asker "cd $SHOP; clear; claude --setting-sources project --strict-mcp-config --mcp-config '$WORK/mcp.json' --model '${MODEL:-sonnet}' --permission-mode acceptEdits --allowedTools Bash mcp__dalan" Enter
 wait_for asker 'Claude Code|trust this folder' 30 'Claude Code to start'
-if screen asker | grep -q 'trust this folder'; then t send-keys -t asker Down Enter; fi
+for _ in $(seq 20); do # the question ignores keys that come too early
+  screen asker | grep -q 'trust this folder' || break
+  sleep .8; t send-keys -t asker Down; sleep .4
+  if screen asker | grep -q '❯ Yes'; then t send-keys -t asker Enter; sleep .8; fi
+done
 wait_for asker 'Claude Code v' 30 'Claude Code to be ready'; sleep 2.5
 screen helper | python3 "$HERE/stamp.py" "$WORK/take/right.jsonl" --screen
 t pipe-pane -t helper "python3 '$HERE/stamp.py' '$WORK/take/right-live.jsonl'"
@@ -108,12 +114,12 @@ for id in $(dalan jobs --json | grep -oE 'req_[0-9a-f-]{36}' | sort -u); do
   dalan get "$id" --peek --json 2>/dev/null | grep -q '"patch_artifact": *{' && patched=$id
 done
 [ -n "$patched" ] || { echo 'void take: no job sent a patch back'; exit 1; }
-if python3 "$HERE/stamp.py" --text "$WORK/take" | grep -E "$(id -un)|$(hostname)|$(basename "${CLAUDE_CONFIG_DIR:-no-such-name}")|/home/|/Users/"; then
+if python3 "$HERE/stamp.py" --text "$WORK/take" | sed 's#@tnunamak/dalan##g' | grep -E "$(id -un)|$(hostname)|$(basename "${CLAUDE_CONFIG_DIR:-no-such-name}")|/home/|/Users/"; then
   echo 'void take: a private name or path was on a screen'; [ "${NOTE:-}" = rehearsal ] || exit 1
 fi
 
 python3 "$HERE/cuts.py" "$WORK/take"
-# The one line left out of the picture: Claude Code's note about when the sign-in of this computer ends. docs/demo.md says so.
+# When Claude Code is the other agent, its note about when this computer's sign-in ends is left out. Then docs/demo.md must say so.
 sed -i '/"Warning: this sign-in ends /d' "$WORK/take/right.jsonl"
 cp "$HERE/render.html" "$WORK/tool/"
 for mode in wide tall; do node "$HERE/render.mjs" "$WORK/take" "$W" "$H" "$mode" "$WORK/$mode" "$WORK/tool" & done; wait

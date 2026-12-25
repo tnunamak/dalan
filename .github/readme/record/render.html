@@ -45,6 +45,10 @@ const theme = { background: '#10141d', foreground: '#d7dce7', cursor: '#10141d',
 const terms = {};
 window.init = (cols, rows, tall, agent) => {
   document.getElementById('agent').textContent = `· ${agent}`;
+  if (agent === 'Muse') {
+    document.querySelectorAll('.s')[1].textContent = '2\u2002Muse does the job';
+    document.querySelector('#wr .t').innerHTML = 'What Dalan reports <i>· the job at Muse</i>';
+  }
   document.body.className = tall ? 'tall' : '';
   for (const key of ['l', 'r']) {
     terms[key] = new Terminal({ cols, rows, theme, fontSize: 14, lineHeight: 1.15, scrollback: 0, cursorBlink: false, cursorInactiveStyle: 'none', fontFamily: '"JetBrains Mono", "JetBrainsMonoNL Nerd Font Mono", "DejaVu Sans Mono", monospace' });
