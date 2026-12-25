@@ -101,7 +101,7 @@ const facts = new Map(Object.entries({
   check_prerequisites_unmet:['runner','The checks for this job cannot start: something they need is missing.','Ask your user to run `dalan doctor`, which shows what is missing.'],
   check_metadata_unreadable:['runner','Dalan could not read how the checks for this repository are set up.','Ask your user to look at the checks they set up for this repository.'],
   check_failed:['runner','A check failed.','Read the result with dalan_result and tell your user which check failed.'],
-  no_work_visible:['runner','No work of the agent is visible yet. The job still runs.','Tell your user, then wait again with dalan_wait. Or cancel it with dalan_cancel, and after that do the task yourself or send it to another worker.'],
+  no_work_visible:['runner','No work of the agent is visible yet. The job still runs.','Tell your user, then keep waiting with dalan_wait. Or cancel it with dalan_cancel, and after that do the task yourself or send it to another worker.'],
   worker_blocked:['runner','The worker says that it cannot go on.','Read its report with dalan_result: it says what is missing. Then tell your user.'],
   provider_refused:['runner','The service that runs the worker refused the work.','Read the refusal with dalan_result and tell your user. Do not send the same work to another worker to get around it.'],
   lease_expired:['runner','The worker stopped answering before it finished.','Do not send a second job. Read this one with dalan_result: if it is queued, wait with dalan_wait; if it has ended, tell your user.'],
