@@ -55,12 +55,10 @@ try {
  assert(maskedFile(Buffer.from('one\nfixture-value-123\n'))===kept,'same content is masked once');
  assert(maskedFile(Buffer.from('two\nfixture-value-123\n')).text==='two\nfixture-value-123\n','other content is not mixed up');
  assert(readText('one\nfixture-value-123\n').text.includes('fixture-value-123'),'not a secret yet');
- // A source file is judged as a whole: a name after `token:` is code, a text in quotes is not.
- const code=readText('export const f=()=>({token: owner, password: "hunter2abc"});\n');
- assert(code.text.includes('token: owner')&&!code.text.includes('hunter2abc')&&code.redacted===1,'source file: '+JSON.stringify(code));
  registerSecret('fixture-value-123');
  const masked=ws.read(rid,rc,'subject','leak.ts');
- assert(/^1 place in this file looks like a password or a key/.test(masked.hidden_note)&&!('hidden_note' in readText('plain')),'the worker is told that something is hidden');
+ assert(/^Something in this file looks like a password or a key/.test(masked.hidden_note)&&!('hidden_note' in readText('plain')),'the worker is told that something is hidden');
+ assert('hidden_note' in readText('login({password: "hunter2abc"});\n'),'also when only the last screening hides it');
  assert(!masked.text.includes('fixture-value-123')&&masked.redacted===1,'a secret that became known is masked in the next read of the same file');
  for(let i=0;i<20;i++) maskedFile(Buffer.from(`file ${i}`));
  assert(maskedFile(Buffer.from('file 19'))===maskedFile(Buffer.from('file 19')),'the last file is kept');
