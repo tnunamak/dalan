@@ -1103,7 +1103,7 @@ test('an open apply keeps its recovery steps when the base is missing or the job
     fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
     applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, warnLater, createHash, assertPatchToApply, quotePath,
   } = fakes;
-  const json = true;
+  const json = true, cli = 'dalan';
   let result, plainOutput = false;
   switch (command) {
     ${source.slice(apply, end)}
