@@ -426,10 +426,14 @@ test('a list_pending that waits gets nothing once the sign-in has ended', async 
   fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: 'req_after_revoke_01', brief: 'SENT-AFTER-REVOKE', inputs: [], expected_output: 'Text.', execution_scope: 'read-only' }), { mode: 0o600 });
   bridge.dalan('submit', '--worker', 'assistant', '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json');
   const answer = await within(held, 'the held list never answered');
-  assert.equal(answer.status, 401, answer.text);
-  assert.match(answer.challenge, /^Bearer /);
+  // The call was let in, so it is told why it gets nothing; the next one is not let in.
+  assert.equal(answer.status, 200, answer.text);
+  assert.match(answer.text, /connection_not_live/);
+  assert.match(answer.text, /"isError":true/);
   assert.doesNotMatch(answer.text, /req_after_revoke|SENT-AFTER-REVOKE/);
-  assert.equal((await call('list_pending')).status, 401);
+  const next = await call('list_pending');
+  assert.equal(next.status, 401, next.text);
+  assert.match(next.challenge, /^Bearer /);
 });
 
 test('the trial setting does nothing in a home that `dalan try` did not make', async t => {

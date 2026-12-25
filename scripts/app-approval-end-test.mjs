@@ -6,12 +6,12 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { after, before, describe } from 'node:test';
-import { DatabaseSync } from 'node:sqlite';
 import { AsStore } from '../src/as-store.mjs';
 import { APP_LINE_ERRORS } from '../src/app-line-messages.mjs';
 import { serveAppLine } from '../src/app-approval.mjs';
 import { claimQueued } from '../src/demo-worker.mjs';
 import { every, until } from '../src/test-support/until.mjs';
+import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 import { appWorld, job, lender, pairHostedWorker, pass, passRequest, rpc, session, submitJob } from '../src/test-support/app-line-fixture.mjs';
 
 const cleanups = [];
@@ -191,10 +191,13 @@ describe('the sender reads that the approval ended', () => {
     await app.ask('end', { click: who.one.click });
     await app.stop();
     // The hour of the lease passes while Dalan is off.
-    const file = path.join(world.home, '.local/share/dalan/bridge.db'), db = new DatabaseSync(file);
-    const past = new Date(Date.now() - 7_200_000).toISOString();
-    db.prepare('UPDATE claims SET claimed_at=?,last_claim_activity_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(past, past, past, id);
+    const db = openWitnessedDb(path.join(world.home, '.local/share/dalan/bridge.db'));
+    const past = new Date(Date.now() - 3_600_000).toISOString();
+    const aged = db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(past, past, id);
     db.close();
+    assert.equal(aged.changes, 1);
+    // After a start Dalan keeps such a job for one more lease, in case the worker is still at it. Not here: the test would wait an hour.
+    fs.writeFileSync(path.join(world.home, '.config/dalan/limits.json'), JSON.stringify({ worker_post_start_hold_ms: { [who.one.worker]: 0 } }), { flag: 'wx', mode: 0o600 });
     app = await world.start();
     let read;
     await until(() => (read = job(world, id)).status === 'queued', every(250), { timeoutMs: 30_000, label: 'the run to expire' });
