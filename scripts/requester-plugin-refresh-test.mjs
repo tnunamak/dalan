@@ -237,6 +237,8 @@ test('status does not promise a folder when the update cannot tell which plugin 
   const second=path.join(f.home,'requester-integrations/market-0.9.85');fs.cpSync(f.folder.claude,second,{recursive:true});
   f.put(path.join(second,'.claude-plugin/marketplace.json'),{name:'dalan-dev',plugins:[{name:'dalan',source:'./plugins/dalan'}]});
   const row=folder=>({source:{source:'directory',path:folder},installLocation:folder});
+  f.put(path.join(f.home,'.claude/plugins/known_marketplaces.json'),{'dalan-local':row(f.folder.claude)});
+  assert.equal(f.status().claude_code.update_builds_folder,true,'one in each place: the update builds the folder for the one in its own home');
   f.put(path.join(f.home,'.claude/plugins/known_marketplaces.json'),{'dalan-local':row(f.folder.claude),'dalan-dev':row(second)});
   await f.prepare();
   assert.deepEqual(fs.readdirSync(path.join(f.home,'requester-integrations/0.9.124')).filter(name=>!name.startsWith('.')),['codex'],'the update builds none for Claude Code');

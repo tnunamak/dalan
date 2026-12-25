@@ -123,6 +123,14 @@ const registered=(home,h,settings=home,read=readSmall,rows=entries(h,read(fileFo
   }
   return [{...row,market}];
 });
+// The plugin that an update builds a new folder for, or null. Dalan's own home comes first; the person's account counts only when that
+// home has no plugin of this Dalan. Status asks the same question, so it promises a folder only when the update means to build one.
+function updateTarget(home,h,account) {
+  const rows=registered(home,h);
+  if(rows.length===1) return {h,row:rows[0],repoint:true}; // ambiguity never makes an enrollment
+  const theirs=rows.length||account===home?[]:registered(home,h,account,ownText);
+  return theirs.length===1?{h,row:theirs[0],repoint:false}:null;
+}
 const pathParts=(home,version,h)=>path.join(root(home),version,harnessDir(h));
 const asset=(directory,relative,body)=>{
   if(!relative.split('/').every(p=>/^[A-Za-z0-9._-]+$/.test(p)&&p!=='.'&&p!=='..')) throw Error('unexpected requester asset path');
@@ -139,12 +147,7 @@ function ownedDirectory(dir) {
  *  plugin registered in the settings of the person's account it only builds the folder that `dalan status` then names. When that is all there is to do, a failure is only a warning. */
 export async function prepareRequesterPlugins({home,candidate,version,account=accountHome(home),warn=()=>{}}) {
   if(!versionOK(version)) throw Error('invalid requester integration version');
-  const targets=Object.keys(manifests).flatMap(h=>{
-    const rows=registered(home,h);
-    if(rows.length===1) return [{h,row:rows[0],repoint:true}]; // ambiguity never makes an enrollment
-    const theirs=rows.length||account===home?[]:registered(home,h,account,ownText);
-    return theirs.length===1?[{h,row:theirs[0],repoint:false}]:[];
-  });
+  const targets=Object.keys(manifests).map(h=>updateTarget(home,h,account)).filter(Boolean);
   if(!targets.length) return [];
   try { return await buildBundles({home,candidate,version,targets}); }
   catch(error) {
@@ -314,9 +317,7 @@ export function requesterPluginStatus(home,bridgeVersion,{account=accountHome(ho
     return {state:'found',marketplace:row.name,marketplace_version:versionOK(offered)?offered:null,installed_version:installed?.version??null,matches_bridge:matches,
       ...(versionOK(offered)&&offered!==bridgeVersion?{marketplace_differs_from_bridge:true}:{}),...(installed?.saved?.length?{saved_copy_versions:installed.saved}:{}),
       ...(comparable&&!matches?{installed_older_than_bridge:true}:{}),...(installed&&!comparable?{numbered_above_bridge:true}:{}),
-      // The same choice as the update makes: Dalan's own home first, and the person's account only when that home has no plugin of this Dalan.
-      ...((settings===home?readSmall(file)!=null&&registered(home,h,home,readSmall,listed).length===1
-        :!registered(home,h).length&&registered(home,h,settings,ownText,listed).length===1)?{update_builds_folder:true}:{}),
+      ...(updateTarget(home,h,account)?{update_builds_folder:true}:{}),
       // The folder of this release, when the update has built it: refresh from there.
       ...(row.source!==target&&dalanMarket(h,target,row.name,textOf)?{refresh_folder:target}:{})};
   };
