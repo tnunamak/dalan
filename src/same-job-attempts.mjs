@@ -8,7 +8,7 @@
 // stop and frees no lane (Store holds the lane through stop_unproved_holds).
 import {createHash} from 'node:crypto';
 import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
-import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction} from './same-job-attempt-core.mjs';
+import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction,mayAttempt} from './same-job-attempt-core.mjs';
 import {canSee,choosableWorkers,isLender,ownWorkers} from './workers.mjs';
 import {repoConfirmed} from './scope-confirmation.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
@@ -74,8 +74,8 @@ export function parseSameJobAttempts(value) {
 }
 
 // limits.json: carry_jobs (default true), claim_silence_ms (how long a claim may go without work; 0 for no default limit;
-// unset, 30 minutes while jobs are carried, and then only for a job another worker could take now) and handback_cap (how often
-// one worker may hand a job back, default 5). Older versions ignore all three.
+// unset, 30 minutes while jobs are carried, and then only for a job another worker could take now), handback_cap (how often
+// one worker may hand a job back, default 5) and take_waiting_jobs (default false). Older versions ignore all four.
 export function parseCarrySettings(value) {
   const carryJobs=value.carry_jobs??true, handbackCap=value.handback_cap??5;
   if(typeof carryJobs!=='boolean') throw new Error('invalid carry_jobs');
@@ -83,7 +83,10 @@ export function parseCarrySettings(value) {
   const claimSilenceMs=value.claim_silence_ms??(carried?1_800_000:0);
   if(!Number.isSafeInteger(claimSilenceMs)||claimSilenceMs!==0&&(claimSilenceMs<60_000||claimSilenceMs>86_400_000)) throw new Error('invalid claim_silence_ms');
   if(!Number.isInteger(handbackCap)||handbackCap<1||handbackCap>100) throw new Error('invalid handback_cap');
-  return {carryJobs:carried,claimSilenceMs,handbackCap,claimSilenceDefault:value.claim_silence_ms===undefined};
+  // take_waiting_jobs: a worker that asks for work and has none may take a job that another has left unstarted.
+  const takeWaitingJobs=value.take_waiting_jobs??false;
+  if(typeof takeWaitingJobs!=='boolean') throw new Error('invalid take_waiting_jobs');
+  return {carryJobs:carried,takeWaitingJobs:carried&&takeWaitingJobs,claimSilenceMs,handbackCap,claimSilenceDefault:value.claim_silence_ms===undefined};
 }
 export const carrying=store=>store.limits?.carryJobs===true;
 const attemptCap=store=>store.limits?.sameJobAttempts?.cap??3;
@@ -135,7 +138,8 @@ export function allowedNow(store,worker,payload,{requestId=payload.request_id??n
   } catch { return false; }
 }
 
-// Called inside the transaction that admits a job. named: the sender chose the worker, so the job never moves.
+// Called inside the transaction that admits a job. named: the sender chose the worker, so the job never moves, except to the
+// workers the sender allowed with it (attempts.allow).
 export function openAtAdmission(store,id,{named=true,minutes,maxQueued}={}) {
   if(!carrying(store)) return;
   const db=store.db; need(db);
@@ -145,8 +149,8 @@ export function openAtAdmission(store,id,{named=true,minutes,maxQueued}={}) {
   try { validateAssignmentAttemptControls(payload); } catch { return; }
   const policy=payload.attempts??{}, worker=a.target_worker;
   if(!['read-only','implementation'].includes(payload.execution_scope)||typeof policy.pin==='string'&&policy.pin!==worker) return;
-  const pinned=named||policy.pin!==undefined?worker:undefined;
-  const others=pinned?[]:choosableWorkers(store.workers,payload.execution_scope).filter(name=>name!==worker&&allowedNow(store,name,payload,claimContext(a)));
+  const allow=policy.allow, pinned=named&&!allow||policy.pin!==undefined?worker:undefined;
+  const others=pinned?[]:choosableWorkers(store.workers,payload.execution_scope).filter(name=>name!==worker&&(!allow||allow.includes(name))&&allowedNow(store,name,payload,claimContext(a)));
   if(!others.length&&minutes===undefined) return;
   // valid_until bounds queue pickup, not the run, so the ledger carries no deadline of its own.
   const ledger=openAttemptLedger({enabled:true,job:id,revision:1,deadline:Number.MAX_SAFE_INTEGER,cap:attemptCap(store),
@@ -180,19 +184,20 @@ export function attemptWork(db,id) {
   return {has,rows:(rows,field='claim_id')=>claims?rows.filter(row=>has(row[field])):rows};
 }
 // One sentence for the sender of a job that changed worker: who had it, why it left them, and who got it.
-const LEFT={worker_dark:'went quiet',declined:'said it cannot do it',handed_back:'kept handing it back',never_taken:'was not there to take it'};
+const LEFT={worker_dark:'went quiet',declined:'said it cannot do it',handed_back:'kept handing it back',never_taken:'was not there to take it',not_started:'had not started it'};
 export function movedNotice(db,id) {
   const attempts=readRow(db,id)?.ledger.attempts??[];
   const moves=attempts.slice(1).map((next,i)=>`${attempts[i].route.worker} ${LEFT[attempts[i].endReason]??'no longer had it'}, so Dalan gave the job to ${next.route.worker}`);
   return moves.length?`${moves.join('; ')}.`:null;
 }
-export const earlierWorkers=(db,id)=>new Set(readRow(db,id)?.ledger.attempts.slice(0,-1).map(a=>a.route.worker));
+// The workers that held the job before the one that has it. One that never started it left nothing, and may get it back.
+export const earlierWorkers=(db,id)=>new Set(readRow(db,id)?.ledger.attempts.slice(0,-1).filter(a=>a.grant).map(a=>a.route.worker));
 
 // What the worker that has a moved job is shown about it: an earlier worker's notes are marked as such, and nothing that
 // worker changed or ran is named. The sender's reads keep all of it.
 export function forNextWorker(store,response) {
   const id=response.request_id, earlier=earlierWorkers(store.db,id);
-  if(!earlier.size) return response;
+  if(!(readRow(store.db,id)?.ledger.attempts.length>1)) return response;
   const work=attemptWork(store.db,id);
   const oldRuns=new Set(store.db.prepare('SELECT id,claim_id FROM check_jobs WHERE request_id=?').all(id).filter(row=>!work.has(row.claim_id)).map(row=>row.id));
   const {moved_notice,dalan_notice,...shown}=response;
@@ -569,7 +574,7 @@ function movePlan(store,old,how) {
   if(cur.grant?.claim!==old.claim_id||cur.grant.epoch!==old.epoch||cur.route.worker!==old.worker) return null;
   if(keptBy(db,ledger,id,old.claim_id)) return null;
   // A decline moves a job once.
-  if(ledger.attempts.length>=ledger.cap||how==='declined'&&ledger.attempts.some(x=>x.endReason===how)) return null;
+  if(how==='declined'&&ledger.attempts.some(x=>x.endReason===how)) return null;
   // A worker lent a tool that acts outside Dalan may have used it, and no proof that its runs stopped says what they did.
   if(store.outsideEffectTools(old).length||store.exposureMark(old)) return null;
   // A host check of the ending attempt must be over, so none of its output can appear as the next worker's evidence.
@@ -592,7 +597,7 @@ const queueFull=(store,ledger,a,to)=>ledger?.maxQueued!==undefined&&
   store.admissionQueueCounts(to,a.priority,a.caller_waiting===1,a.request_id).queued_same_priority>=ledger.maxQueued;
 // Both actual moves and free-worker suggestions use the same current eligibility checks.
 // A job without a route plan still has eligible workers; it simply has no attempt ledger.
-const eligibleNow=(store,ledger,a,payload,from,to)=>!ledger?.attempts.some(x=>x.route.worker===to)&&
+const eligibleNow=(store,ledger,a,payload,from,to)=>(!ledger||mayAttempt(ledger,to))&&
   mayReceive(store,a,payload,from,to)&&!queueFull(store,ledger,a,to);
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
@@ -846,7 +851,7 @@ function noOther(store,claim) {
     // Another allowed worker may be there while something about this run keeps the job: say which, not that there is none.
     const because=nextRoutes(store,ledger,a,payload,claim.worker).length?heldBecause(store,claim):null;
     if(because) return `, and Dalan cannot pass it on: ${because}`;
-    const barred=ledger.routes.filter(route=>!ledger.attempts.some(x=>x.route.worker===route.worker))
+    const barred=ledger.routes.filter(route=>mayAttempt(ledger,route.worker))
       .map(route=>whyNot(store,a,payload,claim.worker,route.worker)).find(Boolean);
     return barred?`, and Dalan gives it to no other worker: ${barred}`:said;
   }
@@ -906,24 +911,26 @@ export function retryAfterChecks(store,limit=20) {
 // Whether this worker has called Dalan within this long: the sign that it is there to take work.
 const called=(store,worker,ms)=>!!store.db.prepare('SELECT 1 FROM worker_calls WHERE worker=? AND minute>=? LIMIT 1')
   .get(worker,Math.floor((store.nowMs()-ms)/60000));
-// A queued job its worker never took. When the sender named no worker and the chosen one shows no sign of listening, it
-// passes to an allowed worker that does. Nothing ran, so there is nothing to stop or set aside.
-function passUnclaimed(store,id,since,ms) {
+// A queued job its worker never started: the current attempt has no grant. It passes to an allowed worker for which `may` holds,
+// once it has waited this long (ms). Nothing ran, so there is nothing to stop or set aside. The job's target worker changes in
+// one transaction that reads the ledger and the job again, and a claim is refused to every other worker, so a late first call
+// of the worker it leaves cannot take it too. 'copying': the next worker's copy of the repository is being made.
+function passUnclaimed(store,id,since,{ms,may,end}) {
   const db=store.db, held=readRow(db,id), a=assignmentRow(db,id);
   if(!held||held.ledger.terminal||held.ledger.handOver!==true||a.status!=='queued'||!ordinary(store,a)) return false;
   const {ledger}=held, cur=ledger.attempts.at(-1), from=a.target_worker;
-  if(cur.grant||cur.route.worker!==from||ledger.attempts.length>=ledger.cap||called(store,from,ms)) return false;
+  if(cur.grant||cur.route.worker!==from) return false;
   if(since>new Date(store.nowMs()-ms).toISOString()||a.valid_until_source!=='queue_p90'&&store.deadlinePassed(id)) return false;
   if(db.prepare("SELECT 1 FROM question_parks WHERE request_id=? AND state='parked'").get(id)) return false;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return false; }
   for(const route of nextRoutes(store,ledger,a,payload,from)) {
-    if(!called(store,route.worker,ms)) continue;
+    if(!may(route.worker,{from,ledger,a,payload})) continue;
     if(usesRepo(payload)&&store.copyRepositoryPin) {
       if(copyRests(store,id,route.worker)) continue;
       const copied=askCopy(store,id,payload,from,route.worker);
       if(copied===false) continue;
-      if(copied!==true) { copied.catch(()=>{}); return false; }
+      if(copied!==true) { copied.catch(()=>{}); return 'copying'; }
       if(!store.repositoryOfferReady(payload,route.worker)) return false;
     }
     return store.inTransaction(()=>{
@@ -931,15 +938,56 @@ function passUnclaimed(store,id,since,ms) {
       if(fresh.revision!==held.revision||assignmentRow(db,id).status!=='queued') return false;
       try { store.requireRepositoryReady(payload,route.worker); } catch { return false; }
       writeLedger(db,fresh.revision,{...fresh.ledger,revision:fresh.revision+1,
-        attempts:[...fresh.ledger.attempts.slice(0,-1),{...cur,stage:'ended',endReason:'never_taken'},{number:cur.number+1,route,stage:'queued'}]});
+        attempts:[...fresh.ledger.attempts.slice(0,-1),{...cur,stage:'ended',endReason:end},{number:cur.number+1,route,stage:'queued'}]});
       // An earlier attempt's ended claim row is what the next worker takes over, so it moves with the job.
       repoint(store,id,from,route,db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id);
-      store.lifecycle(id,'attempt_ended','system',`attempt ${cur.number}: never_taken`,{request_id:id,worker:from});
+      store.lifecycle(id,'attempt_ended','system',`attempt ${cur.number}: ${end}`,{request_id:id,worker:from});
       handedOver(store,id,route.worker);
       return true;
     });
   }
   return false;
+}
+
+// How long a job waits for its worker before another that asks for work may take it. On one bridge in December 2026, 86% of the
+// jobs that named no worker were started sooner; most of the others waited much longer.
+const TAKE_AFTER_MS=5*60_000;
+// A worker that is given only jobs up to a stated length gets no waiting job whose length nobody stated.
+const onlyStated=(store,to)=>Object.hasOwn(store.limits?.workerLongestStatedMinutes??{},to);
+const knownToFit=(store,ledger,to)=>ledger.minutes!==undefined||!onlyStated(store,to);
+const waitsFor=`max(a.created_at,COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),''))`;
+// This worker asked for work. When it has room and nothing of its own to start (hasRoom), it gets one job that another worker
+// has left unstarted. Nobody is woken for it. If it does not claim the job, the same rule frees the job again.
+export function takeWaiting(store,worker,hasRoom,limit=20) {
+  if(!carrying(store)||store.limits.takeWaitingJobs!==true) return null;
+  const before=new Date(store.nowMs()-TAKE_AFTER_MS).toISOString();
+  const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+    WHERE a.status='queued' AND a.target_worker<>? AND a.created_at<=? AND json_extract(l.body,'$.handOver')=1
+      AND json_extract(l.body,'$.attempts[#-1].grant') IS NULL AND ${waitsFor}<=?${onlyStated(store,worker)?"\n      AND json_extract(l.body,'$.minutes') IS NOT NULL":''}
+      AND EXISTS(SELECT 1 FROM json_each(l.body,'$.routes') r WHERE json_extract(r.value,'$.worker')=?)
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
+    ORDER BY a.priority='background',a.created_at LIMIT ?`).all(worker,before,before,worker,limit);
+  if(!rows.length||!hasRoom()) return null;
+  // One that lately gave this sender's jobs of this kind back undone does not take more of them unasked.
+  const may=(to,{from,a,payload})=>to===worker&&
+    preferredWorkers(store,[from,to],{consumer:a.consumer,scope:payload.execution_scope}).includes(to);
+  for(const row of rows) {
+    const passed=passUnclaimed(store,row.request_id,row.since,{ms:TAKE_AFTER_MS,may,end:'not_started'});
+    if(passed===true) return row.request_id;
+    if(passed) return null;
+  }
+  return null;
+}
+// What the sender reads when a job is stored: who else may get it. Null when it stays with its worker.
+export function handOverNote(store,id) {
+  const ledger=readRow(store.db,id)?.ledger;
+  if(!ledger||ledger.terminal||ledger.handOver!==true) return null;
+  const a=assignmentRow(store.db,id), payload=JSON.parse(a.payload), worker=a.target_worker;
+  const others=nextRoutes(store,ledger,a,payload,worker).map(route=>route.worker);
+  if(!others.length) return null;
+  const unsure=store.limits.takeWaitingJobs===true?others.filter(to=>!knownToFit(store,ledger,to)):[];
+  return {worker,others,note:`${worker} will probably do this job. If it does not start it or cannot do it, Dalan may give it to ${others.join(' or ')}.${
+    unsure.length?` ${unsure.join(' and ')} ${unsure.length===1?'is':'are'} given only short jobs, so state how long it takes (--minutes) if ${unsure.length===1?'it':'they'} may take it early.`:''} To keep it with ${worker}: --attempt-pin ${worker}.`};
 }
 
 // A job its worker had and gave up (handed back, or left to wait for an answer) that nobody has taken since. A worker that
@@ -983,11 +1031,16 @@ export function noticeUnclaimed(store,limit=20) {
   const before=new Date(store.nowMs()-ms).toISOString();
   // Only queued jobs that may still pass on: few, and looked at whether or not their sender has been told.
   let passed=0;
+  // A worker that calls Dalan and still leaves the job is busy: with take_waiting_jobs the job passes to one with a free place.
+  const freePlace=to=>store.freeLanes(store.activeSubscriptions().find(sub=>sub.worker===to)?.principal??'local-principal',to)>0;
   for(const row of store.db.prepare(`SELECT a.request_id,max(COALESCE(c.abandoned_at,a.created_at),${MOVED_AT}) since FROM assignments a
     JOIN same_job_attempt_ledgers l ON l.job=a.request_id LEFT JOIN claims c ON c.request_id=a.request_id
     WHERE a.status='queued' AND a.created_at<=? AND json_extract(l.body,'$.handOver')=1`).all(before)) {
     if(passed>=limit) break;
-    if(passUnclaimed(store,row.request_id,row.since,ms)) passed++;
+    const from=assignmentRow(store.db,row.request_id).target_worker, there=called(store,from,ms);
+    if(there&&store.limits.takeWaitingJobs!==true) continue;
+    const may=(to,{ledger})=>called(store,to,ms)&&(!there||freePlace(to)&&knownToFit(store,ledger,to));
+    if(passUnclaimed(store,row.request_id,row.since,{ms,may,end:there?'not_started':'never_taken'})===true) passed++;
   }
   passAbandoned(store,before,ms,limit);
   const query=store.db.prepare(`SELECT c.*,max(c.abandoned_at,${MOVED_AT}) waiting_since,${TOLD_WAITS} told FROM assignments a JOIN claims c USING(request_id)
@@ -1177,7 +1230,7 @@ export function runsView(store,id,ending) {
   attempts.forEach((attempt,i)=>{
     if(attempt.grant||attempts.length<2) return;
     const before=new Set(attempts.slice(0,i).map(x=>x.route.worker));
-    const words=attempt.stage==='ended'?'was not there to take it':openJob?'has not taken it yet':'never took it';
+    const words=attempt.stage==='ended'?LEFT[attempt.endReason]??LEFT.never_taken:openJob?'has not taken it yet':'never took it';
     shown.splice(shown.findLastIndex(run=>before.has(run.worker))+1,0,{worker:attempt.route.worker,how:'untaken',words});
   });
   return shown;

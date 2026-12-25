@@ -22,7 +22,7 @@ const facts = new Map(Object.entries({
   invalid_named_check:['admission','A named check in the job is not written correctly.','Write each named check as the tool schema shows it. If it cannot be written that way, ask your user whether to go without it.'],
   scope_representation_limit:['admission','The repository is too large to send with its sensitive files left out.','Name the files or directories the job needs in scope_paths.'],
   invalid_submit_controls:['admission','A submit option has a value that is not accepted.','Compare execution, worker, priority_class, requirements and minutes with the tool schema.'],
-  invalid_attempt_controls:['admission','assignment.attempts is not accepted.','Leave out assignment.attempts, or give only pin (a worker name) and opt_out (true or false).'],
+  invalid_attempt_controls:['admission','assignment.attempts is not accepted.','Leave out assignment.attempts, or give only pin (a worker name), opt_out (true or false) and allow (a list of worker names).'],
   work_contract_version_unsupported:['admission','This Dalan does not support the work contract version that was sent.','Leave out the work contract version. If the job is refused without it too, ask your user to update Dalan and its plugin together.'],
   return_mode_unsupported:['admission','That return mode is not supported for this job.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],
   return_mode_invalid:['admission','That return mode is not supported for this job.','Ask your user whether the result may go to their inbox instead; then leave the return mode out.'],

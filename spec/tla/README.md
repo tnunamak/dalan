@@ -27,6 +27,26 @@ npx -y everystate@0.4.2 -config PublicationProof.cfg PublicationProof.tla
 | `PublicationProofBlindRetry`, `PublicationProofForgeNotUnique` | `OneOfEach` violated: a retry without a read-back, or a paused publisher, on a forge that accepts a second pull request |
 | `PublicationProofPublishedWitness`, `PublicationProofHalfwayWitness` | violated on purpose: the model reaches a draft, and a branch whose draft was withdrawn |
 
+## Taking a waiting job (Amendment 13)
+
+`Takes.tla` models one unstarted job, the worker it waits for, and two others that ask for work and may never claim what they took. A claim and a take each look first and commit later. Run both configurations with Everystate 0.4.2:
+
+```sh
+npx -y everystate@0.4.2 -config Takes.cfg Takes.tla
+npx -y everystate@0.4.2 -config TakesNamed.cfg Takes.tla
+```
+
+Both must report no error (6,064 and 16 distinct states). Set `Fault` to see each rule at work:
+
+| `Fault` | Expected |
+| --- | --- |
+| `claim-trusts-look`, `take-trusts-look` | `HolderIsTarget` violated: the commit does not read the job again |
+| `no-bound` | `ListIsBounded` violated: a worker may leave the same job again and again |
+| `no-way-back` | `SomebodyStarts` violated: the job ends with a worker that only looks |
+| `named-moves` with `Movable = FALSE` | `NamedStays` violated |
+
+The same rules are walked on the real Store in `src/same-job-attempts.test.mjs` (the worlds that take waiting jobs).
+
 ## Current status
 
 This directory records which authority rules hold in the code and which are known limits. Run the Node suites and the TLC configs below to check it. Nothing here depends on an earlier baseline.

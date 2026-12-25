@@ -222,6 +222,32 @@ test('with two workers a job with no named worker is queued for one of them; wit
   assert.match(held.stdout, /"status": ?"held"/);
 });
 
+test('with take_waiting_jobs, a worker that asks gets a job that a named worker left, when the sender allowed it', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-take-'));
+  const bridge = new ClockedBridge(root, { alpha: { unmediated_effects: false }, beta: { unmediated_effects: false } });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  fs.mkdirSync(bridge.config, { recursive: true });
+  fs.writeFileSync(path.join(bridge.config, 'limits.json'), JSON.stringify({ take_waiting_jobs: true }), { mode: 0o600 });
+  await bridge.start();
+  const alpha = await bridge.pair('alpha'), beta = await bridge.pair('beta');
+  await listing(bridge, beta.access);
+  const send = (id, ...flags) => bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest', '--worker', 'alpha', ...flags], job(id));
+  const shared = send('req_take_shared', '--also-worker', 'beta'), own = send('req_take_own');
+  assert.equal(shared.code, 0, shared.stderr + shared.stdout);
+  assert.deepEqual([JSON.parse(shared.stdout).hand_over?.others, JSON.parse(own.stdout).hand_over], [['beta'], undefined], shared.stdout);
+  assert.match(shared.stderr, /alpha will probably do this job\. If it does not start it or cannot do it, Dalan may give it to beta\./);
+  const unknown = send('req_take_unknown', '--also-worker', 'gamma');
+  assert.notEqual(unknown.code, 0);
+  assert.match(unknown.stderr + unknown.stdout, /unknown worker [\\]*"gamma/);
+  assert.deepEqual(await listing(bridge, beta.access), [], 'not at once');
+  bridge.advance(6); await bridge.tick();
+  assert.deepEqual(await listing(bridge, beta.access), ['req_take_shared']);
+  assert.deepEqual(await listing(bridge, alpha.access), ['req_take_own']);
+  const claim = async (who, id) => (await bridge.tool(who.access, 'claim', { request_id: id, claimant: 'run', acquisition_id: `acq-${id}` })).text;
+  assert.match(await claim(alpha, 'req_take_shared'), /assignment not found/);
+  assert.ok(JSON.parse(await claim(beta, 'req_take_shared')).claim_id);
+});
+
 test('after three jobs come back blocked, the next submit says so and an unnamed job goes to the other worker', async t => {
   // Only a worker that the job could move to is named: connected, and known not to act outside Dalan.
   const { bridge, alpha, beta } = await setup(t, { alpha: { unmediated_effects: false }, beta: { unmediated_effects: false } });

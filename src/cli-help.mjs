@@ -95,6 +95,7 @@ export const COMMANDS = [
       '  --publication patch_only|branch|draft', '                            what Dalan may do with the checked patch. Left out, nothing is published.', '                            branch and draft need a target branch (--base);', '                            without one the job is refused at submit',
       '  --base BRANCH             the branch the published patch targets, recorded with the job at submit;', '                            the receipt and dalan jobs show it (never the repository\'s default branch)',
       '  --attempt-pin WORKER      pin to a named worker, preventing hand-over; does not select the initial worker',
+      '  --also-worker NAME[,NAME] another worker that may get this job, also when --worker names the first',
       '  --attempt-opt-out         prevent hand-over for this assignment (does not change the bridge setting)',
       '  --require-capability LIST      comma-separated backend capabilities the job needs (default: none)',
       '  --follows REQUEST_ID      link to a finished or cancelled job from this bridge home;',
