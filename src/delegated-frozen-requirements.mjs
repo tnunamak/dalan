@@ -113,6 +113,17 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const ownerBase=pinnedBaseRef(assignment)===undefined?owned:undefined;
   return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
+// The owner may let Dalan open a draft for a job that said nothing about publication (steward.json auto_draft). Returns the target
+// branch, or null: then the job stays what it is today, a patch. It never refuses a job, and a job that declared anything, patch_only
+// too, never comes here. `setting` is the owner's key for this repository and job, `bar` the rule every publication must pass.
+export const OWNER_SETTING='owner_setting';
+export function ownerSettingDraftTarget(assignment,{setting,bar,execution,requirements,continues=false}={}) {
+  if(!setting||typeof bar!=='function'||publicationIntent(assignment)!==undefined||continues||execution!=='host'||
+    assignment.execution_scope!=='implementation'||!requirements?.plan||/^steward-(?:fix|merge)-/.test(assignment.request_id)||
+    !bringsOneGithubInput(assignment)) return null;
+  const target=pinnedBaseRef(assignment)??setting.branches[0];
+  return setting.branches.includes(target)&&!bar(assignment.inputs[0].github_repo,'draft')?target:null;
+}
 // A branch or a draft is promised only when it can be kept: `bar` is the rule that publication itself applies (publicationBar in
 // patch-apply.mjs), asked for this repository and effect. With no rule to ask, or a job without exactly one repository, it is refused.
 // Is one GitHub repository all that this job brings? An inline diff can hold unpublished text, and a protocol job has its own inputs.
@@ -144,7 +155,8 @@ export function publicationSourceWitness(frozen, assignment, execution, delivery
     source.delivery_mode!==deliveryAdapter||source.relationship_id!==relationship||
     source.disclosure!=='not_qualified') return null;
   return {source_sha256:fingerprint({source,publication:frozen.publication??null,base_ref:frozen.base_ref??null,
-    owner_pr_base:frozen.owner_pr_base??null,base_advance:frozen.base_advance}),
+    owner_pr_base:frozen.owner_pr_base??null,base_advance:frozen.base_advance,
+    ...(frozen.publication_by?{publication_by:frozen.publication_by}:{})}),
     scope_sha256:source.scope_sha256,delivery_adapter:source.delivery_mode,
     operation:frozen.publication??null,base_ref:frozen.base_ref??null,base_advance:frozen.base_advance};
 }
@@ -152,9 +164,13 @@ export function recordFrozenPublication(db, requestId, frozen) {
   if (!db.isTransaction) throw new Error('frozen publication requires the admission transaction');
   db.prepare('INSERT INTO frozen_publication(request_id,fields) VALUES(?,?)').run(requestId, JSON.stringify(frozen));
 }
+// A draft that only the owner's setting asks for is stored in its own field. A version that does not know the field reads a job that
+// declared nothing, and publishes nothing; here it becomes a draft request that says who made it (publication_by).
 export function readFrozenPublication(db, requestId) {
   const row = db.prepare('SELECT fields FROM frozen_publication WHERE request_id=?').get(requestId);
-  return row ? JSON.parse(row.fields) : null;
+  if(!row) return null;
+  const {owner_setting_draft:draft,...frozen}=JSON.parse(row.fields);
+  return draft?{...frozen,publication:'draft',base_ref:draft.base_ref,publication_by:OWNER_SETTING}:frozen;
 }
 
 /**
@@ -320,6 +336,7 @@ export function publicFrozenRequirements(frozen, publication=null, planUnavailab
   const intent=publication ? publication.publication : frozen?.publication;
   const parts={
     ...(intent!==undefined?{publication:intent}:{}),
+    ...(publication?.publication_by?{publication_by:publication.publication_by}:{}),
     ...(publication?.base_ref!==undefined?{pr_base:publication.base_ref}:{}),
     ...(publication?.owner_pr_base!==undefined?{owner_pr_base:publication.owner_pr_base}:{}),
     ...(publication?.base_advance!==undefined?{base_advance:publication.base_advance}:{}),

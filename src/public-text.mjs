@@ -14,6 +14,13 @@ export const publicTitle=(title,id,local=localIdentityPattern())=>{
   const line=String(title??'').split(/\r?\n/,1)[0].trim().slice(0,120);
   return line&&!PRIVATE_TEXT.test(line)&&!local.test(line)?line:'Dalan patch '+id;
 };
+// The title of a draft that nobody asked for by name: only what the patch itself shows. The requester's title was not written for the
+// public, so it is not used here (publication_by owner_setting).
+export function changedFilesTitle(files) {
+  const plain=files.filter(file=>/^[\w@+./-]{1,80}$/.test(file)),count=`${files.length} file${files.length===1?'':'s'}`;
+  if(!plain.length) return `Change ${count}`;
+  return files.length===1?`Change ${plain[0]}`:`Change ${plain[0]} and ${files.length-1} more file${files.length===2?'':'s'}`;
+}
 export function addsLocalIdentity(patchText,files,local=localIdentityPattern()) {
   return patchText.split('\n').some(line=>line.startsWith('+')&&local.test(line))||files.some(file=>local.test(file));
 }
