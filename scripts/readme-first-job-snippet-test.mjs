@@ -54,14 +54,12 @@ for (const shell of ['bash', 'zsh']) {
   });
 }
 
-test('each trial says once how to remove it from Claude Code, and each page once how to remove it from Codex', () => {
-  for (const page of ['README.md', 'docs/getting-started.md', 'docs/service-setup.md']) {
+test('each trial says once how to remove it from Claude Code, and the pages that connect Codex how to remove it there', () => {
+  const pages = { 'README.md': [1, 0], 'docs/connect-muse-or-chatgpt.md': [1, 0], 'docs/whole-repositories.md': [0, 1], 'docs/getting-started.md': [1, 1], 'docs/service-setup.md': [1, 1] };
+  for (const [page, [claude, codex]] of Object.entries(pages)) {
     const text = fs.readFileSync(new URL(`../${page}`, import.meta.url), 'utf8');
-    // The README has two trials, each with its own folder and its own end. A person follows one of them.
-    const trials = page === 'README.md' ? text.split('<a id="other-agents"></a>') : [text];
-    assert.equal(trials.length, page === 'README.md' ? 2 : 1);
-    for (const trial of trials) assert.equal(trial.split('claude mcp remove dalan --scope local').length - 1, 1, `${page}: remove from Claude Code`);
-    assert.equal(text.split('codex mcp remove dalan').length - 1, 1, `${page}: remove from Codex`);
+    assert.equal(text.split('claude mcp remove dalan --scope local').length - 1, claude, `${page}: remove from Claude Code`);
+    assert.equal(text.split('codex mcp remove dalan').length - 1, codex, `${page}: remove from Codex`);
   }
 });
 
