@@ -147,7 +147,7 @@ try {
     } finally { await h3.close(); }
   });
 
-  await check('accepted webhook with failed sidecar proof stays uncertain, never retries, then releases and alerts once',async()=>{
+  await check('accepted webhook with failed sidecar proof stays uncertain, never retries, then releases with one line in the log and no alert',async()=>{
     const h2=await harness('ack-write'),accepted=[];
     const receiver=http.createServer(async(req,res)=>{let body='';for await(const part of req)body+=part;const parsed=JSON.parse(body);if(parsed.type==='verification'){res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({challenge:parsed.challenge}));return;}accepted.push(parsed.eventId);res.writeHead(204).end();});
     h2.sockets.add(receiver);
@@ -184,13 +184,14 @@ try {
       assert.equal(terminal.state,'uncertain_terminal');assert.equal(terminal.attempt_id,event.attempt_id);assert.equal(terminal.attempt_started_at,eventAge);
       assert.match(terminal.terminal_reason,/delivery unknown, not proven undelivered/);
       assert.deepEqual(store.db.prepare('SELECT request_id,notification_id FROM uncertain_delivery_alerts WHERE logged_at IS NULL').all().map(a=>[a.request_id,a.notification_id]),[[f.id,event.id]],'alert durably links request and notice IDs');
-      const alerts=[],publisher=http.createServer(async(req,res)=>{let body='';for await(const part of req)body+=part;if(body.startsWith('uncertain_delivery:'))alerts.push(body);res.writeHead(200).end();});
+      const alerts=[],logged=[],publisher=http.createServer(async(req,res)=>{let body='';for await(const part of req)body+=part;if(body.startsWith('uncertain_delivery:'))alerts.push(body);res.writeHead(200).end();});
       h2.sockets.add(publisher);await new Promise(resolve=>publisher.listen(0,'127.0.0.1',resolve));
       const config=join(h2.home,'event-alerts.env');await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
       const old=process.env.DOT_BRIDGE_ALERTS_FILE;process.env.DOT_BRIDGE_ALERTS_FILE=config;
-      try { await checkTestAlerts(store,()=>{});await checkTestAlerts(store,()=>{}); }
+      try { await checkTestAlerts(store,event=>logged.push(event));await checkTestAlerts(store,event=>logged.push(event)); }
       finally { if(old===undefined)delete process.env.DOT_BRIDGE_ALERTS_FILE;else process.env.DOT_BRIDGE_ALERTS_FILE=old; }
-      assert.equal(alerts.length,1,'one informational publisher alert requires no operator action');assert.match(alerts[0],/delivery unknown, not proven undelivered/);assert.match(alerts[0],/No action is required/);
+      assert.deepEqual(alerts,[],'a message whose arrival is unknown asks nothing of the owner');
+      assert.equal(logged.filter(event=>event.alert_class==='uncertain_delivery').length,1,'it is one line in the log');
       assert.equal(store.get(f.id).status,'queued','terminal notice does not change request or owner capability state');
       assert.deepEqual(accepted.filter(id=>id===event.id),[event.id],'terminal callback never retries');
       assert.deepEqual(await h2.sends(),[],'quiet webhook recovery must not send a T3 message');

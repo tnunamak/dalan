@@ -47,6 +47,11 @@ test('observed alternates, inbox, one alert, then recovery',t=>{
   assert.equal(inboxItem({request_id:id,status:'queued',inbox:{target_worker:'dot',dot_pickup_stall:notice}}).group,'dot_pickup_stall');
   const page=f.run(60_000);
   assert.equal(page.request_id,id);
+  // Held back by the limit of the day: nothing was sent, so the next sample tries again.
+  assert.equal(beginDotLivenessAlert(f.db,page),true);
+  settleDotLiveness(f.db,page.id,false,true);
+  assert.equal(f.last().alert_state,'reserved');
+  assert.equal(f.run(60_000).id,page.id);
   // Inert receiver. A lost acknowledgement is not resent and is not accepted.
   assert.equal(beginDotLivenessAlert(f.db,page),true);
   settleDotLiveness(f.db,page.id,false);

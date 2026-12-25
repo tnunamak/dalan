@@ -5280,6 +5280,13 @@ export class Store {
       AND json_extract(d.fact,'$.type')='questioned'`).get(id).n;
     return notices+questions;
   }
+  // Jobs that wait for a worker and that no worker can take: an earlier run sent a message whose arrival is still unknown, so a
+  // new claim is refused (assertNoUncertainDelivery) until somebody runs `dalan reconcile`. Starts from the few such messages.
+  jobsBlockedByUncertainDelivery() {
+    return this.db.prepare(`SELECT DISTINCT n.request_id FROM notifications n JOIN assignments a USING(request_id)
+      WHERE n.state='uncertain_terminal' AND n.kind NOT IN ('event','break') AND a.status='queued' AND a.cancelled_at IS NULL
+      AND EXISTS(SELECT 1 FROM claims c WHERE c.request_id=n.request_id) ORDER BY n.request_id`).all().map(row=>row.request_id);
+  }
   assertNoUncertainDelivery(id) { if(this.uncertainDeliveries(id)) throw new Error('uncertain_delivery: reconcile first'); }
   // A new claim_id carries the worktree (unless it starts the work over: runner-claim.mjs) and the SEALED uploads over (artifacts keep origin_claim_id and origin_epoch); check jobs, check runs and their outputs keep the claim_id they ran under.
   // Unsealed staging stays bound to the old claim: it cannot be continued, cited or sealed. Its client alias is released (client_artifact_id NULL)

@@ -274,13 +274,16 @@ export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log)
     return;
   }
   if(!attempt)return;
-  let accepted=false;
+  let accepted=false, refused=false;
   try {
-    accepted=(await sendResult('Dalan attention',
+    const result=await sendResult('Dalan attention',
       `dot_pickup_stall: job ${liveness.request_id} remained ready with a free Dot lane in successive samples over ${minutes(liveness.observed_ms)} min. Continuity between samples is unknown. See the requester inbox or dalan status --json.`,
-      `alert:dot_liveness:${liveness.id}`,{routine:true})).ok;
+      `alert:dot_liveness:${liveness.id}`,{routine:true});
+    accepted=result.ok;
+    // The limit of the day held it back before any send: the next sample tries again.
+    refused=String(result.disposition).startsWith('suppressed:');
   } catch { log({kind:'dot_liveness_alert_unconfirmed'}); }
-  finally { settleDotLiveness(store.db,liveness.id,accepted); }
+  finally { settleDotLiveness(store.db,liveness.id,accepted,refused); }
 }
 
 const activeChecks=new WeakMap();
@@ -363,11 +366,13 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // Estimated limits are metrics: reaching one pages once and holds nothing.
   const over=store.overEstimate(limits);
   const denied=status.claim_denied??{count:0,request_ids:[]};
+  const blocked=store.jobsBlockedByUncertainDelivery();
   let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[],refused:[]};}
   const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
   const firstError=steward.errors[0];
   const conditions={
     claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported a claim denial for ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}.${denied.capacity_hold_until?` A bridge re-wake hold is active (at most until ${denied.capacity_hold_until}).`:''} Inspect with dalan get ID.`},
+    delivery_blocks_job:{active:blocked.length>0,message:()=>`delivery_blocks_job: no worker can take ${blocked.length} queued job(s), because an earlier run sent a message whose arrival is unknown: ${blocked.slice(0,5).join(', ')}${blocked.length>5?` and ${blocked.length-5} more`:''}. Run dalan reconcile ID for each: it frees the job when it finds that the message arrived. When it does not, send that work again as a new job.`},
     skipped_by_worker:{active:status.skipped_by_worker.count>0,message:()=>`skipped_by_worker: the worker listed but did not claim ${status.skipped_by_worker.count} queued assignment(s) despite free lanes: ${status.skipped_by_worker.request_ids.join(', ')}. They now list after their peers; cancel and re-issue, or take the work yourself.`},
     usage_over_estimate:{routine:true,active:over.length>0,message:()=>`usage_over_estimate: ${over.map(o=>`${o.name} ${o.used}/${o.limit}${o.learned!==undefined?` (configured ${o.configured}, learned ${o.learned} from break ${o.break_id}${o.learned<o.limit?', floored':''})`:''}`).join('; ')}. Estimates only; the bridge holds no work for them. Inspect with dalan learned.`},
     subscription_lapse:{active:status.subscriptions_active>0&&expiresAt&&expiresAt-store.nowMs()<=lead},
@@ -397,7 +402,8 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
         if(published)store.db.prepare('UPDATE alert_episodes SET attention_sent_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(store.stamp(),name);
       }
     } else if(old?.active) {
-      if(old.attention_sent_at&&!unsaid) {
+      // A routine alert asked nothing of the owner, so its end is no news either and takes none of the day's places.
+      if(old.attention_sent_at&&!unsaid&&!routine) {
         const idempotencyKey=`alert:recovery:${name}:${old.started_at??old.attention_sent_at}`;
         // Close the episode unless the recovered message did not go out, as far as Dalan can tell: an uncertain send may have
         // arrived, and keeping the episode open would swallow every later occurrence of the condition.

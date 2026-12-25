@@ -88,6 +88,30 @@ await test('a message whose arrival is unknown is one line in the log, never an 
   assert.deepEqual(sent.filter(message=>/uncertain_delivery/.test(message)),[]);
 }));
 
+await test('a queued job that no worker can take, because an earlier message may have arrived, is a real alert until it is free',()=>fixture(async h=>{
+  const count=title=>h.count(title,'delivery_blocks_job'), notice=(id,kind,state)=>h.store.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES(?,?,?,?,?)').run(`${id}-${kind}`,kind,id,new Date(h.now).toISOString(),state);
+  const taken=id=>h.store.db.prepare("INSERT INTO claims(request_id,claim_id,claimant,claimed_at,state) VALUES(?,?,'fixture',?,'abandoned')").run(id,`claim-${id}`,new Date(h.now).toISOString());
+  for(const id of ['blocked','never-taken','only-a-wake','still-checked']) h.queue(id);
+  for(const id of ['blocked','only-a-wake','still-checked']) taken(id);
+  notice('blocked','t3','uncertain_terminal');notice('never-taken','t3','uncertain_terminal');notice('only-a-wake','event','uncertain_terminal');notice('only-a-wake','break','uncertain_terminal');notice('still-checked','t3','uncertain');
+  assert.deepEqual(h.store.jobsBlockedByUncertainDelivery(),['blocked']);
+  assert.throws(()=>h.store.assertNoUncertainDelivery('blocked'),/reconcile first/);
+  await h.tick();assert.equal(count('attention'),0);h.advance(30*MIN);await h.tick();await h.tick();
+  assert.equal(count('attention'),1);assert.match(h.accepted.find(n=>n.body.startsWith('delivery_blocks_job')).body,/no worker can take 1 queued job\(s\).*: blocked\. Run dalan reconcile ID/);
+  h.store.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id='blocked'").run();await h.tick();
+  assert.equal(count('recovered'),1);
+}));
+
+await test('a routine alert says nothing when it is over; a real fault does',()=>fixture(async h=>{
+  let over=[{name:'fixture_limit',used:3,limit:2}];h.store.overEstimate=()=>over;h.pause(1);h.queue('waiting');
+  await h.tick();h.advance(30*MIN);await h.tick();
+  assert.deepEqual([h.count('attention','usage_over_estimate'),h.count('attention','pause_suspected')],[1,1]);
+  over=[];h.pause(0);await h.tick();
+  assert.deepEqual([h.count('recovered','usage_over_estimate'),h.count('recovered','pause_suspected')],[0,1]);
+  over=[{name:'fixture_limit',used:3,limit:2}];await h.tick();h.advance(30*MIN);await h.tick();
+  assert.equal(h.count('attention','usage_over_estimate'),2,'the next occurrence is a new one');
+}));
+
 await test('ntfy basic auth uses the configured owner publisher',()=>fixture(async h=>{
   await h.configure(true,'NTFY_USERNAME=fixture-user\nNTFY_PASSWORD=fixture-password\n');
   assert.equal(await publishAlert('Notice','fixture',()=>{},{requirePublisher:true}),true);

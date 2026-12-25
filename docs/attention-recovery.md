@@ -27,6 +27,8 @@ places stay free for real faults. A held-back alert has the reason
 `suppressed:attention_cap_...` in `owner_attention.suppressed`, and goes out
 later if it still holds. A message whose arrival is unknown is never an alert:
 it is a line in the log, and `uncertain_terminal_deliveries` in the status.
+Only when it keeps a queued job from every worker does an alert
+(`delivery_blocks_job`) name that job. The end of a routine alert is not announced.
 
 In `owner_attention.budget`, `accepted_alerts_24h` counts notices the host
 accepted, not people who saw them. An unconfirmed send doesn't count as accepted
