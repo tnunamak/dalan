@@ -247,7 +247,10 @@ test('after the runner stopped by itself, a kept folder is read only inside the 
   assert.equal(named(busy.out()), 1, busy.out());
   await w.cli('cancel', other);
   const repaired = again(t, w, false); await repaired.says(/Waiting for jobs/); await stopRunner(repaired);
-  assert.match(repaired.out().split(`${kept}\n`)[1] ?? '', /^ +Not sent: changed files: README\.md/, repaired.out());
+  const lines = repaired.out().split('\n'), at = lines.findIndex(line => line.includes('The work is kept in') && line.endsWith(kept));
+  assert.match(lines[at + 1] ?? '', /^ +Not sent: changed files: README\.md/, repaired.out());
+  const said = lines.indexOf(`Looking at a folder that an earlier job left: ${path.join(w.runnerFiles, 'jobs', kept)}`);
+  assert.ok(said >= 0 && said < at, 'said before the look');
   assert.deepEqual(JSON.parse(fs.readFileSync(note, 'utf8')), { shut_in: true });
   for (const name of jobFolders(w)) removeAgentFolder(path.join(w.runnerFiles, 'jobs', name)); // the tests share one trial
 });
