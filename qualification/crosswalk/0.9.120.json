@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "an independent review of each part, and one of the whole release at 201124b54 with random job sequences and an update from 0.9.117 and back: no blocking finding; the change after it is the wording of the changelog that this review asked for",
-    "head_sha": "8571d47ca30eda79c95ff9f68c6f52d4db038af7",
+    "review_id": "an independent review, by reading, of the whole release at 5b4109c66 with a security reading, and by the same reviewer of the addition up to dc4912f8c: no blocking finding; the changes after it repair small findings of this review",
+    "head_sha": "dc4912f8c7f102e6296c1554bc5ac610be235032",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.120",
-    "release_id": "v0.9.119",
-    "commit": "8571d47ca30eda79c95ff9f68c6f52d4db038af7"
+    "release_id": "v0.9.120",
+    "commit": "dc4912f8c7f102e6296c1554bc5ac610be235032"
   },
   "rollback_proof": {
     "status": "not_observed",
