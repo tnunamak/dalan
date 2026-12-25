@@ -1053,5 +1053,6 @@
   "node scripts/history-thread-test.mjs",
   "node --test src/operator-pause.test.mjs",
   "node scripts/pause-end-test.mjs",
-  "node --test src/lender-record-diagnostics.test.mjs"
+  "node --test src/lender-record-diagnostics.test.mjs",
+  "node --test scripts/dalan-try-first-job-ends-test.mjs"
 ]

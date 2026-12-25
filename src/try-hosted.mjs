@@ -672,6 +672,11 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     while (!exited && !stopRequested() && !routeDied && !trialOver()) {
       if (!sdkPublished) { await Promise.race([publication.promise, untilStopRequested()]); continue; }
       const current = await keepTrying(job);
+      if (current.status === 'cancelled') {
+        say(`\nThe demo job ${requestId} was cancelled, so your agent cannot do it any more. For a new one, press Ctrl-C and start the trial again.`);
+        await untilStopRequested();
+        break;
+      }
       if (current.status === 'finished') {
         const result = String(current.report?.result ?? '');
         // Proof: this job, finished as completed, with this run's own phrase, by the one connection this owner approved.

@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { defaultPath } from './paths.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 import { bin, runner, world } from './test-support/worker-run-world.mjs';
-import { NO_WORK_YET, filesChanged, logReader, saidSomething, transcriptWorked } from './worker-signs.mjs';
+import { FREE_LIMIT_SHARED, NO_WORK_YET, filesChanged, logReader, saidSomething, transcriptWorked } from './worker-signs.mjs';
 
 const QUESTION = { inputs: [], execution_scope: 'read-only' };
 // The same agent under the name of a program that Dalan knows.
@@ -144,6 +144,8 @@ test('a trial shows the command of another agent, and starts none', async t => {
     const id = await w.send(t, mode, QUESTION), run = runner(t, as(w, 'opencode'), { env });
     assert.equal(await run.exited, 1);
     assert.equal(offer.test(run.out()), trial, run.out());
+    assert.equal(run.out().includes(FREE_LIMIT_SHARED), trial, 'whose limit it is, once and only in a trial');
+    assert.doesNotMatch(run.out(), /--unconfined/, 'the other agent is kept in its job\'s folder too');
     await w.cli('cancel', id);
   }
   assert.equal(fs.existsSync(started), false);
@@ -159,6 +161,12 @@ test('OpenCode\'s log is read in pieces, only for OpenCode, and the helper that 
   assert.equal(read('opencode', line('ef42', limit(false, `AI_RetryError: Failed after 3 attempts. Last error: ${free}`)))[1], true);
   for (const words of ['AI_APICallError: Overloaded', 'AI_APICallError: the text says Free usage limit reached.']) assert.equal(read('opencode', line('ef42', limit(false, words)))[1], false, words);
   assert.equal(read('opencode', line('ef42', limit(true, free)))[1], false);
+  // Only the limit of the free models is shared: a paid plan has its own.
+  for (const [words, shared] of [[free, true], ['AI_APICallError: OpenCode Go weekly usage limit reached. Free usage limit reached.', false]]) {
+    const log = logReader(['opencode']);
+    log.take(Buffer.from(line('ef42', limit(false, words))));
+    assert.deepEqual([log.limit, log.free], [true, shared], words);
+  }
   assert.deepEqual(read('opencode', line('ef42', 'message=init'), line('0000', limit(false, free))), ['', false]);
   // Nothing of a log line is left, also when words stand before it, when it comes in two pieces, or when the output ends inside it.
   assert.deepEqual(read('opencode', `half ${real}`, 'more timestamp=2026-12-25T13:14:0'), ['half \nmore ', true]);

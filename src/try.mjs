@@ -771,6 +771,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       let earlier = null;
       try { earlier = /^req_[0-9a-f-]{36}$/.exec(fs.readFileSync(firstJobFile, 'utf8'))?.[0]; } catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (earlier) await dalan(['cancel-if-queued', earlier]).catch(error => { if (signal?.aborted) throw error; }); // a worker may have it, or have finished it
+      // Before the first job, which a usage limit can stop: the example can then still be done with another agent.
+      const example = placeExample(home);
       const jobId = `req_${randomUUID()}`;
       fs.writeFileSync(firstJobFile, jobId, { mode: 0o600 });
       await submit(jobId);
@@ -799,7 +801,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 
       const seen = new Set();
       const tellWhenFull = fullWindowNotice(say, ownCommand('connect', 'reset'));
-      let approved = false, reminded = 0, retryNow = false;
+      let approved = false, dropped = false, reminded = 0, retryNow = false;
       let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
       const remind = current => {
         // A job that was taken and is queued again was given back: the worker's own terminal knows why.
@@ -815,20 +817,28 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
       const pendingSoon = () => keepTrying(pendingNow);
       const deadlines = new Map();
+      const stayUp = async () => { claudeShown = agent?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand, example })}`); await untilStopRequested(); };
+      // A job is queued, claimed, finished or cancelled. Only a job that has ended can be deleted, and then there is nothing to read.
+      const firstJob = () => job(jobId).catch(error => { if (/"code":"deleted"/.test(error.message)) return { status: 'deleted' }; throw error; });
       while (!exited && !stopRequested()) {
-        const current = await keepTrying(() => job(jobId));
+        const current = await keepTrying(firstJob);
         if (current.status === 'finished') {
           const reviewed = await reviewFinishedJob(jobId, current, {
             say, ask, accept: () => keepTrying(() => dalan(['decide', jobId, 'accepted'])), // the same decision again records nothing new
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) { claudeShown = agent?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand, example: placeExample(home) })}`); await untilStopRequested(); }
+          if (!stopRequested()) await stayUp();
           break;
+        }
+        // Nobody does this job any more. The trial goes on without it, and a worker that is not let in yet still can be.
+        if (current.status === 'cancelled' || current.status === 'deleted') {
+          if (!dropped) { dropped = true; say(`\nThe test job ${jobId} was ${current.status}, so no worker does it. The trial goes on without it.${approved ? '' : ' Your worker can still ask to be let in.'}`); }
+          if (approved) { await stayUp(); break; }
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
         // a retry is a new attempt that needs its own approval.
-        if (current.status === 'queued') {
+        if (current.status === 'queued' || dropped) {
           const view = await keepTrying(async () => {
             const found = await pendingNow();
             if (found.window) return found;
@@ -856,9 +866,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
               if (result === 'changed') { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
               if (result !== 'gone') {
                 if (result.replaced) say(`Replaced connection ${result.replaced}, your worker's earlier sign-in.`);
-                approved = true; say('Approved. Waiting for the worker to finish the job.');
+                approved = true; say(dropped ? 'Approved.' : 'Approved. Waiting for the worker to finish the job.');
                 // `dalan worker run` fetches the job itself. The name is the program's own claim; here it only leaves out a hint.
-                if (!promptShown && attempt.client_name !== RUNNER_NAME) sayPrompt('If you connected your agent by hand, send it:');
+                if (!dropped && !promptShown && attempt.client_name !== RUNNER_NAME) sayPrompt('If you connected your agent by hand, send it:');
               } else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
                 else say('That attempt is no longer waiting.');
@@ -873,7 +883,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             if ((await pendingSoon()).pending.some(p => !seen.has(p.code))) say('Not approved.');
             else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : [])))}${attempt.approval?.replaces ? '\nadd --replace to end the current sign-in' : ''}`);
           }
-          if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
+          if (!dropped && reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
             remind(current);
             reminded++;
             remindAt = clock.now() + DIAGNOSE_EVERY_MS;
