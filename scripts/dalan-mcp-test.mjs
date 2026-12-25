@@ -828,7 +828,7 @@ try {
   const partialRepo = await call('dalan_submit', { assignment: taskAssignment, repo: 'example/repo' });
   assert.equal(partialRepo.isError, true);
   // A repository without a base is resolved to its default branch; with no reachable GitHub it is refused before anything is sent.
-  assert.match(partialRepo.content[0].text, /could not resolve the default branch/);
+  assert.match(partialRepo.content[0].text, /could not look up the default branch of example\/repo/);
 
   // A resubmission of the same assignment is idempotent, as in the CLI.
   const again = await call('dalan_submit', { assignment, execution: 'none', priority_class: 'background', requirements: [] });

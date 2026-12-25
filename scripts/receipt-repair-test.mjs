@@ -60,14 +60,20 @@ async function check(a) {
   assert(row, `no check_runs row: ${JSON.stringify(r)}`);
   return { row, ev: JSON.parse(row.evidence), text: ws.artifact(row.output_artifact_id, a.id).bytes.toString() };
 }
-const tree = ev => ev.input_tree_sha256 ?? ev.candidate_tree_sha256;
+const tree = ev => ev.input_tree_sha256;
 const untracked = (a, folder, count) => {
   fs.mkdirSync(path.join(a.dir, folder));
   for (let i = 0; i < count; i++) fs.writeFileSync(path.join(a.dir, folder, `file-${String(i).padStart(6, '0')}.txt`), 'x\n');
 };
 // The real run, with only its stop record replaced: what a receipt says when the bridge could not prove that everything ended.
+// One stop covers the run, and every phase carries that same record (src/host-budget.mjs).
 const withUnprovenStop = async fn => {
-  ws.runConfined = async (...args) => ({ ...await Workspace.prototype.runConfined.apply(ws, args), stop: { verified: false, reason: 'test_forced_unverified', remaining_pids: [] } });
+  const stop = { verified: false, reason: 'test_forced_unverified', remaining_pids: [] };
+  ws.runConfined = async (...args) => {
+    const ran = await Workspace.prototype.runConfined.apply(ws, args);
+    for (const phase of ran.phases) assert.deepEqual(phase.stop, ran.stop, 'every phase carries the stop of the run');
+    return { ...ran, stop, phases: ran.phases.map(phase => ({ ...phase, stop })) };
+  };
   try { return await fn(); } finally { delete ws.runConfined; }
 };
 const names = x => (Array.isArray(x) ? x : x?.preview ?? []);
@@ -109,7 +115,8 @@ try {
     assert.equal(tree((await check(a)).ev), tree(withDep.ev), 'and a change in it is not seen');
     fs.writeFileSync(path.join(a.dir, 'node_modules/tracked.cjs'), 'console.log("TRACKED_V2");\n');
     const after = await check(a);
-    assert(after.text.includes('TRACKED_V2'));
+    // The private copy that a check runs in has no node_modules of the repository, tracked or not (src/host-budget-storage.py).
+    assert.doesNotMatch(after.text, /TRACKED_V/, 'the check does not get the file');
     assert.notEqual(tree(before.ev), tree(after.ev), 'a tracked file under node_modules is observed');
     assert(names(after.ev.changed_paths).includes('node_modules/tracked.cjs'));
   });

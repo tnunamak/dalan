@@ -107,7 +107,7 @@ try {
   await post({ assignment: { ...forged, requester_route: 't3_child' }, requester_route: 't3_child', route: 'work_offer', owner_token: randomBytes(32).toString('hex') });
   assert.equal(routeOf(forged.request_id), ROUTE_UNLABELLED, 'a body field must not name the route');
   // An ACP-shaped id with a token that is not the derived one is not ACP.
-  const fakeAcp = { ...job('route share: acp-shaped id, wrong token'), request_id: `acp-${randomBytes(12).toString('hex')}` };
+  const fakeAcp = { ...job('route share: acp-shaped id, wrong owner proof'), request_id: `acp-${randomBytes(12).toString('hex')}` };
   await post({ assignment: fakeAcp, owner_token: randomBytes(32).toString('hex') });
   assert.equal(routeOf(fakeAcp.request_id), ROUTE_UNLABELLED);
   // A signed-entry header with a wrong signature is ignored, and the header cannot claim a route that has its own proof.
