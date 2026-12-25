@@ -77,7 +77,7 @@ To remove the registration later, run `claude mcp remove --scope user WORKER`.
 
 ## CLI worker: opencode
 
-This recipe was tried with opencode 1.19.6, the version `npm install -g opencode-ai` gave on 2026-12-23. opencode's own free models work, so it needs no account. If `opencode --version` shows another version, check its documentation for the settings below.
+This recipe was tried with opencode 1.19.6, the version `npm install -g opencode-ai` gave on 2026-12-23. With npm 12, write `npm install -g --allow-scripts=opencode-ai opencode-ai`; without that, opencode does not start. opencode 2 is another package, `@opencode/cli`, and this recipe has not been tried with it. opencode's own free models work, so it needs no account. If `opencode --version` shows another version, check its documentation for the settings below.
 
 Give the worker a folder of its own. Settings in that folder apply only to runs started there, so your other opencode sessions do not get the worker's tools. opencode can read files in the folder, so keep secrets out of it.
 
