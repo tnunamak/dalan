@@ -10,6 +10,7 @@ import { readLines } from '../src/request-log.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { inferWorkerReport } from '../src/failure-type.mjs';
 
+// ambiguous_path and unknown_path are in older logs only.
 const preventableCodes=new Set(['unknown_scope_path','undeclared_path','ambiguous_path','unknown_path','brief_too_large','instructions_too_large','expected_output_too_large','missing_inputs','missing_scope','diff_outside_scope','contradictory_scope','output_path_taken','missing_test_scope','task_hidden','invalid_output_paths']);
 const policyDenialCodes=new Set(['sensitive_path_hard','sensitive_path','secret_content','authority_claim','output_path_sensitive']);
 const round=n=>Math.round(n*100)/100;

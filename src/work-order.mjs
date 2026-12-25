@@ -51,7 +51,7 @@ const rules = [
     if(!field) return unattributedPathReason('sensitive_path_hard',error);
     return { verdict: 'reject', code: 'sensitive_path_hard', field,
     message: `${m[1]}${field === 'scope_paths' ? '' : ` (in ${field})`} names credential, key or signing material and can never be in scope`,
-    fix: field === 'scope_paths' ? `remove ${m[1]} from scope_paths` : `remove ${m[1]} from ${field}, or reword it so it does not read as a file name` }; }],
+    fix: field === 'scope_paths' ? `remove ${m[1]} from scope_paths` : `remove ${error.sensitive_path ?? m[1]} from ${field}, or reword it so it does not read as a file name` }; }],
   [/^sensitive scope path: (.+?)(?: \((.*)\))?$/, (m, error) => { const field = refusedPathField(error);
     if(!field) return unattributedPathReason('sensitive_path',error);
     return { verdict: 'reject', code: 'sensitive_path', field,
@@ -112,9 +112,6 @@ const rules = [
   [/^(?:structured assignment requires|scope_text)/, m => ({ verdict: 'reject', code: 'invalid_schema', field: 'assignment', message: m.input, fix: 'give objective and stop_rule, or a plain brief' })],
 ];
 
-// "a, b, c" or "a, b, ..." candidates out of an ambiguity message.
-const candidatesIn = text => { const m = /\(([^)]*)\)/.exec(text); return m ? m[1].split(', ').filter(x => x && x !== '...') : []; };
-
 // One thrown error to its reasons (multi-line refusals split into one reason per problem).
 export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
@@ -149,19 +146,9 @@ export function reasonsFromError(error) {
     return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   if(error?.code==='immutable_input_unsupported'&&typeof error.reason==='string'&&typeof error.fix==='string')
     return [{verdict:'reject',code:error.code,field:'inputs',reason:error.reason,message:error.detail,fix:error.fix}];
-  const out = [];
-  const lines = message.split('\n');
-  if (lines.some(l => /^(?:undeclared instruction path|ambiguous |unknown bare filename)/.test(l))) {
-    for (const line of lines) {
-      let m;
-      if ((m = /^undeclared instruction path: (.+)$/.exec(line))) out.push({ verdict: 'clarify', code: 'undeclared_path', field: 'scope_paths', message: line,
-        fix: error.suggested_scope_paths ? `add ${list(m[1]).join(', ')} to scope_paths (corrected scope_paths: ${JSON.stringify(error.suggested_scope_paths)}), or remove the mention from the brief` : `remove ${m[1]} from the brief, or name the repository file that scope_paths should hold`, ...(error.suggested_scope_paths ? { suggested_scope_paths: error.suggested_scope_paths } : {}) });
-      else if ((m = /^(ambiguous (?:bare filename|abbreviated path)) "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'ambiguous_path', field: 'brief', message: line, candidates: candidatesIn(line),
-        fix: `write the full repository path of the one you mean instead of "${m[2]}"` });
-      else if ((m = /^unknown bare filename "([^"]+)"/.exec(line))) out.push({ verdict: 'clarify', code: 'unknown_path', field: 'brief', message: line, candidates: [], fix: `write the full repository path of ${m[1]} (use output_paths for a new file); attach the source if outside the checkout, or use external:${m[1]} for context only` });
-    }
-    return out;
-  }
+  const undeclared = /^undeclared instruction path: (.+)$/.exec(message);
+  if (undeclared) return [{ verdict: 'clarify', code: 'undeclared_path', field: 'scope_paths', message,
+    fix: `remove ${undeclared[1]} from the brief, or use a valid repository-relative reference` }];
   const unknown = /^unknown scope path: (.+)$/.exec(message);
   if (unknown) {
     const paths = list(unknown[1]);

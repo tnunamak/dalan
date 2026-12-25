@@ -28,6 +28,11 @@ You can try Dalan with the agent that you have, install it with two commands, an
 - **When the first download of a large repository takes too long, Dalan says so.** It stops after two minutes, and sending the job again most likely fails the same way. The message now says this and links to a way that works today: download the repository once yourself. Before, you read only `mirror fetch timed out`.
 - **A pause ends by itself.** `dalan pause` lasts 60 minutes, or as long as you say with `--for 30m` or `--until`, at most 24 hours. Then jobs go out again, also after a restart. `dalan status` shows when. Before, a forgotten pause held all jobs until somebody ran `dalan resume`.
 - **A worker that is asked for a change is told that it may make it.** When you do not say where tests run and your computer has no approved check, the worker may run them on its own machine. With `--execution none` it hands in the change untested and says so. Before, some workers read such a job as a ban and returned nothing.
+- **A file name in the text of a job no longer stops it.** "Fix the login test. Do not touch CHANGELOG.md." was refused, because that file is not among the files the job may change. Now the job is sent, with a warning that naming a file gives no access to it. For a job that changes code, `scope_paths` and `output_paths` alone decide what it may change. A job that only reads can still get the files that you name in its text. Names of secret files and paths outside the repository are refused as before.
+- **A second installation with `--home` leaves the first one in use.** Before, every plain `dalan` command went to the new one, and your jobs and connections seemed to be gone. Now the install says which one plain commands use, and each command that it prints names the new one.
+- **`dalan checks enable --yes` restarts the service also when the setting was already there.** Before, a setting that the running service did not use yet stayed without effect.
+- **On a Mac, uninstalling stops the background programs before it gives up the public address.**
+- **A failed `dalan service ... --json` prints its error as JSON.**
 
 ## 0.9.119
 

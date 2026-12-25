@@ -103,6 +103,11 @@ try {
   assert.ok(offered.filled_in?.some(line => line.includes(featureSha)), JSON.stringify(offered.filled_in));
   const offer = async (request_id, inputs, extra = {}) => (await client.callTool({ name: 'dalan_work_offer', arguments: { worker: 'dot', execution: 'none',
     assignment: { ...job(request_id, inputs), ...extra } } }, undefined, { timeout: 60000 })).structuredContent;
+  // A warning about the job reaches the sender of an offer too. The brief of an offer is private text, which Dalan does not search
+  // for file names; it does search the expected result.
+  const noted = await offer('mcp_offer_warning', [{ ...pinned }], { scope_paths: ['README.md'], expected_output: 'One paragraph, as in other.txt.' });
+  assert.equal(noted.status, 'queued', JSON.stringify(noted));
+  assert.ok(noted.submission_warnings?.some(line => /other\.txt.*gives no access/.test(line)), JSON.stringify(noted));
   // The older entry with scope_paths is a repository job too: it is pinned and sent, not refused as having no repository.
   const scoped = await offer('mcp_alias_scoped', [{ kind: 'repo', repo: 'test/fixture', ref: 'feature' }], { scope_paths: ['README.md'] });
   assert.equal(scoped.status, 'queued', JSON.stringify(scoped));

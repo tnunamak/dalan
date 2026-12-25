@@ -160,7 +160,7 @@ try {
       assert.deepEqual(admitted(scoped).scope_paths,scopedFiles);
       assertNoLocalMarker(scoped);
       assert.equal(git('show', `${scoped.inputs[0].base_sha}:a.txt`), 'base');
-      assert.throws(() => admitted({ ...scoped, brief: scoped.brief + '\n\nInspect src/neighbor.mjs.' }), /undeclared instruction path/i);
+      assert.deepEqual(admitted({ ...scoped, brief: scoped.brief + '\n\nInspect src/neighbor.mjs.' }).scope_paths, scopedFiles);
       for(const brief of ['[dalan-read] a.txt',`[dalan-read] acme/packer@${base.slice(0,7)} a.txt`,`Review this.\n${line}`,`${line}\n${line}`,`[dot-build] a.txt\n${line}`,`${line}\n[dot-build] a.txt`]) {
         await assert.rejects(prepareAssignment({...request,brief},allow),/first-line.*dalan-read/i);
       }
