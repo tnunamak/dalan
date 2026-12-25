@@ -232,6 +232,18 @@ test('a new folder does not keep the home of another Dalan, which would run that
   for(const h of ['claude','codex']) assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.home,'requester-integrations/0.9.124',h,'plugins/dalan/.mcp.json'),'utf8')).mcpServers.dalan.env,{DALAN_TOOLS:'full',DALAN_REQUESTER_CONTEXT_ROOT:context});
 }));
 
+test('status does not promise a folder when the update cannot tell which plugin in Dalan\'s own home is used',byHand(async f=>{
+  assert.equal(f.status().claude_code.update_builds_folder,true);
+  const second=path.join(f.home,'requester-integrations/market-0.9.85');fs.cpSync(f.folder.claude,second,{recursive:true});
+  f.put(path.join(second,'.claude-plugin/marketplace.json'),{name:'dalan-dev',plugins:[{name:'dalan',source:'./plugins/dalan'}]});
+  const row=folder=>({source:{source:'directory',path:folder},installLocation:folder});
+  f.put(path.join(f.home,'.claude/plugins/known_marketplaces.json'),{'dalan-local':row(f.folder.claude),'dalan-dev':row(second)});
+  await f.prepare();
+  assert.deepEqual(fs.readdirSync(path.join(f.home,'requester-integrations/0.9.124')).filter(name=>!name.startsWith('.')),['codex'],'the update builds none for Claude Code');
+  assert.equal(f.status().claude_code.update_builds_folder,undefined);
+  assert.equal(f.status().codex.update_builds_folder,true);
+}));
+
 test('a folder that cannot be built for the person\'s settings is a warning; for Dalan\'s own home it stops the update',byHand(async f=>{
   const warnings=[], build=(home,account)=>prepareRequesterPlugins({home,candidate,version:'0.9.124',account,warn:text=>warnings.push(text)});
   fs.chmodSync(path.join(f.home,'requester-integrations'),0o775);
