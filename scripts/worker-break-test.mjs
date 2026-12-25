@@ -370,7 +370,7 @@ try {
     const over=s.overEstimate(limits);
     assert(over.some(x=>x.name==='tool_calls_per_24h'&&x.used>=2500&&x.limit===2500&&x.configured===10000&&x.learned===33&&x.break_id===b.id),'learned over estimate: '+JSON.stringify(over));
     assert(!s.rollingUsage(limits).rewake_throttled&&!s.rollingUsage(limits).submit_throttled,'a learned limit held work');
-    // alert: one usage_over_estimate page while it is reached, one recovery after clear
+    // alert: one usage_over_estimate page while it is reached, and no word when it is over, because it asked nothing of the owner
     const received=[];const server=http.createServer(async(req,res)=>{let body='';for await(const b of req)body+=b;received.push({title:req.headers.title,body});res.writeHead(200).end('ok');});
     await new Promise(r=>server.listen(0,'127.0.0.1',r));
     await writeFile(join(home,'alerts.env'),`NTFY_URL=http://127.0.0.1:${server.address().port}/t\n`,{mode:0o600});
@@ -381,13 +381,13 @@ try {
     assert(pages().length===1&&/^usage_over_estimate: (?:tool_calls_per_hour \d+\/1000; )?tool_calls_per_24h 25\d\d\/2500 \(configured 10000, learned 33 from break \d+, floored\)\. Estimates only; the bridge holds no work for them\./.test(pages()[0].body),'over-estimate alert: '+JSON.stringify(received));
     now+=61*MIN;const cleared=s.clearLearnedLimits();/* the hour leaves the window; only the learned 24 h estimate was still reached */
     await checkTestAlerts(s,()=>{});
-    assert(pages().length===2&&pages()[1].title==='Dalan recovered','over-estimate recovery alert: '+JSON.stringify(pages()));
+    assert(pages().length===1,'over-estimate recovery stays quiet: '+JSON.stringify(pages()));
     await new Promise(r=>server.close(r));
     assert(cleared.cleared>0&&s.learnedLimits().length===0&&s.overEstimate(limits).length===0,'clear learned: '+JSON.stringify(cleared));
     u=s.rollingUsage(limits);assert(u.max_tool_calls_per_24h===10000,'clear did not restore configured: '+JSON.stringify(u));
     s.db.close();
   }
-  log('learned limits: only owner-confirmed breaks learn, effective limits floored at 25% of configured, a reached learned limit pages once (usage_over_estimate) and recovers, clear restores configured');
+  log('learned limits: only owner-confirmed breaks learn, effective limits floored at 25% of configured, a reached learned limit pages once (usage_over_estimate) and ends quietly, clear restores configured');
   {
   }
   log('response bytes: recorded per subject, tool and minute; no re-wake at/over max_response_bytes_per_hour, re-wake under it and after the hour; explain and status show bytes');

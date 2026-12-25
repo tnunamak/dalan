@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { parseYamlStrict, yamlCollectionStyle, yamlEntryStyle } from './yaml-subset.mjs';
+import { PlainWord, readYaml } from './strict-yaml.mjs';
 import { sensitivePolicyPaths, withheldRepoPath } from './submission-policy.mjs';
 import { hash, failure, markUsed, addScratchMountpoints, repairScratchMountpoints, readRegular, checkDirectory, checkParents, validateTree, freezeTree, thawTree, shellQuote, prepareInChild, preparedNodeStore } from './prepared-node-modules.mjs';
 
@@ -18,127 +18,59 @@ const safeImporter = value => typeof value === 'string' && value.split('/').ever
 const SETTINGS_FILES = ['.npmrc', '.pnpmfile.cjs', '.pnpmfile.mjs', 'pnpmfile.cjs'];
 // pnpm-workspace.yaml is an allow-list, not a deny-list: pnpm reads any top-level key as a setting, and quoted or flow-style spellings of
 // registry, pnpmfile or configDependencies keys are real settings that run repository code or reach other hosts. A key that is not here,
-// or any YAML shape outside the strict subset, makes the repository unsupported.
+// or a YAML form that two parsers may read differently (strict-yaml.mjs), makes the repository unsupported.
 // Workspace links/preferences affect resolution only, verifyDepsBeforeRun is not used by fetch/install, and permissions
 // accepts build choices (ignored with scripts off) and explicit skill denials; the stage enables no skill links.
 // Lifecycle scripts stay disabled for both commands.
 const WORKSPACE_KEYS = new Set(['packages', 'catalog', 'catalogs', 'overrides', 'publicHoistPattern', 'hoistPattern', 'childConcurrency', 'allowBuilds', 'onlyBuiltDependencies', 'ignoredBuiltDependencies', 'neverBuiltDependencies', 'minimumReleaseAge', 'minimumReleaseAgeExclude', 'linkWorkspacePackages', 'preferWorkspacePackages', 'verifyDepsBeforeRun', 'permissions']);
 // package.json#pnpm: the same rule for the root manifest's `pnpm` block.
 const MANIFEST_PNPM_KEYS = new Set(['overrides', 'onlyBuiltDependencies', 'ignoredBuiltDependencies', 'neverBuiltDependencies', 'allowBuilds', 'peerDependencyRules']);
-// The legacy lock reader still uses literal text and refuses backslashes.
-const YAML_ESCAPE_REASON = 'escape sequences in pnpm-lock.yaml or pnpm-workspace.yaml are unsupported';
-// Inspect token starts, not characters inside a quoted string, comment or plain scalar (such as packages/*).
-// Apply the same narrow guard to the block layout and the inline collections in pnpm's output.
-const YAML_FEATURE_REASON = 'a YAML shape this reader does not understand: YAML anchors, aliases, tags, explicit keys and block scalars are unsupported';
-// The line readers split on LF (and CRLF). YAML also breaks lines on a bare CR, NEL, LS and PS, which would hide a key from them.
-const YAML_BREAK_REASON = 'line breaks other than LF or CRLF in pnpm-lock.yaml or pnpm-workspace.yaml are unsupported';
-function yamlFeatureReason(text) {
-  if (text.includes('\\')) return YAML_ESCAPE_REASON;
-  if (/\r(?!\n)|[\u0085\u2028\u2029]/.test(text)) return YAML_BREAK_REASON;
-  let flowDepth = 0, jsonKey = false;
-  for (const rawLine of text.split(/\r\n?|\n/)) {
-    const line = rawLine.replace(/^\uFEFF/, '').replace(/^---(?=\s|$)/, '');
-    let nodeStart = true;
-    if (!flowDepth) jsonKey = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i], next = line[i + 1] ?? '';
-      if (/\s/.test(ch)) continue;
-      if (ch === '#' && (nodeStart || /\s/.test(line[i - 1] ?? ''))) break;
-      if (nodeStart) {
-        const separated = !next || /\s/.test(next);
-        if ('&*!|>'.includes(ch) || ch === '?' && (separated || flowDepth && /[\[\]{},]/.test(next))) return YAML_FEATURE_REASON;
-        if (ch === '-' && separated) continue;
-        if (ch === "'" || ch === '"') {
-          while (++i < line.length) {
-            if (line[i] !== ch) continue;
-            if (ch === "'" && line[i + 1] === "'") { i++; continue; }
-            break;
-          }
-          if (i === line.length) return 'a YAML shape this reader does not understand: multiline quoted scalars are unsupported';
-          nodeStart = false; jsonKey = true; continue;
-        }
-        if (ch === '{' || ch === '[') { flowDepth++; jsonKey = false; continue; }
-      }
-      if (flowDepth && (ch === '}' || ch === ']')) { flowDepth--; nodeStart = false; jsonKey = true; continue; }
-      if (ch === ':' && (!next || /\s/.test(next) || flowDepth && (jsonKey || /[\[\]{},]/.test(next))) ||
-          flowDepth && ch === ',') {
-        nodeStart = true; jsonKey = false; continue;
-      }
-      nodeStart = false; jsonKey = false;
-    }
-  }
-  return null;
-}
-const workspaceRootReason = 'pnpm-workspace.yaml must start with an unindented mapping key';
 const workspaceShapeReason = 'pnpm-workspace.yaml has a shape this reader does not understand';
 const workspaceSettingReason = key => 'pnpm-workspace.yaml has an unsupported ' + key + ' setting';
+// A rule about a setting takes only a real true or false: the text 'false' counts as true in some versions of pnpm.
+const isBoolean = value => value === true || value === false;
+// pnpm also looks for packages outside the repository when a glob says so. A group such as `.{.,}/x` can spell `..` too, so a group and a full stop together count.
+const leavesRepository = spec => {
+  const glob = spec.replace(/^(!?)\.\/(?!\/)/, '$1'); // `./packages/*` is the same as `packages/*`
+  return /^!?\s*(?:\/|~|[A-Za-z]:)|\\|\.\./.test(glob) || /[{([]/.test(glob) && glob.includes('.');
+};
 function parseWorkspaceYaml(yaml) {
-  const text = String(yaml);
-  const { docs, error } = parseYamlStrict(text);
-  if (error) {
-    if (error === 'a YAML document must start without indentation') return { error: workspaceRootReason };
-    // Retain established diagnostics for workspace YAML that the strict parser
-    // already refused. The lock reader still uses this guard independently.
-    return { error: (text.length <= 1024 * 1024 && yamlFeatureReason(text)) || workspaceShapeReason + ': ' + error };
-  }
+  const { docs, error } = readYaml(String(yaml));
+  if (error) return { error: workspaceShapeReason + ': ' + error };
   if (docs.length > 1) return { error: 'pnpm-workspace.yaml must contain one document' };
-  if (!docs.length || yamlEntryStyle(docs, 0) === 'empty') return { workspace: new Map(), globs: [] };
-  const [workspace] = docs;
-  if (!(workspace instanceof Map)) return { error: Array.isArray(workspace) ? workspaceRootReason : workspaceShapeReason };
-  if (yamlCollectionStyle(workspace) !== 'block') return { error: workspaceShapeReason };
+  const workspace = docs[0] ?? new Map();
+  if (!(workspace instanceof Map)) return { error: 'pnpm-workspace.yaml must be a mapping of settings' };
 
   for (const [key, value] of workspace) {
     if (!WORKSPACE_KEYS.has(key)) return { error: 'pnpm-workspace.yaml sets ' + key + ', which is unsupported' };
-    if (['verifyDepsBeforeRun', 'preferWorkspacePackages', 'linkWorkspacePackages'].includes(key)) {
-      const accepted = key === 'linkWorkspacePackages' ? ['true', 'false', 'deep'] : ['true', 'false'];
-      if (yamlEntryStyle(workspace, key) !== 'plain' || !accepted.includes(value))
-        return { error: workspaceSettingReason(key) };
-    }
-    if (key !== 'permissions') continue;
-    if (yamlEntryStyle(workspace, key) === 'empty') continue;
-    if (!(value instanceof Map) || value.size > 0 && yamlCollectionStyle(value) !== 'block')
-      return { error: workspaceSettingReason(key) };
+    if (['verifyDepsBeforeRun', 'preferWorkspacePackages', 'linkWorkspacePackages'].includes(key) &&
+        !isBoolean(value) && !(key === 'linkWorkspacePackages' && value === 'deep')) return { error: workspaceSettingReason(key) };
+    if (key !== 'permissions' || value === null) continue;
+    if (!(value instanceof Map)) return { error: workspaceSettingReason(key) };
     for (const [owner, fields] of value) {
       const error = 'pnpm-workspace.yaml has an unsupported permissions shape';
       if (!PACKAGE_NAME.test(owner)) return { error };
-      if (yamlEntryStyle(value, owner) === 'empty') continue;
-      if (!(fields instanceof Map) || yamlCollectionStyle(fields) !== 'block') return { error };
+      if (fields === null) continue;
+      if (!(fields instanceof Map)) return { error };
       for (const [field, enabled] of fields) {
-        if (!['build', 'skills'].includes(field) || yamlEntryStyle(fields, field) !== 'plain' ||
-            !['true', 'false'].includes(enabled)) return { error };
-        if (field === 'skills' && enabled === 'true')
-          return { error: 'pnpm-workspace.yaml cannot enable skill linking during preparation' };
+        if (!['build', 'skills'].includes(field) || !isBoolean(enabled)) return { error };
+        if (field === 'skills' && enabled) return { error: 'pnpm-workspace.yaml cannot enable skill linking during preparation' };
       }
     }
   }
-  const globs = workspace.get('packages');
-  if (globs != null && (!Array.isArray(globs) || globs.some(glob => typeof glob !== 'string')))
-    return { error: workspaceSettingReason('packages') };
-  return { workspace, globs: globs ?? [] };
+  const globs = workspace.get('packages') ?? [];
+  if (!Array.isArray(globs) || globs.some(glob => typeof glob !== 'string')) return { error: workspaceSettingReason('packages') };
+  if (globs.some(leavesRepository)) return { error: 'pnpm-workspace.yaml names packages outside the repository, or in a form that may reach outside it' };
+  return { workspace, globs };
 }
 
 export function workspaceYamlReason(yaml) {
   return parseWorkspaceYaml(yaml).error ?? null;
 }
 
-const LOCAL = /(?:^|[\s'"@])file:/i;
-const OTHER_RESOLUTION = /(?:^|[\s{,])['"]?(?:tarball|directory|repo|commit|url)['"]?\s*:\s|\btype\s*:\s*['"]?(?:git|directory|binary|variations)\b/;
+const LOCAL = /(?:^|[\s'"(@])file:/i;
 const UNSUPPORTED_RESOLUTION = 'local file or directory, git and URL dependencies (and downloaded runtimes) are unsupported';
 const PACKAGE_NAME = /^(?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+$/;
-const scalar = value => {
-  const v = value.trim();
-  if (v.startsWith("'") || v.startsWith('"')) {
-    if (v.at(-1) !== v[0]) return null;
-    const body = v.slice(1, -1);
-    return body.includes(v[0]) || body.includes('\\') ? null : body;
-  }
-  return v;
-};
-const mapping = text => {
-  // pnpm leaves a key unquoted when it can, so `tiny@file:vendor/tiny.tgz:` is one key: an unquoted key ends at the first colon followed by space or end of line.
-  const entry = /^(?:'([^']+)'|"([^"]+)"|([^\s'":#].*?)):(?:\s+(.*)|\s*$)/.exec(text);
-  return entry ? [entry[1] ?? entry[2] ?? entry[3], entry[4] ?? ''] : null;
-};
 // An importer version or snapshot may append one or more registry peer
 // identities. Parse only canonical package@semver groups and never treat
 // peer syntax as an archive location or as its integrity declaration.
@@ -151,15 +83,14 @@ function stripArchivePeerSuffix(spec) {
   return spec.slice(0,end);
 }
 function localArchive(value, importer = '.', allowPeerSuffix = false) {
-  const raw = scalar(value);
-  const spec = allowPeerSuffix ? stripArchivePeerSuffix(raw) : raw;
+  const spec = allowPeerSuffix ? stripArchivePeerSuffix(value) : value;
   const match = /^(?:(.+)@)?file:(\S+)$/.exec(spec ?? '');
   const name = match?.[1] ?? null;
   const suffix = match?.[2]?.replace(/^\.\//, '');
   // An importer's specifier is relative to the importer and may climb to a tarball elsewhere in the repository
   // (`file:../../vendor/x.tgz`); after joining, the path must still be a plain repository-relative path.
   const file = suffix && importer !== '.' && !suffix.startsWith('/') ? path.posix.normalize(importer + '/' + suffix) : suffix;
-  if (!file?.endsWith('.tgz') || !safeImporter(file) || name && !PACKAGE_NAME.test(name))
+  if (!file?.endsWith('.tgz') || !safeImporter(file) || name && !isDependencyName(name))
     throw new Error(UNSUPPORTED_RESOLUTION + ': a file: dependency must name a relative in-tree .tgz');
   if (file.split('/').some(part => part.startsWith('.') || part.toLowerCase() === 'node_modules') || withheldRepoPath(file))
     throw new Error('local .tgz archive paths cannot be hidden or sensitive');
@@ -171,17 +102,11 @@ function sha512SRI(value) {
   return bytes.length === 64 && bytes.toString('base64') === encoded;
 }
 function localResolution(heading, resolution) {
-  const fields = new Map();
-  for (const entry of resolution) {
-    const parsed = mapping(entry);
-    if (!parsed || fields.has(parsed[0])) throw new Error(UNSUPPORTED_RESOLUTION);
-    fields.set(...parsed);
-  }
-  if (fields.size !== 2 || !fields.has('tarball') || !sha512SRI(scalar(fields.get('integrity') ?? '')))
+  if (!(resolution instanceof Map) || resolution.size !== 2 || typeof resolution.get('tarball') !== 'string' || !sha512SRI(resolution.get('integrity')))
     throw new Error(UNSUPPORTED_RESOLUTION + ': a local .tgz needs one sha512 integrity and no other resolution fields');
-  const archive = localArchive(fields.get('tarball')), declared = localArchive(heading);
+  const archive = localArchive(resolution.get('tarball')), declared = localArchive(heading);
   if (archive.name || !declared.name || archive.file !== declared.file) throw new Error('local .tgz package key and tarball resolution disagree');
-  return { ...declared, integrity: scalar(fields.get('integrity')) };
+  return { ...declared, integrity: resolution.get('integrity') };
 }
 function requireArchive(archives, value, knownName = null) {
   const archive = archives.get(value.file);
@@ -190,131 +115,184 @@ function requireArchive(archives, value, knownName = null) {
   return archive;
 }
 
-// Only pnpm's explicit v9 forms are accepted: importer specifiers are relative to the importer; versions,
-// overrides, package/resolution and snapshot references are relative to the repository. Unknown local forms refuse.
-// Until a pinned YAML 1.2 parser is available, decline spellings that
-// the line-based admission reader cannot unambiguously re-report. This is
-// a temporary narrowing guard, not a YAML parser.
-function unsupportedCriticalLockKey(line) {
-  const trimmed=line.trimStart();
-  const key=/^(?:'([A-Za-z]+)'|"([A-Za-z]+)"|([A-Za-z]+))[ \t]*:(?=\s|$)/.exec(trimmed);
-  const name=key?.[1]??key?.[2]??key?.[3];
-  if(['specifier','version','patchedDependencies','integrityTarget','settings'].includes(name) && key[0]!==name+':')
-    return 'pnpm lock uses a non-canonical '+name+' key';
-  if(name==='settings' && /^\s*\{/.test(trimmed.slice(key[0].length)))
-    return 'inline pnpm lock settings are unsupported';
-  return null;
+// The lock is read as YAML values, and each value that says where a package comes from must have one of the forms below. Anything else is
+// refused, so a new or misspelt form of a git, URL, runtime, directory or link source stops here instead of reaching pnpm.
+const LOCK_KEYS = new Set(['lockfileVersion', 'settings', 'catalogs', 'overrides', 'packageExtensionsChecksum', 'pnpmfileChecksum', 'patchedDependencies', 'ignoredOptionalDependencies', 'importers', 'packages', 'snapshots', 'time']);
+const DEPENDENCY_GROUPS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+const LOCK_BYTES = 8 * 1024 * 1024;
+// `1.2.3`, `name@1.2.3` (an alias or a package key), each with the peers it was resolved with: `1.2.3(react@19.0.0(x@1.0.0))`. No colon, so no address.
+const REGISTRY_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*(?:\([A-Za-z0-9@/._+~()=-]*\))?$/;
+// pnpm makes a directory with the name of each dependency, so a name such as `../x` would be written outside the prepared tree.
+const DEPENDENCY_NAME = /^(?:@(?!\.)[A-Za-z0-9_.~-]+\/)?(?![._])[A-Za-z0-9_.~-]+$/;
+const isDependencyName = name => DEPENDENCY_NAME.test(name) && !name.split('/').some(part => part.toLowerCase() === 'node_modules');
+const checkDependencyName = name => {
+  if (!isDependencyName(name)) throw new Error('the pnpm lock has an unsupported dependency name: ' + JSON.stringify(name.slice(0, 80)));
+};
+const registryKey = value => {
+  const at = value.indexOf('@', 1), name = value.slice(0, at);
+  return at > 0 && isDependencyName(name) && REGISTRY_VERSION.test(value.slice(at + 1));
+};
+// The fields that pnpm writes for a package and for a snapshot. pnpm joins the two entries of one package, the snapshot last, so a field in the
+// wrong place (a `resolution` in a snapshot, `dependencies` in a package) would replace what was checked here.
+const PACKAGE_FIELDS = new Set(['resolution', 'engines', 'cpu', 'os', 'libc', 'hasBin', 'peerDependencies', 'peerDependenciesMeta', 'bundledDependencies', 'deprecated']);
+const SNAPSHOT_GROUPS = ['dependencies', 'optionalDependencies'];
+const SNAPSHOT_FIELDS = new Set([...SNAPSHOT_GROUPS, 'transitivePeerDependencies', 'optional']);
+const checkFields = (entry, allowed, where) => { for (const field of entry.keys()) if (!allowed.has(field)) throw new Error('the pnpm lock has an unsupported ' + field + ' field in a ' + where); };
+// Two settings that pnpm copies from a package.json into its importer. `publishDirectory` names a folder inside the package; `built` counts for
+// nothing here, because no build script runs. `injected` would copy a workspace package from its folder, so it stays refused.
+const importerSettingAllowed = (field, value) => field === 'publishDirectory' ? safeImporter(value) :
+  field === 'dependenciesMeta' && value instanceof Map && [...value].every(([name, meta]) => isDependencyName(name) && meta instanceof Map && [...meta].every(([key, on]) => key === 'built' && isBoolean(on)));
+// A lock that names one package in `snapshots` and not in `packages` gives no checked source for it.
+const checkSnapshotKey = (key, packages) => {
+  if (!registryKey(key)) throw new Error(UNSUPPORTED_RESOLUTION);
+  if (!packages.has(key.replace(/\(.*$/, ''))) throw new Error('the pnpm lock has a snapshot without its package');
+};
+const PLAIN_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/;
+const mapAt = (value, where) => {
+  if (value === null || value === undefined) return new Map();
+  if (!(value instanceof Map)) throw new Error('the pnpm lock has an unsupported ' + where + ' shape');
+  return value;
+};
+const hasLocal = value => typeof value === 'string' ? LOCAL.test(value) : Array.isArray(value) ? value.some(hasLocal) :
+  value instanceof Map && [...value].some(([key, child]) => LOCAL.test(key) || hasLocal(child));
+// For the parts of a lock that name no package source: a local path in one of them is a form this reader does not know.
+const refuseLocal = value => { if (hasLocal(value)) throw new Error(UNSUPPORTED_RESOLUTION); };
+function registryResolution(key, resolution) {
+  if (!registryKey(key) || !(resolution instanceof Map) || resolution.size !== 1 || typeof resolution.get('integrity') !== 'string') throw new Error(UNSUPPORTED_RESOLUTION);
+}
+
+// pnpm 11 and later put a first document in front of the project's own: the pnpm release that the project pins. pnpm finds the border by the
+// text line `---`, not by reading YAML, so the text must show the same border that the reader found.
+function projectLock({ docs, text }) {
+  const markers = text.split('\n').filter(line => /^(?:---|\.\.\.)/.test(line));
+  if (docs.length === 1 && !markers.length) return docs[0];
+  if (docs.length !== 2 || markers.length !== 2 || markers.some(line => line !== '---') || !text.startsWith('---\n'))
+    throw new Error('pnpm-lock.yaml must hold one document, or the two that pnpm writes');
+  const release = mapAt(docs[0], 'first document');
+  for (const key of release.keys()) if (!['lockfileVersion', 'importers', 'packages', 'snapshots'].includes(key)) throw new Error('the first document of the pnpm lock has an unsupported ' + key + ' section');
+  const checkRelease = (name, version) => {
+    // `@pnpm/exe` of pnpm 11 needs `detect-libc` and `@reflink/*`.
+    if (!/^(?:pnpm|detect-libc|@(?:pnpm|reflink)\/[a-z0-9][a-z0-9.-]*)$/.test(name) || typeof version !== 'string' || !PLAIN_VERSION.test(version)) throw new Error('the first document of the pnpm lock may name only a release of pnpm and what it needs');
+  };
+  for (const [name, content] of mapAt(release.get('importers'), 'importers')) {
+    const importer = mapAt(content, 'importer');
+    if (name !== '.' || mapAt(importer.get('configDependencies'), 'configDependencies').size) throw new Error('configDependencies are unsupported');
+    checkFields(importer, new Set(['configDependencies', 'packageManagerDependencies']), 'first document importer');
+    for (const [dep, value] of mapAt(importer.get('packageManagerDependencies'), 'packageManagerDependencies')) {
+      const entry = mapAt(value, 'dependency');
+      checkFields(entry, new Set(['specifier', 'version']), 'pnpm release');
+      checkRelease(dep, entry.get('version'));
+      if (entry.get('specifier') !== entry.get('version')) throw new Error('the first document of the pnpm lock must pin one exact release of pnpm');
+    }
+  }
+  refuseLocal(release);
+  const packages = mapAt(release.get('packages'), 'packages');
+  const checkReleaseKey = key => { const at = key.lastIndexOf('@'); checkRelease(key.slice(0, at), key.slice(at + 1)); };
+  for (const [key, value] of packages) {
+    const entry = mapAt(value, 'package');
+    checkReleaseKey(key); checkFields(entry, PACKAGE_FIELDS, 'package'); registryResolution(key, entry.get('resolution'));
+  }
+  for (const [key, value] of mapAt(release.get('snapshots'), 'snapshots')) {
+    const entry = mapAt(value, 'snapshot');
+    checkReleaseKey(key); checkSnapshotKey(key, packages); checkFields(entry, SNAPSHOT_FIELDS, 'snapshot');
+    for (const group of SNAPSHOT_GROUPS) for (const [dep, version] of mapAt(entry.get(group), group)) checkRelease(dep, version);
+  }
+  return docs[1];
 }
 
 export function parseLock(lockText) {
-  const raw = String(lockText).replace(/^\uFEFF/u, ''), feature = yamlFeatureReason(raw);
-  if (feature) return { error: feature };
-  const critical=raw.split(/\r?\n/).map(unsupportedCriticalLockKey).find(Boolean);
-  if(critical) return {error:critical};
-  const text = raw.replace(/\r\n/g, '\n'), divider = text.lastIndexOf('\n---\n');
-  const environment = divider < 0 ? '' : text.slice(0, divider);
-  const lines = text.slice(divider + 1).split('\n');
-  const version = lines.find(line => /^lockfileVersion:/.test(line));
-  if (!version || !/^lockfileVersion:\s*['"]?9\.\d+['"]?\s*$/.test(version)) return { error: 'only pnpm lockfiles of version 9 are supported' };
-  if (!lines.some(line => /^importers:\s*$/.test(line))) return { error: 'the pnpm lock has no importers block' };
-  if (/\bgitHosted\b/.test(text)) return { error: 'git-hosted dependencies are unsupported; vendor the package as an in-repo .tgz' };
-  if (environment.split('\n').some(line => LOCAL.test(line) || OTHER_RESOLUTION.test(line))) return { error: UNSUPPORTED_RESOLUTION };
-  const importers = [], links = [], archives = new Map(), requests = new Map(), overrideArchives = new Map(), references = [];
-  let section = '', current = null, group = null, requested = null;
+  const read = readYaml(String(lockText), { maxBytes: LOCK_BYTES });
+  if (read.error) return { error: 'pnpm-lock.yaml has a shape this reader does not understand: ' + read.error };
+  const importers = [], links = [], archives = new Map(), requests = [], overrideArchives = new Map(), references = [], importerLinks = new Map();
+  // Where one dependency comes from: a workspace link and an in-repo archive are collected and checked, the rest must be a registry version.
+  const source = (value, importer, dependency) => {
+    if (typeof value !== 'string') throw new Error('the pnpm lock has a dependency version that is not text');
+    const link = /^(link|portal):(.*)$/.exec(value);
+    if (link) links.push({ importer, kind: link[1], target: link[2] });
+    else if (LOCAL.test(value)) { const archive = localArchive(value, '.', true); references.push({ value: archive, name: archive.name ?? dependency }); }
+    else if (!REGISTRY_VERSION.test(value) && !registryKey(value)) throw new Error(UNSUPPORTED_RESOLUTION);
+  };
   try {
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/^\S/.test(line)) {
-        section = /^([A-Za-z][A-Za-z0-9_]*):/.exec(line)?.[1] ?? '';
-        current = group = requested = null;
-      }
-      if(section==='settings'&&line.trimStart().startsWith('{')) throw new Error('inline pnpm lock settings are unsupported');
-      const item = /^ {2}\S/.test(line) ? mapping(line.slice(2)) : null;
-      if (section === 'importers') {
-        if (item && /^(?:\{\s*\})?$/.test(item[1])) { current = item[0]; importers.push(current); group = requested = null; continue; }
-        if (/^ {4}\S/.test(line)) { group = /^ {4}(dependencies|devDependencies|optionalDependencies|peerDependencies):\s*$/.exec(line)?.[1] ?? null; requested = null; }
-        if (/^ {6}\S/.test(line)) {
-          const dep = mapping(line.slice(6));
-          requested = current && group && dep && !dep[1] && PACKAGE_NAME.test(dep[0]) ? { importer: current, group, dep: dep[0] } : null;
-        }
-        const field = /^ {8}(specifier|version):\s*(.*)$/.exec(line);
-        const spec = /^\s+(?:version|specifier):\s*['"]?(link|portal):(\S*?)['"]?\s*$/.exec(line);
-        if (spec && current !== null) links.push({ importer: current, kind: spec[1], target: spec[2] });
-        if (field && requested) {
-          const key = JSON.stringify([current, group, requested.dep]), row = requests.get(key) ?? requested;
-          if (Object.hasOwn(row, field[1])) throw new Error('duplicate pnpm importer dependency field');
-          row[field[1]] = field[2]; requests.set(key, row);
-          if (LOCAL.test(line)) continue;
-        }
-      }
-      if (section === 'packages' && item) {
-        current = item[0];
-        if (LOCAL.test(line)) {
-          if (item[1]) throw new Error(UNSUPPORTED_RESOLUTION);
-          const declared = localArchive(current);
-          if (!declared.name) throw new Error(UNSUPPORTED_RESOLUTION);
-          references.push({ value: declared });
-          continue;
-        }
-      }
-      if (section === 'packages' && /^ {4}resolution:/.test(line) && current && LOCAL.test(current)) {
-        const inline = /^ {4}resolution:\s*\{([^{}]*)\}\s*$/.exec(line);
-        const entries = [];
-        if (inline) entries.push(...inline[1].split(',').map(v => v.trim()));
-        else if (/^ {4}resolution:\s*$/.test(line)) {
-          while (/^ {6}\S/.test(lines[i + 1] ?? '')) entries.push(lines[++i].slice(6));
-        } else throw new Error(UNSUPPORTED_RESOLUTION);
-        const archive = localResolution(current, entries);
-        if (archives.has(archive.file)) throw new Error('more than one local .tgz resolution was declared for one path');
-        archives.set(archive.file, archive);
-        continue;
-      }
-      if (section === 'overrides' && item && LOCAL.test(item[1])) {
-        const [name, value] = item;
-        if (!PACKAGE_NAME.test(name) || overrideArchives.has(name)) throw new Error('unsupported local .tgz override');
-        overrideArchives.set(name, localArchive(value));
-        continue;
-      }
-      if (section === 'snapshots' && /^ {6}\S/.test(line)) {
-        const dependency = mapping(line.slice(6)), value = dependency ? scalar(dependency[1]) : null;
-        const link = /^(link|portal):(\S+)$/.exec(value ?? '');
-        if (link) links.push({ importer: '.', kind: link[1], target: link[2] });
-      }
-      if (section === 'snapshots' && LOCAL.test(line)) {
-        // A snapshot with no dependencies is written `key: {}`.
-        if (item && /^(?:\{\s*\})?$/.test(item[1])) {
-          const value = localArchive(item[0],'.',true);
-          if (value.name) { references.push({ value }); continue; }
-        }
-        const dep = /^ {6}\S/.test(line) ? mapping(line.slice(6)) : null;
-        if (dep && PACKAGE_NAME.test(dep[0]) && LOCAL.test(dep[1])) {
-          const value = localArchive(dep[1],'.',true);
-          references.push({ value, name: value.name ?? dep[0] });
-          continue;
-        }
-      }
-      if (LOCAL.test(line) || OTHER_RESOLUTION.test(line)) throw new Error(UNSUPPORTED_RESOLUTION);
+    const lock = projectLock(read);
+    if (!(lock instanceof Map)) throw new Error('only pnpm lockfiles of version 9 are supported');
+    const version = lock.get('lockfileVersion');
+    if (!/^9\.[0-9]+$/.test(version instanceof PlainWord ? version.text : version ?? '')) throw new Error('only pnpm lockfiles of version 9 are supported');
+    if (!lock.has('importers')) throw new Error('the pnpm lock has no importers block');
+    for (const [key, value] of lock) {
+      if (!LOCK_KEYS.has(key)) throw new Error('the pnpm lock has an unsupported ' + key + ' section');
+      if (!['overrides', 'importers', 'packages', 'snapshots'].includes(key)) refuseLocal(value);
     }
-    if (archives.size && lines.some(line => {
-      const value = /^\s*integrityTarget:\s*(.*)$/.exec(line);
-      return value && scalar(value[1]) !== 'resource';
-    }))
-      throw new Error('local .tgz integrity must pin the compressed resource bytes');
+    for (const [name, value] of mapAt(lock.get('overrides'), 'overrides')) {
+      if (!hasLocal(value) && !LOCAL.test(name)) continue;
+      if (typeof value !== 'string' || !PACKAGE_NAME.test(name)) throw new Error('unsupported local .tgz override');
+      overrideArchives.set(name, localArchive(value));
+    }
+    const packages = mapAt(lock.get('packages'), 'packages');
+    for (const [key, value] of packages) {
+      const entry = mapAt(value, 'package');
+      const { resolution, deprecated, ...rest } = Object.fromEntries(entry);
+      if (resolution instanceof Map && resolution.has('gitHosted')) throw new Error('git-hosted dependencies are unsupported; vendor the package as an in-repo .tgz');
+      if (!LOCAL.test(key)) registryResolution(key, resolution);
+      // Only a local archive has its version beside it; the key of a registry package says the version.
+      checkFields(entry, LOCAL.test(key) ? new Set([...PACKAGE_FIELDS, 'version']) : PACKAGE_FIELDS, 'package');
+      refuseLocal(Object.values(rest));
+      if (!LOCAL.test(key)) continue;
+      const archive = localResolution(key, resolution);
+      if (archives.has(archive.file)) throw new Error('more than one local .tgz resolution was declared for one path');
+      archives.set(archive.file, archive);
+    }
+    for (const [importer, content] of mapAt(lock.get('importers'), 'importers')) {
+      importers.push(importer);
+      for (const [group, dependencies] of mapAt(content, 'importer')) {
+        if (importerSettingAllowed(group, dependencies)) continue;
+        if (!DEPENDENCY_GROUPS.includes(group)) throw new Error('the pnpm lock has an unsupported ' + group + ' field in an importer');
+        for (const [dep, entry] of mapAt(dependencies, group)) {
+          const { specifier, version, ...rest } = Object.fromEntries(mapAt(entry, 'dependency'));
+          if (Object.keys(rest).length || typeof specifier !== 'string') throw new Error('the pnpm lock has an unsupported dependency shape');
+          checkDependencyName(dep);
+          const link = /^(link|portal):(.*)$/.exec(specifier);
+          if (link) {
+            links.push({ importer, kind: link[1], target: link[2] });
+            importerLinks.set(JSON.stringify([importer, group, dep]), specifier);
+          }
+          if (LOCAL.test(specifier) || typeof version === 'string' && LOCAL.test(version)) requests.push({ importer, group, dep, specifier, version });
+          else source(version, importer, dep);
+        }
+      }
+    }
+    for (const [key, entry] of mapAt(lock.get('snapshots'), 'snapshots')) {
+      if (LOCAL.test(key)) {
+        const value = localArchive(key, '.', true);
+        if (!value.name) throw new Error(UNSUPPORTED_RESOLUTION);
+        references.push({ value });
+      } else checkSnapshotKey(key, packages);
+      const snapshot = mapAt(entry, 'snapshot');
+      checkFields(snapshot, SNAPSHOT_FIELDS, 'snapshot');
+      for (const [field, value] of snapshot) {
+        if (!SNAPSHOT_GROUPS.includes(field)) { refuseLocal(value); continue; }
+        for (const [dep, target] of mapAt(value, field)) {
+          checkDependencyName(dep);
+          source(target, '.', dep);
+        }
+      }
+    }
+    const target = mapAt(lock.get('settings'), 'settings').get('integrityTarget');
+    if (archives.size && target !== undefined && target !== 'resource') throw new Error('local .tgz integrity must pin the compressed resource bytes');
     for (const { value, name } of references) requireArchive(archives, value, name);
     for (const [name, value] of overrideArchives) requireArchive(archives, value, name);
     const importerArchives = new Map();
-    for (const row of requests.values()) {
-      const localSpec = LOCAL.test(row.specifier ?? ''), localVersion = LOCAL.test(row.version ?? '');
-      if (!localSpec && !localVersion) continue;
-      if (!localVersion || row.importer !== '.' && !safeImporter(row.importer)) throw new Error('local .tgz importer is missing its pinned resolution or has an unsupported path');
-      const version = localArchive(row.version,'.',true), archive = requireArchive(archives, version, version.name ?? row.dep);
+    for (const row of requests) {
+      const localSpec = LOCAL.test(row.specifier);
+      if (typeof row.version !== 'string' || !LOCAL.test(row.version) || !PACKAGE_NAME.test(row.dep) || row.importer !== '.' && !safeImporter(row.importer))
+        throw new Error('local .tgz importer is missing its pinned resolution or has an unsupported path');
+      const version = localArchive(row.version, '.', true), archive = requireArchive(archives, version, version.name ?? row.dep);
       if (localSpec) {
         const spec = localArchive(row.specifier, row.importer);
         if (spec.file !== archive.file || spec.name && spec.name !== archive.name) throw new Error('local .tgz importer specifier and version disagree');
       } else if (overrideArchives.get(row.dep)?.file !== archive.file) throw new Error('local .tgz version has no matching specifier or override');
       importerArchives.set(JSON.stringify([row.importer, row.group, row.dep]), { ...archive, importer: row.importer, group: row.group, dep: row.dep, localSpec });
     }
-    return { importers, links, archives, importerArchives, overrideArchives, patched: lines.some(line => /^patchedDependencies:/.test(line)) };
+    return { importers, links, archives, importerArchives, importerLinks, overrideArchives, patched: lock.has('patchedDependencies') };
   } catch (error) { return { error: error.message }; }
 }
 
@@ -369,22 +347,16 @@ function verifyOverride(parsed, name, spec) {
   requireArchive(parsed.archives, value, name);
   if (parsed.overrideArchives.get(name)?.file !== value.file) throw new Error('local .tgz override does not match the lock');
 }
-const hasLocalWorkspaceValue = value => typeof value === 'string' ? LOCAL.test(value) :
-  Array.isArray(value) ? value.some(hasLocalWorkspaceValue) : value instanceof Map &&
-    [...value].some(([key, child]) => LOCAL.test(key) || hasLocalWorkspaceValue(child));
 const unsupportedLocalWorkspace = () => new Error('unsupported local .tgz spelling in pnpm-workspace.yaml');
 function verifyWorkspaceSpellings(parsed, workspace) {
   for (const [section, contents] of workspace) {
-    if (!hasLocalWorkspaceValue(contents)) continue;
-    if (!(contents instanceof Map) || yamlCollectionStyle(contents) !== 'block' ||
-        !['overrides', 'allowBuilds'].includes(section)) throw unsupportedLocalWorkspace();
+    if (!hasLocal(contents)) continue;
+    if (!(contents instanceof Map) || !['overrides', 'allowBuilds'].includes(section)) throw unsupportedLocalWorkspace();
     for (const [key, value] of contents) {
-      const localKey = LOCAL.test(key), localValue = hasLocalWorkspaceValue(value);
-      if (!localKey && !localValue) continue;
-      if (section === 'overrides' && !localKey && typeof value === 'string' && scalar(value) === value && PACKAGE_NAME.test(key))
-        verifyOverride(parsed, key, value);
-      else if (section === 'allowBuilds' && localKey && scalar(key) === key && yamlEntryStyle(contents, key) === 'plain' &&
-          ['true', 'false'].includes(value)) {
+      const localKey = LOCAL.test(key);
+      if (!localKey && !hasLocal(value)) continue;
+      if (section === 'overrides' && !localKey && typeof value === 'string' && PACKAGE_NAME.test(key)) verifyOverride(parsed, key, value);
+      else if (section === 'allowBuilds' && localKey && isBoolean(value)) {
         const archive = localArchive(key);
         if (!archive.name) throw new Error('unsupported local .tgz allowBuilds selector');
         requireArchive(parsed.archives, archive);
@@ -396,7 +368,10 @@ function verifyWorkspaceSpellings(parsed, workspace) {
 function verifyManifestSpellings(parsed, manifest, importer) {
   for (const group of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
     for (const [name, value] of Object.entries(manifest?.[group] ?? {})) {
-      if (typeof value !== 'string' || !LOCAL.test(value)) continue;
+      if (typeof value !== 'string') continue;
+      // pnpm takes some groups from the manifest and not from the lock, so a link must stand in both, letter for letter.
+      if (/^\s*(?:link|portal):/i.test(value) && parsed.importerLinks.get(JSON.stringify([importer, group, name])) !== value) throw new Error('a linked dependency in package.json does not match the importer lock');
+      if (!LOCAL.test(value)) continue;
       const pinned = parsed.importerArchives.get(JSON.stringify([importer, group, name])), spec = localArchive(value, importer);
       if (!pinned || pinned.file !== spec.file || spec.name && spec.name !== pinned.name) throw new Error('local .tgz manifest specifier does not match the importer lock');
     }
@@ -441,6 +416,9 @@ function inspectPnpm(read) {
   let pinned, packageJson;
   try { packageJson = JSON.parse(manifest); pinned = manager(manifest); } catch { return { unsupported: 'package.json is not valid JSON' }; }
   if (!pinned) return { unsupported: 'package.json must pin packageManager to an exact pnpm version' };
+  // pnpm 11 and later obey this field before `packageManager`, so it may only say the same.
+  const engine = packageJson.devEngines?.packageManager;
+  if (engine !== undefined && (engine?.name !== 'pnpm' || engine.version !== pinned)) return { unsupported: 'package.json names another package manager in devEngines than in packageManager' };
   const parsed = parseLock(lock.toString('utf8'));
   if (parsed.error) return { unsupported: parsed.error };
   if (parsed.patched) return { unsupported: 'patchedDependencies are unsupported' };

@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.123",
+  "version": "0.9.124",
   "description": "Let Claude Code hand work to Muse or ChatGPT. The fix comes back into your terminal.",
   "repository": {
     "type": "git",
@@ -79,7 +79,8 @@
     "@modelcontextprotocol/server": "2.4.0",
     "@opentelemetry/api": "1.9.0",
     "@tnunamak/gozar": "0.7.2",
-    "oidc-provider": "9.13.0"
+    "oidc-provider": "9.13.0",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0",

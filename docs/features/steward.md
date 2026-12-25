@@ -36,7 +36,7 @@ A job that says nothing about publication comes back as a patch, and someone has
 
 Dalan opens one draft for each result, also when the computer stops halfway: the next pass finishes what was not sent, within 15 minutes. After that it sends nothing more and lists the job for you. It never merges.
 
-Dalan 0.9.123 and earlier do not know `auto_draft`. If you go back to one of them, take it out first: they stop the steward and refuse jobs that ask for a draft without naming a branch until you do.
+Dalan 0.9.124 and earlier do not know `auto_draft`. If you go back to one of them, take it out first: they stop the steward and refuse jobs that ask for a draft without naming a branch until you do.
 
 ## The policy file
 

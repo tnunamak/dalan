@@ -11,7 +11,8 @@ import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kin
  *  cap the policy does not name. */
 export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
-  attention:Object.freeze({chain24h:2,binding24h:6,owner24h:12}),
+  // A routine alert may take a place only while fewer than routine24h are taken, so the others are kept for real faults.
+  attention:Object.freeze({chain24h:2,binding24h:6,routine24h:3,owner24h:12}),
 });
 /** v3 "Finite autonomous cost" (~476) and W2.4 P1-4: the summed worst-case cost the ledger lets one chain, one binding and one owner
  *  reserve. v3 gives no number, so the named default is the count cap times the wake unit cost of 1: the ceilings only bite when a
@@ -347,7 +348,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       AND binding_id=? AND generation=?`).get(written.owner_ref,purpose,binding.binding_id,binding.generation);
   }
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
-  function capRefusal({owner,kind,binding,rootRef,now,cost=0}) {
+  function capRefusal({owner,kind,binding,rootRef,now,cost=0,routine=false}) {
     const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
@@ -367,6 +368,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     } else {
       if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
       if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'suppressed:attention_cap_binding';
+      if(routine&&count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.routine24h) return 'suppressed:attention_cap_routine';
       if(count('reserved_ms>?',[since])>=limits.owner24h) return 'suppressed:attention_cap_owner';
     }
     return null;
@@ -391,7 +393,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
 
   /** `fenced` (v3:404 "reject heartbeat-only takeover"): the first reserve of the occurrence gets a fence token, returned once as
    *  `fence` and never to a replay. markSending then needs that token (and the binding generation it was reserved under). */
-  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false}) {
+  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false,routine=false}) {
     requireTransaction(db);
     if(typeof owner!=='string'||!NAME.test(owner)||typeof requestId!=='string'||(requestId===''&&kind!=='attention')||
       typeof eventId!=='string'||!NAME.test(eventId)||!['continue','attention'].includes(kind)||typeof route!=='string'||
@@ -448,7 +450,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       // again as the next revision. While the cap still binds, the existing suppressed row is the answer and nothing is written.
       const capSuppressed=kind==='attention'&&written.state==='suppressed'&&String(written.reason).startsWith('suppressed:attention_cap');
       if(capSuppressed) {
-        if(binding?.enabled===1&&capRefusal({owner,kind,binding,rootRef:written.root_ref,now})) return view(written,true);
+        if(binding?.enabled===1&&capRefusal({owner,kind,binding,rootRef:written.root_ref,now,routine})) return view(written,true);
       } else {
         const refusal=retryRefusal(written,now);
         if(refusal) return {state:'refused',reason:refusal,replayed:false};
@@ -489,7 +491,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,wallNow:wallClock()});
     if(refused) return write(refused.state==='suppressed'?'suppressed':'held',refused.reason);
     // 6. caps, counted in this transaction. Attention windows are rolling 24 h; the continuation chain cap is for the whole chain.
-    const capped=capRefusal({owner,kind,binding,rootRef,now,cost});
+    const capped=capRefusal({owner,kind,binding,rootRef,now,cost,routine});
     if(capped) return write('suppressed',capped);
     // 7.
     return write('reserved',null);
