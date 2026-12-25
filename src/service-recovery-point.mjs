@@ -434,25 +434,45 @@ function confirmReportedRecoveryPoint({dbFile},proof) {
     !!proof.state?.witness&&equal(fileIdentity(proof.file),proof.state.file_id);
 }
 
+const backupCheckReasons=new Map([
+  ['restore_artifact_unverified','The backup contents could not be verified.'],
+  ['restore_config_unverified','The backup settings could not be verified.'],
+  ['restore_check_timeout','The backup verification did not finish within its time limit.'],
+  ['restore_check_failed','The backup verification did not complete successfully.'],
+  ['recovery_backup_changed','The backup changed during verification.'],
+  ['recovery_witness_changed','The verification evidence changed during the check.'],
+  ['recovery_serving_state_changed','Dalan’s state changed during the backup check.'],
+]);
+
+export function backupCheckReason(code) {
+  if(backupCheckReasons.has(code))return backupCheckReasons.get(code);
+  return typeof code==='string'&&/^(restore|recovery)_[a-z0-9_]{1,48}$/.test(code)
+    ? `The cause of the backup check failure is unknown (${code}).`
+    : 'The cause of the backup check failure is unknown.';
+}
+
 export function createRecoveryPointGate(options,{required,enforced=true,canCheck,check=runIsolatedRecoveryCheck,
   confirm=proof=>enforced?confirmServiceRecoveryPoint(options,proof):confirmReportedRecoveryPoint(options,proof),
   schedule=(fn,ms)=>setTimeout(fn,ms).unref(),onState=()=>{},
 }={}) {
   let state=required?{state:'checking'}:{state:'not_required'}, flight=null, failures=0, operatorDetail=null;
+  let waitingSince=null;
   let scheduled=false;
   const unresolved=()=>!['verified','not_required'].includes(state.state);
   const blocked=()=>enforced&&unresolved();
-  const diagnostic=()=>operatorDetail??(enforced?remedy:reportRemedy);
+  const waitingDetail=()=>waitingSince?`The backup check has been waiting for Dalan to be ready since ${waitingSince}.`:null;
+  const diagnostic=()=>waitingDetail()??operatorDetail??(enforced?remedy:reportRemedy);
   const holdDetails=()=>{
     const bytes=recoveryDiskEstimate(options.dbFile);
     const advice=enforced?remedy:reportRemedy;
-    const base=operatorDetail?`${operatorDetail} ${advice}`:advice;
+    const detail=waitingDetail()??operatorDetail;
+    const base=detail?`${detail} ${advice}`:advice;
     const message=bytes===null?base:`${base} Allow at least ${bytes.toLocaleString('en-US')} bytes of free disk for the backup and scratch copy; this estimate comes from the current Store and WAL files and does not include filesystem overhead.`;
     return {message,...(bytes===null?{}:{backup_minimum_free_bytes:bytes})};
   };
   const status=()=>({
     backup:null,reason:null,...state,enforced:required&&enforced,
-    ...(unresolved()?{reason:diagnostic(),...holdDetails(),...(enforced?{code:RECOVERY_POINT_REQUIRED}:{})}:{}),
+    ...(unresolved()?{reason:diagnostic(),...holdDetails(),...(waitingSince?{wait_reason:'check_deferred',waiting_since:waitingSince}:{}),...(enforced?{code:RECOVERY_POINT_REQUIRED}:{})}:{}),
   });
   const set=value=>{state=value;onState(status());};
   const retry=(ms)=>{
@@ -462,7 +482,12 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
   };
   function attempt(){
     if(!unresolved()||flight||scheduled)return flight;
-    if(!canCheck()){retry(enforced?250:30_000);return null;}
+    if(!canCheck()){
+      waitingSince??=new Date().toISOString();
+      retry(enforced?250:30_000);
+      return null;
+    }
+    waitingSince=null;
     flight=Promise.resolve().then(()=>check(enforced?options:{...options,reportOnly:true})).then(proof=>{
       if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
       set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file),
@@ -490,6 +515,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
     else if(settingsRetryMs(error?.reportRetryMs))process.stderr.write(JSON.stringify({kind:'owner_configuration_changed',retryAfterMs:error.reportRetryMs}));
     else if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
     else if(error?.code?.startsWith('token_store_'))process.stderr.write(`${error.code}: ${error.message}`);
+    else process.stderr.write(backupCheckReason(error?.code));
     process.exitCode=1;
   }
 }

@@ -945,6 +945,7 @@
   "node --test scripts/scope-confirmation-binding-test.mjs",
   "node --test scripts/service-prestart-recovery-test.mjs",
   "node --test scripts/service-recovery-point.test.mjs",
+  "node --test scripts/recovery-point-reasons.test.mjs",
   "node --test scripts/service-update-rehearsal-timeout-test.mjs",
   "node --test scripts/short-acceptance.test.mjs",
   "node --test scripts/t3-result-live-proof.test.mjs",
