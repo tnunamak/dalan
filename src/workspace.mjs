@@ -5,7 +5,7 @@ import { artifactReadyEvent } from './continuing-events.mjs';
 import {attemptFloor,attemptWork} from './same-job-attempts.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
-import {binaryAttribute,gitEnv,unreadableParts} from './git-env.mjs';
+import {OUTSIDE_SUBMODULES,SKIP_FOLDERS,binaryAttribute,gitEnv,skipInput,submoduleFolders,unreadableParts} from './git-env.mjs';
 import { CREDENTIAL_ISOLATION_UNAVAILABLE } from './host-credential-isolation.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -654,7 +654,7 @@ const GENERATED_EXCLUDES=[...GENERATED_DIRS].map(name=>`:(exclude,glob)**/${name
 // environment, so symlinks are stored as links and never followed, and a path behind a symlinked directory is not read. New objects go to
 // `scratch`, a throw-away directory, never into the mirror. Returns the tree id, or null with a reason when git could not read everything
 // (an unreadable tracked file, an unreadable untracked directory, a timeout, a skip-worktree or assume-unchanged index entry, a missing
-// index): then the receipt says the observation is unavailable instead of hashing a placeholder. Explicitly withheld, absent
+// index, a submodule's folder that holds something): then the receipt says the observation is unavailable instead of hashing a placeholder. Explicitly withheld, absent
 // skip-worktree entries are omitted from the private digest index and returned as `omitted`, so a caller compares the digest with a
 // base tree that lacks the same paths. The whole call has a 120 s deadline.
 export async function treeDigest(dir,scratch,withheldPaths=[]) {
@@ -702,6 +702,15 @@ export async function treeDigest(dir,scratch,withheldPaths=[]) {
       const removed=await gitAsyncInput(dir,['update-index','--force-remove','-z','--stdin'],env,Buffer.from(omitted.join('\0')+'\0'),remaining(60000));
       remaining();
       if(removed.status!==0) return {sha256:null,reason:'withheld_index_removal_failed'};
+    }
+    const listed=await run(['ls-files','--stage','-z'],env);
+    if(listed.status!==0) return {sha256:null,reason:'git_view_unavailable'};
+    const submodules=submoduleFolders(dir,listed.buffer);
+    if(submodules.filled.length) return {sha256:null,reason:'submodule_folder_not_read'};
+    if(submodules.folders.length) {
+      const marked=await gitAsyncInput(dir,SKIP_FOLDERS,env,skipInput(submodules.folders),remaining(60000));
+      remaining();
+      if(marked.status!==0) return {sha256:null,reason:'git_view_unavailable'};
     }
     const deleted=await run(['ls-files','--deleted','-z'],env);
     if(deleted.status!==0) return {sha256:null,reason:deleted.status===null?'git_timeout_or_error':`git_could_not_read_a_file: ${deleted.stderr.split('\n')[0].slice(0,160)}`};
@@ -1571,7 +1580,7 @@ export class Workspace {
   diff(dir,base='HEAD',only=null,scope=null) {
     if(only) {
       base='HEAD';
-      const tracked=splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'}));
+      const tracked=splitNames(git(['-C',dir,'diff',OUTSIDE_SUBMODULES,'--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'}));
       const untracked=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
       if(untracked.status!==0) throw new Error('cannot enumerate untracked files');
       const outside=[...new Set([...tracked,...splitNames(untracked.stdout)])].filter(file=>!only.has(file));
@@ -1580,15 +1589,15 @@ export class Workspace {
     }
     clearBinaryMarks(dir);
     base=this.deltaBase(dir,base);
-    const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'})));
+    const changed=new Set(splitNames(git(['-C',dir,'diff',OUTSIDE_SUBMODULES,'--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'})));
     const omissions=[],omit=(file,size,reason)=>{omissions.push({path:file,size,reason});changed.add(file);};
     // Names are written as they are, so apply_patch and a publisher can read them; one that is not UTF-8 stays in git's octal form.
     const names=[...changed].some(file=>RAW_NAME.test(file))?[]:['-c','core.quotePath=false'];
     // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
-    const tracked=(only=[])=>git(['-C',dir,...names,'diff','--no-ext-diff','--no-textconv','--binary',base,'--',...only],{encoding:'buffer'});
+    const tracked=(only=[])=>git(['-C',dir,...names,'diff',OUTSIDE_SUBMODULES,'--no-ext-diff','--no-textconv','--binary',base,'--',...only],{encoding:'buffer'});
     let bytes=tracked();
     // A file that git itself calls binary: its part shows nothing of what the file holds.
-    const hidden=bytes.includes(BINARY_PART)?splitNames(git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--no-renames','--numstat','-z',base,'--'],{encoding:'buffer'}))
+    const hidden=bytes.includes(BINARY_PART)?splitNames(git(['-C',dir,'diff',OUTSIDE_SUBMODULES,'--no-ext-diff','--no-textconv','--no-renames','--numstat','-z',base,'--'],{encoding:'buffer'}))
       .filter(line=>line.startsWith('-\t-\t')).map(line=>line.slice(4)).filter(file=>!RAW_NAME.test(file)):[];
     if(hidden.length||!isUtf8(bytes)) {
       const listed=[...changed];
@@ -3039,7 +3048,7 @@ export class Workspace {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context
       // before displaying any hunk; the owner-only patch and its digest stay intact.
       try {
-        const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':this.deltaBase(dir,input.base_sha),'--']);
+        const full=git(['-C',dir,'diff',OUTSIDE_SUBMODULES,'--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':this.deltaBase(dir,input.base_sha),'--']);
         // A read-only job's excluded files are never shown, so only the sections it may see are scanned.
         const scanned=a.assignment.execution_scope==='implementation'?{text:full,withheld:false}:withoutExcludedSections(full,a.assignment.scope_excluded,[],diff.paths);
         if(scanned.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';

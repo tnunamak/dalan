@@ -106,8 +106,8 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
         validRow(r,h.seq-1);
         back.push(r);
       }
-      // v3:411 parks a bounded set: the oldest PARKED_LIST_LIMIT are listed on every page whatever its size, and
-      // parked_truncated says when more exist (all stay in the ledger and in the owner's held count).
+      // Read at most PARKED_LIST_LIMIT standing candidates. Below, standing and newly parked gaps share one
+      // display limit; parked_total counts them all, including entries not shown. Parked events need not hold a job.
       const parkedTotal=db.prepare(`SELECT count(*) AS n FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked'`)
         .get(...ledgerKey(fields)).n;
       const parked=db.prepare(`SELECT seq,event_id,request_id,reason FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked' ORDER BY seq LIMIT ?`)

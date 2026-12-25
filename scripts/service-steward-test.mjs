@@ -10,6 +10,7 @@ import { installService, serviceMain } from '../src/service.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
 import { Store } from '../src/store.mjs';
 import { writeLastPass } from '../src/steward-record.mjs';
+import { changesGithubFiles, listPatchFiles } from '../src/patch-apply.mjs';
 import { defaultPath } from '../src/paths.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp');
@@ -99,7 +100,7 @@ function writePass(f, pass) {
 }
 async function withAlerts(f, run) {
   const originalHome = process.env.HOME, originalAlerts = process.env.DALAN_ALERTS_FILE;
-  let now = origin, skipped = 0;
+  let now = origin, skipped = 0, accepting = true;
   process.env.HOME = f.home;
   process.env.DALAN_ALERTS_FILE = path.join(f.root, 'alerts.env');
   const store = new Store(path.join(f.root, 'bridge.db'), { now: () => now });
@@ -111,10 +112,10 @@ async function withAlerts(f, run) {
   store.ackDenialNotes = () => {};
   const sent = [];
   // An episode pages once it has lasted 30 minutes; check at the start, then again after it.
-  const tick = () => checkAlerts(store, () => {}, { alert: async (title, message, key) => { sent.push({ title, message, key }); return true; } });
+  const tick = () => checkAlerts(store, () => {}, { alert: async (title, message, key) => { if (!accepting) return false; sent.push({ title, message, key }); return true; } });
   const pass = async () => { await tick(); now += 31 * MIN; await tick(); };
   const stewardAlerts = () => sent.filter(n => /^steward_/.test(n.message));
-  try { await run({ pass, tick, skip: value => { skipped = value; }, stewardAlerts, sent, advance: ms => { now += ms; }, now: () => now }); }
+  try { await run({ pass, tick, skip: value => { skipped = value; }, accept: value => { accepting = value; }, stewardAlerts, sent, advance: ms => { now += ms; }, now: () => now }); }
   finally {
     store.db.close();
     if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome;
@@ -203,6 +204,39 @@ test('what a real pass refuses reaches the owner, once: a patch that changes fil
       assert.match(alerts[0].message, /job-github-1: its patch changes files under \.github.*review it; then publish it yourself with dalan materialize job-github-1 --dir DIR/);
     });
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('when one pass refuses many jobs, each of them is named to the owner', async () => {
+  const f = fixture({ steward: true });
+  try {
+    await withAlerts(f, async h => {
+      const refused = Array.from({ length: 30 }, (_, i) => ({ object: `job-many-${String(i).padStart(2, '0')}`, reason: 'check_failed' }));
+      writePass(f, { finished_at: new Date(h.now() - MIN).toISOString(), refused });
+      h.accept(false); await h.tick();
+      assert.equal(h.stewardAlerts().length, 0, 'a message that was not sent does not count');
+      h.accept(true); await h.tick(); await h.tick();
+      const named = h.stewardAlerts().map(alert => [...new Set(alert.message.match(/job-many-\d\d/g))]);
+      assert.deepEqual(named.map(jobs => jobs.length), [1, 1, 1, 1, 20, 6]);
+      assert.deepEqual(named.flat().sort(), refused.map(item => item.object), 'each job once');
+      // The next pass refuses other jobs beside one that was told already.
+      writePass(f, { finished_at: new Date(h.now() - MIN).toISOString(), refused: [refused[29], { object: 'job-later-1', reason: 'check_failed' }] });
+      await h.tick();
+      assert.equal(h.stewardAlerts().length, 7); assert.match(h.stewardAlerts()[6].message, /will not publish job job-later-1:/);
+    });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a patch that changes files under .github is seen: renamed out or in, in other letters, as a link', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'github-files-'));
+  const link = (name, target) => `diff --git a/${name} b/${name}\nnew file mode 120000\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${target}\n\\ No newline at end of file\n`;
+  const rename = (from, to) => `diff --git a/${from} b/${to}\nsimilarity index 100%\nrename from ${from}\nrename to ${to}\n`;
+  const added = name => `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+on: push\n`;
+  const seen = patch => changesGithubFiles(listPatchFiles(dir, Buffer.from(patch), process.env));
+  try {
+    for (const patch of [added('.github/workflows/a.yml'), rename('ci/a.yml', '.github/workflows/a.yml'), rename('.github/workflows/a.yml', 'ci/a.yml'),
+      added('.GitHub/Workflows/a.yml'), link('.github/workflows/a.yml', '../../ci/a.yml'), link('.github', 'ci')]) assert.equal(seen(patch), true, patch);
+    for (const patch of [added('docs/.github/a.yml'), added('.githubby/a.yml'), rename('a.txt', 'b.txt')]) assert.equal(seen(patch), false, patch);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the summary file is not trusted: a far-future time is stale, a missing ok is failing, errors are bounded', () => {
