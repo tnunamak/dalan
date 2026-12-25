@@ -544,7 +544,8 @@ const MAX_TEXT = 16384;
 const correlationFields = new Set(['request_id', 'worker', 'call_id', 'claim_id', 'event_id', 'message_id', 'subscription_id']);
 // The owner's own sentence about a job. It may end in "session" or "token", but the field after it is Dalan's own (a time, a
 // digest, a state), never the value of that word. A secret inside the sentence, or in the field after it, is hidden on its own.
-const sentenceFields = new Set(['cancelled_reason']);
+// The inbox lists the same sentence as the `reason` of a cancelled job.
+const isCancelReason = (field, record) => field === 'cancelled_reason' || field === 'reason' && record.some(([name, value]) => name === 'status' && value === 'cancelled');
 const safeStructuredFields = new Set(['request_id', 'worker', 'kind', 'count', 'status', 'call_id', 'subject', 'tool', 'at']);
 const nonSecretKeyFields = new Set(['idempotency_key', 'cache_key', 'public_key', 'sort_key', 'dedupe_key', 'group_key', 'request_ids']);
 const credentialKeys = new Set(['auth', 'authorization', 'proxy_authorization', 'cookie', 'cookies', 'set_cookie', 'credential', 'credentials',
@@ -1231,7 +1232,7 @@ function joinSiblings(raws, cleaned) {
   const values = real.filter(i => !correlation.has(i));
   let nextValue = 0;
   const named = filled.slice(0, -1).some(i => {
-    if (correlation.has(i) || sentenceFields.has(fieldName(name(i)))) return false;
+    if (correlation.has(i) || isCancelReason(fieldName(name(i)), cleaned)) return false;
     // "true" or a very short piece between the two is no value. A field that is called "value" is one, also after a note.
     while (values[nextValue] <= i) nextValue++;
     const next = values[nextValue];

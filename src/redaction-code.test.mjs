@@ -165,11 +165,13 @@ test('a cancel reason that ends in a credential word does not hide the job it be
     const record = { request_id: 'job_example_1', status: 'cancelled', cancelled_reason: reason, cancelled_at: '2026-12-25T08:04:11.287Z',
       payload_hash: `sha256:${'0b81f10d'.repeat(8)}`, failure_type: 'owner_cancelled', failure_type_source: 'bridge' };
     assert.deepEqual(redactOutput(record), record, reason);
+    const listed = { group: 'cancelled_unread', request_id: 'job_example_1', status: 'cancelled', reason, updated_at: '2026-12-25T08:04:11.287Z' };
+    assert.deepEqual(redactOutput(listed), listed, reason);
   }
   // A secret in the reason, or in the field after it, is still hidden, and so is one after any other sentence.
   assert.ok(!JSON.stringify(redactOutput({ cancelled_reason: `the password: ${secret}`, status: 'cancelled' })).includes(secret));
   assert.ok(!JSON.stringify(redactOutput({ cancelled_reason: 'wrong session', token: secret })).includes(secret));
-  assert.ok(!JSON.stringify(redactOutput({ note: 'the wrong session', x: secret })).includes(secret));
+  for (const field of ['note', 'reason']) assert.ok(!JSON.stringify(redactOutput({ [field]: 'the wrong session', x: secret })).includes(secret));
 });
 
 test('a very long text costs no more than its length', () => {
