@@ -185,7 +185,7 @@ import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
-import { WORKER_QUESTION_GUIDANCE, WORKER_QUESTION_GUIDANCE_DIRECT, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
+import { WORKER_QUESTION_GUIDANCE, WORKER_QUESTION_GUIDANCE_DIRECT, CHECKPOINT_GUIDANCE, nothingReady } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { cancelHttpRequest, decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { claimInternalErrorFrame, recordClaimInternalError, snapshotClaimQueue } from './claim-internal-error.mjs';
@@ -1847,7 +1847,8 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
       :reserved&&freeSlots!==undefined?'The handed jobs use your declared slots.':
       'The worker capacity advice currently has no free slots. If you actually have room, call list_pending with free_slots.']:
-    ['no_ready_work','No ready queued work; call list_pending again later.'];
+    ['no_ready_work',name==='list_pending'?nothingReady({holds:store.liveWorkerClaimRows(worker).length>0,
+      waiting:!!(reply.assignments?.length||reply.policy_work?.items?.length||reply.attention?.length||reserved)}):'No ready queued work; call list_pending again later.'];
   const recommended_claims=reason==='ready'?next:0;
   const action=handoffs.length
     ? `Start all jobs already granted in handoff_claims with their matching claim IDs. After starting them, follow this advice for additional slots: ${next_action}`
@@ -2821,9 +2822,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       }
       const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null,generation}):{};
       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
+      const attention=store.attention(subject,worker,generation,resumable);
       const empty=!batchClaimProfile&&claims_accepted&&!handed&&!handoff?.replay&&!policy_work.items.length&&
         !assignments.some(item=>item.kind==='assignment')&&!next.next_queued?.length;
-      return {assignments,policy_work,attention:store.attention(subject,worker,generation,resumable),unread_by_kind:inbox.unread===undefined?store.unreadByKind(worker):{message:inbox.unread},free_lanes,...(handed?{handoff_claims:[handed]}:{}),...replayed,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance:empty&&!(waited_ms>0)?'No ready queued work; call list_pending again later.':guidance,...(waited_ms===null?{}:{waited_ms})};
+      return {assignments,policy_work,attention,unread_by_kind:inbox.unread===undefined?store.unreadByKind(worker):{message:inbox.unread},free_lanes,...(handed?{handoff_claims:[handed]}:{}),...replayed,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance:empty&&!(waited_ms>0)?nothingReady({holds:store.liveWorkerClaimRows(worker).length>0,waiting:!!(assignments.length||attention.length)}):guidance,...(waited_ms===null?{}:{waited_ms})};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {

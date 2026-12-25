@@ -11,6 +11,7 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
 import { workerProbePlan } from './worker-probe-canary.mjs';
 import { describePullOffer, maxBatchPull } from '../src/pull-pacing.mjs';
+import { nothingReady } from '../src/worker-instructions.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
@@ -38,11 +39,13 @@ test_H0338();
   const start=source.indexOf('function batchRoom(');
   const end=source.indexOf('// Result guidance only',start);
   assert.ok(start>=0&&end>start);
-  const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
-    +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
+  const capacity=(free,slots,queued=4,reserved=0,{name='list_pending',reply={},held=0}={})=>runInNewContext(source.slice(start,end)
+    +'\nbatchCapacityReply(name,reply,{},undefined,undefined,slots).next_action',{
+    name,reply,nothingReady,compactPickupEntry:row=>row,
     slots,hintGeneration:()=>'fixture-generation',describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     recordStarvation:step=>step(),workerStarvation:{observe(){},forget(){}},
-    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width,routeReservation:()=>({width,source:'record'}),routeReservationView:ticket=>ticket},
+    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width,routeReservation:()=>({width,source:'record'}),routeReservationView:ticket=>ticket,
+      liveWorkerClaimRows:()=>Array.from({length:held},()=>({}))},
   });
   let width=8; // a qualified route; the unqualified width-1 advice is checked below
   assert.match(capacity(3,0),/declared zero free slots/);
@@ -51,7 +54,14 @@ test_H0338();
   assert.equal(capacity(4,undefined),'claim with next=4 now','absent demand stays advisory without inferred pacing');
   assert.equal(capacity(4,4,1),'claim with next=1 now');
   assert.equal(capacity(0,1,4,1),'claim with next=1 now');
-  assert.match(capacity(3,1,0),/No ready queued work/);
+  // Nothing is ready: the words follow what the worker still has. Only the answer to list_pending says that a run may end.
+  assert.equal(capacity(3,1,0),'No new job is ready and you hold none. You can end this run; the next wake or planned run looks again.');
+  assert.equal(capacity(3,1,0,0,{held:2}),'No new job is ready right now. Go on with the work you hold. You can still take more: ask again when a job of yours ends, or in about 1 minute.');
+  for(const reply of [{assignments:[{kind:'message'}]},{attention:[{}]},{policy_work:{items:[{}]}}]) {
+    assert.equal(capacity(3,1,0,0,{reply}),'No new job is ready right now. Handle what else is in this answer. After that you can end this run; the next wake or planned run looks again.');
+    const both=capacity(3,1,0,0,{reply,held:1}); assert.match(both,/Go on with the work you hold\. Handle what else/); assert.doesNotMatch(both,/end this run/);
+  }
+  for(const name of ['progress','finish']) assert.doesNotMatch(capacity(3,1,0,0,{name,held:1}),/end this run|1 minute/);
   width=1; // W1-03: an unqualified route's poll reserves one seat, so the advice asks for one
   assert.equal(capacity(4,4),'claim with next=1 now');
   width=8;

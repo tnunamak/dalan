@@ -51,7 +51,7 @@ The poll interval is not the pickup delay. Until 2026-12-09 every wake started a
 
 Since 2026-12-09 about 06:45Z the Muse side runs like this:
 - At most one wake waits in each of the two lanes, whose polls are offset by 15 s; a wake on lane 2 can still start before one on lane 1.
-- A wake run lists ready work about every 30 s and claims what is ready. The run is cut off at about 10 minutes, so its text on Muse's side should say: from 8 min 30 s on, hand back the jobs that are still open, with what is done so far, and end the run before 9 minutes.
+- A wake run lists ready work and claims what is ready. While its workers are busy it lists again about once a minute; when no job is ready and none is held, it ends, and the next wake starts a new one. (Until 2026-12-25 it listed about every 30 s: 7,280 asks for 1,058 jobs in 48 h, each at the cost of the owner's allowance.) The run is cut off at about 10 minutes, so its text on Muse's side should say: from 8 min 30 s on, hand back the jobs that are still open, with what is done so far, and end the run before 9 minutes.
 - Each claimed job runs in its own parallel Muse worker, which is a child of the wake run. Those workers do not reliably outlive the wake run.
 
 A job claimed late in a run has little time left and often comes back unfinished.

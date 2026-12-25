@@ -80,6 +80,7 @@ function workerLine(name, w, { now, oldestMs }) {
   const parts = [connection, `${queued} queued${waitingDetail(queued && oldestMs != null ? oldestMs : null, w.pickup?.waiting_turn)}`,
     ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),...(stall?[stall]:[]),
     ...(handbacks?.last_24h>0?[`hand-backs without work: ${handbacks.last_hour} in 1 h, ${handbacks.last_24h} in 24 h`]:[]),
+    ...(w.asks_24h?.asks>0?[`asked ${w.asks_24h.asks} times for ${w.asks_24h.jobs} job${w.asks_24h.jobs===1?'':'s'} in 24 h`]:[]),
     ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
       `start: ${w.start.open} open, ${w.start.lapsed} lapsed, ${w.start.not_observable} not observable`]:[])];
   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };
