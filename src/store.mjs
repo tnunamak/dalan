@@ -6766,12 +6766,19 @@ export class Store {
   }
   // Owner messages first (oldest first), then assignments in queue order: waiting normal before other normal, then background; skipped items last in each class.
   // One bit for the public wake signal: eligible queued work targets one of these workers.
-  hasQueuedFor(workerNames) {
-    if(!workerNames.length) return false;
+  hasQueuedFor(workerNames) { return this.waitingFor(workerNames).some(()=>true); }
+  // Since when the oldest job that this worker could take waits, or null.
+  waitingSince(worker) {
+    let oldest=null;
+    for(const {created_at} of this.waitingFor([worker])) if(oldest===null||created_at<oldest) oldest=created_at;
+    return oldest;
+  }
+  waitingFor(workerNames) {
+    if(!workerNames.length) return [].values();
     const blocked=this.destinationBlockRecheck(), legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     // W1-19: after the legacy cutover a queued legacy job is never granted, so it never wakes a worker (as listPending).
-    return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
-      .iterate(...workerNames).some(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.inputAuthority.isBlocked(row.request_id)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+    return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery,created_at FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
+      .iterate(...workerNames).filter(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.inputAuthority.isBlocked(row.request_id)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) {

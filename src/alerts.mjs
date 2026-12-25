@@ -254,6 +254,15 @@ function wayBack(store,worker,mode,signMs) {
   if(mode.evidenced_mode==='push') return 'Dalan wakes this worker, and it no longer answers. Open the app where it runs, refresh its connection to Dalan there, and write "Take the next Dalan job."';
   return 'It comes by itself, so Dalan cannot wake it and does not know why it stopped. If it runs in a chat, that chat must be open: open it and write "Take the next Dalan job." If a timer or a program starts it, start that again.';
 }
+// A worker that Dalan wakes has no reason to call while nothing waits. So its silence starts at the first job that waits for it, or the
+// first wake that was sent, after its last sign; null when there was neither.
+function firstUnanswered(store,worker,signEndMs) {
+  const woken=store.db.prepare(`SELECT min(at) at FROM (SELECT (SELECT min(COALESCE(n.attempt_started_at,n.created_at)) FROM notifications n
+    WHERE n.subscription_id=s.id AND n.state='delivered' AND n.wake_kind IN ('submit','rewake','owner_note') AND COALESCE(n.attempt_started_at,n.created_at)>=?) at
+    FROM subscriptions s WHERE s.worker=?)`).get(new Date(signEndMs).toISOString(),worker).at;
+  const since=[woken,store.waitingSince(worker)].filter(Boolean).map(at=>Date.parse(at));
+  return since.length?Math.min(...since):null;
+}
 function workerSilentConditions(store,status) {
   const conditions={}, now=store.nowMs(), watchedSince=watchTick(store.db,now), open=openEpisodes(store,WORKER_SILENT);
   for(const [worker,view] of Object.entries(status.by_worker??{})) {
@@ -276,7 +285,11 @@ function workerSilentConditions(store,status) {
     };
     const longerThanUsual=()=>{
       const rhythm=sign===null?null:workerRhythm(store.db,worker,now);
-      return !!rhythm&&now-Math.max(sign*60_000,watchedSince)>=rhythm.limit*60_000-SILENT_ATTENTION_DELAY_MS;
+      const over=since=>now-Math.max(since,watchedSince)>=rhythm.limit*60_000-SILENT_ATTENTION_DELAY_MS;
+      if(!rhythm||!over(sign*60_000)) return false;
+      if(mode.evidenced_mode!=='push') return true;
+      const unanswered=firstUnanswered(store,worker,(sign+1)*60_000);
+      return unanswered!==null&&over(Math.max(unanswered,sign*60_000));
     };
     conditions[name]={active:asks&&(started?!back:quiet&&(constant()||longerThanUsual())),delayMs:SILENT_ATTENTION_DELAY_MS,hold,unsaid:!back,
       message:()=>{

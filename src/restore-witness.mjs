@@ -103,11 +103,15 @@ const volatileBridgeState = key => typeof key === 'string' && (key === 'pickup_s
 // Version 2 leaves out only tables that hold no accepted fact: SQLite's own tables, virtual tables and their shadow tables (derived indexes), and the
 // caches, counters, cursors, heartbeats and leases below, which the bridge rewrites while it runs or opens without anyone deciding anything. Changing
 // this list changes what version 2 means: add a new version instead.
+// Caches that came after version 4 was in use. A release from before them counts them as facts, so after a step back its checkpoints
+// hold a digest with them (`fact_digest_earlier`). It covers more, never less.
+const LATER_CACHES = ['worker_pauses', 'worker_watch'];
 const NOT_FACTS = new Set([
+  ...LATER_CACHES,
   'schema_migrations', 'subscription_storage_meta', 'tool_registry_meta', // schema and storage bookkeeping
   'settlement_service', 'settlement_clock', // the Store incarnation and clock anchors; a restore carries the live ones (w4-restore.mjs)
   'w1_service_counter', 'w1_scan', 'alert_cursors', 'w2_inbox_positions', // counters and read cursors
-  'worker_calls', 'worker_response_meters', 'worker_activity', 'worker_pauses', 'worker_watch', 'worker_modes', 'worker_sessions', 'transport_sessions', 'worker_starvation_intervals', // observed worker calls and connections
+  'worker_calls', 'worker_response_meters', 'worker_activity', 'worker_modes', 'worker_sessions', 'transport_sessions', 'worker_starvation_intervals', // observed worker calls and connections
   'ordinary_rewake_capacity', 'w2_owner_presence', 'learned_limits', 'lifecycle_daily', // observed capacity and presence, learned limits, daily counts
 ]);
 const refuse = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
@@ -135,8 +139,10 @@ function factShape(db) {
 // compared, because an upgrade adds tables and columns (see checkRestore).
 function factDigest(db, shape) {
   const present = new Set(db.prepare("PRAGMA table_list").all().filter(row => row.schema === 'main' && row.type === 'table').map(row => row.name));
-  const hash = createHash('sha256'), hashV2 = createHash('sha256'), hashV3 = createHash('sha256'), tables = {};
-  for (const [table, columns] of Object.entries(shape)) {
+  const hash = createHash('sha256'), hashV2 = createHash('sha256'), hashV3 = createHash('sha256'), hashEarlier = createHash('sha256'), tables = {};
+  const later = LATER_CACHES.filter(table => present.has(table) && !Object.hasOwn(shape, table))
+    .map(table => [table, db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name)]);
+  for (const [table, columns] of [...Object.entries(shape), ...later].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const prefix = `${table}\x1e${columns.join('\x1f')}\x1e`;
     const one = createHash('sha256').update(prefix);
     const keyIndex = table === 'bridge_state' ? columns.indexOf('key') : -1;
@@ -157,12 +163,15 @@ function factDigest(db, shape) {
       }
     }
     const full = one.digest('hex');
-    tables[table] = durable ? durable.digest('hex') : full;
+    const current = durable ? durable.digest('hex') : full;
+    hashEarlier.update(`${table}:${current}\n`);
+    if (later.some(([name]) => name === table)) continue;
+    tables[table] = current;
     hash.update(`${table}:${tables[table]}\n`);
     hashV2.update(`${table}:${full}\n`);
     if (!NOT_FACTS_V3.has(table)) hashV3.update(`${table}:${full}\n`);
   }
-  return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), digestV3: hashV3.digest('hex'), tables };
+  return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), digestV3: hashV3.digest('hex'), digestEarlier: hashEarlier.digest('hex'), tables };
 }
 
 // Local ledgers that can hold the only durable observation of an external
@@ -209,7 +218,7 @@ export function historyState(file, { shape = null } = {}) {
     }
     const actualShape=factShape(db), factShapeUsed=shape??actualShape, facts=factDigest(db,factShapeUsed);
     return { schema: db.prepare('PRAGMA user_version').get().user_version, high_water: { ...counts, newest_created_at: newest }, history_digest: hash.digest('hex'),
-      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_digest_v3: facts.digestV3, fact_tables: facts.tables, fact_shape: factShapeUsed, retained_effects:retainedEffectEvidence(db,actualShape) };
+      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_digest_v3: facts.digestV3, fact_digest_earlier: facts.digestEarlier, fact_tables: facts.tables, fact_shape: factShapeUsed, retained_effects:retainedEffectEvidence(db,actualShape) };
   } finally { db.close(); }
 }
 
@@ -443,6 +452,9 @@ export function latestBackupWitness(witnessRoot, homeId) {
   return null;
 }
 
+// Does a version 4 checkpoint name exactly the facts of this copy, by today's list or by the one from before LATER_CACHES?
+const sameFacts=(witness,candidate)=>typeof witness.fact_digest==='string'&&(witness.fact_digest===candidate.fact_digest||witness.fact_digest===candidate.fact_digest_earlier);
+
 // Admission certifies a retained recovery point, never permission to replace
 // the live Store. Its authenticated checkpoint records the newer-work boundary.
 export function checkAdmissionSnapshot({witnessRoot,homeId,candidate,issuer,live,now,createdAt}) {
@@ -453,7 +465,7 @@ export function checkAdmissionSnapshot({witnessRoot,homeId,candidate,issuer,live
   if(!witness||!fresh(sealedAt)||!fresh(witnessedAt)||witness.issuer_generation!==issuer||
      candidate.schema!==live?.schema||candidate.schema!==witness.schema||
      witness.digest_version!==candidate.digest_version||witness.history_digest!==candidate.history_digest||
-     witness.fact_digest!==candidate.fact_digest||!later)
+     !sameFacts(witness,candidate)||!later)
     throw unverifiedRestore('admission_snapshot_unverified','No current-schema, recent, exact recovery point matches its recorded checkpoint.');
   for(const table of ['assignments','claims','reports']) {
     if(!Number.isSafeInteger(boundary?.[table])||!Number.isSafeInteger(later[table])||
@@ -480,8 +492,8 @@ export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
   const version = witness.digest_version ?? 1;
   if (witness.issuer_generation !== issuer) throw unverifiedRestore('restore_issuer_mismatch', `this home's issuer key generation is ${issuer ?? 'none'}, but the checkpoint was taken at ${witness.issuer_generation ?? 'none'}. A copy from another issuer generation cannot carry the old authority forward. Nothing was changed.`);
   if (![1,2,3,DIGEST_VERSION].includes(version)) throw unverifiedRestore('restore_witness_invalid', 'the checkpoint uses an unsupported digest version. Nothing was changed.');
-  const checkpointFacts = version === 2 ? candidate.fact_digest_v2 : version === 3 ? candidate.fact_digest_v3 : candidate.fact_digest;
-  if (candidate.history_digest !== witness.history_digest || (version >= 2 && checkpointFacts !== witness.fact_digest)) {
+  const factsMatch = version === 2 ? candidate.fact_digest_v2 === witness.fact_digest : version === 3 ? candidate.fact_digest_v3 === witness.fact_digest : sameFacts(witness, candidate);
+  if (candidate.history_digest !== witness.history_digest || (version >= 2 && !factsMatch)) {
     throw unverifiedRestore('restore_witness_mismatch', `this copy is not the state the newest checkpoint (generation ${witness.witness_generation}, ${witness.at}) recorded: it holds ${candidate.high_water.assignments} jobs and the checkpoint ${witness.high_water.assignments}. A stale or foreign copy is archive-only, never the current database. Nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`.`);
   }
   if (!live) {

@@ -9,7 +9,8 @@ import {declareWorkerMode} from '../src/worker-mode.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {formatStatusScreen} from '../src/status-summary.mjs';
 import {recordPause,watchTick,workerRhythm} from '../src/worker-rhythm.mjs';
-import {historyState} from '../src/restore-witness.mjs';
+import {checkAdmissionSnapshot,checkRestore,historyState,writeWitness} from '../src/restore-witness.mjs';
+import {createHash} from 'node:crypto';
 
 const MIN=60_000, HOUR=60, conn={issuer:'inert',subject:'w_subject',client_id:'fixture'};
 function fixture(t,worker='w') {
@@ -58,17 +59,37 @@ test('one missed visit, a new worker and a worker without a rhythm cause no mess
   assert.deepEqual([rare.sent,rare.rhythm()],[[],null]);
 });
 
-test('a worker that Dalan wakes is reported with no job waiting, by its own pauses',async t=>{
+const wakeable=h=>h.store.subscribe('sub_fixture','http://127.0.0.1:1/hook','fixture-signing-value','2027-12-01T00:00:00.000Z',conn.subject,'w');
+const submit=(h,id)=>{
+  const job={schema_version:1,request_id:id,brief:'Inert alert input',inputs:[],execution_scope:'read-only',expected_output:'one observation'};
+  h.store.submit(job,{mode:'none'},null,'fixture owner',false,null,'normal',null,job,null,'w');
+};
+
+test('a worker that Dalan wakes is quiet without jobs for a day, and reported when it leaves one waiting',async t=>{
   const h=fixture(t); h.call();
-  h.store.subscribe('sub_fixture','http://127.0.0.1:1/hook','fixture-signing-value','2027-12-01T00:00:00.000Z',conn.subject,'w');
+  wakeable(h);
   await h.visits(60,15);
   assert.equal(h.store.workerMode('w').evidenced_mode,'push');
+  await h.pass(24*HOUR);
+  assert.deepEqual(h.sent,[],'nobody asked it');
+  submit(h,'job_waits');
+  assert.equal(h.store.waitingSince('w'),new Date(h.now).toISOString());
   await h.pass(70);
   assert.deepEqual(h.sent,[]);
   await h.pass(10);
   assert.deepEqual(titles(h),['Dalan attention']);
   assert.match(h.sent[0][1],/Dalan wakes this worker, and it no longer answers\. Open the app where it runs, refresh its connection/);
   assert.match(h.screen(),/^Dalan is running, but w asked for jobs regularly and stopped\./);
+});
+
+test('a wake that a worker did not answer counts, also when its job is gone',async t=>{
+  const h=fixture(t); h.call(); wakeable(h); await h.visits(60,15); await h.pass(5*HOUR);
+  const at=new Date(h.now).toISOString();
+  h.store.db.prepare("INSERT INTO notifications(id,kind,subscription_id,state,wake_kind,created_at,attempt_started_at) VALUES('evt_fixture','event','sub_fixture','delivered','submit',?,?)").run(at,at);
+  await h.pass(70);
+  assert.deepEqual(h.sent,[]);
+  await h.pass(10);
+  assert.deepEqual(titles(h),['Dalan attention']);
 });
 
 test('the longest pause of the record never counts as usual, and a new rhythm is learned after a few messages',async t=>{
@@ -87,6 +108,8 @@ test('time in which Dalan was away is neither silence nor a pause',async t=>{
   assert.deepEqual(h.sent,[],'the computer slept: the worker gets its whole usual time to call');
   h.call();
   assert.equal(pauses(),before);
+  h.away(3*HOUR); h.call(); await h.pass(5);
+  assert.equal(pauses(),before,'the call came before the first look after the start');
   h.away(10*HOUR); await h.pass(145);
   assert.deepEqual(titles(h),['Dalan attention'],'after that time the silence is real');
 });
@@ -99,8 +122,7 @@ test('no message for a worker that was switched off, is paused, on a break, decl
   await quiet('manual',h=>declareWorkerMode(h.store.db,'w','manual',h.now));
   await quiet('removed',h=>h.store.workers.workers.delete('w'));
   await quiet('a job in its hands',h=>{
-    const job={schema_version:1,request_id:'job_in_hand',brief:'Inert alert input',inputs:[],execution_scope:'read-only',expected_output:'one observation'};
-    h.store.submit(job,{mode:'none'},null,'fixture owner',false,null,'normal',null,job,null,'w');
+    submit(h,'job_in_hand');
     h.store.claim('job_in_hand','claimer',conn.subject,8,undefined,'w');});
 });
 
@@ -172,6 +194,38 @@ test('an older version finds its own facts unchanged beside the new tables',t=>{
   assert.equal(historyState(h.file,{shape}).fact_digest,before);
   db.exec('DROP TABLE worker_pauses; DROP TABLE worker_watch;');
   assert.equal(historyState(h.file,{shape}).fact_digest,before);
+});
+
+// The digest of a release from before the two tables, which counts them as facts: worked out here, not taken from the code under test.
+const sha=text=>createHash('sha256').update(text).digest('hex');
+const digestWithTables=(db,tables)=>{
+  const all={...tables};
+  for(const name of ['worker_pauses','worker_watch']) {
+    const columns=db.prepare(`PRAGMA table_info(${name})`).all().map(c=>c.name);
+    const rows=db.prepare(`SELECT * FROM ${name} ORDER BY ${columns.map((_,i)=>i+1).join(',')}`).all();
+    all[name]=sha(`${name}\x1e${columns.join('\x1f')}\x1e`+rows.map(row=>columns.map(c=>typeof row[c]==='string'?`s${row[c].length}:${row[c]}`:`n${row[c]};`).join('')+'\n').join(''));
+  }
+  return sha(Object.keys(all).sort().map(name=>`${name}:${all[name]}\n`).join(''));
+};
+
+test('a backup that an older version made after a step back is accepted, and one changed fact is still refused',t=>{
+  const h=fixture(t), db=h.store.db, root=mkdtempSync(join(tmpdir(),'dalan-rhythm-witness-')), homeId='0123456789abcdef';
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  h.call(); watchTick(db,h.now); h.away(4); watchTick(db,h.now); h.away(4); watchTick(db,h.now); recordPause(db,'w','list_pending',h.now);
+  const copy=historyState(h.file), older=digestWithTables(db,copy.fact_tables);
+  assert.notEqual(older,copy.fact_digest);
+  writeWitness(root,homeId,{kind:'backup',state:{...copy,fact_digest:older},issuer:null,copy:'bridge.db.fixture.bak'});
+  const restore=candidate=>checkRestore({witnessRoot:root,homeId,candidate,issuer:null,live:candidate});
+  const admit=candidate=>checkAdmissionSnapshot({witnessRoot:root,homeId,candidate,issuer:null,live:candidate,now:Date.now()+1000,createdAt:new Date().toISOString()});
+  assert.equal(restore(copy).fact_digest,older);
+  assert.equal(admit(copy).fact_digest,older);
+  const refused=state=>{assert.throws(()=>restore(state),/restore_witness_mismatch/);assert.throws(()=>admit(state),/admission_snapshot_unverified/);};
+  db.prepare("INSERT INTO bridge_state(key,value) VALUES('fixture_fact','1')").run();
+  refused(historyState(h.file));
+  db.prepare("DELETE FROM bridge_state WHERE key='fixture_fact'").run();
+  assert.equal(restore(historyState(h.file)).fact_digest,older);
+  db.prepare('UPDATE worker_pauses SET minutes=minutes+1').run();
+  refused(historyState(h.file));
 });
 
 test('a worker that asks and gets no job is a line in the status, never a message',()=>{

@@ -21,11 +21,14 @@ export function lastSignMinute(db, worker) {
   return minutes.length ? Math.max(...minutes) : null;
 }
 
-// Before a call is recorded: the pause that it ends. A pause in which Dalan was away says nothing about the worker.
+// Before a call is recorded: the pause that it ends. A pause in which Dalan was away says nothing about the worker, also when the call
+// comes before Dalan's first look after a start.
 export function recordPause(db, worker, tool, nowMs) {
   if (!SIGNS.includes(tool)) return;
   const last = lastSignMinute(db, worker), now = minuteOf(nowMs);
-  if (last === null || now - last <= PAUSE_MIN || last * MIN + MIN <= awakeSince(db)) return;
+  if (last === null || now - last <= PAUSE_MIN) return;
+  const seen = watch(db);
+  if (!seen || nowMs - seen.seen_ms > AWAY_MS || last * MIN + MIN <= seen.since_ms) return;
   db.prepare('INSERT OR IGNORE INTO worker_pauses(worker,started_minute,minutes) VALUES(?,?,?)').run(worker, last, now - last);
 }
 
@@ -49,7 +52,6 @@ export function workerRhythm(db, worker, nowMs) {
 // and this row changes every minute.
 const AWAY_MS = 5 * MIN;
 const watch = db => db.prepare('SELECT since_ms,seen_ms FROM worker_watch WHERE id=1').get();
-const awakeSince = db => watch(db)?.since_ms ?? 0;
 export function watchTick(db, nowMs) {
   const row = watch(db), since = !row || nowMs - row.seen_ms > AWAY_MS || nowMs < row.seen_ms ? nowMs : row.since_ms;
   db.prepare('INSERT INTO worker_watch(id,since_ms,seen_ms) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET since_ms=excluded.since_ms,seen_ms=excluded.seen_ms').run(since, nowMs);
