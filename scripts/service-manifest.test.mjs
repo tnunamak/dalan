@@ -7,6 +7,7 @@ import { test, after } from 'node:test';
 import { installService } from '../src/service.mjs';
 import { updateService } from '../src/service-update.mjs';
 import { autoUpdateUnits } from '../src/service-auto-update.mjs';
+import { setWorkspace } from '../src/service-workspace.mjs';
 import { managedEntries, verifyManagedEntries, handEdited } from '../src/service-manifest.mjs';
 import { installBox, makeRoot, REPO } from '../src/test-support/service-install-box.mjs';
 import { updateFixture } from '../src/test-support/service-update-fixture.mjs';
@@ -39,6 +40,27 @@ test('a hand-edited unit refuses re-install and stays byte-identical', async () 
   assert.deepEqual(fs.readFileSync(unit), edited);
   assert.deepEqual(fs.readFileSync(box.receiptFile), receipt);
   assert.equal(box.calls.length, calls, 'nothing was started or reloaded');
+});
+
+test('repository tools turned on or off later are no hand edit: install and update go on', async () => {
+  const box = installBox(root, 'tools-later');
+  await installService(box.options(), box.seams);
+  const unit = path.join(box.unitDir, `${box.receipt().unit}.service`), turn = enabled =>
+    setWorkspace({ home: box.home, enabled }, { platform: 'linux', control: async () => {}, waitForSocket: async () => true });
+  await turn(true);
+  assert.match(sha(unit), /^Environment=DALAN_ENABLE_WORKSPACE=1$/m);
+  assert.equal(verifyManagedEntries(box.receipt()).status, 'ok');
+  // The same command again keeps the tools.
+  await installService(box.options(), box.seams);
+  assert.match(sha(unit), /^Environment=DALAN_ENABLE_WORKSPACE=1$/m);
+  assert.equal(box.receipt().enable_workspace, true);
+  await turn(false);
+  assert.equal(verifyManagedEntries(box.receipt()).status, 'ok');
+  const text = sha(unit);
+  for (const edited of [`${text}Environment=EXTRA=1\n`, text.replace('DALAN_ENABLE_WORKSPACE=0', 'DALAN_ENABLE_WORKSPACE=2'), text.replace('DALAN_ENABLE_WORKSPACE=0', 'DALAN_ENABLE_WORKSPACE=1').replace('[Service]', '[Service]\nNice=5')]) {
+    fs.writeFileSync(unit, edited);
+    assert.equal(handEdited(verifyManagedEntries(box.receipt())).length, 1, 'any other change is a hand edit');
+  }
 });
 
 test('drop-in files are ignored by install and verification', async () => {

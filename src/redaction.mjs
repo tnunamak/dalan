@@ -669,12 +669,17 @@ const basicText = /\b(Basic\s+)([A-Za-z0-9+/_-]{8,}={0,2})(?![A-Za-z0-9+/=])/g;
 // Overview), so letters in the shape of plain words count only after a name such as Authorization or token, or after curl's option.
 const loginBytes = /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/;
 const plainWords = /^[A-Z]?[a-z]+(?:[-_/][A-Z]?[a-z]+)*$/;
+// Names that stand for a value in a guide: YOUR_TOKEN, encodedCredentials.
+const placeholderName = /^(?:[A-Z]{2,}(?:_[A-Z]{2,})+|[a-z]{3,}(?:[A-Z][a-z]{2,})+)$/;
 const loginPlace = /(?:(?:auth[\w-]{0,30}|credentials?|token|login|password|secret)["'\\\]]{0,4}\s{0,9}(?:[:=]|=>|,)\s{0,9}["'`[\\]{0,4}|\s(?:-H|--header|-u|--user)[ =]?["'\\]{0,3})$/i;
 const isBasicLogin = (value, before) => {
-  // Some services take one opaque key here, without a name. Such a key mixes letters and digits, or its capitals follow no word.
+  const placed = loginPlace.test(before);
+  // Some services take one opaque key here, without a name. After a name such as Authorization all but plain words can be one;
+  // elsewhere a key mixes letters and digits, or its capitals follow no word.
+  if (placed && !plainWords.test(value) && !placeholderName.test(value)) return true;
   if (value.length >= 16 && (mixed(value) || randomLetters(value))) return true;
   const decoded = Buffer.from(value, 'base64').toString('latin1');
-  return decoded.includes(':') && loginBytes.test(decoded) && (!plainWords.test(value) || loginPlace.test(before));
+  return decoded.includes(':') && loginBytes.test(decoded) && (!plainWords.test(value) || placed);
 };
 const basicLogin = match => isBasicLogin(match[2], match.input.slice(Math.max(0, match.index - 80), match.index));
 // Source code names credentials without holding one: `const token = plainObject(body)`, `token: string`, `token: grant.token`.

@@ -73,13 +73,14 @@ const repositoryOf = assignment => assignment.inputs?.find(input => input.github
 const changesCode = assignment => assignment.execution_scope === 'implementation' && !assignment.review;
 
 // What Dalan's copy of the job changes before this run has sent anything, apart from the changes that the sender gave with the
-// job: null, or the files in words. The view shows the start of a long change only, so without such changes its size counts.
-export function notFromThisRun(view, inputPatch) {
-  const given = new Set([...(inputPatch ?? '').matchAll(/^(?:---|\+\+\+) [^/\n]+\/([^\t\n]+)/gm)].map(match => match[1]));
+// job, and from `known`, files that differ in an untouched copy too: null, or the files in words. The view
+// shows the start of a long change only, so without such changes its size counts.
+export function notFromThisRun(view, inputPatch, known = []) {
+  const given = new Set([...known, ...[...(inputPatch ?? '').matchAll(/^(?:---|\+\+\+) [^/\n]+\/([^\t\n]+)/gm)].map(match => match[1])]);
   for (const match of (inputPatch ?? '').matchAll(/^diff --git a\/(.+) b\/\1$/gm)) given.add(match[1]);
-  const files = [...(view.diff_preview ?? '').matchAll(/^diff --git a\/(.+) b\/\1$/gm)].map(match => match[1]).filter(file => !given.has(file));
+  const named = [...(view.diff_preview ?? '').matchAll(/^diff --git a\/(.+) b\/\1$/gm)].map(match => match[1]), files = named.filter(file => !given.has(file));
   if (files.length) return `${files.slice(0, 5).map(terminalSafeLine).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`;
-  return !inputPatch && (view.diff_bytes > 0 || view.diff_omissions_total > 0) ? 'files that it does not name' : null;
+  return !inputPatch && (view.diff_bytes > 0 && !named.length || view.diff_omissions_total > 0) ? 'files that it does not name' : null;
 }
 
 const NUL_REMOVED = '(NUL characters were removed from this text: no program can take them.)';
@@ -642,7 +643,7 @@ export async function runWorker(options, deps = {}) {
           const made = await folderPatch(folder, start, yours);
           files = made.files;
           if (made.patch) {
-            const foreign = notFromThisRun(await answered('workspace_result', ids(job)), input.input_patch);
+            const foreign = notFromThisRun(await answered('workspace_result', ids(job)), input.input_patch, start.known);
             if (foreign) {
               // Finished now, the job would hand out edits that this command never saw. The next claim starts from a clean copy.
               report(`Dalan's copy of this job already holds changes that this run did not make: ${foreign}. Nothing was sent.`);

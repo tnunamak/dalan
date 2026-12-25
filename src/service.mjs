@@ -649,6 +649,8 @@ async function installServiceLocked(o, seams) {
     if (!o.auto || o.route !== undefined || o.gozar) fail(`${o.home} is a local-only service. For a hosted agent, install a second service with --home DIR, or run dalan service uninstall first`);
     o = { ...o, auto: false, local: true };
   }
+  // Repository tools that were turned on later (`dalan service workspace on`) stay on when the same command runs again.
+  if (recorded?.enable_workspace === true && !o.enableWorkspace) o = { ...o, enableWorkspace: true };
   if (o.local) {
     if (recorded?.origin && !isLocalOrigin(recorded.origin)) fail(`${o.home} is a service with the public address ${recorded.origin}. For a local-only service, install a second one with --home DIR`);
     const port = o.port ?? recorded?.port ?? (o.writeUnitsOnly ? DEFAULT_INSTALL_PORT : await (seams.freePort ?? firstFreePort)(DEFAULT_INSTALL_PORT));

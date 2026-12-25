@@ -793,6 +793,10 @@ test('only changes that neither this run nor the sender made count as left by so
   const given = '--- a/sent.txt\n+++ b/sent.txt\n@@ -1 +1 @@\n-one\n+two\n';
   assert.equal(notFromThisRun(holds('sent.txt'), given), null);
   assert.equal(notFromThisRun(holds('sent.txt', 'other.txt'), given), 'other.txt');
+  // Files that differ in an untouched copy as well: stored with other line ends, or named in quotes in the sender's patch.
+  assert.equal(notFromThisRun(holds('run.bat'), undefined, ['run.bat']), null);
+  assert.equal(notFromThisRun(holds('run.bat', 'left.txt'), undefined, ['run.bat']), 'left.txt');
+  assert.equal(notFromThisRun(holds('café.txt'), '--- "a/caf\\303\\251.txt"\n+++ "b/caf\\303\\251.txt"\n', ['café.txt']), null);
 });
 
 test('a job too long for one argument is handed back as one this worker cannot do, then finished as such', async t => {

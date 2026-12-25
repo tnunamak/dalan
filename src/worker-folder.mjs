@@ -45,12 +45,12 @@ export async function prepareFolder(assignment, folder, env, { allowAgentSetting
   const raw = (dir, args, extra = {}, base = plain) => git(dir, args, { ...base, ...extra });
   const out = async (...call) => (await raw(...call)).trim();
   await out(work, ['init', '-q']);
-  const input = repositoryOf(assignment);
+  const input = repositoryOf(assignment), known = [];
   if (input) await checkOut();
   // A job without a repository starts from nothing; an empty commit says so.
   else await out(work, ['commit', '-q', '--allow-empty', '--no-verify', '-m', 'No repository']);
   const base = await out(work, ['rev-parse', 'HEAD']);
-  return { base, commits: (await out(work, ['rev-list', '--all', '--reflog', 'HEAD'])).split('\n') };
+  return { base, commits: (await out(work, ['rev-list', '--all', '--reflog', 'HEAD'])).split('\n'), known };
 
   async function checkOut() {
     // SSH must not stop to ask for a password or a new host either; a command of your own for it is left as it is.
@@ -95,18 +95,24 @@ export async function prepareFolder(assignment, folder, env, { allowAgentSetting
     await out(work, ['fetch', '-q', '--update-shallow', source, ...refs.map(ref => `${ref}:${ref}`)]);
     await out(work, ['checkout', '-q', '--detach', commits.at(-1)]);
     fs.rmSync(source, { recursive: true, force: true });
+    // Files stored with Windows line ends, although .gitattributes asks for other ones, count as changed in every untouched copy.
+    for (const row of (await raw(work, ['ls-files', '--eol', '-z'])).split('\0'))
+      if (/^i\/(?:crlf|mixed)\s.*\battr\/(?:text\s|.*\beol=)[^\t]*\t/.test(row)) known.push(row.slice(row.indexOf('\t') + 1));
     if (input.input_patch) {
       const file = path.join(ownFolder, 'sender.patch');
       fs.writeFileSync(file, input.input_patch);
       const without = excluded.map(name => name.replace(/[\\*?[\]]/g, '\\$&')).flatMap(name => [`--exclude=${name}`, `--exclude=${name}/*`]);
       let touched = [];
+      // The names as git reads them: in the patch itself a name such as café.txt can stand in quotes.
+      const patched = async (...options) => (await raw(work, ['apply', '--numstat', '-z', ...options, file])).split('\0').filter(Boolean).map(row => row.split('\t').slice(2).join('\t'));
       const before = await linkedSettings();
       try {
+        known.push(...await patched());
         // The sender's checkout may already be in the commit.
         const there = await out(work, ['apply', '--reverse', '--check', file]).then(() => true, () => false);
         if (!there) {
           // The patch itself is asked too: git lists no file inside a submodule's folder.
-          touched = (await raw(work, ['apply', '--numstat', '-z', ...without, file])).split('\0').filter(Boolean).map(row => row.split('\t').slice(2).join('\t'));
+          touched = await patched(...without);
           await out(work, ['apply', '--whitespace=nowarn', ...without, file]);
         }
       } catch (error) { throw fault('patch_does_not_apply', `the sender's patch does not apply: ${firstLine(error.stderr || error.message)}`); }
