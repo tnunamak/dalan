@@ -199,7 +199,7 @@ test('adoption reads only claim rows needed for unmatched timing, preserving his
   const db=new DatabaseSync(':memory:');
   try{
     // Minimal synthetic report tables; no actual worker, job or user records.
-    db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,caller_waiting INTEGER,owner_hash TEXT);
+    db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,caller_waiting INTEGER,owner_hash TEXT,target_worker TEXT);
       CREATE TABLE owner_submit_commands(request_id TEXT);
       CREATE TABLE continuing_subagent_jobs(request_id TEXT);
       CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY,request_id TEXT,claim_id TEXT,epoch INTEGER,worker TEXT,type TEXT,at TEXT,outcome TEXT,source TEXT);
@@ -207,8 +207,8 @@ test('adoption reads only claim rows needed for unmatched timing, preserving his
       CREATE TABLE consumption_receipts(request_id TEXT,at TEXT);
       CREATE TABLE owner_use_receipts(request_id TEXT,at TEXT);
       CREATE TABLE reports(request_id TEXT,worker TEXT);`);
-    const insertJob=db.prepare('INSERT INTO assignments VALUES(?,1,?)');
-    const insertClaim=db.prepare('INSERT INTO claims VALUES(?,?,?,?,?,?)');
+    const insertJob=db.prepare("INSERT INTO assignments(request_id,caller_waiting,owner_hash,target_worker) VALUES(?,1,?,'dot')");
+    const insertClaim=db.prepare('INSERT INTO claims(request_id,worker,claim_id,epoch,lease_deadline_at,state) VALUES(?,?,?,?,?,?)');
     const insertEvent=db.prepare('INSERT INTO lifecycle_events(request_id,claim_id,epoch,worker,type,at,outcome,source) VALUES(?,?,?,?,?,?,?,?)');
     const allJobs=[],allEvents=[],allClaims=[];
     const add=(id,cl,finished,finishAt=c)=>{
