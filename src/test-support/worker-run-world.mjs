@@ -182,7 +182,7 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
   // Installed as npm installs it: the texts name the command `dalan`.
   const installed = scratchDir('wr-bin-');
   fs.symlinkSync(bin, path.join(installed, 'dalan'));
-  const shared = { PATH: `${installed}${path.delimiter}${process.env.PATH}`, TMPDIR: process.env.TMPDIR, NODE_OPTIONS: process.env.NODE_OPTIONS, DALAN_HOME: home, DALAN_CONSUMER: 'owner-digest' };
+  const shared = { PATH: `${installed}${path.delimiter}${process.env.PATH}`, ...Object.fromEntries(['TMPDIR', 'NODE_OPTIONS'].filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])), DALAN_HOME: home, DALAN_CONSUMER: 'owner-digest' };
   const env = { ...shared, HOME: home, DALAN_AUTH_MODE: 'builtin', DALAN_TEST_OAUTH: '1', DALAN_ENABLE_WORKSPACE: '1', DALAN_WORKSPACE_ROOT: path.join(home, 'ws'), DALAN_MIN_FREE_BYTES: '1000000', DALAN_PORT: '0', [githubCloneOverrideKey('ex/repo')]: source };
   const cli = async (...args) => (await promisify(execFile)(node, [bin, ...args], { env, encoding: 'utf8' })).stdout;
   const url = `http://127.0.0.1:${frontPort}`;
