@@ -70,6 +70,7 @@
     "node --test scripts/prepared-node-modules-timeout.test.mjs",
     "node --test scripts/dalan-cli-errors-test.mjs",
     "node --test scripts/dalan-first-run-output-test.mjs",
+    "timeout --kill-after=5s 300s node --test scripts/helper-messages-model-test.mjs",
     "timeout --kill-after=5s 300s node --test scripts/thread-messages-model-test.mjs",
     "node --test src/requester-advice.test.mjs src/requester-boundary-repair.test.mjs src/a2a-worker-adapter.test.mjs src/bridge-telemetry.test.mjs src/mcp-worker-listen.test.mjs integrations/harnesses/pi/contract.test.mjs scripts/worker-probe-canary.test.mjs",
     "node --test src/owner-report-return.test.mjs src/progress-history.test.mjs src/a2a-owner-worker.test.mjs src/a2a-requester.test.mjs src/owner-wake-envelope.test.mjs src/owner-feed-cloud-events.test.mjs",

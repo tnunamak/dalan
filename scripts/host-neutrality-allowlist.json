@@ -652,13 +652,13 @@
   },
   "src/thread-messages.mjs": {
     "imports": [],
-    "tokens": 6
+    "tokens": 4
   },
   "src/thread-messages.test.mjs": {
     "imports": [
       "./t3-thread-messages.mjs"
     ],
-    "tokens": 94
+    "tokens": 126
   },
   "src/tool-grant-cli.mjs": {
     "imports": [],

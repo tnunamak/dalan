@@ -4,10 +4,20 @@
 // The read is T3's bounded view: the full view of a long thread is tens of megabytes.
 import {authenticatedRequest,cliCommand,dispatchMode,issueSession,revokeSession,rpcRequest,runtime,t3Home,T3PreDispatchError} from './t3-transport.mjs';
 import {heldRunStatuses,runnableRunStatuses} from './t3.mjs';
+import {isThreadId} from './requester-thread.mjs';
 
 const ENDED_RUNS=new Set(['completed','failed']);
 // T3 may find out after a turn ended that the turn did not take a message any more. It then starts a turn for that message.
 const JOIN_IS_FINAL_MS=10*60_000;
+
+/** The thread that started this one as a helper and gets its report, or null. A fork or a side chat reports to nobody. `undefined`: T3 did
+ *  not say, or the helper reports to a thread on another machine, which cannot be looked at from here. */
+export function parentOf(thread) {
+  const lineage=thread.lineage;
+  if(!lineage||thread.delegatedFrom!=null) return undefined;
+  if(lineage.relationshipToParent!=='subagent') return null;
+  return isThreadId(lineage.parentThreadId)?lineage.parentThreadId:undefined;
+}
 
 /** What a message would do in this thread now. `gone`: nobody works there. `held`: someone stopped it, it waits for a
  *  secret from the person, or T3 reports a status Dalan does not know. `open`: a message starts a turn or joins the one that runs; which of the two only T3's record shows afterwards (turnOf). */
@@ -15,7 +25,9 @@ export function threadView(projection) {
   const thread=projection?.thread;
   if(!thread) return {state:'gone',reason:'not_found'};
   const account=typeof thread.providerInstanceId==='string'?thread.providerInstanceId:null;
-  const model=thread.modelSelection?.model, view=(state,reason=null)=>({state,reason,account,model:typeof model==='string'?model:null});
+  // `ended`: T3 does not start it any more when one of its helpers ends. It still does that for a settled or stopped thread.
+  const model=thread.modelSelection?.model, parent=parentOf(thread), ended=!!(thread.deletedAt||thread.archivedAt);
+  const view=(state,reason=null)=>({state,reason,account,parent,ended,model:typeof model==='string'?model:null});
   if(thread.deletedAt) return view('gone','deleted');
   if(thread.archivedAt) return view('gone','archived');
   if(thread.settledAt) return view('gone','settled');
@@ -48,7 +60,7 @@ export async function listThreads() {
   const target=await runtime(t3Home()), command=await cliCommand(target.serverVersion), session=await issueSession(command,target.baseDir);
   try {
     const shell=await authenticatedRequest(target.origin,session.token,'/api/orchestration/shell');
-    return (shell?.threads??[]).filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null,model:row.modelSelection?.model??null}));
+    return (shell?.threads??[]).filter(row=>!row.deletedAt).map(row=>({id:row.id,account:row.providerInstanceId??null,model:row.modelSelection?.model??null,parent:parentOf(row)??null}));
   } finally { await revokeSession(command,target.baseDir,session.sessionId); }
 }
 

@@ -1016,6 +1016,7 @@
   "timeout --kill-after=5s 180s node scripts/status-cost-test.mjs": 50.5,
   "timeout --kill-after=5s 240s nice -n 10 node --test scripts/prepared-pnpm-test.mjs": 2.9,
   "timeout --kill-after=5s 300s nice -n 10 node --test scripts/prepared-env-test.mjs": 8.8,
+  "timeout --kill-after=5s 300s node --test scripts/helper-messages-model-test.mjs": 20,
   "timeout --kill-after=5s 300s node --test scripts/thread-messages-model-test.mjs": 17.1,
   "timeout --kill-after=5s 360s nice -n 10 node --test --test-force-exit scripts/dalan-try-hosted-test.mjs": 148.5,
   "timeout --kill-after=5s 360s nice -n 10 node --test scripts/dalan-try-test.mjs": 252.3,
