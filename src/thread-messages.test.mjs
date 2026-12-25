@@ -520,10 +520,29 @@ test("the owner's own limits: kept by a restart, used at once, and a wrong numbe
 });
 
 test('with helpers off the status names each excluded thread that T3 can start through a helper',async t=>{
-  const w=family(t); w.part.setRule({kind:'thread',id:A}); assert.equal('never_but_has_helpers' in await w.part.overview(),false,'helpers are on');
-  w.part.on({questions:true}); const seen=await w.part.overview(); assert.deepEqual(seen.never_but_has_helpers,[{thread:A,helpers:1}]); assert.match(seen.note,/--helpers/);
-  w.part.setRule({kind:'thread',id:A,add:false}); assert.equal('never_but_has_helpers' in await w.part.overview(),false); ban(w,w.above); assert.deepEqual((await w.part.overview()).never_but_has_helpers,[{thread:A,helpers:1}]);
-  w.t3.down=true; assert.equal((await w.part.overview()).never_but_has_helpers,null);
+  const w=family(t); w.part.setRule({kind:'thread',id:A}); assert.equal('excluded_but_has_helpers' in await w.part.overview(),false,'helpers are on');
+  w.part.on({questions:true}); const seen=await w.part.overview(); assert.deepEqual(seen.excluded_but_has_helpers,[{thread:A,helpers:1}]); assert.match(seen.note,/--helpers/);
+  w.part.setRule({kind:'thread',id:A,add:false}); assert.equal('excluded_but_has_helpers' in await w.part.overview(),false); ban(w,w.above); assert.deepEqual((await w.part.overview()).excluded_but_has_helpers,[{thread:A,helpers:1}]);
+  w.t3.down=true; assert.equal((await w.part.overview()).excluded_but_has_helpers,null);
+});
+
+test('the status also names a thread that the only list leaves out, and one two levels up, but not for a helper that gets nothing itself',async t=>{
+  const w=family(t), D='thread-dddddddd'; w.part.on({questions:true}); w.thread(D).parent=C; const seen=async()=>(await w.part.overview()).excluded_but_has_helpers;
+  only(w,C); assert.deepEqual(await seen(),[{thread:A,helpers:1}]); only(w,A); assert.equal(await seen(),undefined,'A and C are allowed, and nothing is above A');
+  for(const id of [A,C]) w.part.setRule({list:'only',kind:'thread',id,add:false}); w.part.setRule({kind:'thread',id:A}); assert.deepEqual(await seen(),[{thread:A,helpers:2}]);
+  w.part.setRule({kind:'thread',id:C}); assert.deepEqual(await seen(),[{thread:C,helpers:1},{thread:A,helpers:1}]);
+});
+
+test('a limit that the owner lowers while T3 answers counts at once, for a first and for a repeated send',async t=>{
+  const w=world(t); w.part.on(); w.at(1); done(w); await w.look(RULES.graceMs); assert.equal(w.t3.sends,1); done(w); const lower=()=>w.part.setLimit({per_thread:1});
+  w.t3.beforeSend=lower; await w.look(HOUR); assert.equal(w.t3.sends,1); assert.deepEqual(w.part.status().waiting,[{thread:A,reason:'limit'}]);
+  w.part.setLimit({per_thread:20}); w.t3.beforeSend=()=>{ throw new Error('lost'); }; await w.look(); w.t3.beforeSend=lower; await w.look(HOUR); assert.equal(w.t3.sends,1);
+  w.t3.beforeSend=null; w.part.setLimit({per_thread:20}); await w.look(HOUR); assert.equal(w.t3.sends,2);
+});
+
+test('a visit that fails is written to the log',async t=>{
+  const w=world(t), lines=[]; w.restart({log:line=>lines.push(line)}); w.part.on(); w.at(1); done(w); w.t3.down=true; await w.look(RULES.graceMs);
+  assert.deepEqual(lines,[{kind:'thread_message_visit',thread_id:A,reason:'down'}]);
 });
 
 test('the thread above a helper, as T3 names it',()=>{

@@ -180,6 +180,11 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     if(told.view.state!=='open') return told.view.state;
     return above.every(row=>row.view.state==='open')?null:'thread_above_closed';
   }
+  /** Why this stored message may not leave now, or null: the gate, and the limit without the message itself. */
+  function mayLeave(message,line,to) {
+    const at=now(), asks=asksIn(message.message_id);
+    return mayStart(at,asks,line,to)??(overLimit(at,message.thread_id,asks,message.message_id)?'limit':null);
+  }
   /** Why this thread gets no message about `items` now, or null. */
   function refusal(at,items,line,to=0,asked=true) {
     const asks=items.some(item=>item.question), closed=mayStart(at,asks,line,to,asked), threadId=line.rows[to].id;
@@ -217,7 +222,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
     let changed=false;
     const allowed=()=>store.inTransaction(()=>{
       changed=first&&questionsClosed(message.message_id);
-      return !changed&&!stale(message)&&mayStart(now(),asksIn(message.message_id),line,to)===null;
+      return !changed&&!stale(message)&&mayLeave(message,line,to)===null;
     });
     try {
       const turn=await send({...ids(message.message_id),text:message.text,allowed});
@@ -266,15 +271,18 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
       if(stored) later.delete(threadId); // a refusal by T3 sets it again
       const sent=stored?await dispatch(send,stored,line,to,true):null;
       if(sent==='not_sent'||sent==='items_changed') {
+        reason=sent==='items_changed'?'items_changed':store.inTransaction(()=>mayLeave(stored,line,to))??'t3_unavailable';
         forget(stored.message_id); stored=null;
-        reason=sent==='items_changed'?'items_changed':store.inTransaction(()=>mayStart(now(),first.asks,line,to))??'t3_unavailable';
       }
     });
     try {
       const line=await lineOf(threadId);
       // A thread that is gone hands over to the next one above it. Every other reason ends the search.
       for(let to=0;to<line.rows.length&&!stored&&(to===0||reason==='gone');to++) await visitTo(line,to);
-    } catch { if(!stored) reason='t3_unavailable'; } // with a stored message only the end of the visit failed; its outcome is recorded
+    } catch(error) {
+      log({kind:'thread_message_visit',thread_id:threadId,reason:String(error?.message??error).slice(0,200)});
+      if(!stored) reason='t3_unavailable'; // with a stored message only the end of the visit failed; its outcome is recorded
+    }
     // T3 was asked and nothing went out: whatever the reason, it is asked again later. Only items that changed meanwhile are looked at at once.
     if(!stored&&reason!=='items_changed'&&reason!=='nothing_ready') {
       const next=Math.min(LASTING.has(reason)?rules.recheckClosedMs:rules.recheckMaxMs,(wait?.wait??rules.recheckMs/2)*2);
@@ -309,8 +317,7 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
           if(has(id)) { if(turn(id)!==null||message.state==='sending') learn(message.message_id,turn(id)); return false; }
           if(message.state==='accepted') return false; // T3 took it, so it never goes again
           if(stale(message)||message.sends>=rules.maxSends||!unread(message.message_id)) { settle(message.message_id,'unknown'); return false; }
-          const asks=asksIn(message.message_id);
-          const reason=mayStart(now(),asks,line,to)??(overLimit(now(),message.thread_id,asks,message.message_id)?'limit':null);
+          const reason=mayLeave(message,line,to);
           if(reason!==null) { held.set(message.message_id,{thread:message.thread_id,reason}); return false; }
           db.prepare('UPDATE thread_messages SET sends=sends+1,start_ms=? WHERE message_id=?').run(now(),message.message_id);
           return true;
@@ -372,17 +379,19 @@ export function createThreadMessages({store,visit=visitThread,list=listThreads,r
   async function inT3({kind,id}) {
     try { return (await list()).some(row=>kind==='account'?row.account===id:kind==='model'?row.model?.startsWith(id)===true:row.id===id||row.id===`thread:${id}`); } catch { return null; }
   }
-  /** With helpers off nothing looks at the thread above a helper. So the status names the excluded threads that T3 can start that way. */
+  /** With helpers off nothing looks at the thread above a helper. So the status names each thread that the
+   *  owner excluded or left out of `only`, and that T3 can start through a helper that may get a message. */
   async function overview() {
-    const now=status(); if(!now.on||now.helpers||!now.never.length) return now;
+    const now=status(); if(!now.on||now.helpers||!now.never.length&&!now.only.length) return now;
     const models=now.never.filter(entry=>entry.startsWith('model:')).map(entry=>entry.slice('model:'.length));
     try {
       const rows=await list(), byId=new Map(rows.map(row=>[row.id,row])), count=new Map();
-      const excluded=id=>{ const row=byId.get(id); return never('thread',id)||!!row&&(never('account',row.account)||models.some(name=>row.model?.startsWith(name))); };
-      for(const row of rows) if(row.parent&&excluded(row.parent)) count.set(row.parent,(count.get(row.parent)??0)+1);
-      return count.size?{...now,never_but_has_helpers:[...count].map(([thread,helpers])=>({thread,helpers})),
+      const excluded=id=>{ const row=byId.get(id); return never('thread',id)||now.only.length>0&&!listed('only','thread',id)||!!row&&(never('account',row.account)||models.some(name=>row.model?.startsWith(name))); };
+      for(const row of rows) if(!excluded(row.id))
+        for(let id=row.parent,up=0;id&&up<rules.helperDepth;id=byId.get(id)?.parent,up++) if(excluded(id)) count.set(id,(count.get(id)??0)+1);
+      return count.size?{...now,excluded_but_has_helpers:[...count].map(([thread,helpers])=>({thread,helpers})),
         note:'T3 starts a thread when a helper that it started ends its turn, also after a message from Dalan to that helper. dalan wake threads on --helpers stops such messages.'}:now;
-    } catch { return {...now,never_but_has_helpers:null}; } // T3 did not answer
+    } catch { return {...now,excluded_but_has_helpers:null}; } // T3 did not answer
   }
   function status() {
     const at=now(), since=at-rules.windowMs;
