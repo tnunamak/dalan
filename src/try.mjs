@@ -91,7 +91,8 @@ async function openSignIn({ dalan, worker, say, clock }) {
 // a change that is safe to repeat because it first finds out what the one before it did. An attempt counts for no longer than
 // a command may take: a computer that slept meanwhile was not slow.
 export const SLOW_NOTICE = "This computer is very slow right now, so Dalan's own checks get no answer. The trial goes on with the same link, and Dalan keeps trying.";
-export const failingNotice = logFile => `Dalan's own checks have failed for about a minute. The trial goes on with the same link, and Dalan keeps trying. The reason is in ${logFile}`;
+// The reason stands here too: some never pass by themselves (a result that was corrected meanwhile, a full disk), and a full disk has no log.
+export const failingNotice = (logFile, reason) => `Dalan's own checks have failed for about a minute. The trial goes on with the same link, and Dalan keeps trying. The last reason: ${safeDiagnostic(reason.replace(/\s+/g, ' '), 300)}\nMore is in ${logFile}`;
 function patience({ clock, pause, endIfOver, say, logFile }) {
   let failing = 0, told = false, logged = null;
   return async attempt => {
@@ -110,7 +111,7 @@ function patience({ clock, pause, endIfOver, say, logFile }) {
           logged = error.message;
           try { fs.appendFileSync(logFile, `trial ${new Date().toISOString()}: ${safeDiagnostic(logged.replace(/\s+/g, ' '), 1000)}; trying again\n`); } catch { /* the trial goes on */ }
         }
-        if (failing >= TELL_AFTER_MS && !told) { told = true; say(took >= COMMAND_MS / 2 ? SLOW_NOTICE : failingNotice(logFile)); }
+        if (failing >= TELL_AFTER_MS && !told) { told = true; say(took >= COMMAND_MS / 2 ? SLOW_NOTICE : failingNotice(logFile, error.message)); }
         await pause();
         endIfOver();
       }

@@ -45,7 +45,8 @@ test('reads that fail quickly for a minute are not called a slow computer', asyn
   const w = world(Array(100).fill(100));
   assert.equal(await w.keepTrying(w.attempt), 'answer');
   assert.equal(w.said.length, 1);
-  assert.equal(w.said[0][1], failingNotice(w.logFile));
+  assert.equal(w.said[0][1], failingNotice(w.logFile, 'Command failed: node dalan.mjs get req_1'));
+  assert.match(w.said[0][1], /The last reason: Command failed: node dalan\.mjs get req_1\n/);
   assert.ok(w.said[0][0] >= 55_000 && w.said[0][0] <= 65_000, String(w.said[0][0]));
 });
 

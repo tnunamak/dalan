@@ -233,6 +233,8 @@ function bridgeOrigin() {
 }
 function option(name) { if(parsedArgs)return parsedArgs.value(name); const i = args.indexOf(name); return i < 0 ? null : args[i + 1]; }
 const shellQuote=value=>`'${String(value).replaceAll("'","'\\''")}'`;
+// The same for a printed command, where a plain path stays easy to read.
+const quotePath=value=>/^[\w@%+=:,./-]+$/.test(value)?value:shellQuote(value);
 // first-job.json, a complete valid job, and the full submit walk-through live in the manual setup.
 const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-result'), JOB_EXAMPLE_URL=FIRST_JOB_URL;
 // The commands that plain output tells the user to run next use the form they ran: `npx @tnunamak/dalan`, `dalan` or node and a path.
@@ -2100,7 +2102,7 @@ async function main() {
             const correction=recheckedCorrection??got.revised_by?.request_id??/revised by (\S+?);/.exec(e.message)?.[1]??'(see dalan get '+id+')';
             const keepDir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-revised-')), keep=path.join(keepDir,`${id}.diff`); fs.writeFileSync(keep,patch,{mode:0o600,flag:'wx'});
             throw Object.assign(new Error(`${e.message}\nThe working tree contains the superseded patch from request ${id}; the correction is ${correction}. Nothing was recorded and the reservation is still open.\n`
-              +`To undo it: git -C ${worktreeRoot(dir)??dir} apply -R ${keep}\n`
+              +`To undo it: git -C ${quotePath(worktreeRoot(dir)??dir)} apply -R ${quotePath(keep)}\n`
               +`Or run dalan apply ${id} --release (it changes no file), then revert the files by hand.`),{local_code:'stale_revision'});
           }
           try { files=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { files=[]; } // for the warning below only
@@ -2116,9 +2118,9 @@ async function main() {
             const list=names.map(n=>/^[\w@%+=:,./-]+$/.test(n)?n:`'${n.replace(/'/g,"'\\''")}'`).join(' ');
             throw new Error(`${id} has an apply in progress from an earlier run, and ${dir} matches neither the patch nor the base it applies to: the checkout may be partly changed (${e.message.replace(/^not applied: /,'')}).\n`
               +`Files the patch touches: ${names.join(', ')||'(not listed)'}.\n`
-              +`To recover: (1) inspect them: git -C ${top} diff -- ${list}\n`
-              +`  (2) restore them: git -C ${top} checkout -- ${list}  (this discards edits to those files only; delete any of them that the patch created, and keep unrelated edits)\n`
-              +`  (3) run: dalan apply ${id} --dir ${dir}\n`
+              +`To recover: (1) inspect them: git -C ${quotePath(top)} diff -- ${list}\n`
+              +`  (2) restore them: git -C ${quotePath(top)} checkout -- ${list}  (this discards edits to those files only; delete any of them that the patch created, and keep unrelated edits)\n`
+              +`  (3) run: dalan apply ${id} --dir ${quotePath(dir)}\n`
               +`To give up without applying: dalan apply ${id} --release (it changes no file).`);
           }
           const reserved=await reserve();

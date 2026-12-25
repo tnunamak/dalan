@@ -129,6 +129,10 @@ test('a process that leaves the group is found by its mark', async t => {
   await gone(run.stubborn);
 });
 
+// Ends a process of this test after it, by its number, only while that number still belongs to it.
+const bornAt = pid => spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' }).stdout.trim();
+const endAfter = (t, pid) => { const born = bornAt(pid); t.after(() => { if (born && bornAt(pid) === born) process.kill(pid, 'SIGKILL'); }); };
+
 // A starter that was cut off without collecting its command: it runs `script` as a command, says its record, and stands
 // still. SIGSTOP keeps it from collecting, so the command's first process stays listed after its end. Resolves once that
 // process has ended. The starter is stopped last, by its own number.
@@ -140,7 +144,8 @@ async function uncollected(t, script) {
     run.child.stdout.on('data', chunk => { text += chunk; if (/up/.test(text) && ${/ready/.test(script)} === /ready/.test(text)) console.log('record ' + JSON.stringify([run.record, Number(/ready (\\d+)/.exec(text)?.[1])])); });
   `], { stdio: ['ignore', 'pipe', 'inherit'] });
   const [record, stubborn] = JSON.parse((await lineFrom(starter, /record (.*)\n/))[1]);
-  t.after(async () => { if (stubborn && alive(stubborn)) process.kill(stubborn, 'SIGKILL'); starter.kill('SIGKILL'); await gone(starter.pid); });
+  if (stubborn) endAfter(t, stubborn);
+  t.after(async () => { starter.kill('SIGKILL'); await gone(starter.pid); });
   const stat = pid => spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' }).stdout.trim();
   starter.kill('SIGSTOP');
   await until(() => stat(starter.pid).startsWith('T'), every(20), { timeoutMs: 10_000, label: 'the starter to stand still' });
@@ -180,7 +185,7 @@ test('a living process that hides its mark holds the job after a crash, and is n
   for (const [program, env] of [[hidden, 'process.env'], ['/bin/sleep', '{}']]) {
     const run = startCommand([node, '-e', `const c=require('node:child_process').spawn(${JSON.stringify(program)},['120'],{stdio:'ignore',detached:true,env:${env}});c.unref();console.log('ready '+c.pid)`], { cwd: process.cwd(), env: process.env, marker: randomUUID() });
     const pid = Number((await lineFrom(run.child, /ready (\d+)/))[1]);
-    t.after(() => { if (alive(pid)) process.kill(pid, 'SIGKILL'); });
+    endAfter(t, pid);
     await gone(run.record.pid);
     if (program === hidden && process.getuid() === 0) { assert.equal(whatIsLeft(run.record).state, 'running'); continue; } // root reads all
     const left = await endCommand(run.record, quickly);

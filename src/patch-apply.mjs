@@ -1472,9 +1472,17 @@ export function applyConflict(error, { dir, patch, again }) {
   if (!root) return error;
   let rows;
   try {
-    const status = git(root, ['--literal-pathspecs', 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--', ...listPatchFiles(root, Buffer.from(patch))], undefined, undefined, 'buffer');
-    if (status.status !== 0) return error;
-    rows = decodePatchPathOutput(status.stdout).split('\0').filter(Boolean);
+    const names = listPatchFiles(root, Buffer.from(patch));
+    const lines = args => {
+      const run = git(root, ['--literal-pathspecs', ...args, '--', ...names], undefined, undefined, 'buffer');
+      return run.status === 0 ? decodePatchPathOutput(run.stdout).split('\0').filter(Boolean) : null;
+    };
+    rows = lines(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']);
+    const tracked = lines(['ls-files', '-z']);
+    if (!rows || !tracked) return error;
+    // A file that git ignores is in no status line, but it is in the way of the patch as any other new file is.
+    const known = new Set([...tracked, ...rows.map(row => row.slice(3))]);
+    rows.push(...names.filter(name => !known.has(name) && fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })?.isDirectory() === false).map(name => `?? ${name}`));
   } catch { return error; }
   const quote = value => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
   const named = keep => rows.filter(row => row.startsWith('??') !== keep).map(row => quote(row.slice(3))).join(' ');
@@ -1483,7 +1491,7 @@ export function applyConflict(error, { dir, patch, again }) {
     message: `not applied: the patch does not fit the files in ${root} as they are now. ${rows.length ? `You have changes there that are not committed: ${[edited, untracked].filter(Boolean).join(' ')}` : 'They are not the files that the job started from'}. No file was changed. (${detail})`,
     fix: rows.length ? [
       ...(untracked ? [`give your own new files another name, because the patch writes files with these names: ${untracked}`] : []),
-      ...(edited ? [`put your changes aside: ${inRepo} stash push -- ${edited}`] : []),
+      ...(edited ? [`put your changes aside: ${inRepo} stash push -- ${edited}`, 'if git refuses that, stop here: the last step would bring back an older stash of yours'] : []),
       `apply the patch: ${again}`,
       // Without the "add", git refuses to bring back changes to a file that the patch changed too.
       ...(edited ? [`bring your changes back: ${inRepo} add -A -- ${edited} && ${inRepo} stash pop`, 'where both changed the same lines, git marks them in the file and keeps your copy in the stash'] : []),

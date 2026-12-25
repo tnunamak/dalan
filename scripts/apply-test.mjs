@@ -640,6 +640,9 @@ try {
   r = await run('apply', RID, '--dir', extra); assert.equal(r.code, 1);
   assert.match(r.stderr, /not committed: new\.txt\./); assert.match(r.stderr, /fix: give your own new files another name, .*: new\.txt\n/); assert.doesNotMatch(r.stderr, /stash/);
   assert.equal(fs.readFileSync(path.join(extra, 'new.txt'), 'utf8'), 'mine\n');
+  // The same when git ignores that file: no status line names it, and to send the job again would not help.
+  write(extra, '.git/info/exclude', 'new.txt\n');
+  r = await run('apply', RID, '--dir', extra); assert.equal(r.code, 1); assert.match(r.stderr, /not committed: new\.txt\./); assert.doesNotMatch(r.stderr, /send the job again/);
   reservation = 'applied';
   // A prior build can match the working tree even though the owner rejected it.
   // Drive the real next-prompt path with persisted session state and a fake bridge.
