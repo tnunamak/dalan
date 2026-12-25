@@ -459,10 +459,14 @@ export function folderKeeper({ mine, env, report, confinedly = async () => { thr
     // On a Mac a program that the command left can write them again.
     if (!whole || process.platform === 'darwin') report(`Do not use Git in ${folder}: ${whole ? 'a program that the command left can still write settings there that start programs' : 'the command could write settings there that start programs, and Dalan could not rename them all'}. You can open and copy its files.`);
   };
+  // The one folder that the next one with only ignored files replaces. Nothing when the file is not there or cannot be read.
+  const ignoredFolder = () => { try { const { folder } = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')); return typeof folder === 'string' ? folder : undefined; } catch { return undefined; } };
   // The answer is what was found in a folder that stays; nothing when nobody looked.
   const decide = async (record, { have = null, delivered = false, cancelled = false, unconfirmed = false, withheld = false } = {}) => {
     const { folder } = record;
     if (!folder || !fs.existsSync(folder)) return;
+    // The folder is judged anew: somebody can have worked in it since. Until that shows only ignored files, no later job removes it.
+    if (ignoredFolder() === folder) fs.rmSync(ignoredKept, { force: true });
     // Only a look: nothing is signalled here. A command that is not proved to have ended keeps its folder. `own`, because the
     // runner has already asked the stricter question of a later process before it settles an earlier run's job.
     if (record.command && whatIsLeft(record.command, { own: true }).state !== 'ended') { report(`The work is kept in ${folder}`); return; }
@@ -481,9 +485,8 @@ export function folderKeeper({ mine, env, report, confinedly = async () => { thr
     const drop = left.unprotected ? '\n       Delete the folder if you do not need it.' : '';
     if (left.kept.length || !delivered) { report((withheld ? `${NOT_HANDED_OUT} The work is kept in ${folder}` : `The work is kept in ${folder}\n       ${left.unread && delivered ? 'The result was sent. The folder stays because of' : unconfirmed ? 'Delivery not confirmed:' : 'Not sent:'} ${some(left)}`) + drop); return left; }
     // Only ignored files are left, of a job whose result Dalan has. One such folder stays, so they cannot fill the disk.
-    let before;
-    try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')).folder; } catch { /* it is not there, or cannot be read: no older folder is known */ }
-    if (typeof before === 'string' && before !== folder) remove(before);
+    const before = ignoredFolder();
+    if (before !== folder) remove(before);
     writeAtomic(ignoredKept, `${JSON.stringify({ folder })}\n`);
     report(`Files that the repository ignores were not sent (${left.ignored}). They stay in ${folder} until a later job leaves such files.`);
     return left;

@@ -803,7 +803,7 @@ async function twice(files, { rules = '', ignore = '' } = {}) {
   return { mine, folder, at, write, said, start, keeper, settle: async (fate = {}) => { said.length = 0; await keeper.settle({ folder, start }, fate); return said.join('\n'); } };
 }
 
-test('a change of only line ends, an ID or an encoding in a renamed file is not lost on the second reading', async () => {
+test('a change of only line ends or an ID in a renamed file is not lost on the second reading', async () => {
   // The project's rules leave these files alone under their own names only.
   const rules = '* text=auto\n*.js ident\nconfig -text -ident\nstore/hooks/*.js -text -ident\n', files = { 'store/config': 'a\nb\n', 'store/hooks/a.js': '$Id$\nx\n' };
   const changed = { 'store/config': 'a\r\nb\r\n', 'store/hooks/a.js': '$Id: mine $\nx\n' };
@@ -900,6 +900,26 @@ test('a folder that could not be settled is on the list of the next start, and l
     }
     assert.deepEqual(keeper.unread(), []);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(mine, 'folders/job.json'), 'utf8')), { shut_in: shutIn });
+  }
+});
+
+test('a folder that somebody worked in after it stayed for its ignored files is not removed by a later job', async () => {
+  for (const edited of [true, false]) {
+    const said = [], mine = scratchDir('wf-kept-'), keeper = folderKeeper({ mine, env, report: line => said.push(line), confinedly: (call, args) => folderCalls[call](...args, env) });
+    const job = async name => {
+      const folder = path.join(mine, 'jobs', name), start = await prepareFolder(assignment, folder, env);
+      fs.mkdirSync(path.join(folder, 'work/out')); fs.writeFileSync(path.join(folder, 'work/out/x'), 'K\n');
+      return { folder, start };
+    };
+    const first = await job('first'), second = await job('second'), readme = path.join(first.folder, 'work/README.md');
+    await keeper.settle(first, { delivered: true });
+    if (edited) fs.appendFileSync(readme, 'mine\n');
+    await keeper.settle(first, { delivered: true });
+    assert.equal(/The work is kept in .*first\n +Not sent: changed files: README\.md/.test(said.join('\n')), edited);
+    await keeper.settle(second, { delivered: true });
+    assert.equal(fs.existsSync(first.folder), edited);
+    if (edited) assert.match(fs.readFileSync(readme, 'utf8'), /mine\n$/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(mine, 'ignored-kept.json'), 'utf8')), { folder: second.folder });
   }
 });
 
