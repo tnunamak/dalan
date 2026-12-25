@@ -4573,6 +4573,12 @@ export class Store {
     return Math.min(ordinary,this.workerRunCapClockMs(claim));
   }
   normalLeaseExpiresAt(claim) { return claim.lease_deadline_at??new Date(Date.parse(claim.last_claim_activity_at??claim.claimed_at)+this.claimLeaseMs(claim)).toISOString(); }
+  // What a second run of the same worker is told. It states times, not that the other run is active: a chat that was closed
+  // looks the same as one at work until its lease ends, and abandon does not end the lease sooner (assertRegrantReady).
+  heldByAnotherRun(claim) {
+    const id=claim.request_id, ends=this.leaseExpiresAt(claim);
+    return `Request ${id}: another run of this worker holds it. That run last called at ${claim.last_claim_activity_at??claim.claimed_at}. Its lease ends at ${ends}, or later if that run extends it. Pick other work, or retry after the lease ends: the job is free then if Dalan can prove that the run stopped. If that run is gone, the owner can run \`dalan abandon ${id}\` so that it cannot extend the lease, or \`dalan cancel ${id}\` and send the job again to have it done now. This affects only ${id}.`;
+  }
   leaseExpiresAt(claim) {
     const lease=this.normalLeaseExpiresAt(claim);
     return claim.run_cap_deadline_at&&claim.run_cap_deadline_at<lease?claim.run_cap_deadline_at:lease;
@@ -7818,7 +7824,7 @@ export class Store {
       return rotated;
     }
     if(takeover) {
-      if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:`Request ${id}: another run of this worker holds it and is active; pick other work or retry after its lease expires. This affects only ${id}.`,request_id:id}));
+      if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:this.heldByAnotherRun(old),request_id:id}));
       if(!this.leaseExpired(old)) throw new Error('already claimed by another claimant');
     }
     const destinationRefusal=this.destinationAdmissionInTransaction(id);

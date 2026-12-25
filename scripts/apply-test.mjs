@@ -203,6 +203,58 @@ if (process.getuid?.() !== 0) {
   assert.equal(applyPatch({ dir: half, patch: HPATCH, sha256: sha(HPATCH), baseSha: HBASE }).length > 0, true, 'the same patch applies once the cause is gone');
 }
 
+// A file that becomes a folder, and a folder that becomes a file, apply and are put back like any other change.
+const shapeChange = (name, before, after) => {
+  const dir = repo(name);
+  const put = files => { for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); write(dir, file, text); } };
+  put(before); const from = commit(dir, 'before');
+  for (const entry of fs.readdirSync(dir)) if (entry !== '.git') fs.rmSync(path.join(dir, entry), { recursive: true });
+  put(after); git(dir, 'add', '-A');
+  const patch = Buffer.from(git(dir, 'diff', '--cached', '--binary', '--no-renames') + '\n');
+  git(dir, 'reset', '-q', '--hard'); git(dir, 'clean', '-fdq');
+  return { dir, patch, from };
+};
+const treeOf = dir => spawnSync('sh', ['-c', 'cd "$1" && find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort', 'sh', dir], { encoding: 'utf8' }).stdout;
+// Git really changes the checkout, then reports a failure.
+const failingGit = path.join(base, 'shape-write-git');
+fs.writeFileSync(failingGit, ['#!/bin/sh', 'writing=no', 'for arg do case "$arg" in apply) writing=yes;; --check|--numstat) writing=no; break;; esac; done',
+  'if [ "$writing" = yes ]; then git "$@" || exit "$?"; echo "synthetic write failure" >&2; exit 9; fi', 'exec git "$@"'].join('\n') + '\n', { mode: 0o700 });
+for (const [name, before, after] of [
+  ['file-to-folder', { 'topic': 'one file\n', 'z.txt': 'z\n' }, { 'topic/deep/a.txt': 'a\n', 'topic/b.txt': 'b\n', 'z.txt': 'zz\n' }],
+  ['folder-to-file', { 'topic/deep/a.txt': 'a\n', 'topic/b.txt': 'b\n', 'z.txt': 'z\n' }, { 'topic': 'one file\n', 'z.txt': 'zz\n' }],
+]) {
+  const { dir, patch, from } = shapeChange(name, before, after), start = treeOf(dir);
+  assert.throws(() => applyPatch({ dir, patch, baseSha: from, env: { ...process.env, DALAN_GIT: failingGit } }), /every touched file was restored.*synthetic write failure/, name);
+  assert.equal(treeOf(dir), start, `${name}: a failed write puts the old shape back`);
+  assert.equal(git(dir, 'status', '--porcelain'), '');
+  applyPatch({ dir, patch, baseSha: from });
+  for (const [file, text] of Object.entries(after)) assert.equal(fs.readFileSync(path.join(dir, file), 'utf8'), text, `${name}: ${file}`);
+  assert.equal(patchMatchesWorktree(dir, patch), true);
+}
+// A folder with a file that Git does not track, ignored or not, is never replaced.
+for (const [name, ignored] of [['folder-untracked', false], ['folder-ignored', true]]) {
+  const { dir, patch, from } = shapeChange(name, { 'topic/b.txt': 'b\n' }, { 'topic': 'one file\n' });
+  write(dir, 'topic/mine.txt', 'my own notes\n');
+  if (ignored) fs.appendFileSync(path.join(dir, '.git/info/exclude'), 'mine.txt\n');
+  assert.throws(() => applyPatch({ dir, patch, baseSha: from, checkOnly: true }),
+    /not applied: the patch replaces the folder "topic" with a file, and Git does not track "topic\/mine.txt" in that folder\. Move it out of the folder, then apply the patch again\./);
+  assert.equal(fs.readFileSync(path.join(dir, 'topic/mine.txt'), 'utf8'), 'my own notes\n');
+  assert.equal(fs.readFileSync(path.join(dir, 'topic/b.txt'), 'utf8'), 'b\n');
+}
+// The names of a very large patch do not fit on one command line.
+{
+  const long = 'n'.repeat(200), names = Array.from({ length: 11000 }, (_, i) => `${long}${i}.txt`);
+  const dir = repo('many-files');
+  for (const name of names) write(dir, name, 'one\n');
+  const from = commit(dir, 'many');
+  for (const name of names) write(dir, name, 'two\n');
+  const patch = spawnSync('git', ['-C', dir, 'diff'], { maxBuffer: 64 * 1024 * 1024 }).stdout;
+  git(dir, 'checkout', '-q', '--', '.');
+  assert.equal(applyPatch({ dir, patch, baseSha: from }).length, names.length);
+  assert.equal(fs.readFileSync(path.join(dir, names.at(-1)), 'utf8'), 'two\n');
+  fs.rmSync(dir, { recursive: true });
+}
+
 // Patch presence is an observation, including equivalent preexisting changes.
 const mine = repo('mine'); write(mine, 'a.txt', 'one\ntwo\n'); commit(mine, 'base');
 const builds = [{ rid: 'req_build_aaaa', artifact_id: 'art_aaaaaaaa1', observed: false }];
