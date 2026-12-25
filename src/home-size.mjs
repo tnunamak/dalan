@@ -59,7 +59,7 @@ export function createHomeSize(input, { now = () => Date.now(), createWorker = s
     if (running) return running;
     running = new Promise(resolve => {
       let worker;
-      const end = () => { clearTimeout(limit); running = null; resolve(last); };
+      const end = () => { clearTimeout(limit); resolve(last); };
       const limit = setTimeout(() => worker?.terminate(), limitMs);
       limit.unref();
       try { worker = createWorker(input); } catch { end(); return; }
@@ -67,7 +67,7 @@ export function createHomeSize(input, { now = () => Date.now(), createWorker = s
       worker.on('error', () => {}); // the exit below ends the walk; the last answer stays, with its time
       worker.on('exit', end);
       worker.unref();
-    });
+    }).finally(() => { running = null; }); // also when no thread could start: then the walk ends before `running` is set
     return running;
   }
   const first = setTimeout(measure, firstMs), again = setInterval(measure, everyMs);
