@@ -271,6 +271,7 @@ import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 import { NO_WORK_YET } from './worker-signs.mjs';
+import {currentWaitNotice,isOwnerActionNote} from './owner-notice-truth.mjs';
 import { assertCurrentTransportSession, currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
 import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations, readPublicationSealedPatch } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
@@ -10238,7 +10239,15 @@ export class Store {
   // Only a completed response settles the attached waiter's delivery.
   claimWaiterDelivery(requestId, cursor) { return this.transaction(() => {
     this.settleDelegatedLanding(requestId);
-    const row=this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid LIMIT 1`).get(requestId,cursor);
+    // An obsolete informational notice remains in the event history. Skip it
+    // on this read and keep scanning, even for a reader with an old cursor.
+    const current=()=>this.db.prepare(`SELECT a.status,c.epoch,c.claimed_at,c.last_successful_work_at
+      FROM assignments a LEFT JOIN claims c ON c.request_id=a.request_id WHERE a.request_id=?`).get(requestId);
+    let row;
+    for(const candidate of this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid`).iterate(requestId,cursor)) {
+      if(!currentWaitNotice(candidate,current))continue;
+      row=candidate;break;
+    }
     if(!row||this.suppressStaleQuestion(row)) return null;
     const attemptId='wait:'+JSON.stringify({...waiterProcessIdentity(),nonce:randomUUID()});
     const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,row.id);
@@ -10295,7 +10304,7 @@ export class Store {
     const openNotes=new Set(structured.filter(q=>this.w2QuestionCurrent(id,q.question_id,q.epoch)).map(q=>'QUESTION: '+q.text));
     let lastBlocker=null;
     if(!pending)for(const p of this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id DESC').iterate(id)) {
-      if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
+      if(isOwnerActionNote(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
     }
     const requesterPickup=a.status==='finished'?this.requesterPickup(id):null;
     const moved=sameJobAttempts.movedNotice(this.db,id), failedCommand=sameJobAttempts.commandFailure(this.db,id,a);
