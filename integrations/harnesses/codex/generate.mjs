@@ -13,6 +13,7 @@ export function codexFiles({toolTimeoutSec=335,sharedDir=join(here,'..','shared'
   const json=x=>JSON.stringify(x,null,2)+'\n';
   const budget=Math.min(toolTimeoutSec<=335?300:requesterWaitMaxSec,toolTimeoutSec-requesterWaitHostMarginSec);
   // Pass only the existing worker marker and the optional requesting thread identifier.
+  // Not CODEX_THREAD_ID: it would name the Codex session as the reader, and Dalan refuses such a job, because it cannot wake that session.
   const envVars=['DALAN_WORKER_RUN','T3CODE_THREAD_ID'];
   const server={command:'dalan',args:['mcp'],env:{DALAN_TOOLS:'full'},env_vars:envVars,tool_timeout_sec:toolTimeoutSec,enabled_tools:c.tools};
   const settings=`# This agent calls tools that the short list hides, so keep DALAN_TOOLS at full.
