@@ -2062,7 +2062,7 @@ test('a job whose only note is that its run goes on carries no mark, until its w
   const again=f.claim('lark',id), notes=f.job(id).progress.map(p=>p.note);
   assert.ok(notes.length===1&&notes[0].startsWith('[bridge] run re'),JSON.stringify(notes));
   assert.equal(holdsWorkerWords(f.job(id)),false,notes[0]);
-  f.store.progress(id,again.claim_id,notes[0],subject,'lark',false,null,conn.lark);
+  f.store.progress(id,again.claim_id,notes[0],subject,false,'lark',null,null,conn.lark);
   assert.equal(holdsWorkerWords(f.job(id)),true,'a worker that writes the same line is still marked');
 });
 

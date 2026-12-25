@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Evidence record of a host check: what the bridge observed (candidate tree, definition source, changed paths, backend, digests),
-// the package.json counterexample (an unchanged command label must not read as "the original tests ran"), mutation refusal while a
+// the rewritten test program (an unchanged command label must not read as "the original tests ran"), mutation refusal while a
 // check runs, tree_mutated_by_check, omissions for oversized or unreadable untracked files, and capability_not_available.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -214,22 +214,31 @@ try {
   assert.equal(ws.result(clean.id, clean.claim, 'subject').not_identified, c.evidence.not_identified, 'workspace_result carries not_identified');
   const got = store.get(clean.id); assert.equal(got.execution, 'host');
 
-  // 2. The counterexample: the owner's definition and the command (`npm test`) are unchanged, but the worker rewrote package.json's test script.
+  // 2. The counterexample: the owner's definition, the command (`npm test`) and package.json are unchanged, but the worker rewrote the
+  // program that the test script starts.
   const tampered = assignment();
-  setPackage(tampered, 'node -e "console.log(\'FAKE_TESTS_PASSED\')"');
+  ws.apply(tampered.id, tampered.claim, 'subject', 'diff --git a/real-test.mjs b/real-test.mjs\n--- a/real-test.mjs\n+++ b/real-test.mjs\n@@ -1 +1 @@\n-console.log("REAL_TESTS_RAN");\n+console.log("FAKE_TESTS_PASSED");\n');
   const t = await check(tampered);
   assert(t.text.includes('FAKE_TESTS_PASSED') && !t.text.includes('REAL_TESTS_RAN'), 'a different program ran under the same command');
   assert.equal(t.evidence.exit_code, 0);
   assert.equal(t.evidence.candidate_differs_from_base, true);
-  assert(t.evidence.changed_paths.preview.includes('package.json'), JSON.stringify(t.evidence.changed_paths));
+  assert(t.evidence.changed_paths.preview.includes('real-test.mjs'), JSON.stringify(t.evidence.changed_paths));
   assert.equal(t.evidence.definition.source, 'owner_config', 'the definition is the owner\'s');
   assert.equal(t.evidence.definition.sha256, c.evidence.definition.sha256, 'same definition hash as the clean run');
   assert.deepEqual(t.evidence.argv, NPM, 'same command label');
   assert.notEqual(t.evidence.input_tree_sha256, c.evidence.input_tree_sha256, 'but not the same candidate tree');
   assert.doesNotMatch(t.evidence.observed, /original|base tests|same tests|tests (?:ran|passed)|unmodified/i, 'the receipt claims nothing about which program ran');
-  assert.match(t.evidence.observed, /candidate source differs from base in 1 path\(s\): "package\.json"/);
+  assert.match(t.evidence.observed, /candidate source differs from base in 1 path\(s\): "real-test\.mjs"/);
   assert.match(t.evidence.observed, /Not identified:/);
   assert.match(t.evidence.observed, /does not show which program the command ran/);
+
+  // 2b. A rewritten package.json never gets as far as a run: the check uses dependencies of the base commit's manifest only.
+  const manifest = assignment();
+  setPackage(manifest, 'node -e "console.log(\'FAKE_TESTS_PASSED\')"');
+  const m = await check(manifest);
+  assert.equal(m.row, undefined, 'no receipt: nothing ran');
+  const refused = store.db.prepare('SELECT status,error FROM check_jobs WHERE id=?').get(m.r.check_run_id);
+  assert.equal(refused.status, 'failed'); assert.match(refused.error, /^dependencies_changed_by_job: package\.json differs from the base commit/);
 
   // 3. A definition file that the worker edited is a change like any other: the owner's command runs, not the worker's.
   const redefined = assignment();

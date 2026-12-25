@@ -80,10 +80,10 @@ test('what others wrote below the task does not count as the task', () => {
 
 function heldStore() {
   const db = new DatabaseSync(':memory:');
-  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT); CREATE TABLE job_follows(request_id TEXT, prior_id TEXT);
+  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT, target_worker TEXT); CREATE TABLE job_follows(request_id TEXT, prior_id TEXT);
     CREATE TABLE reports(request_id TEXT PRIMARY KEY, summary TEXT, result TEXT, outcome TEXT)`);
   migrateHeldFollowups(db);
-  db.prepare('INSERT INTO assignments VALUES(?,?)').run('prior_job_1', 'claimed');
+  db.prepare('INSERT INTO assignments(request_id,status,target_worker) VALUES(?,?,?)').run('prior_job_1', 'claimed', 'dot');
   return { db, owner: () => ({}), stamp: () => '2026-01-01T00:00:00.000Z', transaction: run => run(), subscriptionCodec: { seal: text => text, open: text => text } };
 }
 test('a job that waits for another one is refused when it is sent, not when it is released', () => {

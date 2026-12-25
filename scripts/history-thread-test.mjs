@@ -116,7 +116,8 @@ pass(`the status counts of the thread and of the Store agree on ${ROUNDS} made-u
 }
 
 // A real bridge: what the thread that answers everybody runs for /status and for a send.
-const JOBS = 600, HISTORY_CACHE_KEYS = new Set(STATUS_READS);
+// The made-up jobs are spread over 30 days, and only a week with more than 500 results is read on the thread: 2400 give 560.
+const JOBS = 2400, HISTORY_CACHE_KEYS = new Set(STATUS_READS);
 buildStatusCostFixture(join(dataDir(home), 'bridge.db'), { shape: { ...LIVE_SHAPE, finished: JOBS, cancelled: 0, queued: 0, claimed: 0, wakes: 0, payloadBytes: 200, resultBytes: 100 } });
 const bridge = await startStatusBridge(home, { extraEnv: { STATUS_SPY_HISTORY_THREAD: '1' } });
 const call = (path, body) => new Promise((resolve, reject) => {
