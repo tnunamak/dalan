@@ -14,7 +14,7 @@ function home() {
   put('data/bridge.db', 400); put('data/bridge.db-wal', 100);
   put('data/bridge.db.backup-20261224T155032Z.bak', 300);
   put('data/receipts/one.json', 50);
-  const pack = put('work/mirrors/dot/repo.git/pack', 900);
+  const pack = put('work/mirrors/one/repo.git/pack', 900);
   fs.mkdirSync(path.join(root, 'work/worktrees/job'), { recursive: true });
   fs.linkSync(pack, path.join(root, 'work/worktrees/job/same-pack'));
   put('elsewhere/not-ours', 5000);
