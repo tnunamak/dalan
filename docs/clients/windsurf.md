@@ -14,7 +14,7 @@ Windsurf's Cascade agent can hand a whole job to your Dalan worker and read the 
 | Elicitation (client-hosted questions) | no | worker questions arrive through `dalan_wait`; read them with `dalan_questions` and answer with `dalan_answer` |
 | Tool-count ceiling | 100 tools in total, shared across all configured servers | Dalan shows 11 tools in this profile, or 27 with `DALAN_TOOLS=full`; both fit. If your total across servers exceeds 100, Cascade may not load every tool: disable servers or tools you do not use |
 
-Every Windsurf tool call prompts for approval unless you allow the tool. Review each prompt; the submit and answer tools change state, the rest read.
+Every Windsurf tool call prompts for approval unless you allow the tool. Review each prompt; the submit, answer, cancel, publish and more tools can change state, the rest read.
 
 ## From nothing to a delegated job
 
