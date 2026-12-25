@@ -181,7 +181,7 @@ dalan wait REQUEST_ID
 dalan get REQUEST_ID
 ```
 
-With `--json`, `get` prints the full record: the answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 3 the worker has a question or a blocker (`dalan get REQUEST_ID` shows it and the command that answers it), 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
+With `--json`, `get` prints the full record: the answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 1 an error, 3 the worker has a question or a blocker (`dalan get REQUEST_ID` shows it and the command that answers it), 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
 
 If the result is useful, record that:
 
@@ -191,7 +191,7 @@ dalan decide REQUEST_ID accepted
 
 Accepting records your review. It does not change any files.
 
-From an MCP requester, the same steps are `dalan_submit`, `dalan_wait`, `dalan_result` and `dalan_accept`.
+From an MCP requester, the same steps are `dalan_submit`, `dalan_wait` and `dalan_result`. The short list of tools has no `dalan_accept`: record your verdict with `dalan accept REQUEST_ID`.
 
 After the first report, try [answering a worker's question](cookbook/03-answer-a-worker-question.md) or [chaining two jobs](cookbook/05-chain-two-tasks.md).
 

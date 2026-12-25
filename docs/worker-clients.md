@@ -97,7 +97,7 @@ Write `opencode.json` there, with the bridge as its only extra server. `URL` is 
 
 Keep the `dalan` line. `dalan setup --client opencode` puts the tools for *sending* jobs, under the name `dalan`, in your user-wide settings, and a worker that sees them calls them and does not take its own job. The line switches them off in this folder only. Do not use `opencode mcp add` for the worker: it writes to your user-wide settings.
 
-For `dalan try`, also load the guidance it writes for the model, by adding `"instructions": ["~/.local/share/dalan-trial/worker-instructions.md"]` to the same file.
+For `dalan try`, also load the guidance it writes for the model, by adding `"instructions": ["~/.local/share/dalan-trial/worker-instructions.md"]` to the same file. If the trial home is not the default, use the `worker-instructions.md` file in the selected trial home.
 
 Sign in from the worker folder, and approve the attempt: answer `y` in the `try` terminal, or run the `dalan connect approve` command that `dalan connect pending` shows. Wait for opencode to finish; running another `opencode mcp` command while it waits can break the sign-in.
 
