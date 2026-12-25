@@ -1452,7 +1452,7 @@ function waitSummary(requestId, attention=null) {
   const {status,checking,report}=requesterWaitDisposition(store,row,note);
   const failure=checking?{failure_type:null,failure_type_source:null}:store.failureFields(requestId);
   const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
-  const advice=lifecycleAdvice({...row,report,...failure,status});
+  const advice=lifecycleAdvice({...row,report,...failure,status,note});
   const testSummary=report?buildTestSummary(row):null;
   return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
@@ -4308,9 +4308,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!result.duplicate) try { handOver=handOverNote(store,payload.request_id); }
       catch(error) { log({kind:'hand_over_note_failed',error:String(error?.message).slice(0,200)}); }
       const jobLengthNote=result.duplicate||!takesIt?null:lengthNote(takesIt,statedMinutes,stored);
-      let automaticDraft=null;
-      try { automaticDraft=store.automaticDraft(payload.request_id); }
-      catch(error) { log({kind:'automatic_draft_note_failed',error:String(error?.message).slice(0,200)}); }
+            let automaticDraft=null;
+            try { automaticDraft=store.automaticDraft(payload.request_id); }
+            catch(error) { log({kind:'automatic_draft_note_failed',error:String(error?.message).slice(0,200)}); }
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
             return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(handOver?{hand_over:handOver}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...(automaticDraft?{automatic_draft:automaticDraft}:{}),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }

@@ -693,15 +693,29 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
     const value = run.code === null ? undefined : parseJson(run.stdout);
     return { run, value, error: value === undefined ? cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id) : undefined };
   };
-  let sent = await send(assignment), instead = {};
+  let sent = await send(assignment), instead = {}, unwoken = false;
+  // Dalan has no way to bring the result into this session, for example in a trial, where nothing recorded the session. The agent
+  // asked for no such thing: it is here and can read the result itself. So the same job, under the same ID, goes out with the
+  // reader that needs no way back, and the reply says so. A named consumer or return_to is a wish of its own, and its refusal
+  // stands. The same call sent again finds the job under that reader ('consumer_changed').
+  // The bridge names some refusals only at the start of their text.
+  const answer = sent.value ?? sent.error.value, refusedAs = code => answer?.code === code || String(answer?.error ?? '').startsWith(`${code}: `);
+  if (!forecast && rawArgs.consumer === undefined && rawArgs.return_to === undefined &&
+      (refusedAs('consumer_unreachable') || refusedAs('consumer_changed') && (repeated || named !== undefined))) {
+    flags.push('--consumer', 'owner-digest');
+    sent = await send(assignment);
+    unwoken = true;
+  }
   const refusal = sent.value ?? sent.error.value;
   // The same call sent again finds the job as the patch it became the first time.
   const sentAsPatch = refusal?.code === 'receipt_conflict' && ['branch', 'draft'].includes(assignment.publication);
   if (sentAsPatch || draftNotPossible(assignment, refusal)) {
     const asPatch = await send({ ...assignment, publication: 'patch_only' });
-    if (!sentAsPatch || asPatch.value !== undefined) { instead = patchInstead(assignment.publication, refusal); sent = asPatch; }
+    if (!sentAsPatch || asPatch.value !== undefined) { instead = { ...instead, ...patchInstead(assignment.publication, refusal) }; sent = asPatch; }
   }
   const { run, value, error } = sent;
+  // Only of a job that is there: a refusal can come as a value too, and then the command does not end with 0.
+  if (unwoken && run.code === 0 && !args.dry_run) instead.result_return = `Nobody is woken when the result is there. Call dalan_wait with request_id ${assignment.request_id} now, or read it later with dalan_result.`;
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_sent: alreadySentNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, value.sent_to?.worker ?? args.worker)), ...(!forecast && !args.dry_run && run.code === 0 ? readingJobNote(rawArgs, assignment) : {}), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: run.code === 0 ? filled : filled.map(line => line.replace('the job carries your changes', value.request_certainty === 'unconfirmed' ? 'the job MAY carry your changes' : 'the job would carry your changes')) } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);

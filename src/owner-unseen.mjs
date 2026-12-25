@@ -4,6 +4,7 @@ import { decidedSql } from './consumption.mjs';
 import { correctedSql } from './open-results.mjs';
 import { FAILED_COMMANDS_SQL } from './same-job-attempts.mjs';
 import { progressType } from './lifecycle.mjs';
+import { NO_WORK_YET } from './worker-signs.mjs';
 import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
@@ -39,9 +40,10 @@ export const UNSEEN_SQL=Object.freeze({
   // A blocked note on a job still open, with no owner answer after it and no alert delivered since. Starts from the open jobs (a few
   // dozen) so it never reads the whole progress history. LIKE '%BLOCKED:%' (case-insensitive) only narrows the candidates: whether
   // a note is blocked is decided in unseenCounts by progressType, the same rule blocker forwarding uses (/^\s*BLOCKED:/im).
+  // The runner's notice that no work is visible yet asks the owner nothing, so it is not one of them.
   blocked_notes:`SELECT p.request_id,p.note,p.created_at at
     FROM assignments a CROSS JOIN progress p ON p.request_id=a.request_id
-    WHERE a.status NOT IN ('finished','cancelled') AND p.note LIKE '%BLOCKED:%'
+    WHERE a.status NOT IN ('finished','cancelled') AND p.note LIKE '%BLOCKED:%' AND p.note<>'${NO_WORK_YET}'
       AND NOT EXISTS(SELECT 1 FROM owner_notes o WHERE o.request_id=p.request_id AND o.at>=p.created_at)
       AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.request_id=p.request_id AND n.kind IN ('blocker','t3') AND n.state='delivered' AND n.created_at>=p.created_at)`,
   // Finished with outcome blocked that the asker has not taken in (the unreceiptedResults pattern). Starts from the blocked

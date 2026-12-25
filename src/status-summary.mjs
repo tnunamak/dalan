@@ -209,7 +209,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
   // A held wake is invisible in the queue counts: it left the send queue. Its agent stopped, or this bridge has no way to start it.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
-  if (held > 0) lines.push(`${plural(held, 'message')} held, not sent yet (read the results, and why: ${cli} inbox --all)`);
+  if (held > 0) lines.push(`${plural(held, 'message')} not sent yet: the agent that asked is stopped or could not be started (read the results, and why: ${cli} inbox --all)`);
   if (status?.trust) lines.push(...trustLines(status.trust));
   const cancelled = cancelledPlacesLine(status, cli);
   if (cancelled) lines.push(cancelled);
@@ -311,7 +311,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     ...(unseen?.unknown?.length ? ['some things could not be counted'] : []),
     ...(!(decisions?.undecided > 0) && unread > 0 ? [plural(unread, 'finished result') + ' nobody has read'] : []),
     ...(decisions?.undecided > 0 ? [undecidedWords(decisions)] : []),
-    ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' held, not sent yet'] : []),
+    ...(status?.held_wakes > 0 ? [plural(status.held_wakes, 'message') + ' not sent yet, because the agent that asked is stopped or could not be started'] : []),
   ];
   if (state === 'Dalan is working.' && forYou.length) todo = `look at what waits for you: ${cli} inbox --all`;
 

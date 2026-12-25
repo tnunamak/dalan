@@ -26,7 +26,7 @@ const classes = {
     'input_scope_revoked','input_bytes_unavailable',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required',
     'bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','deadline_unverified','settlement_deadline','confirmation_declined','blocked_binding_changed','worker_run_cannot_send','work_artifact_changed'],
-  unknown: ['skipped_by_bridge','check_failed','worker_blocked','transport_error','adapter_error','lease_expired','delivery_unconfirmed','delivery_failed','owner_response_unavailable',
+  unknown: ['skipped_by_bridge','check_failed','worker_blocked','no_work_visible','transport_error','adapter_error','lease_expired','delivery_unconfirmed','delivery_failed','owner_response_unavailable',
     'owner_result_unconfirmed','owner_request_refused','refused','cli_deadline','cli_exec_failed','wait_interrupted','wait_reply_invalid',
     'wait_identity_mismatch','work_offer_unverified','work_receipt_unconfirmed','work_artifact_unavailable','work_artifact_inline_limit',
     'owner_work_capability_unavailable','active_correction_unavailable','context_limit_unavailable','context_policy_unavailable',

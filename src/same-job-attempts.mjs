@@ -19,7 +19,7 @@ import {hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 import {excerpt,terminalSafeLine} from './terminal-safe.mjs';
 import {tooLongFor} from './stated-minutes.mjs';
 import {quoted,REPORT_NOTICE} from './owner-report-return.mjs';
-import {COMMAND_AT_LIMIT,COMMAND_SAID} from './release-end-context.mjs';
+import {COMMAND_AT_LIMIT,COMMAND_MET_LIMIT,COMMAND_SAID} from './release-end-context.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
 const workerName=/^[a-z][a-z0-9_-]{0,31}$/;
@@ -813,7 +813,7 @@ function commandFailed(store,old,said) {
   const other=!free?'':free.length?` Allowed and free now: ${free.join(', ')}. To use one, run dalan cancel ${id} and send the job again with dalan submit --worker NAME${sendWith(store,id)}.`
     :' No other worker you allowed is free now.';
   // Named by the run's epoch, so that each run is told once.
-  tellOnce(store,old,`not_started_${old.epoch}`,`${old.worker}'s command ${said.startsWith(COMMAND_AT_LIMIT)?'printed only a usage-limit message':'ended at once with an error'}${words?`: ${quoted(words)}`:''}, so the job was not done. Dalan does not pass it on by itself: it waits for ${old.worker}, which takes it as usual once its runner is started again.${other}`);
+  tellOnce(store,old,`not_started_${old.epoch}`,`${old.worker}'s command ${said.startsWith(COMMAND_AT_LIMIT)?'printed only a usage-limit message':said.startsWith(COMMAND_MET_LIMIT)?'met its usage limit':'ended at once with an error'}${words?`: ${quoted(words)}`:''}, so the job was not done. Dalan does not pass it on by itself: it waits for ${old.worker}, which takes it as usual once its runner is started again.${other}`);
 }
 
 // Why nothing shows that this run stopped, or cannot have acted outside Dalan: in words. Null when neither stands in the way.

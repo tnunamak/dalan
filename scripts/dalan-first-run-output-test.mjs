@@ -212,8 +212,7 @@ test('the status screen says whether Dalan works, what waits and what to do', ()
 
   const waiting = { ...idle, held_wakes: 1, owner_attention: { unseen: { total: 3, counts: { open_questions: 1, held: 2, blocked_results: 9 } } },
     unconsumed_results: { 'owner-digest': { count: 2 }, 'unnamed-legacy': { count: 500 } } };
-  assert.match(screen(waiting), /^Waiting for you: 1 question from a worker, 2 jobs on hold, 2 finished results nobody has read, 1 message held, not sent yet$/m);
-  assert.match(formatStatusSummary(waiting, { home: '/h' }), /^1 message held, not sent yet \(read the results, and why: /m, 'a held message is not blamed on an agent that could not start');
+  assert.match(screen(waiting), /^Waiting for you: 1 question from a worker, 2 jobs on hold, 2 finished results nobody has read, 1 message not sent yet, because the agent that asked is stopped or could not be started$/m);
   assert.match(doNow(waiting), /dalan inbox --all$/);
   assert.match(screen(idle, { trial: true }), /^In this shell, select this bridge home: export DALAN_HOME='\/h'$/m);
 });

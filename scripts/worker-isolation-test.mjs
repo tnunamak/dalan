@@ -795,7 +795,7 @@ async function startServer(name, workers, { allowed = 'owner', rawWorkers = null
   child.stderr.on('data', b => { stderr += b; });
   let done = false; // exit code is null for a signal, so a separate flag says the process is gone
   child.once('exit', code => { exited = code; done = true; });
-  for (let i = 0; i < 200 && port === null && !done; i++) await sleep(50);
+  for (let i = 0; i < 1200 && port === null && !done; i++) await sleep(50); // a busy computer can need more than 10 seconds
   const server = { name, home, env, child, get exited() { return exited; }, get stderr() { return stderr; }, port };
   server.stop = async () => { if (done) return; child.kill('SIGTERM'); await new Promise(resolve => child.once('exit', resolve)); };
   if (port === null) return server;
@@ -1294,7 +1294,7 @@ await check('old-build ID-only artifact UPDATE and DELETE each affect one reques
   const server=await startServer('ids',liveProfile),rows=[],alias=`art_${randomUUID()}`;
   try {
     for(const text of ['first','second']) {
-      const request=rid('sql');assert.equal(server.submit(request,'dot').code,0);
+      const request=rid('sql');assert.notEqual(server.port,null,`the server did not start (exit ${server.exited}): ${server.stderr}`);assert.equal(server.submit(request,'dot').code,0);
       const claim=(await server.tool(T.dot,'claim',{request_id:request,claimant:'dot'})).value;assert.ok(claim);
       const bytes=Buffer.from(text),sha256=createHash('sha256').update(bytes).digest('hex');
       assert.equal((await server.tool(T.dot,'artifact_chunk',{request_id:request,claim_id:claim.claim_id,artifact_id:alias,offset:0,data_base64:bytes.toString('base64'),final:true,sha256})).ok,true);

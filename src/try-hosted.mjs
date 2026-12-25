@@ -36,6 +36,15 @@ export function isTrialRevocationAbsent(error) {
     .test(String(error?.message ?? '').trim());
 }
 const PUBLIC_READY_MS = 60_000;
+// How long Gozar has to confirm the address. After a check that failed, it checks a temporary address again only 60.5 s
+// later (half of the time after which its relay drops a silent connection). So this covers two checks that take up to half a minute each.
+export const ROUTE_CONFIRM_MS = 130_000;
+export const STILL_CONFIRMING = 'Still waiting: the public address is not confirmed yet. It is checked about once a minute, so this can take two more minutes.';
+// Says so once when `wait` takes longer than `afterMs`.
+export async function withWaitNotice(wait, say, afterMs = 20_000) {
+  const timer = setTimeout(() => say(STILL_CONFIRMING), afterMs);
+  try { return await wait(); } finally { clearTimeout(timer); }
+}
 export const CONNECTOR_NAME = TRIAL_CONNECTOR_NAME;
 // Where the button is, in the words of docs/workers/. Every known app is shown, because the trial does not ask which one it is.
 const STEPS = [
@@ -188,7 +197,7 @@ export const restartCommand = ({ cli, home, freshHome, shellQuote, route, stable
 // of it was handed out, and the end of the trial stays where the first one set it.
 export const RETRY_NOTICE = 'The public relay or the network did not confirm the link, so Dalan closed it and is trying once more with a new link.';
 export const NOT_CONFIRMED_TWICE = 'The public relay or the network did not confirm the link on two tries, so no link was handed out.';
-// Less of the trial left than this, and no second route is opened. The link takes under a minute, then the person adds it
+// Less of the trial left than this, and no second route is opened. The link mostly takes under a minute, then the person adds it
 // to their client and signs in, and one sign-in attempt stays open this long.
 const SECOND_TRY_MIN_MS = PAIRING_MINUTES * 60_000;
 export const TOO_LITTLE_TIME = `The public relay or the network did not confirm the link, and less than ${PAIRING_MINUTES} minutes of this trial are left, too little for another try, so no link was handed out.`;
@@ -526,9 +535,9 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       } catch (error) { checks.note(`the route could not be read at the deadline: ${error?.message}`); }
     };
     // Both waits for Gozar's confirmation, this one and the one before the link is handed out, end this long after they start.
-    const proofMs = deps.readyMs ?? PUBLIC_READY_MS;
+    const proofMs = deps.readyMs ?? ROUTE_CONFIRM_MS;
     const proofDeadlineNow = () => clock.timeout?.(proofMs) ?? AbortSignal.timeout(proofMs);
-    try { await waitForPublication({ gozar, home: routeHome, handle: route.handle, origin, signal, deadline: proofDeadlineNow(), onRoute: checks.route }); }
+    try { await withWaitNotice(() => waitForPublication({ gozar, home: routeHome, handle: route.handle, origin, signal, deadline: proofDeadlineNow(), onRoute: checks.route }), say); }
     catch (error) {
       if (!stopRequested()) checks.note(`try ${attempt.number}: ${describeRouteError(error)}`);
       if (error.late && !stopRequested()) {
@@ -603,9 +612,11 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     const trialLeft = () => trialEndsAt === null ? '' : ` Local shutdown limit: ${timeLeft(trialEndsAt - clock.now())}. The temporary link can stop earlier.`;
     const proofDeadline = proofDeadlineNow();
     const proofTimedOut = new Promise(resolve => proofDeadline.addEventListener('abort', resolve, { once: true }));
-    while (!sdkPublished && !routeDied && !stopRequested() && !trialOver() && !proofDeadline.aborted) {
-      await Promise.race([publication.promise, untilStopRequested(), proofTimedOut]);
-    }
+    await withWaitNotice(async () => {
+      while (!sdkPublished && !routeDied && !stopRequested() && !trialOver() && !proofDeadline.aborted) {
+        await Promise.race([publication.promise, untilStopRequested(), proofTimedOut]);
+      }
+    }, say);
     if (stopRequested()) throw earlyStop;
     checkHandoff();
     if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
