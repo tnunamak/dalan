@@ -25,7 +25,7 @@ export function createArtifactDownloadGuard({scan=artifactSecretRule,log=()=>{},
       // The existing protocol/HTTP route recognizes this classification as 422.
       const spot=typeof rule==='string'?artifactSecretSpot(bytes):null;
       const message=typeof rule==='string'?'artifact_secret_content: '+rule+artifactSecretPlace(bytes,spot):'artifact_unscannable: '+rule.unscannable;
-      throw Object.assign(new Error(message),{code:'artifact_secret_content',...(typeof rule==='string'?{held:{...spot,rule}}:{})});
+      throw Object.assign(new Error(message),{code:'artifact_secret_content',held:{...spot,rule:typeof rule==='string'?rule:'unscannable'}});
     }
   };
 }

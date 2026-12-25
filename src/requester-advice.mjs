@@ -191,7 +191,9 @@ export function safeExcludedScopePath(value) {
   return value;
 }
 export const safeSecretPlace=place=>checkedSecretPlace(place,safeExcludedScopePath);
-export const safeHeldPlace=place=>checkedHeldPlace(place,safeExcludedScopePath);
+// A file name of a finished patch, which may hold blanks, brackets and other letters than a scope path may.
+const safePatchFile=name=>typeof name==='string'&&name.length>0&&name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&!secretContentRule(name)?name:null;
+export const safeHeldPlace=place=>checkedHeldPlace(place,safePatchFile);
 const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
 // The assignment fields a refused path can be reported in. Anything else is not echoed.
 const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);
