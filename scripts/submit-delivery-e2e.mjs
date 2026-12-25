@@ -83,7 +83,7 @@ try {
   // earlier jobs queued on purpose (delivery retries). Park every other queued job in a different profile (domain) so the job under test is its domain's head.
   const originalCaps=new Map();
   function claimAlone(request_id,claimant) {
-    const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'));
+    const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'),{timeout:10_000});
     try {
       db.exec('PRAGMA busy_timeout=5000');
       for(const row of db.prepare("SELECT request_id,required_capabilities c FROM assignments WHERE status='queued'").all()) if(!originalCaps.has(row.request_id)) originalCaps.set(row.request_id,row.c);
@@ -163,7 +163,7 @@ try {
   const goodCreated=await submit(`t3:${drainThread}`,goodDeliveryId);assert.equal(goodCreated.code,0,goodCreated.stderr);
   await claimAlone(goodDeliveryId,'delivery-test'); // a question notice is current only while its job is claimed at the epoch the notice names
   const pause=await run([process.execPath,'bin/dalan.mjs','pause','--reason','quarantine test']);assert.equal(pause.code,0,pause.stderr);
-  const db=new DatabaseSync(join(home,'.local','share','dot-bridge','bridge.db'));
+  const db=new DatabaseSync(join(home,'.local','share','dot-bridge','bridge.db'),{timeout:10_000}); // the bridge runs and writes too
   try {
     db.exec('BEGIN');
     db.prepare('UPDATE assignments SET delivery=?,thread_id=? WHERE request_id=?').run('smtp:other',drainThread,badDeliveryId);
