@@ -46,7 +46,7 @@ import {associateFinishPatch} from './finish-patch-association.mjs';
 import { assertPreflight, queuedPrReviewWithdrawalReason } from './pr-preflight.mjs';
 import * as sameJobAttempts from './same-job-attempts.mjs';
 import { startsOver } from './runner-claim.mjs';
-import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
+import { lifecycleSchema, lifecycleTypes, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
@@ -11354,6 +11354,22 @@ export class Store {
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
     return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.heldWakes(),dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
+  // Where the reserved-lane count starts: at `windowStart`, or at the worker's first recorded event when that is later
+  // (a claim it held, an event, or the first job ever queued for it); null when nothing is recorded. One record before
+  // the window settles it, so the cheapest proof comes first: the first claim has its own index, the other two may read
+  // every job of the worker or every event of a type. The type list lets the lifecycle reads use their (type,at) index.
+  reserveHistoryStart(worker,windowStart) {
+    const edge=iso(windowStart), types=lifecycleTypes.map(()=>'?').join(',');
+    const read=(sql,...values)=>this.db.prepare(sql).get(...values)?.first??null;
+    const claimed=this.claimHistoryTime(worker);
+    if(claimed!==null&&claimed<=edge) return windowStart;
+    const job=read('SELECT min(created_at) first FROM assignments WHERE target_worker=?',worker);
+    if(job!==null&&job<=edge) return windowStart;
+    if(read(`SELECT 1 first FROM lifecycle_events WHERE type IN (${types}) AND at<=? AND worker=? LIMIT 1`,...lifecycleTypes,edge,worker)) return windowStart;
+    const event=read(`SELECT min(at) first FROM lifecycle_events WHERE type IN (${types}) AND at>? AND worker=?`,...lifecycleTypes,edge,worker);
+    const firsts=[claimed,job,event].map(at=>at===null?NaN:Date.parse(at)).filter(Number.isFinite);
+    return firsts.length?Math.min(...firsts):null;
+  }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
   // jobs may hold at most capacity minus reserve lanes, so a lane free while claims are below capacity is a
@@ -11374,14 +11390,8 @@ export class Store {
     const cached=this.reserveIdleMinutesCache.get(worker);
     if(cached&&now>=cached.at&&now-cached.at<MINUTE) return cached.value;
     const remember=value=>{this.reserveIdleMinutesCache.set(worker,{at:now,value});return value;};
-    // History can only start at the worker's first recorded event: a claim the worker held, or the first job
-    // ever queued for the worker.
-    const firsts=[this.db.prepare('SELECT min(at) first FROM lifecycle_events WHERE worker=?').get(worker)?.first,
-      this.db.prepare('SELECT min(created_at) first FROM assignments WHERE target_worker=?').get(worker)?.first,
-      this.claimHistoryTime(worker)]
-      .map(at=>typeof at==='string'?Date.parse(at):NaN).filter(Number.isFinite);
-    if(!firsts.length) return remember(0);
-    const start=Math.max(windowStart,Math.min(...firsts));
+    const start=this.reserveHistoryStart(worker,windowStart);
+    if(start===null) return remember(0);
     const buckets=Math.max(0,Math.floor((now-start)/60000));
     if(!buckets) return remember(0);
     const lookback=iso(now-7*24*HOUR), startText=iso(start), nowText=iso(now);
