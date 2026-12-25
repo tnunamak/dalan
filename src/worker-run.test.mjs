@@ -27,7 +27,7 @@ import { PATCHED, bin, build, collected, jobFolders, pidOfCommand, runner, world
 import { startAdapter } from '../scripts/acp-client.mjs';
 import { bootId, endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
 import { patchPieces } from './worker-folder.mjs';
-import { commandEnv, jobText, limitMessage, parseRunArgs, runWorker } from './worker-run.mjs';
+import { commandEnv, jobText, limitMessage, parseRunArgs, runWorker, workTime } from './worker-run.mjs';
 
 // Exercise the actual no-room polling loop with deterministic replies and no socket or worker process.
 test('room notice gives actionable namespaced commands once per changed state and preserves paused wording',async()=>{
@@ -499,6 +499,19 @@ test('a job that was cut off and may have acted outside Dalan is held, and the r
   await second.says(new RegExp(`An earlier run was cut off\\. It may have acted outside Dalan, so Dalan does not start its job again by itself\\. .* get ${id} says more\\.`));
   await gone(orphan);
   assert.equal((await w.job(id)).status, 'claimed');
+});
+
+test('sleep does not count as working time: a long gap is one short step, and real work counts in full', () => {
+  let at = 1_000_000;
+  const work = workTime({ now: () => at, everyMs: 3_600_000 });
+  for (let second = 0; second < 300; second += 1) { at += 1000; work.read(); }
+  assert.equal(work.read(), 300_000);
+  at += 3_600_000; // the laptop was closed for an hour
+  assert.equal(work.read(), 310_000);
+  at -= 7_200_000; // the clock was moved back
+  assert.equal(work.read(), 310_000);
+  for (let second = 0; second < 3300; second += 1) { at += 1000; work.read(); }
+  assert.ok(work.stop() >= 3_600_000, 'an hour of work still reaches a limit of 60 minutes');
 });
 
 test('a time limit, a late error and a command that changes nothing leave the job to its sender', async t => {

@@ -31,6 +31,16 @@ import { passingStop } from './w4-clock.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
+// How long the computer has worked since the start, in ms. A clock on the wall also runs while a closed laptop sleeps, and on a Mac so
+// does performance.now(). So the time is added up once a second, and no step counts as more than ten seconds: a gap that long means that the
+// computer slept or its clock was moved. The steps do not wait for a slow answer of Dalan, so real work counts in full.
+export function workTime({ now = Date.now, everyMs = 1000, mostMs = 10_000 } = {}) {
+  let total = 0, last = now();
+  const read = () => { const at = now(); total += Math.min(Math.max(0, at - last), mostMs); last = at; return total; };
+  const timer = setInterval(read, everyMs); timer.unref();
+  return { read, stop: () => { clearInterval(timer); return read(); } };
+}
+
 export const RUN_USAGE = 'usage: dalan worker run NAME [--max 60m] [--quiet|--show-output] [--allow-agent-settings] -- COMMAND...';
 const ARGUMENT_BYTES = 131_071; // the longest single argument Linux accepts
 const RESULT_BYTES = 262_144; // the longest result finish takes
@@ -529,7 +539,7 @@ export async function runWorker(options, deps = {}) {
         cause = blocked(refusedForTools ? 'tests_not_runnable' : error.blocked ?? 'needs_decision', error.blocked || refusedForTools ? error.message : `the folder could not be prepared: ${firstLine(error.stderr || error.message)}`);
       }
       if (stop.aborted) { await stopping(); return; }
-      const stdout = capture(), stderr = capture(), began = Date.now();
+      const stdout = capture(), stderr = capture();
       if (!cause) {
         save({ start });
         try { running = startCommand([program, ...command.slice(1), text], { cwd: path.join(folder, 'work'), env: commandEnv(yours, secrets(), path.join(folder, 'work')), marker: randomUUID(), note: command_ => save({ command: command_ }) }); }
@@ -540,28 +550,28 @@ export async function runWorker(options, deps = {}) {
         }
       }
       if (running) {
-        const { child, record } = running;
+        const { child, record } = running, active = workTime();
         // Some agents say nothing and do not end once their free limit is used up: a long silence is said, and stops nothing.
-        let heard = Date.now();
-        const silence = () => Date.now() - heard >= timing.silentMs ? span(Date.now() - heard) : '';
-        child.stdout.on('data', chunk => { heard = Date.now(); stdout.add(chunk); pass(out, chunk); });
-        child.stderr.on('data', chunk => { heard = Date.now(); stderr.add(chunk); pass(err, chunk); });
+        let heard = active.read();
+        const silence = () => active.read() - heard >= timing.silentMs ? span(active.read() - heard) : '';
+        child.stdout.on('data', chunk => { heard = active.read(); stdout.add(chunk); pass(out, chunk); });
+        child.stderr.on('data', chunk => { heard = active.read(); stderr.add(chunk); pass(err, chunk); });
         const ended = new AbortController();
         const closed = new Promise(resolve => child.once('close', resolve));
         child.once('error', error => { exit = { error: error.code ?? error.message }; ended.abort(); });
         child.once('exit', (code, signal) => { exit = { code, signal }; ended.abort(); });
-        let why = null, beat = began, told = false;
+        let why = null, beat = Date.now(), told = false;
         job.given = new Set((job.owner_notes ?? []).map(note => note.id));
         try {
           while (!exit && !why) {
-            await delay(Math.min(timing.tickMs, Math.max(1, maxMs - (Date.now() - began))), undefined, { signal: AbortSignal.any([stop, ended.signal]) }).catch(() => {});
+            await delay(Math.min(timing.tickMs, Math.max(1, maxMs - active.read())), undefined, { signal: AbortSignal.any([stop, ended.signal]) }).catch(() => {});
             if (stop.aborted) why = 'stopped';
             else if (exit) break;
-            else if (Date.now() - began >= maxMs) why = 'time';
+            else if (active.read() >= maxMs) why = 'time';
             else {
               // Only a terminal can rewrite a line; a log file gets nothing while the command runs.
               const quietFor = silence();
-              const now = out.isTTY && !quiet && !showOutput ? `${clock()}  still running, ${span(Date.now() - began)}${quietFor ? `; nothing said for ${quietFor} (the agent may be at its limit)` : ''}` : '';
+              const now = out.isTTY && !quiet && !showOutput ? `${clock()}  still running, ${span(active.read())}${quietFor ? `; nothing said for ${quietFor} (the agent may be at its limit)` : ''}` : '';
               if (now && now !== running_line) { out.write(`\r${now}\x1b[K`); running_line = now; }
               const status = await jobStatus(job);
               if (status) why = `over:${status}`;
@@ -569,18 +579,18 @@ export async function runWorker(options, deps = {}) {
                 told = !!job.unread;
                 beat = Date.now();
                 // A note that changes keeps the job's time limit moving.
-                await call('progress', { ...ids(job), note: `The command is running (${Math.round((beat - began) / 1000)} s).${job.unread ? ` ${UNREAD_NOTE}` : ''}${quietFor ? ` It has said nothing for ${quietFor}.` : ''}` }).catch(error => { if (error.fatal) throw error; });
+                await call('progress', { ...ids(job), note: `The command is running (${Math.round(active.read() / 1000)} s).${job.unread ? ` ${UNREAD_NOTE}` : ''}${quietFor ? ` It has said nothing for ${quietFor}.` : ''}` }).catch(error => { if (error.fatal) throw error; });
               }
             }
           }
         } finally {
+          elapsed = active.stop();
           // Also after an exit: whatever the command left running is stopped before its folder is read.
           await stopped(record, { own: true, graceMs: why === 'stopped' ? timing.stopMs : timing.graceMs, hurry: force });
         }
         const exited = Boolean(exit) && why !== 'stopped' && !why?.startsWith('over:');
         await Promise.race([closed, delay(2000, undefined, { ref: false })]);
         child.stdout.destroy(); child.stderr.destroy();
-        elapsed = Date.now() - began;
         output = redactOutput(stdout.text()); errors = redactOutput(stderr.text().slice(-4000));
         if (!why && !stop.aborted) { const status = await jobStatus(job); if (status) why = `over:${status}`; }
         if (why?.startsWith('over:')) { fate = { cancelled: why === 'over:cancelled' }; over(why.slice(5), !exited); return; }
