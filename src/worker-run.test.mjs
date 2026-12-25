@@ -26,7 +26,7 @@ import { PATCHED, bin, build, collected, jobFolders, pidOfCommand, runner, world
 import { startAdapter } from '../scripts/acp-client.mjs';
 import { bootId, endCommand, startCommand, whatIsLeft } from './worker-command.mjs';
 import { patchPieces } from './worker-folder.mjs';
-import { commandEnv, jobText, parseRunArgs, runWorker } from './worker-run.mjs';
+import { commandEnv, jobText, limitMessage, parseRunArgs, runWorker } from './worker-run.mjs';
 
 // Exercise the actual no-room polling loop with deterministic replies and no socket or worker process.
 test('room notice gives actionable namespaced commands once per changed state and preserves paused wording',async()=>{
@@ -543,6 +543,34 @@ test('a command that ends at once with an error gives the job back, and no job i
   assert.equal(JSON.parse(await w.cli('status', '--json')).owner_attention.unseen.counts.failed_commands, 0);
 });
 
+test('only a text that is nothing but a known usage-limit message counts as one', () => {
+  for (const text of ["You've hit your session limit · resets 3:45pm", "You've hit your weekly limit · resets Mon 12:00am", "You've hit your Opus limit · resets 3:45pm",
+    "You've hit your org's monthly spend limit · raise it at https://example.com/usage", "You've hit your team's shared budget · ask your admin to raise it at https://example.com/usage",
+    'Credit balance is too low', 'you hit your usage limit'.replace('you', 'You'), 'You’ve hit your usage limit.', 'You’ve hit your usage limit. Try again at 3:45 PM.', 'ERROR: You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again later.',
+    'Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.', 'Workspace usage limit reached. Model use is paused until the limit resets.']) assert.equal(limitMessage(text), 'only', text);
+  // It can be an answer, so it is kept.
+  for (const text of ["You've hit your usage limit. is the text that Codex prints.", 'The quota is used up after 50 calls.', 'The message is: "You\'ve hit your session limit · resets 3:45pm"']) assert.equal(limitMessage(text), 'maybe', text);
+  for (const text of ['', 'The answer is 4.', 'The rate limit is 50 calls a minute.', "You've hit your session limit · resets 3:45pm\nThat is what it prints.", `The limit is reached when ${'x'.repeat(400)}`]) assert.equal(limitMessage(text), null, text);
+});
+
+test('a job whose agent printed only a usage-limit message and ended without an error goes back, and is not reported as answered', async t => {
+  const w = await world(), id = await w.send(t, 'limit'), run = runner(t, w);
+  assert.equal(await run.exited, 1);
+  assert.match(run.out(), /The command printed only a usage-limit message\. The job is back in the queue.*until you start the runner again\. The command said:\n {2}You've hit your session limit · resets 3:45pm/);
+  const job = await w.job(id);
+  assert.equal(job.status, 'queued');
+  assert.match(job.dalan_notice, /You've hit your session limit/);
+  await w.cli('cancel', id);
+});
+
+test('a short answer that only looks like a usage-limit message is kept and says so', async t => {
+  const w = await world(), id = await w.send(t, 'quota'), run = runner(t, w);
+  await run.says(/done: answer sent, not tested by Dalan\n {2}This looks like a usage-limit message from the agent and not like an answer\./);
+  const { report } = await w.job(id);
+  assert.equal(report.outcome, 'completed');
+  assert.match(report.result, /^The free quota of this account is used up\.\n\nThis looks like a usage-limit message .* send the job again when the limit resets\.$/);
+});
+
 test('Dalan says that nobody takes a job as soon as the runner has stopped or was killed, and that it is taken while the runner runs', async t => {
   const w = await world();
   const sent = async () => {
@@ -856,6 +884,17 @@ test('started before the trial is set up, the runner says to start the trial fir
   const home = scratchDir('wr-none-');
   await assert.rejects(runWorker({ name: 'local', command: [node], max: '60m', maxMs: 3_600_000 }, { env: { HOME: home, DALAN_HOME: home, PATH: process.env.PATH }, cli: 'npx @tnunamak/dalan' }),
     /Dalan is not set up in \S+ yet\. For a trial, run "npx @tnunamak\/dalan try --local" in another terminal first/);
+});
+
+test('a missing program and a stopped Dalan each name the command to type', async () => {
+  const home = scratchDir('wr-stopped-'), env = { HOME: home, DALAN_HOME: home, DALAN_CALLER_HOME: home, PATH: process.env.PATH };
+  execFileSync(process.execPath, [bin, 'init', '--worker', 'local', '--public-url', 'http://127.0.0.1:8799'], { env: { ...env, DALAN_LOOPBACK: '1' } });
+  const start = program => runWorker({ name: 'local', command: [program], max: '60m', maxMs: 3_600_000 }, { env, cli: 'npx @tnunamak/dalan', out: { write() {} } });
+  await assert.rejects(start('no-such-agent'), /^Error: Cannot find the program "no-such-agent"\. Look for it in this terminal: command -v no-such-agent\n/);
+  await assert.rejects(start('./no such'), /^Error: Cannot find the program "\.\/no such", or it may not be run\. Look at it: ls -l '\.\/no such'$/);
+  await assert.rejects(start(node), error => error.message === `Dalan is not running. See why, and how to start it: DALAN_HOME=${shellWord(home)} npx @tnunamak/dalan service status\nThen run this again.`);
+  fs.writeFileSync(path.join(home, '.dalan-trial'), '');
+  await assert.rejects(start(node), error => error.message === `Dalan is not running. Start the trial in another terminal: npx @tnunamak/dalan try --home '${home}' --local\nThen run this again.`);
 });
 
 test('started in a folder that was deleted, the runner says so and starts nothing', () => {

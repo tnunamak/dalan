@@ -1466,7 +1466,15 @@ export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false
 
 // `dalan apply` onto files that no longer fit the patch, for the person at the keyboard: which files, that nothing changed, and
 // what to do. Any other refusal comes back unchanged. The words "git apply --check failed" stay: other programs look for them.
-export function applyConflict(error, { dir, patch, again }) {
+export function applyConflict(error, { dir, patch, again, aside }) {
+  // `aside`: the job's commit, the command that applies the job, and the name of a new folder next to this checkout.
+  const elsewhere = root => {
+    const folder = quote(path.join(path.dirname(root), aside.name));
+    return `apply it in a new folder, on the commit that the job started from: git -C ${quote(root)} worktree add --detach ${folder} ${aside.base} && ${aside.apply} --dir ${folder}`;
+  };
+  const quote = value => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+  const resend = 'or send the job again, so that the worker starts from the files as they are now';
+  if (/^not applied: base \S+ is not an ancestor of HEAD /.test(error.message)) return Object.assign(error, { fix: [elsewhere(worktreeRoot(dir)), resend] });
   const detail = /^not applied: (git apply --check failed: [\s\S]*)$/.exec(error.message)?.[1];
   const root = detail && worktreeRoot(dir);
   if (!root) return error;
@@ -1484,7 +1492,6 @@ export function applyConflict(error, { dir, patch, again }) {
     const known = new Set([...tracked, ...rows.map(row => row.slice(3))]);
     rows.push(...names.filter(name => !known.has(name) && fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })?.isDirectory() === false).map(name => `?? ${name}`));
   } catch { return error; }
-  const quote = value => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
   const named = keep => rows.filter(row => row.startsWith('??') !== keep).map(row => quote(row.slice(3))).join(' ');
   const edited = named(true), untracked = named(false), inRepo = `git -C ${quote(root)}`;
   return Object.assign(error, {
@@ -1495,7 +1502,7 @@ export function applyConflict(error, { dir, patch, again }) {
       `apply the patch: ${again}`,
       // Without the "add", git refuses to bring back changes to a file that the patch changed too.
       ...(edited ? [`bring your changes back: ${inRepo} add -A -- ${edited} && ${inRepo} stash pop`, 'where both changed the same lines, git marks them in the file and keeps your copy in the stash'] : []),
-    ] : ['send the job again, so that the worker starts from the files as they are now'],
+    ] : [elsewhere(root), resend],
   });
 }
 
