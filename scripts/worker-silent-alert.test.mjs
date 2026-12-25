@@ -56,6 +56,10 @@ test('no message for a worker that is called now and then, is on a break, is pau
   await quiet('a few calls',async h=>{for(let i=0;i<19;i++){await h.pass(1,{calls:true});await h.pass(1);}});
   await quiet('break',regular,h=>h.store.setBreak('fixture',null,undefined,'w'));
   await quiet('pause',regular,h=>h.store.setPause('fixture',24*60*MIN));
+  await quiet('a job in its hands',regular,h=>{
+    const job={schema_version:1,request_id:'job_in_hand',brief:'Inert alert input',inputs:[],execution_scope:'read-only',expected_output:'one observation'};
+    h.store.submit(job,{mode:'none'},null,'fixture owner',false,null,'normal',null,job,null,'w');
+    h.store.claim('job_in_hand','claimer',conn.subject,8,undefined,'w');});
   await quiet('manual',regular,h=>declareWorkerMode(h.store.db,'w','manual',h.now));
 });
 
@@ -63,4 +67,23 @@ test('a worker that comes back before the message goes out causes none',async t=
   const h=fixture(t);
   await h.pass(40,{calls:true}); await h.pass(17); await h.pass(1,{calls:true}); await h.pass(10);
   assert.deepEqual(h.sent,[]);
+});
+
+test('a pause that starts before the message holds it back until the pause ends',async t=>{
+  const h=fixture(t);
+  await h.pass(40,{calls:true}); await h.pass(17);
+  h.store.setPause('fixture',30*MIN); await h.pass(20);
+  assert.deepEqual(h.sent,[]);
+  await h.pass(15);
+  assert.equal(h.sent.length,1);
+});
+
+test('a worker that the owner removes is not reported, and its open episode ends without a word',async t=>{
+  const h=fixture(t);
+  await h.pass(40,{calls:true}); await h.pass(25);
+  assert.equal(h.sent.length,1);
+  h.store.workers.workers.delete('w');
+  await h.pass(3);
+  assert.equal(h.sent.length,1);
+  assert.equal(h.store.db.prepare("SELECT count(*) n FROM alert_episodes WHERE active=1 AND condition='worker_silent:w'").get().n,0);
 });
