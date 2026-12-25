@@ -3666,6 +3666,8 @@ const adminServer=http.createServer(async(req,res)=>{
       admissionAction(body.action,body.assignment?.schema_version);
       // The name is kept as it was given: who is connected is checked again when the job is released.
       if(trialWorker&&!heldReplayCandidate) workerOfTrial(body.worker,trialAgent());
+      // The sender names the worker of a follow-up. Without this, the job was taken here and cancelled when the earlier one ended.
+      if(!heldReplayCandidate&&body.worker===undefined&&typeof body.after?.prior_id==='string') linkedSubmitTarget(undefined,{follows:body.after},body.assignment);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
       threadMessages.record(id,requesterThread);
       const reply=submitAfter(store,body,{admitNew:()=>recoveryPoint.assertOpen()});
