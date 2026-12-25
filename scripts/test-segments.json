@@ -1011,6 +1011,7 @@
   "node --test src/worker-command-look.test.mjs",
   "node --test scripts/apply-trial-words-test.mjs",
   "node --test src/answered-job-not-listed.test.mjs",
+  "node --test src/submit-turns.test.mjs",
   "node --test src/cancel-during-release.test.mjs",
   "node --test src/cli-name-dlx.test.mjs",
   "node --test src/cli-utf8-transport.test.mjs",
