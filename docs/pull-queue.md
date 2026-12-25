@@ -27,7 +27,8 @@ deadline and the assignment's `valid_until`.
 
 For workers with a declared destination, start with a policy file containing this
 routing object (a destination is declared in the worker's profile; the dry-run
-preview below shows each candidate's destination disclosure):
+preview below shows each candidate's destination disclosure). Set `deadline_at` to a
+time in the future; a job whose deadline has passed is refused:
 
 ```json
 {

@@ -181,7 +181,7 @@ dalan wait REQUEST_ID
 dalan get REQUEST_ID
 ```
 
-With `--json`, `get` prints the full record: the answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 3 the worker has a question or a blocker (`dalan get REQUEST_ID` shows it and the command that answers it), 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
+With `--json`, `get` prints the full record: the answer is in `report.result`, and the outcome in `report.outcome`. A blocked or failed outcome is not an answer. `wait` waits up to 300 seconds by default. Its exit code tells you what happened: 0 finished, 1 an error, 3 the worker has a question or a blocker (`dalan get REQUEST_ID` shows it and the command that answers it), 4 cancelled, 5 the worker is on a usage break, 124 still running. A timeout does not mean the job failed, so do not submit it again; wait again.
 
 If the result is useful, record that:
 
@@ -191,7 +191,7 @@ dalan decide REQUEST_ID accepted
 
 Accepting records your review. It does not change any files.
 
-From an MCP requester, the same steps are `dalan_submit`, `dalan_wait`, `dalan_result` and `dalan_accept`.
+From an MCP requester, the same steps are `dalan_submit`, `dalan_wait` and `dalan_result`. The short list of tools has no `dalan_accept`: record your verdict with `dalan accept REQUEST_ID`.
 
 After the first report, try [answering a worker's question](cookbook/03-answer-a-worker-question.md) or [chaining two jobs](cookbook/05-chain-two-tasks.md).
 
@@ -295,7 +295,7 @@ dalan worker deny assistant OWNER/REPO
 | Host tools | Give a worker a tool that runs a command on your computer, such as a test suite. | [Host tool calls](features/host-tools.md) |
 | Tested results | Let jobs on a repository run its tests on your computer, so results come back tested. | [Turn on tested results](features/tested-results.md) |
 | Pull requests | Publish an accepted patch as a draft pull request. | [Publish a pull request](features/publish-pr.md) |
-| Steward | Publish finished patches, send fixes for failing checks and record merges on a schedule. | [Steward](features/steward.md) |
+| Steward | Publish finished patches on a schedule and note what became of their pull requests. | [Steward](features/steward.md) |
 | Corrections | Replace a job's brief; the old result can no longer be accepted. | `dalan correct --help` |
 
 <a id="next-steps"></a>

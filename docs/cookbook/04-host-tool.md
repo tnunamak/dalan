@@ -29,7 +29,7 @@ A tool is a JSON file. The `handler.kind` `command` declares an `argv` the bridg
 Attach the tool to the job at submit time. `--tool` requires a named worker and owner authority; repeat `--tool` for more tools:
 
 ```sh
-dalan submit --worker WORKER --consumer owner-digest --tool report-disk.json --execution worker --brief "Check free disk space on the bridge computer and report it." --file job.json --json
+dalan submit --worker WORKER --consumer owner-digest --tool report-disk.json --execution worker --brief "Check free disk space on the bridge computer and report it." --json
 ```
 
 The submission validates the tool exactly as `dalan tool add` would and stores it scoped to this assignment.

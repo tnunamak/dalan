@@ -30,14 +30,14 @@ function fallbackFixture(gitRows, ghReply = null, { ghStderr = '', gitStderr = '
   const execFile = (file, args, _options, callback) => {
     calls.push([file, ...args]);
     assert.ok(file === 'gh' || file === 'git');
-    const reply = file === 'gh' ? ghReply : typeof gitRows === 'function' ? gitRows(args, _options) : gitRows;
+    const reply = file === 'gh' ? (typeof ghReply === 'function' ? ghReply(args) : ghReply) : typeof gitRows === 'function' ? gitRows(args, _options) : gitRows;
     callback(reply === null ? Object.assign(new Error('fixture command unavailable'), { killed }) : null, reply, file === 'gh' ? ghStderr : gitStderr);
   };
-  const { resolve } = runInNewContext(
-    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(localImport, '').replace(/^export /gm, '') + '\n({ resolve: resolveGithubCommit });',
+  const { resolve, change } = runInNewContext(
+    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(localImport, '').replace(/^export /gm, '') + '\n({ resolve: resolveGithubCommit, change: resolveGithubPullRequestChange });',
     { execFile, isCommitSha, validPrBase, completeShortCommit: async () => null, process: { env: {} } },
   );
-  return { calls, resolve };
+  return { calls, resolve, change };
 }
 
 const ALT_SHA = 'c'.repeat(40);
@@ -394,12 +394,38 @@ test('a read-only request leaves scope to the bridge, and a build that only adds
   const read = await completeRequest({ repo: 'o/r', assignment: { request_id: 'whole_repo_review_01', inputs: [], execution_scope: 'read-only' } }, { resolve });
   assert.equal(read.args.assignment.scope_paths, undefined);
   assert.ok(read.filled.includes('scope_paths: whole repository (secret files stay withheld)'));
-  const head = await completeRequest({ repo: 'o/r', base: '#12', assignment: { request_id: 'pr_head_review_01', inputs: [], execution_scope: 'read-only', scope_paths: [] } }, { resolve });
-  assert.equal(head.args.base, SHA);
+  const head = await completeRequest({ repo: 'o/r', base: '#12', assignment: { request_id: 'pr_head_review_01', inputs: [], execution_scope: 'read-only', scope_paths: [] } }, { resolve: async () => assert.fail('head-only resolution'),
+    resolveChange: async (repo, ref) => { assert.deepEqual([repo, ref], ['o/r', '#12']); return { base_sha: ALT_SHA, head_sha: SHA, files: 12 }; } });
+  assert.equal(head.args.repo, undefined);
+  assert.equal(head.args.base, undefined);
+  assert.deepEqual(head.args.assignment.inputs, [{ github_repo: 'o/r', base_sha: ALT_SHA, head_sha: SHA }]);
+  assert.match(head.filled.join('\n'), /base: #12 -> its change, 12 files \(/);
+  // Where GitHub does not tell the change, the job still goes out with the head, and the reply says what is missing.
+  const without = await completeRequest({ repo: 'o/r', base: '#12', assignment: { request_id: 'pr_head_review_02', inputs: [], execution_scope: 'read-only' } }, { resolve, resolveChange: async () => null });
+  assert.equal(without.args.base, SHA);
+  assert.match(without.filled.join('\n'), /gets only its finished files/);
   assert.equal(head.args.assignment.scope_paths, undefined);
   const adds = await completeRequest({ repo: 'o/r', assignment: { request_id: 'new_files_01', inputs: [], execution_scope: 'implementation', output_paths: ['docs/new.md'] } }, { resolve });
   assert.deepEqual(adds.args.assignment.scope_paths, ['.']);
   assert.deepEqual(adds.args.assignment.output_paths, ['docs/new.md']);
+});
+
+test('the change of a pull request starts at its merge base, not at the tip of the target branch', async () => {
+  const tip = 'd'.repeat(40), pull = (more = {}) => JSON.stringify({ base: tip, head: SHA, files: 2, ...more });
+  const f = fallbackFixture(null, args => args[1].includes('/pulls/') ? pull() : JSON.stringify({ base: ALT_SHA }));
+  assert.deepEqual({ ...await f.change('o/r', '#42') }, { base_sha: ALT_SHA, head_sha: SHA, files: 2 });
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1][2], `repos/o/r/compare/${tip}...${SHA}`);
+  // No answer, no files, or a head that the target branch already has: there is no change to send.
+  for (const reply of [null, 'not json', pull({ files: 0 }), args => args[1].includes('/pulls/') ? pull() : null, args => args[1].includes('/pulls/') ? pull() : JSON.stringify({ base: SHA })])
+    assert.equal(await fallbackFixture(null, reply).change('o/r', '#42'), null);
+});
+
+test('the change of a pull request keeps to the allowed repositories and to the named paths', async () => {
+  const input = { repo: 'o/r', base: '#42', assignment: { inputs: [], execution_scope: 'read-only', scope_paths: ['docs'] } };
+  await assert.rejects(completeRequest(input, { allowRepository: () => false, resolveChange: async () => assert.fail('not allowed') }), { code: 'repo_not_allowed' });
+  const { args } = await completeRequest(input, { allowRepository: () => true, resolveChange: async () => ({ base_sha: ALT_SHA, head_sha: SHA, files: 1 }) });
+  assert.deepEqual(args.assignment.scope_paths, ['docs']);
 });
 
 test('a refusal the bridge answered is reported as declined, not uncertain', () => {

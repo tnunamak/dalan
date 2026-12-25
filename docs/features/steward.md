@@ -1,12 +1,14 @@
 # Steward: standing chores for finished work
 
-If you run Dalan jobs every day, you do the same chores after each one: open a pull request for each finished patch, send a fix job when its checks fail, and record that a merged patch was useful. The steward does these chores for you, every few minutes, from one policy file. It never merges, and it never touches a pull request that a person opened or pushed to.
+If you run Dalan jobs every day, you do the same chores after each one: open a pull request for each finished patch, send a fix job when its checks fail, and record that a merged patch was useful. The steward is there to do these chores for you, every few minutes, from one policy file. In this version it does the first one. It never merges, and it never touches a pull request that a person opened or pushed to.
 
 ## What it does
 
 One pass (`dalan steward tick`) does three duties in order.
 
 The publish duty follows every rule of [publishing](publish-pr.md#which-jobs-can-be-published), and asks for the same proof before each write. A job is published only when its requester asked for a branch or a draft, or when you turned on [drafts for jobs that ask for nothing](#drafts-for-jobs-that-ask-for-nothing).
+
+The other two duties are off in this version. The steward sends no fix job and records no decision for a pull request, because it cannot yet prove who published one. For a pull request that it recorded earlier it only notes whether that is open, merged or closed. Duties 2 and 3 below say what it does once they are on.
 
 1. **Publish.** The steward reads every job receipt in the bridge home that was written at or after `publish_since` minus 48 hours, asks the bridge which of them are finished, and fetches each finished job about once. For each finished implementation job you own that has a sealed patch, in a repository you marked `publish`, finished after `publish_since`, it runs the same step as `dalan materialize ID --standing-only` and opens a draft pull request. It needs the standing grant in `materialize.json`. A per-pull-request grant never publishes from the steward. It publishes each job once. The branch is named `dalan/v1/<hash>` for the commit it holds, and a rerun that makes a different commit gets a new name; it never replaces a branch. The standing grant allows the branch push only. A draft pull request is opened only when the grant carries `"draft": true`; without it the steward records the branch as published with no pull request and decides it by the branch (below).
 2. **Repair** (only for repositories with a `repair` entry). For pull requests whose branch is a Dalan branch (`dalan/<id>` or `dalan/v1/<hash>`) and whose job this computer owns or published:
@@ -123,7 +125,7 @@ With no policy file, every command prints `no steward policy at <path>; nothing 
 
 ### Adopt a pull request you published by hand
 
-A pull request published before the steward ran has a head commit the steward never pushed, so it stops there with `human_owned`. If you know nobody has pushed to it since, run `dalan steward adopt OWNER/REPO#N`. The steward records the pull request's current head as Dalan's and clears an earlier `human_owned` mark, and the next pass repairs it like any other. Adopt checks that:
+A pull request published before the steward ran has a head commit the steward never pushed, so it stops there with `human_owned`. If you know nobody has pushed to it since, run `dalan steward adopt OWNER/REPO#N`. The steward records the pull request's current head as Dalan's and clears an earlier `human_owned` mark, and a pass that repairs treats it like any other (in this version no pass repairs). Adopt checks that:
 
 - the repository is in the policy with a `repair` entry;
 - the pull request is open and its branch is a Dalan branch (`dalan/<request id>` or `dalan/v1/<hash>`, found through the publication record);

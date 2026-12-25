@@ -336,7 +336,10 @@ export const choosableWorkers=(profile,scope)=>{
 export const hasCapability=(profile,worker,capability)=>profile.workers.get(worker)?.capabilities.has(capability)===true;
 export function assertTarget(profile,worker) {
   if(worker==='pool') throw new Error('worker "pool" is not supported');
-  if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${ownWorkers(profile).join(', ')}. Leave out the worker, or name one of these.`);
+  if(!profile.workers.has(worker)) {
+    const names=ownWorkerNames(profile);
+    throw new Error(`unknown worker "${worker}"; ${names===null?`${unreadLenders}, so it lists none`:`configured workers: ${names.join(', ')}. Leave out the worker, or name one of these.`}`);
+  }
   return worker;
 }
 // What a new entry declares until the owner says otherwise: treat the worker as able to act outside Dalan with its own
@@ -709,13 +712,14 @@ export function addWorker(file,name,settings={},beforeWrite=()=>{}) {
 // `before` gets the owner's own workers, the named one included, just before the removal is written.
 export function removeWorker(file,name,authDir,before=()=>{}) {
   if(!validWorkerName(name)) fail('invalid worker name');
-  const lenders=authDir?lenderNames(authDir):null;
+  const lenders=authDir?lenderNames(authDir):new Set();
+  if(lenders===null) fail(`worker ${name} is not removed: ${unreadLenders}, so it cannot tell whether this is your last one. Run dalan doctor, then try again`);
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
-    if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
     // A lender's name is not a worker of the owner's (app-approval.mjs), so it does not count as another one.
-    const own=[...profile.workers.keys()].filter(other=>!lenders?.has(other));
+    const own=[...profile.workers.keys()].filter(other=>!lenders.has(other));
+    if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${own.join(', ')}`);
     if(profile.workers.size===1||own.length===1&&own[0]===name) fail('cannot remove the only worker; add another first');
     const had={mode:'exact',repos:profile.repoPolicy(name).repos};
     before(own);
@@ -917,6 +921,7 @@ export function lenderNames(authDir) {
   } catch { return null; }
   finally { try { db?.close(); } catch {} }
 }
+const unreadLenders="Dalan cannot read which workers were made for other people's computers";
 // What a profile's `lenders` asks, each time it matters. It keeps no copy, so a name that the owner takes back is theirs at
 // once. One line in the log when the record cannot be read, until it can be again.
 export function lenderRecord(authDir,log) {
@@ -943,23 +948,26 @@ export function forgetLenderName(authDir,name) {
 }
 // The workers a job that names none can go to: not one made for a lender (`lenders` of the profile). While the record of
 // lenders cannot be read Dalan does not guess: it has no worker to choose, and every worker counts as a lender's.
-export const ownWorkers=profile=>{
+const ownWorkerNames=profile=>{
   const lenders=profile.lenders?.();
-  return lenders===null?[]:[...profile.workers.keys()].filter(name=>!lenders?.has(name));
+  return lenders===null?null:[...profile.workers.keys()].filter(name=>!lenders?.has(name));
 };
+export const ownWorkers=profile=>ownWorkerNames(profile)??[];
 export const isLender=(profile,name)=>{ const lenders=profile.lenders?.(); return lenders===null||!!lenders?.has(name); };
 export function submitTarget(profile,requested,command='submit') {
   if(requested!==undefined) return assertTarget(profile,requested);
   if(profile.legacy===true) return undefined;
-  const names=ownWorkers(profile);
+  const names=ownWorkerNames(profile);
+  if(names===null) throw new Error(`${command} needs a target worker: use --worker NAME. ${unreadLenders}, so it chooses none`);
   if(names.length===1) return names[0];
-  if(profile.lenders?.()===null) throw new Error(`${command} needs a target worker: use --worker NAME. Dalan cannot read which workers were made for other people's computers, so it chooses none`);
   throw new Error(`${command} needs a target worker: use --worker NAME; configured: ${names.join(', ')}`);
 }
 
 // The refusal of a follow-up, correction or replacement that named no worker, when the earlier job's worker is known.
-export const earlierWorkerRefusal=(profile,name,id,command='submit')=>new Error(
-  `${command} needs a target worker: add --worker ${name}, which had the earlier job ${id}; configured: ${ownWorkers(profile).join(', ')}`);
+export const earlierWorkerRefusal=(profile,name,id,command='submit')=>{
+  const names=ownWorkerNames(profile);
+  return new Error(`${command} needs a target worker: add --worker ${name}, which had the earlier job ${id}; ${names===null?`the others are not listed, because ${unreadLenders}`:`configured: ${names.join(', ')}`}`);
+};
 
 /** A fresh explicit job selector is a label, not an authenticated worker identity. */
 export function submitFreshExplicitTarget(profile,requested) {
