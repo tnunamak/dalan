@@ -35,12 +35,12 @@ test('a steady worker is almost never reported',()=>{
 });
 
 function bridge(t) {
-  let now=START, seq=0; const sent=[], workers=parseWorkers({workers:Object.fromEntries(['dot','lent'].map(name=>[name,{unmediated_effects:false,repos:[]}]))},{builtin:true,builtinConnectionIds:()=>[]});
+  let now=START, seq=0; const sent=[], workers=parseWorkers({workers:Object.fromEntries(['local','lent'].map(name=>[name,{unmediated_effects:false,repos:[]}]))},{builtin:true,builtinConnectionIds:()=>[]});
   workers.lenders=()=>new Set(['lent']);
   const store=new Store(':memory:',{capacity:8,now:()=>now,workers,destinationProfile:()=>workers}); t.after(()=>store.db.close());
-  const add=(outcome,{worker='dot',scope='implementation',summary='Done',decision,patch=outcome==='completed'}={})=>{
+  const add=(outcome,{worker='local',scope='implementation',summary='Done',decision,patch=outcome==='completed'}={})=>{
     const id=`made-up-${++seq}`; now+=6*HOUR;
-    store.submit({schema_version:scope==='implementation'?1:2,request_id:id,execution_scope:scope,brief:'Made up',inputs:[],expected_output:'Made up'},{mode:'none'},null,worker);
+    store.submit({schema_version:scope==='implementation'?1:2,request_id:id,execution_scope:scope,brief:'Made up',inputs:[],expected_output:'Made up'},{mode:'none'},null,'owner',false,null,'normal',null,undefined,null,worker);
     const {claim_id}=store.claim(id,'fixture','local-principal',8,null,worker,`run-${seq}`,3_600_000);
     store.finish(id,claim_id,outcome,summary,'Made up','local-principal',null,worker);
     // What a sealed patch leaves in the record; without one a finished code job has none.
@@ -56,22 +56,22 @@ test('only finished code jobs count, and one that is partial, useless or without
   const {store,add}=bridge(t);
   const good=add('completed'),failed=add('failed'),partial=add('completed',{summary:'Partial implementation: the test is missing'}),useless=add('completed',{decision:'not_useful'}),empty=add('completed',{patch:false});
   add('completed',{scope:'read-only'});
-  store.submit({schema_version:1,request_id:'dropped',execution_scope:'implementation',brief:'Made up',inputs:[],expected_output:'Made up'},{mode:'none'},null,'dot');
+  store.submit({schema_version:1,request_id:'dropped',execution_scope:'implementation',brief:'Made up',inputs:[],expected_output:'Made up'},{mode:'none'},null,'owner',false,null,'normal',null,undefined,null,'local');
   store.cancel('dropped','not needed');
   assert.deepEqual(workerResultRows(store.db).map(row=>[row.request_id,row.whole]).sort(),[[good,true],[failed,false],[partial,false],[useless,false],[empty,false]].sort());
 });
 
 test('one message for a fall, again only after the results were steady',async t=>{
   const f=bridge(t);
-  for(let i=0;i<100;i++) f.add(i%5?'completed':'failed',{worker:'dot'});
+  for(let i=0;i<100;i++) f.add(i%5?'completed':'failed',{worker:'local'});
   await f.look(); assert.equal(f.sent.length,0);
   const bad=[]; for(let i=0;i<20;i++) bad.push(f.add(i<7?'completed':'failed'));
   await f.look(false); assert.equal(f.sent.length,0,'the owner has switched alerts off');
   await f.look(true,HOUR); assert.equal(f.sent.length,0,'one look in three hours');
-  for(const key of ['worker_results_checked','worker_results:dot']) f.store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,'damaged');
+  for(const key of ['worker_results_checked','worker_results:local']) f.store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,'damaged');
   await f.look(); await f.look();
   assert.equal(f.sent.length,1);
-  assert.equal(f.sent[0].message,`Results of dot got worse: 7 of 20 (35%) of its latest code jobs came back whole, before that 80 of 100 (80%). Look at: dalan get ${bad[19]} and dalan get ${bad[18]}`);
+  assert.equal(f.sent[0].message,`Results of local got worse: 7 of 20 (35%) of its latest code jobs came back whole, before that 80 of 100 (80%). Look at: dalan get ${bad[19]} and dalan get ${bad[18]}`);
   for(let i=0;i<120;i++) f.add(i%5?'completed':'failed');
   await f.look(); assert.equal(f.sent.length,1);
   for(let i=0;i<20;i++) f.add('failed');
