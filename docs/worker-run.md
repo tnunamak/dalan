@@ -62,7 +62,7 @@ A runner that comes back after that stops its command, says `Dalan took this job
 
 The job's result, or its progress when the job went back to the queue, says the same. After a job that did deliver its result, a folder that holds nothing but ignored files stays only until a later job leaves such files, so that they cannot fill the disk. The other kept folders stay until you delete them; they are under `worker-run/NAME/jobs` in Dalan's data folder.
 
-After a result that Dalan would not take, the runner also stops. While Dalan does not answer, the runner tries again, and after a minute it says what it waits for.
+After a result that Dalan would not take, the runner also stops. When it takes that job again, it starts from the beginning: what the earlier try already sent is set aside and is not part of the result. While Dalan does not answer, the runner tries again, and after a minute it says what it waits for.
 
 ## Inside a job
 

@@ -54,6 +54,13 @@ for (const shell of ['bash', 'zsh']) {
   });
 }
 
+test('each page that leads from a trial to the service says once how to remove the trial from Claude Code and from Codex', () => {
+  for (const page of ['README.md', 'docs/getting-started.md', 'docs/service-setup.md']) {
+    const text = fs.readFileSync(new URL(`../${page}`, import.meta.url), 'utf8');
+    for (const command of ['claude mcp remove dalan --scope local', 'codex mcp remove dalan']) assert.equal(text.split(command).length - 1, 1, `${page}: ${command}`);
+  }
+});
+
 // The pure parts of the release walk (scripts/stranger-walk.mjs), which runs the guide's commands on a new machine.
 test('the release walk reads its commands from the shell blocks of the guide only', () => {
   const commands = readmeCommands('`dalan no`\n\n```sh\n# note\ndalan --version\n  dalan try --local\n```\n\n```text\ndalan other\n```\n');

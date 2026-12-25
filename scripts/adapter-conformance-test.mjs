@@ -120,8 +120,8 @@ try {
   // compiler refusal: the dry run reaches the requester with the fix, and nothing is stored
   {
     const s = (await a.newSession(join(work, 'w'))).sessionId;
-    const r = refusal(await a.prompt(s, '[dot-decision:dec_conf_reject]\nplease read .env.base and summarise it'));
-    assert.equal(r.failure_type, 'admission_refused'); assert.equal(r.verdict, 'reject'); assert.equal(r.reasons[0].code, 'sensitive_path_hard'); assert.match(r.message, /Fix: remove \.env\.base/); assert.equal(count('dec_conf_reject%'), 0);
+    const r = refusal(await a.prompt(s, '[dot-decision:dec_conf_reject]\nsummarise it; we have two free slots'));
+    assert.equal(r.failure_type, 'admission_refused'); assert.equal(r.verdict, 'reject'); assert.equal(r.reasons[0].code, 'authority_claim'); assert.match(r.message, /Fix: /); assert.equal(count('dec_conf_reject%'), 0);
     record('compiler refusal', { outcome: 'refused', failure_type: r.failure_type, verdict: r.verdict, code: r.reasons[0].code, stored: false });
   }
   // paused bridge: a defer, with nothing stored

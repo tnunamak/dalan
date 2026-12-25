@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { writeAtomic } from './as-files.mjs';
 import { binaryAttribute, gitEnv, unreadableParts } from './git-env.mjs';
-import { artifactSecretRule } from './redaction.mjs';
+import { artifactSecretPlace, artifactSecretRule } from './redaction.mjs';
 import { isAgentSettings } from './runs-later.mjs';
 import { sensitivePolicyPaths, withheldRepoPath } from './submission-policy.mjs';
 import { whatIsLeft } from './worker-command.mjs';
@@ -199,7 +199,7 @@ export async function folderPatch(folder, start, env) {
   if (added.length > PATCH_FILES) throw fault('patch_does_not_apply', `Dalan keeps at most ${PATCH_FILES} new files of one job, and the command made ${added.length}`);
   let bytes = await diff([]);
   // The guard of Dalan's download, on the change as text: a binary part would hide what it holds from it.
-  const withheld = Boolean(artifactSecretRule(bytes));
+  const withheld = Boolean(artifactSecretRule(bytes)), place = withheld ? artifactSecretPlace(bytes) : '';
   if (!isUtf8(bytes)) {
     const parts = unreadableParts(bytes, files);
     const unreadable = parts ? [...parts.keys()] : [];
@@ -217,7 +217,7 @@ export async function folderPatch(folder, start, env) {
     await raw(['apply', '--cached', '--whitespace=nowarn', file]);
   }
   if ((patch ? await text(['write-tree']) : await text(['rev-parse', `${start.base}^{tree}`])) !== tree) throw fault('patch_does_not_apply', 'the patch does not give the same files as the folder');
-  return { tree, files, patch, withheld };
+  return { tree, files, patch, withheld, place };
 }
 
 const few = names => names.length > NAMES_SHOWN ? `${names.slice(0, NAMES_SHOWN).join(', ')} and ${names.length - NAMES_SHOWN} more` : names.join(', ');

@@ -461,7 +461,7 @@ function writeUnits(dir, files, replaceable = {}) {
       const actual = fs.lstatSync(file).isFile() ? fs.readFileSync(file, 'utf8') : null;
       if (actual === text) continue;
       // Only the exact known-older generated text the caller recognised (M-503) is upgraded in place.
-      if (replaceable[name] !== undefined && actual === replaceable[name]) { fs.writeFileSync(file, text, { mode: 0o644 }); continue; }
+      if (replaceable[name] !== undefined && actual === replaceable[name]) { writeAtomic(file, text); fs.chmodSync(file, 0o644); continue; }
       fail(`${file} already exists with different contents; refusing to replace it`);
     }
   }
@@ -701,6 +701,8 @@ async function installServiceLocked(o, seams) {
   const current = path.join(o.home, 'current');
   const hasCurrent = fs.existsSync(current) || (() => { try { fs.lstatSync(current); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } })();
   if (hasCurrent && !fs.lstatSync(current).isSymbolicLink()) fail(`${current} must be the service package symlink`);
+  // A package inside a Node version's own folder (nvm, fnm, volta, asdf) goes away with that Node; the link then leads nowhere.
+  const currentLost = hasCurrent && !fs.existsSync(current) && fs.existsSync(repo);
   const name = unitName(o.home), labels = launchdLabels(name);
   let files, enable = [];
   if (mac) files = { [`${labels.service}.plist`]: servicePlist({ unit: name, node, home: o.home, port: o.port, enableWorkspace: o.enableWorkspace, enableT3: o.enableT3, gozarService: o.useGozar !== false, local: o.local === true }) };
@@ -711,6 +713,7 @@ async function installServiceLocked(o, seams) {
   let replaceLegacyUnit = false;
   let updateNeedsReplace = false;
   const replaceableUnits = {};
+  const nodeMoved = !!previous?.node && previous.node !== node;
   // A generated unit the owner edited by hand is never overwritten. A receipt without a manifest has nothing to compare.
   // launchd plists are recorded as managed entries too, so the same fence covers them.
   if (!o.writeUnitsOnly && previous) {
@@ -734,20 +737,25 @@ async function installServiceLocked(o, seams) {
       const actual = fs.lstatSync(file).isFile() ? fs.readFileSync(file, 'utf8') : '';
       const oldRepo = actual.match(/^WorkingDirectory=(.+)$/m)?.[1];
       const oldNode = actual.match(/^ExecStart=(\S+) /m)?.[1];
-      const generated = filename === `${name}.service` && previous && oldRepo && oldNode && SAFE_PATH.test(oldRepo) && SAFE_PATH.test(oldNode);
+      const usable = value => !!value && path.isAbsolute(value) && SAFE_PATH.test(value);
+      const generated = filename === `${name}.service` && previous && usable(oldRepo) && usable(oldNode);
       // Units generated before 0.9.92 have no start timeout line; they are the same generated unit.
       const withoutStartTimeout = unit => unit.replace('TimeoutStartSec=20min\n', '');
-      const expected = generated && [false, 'legacy-pre'].some(recover => {
+      const expected = generated && [true, false, 'legacy-pre'].some(recover => {
         const former = unitFiles(o, { home: o.home, repo: oldRepo, node: oldNode, proxy, recover }).files[filename];
         return actual === former || actual === withoutStartTimeout(former);
       });
-      // Only the exact former generated unit can be enrolled or retried after interruption.
-      if (expected) replaceLegacyUnit = true;
+      // The exact unit this release generates, as 0.9.91 and earlier wrote it without the start timeout, upgrades in place.
+      if (filename === `${name}.service` && actual === withoutStartTimeout(text)) replaceableUnits[filename] = actual;
+      // Only an exact generated unit can be enrolled or retried after interruption: a former form, or today's form with the
+      // path of a Node or a package that has moved since.
+      else if (expected) replaceLegacyUnit = true;
       // M-503: the exact update unit the previous release generated (old TimeoutStartSec) upgrades in place; any
       // other differing text, including a hand edit of that older unit, is still refused.
       else if (actual === previousAutoUpdateFiles({ home: o.home, unit: name, node })[filename]) replaceableUnits[filename] = actual;
-      // The exact unit this release generates, as 0.9.91 and earlier wrote it without the start timeout, upgrades in place.
-      else if (filename === `${name}.service` && actual === text.replace('TimeoutStartSec=20min\n', '')) replaceableUnits[filename] = actual;
+      // The update unit names the package only through `current`, so in a generated one only the Node path can differ.
+      else if (previous && usable(oldNode) && [autoUpdateUnits({ home: o.home, unit: name, node: oldNode }).files, previousAutoUpdateFiles({ home: o.home, unit: name, node: oldNode })]
+        .some(former => actual === former[filename])) replaceableUnits[filename] = actual;
       else fail(`${file} already exists with different contents; refusing to overwrite it`);
     }
   }
@@ -766,7 +774,7 @@ async function installServiceLocked(o, seams) {
     gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
     assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome }, o.again ?? `${cliCommand(process.argv[1], env)} service install`);
   }
-  const needsEnrollmentRestart = replaceLegacyUnit || !!previous && (!previous.repo || previous.enrollment_pending === true || previous.install_owner_sha256===undefined);
+  const needsEnrollmentRestart = replaceLegacyUnit || nodeMoved || currentLost || !!previous && (!previous.repo || previous.enrollment_pending === true || previous.install_owner_sha256===undefined);
   const spawn = seams.spawn ?? spawnSync;
   const warnings = [];
   if (!mac) {
@@ -870,8 +878,17 @@ async function installServiceLocked(o, seams) {
   const homeFiles = prepareHome(o, profile);
   if (needsEnrollmentRestart) {
     const prior = checkedReceipt();
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
+    // The check above found no hand edit, so the old fingerprints have done their work. Without them a run that stops between
+    // here and the end does not look like a hand edit to the next one, which compares the exact generated text instead.
+    delete prior.managed_entries;
+    if (currentLost) { delete prior.version; delete prior.release_integrity; }
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: currentLost ? repo : prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
     requireRecordedPlan = requireRecordedHome = requireRecordedOwner = true;
+  }
+  // After the receipt says that this install is not finished, so a stop at this point is repaired by the next run.
+  if (currentLost) {
+    fs.unlinkSync(current);
+    fs.symlinkSync(repo, current);
   }
   if (replaceLegacyUnit) {
     const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
@@ -881,7 +898,8 @@ async function installServiceLocked(o, seams) {
   if (mac) {
     fs.mkdirSync(path.join(o.home, 'logs'), { recursive: true, mode: 0o700 });
     const plistFile = path.join(unitDir, `${labels.service}.plist`);
-    const changed = preflightAgentFile(plistFile, files[`${labels.service}.plist`]);
+    // An agent that runs from a package or a Node that is gone must start again, also when its plist is the same.
+    const changed = preflightAgentFile(plistFile, files[`${labels.service}.plist`]) || needsEnrollmentRestart;
     if (changed) unloadAgent({ label: labels.service }, seams.launchd);
     writeAgentFile(plistFile, files[`${labels.service}.plist`]);
     if (lintPlist(plistFile, seams) === false) fail(`${plistFile} is not a valid property list`);
@@ -1094,9 +1112,10 @@ export function rolesLeftLines(roles) {
 
 // A new service starts from the package that installs it. npx keeps its packages in a cache that npm may change or clean, so
 // a service there could change version by itself or stop starting. A home that already has its package link is left to work as
-// before: nothing new would point into the cache, and an installed `dalan` hands its runs to that very package.
+// before: nothing new would point into the cache, and an installed `dalan` hands its runs to that very package. A link whose
+// package is gone does not count: the install points it at the package that runs now.
 function refuseNpxPackage(home, repo, args) {
-  if (!packageInNpxCache(repo) || fs.lstatSync(path.join(home, 'current'), { throwIfNoEntry: false })) return;
+  if (!packageInNpxCache(repo) || fs.existsSync(path.join(home, 'current'))) return;
   fail(`This Dalan was started with npx, which keeps it in a temporary folder that can change or go away. A service cannot run from there, so nothing was installed. Run these two commands instead:
   ${NPM_INSTALL_DALAN}
   ${typedCommand('dalan service install', args)}`);

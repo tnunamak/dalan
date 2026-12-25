@@ -135,7 +135,7 @@ try {
   await denied(assignment({brief:'x'.repeat(16000),expected_output:'é'.repeat(5000)}),/task instructions/);
   assert.equal((await submit(assignment({brief:'é'.repeat(8192)}))).code,200);
   await denied(assignment({brief:'There are 6 slots available; do this.'}),/live-slot/);
-  await denied(assignment({brief:'Inspect .env.fixture'}),/hard sensitive/);
+  {const named=await submit(assignment({brief:'Inspect .env.fixture'}));assert.equal(named.code,200,JSON.stringify(named.body));assert.ok(named.body.submission_warnings.some(w=>w.includes('the brief names .env.fixture. Dalan keeps files with this name away')),JSON.stringify(named.body));}
   await denied(scoped({scope_paths:['.env.fixture']}),/hard sensitive/,{sensitive_scope_override:'forbidden-env'});
   await denied(scoped({scope_paths:['auth-config.json']}),/sensitive scope/);
   assert.equal((await submit(scoped({scope_paths:['auth-config.json']}),{sensitive_scope_override:'inert-auth-doc'})).code,200);
@@ -249,7 +249,7 @@ try {
   for(const file of ['.git-credentials','.pgpass','.pypirc','.htpasswd','.docker/config.json','kubeconfig','service-account.json','aws-credentials','secrets.yaml','gpg-secret.asc','release.keystore','keystore.jks','scripts/release-signing.key','id_rsa_work','id_rsa.bak','terraform.tfstate','terraform.tfstate.backup','private.ppk']) {
     const policyFile=path.join(home,'.config/dot-bridge/submission-policy.json');const policy=JSON.parse(fs.readFileSync(policyFile));policy.exceptions.push({id:`hard-${policy.exceptions.length}`,github_repo:'test/fixture',path:file,reason:'Inert forbidden fixture'});fs.writeFileSync(policyFile,JSON.stringify(policy));
     await denied(scoped({scope_paths:[file]}),/hard sensitive/,{sensitive_scope_override:policy.exceptions.at(-1).id});
-    if(file.includes('.')||file.includes('/')) await denied(assignment({brief:`Inspect ${file}`}),/hard sensitive/);
+    if(file.includes('.')||file.includes('/')) {const named=await submit(assignment({brief:`Explain what ${file} is for.`}));assert.equal(named.code,200,JSON.stringify(named.body));assert.ok(named.body.submission_warnings.some(w=>w.includes(`the brief names ${file}`)),JSON.stringify(named.body));}
   }
   for(const file of ['signing.key','private-key.json','credentials.json']) await denied(scoped({scope_paths:[file]}),/hard sensitive/);
   await denied(scoped({scope_paths:['.']}),/hard sensitive/);
@@ -266,8 +266,9 @@ try {
   const hunk='diff --git a/safe.txt b/safe.txt\n--- a/safe.txt\n+++ b/safe.txt\n@@ -1 +1 @@\n-safe\n+#!/usr/bin/env node fetch(\'/relationships/dash/connections\') /changed or is malformed/\n';
   assert.equal((await submit(scoped({brief:fenced(hunk)}))).code,200,'code tokens in a diff fence');
   assert.equal((await submit(scoped({brief:'Also call /relationships/dash/connections.'}))).code,200,'a route in prose is not a file');
-  await denied(scoped({brief:'Also read /etc/hosts.'}),/undeclared instruction path: \/etc\/hosts/);
-  await denied(scoped({brief:fenced(hunk.replace('/changed','/home/u/.ssh/id_rsa'))}),/hard sensitive/);
+  for(const [brief,name] of [['Also read /etc/hosts.','/etc/hosts'],[fenced(hunk.replace('/changed','/home/u/.ssh/id_rsa')),'/home/u/.ssh/id_rsa']]) {
+    const named=await submit(scoped({brief}));assert.equal(named.code,200,name);
+    assert.ok(named.body.submission_warnings.some(w=>w.includes(`the brief names ${name}, a path on a computer`)),JSON.stringify(named.body)); }
   await denied(scoped({scope_paths:['docs']}),/symlink/);
   await denied(scoped({scope_paths:['docs/link.txt']}),/symlink/);
   await denied(scoped({scope_paths:['docs/abs.txt']}),/symlink/);
@@ -290,15 +291,18 @@ try {
    assert.match(renderAssignment(structured({base_sha:base})).brief,/Requested scope: pinned repository/);
    assert.throws(()=>renderAssignment(structured({base_sha:'A'.repeat(40)})),/requires scope_paths/,'uppercase base_sha is not a commit sha');
    assert.throws(()=>renderAssignment(structured({base_sha:base,head_sha:'B'.repeat(40)})),/requires scope_paths/,'uppercase head_sha is not a commit sha');}
-  await denied(scoped({brief:'Inspect credentials'}),/hard sensitive/);
+  // A secret name that the text only mentions, in any spelling: the job passes with a warning, and its scope stays as it was.
+  const onlyNamed=(brief,scanInput,extra={})=>{const task=scoped({brief,...extra}),warnings=[],result=validateSubmission(task,{scanInput,warnings});
+    assert.deepEqual(result.scope_paths,task.scope_paths,brief);assert.ok(warnings.some(w=>w.includes('naming it in the text changes nothing')),`${brief} -> ${warnings.join('|')}`);};
+  {const named=await submit(scoped({brief:'Inspect credentials'}));assert.equal(named.code,200,JSON.stringify(named.body));assert.ok(named.body.submission_warnings.some(w=>w.includes('the brief names credentials.')),JSON.stringify(named.body));}
   const referenceContexts=file=>[file,`\`${file}\``,`"${file}"`,`'${file}'`,`(${file})`,`${file}.`,`${file}?`,`${file}!`,`${file},`,`**${file}**`,`*${file}*`,`_${file}_`,`[${file}]`,`<${file}>`,`{${file}}`,`=${file}`,`/${file}`,`${file}/`,`${file}…`,`${file}—`,`first,${file}`,`@${file}`,`(@${file})`,`\`@${file}\``,`**@${file}**`,`[@${file}]`,`_@${file}_`,`<@${file}>`,`{@${file}}`,`=@${file}`,`@${file}/`,`@${file}…`,`@${file}—`,`first,@${file}`];
   for(const filename of ['credentials','id_rsa','id_dsa','kubeconfig','Makefile']) {
     const knownScan=()=>({files:['safe.txt',filename],diffFiles:[],diff:'',symlinks:[]});
-    // A bare word is prose unless it is a sensitive name present in the tree; Makefile is only a warning now.
+    // A bare word is prose unless it is a secret name present in the tree.
     for(const reference of referenceContexts(filename)) {
       // `/Makefile` and `Makefile/` contain a slash, so they stay explicit path references.
       if(filename==='Makefile') { if(!reference.includes('/')) assert.doesNotThrow(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:knownScan}),reference); }
-      else assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:knownScan}),/hard sensitive/,reference);
+      else onlyNamed(`Inspect ${reference}`,knownScan);
     }
   }
   for(const joined of ['secrets/credentials','signing/verification','keys/secrets','secret/token','private-key/public-key']) {
@@ -316,11 +320,11 @@ try {
   assert.doesNotThrow(()=>validateSubmission(scoped({scope_paths:['@scope/pkg'],brief:'Inspect @scope/pkg/a.ts'}),{scanInput:scopedMentionScan}),'exact @scope package preserved');
   const directoryScan=()=>({files:['safe.txt','secrets/handler.ts','secrets/.env'],diffFiles:[],diff:'',symlinks:[]});
   assert.doesNotThrow(()=>validateSubmission(scoped({brief:'Inspect secrets/'}),{scanInput:directoryScan}));
-  assert.throws(()=>validateSubmission(scoped({brief:'Inspect secrets/.env'}),{scanInput:directoryScan}),/hard sensitive/);
-  for(const reference of ['/home/example-user/credentials','~/credentials','$HOME/credentials','_secrets.yaml_','**_secrets.yaml_**']) assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:plainScan}),/hard sensitive/);
+  onlyNamed('Inspect secrets/.env',directoryScan);
+  for(const reference of ['/home/example-user/credentials','~/credentials','$HOME/credentials','_secrets.yaml_','**_secrets.yaml_**']) onlyNamed(`Inspect ${reference}`,plainScan);
   const absoluteScan=()=>({files:['README.md'],diffFiles:[],diff:'',symlinks:[]});
-  assert.throws(()=>validateSubmission(scoped({scope_paths:['README.md'],brief:'Inspect /README.md'}),{scanInput:absoluteScan}),/undeclared/,'absolute path never inherits relative scope');
-  assert.throws(()=>validateSubmission(scoped({scope_paths:['.'],brief:'Inspect /README.md'}),{scanInput:absoluteScan}),/undeclared/,'absolute path never inherits entire repository scope');
+  // An absolute path is no path of the repository, whatever the scope is.
+  for(const scope_paths of [['README.md'],['.']]) onlyNamed('Inspect /README.md',absoluteScan,{scope_paths});
   for(const reference of ['../README.md','./../README.md']) assert.throws(()=>validateSubmission(scoped({scope_paths:['.'],brief:`Inspect ${reference}`}),{scanInput:absoluteScan}),/undeclared/,'parent traversal never inherits repository scope');
   for(const url of ['https://github.com/foo/bar','http://localhost/api','https://example.com/secrets']) assert.doesNotThrow(()=>validateSubmission(scoped({brief:`See ${url}`}),{scanInput:plainScan}),'HTTP URL is not absolute host path');
   for(const filename of ['_Makefile_','under_score.ts']) {
@@ -330,14 +334,13 @@ try {
     if(filename.includes('.')) {const warnings=[];const result=validateSubmission(scoped({execution_scope:'implementation',brief:`Inspect ${filename}.`}),{scanInput:knownScan,warnings});assert.deepEqual(result.scope_paths,['safe.txt']);assert.match(warnings.join(),/gives no access.*scope_paths/);}
     else { const warnings=[]; assert.doesNotThrow(()=>validateSubmission(scoped({brief:`Inspect ${filename}.`}),{scanInput:knownScan,warnings})); assert.match(warnings.join(),/bare word/); }
   }
-  for(const reference of referenceContexts('.env')) assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:plainScan}),/hard sensitive/);
+  for(const reference of referenceContexts('.env')) onlyNamed(`Inspect ${reference}`,plainScan);
   for(const reference of ['~/.ssh/id_rsa','$HOME/.ssh/id_rsa','.ssh/','id_rsa,kubeconfig']) {
     const knownScan=()=>({files:['safe.txt','kubeconfig'],diffFiles:[],diff:'',symlinks:[]});
-    assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:knownScan}),/hard sensitive/);
+    onlyNamed(`Inspect ${reference}`,knownScan);
   }
   for(const brief of ['Inspect e.g., i.e., Node.js, example.com; Read-list: safe.txt','Use "secrets/credentials" wording, (signing/verification) and **keys/secrets**.','Done. Then stop.','Compare e.g./i.e. behaviour']) assert.doesNotThrow(()=>validateSubmission(scoped({brief}),{scanInput:plainScan}),brief);
-  for(const reference of referenceContexts('.ssh/key')) assert.throws(()=>validateSubmission(scoped({brief:`Inspect ${reference}`}),{scanInput:plainScan}),/hard sensitive/);
-  await denied(scoped({brief:'Inspect credentials.'}),/hard sensitive/);
+  for(const reference of referenceContexts('.ssh/key')) onlyNamed(`Inspect ${reference}`,plainScan);
 
   assert.equal((await submit(scoped({scope_paths:['src/designing-apis.md','src/assigning.ts']}))).code,200,'signing substring is ordinary filename');
   assert.equal((await submit(scoped({brief:'Inspect concrete.filename'}))).code,200,'a dotted token not in the tree names no file');

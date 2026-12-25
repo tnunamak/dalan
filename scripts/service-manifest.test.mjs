@@ -8,7 +8,7 @@ import { installService } from '../src/service.mjs';
 import { updateService } from '../src/service-update.mjs';
 import { autoUpdateUnits } from '../src/service-auto-update.mjs';
 import { managedEntries, verifyManagedEntries, handEdited } from '../src/service-manifest.mjs';
-import { installBox, makeRoot } from '../src/test-support/service-install-box.mjs';
+import { installBox, makeRoot, REPO } from '../src/test-support/service-install-box.mjs';
 import { updateFixture } from '../src/test-support/service-update-fixture.mjs';
 
 const root = makeRoot();
@@ -134,4 +134,80 @@ test('a link or folder in place of a managed file is drift, not "removed"; a mis
   fs.rmSync(unit); fs.mkdirSync(unit);
   assert.equal(handEdited(verifyManagedEntries(box.receipt())).length, 1);
   fs.rmdirSync(unit); fs.writeFileSync(unit, saved);
+});
+
+// Node from nvm, fnm, volta or asdf lives in a folder of its own version, and `npm install -g` puts Dalan inside it. When that
+// Node goes away, the units name a program that is gone and `current` leads nowhere. `dalan service install` is the repair.
+const nodeFolder = (box, version) => {
+  const dir = path.join(box.userHome, 'node', version), node = path.join(dir, 'bin/node'), repo = path.join(dir, 'lib/dalan');
+  fs.mkdirSync(path.dirname(node), { recursive: true }); fs.writeFileSync(node, '');
+  fs.mkdirSync(path.dirname(repo), { recursive: true }); fs.cpSync(path.join(REPO, 'package.json'), path.join(repo, 'package.json'));
+  return { dir, node, repo };
+};
+const macSeams = box => {
+  const loaded = new Set(), log = [];
+  const spawn = (_command, [verb, target, file]) => {
+    const label = path.basename(verb === 'bootstrap' ? file : target).replace(/\.plist$/, '');
+    log.push(`${verb} ${label}`);
+    if (verb === 'print') return loaded.has(label) ? { status: 0 } : { status: 113, stderr: `Could not find service "${label}" in domain for user/501` };
+    if (verb === 'bootstrap') loaded.add(label);
+    if (verb === 'bootout') loaded.delete(label);
+    return { status: 0 };
+  };
+  fs.mkdirSync(path.join(box.userHome, 'Library/LaunchAgents'), { recursive: true, mode: 0o700 });
+  return { log, seams: { platform: 'darwin', launchd: { uid: 501, spawn, plistSpawn: () => ({ status: 0 }), env: box.env } } };
+};
+const unitTexts = receipt => Object.fromEntries(receipt.managed_entries.map(entry => [entry.id, sha(entry.path)]));
+
+for (const platform of ['linux', 'darwin']) test(`${platform}: the same install command repairs a service whose Node and package are gone`, async () => {
+  const box = installBox(root, platform === 'linux' ? 'nl' : 'nm'), mac = platform === 'darwin' ? macSeams(box) : null;
+  const old = nodeFolder(box, 'v1'), now = nodeFolder(box, 'v2'), options = box.options({ autoUpdate: true });
+  const run = (place, extra = {}) => installService(options, { ...box.seams, ...mac?.seams, node: place.node, repo: place.repo, ...extra });
+  await run(old);
+  const before = box.receipt(), textsBefore = unitTexts(before), kept = ['workers.json', 'env', 'as-jwks.json'].map(name => path.join(path.dirname(box.receiptFile), name)), keptBytes = kept.map(sha);
+  assert.ok(Object.values(textsBefore).some(text => text.includes(old.node)));
+  fs.rmSync(old.dir, { recursive: true });
+  // The run stops after it wrote the files: the service does not answer. The same command must be able to finish the work.
+  await assert.rejects(run(now, { waitForSocket: async () => false }), /did not start/);
+  box.calls.length = 0; if (mac) mac.log.length = 0;
+  const result = await run(now), after = box.receipt();
+  assert.equal(result.started, true);
+  assert.equal(fs.realpathSync(path.join(box.home, 'current')), now.repo);
+  assert.deepEqual([after.node, after.repo, after.enrollment_pending, after.install_phase], [now.node, now.repo, undefined, 'completed']);
+  assert.equal(verifyManagedEntries(after).status, 'ok');
+  assert.deepEqual(unitTexts(after), Object.fromEntries(Object.entries(textsBefore).map(([name, text]) => [name, text.replaceAll(old.dir, now.dir)])),
+    'only the place of Node changed in the files');
+  if (mac) assert.ok(mac.log.includes(`kickstart org.dalan.${after.unit}`));
+  else assert.ok(box.calls.some(call => call.includes('restart') && call.includes(`${after.unit}.service`)));
+  assert.deepEqual(kept.map(sha), keptBytes, 'workers, keys and secrets are the same');
+  assert.deepEqual([after.home, after.origin, after.route_handle, after.created_at], [before.home, before.origin, before.route_handle, before.created_at]);
+  assert.equal((await run(now)).already_installed, true, 'a further run has nothing to repair');
+});
+
+test('a run that stops between two unit files is finished by the next one, also with a third Node', async () => {
+  const box = installBox(root, 'ns'), places = ['v1', 'v2', 'v3'].map(version => nodeFolder(box, version));
+  const run = place => installService(box.options({ autoUpdate: true }), { ...box.seams, node: place.node, repo: place.repo });
+  await run(places[0]);
+  const { unit } = box.receipt(), update = path.join(box.unitDir, `${unit}-update.service`), oldUpdate = sha(update);
+  fs.rmSync(places[0].dir, { recursive: true });
+  await assert.rejects(installService(box.options({ autoUpdate: true }), { ...box.seams, node: places[1].node, repo: places[1].repo, waitForSocket: async () => false }), /did not start/);
+  fs.writeFileSync(update, oldUpdate); // as if the run had stopped before it reached this file
+  fs.rmSync(places[1].dir, { recursive: true });
+  await run(places[2]);
+  assert.equal(box.receipt().node, places[2].node);
+  for (const name of [`${unit}.service`, `${unit}-update.service`]) assert.ok(sha(path.join(box.unitDir, name)).includes(`ExecStart=${places[2].node} `), name);
+});
+
+test('a unit that a person edited is refused after a Node change too, and nothing is written', async () => {
+  for (const [name, suffix] of [['ea', ''], ['eb', '-update']]) for (const recorded of [true, false]) {
+    const box = installBox(root, `${name}${recorded ? 1 : 0}`), old = nodeFolder(box, 'v1'), now = nodeFolder(box, 'v2');
+    await installService(box.options({ autoUpdate: true }), { ...box.seams, node: old.node, repo: old.repo });
+    const receipt = box.receipt(), unit = path.join(box.unitDir, `${receipt.unit}${suffix}.service`);
+    fs.writeFileSync(unit, sha(unit).replace('[Service]\n', '[Service]\nEnvironment=EXTRA=1\n'));
+    if (!recorded) { delete receipt.managed_entries; fs.writeFileSync(box.receiptFile, JSON.stringify(receipt), { mode: 0o600 }); }
+    fs.rmSync(old.dir, { recursive: true });
+    const edited = sha(unit), stored = sha(box.receiptFile);
+    await assert.rejects(installService(box.options({ autoUpdate: true }), { ...box.seams, node: now.node, repo: now.repo }), recorded ? /was changed by hand/ : /already exists with different contents/);
+    assert.deepEqual([sha(unit), sha(box.receiptFile), fs.readlinkSync(path.join(box.home, 'current'))], [edited, stored, old.repo]);
+  }
 });

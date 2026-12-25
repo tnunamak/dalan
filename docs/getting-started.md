@@ -144,6 +144,8 @@ Any agent that can run a shell command can use the `dalan` CLI directly. An agen
 claude mcp add --scope user dalan -- "$(command -v dalan)" mcp
 ```
 
+**If you added a trial of Dalan to this agent before,** remove that entry first, or the agent goes on asking the stopped trial. For Claude Code, run `claude mcp remove dalan --scope local` in the project where you added it. For Codex CLI, run `codex mcp remove dalan`.
+
 For Cursor, Claude Desktop, Gemini CLI, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI, one command prints the exact entry for that client's settings file, and `--write` merges it without touching your other servers:
 
 ```sh

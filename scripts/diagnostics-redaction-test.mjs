@@ -45,6 +45,9 @@ await rows(1, {
     assertClean('redactLogEntry', redactLogEntry('y'.repeat(16384 - 13) + ' ' + GH + ' tail'));
     const { safeDiagnostic } = await import('../src/diagnostic.mjs');
     assertClean('safeDiagnostic', safeDiagnostic(body(290), 300));
+    // A key that a parser cut short is still a leak; a name that only begins the same way is not.
+    for (const cut of ['SG' + '.' + 'aB3dE6gH9jK2mN5pQ8sT1v' + '.aB3dE6gH9j', 'hf' + '_' + 'aBcDeFgHiJkLmNoPqRsTuVwX']) assert.ok(!safeDiagnostic(`bad key ${cut}`).includes(cut.slice(-10)), cut);
+    assert.equal(safeDiagnostic('hf_hub_download failed in msg.SG.rules'), 'hf_hub_download failed in msg.SG.rules');
     assert.ok(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(safeDiagnostic('a\u0000b\u001b[31mc')));
   },
   async opaqueFields() {
