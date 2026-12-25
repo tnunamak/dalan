@@ -29,8 +29,8 @@ function pluginCommands(plugin, key) {
   if (folder) return key === 'codex'
     ? `codex plugin marketplace remove ${shellQuote(plugin.marketplace)} && codex plugin marketplace add ${folder} && codex plugin add ${id}`
     : `claude plugin marketplace add ${folder} && claude plugin update ${id}`;
-  // The folder it installs from offers another version already.
-  return plainVersion(plugin.marketplace_version) && plugin.marketplace_version !== plugin.installed_version ? key === 'codex' ? `codex plugin add ${id}` : `claude plugin update ${id}` : null;
+  // The folder it installs from offers this release already.
+  return plainVersion(plugin.marketplace_version) && plugin.marketplace_differs_from_bridge !== true && plugin.marketplace_version !== plugin.installed_version ? key === 'codex' ? `codex plugin add ${id}` : `claude plugin update ${id}` : null;
 }
 // Out of date: older, or numbered higher (by hand, or before Dalan went back) with other files than this release has.
 const pluginOutdated = plugin => plugin?.matches_bridge === false && plainVersion(plugin.installed_version) !== null && (plugin.installed_older_than_bridge === true || plugin.numbered_above_bridge === true);
@@ -45,13 +45,14 @@ function pluginWords(plugin, key, label) {
     return `can't tell whether it is up to date. If you use Dalan in ${label}, open its plugin settings, ${available ? `update Dalan to ${available} if it is older` : 'update Dalan if an update is offered'}, then start a new session.`;
   const own = plugin.numbered_above_bridge === true, outdated = pluginOutdated(plugin);
   const match = plugin.matches_bridge ? own ? 'a higher number than Dalan, but the files of this release' : 'matches bridge' : own ? 'a higher number than Dalan, and other files than this release' : outdated ? 'older than bridge' : 'does not match bridge';
-  const commands = outdated && pluginCommands(plugin, key);
+  const commands = outdated && pluginCommands(plugin, key), saved = plainVersion(plugin.saved_copy_version);
   // An update helps only when the folder it installs from offers another version; one set up by hand can stay old.
   const advice = !outdated ? '' : commands ? `. Run ${commands}, then start a new session.`
-    : !available || available !== plugin.installed_version
+    : !available || available !== plugin.installed_version && plugin.marketplace_differs_from_bridge !== true
       ? `. Update the Dalan plugin in ${label}, then start a new session.${available ? '' : ` If the update finds nothing newer, point ${label}'s Dalan marketplace at this version's plugin folder and update again.`}`
-      : `. An update there finds nothing newer: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session. The next Dalan update builds that folder.`;
-  return `installed ${plainVersion(plugin.installed_version) ?? 'unknown'} (${match}); ${available ? `marketplace ${available}` : 'available version not readable'}${advice}`;
+      : `. An update there does not bring this release: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session. The next Dalan update builds that folder.`;
+  return `installed ${plainVersion(plugin.installed_version) ?? 'unknown'} (${match}); ${available ? `marketplace ${available}` : 'available version not readable'}${advice}`
+    + (saved && !outdated ? `. The copy that Claude Code saved is ${saved}, and an older Claude Code loads that copy. To refresh it, run claude plugin update ${shellQuote(`dalan@${plugin.marketplace}`)}` : '');
 }
 
 const countOf = (counts, status) => (counts ?? []).find(c => c.status === status)?.count ?? 0;
