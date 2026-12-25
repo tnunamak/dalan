@@ -80,9 +80,12 @@ export const identityMatches = (actual, expected) => actual.resource === expecte
   actual.issuer === expected.issuer &&
   ['issuer', 'authorization_endpoint', 'token_endpoint', 'registration_endpoint'].every(key => actual.authorizationServer[key] === expected.authorizationServer[key]);
 
+// Answers that a relay, or a bridge that is too busy, gives for a while. They do not say that the address belongs to somebody else.
+const notNow = status => status >= 500 || status === 408 || status === 429;
+
 async function readIdentityJson(response, signal, label, maxBytes = 65_536) {
   if (response.status >= 300 && response.status < 400) return { kind: 'identity_changed', detail: `${label} redirected` };
-  if (response.status !== 200) return { kind: 'unresponsive', detail: `${label} returned HTTP ${response.status}` };
+  if (response.status !== 200) return { kind: 'unresponsive', mayReturn: notNow(response.status), detail: `${label} returned HTTP ${response.status}` };
   if (!response.body) return { kind: 'unresponsive', detail: `${label} returned no body` };
   const reader = response.body.getReader();
   const chunks = [];
@@ -166,14 +169,14 @@ export async function checkPublicIdentity({ origin, secret, fetchImpl = fetch, s
     try {
       if (challenge.status >= 300 && challenge.status < 400) return { kind: 'identity_changed', detail: 'MCP endpoint redirected' };
       if (challenge.status !== 401 || !/^Bearer/i.test(challenge.headers.get('www-authenticate') ?? '')) {
-        return { kind: 'unresponsive', detail: startup ? `MCP readiness probe was not an OAuth challenge (HTTP ${challenge.status})` : `MCP identity probe returned HTTP ${challenge.status}` };
+        return { kind: 'unresponsive', mayReturn: true /* the address just named this bridge */, detail: startup ? `MCP readiness probe was not an OAuth challenge (HTTP ${challenge.status})` : `MCP identity probe returned HTTP ${challenge.status}` };
       }
     } finally { void challenge.body?.cancel().catch(() => {}); }
     const actual = { resource: doc.resource, authorizationServers: doc.authorization_servers, issuer, authorizationServer: as };
     return { kind: 'ready', identity: actual };
   } catch (error) {
     if (signal?.aborted) return { kind: 'stopped' };
-    return { kind: 'unresponsive', detail: safeDiagnostic(error?.cause?.code ?? error?.message ?? 'probe failed', 160) };
+    return { kind: 'unresponsive', mayReturn: true, detail: safeDiagnostic(error?.cause?.code ?? error?.message ?? 'probe failed', 160) };
   }
 }
 
@@ -184,13 +187,18 @@ const sleepOrAbort = (ms, signal) => new Promise(resolve => {
   signal.addEventListener('abort', done, { once: true });
 });
 
-// The URL is also the OAuth identity. A replacement or two consecutive failed public checks ends this trial.
-export async function watchPublicIdentity({ origin, secret, identity, fetchImpl = fetch, intervalMs = 10_000, retryMs = 5000, timeoutMs = 5000, onStatus = () => {} }) {
+// The URL is also the OAuth identity. A replacement ends this trial at once, and so do two checks in a row that somebody else answers.
+// Silence, or an answer that says "not now", can also come from this computer: it is very busy, or its network is not back after a sleep.
+// When the process that holds the address ends, Gozar ends the route, so silence is not needed to find that out. Silence ends the trial
+// only after so many checks in a row: 5 to 20 minutes in which this computer was awake.
+const SILENT_CHECKS = 60;
+export async function watchPublicIdentity({ origin, secret, identity, fetchImpl = fetch, intervalMs = 10_000, retryMs = 5000, timeoutMs = 15_000, onStatus = () => {} }) {
   const controller = new AbortController();
   let resolveReady, resolveLost;
   const ready = new Promise(resolve => { resolveReady = resolve; });
   const lost = new Promise(resolve => { resolveLost = resolve; });
-  let stopped = false, failure = null;
+  let stopped = false, failure = null, refused = 0, missed = 0;
+  const gone = result => { missed++; if (!result.mayReturn) refused++; return refused >= 2 || missed >= SILENT_CHECKS; };
   const check = async () => checkPublicIdentity({ origin, secret, fetchImpl, signal: controller.signal, timeoutMs });
   const run = (async () => {
     const initial = await check();
@@ -201,6 +209,7 @@ export async function watchPublicIdentity({ origin, secret, identity, fetchImpl 
     }
     if (initial.kind !== 'ready') {
       failure = initial;
+      gone(initial);
       try { onStatus('retrying', initial.detail); } catch { /* A status message cannot keep a dead route alive. */ }
     }
     resolveReady(true);
@@ -214,15 +223,15 @@ export async function watchPublicIdentity({ origin, secret, identity, fetchImpl 
         return;
       }
       if (result.kind === 'ready') {
-        failure = null;
+        failure = null; refused = 0; missed = 0;
         try { onStatus('ready'); } catch { /* A status message cannot keep a dead route alive. */ }
         continue;
       }
       if (!failure) {
         failure = result;
         try { onStatus('retrying', result.detail); } catch { /* A status message cannot keep a dead route alive. */ }
-        continue;
       }
+      if (!gone(result)) continue;
       resolveLost({ origin, reason: 'unresponsive', detail: result.detail ?? failure.detail });
       return;
     }

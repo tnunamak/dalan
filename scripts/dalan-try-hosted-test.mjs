@@ -997,7 +997,7 @@ test('a route whose address changes ends the trial as changed and prints a fresh
 test('two public identity failures interrupt an unanswered approval and ignore late yes', async () => {
   let failIdentity = false, failedChecks = 0;
   const fetchImpl = async (...args) => {
-    if (failIdentity) { failedChecks++; return new Response('', { status: 502 }); }
+    if (failIdentity) { failedChecks++; return new Response('', { status: 404 }); }
     return fetch(...args);
   };
   const run = await hostedRun('route-loss', {
@@ -1011,7 +1011,7 @@ test('two public identity failures interrupt an unanswered approval and ignore l
     failIdentity = true;
     const done = await withHostedDeadline(run.finished, 5000, 'identity loss did not interrupt the approval question');
     assert.match(done.error?.message ?? '', /temporary demo link stopped responding/);
-    assert.equal(failedChecks, 2, 'two consecutive 502 identity checks mark the route lost');
+    assert.equal(failedChecks, 2, 'two consecutive answers from somebody else mark the route lost');
     assert.equal(run.route.stopped, 1, 'the lost route is cleaned up once');
     assert.doesNotMatch(run.out, /Connection approved\.|Paste this into the chat:|claim only req_|bridge first report/);
     const outputAtLoss = run.out;

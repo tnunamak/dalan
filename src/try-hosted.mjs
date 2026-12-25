@@ -190,7 +190,7 @@ export async function runHosted(args) {
 
 async function runHostedAttempt({ options, env, out, input, signal, errorContext, clock = { now: () => performance.now(), sleep }, deps = {}, helpers }, attempt) {
   attempt.retry = false;
-  const { openSignIn, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
+  const { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, APPROVAL_CHANGED, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
   const saved = options.route === undefined ? readRouteSetting(env) : null;
@@ -278,13 +278,14 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
   // `abortable: false` is for cleanup: Ctrl-C must not cancel the revocation.
   // Approving is the one command a person must confirm; they answered on this terminal, so the child gets a one-use
   // nonce handoff, never an environment switch.
-  const dalan = (args, { abortable = true } = {}) => {
+  const dalan = async (args, { abortable = true } = {}) => {
     const env = { ...baseEnv, DALAN_PORT: String(bindPort ?? 8799) };
-    const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
+    const fail = error => Object.assign(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`), { commandFailed: true });
+    try { await deps.beforeCommand?.(args); } catch (error) { throw fail(error); }
     if (args[0] === 'connect' && args[1] === 'approve')
-      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, ...(abortable ? { signal } : {}) }).catch(error => { throw fail(error); });
+      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: COMMAND_MS, ...(abortable ? { signal } : {}) }).catch(error => { throw fail(error); });
     return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-      { env, cwd: repo, timeout: 30_000, ...(abortable ? { signal } : {}) }, (error, stdout, stderr) =>
+      { env, cwd: repo, timeout: COMMAND_MS, ...(abortable ? { signal } : {}) }, (error, stdout, stderr) =>
         error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
   };
 
@@ -531,9 +532,16 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
     say("Public HTTPS, OAuth discovery and the authorization server's metadata verified.");
 
     if (!durable) {
+      let silent = false;
       identityWatcher = await (deps.watchPublicIdentity ?? watchPublicIdentity)({
         origin, secret, identity: ready.identity, fetchImpl: deps.fetchImpl ?? fetch,
-        onStatus: status => { if (status === 'retrying') say('The temporary public link is not responding; checking again.'); },
+        onStatus: (status, detail) => {
+          if (status === 'retrying') {
+            silent = true;
+            try { fs.appendFileSync(logFile, `trial ${new Date().toISOString()}: the check of the public link failed: ${safeDiagnostic(detail ?? 'no detail', 200)}; checking again\n`); } catch { /* the trial goes on */ }
+            say('The temporary public link is not responding; checking again. The trial goes on with the same link.');
+          } else if (silent) { silent = false; say('The temporary public link responds again.'); }
+        },
       });
       identityWatcher.lost.then(loss => markRouteLost(loss.reason));
       const watcherReady = await identityWatcher.ready;
@@ -596,12 +604,21 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       approved: 'Approval succeeded, but the client has not claimed the job. Finish sign-in and send this prompt in a chat with the connector enabled.',
       claimed: 'The demo is claimed. Check the chat for a tool approval or a stopped response.',
     }[stage]);
-    const stillCurrent = async attempt => (await pendingNow()).pending.some(p => p.code === attempt.code);
-    const approve = async attempt => {
-      if (!sdkPublished || routeDied || !await stillCurrent(attempt) || !sdkPublished || routeDied) return false;
-      try { return JSON.parse(await dalan(['connect', 'approve', attempt.code, '--worker', HOSTED_WORKER, '--replace', '--json'])).result ?? true; }
-      catch (error) { if (routeDied) return false; if (exited || await stillCurrent(attempt)) throw error; return false; }
+    // The person has the link now, so only these end the trial.
+    const endIfOver = () => {
+      if (stopRequested()) throw earlyStop;
+      checkHandoff();
+      if (routeDied) {
+        const changed = routeLossReason === 'rotated' || routeLossReason === 'identity_changed';
+        const error = new Error(`The temporary demo link ${changed ? 'changed its address' : 'stopped responding'}. The connector cannot use this URL; the trial is stopping. Its saved reports stay in the trial Home.`);
+        error.tryKind = 'route_lost'; throw error;
+      }
+      if (trialOver()) { const error = new Error(nextStep(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`)); error.tryKind = 'route'; throw error; }
+      if (exited) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
     };
+    const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
+    const pendingSoon = () => keepTrying(pendingNow);
+    const liveConnection = async () => JSON.parse(await keepTrying(() => dalan(['connect', 'list', '--json']))).connections?.find(c => c.worker === HOSTED_WORKER && c.revoked_at === null);
     // Help is read from the same input as the answers: a line that is not an answer is checked for it.
     let asking = false;
     lines.on('line', line => { if (line.trim().toLowerCase() === 'help' && !asking) {
@@ -613,11 +630,11 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
 
     while (!exited && !stopRequested() && !routeDied && !trialOver()) {
       if (!sdkPublished) { await Promise.race([publication.promise, untilStopRequested()]); continue; }
-      const current = await job();
+      const current = await keepTrying(job);
       if (current.status === 'finished') {
         const result = String(current.report?.result ?? '');
         // Proof: this job, finished as completed, with this run's own phrase, by the one connection this owner approved.
-        const connection = JSON.parse(await dalan(['connect', 'list', '--json'])).connections?.find(c => c.worker === HOSTED_WORKER && c.revoked_at === null);
+        const connection = await liveConnection();
         const proven = current.report?.outcome === 'completed' && result.includes(phrase) && approvedConnection !== null && connection?.connection_id === approvedConnection;
         if (!proven) {
           say(`\nThe hosted client finished ${requestId}, but not as the demo asked (outcome ${terminalSafe(String(current.report?.outcome ?? 'unknown'))}). Not counting this as a confirmed run. ${result ? `${WORKER_WROTE} ` : ''}Report:\n${workerLines(result || '(empty)')}`);
@@ -629,14 +646,18 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
         say(`${WORKER_WROTE} Report:\n${workerLines(result)}`);
         if (trialEndsAt !== null) say(nextStep('This address is temporary (3 hours at most). To keep using Dalan: dalan service install. It starts fresh: save results you need, stop the trial and connect your hosted agent again.'));
         const answer = await askOnce('Accept this result? [y/N] ');
-        if (answer?.trim().toLowerCase() === 'y') { await dalan(['decide', requestId, 'accepted']); say(`Recorded as accepted. The trial stays available until you press Ctrl-C.`); }
+        if (answer?.trim().toLowerCase() === 'y') { await keepTrying(() => dalan(['decide', requestId, 'accepted'])); /* the same decision again records nothing new */ say(`Recorded as accepted. The trial stays available until you press Ctrl-C.`); }
         else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the trial runs:\n${commandLine(ownCommand('decide', requestId, 'accepted'))}`);
         if (!stopRequested() && !routeDied && !exited && !trialOver()) await untilStopRequested();
         break;
       }
       if (current.status === 'queued') {
-        let view = await pendingNow();
-        if (!view.window) { await openSignIn({ dalan, worker: HOSTED_WORKER, say, clock }); view = await pendingNow(); }
+        const view = await keepTrying(async () => {
+          const found = await pendingNow();
+          if (found.window) return found;
+          await openSignIn({ dalan, worker: HOSTED_WORKER, say, clock });
+          return pendingNow();
+        });
         if (stage === 'signin') tellWhenFull(view.window);
         for (const attempt of view.pending) {
           if (seen.has(attempt.code)) continue;
@@ -649,26 +670,26 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
           const answer = await askOnce('Approve this connection? [y/N] ');
           remindAt = Math.max(remindAt, clock.now() + DIAGNOSE_AFTER_MS);
           if (answer?.trim().toLowerCase() === 'y' && !routeDied) {
-            const now = (await pendingNow()).pending.find(p => p.code === attempt.code);
-            if (now && !sameApproval(now, attempt)) { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
-            if (!sdkPublished) {
+            const result = await approveCode({ keepTrying, pendingNow, shown: attempt, mayApprove: () => sdkPublished && !routeDied,
+              approve: () => dalan(['connect', 'approve', attempt.code, '--worker', HOSTED_WORKER, '--replace', '--json']) });
+            if (routeDied) {
+              break;
+            }
+            if (result === 'changed') { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
+            if (result === 'held') {
               seen.delete(attempt.code);
               say('The route is waiting for proof. Approval was not recorded.');
               break;
             }
-            const result = await approve(attempt);
-            if (routeDied) {
-              break;
-            }
-            if (result) { approvedConnection = result.connection_id ?? (await dalan(['connect', 'list', '--json']).then(t => JSON.parse(t).connections.find(c => c.worker === HOSTED_WORKER && c.revoked_at === null)?.connection_id ?? null)); stage = 'approved'; say('Connection approved.'); showPrompt(); }
+            if (result !== 'gone') { approvedConnection = result.connection_id ?? (await liveConnection())?.connection_id ?? null; stage = 'approved'; say('Connection approved.'); showPrompt(); }
             else {
               say(`That attempt is no longer current or expired (attempts last ${PAIRING_MINUTES} minutes). Start the sign-in again in your MCP client; its new code appears here.`);
-              retryNow = (await pendingNow()).pending.some(p => !seen.has(p.code));
+              retryNow = (await pendingSoon()).pending.some(p => !seen.has(p.code));
             }
             break;
           }
           if (stopRequested()) { say('\nNot approved.'); break; }
-          if ((await pendingNow()).pending.some(p => !seen.has(p.code))) say('Not approved.');
+          if ((await pendingSoon()).pending.some(p => !seen.has(p.code))) say('Not approved.');
           else say(`Not approved. Start sign-in again in your MCP client; approve the new matching code here to get the demo prompt.`);
         }
       } else if (stage !== 'claimed') { stage = 'claimed'; say(`Hosted worker claimed ${requestId}.`); }
@@ -676,14 +697,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
       if (retryNow) { retryNow = false; continue; }
       await Promise.race([clock.sleep(POLL_MS), untilStopRequested()]);
     }
-    if (!stopRequested()) checkHandoff();
-    if (routeDied && !stopRequested()) {
-      const changed = routeLossReason === 'rotated' || routeLossReason === 'identity_changed';
-      const error = new Error(`The temporary demo link ${changed ? 'changed its address' : 'stopped responding'}. The connector cannot use this URL; the trial is stopping. Its saved reports stay in the trial Home.`);
-      error.tryKind = 'route_lost'; throw error;
-    }
-    if (trialOver() && !stopRequested()) { const error = new Error(nextStep(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`)); error.tryKind = 'route'; throw error; }
-    if (exited && !stopRequested()) { const error = new Error('the bridge stopped unexpectedly'); error.tryKind = 'unexpected'; throw error; }
+    endIfOver();
   } catch (error) {
     if (error !== earlyStop && !signal?.aborted) {
       trialFailed = true;
