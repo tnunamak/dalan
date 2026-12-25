@@ -264,7 +264,7 @@ export function stopAgentsForRemoval({unit,unit_dir:dir},seams={}) {
   for(const label of labels)isLoaded(label,seams);
   for(const label of labels) {
     if(unloadAgent({label},seams))stopped.push(`unloaded ${label}`);
-    if(!goneSoon(label,seams))fail(`Could not confirm ${label} stopped; service files and home were retained.`);
+    if(!goneSoon(label,seams))fail(`Could not confirm ${label} stopped; service files and home were retained. Run the same command again.`);
   }
   return stopped;
 }

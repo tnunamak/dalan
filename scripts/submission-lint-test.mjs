@@ -74,6 +74,10 @@ for(const name of ['signing.p12','release.pfx','signing.p12.bak','credentials.cs
     assert.match(reasonsFromError(error)[0].fix,/^remove config\.json from brief/);return true;});
   // The advice works: with the full path of the ordinary file, the job passes.
   const warnings=[];validateSubmission(task('Read docs/config.json and edit src/app.js'),{scanInput,warnings});assert.match(warnings.join(),/docs\/config\.json/); }
+// Where one of them lies in the repository root, its full path is the bare name: the advice gives the spelling that works.
+{ const scanInput=()=>({files:['src/app.js','config.json','ops/.aws/config.json'],diffFiles:[],diff:'',symlinks:[]});
+  assert.throws(()=>validateSubmission(task('Read config.json and edit src/app.js'),{scanInput}),/or \.\/config\.json for the one in the repository root\)$/);
+  validateSubmission(task('Read ./config.json and edit src/app.js'),{scanInput,warnings:[]}); }
 // A new file that output_paths declares needs no advice, and a review, which takes no output_paths, is not told to use them.
 { const warnings=[];validateSubmission({...task('Update src/app.js and create new.md'),output_paths:['docs/new.md']},{scanInput:scan,warnings});assert.deepEqual(warnings,[]);
   warned('Update src/app.js and create new.md',/unknown bare filename "new\.md".*add its full path to output_paths/);

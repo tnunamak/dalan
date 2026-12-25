@@ -740,6 +740,9 @@ try {
     assert.ok(logLines().some(l => l.request_id === u.request_id && l.suggested_scope_count === 1 && !JSON.stringify(l).includes('nope/')), 'the refusal log keeps a count and no path names');
     const pruned = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(u));
     assert.equal(pruned.code, 0, pruned.out + pruned.err); assert.match(pruned.err, /--allow-scope-prune: changed scope_paths \(removed nope\/a\.md, nope\/b\.md\) and retried once/);
+    // A folder written with a trailing slash, or a path with a leading ./, is no new path: pruning still works.
+    const slash = impl({ scope_paths: ['./docs/', 'nope/a.md'], brief: 'Edit docs/guide.md.' }), kept = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(slash));
+    assert.equal(kept.code, 0, kept.out + kept.err); assert.match(kept.err, /changed scope_paths \(removed nope\/a\.md\) and retried once/);
     // The scope of a read-only or review job also grows by the files that the brief names. The suggested scope leaves these out, so pruning still works.
     for (const flags of [[], ['--review']]) {
       const g = impl({ execution_scope: 'read-only', expected_output: 'Findings', scope_paths: ['docs/guide.md', 'nope/a.md'], brief: 'Review docs/guide.md; also see web/app.js.' });

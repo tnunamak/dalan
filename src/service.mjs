@@ -1279,7 +1279,7 @@ export async function serviceMain(argv, seams = {}) {
       return result;
     }
     if (result.default_home) print(result.default_home === result.home ? 'Plain dalan commands use this install.'
-      : `Plain dalan commands still use the install in ${result.default_home}. To use this one, run this first in your terminal: export DALAN_HOME='${result.home}'`);
+      : `Plain dalan commands still use the install in ${result.default_home}. To use this one, run this first in your terminal: export DALAN_HOME='${result.home}' (or put that line in your shell profile to keep it)`);
     out(result.local ? `Address: ${result.origin} (this computer only)` : `Public address: ${result.origin ?? o.origin ?? result.public_url}`);
     out(`Connector URL (keep private): in ${result.resource_url_file ?? path.join(result.home, 'resource-url')}`);
     if (result.route) out(`Route: ${result.route.verification?.status ?? 'unknown'}`);

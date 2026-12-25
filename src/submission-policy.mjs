@@ -785,7 +785,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const inspectMatches=(name,matches)=>{
     for(const match of matches) try { inspectPath(match); } catch(error) {
       if(!error.sensitive_path) throw error;
-      throw sensitivePathError(`${error.message.split(': ')[0]}: ${name} (this name also fits ${match}; write the full path of the file you mean)`,name);
+      throw sensitivePathError(`${error.message.split(': ')[0]}: ${name} (this name also fits ${match}; write the full path of the file you mean${matches.includes(name)?`, or ./${name} for the one in the repository root`:''})`,name);
     }
   };
   // The scan confirms whether an ambiguous repository path is a file or a directory.

@@ -1401,9 +1401,11 @@ async function main() {
             error.fix=['Correct the explicit read paths and scope_paths together in the assignment.'];
             throw error;
           }
-          const was=body.scope_paths||[], removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
+          // The bridge answers without a leading ./ or a trailing /, so the entries are compared that way.
+          const plain=p=>p.replace(/^\.\//,'').replace(/\/$/,'');
+          const was=body.scope_paths||[], had=new Set(was.map(plain)), removed=was.filter(p=>!error.suggested_scope_paths.includes(plain(p)));
           // A newer CLI talking to an old server must never turn pruning into a scope expansion.
-          if(!removed.length||error.suggested_scope_paths.some(p=>!was.includes(p))) throw error;
+          if(!removed.length||error.suggested_scope_paths.some(p=>!had.has(plain(p)))) throw error;
           const change=`removed ${removed.join(', ')}`;
           if(!parsedArgs.has('--allow-scope-prune')&&!parsedArgs.has('--fix-scope')) {
             error.fix=[...(removed.length?[`remove these from scope_paths: ${removed.join(', ')} (not in the repository tree at the pinned revision; to have the job CREATE a new file, list it in output_paths instead)`]:[]),

@@ -75,7 +75,7 @@ test('removal waits about 10 seconds for a stopped agent to leave launchd, and n
   assert.equal(run(0).stopped.length, 2);
   assert.equal(run(9000).stopped.length, 2, 'an agent that needs some seconds to stop is not a failure');
   const never = run(Infinity);
-  assert.match(never.error.message, /Could not confirm .* stopped; service files and home were retained/);
+  assert.match(never.error.message, /Could not confirm .* stopped; service files and home were retained\. Run the same command again\./);
   assert.equal(never.now, 10_000);
   for (const label of labels) assert.ok(fs.existsSync(path.join(dir, `${label}.plist`)));
 });

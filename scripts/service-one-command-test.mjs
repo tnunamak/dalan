@@ -775,7 +775,7 @@ try {
     const other = await install('--home', secondHome);
     assert.equal(readDefaultHome(two.env), one.home, 'the working install stays the default');
     assert.equal(other.default_home, one.home);
-    assert.ok(said.includes(`Plain dalan commands still use the install in ${one.home}. To use this one, run this first in your terminal: export DALAN_HOME='${secondHome}'`), said.join('\n'));
+    assert.ok(said.includes(`Plain dalan commands still use the install in ${one.home}. To use this one, run this first in your terminal: export DALAN_HOME='${secondHome}' (or put that line in your shell profile to keep it)`), said.join('\n'));
     // Each next step works as printed: it names the new install, because a plain command reaches the first one.
     const here = `DALAN_HOME='${secondHome}' dalan`;
     for (const line of [`Next: ${here} connect start --worker muse`, `Check: ${here} doctor --auth`]) assert.ok(said.includes(line), said.join('\n'));
