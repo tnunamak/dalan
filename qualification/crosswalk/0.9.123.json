@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent review of all changes since 0.9.122 up to dd49b02eb, then of the repairs up to e7a24a2b9; by reading and with single test files, GitHub runs the whole test suite; no blocking finding left",
-    "head_sha": "e7a24a2b9473bf4d1396064ba961c07d58c50d70",
+    "review_id": "independent review of all changes since 0.9.122 up to dd49b02eb, then of the repairs up to e7a24a2b9 and of #1104 at 32f29ee68, which is joined here with one changelog line; by reading and with single test files, GitHub runs the whole test suite; no blocking finding left",
+    "head_sha": "a304f261270ef4578e179ad4abaf47313168ac6f",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.123",
     "release_id": "v0.9.123",
-    "commit": "e7a24a2b9473bf4d1396064ba961c07d58c50d70"
+    "commit": "a304f261270ef4578e179ad4abaf47313168ac6f"
   },
   "rollback_proof": {
     "status": "not_observed",
