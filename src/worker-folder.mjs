@@ -170,8 +170,8 @@ async function checker(folder, env, again = false) {
   if (!again) await make();
   const raw = (args, encoding) => git(work, [...config, ...args], settings, encoding);
   const text = async args => (await raw(args)).trim();
-  const given = (args, input) => {
-    const running = run('git', ['-C', work, ...config, ...args], { env: settings, maxBuffer: 256 * 1024 * 1024, timeout: 600_000 });
+  const given = (args, input, encoding = 'utf8') => {
+    const running = run('git', ['-C', work, ...config, ...args], { env: settings, encoding, maxBuffer: 256 * 1024 * 1024, timeout: 600_000 });
     running.child.stdin.on('error', () => {}); // it ended early, which its status says
     running.child.stdin.end(input);
     return running;
@@ -184,7 +184,7 @@ async function checker(folder, env, again = false) {
     return stdout;
   };
   const list = async args => (await whole(args)).split('\0').filter(Boolean);
-  const fed = async (args, input) => (await given(args, input)).stdout;
+  const fed = async (args, input, encoding) => (await given(args, input, encoding)).stdout;
   // The commits of `ids` and before them, without those of `without`. An object that is not there any more counts in neither.
   const commitsOf = async (ids, without) => {
     const there = new Set((await fed(['cat-file', '--batch-check=%(objectname)'], [...ids, ...without].map(id => `${id}\n`).join(''))).split('\n').filter(line => !line.includes(' ')));
@@ -192,27 +192,43 @@ async function checker(folder, env, again = false) {
     return (await fed(['rev-list', '--stdin'], asked.map(line => `${line}\n`).join(''))).split('\n').filter(Boolean);
   };
   const indexOf = async commit => { fs.rmSync(index, { force: true }); await raw(['read-tree', commit]); };
-  // The files as they are now, as a tree of git. Files that the repository ignores are not in it, and a submodule's folder counts
-  // as unchanged: folderLeft says when it holds something. What `disarm` renamed (`moved`) is in the tree under its old name, with
-  // the content that it has now, also where git ignores the new name. So only Dalan's own renaming is no difference.
-  const now = async (base, moved = []) => {
+  const entries = async () => (await raw(['ls-files', '--stage', '-z'], 'latin1')).split('\0').filter(Boolean)
+    .map(row => ({ facts: row.slice(0, row.indexOf('\t')), name: row.slice(row.indexOf('\t') + 1) })); // one byte is one character: a name need not be UTF-8
+  // The files as they are now, as a `tree` of git. Files that the repository ignores are not in it, and a submodule's folder counts
+  // as unchanged: folderLeft says when it holds something. A file that `disarm` renamed (`aside`) counts under its old name, with the
+  // bytes that it has now, so only Dalan's own renaming is no difference. `moved` are the renames that count so, as [old, new].
+  // `ignored` are files below them that the repository ignores under their old name.
+  const now = async (base, aside = []) => {
+    if (aside.length) exactBytes();
     await indexOf(base);
     const { folders, gone } = submoduleFolders(work, await raw(['ls-files', '--stage', '-z'], 'buffer'));
+    const tracked = aside.length ? new Set((await entries()).map(({ name }) => name)) : null;
     if (folders.length) await fed(SKIP_FOLDERS, skipInput(folders));
     if (gone.length) await fed(['update-index', '--force-remove', '-z', '--stdin'], skipInput(gone));
     await whole(['add', '-A']);
-    if (moved.length) {
-      await whole(['add', '-A', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], moved.map(([, name]) => `:(literal)${name}\0`).join(''));
-      // One byte is one character here, because a name need not be UTF-8.
-      const back = moved.map(([old, name]) => [name, old].map(part => Buffer.from(part).toString('latin1'))).reverse();
-      const rows = (await raw(['ls-files', '--stage', '-z'], 'latin1')).split('\0').filter(Boolean).flatMap(row => {
-        const [facts, name] = [row.slice(0, row.indexOf('\t')), row.slice(row.indexOf('\t') + 1)], old = renamed(name, back);
-        return old === name ? [] : [`0 ${facts.split(' ')[1].replace(/./g, '0')}\t${name}\0`, `${facts}\t${old}\0`];
-      });
-      await fed(['update-index', '-z', '--index-info'], Buffer.from(rows.join(''), 'latin1'));
-    }
-    return text(['write-tree']);
+    const links = aside.length ? (await entries()).filter(({ facts }) => facts.startsWith('160000 ')).map(({ name }) => name) : [];
+    const moved = movedNow(work, aside).filter(([, name]) => !links.some(link => under(latin(name), link)));
+    return moved.length ? { moved, ...await underOldNames(moved, tracked) } : { moved, ignored: [], tree: await text(['write-tree']) };
   };
+  const latin = name => Buffer.from(name).toString('latin1');
+  async function underOldNames(moved, tracked) {
+    await whole(['add', '-A', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], moved.map(([, name]) => `:(literal)${name}\0`).join(''));
+    const back = moved.map(([old, name]) => [latin(name), latin(old)]).reverse();
+    const files = (await entries()).map(entry => ({ ...entry, old: renamed(entry.name, back) })).filter(({ name, old }) => name !== old);
+    const asked = files.map(({ old }) => old).filter(old => !tracked.has(old));
+    const ignored = new Set(asked.length ? (await fed(['check-ignore', '--no-index', '-z', '--stdin'], Buffer.from(asked.map(name => `${name}\0`).join(''), 'latin1'), 'latin1')
+      .catch(error => { if (error.code === 1) return ''; throw error; })).split('\0').filter(Boolean) : []); // 1: it ignores none of them
+    const rows = files.flatMap(({ facts, name, old }) => [`0 ${facts.split(' ')[1].replace(/./g, '0')}\t${name}\0`, ...(ignored.has(old) ? [] : [`${facts}\t${old}\0`])]);
+    await fed(['update-index', '-z', '--index-info'], Buffer.from(rows.join(''), 'latin1'));
+    return { ignored: [...ignored].map(name => Buffer.from(name, 'latin1').toString()), tree: await text(['write-tree']) };
+  }
+  // The project's rules for line ends, `$Id$` and encodings go by the name, so they can differ for the new one and hide a change. This
+  // list of Dalan's own repository outranks the project's. A file for which the old name has such a rule can then count as changed.
+  function exactBytes() {
+    const file = path.join(repository, 'info', 'attributes'), rules = [`*${ASIDE}*`, `**/*${ASIDE}*/**`].map(names => `${names} -text -ident !working-tree-encoding\n`).join('');
+    const before = plainText(file, true) ?? '';
+    if (!before.endsWith(`\n${rules}`)) fs.writeFileSync(file, `${before}\n${rules}`);
+  }
   return { work, repository, raw, text, list, theirs, commitsOf, indexOf, now };
 
   async function make() {
@@ -234,7 +250,7 @@ const DIFF = ['diff', '--binary', '--full-index', '--no-renames', '--no-color', 
 // give exactly the folder's files, or nothing of it is sent.
 export async function folderPatch(folder, start, env) {
   const { repository, raw, list, text, indexOf, now } = await checker(folder, env);
-  const tree = await now(start.base);
+  const { tree } = await now(start.base);
   const files = await list(['diff', '--name-only', '--no-renames', '-z', start.base, tree, '--']);
   const diff = only => raw([...DIFF, start.base, tree, '--', ...only], 'buffer');
   // More new files than this never all reach the sender, so nothing is sent.
@@ -266,14 +282,19 @@ export async function folderPatch(folder, start, env) {
 const few = names => names.length > NAMES_SHOWN ? `${names.slice(0, NAMES_SHOWN).join(', ')} and ${names.length - NAMES_SHOWN} more` : names.join(', ');
 
 const ASIDE = '.set-aside-by-dalan', SETTINGS = ['config', 'config.worktree', 'hooks'];
+// Whether `name` is one that `disarm` can have given to something below the working folder.
+export const setAside = name => typeof name === 'string' && name.split('/').every(part => !['', '.', '..'].includes(part) && !part.includes('\0'))
+  && /^(?:config|config\.worktree|hooks)\.set-aside-by-dalan(?:-\d+)?$/.test(name.split('/').at(-1));
 const under = (name, dir) => name === dir || name.startsWith(`${dir}/`);
 // `name` after the renames `pairs` ([from, to]), one after the other.
 const renamed = (name, pairs) => pairs.reduce((at, [from, to]) => under(at, from) ? to + at.slice(from.length) : at, name);
 // Of the names that `disarm` gave below `work` those that still stand for the old one, as [old, new], in the order of the renaming.
 // Where something has the old name again, or two have the same old name, each counts under the name that it has: nothing may hide it.
+// So does what lies in a repository of its own, into which git does not look.
 function movedNow(work, names) {
   const there = name => Boolean(fs.lstatSync(path.join(work, name), { throwIfNoEntry: false }));
-  const pairs = names.map(name => [name.slice(0, name.lastIndexOf(ASIDE)), name]).filter(([old, name]) => there(name) && !there(old));
+  const inner = name => name.split('/').slice(0, -1).some((_, at, parts) => there(path.join(...parts.slice(0, at + 1), '.git')));
+  const pairs = names.map(name => [name.slice(0, name.lastIndexOf(ASIDE)), name]).filter(([old, name]) => there(name) && !there(old) && !inner(name));
   return pairs.filter(([old]) => pairs.filter(([other]) => other === old).length === 1);
 }
 
@@ -283,8 +304,7 @@ export async function folderLeft(folder, start, have, env) {
   const { work, text, list, theirs, commitsOf, now } = await checker(folder, env, have !== null);
   const { head, refs, stash: stashed } = theirs;
   if (!head) throw new Error('its repository is on no commit');
-  const moved = movedNow(work, start.aside ?? []);
-  const tree = await now(start.base, moved), atStart = await text(['rev-parse', `${start.base}^{tree}`]);
+  const { tree, moved, ignored: below } = await now(start.base, start.aside), atStart = await text(['rev-parse', `${start.base}^{tree}`]);
   const kept = [];
   if (tree !== atStart && tree !== have) kept.push(`changed files: ${few(await list(['diff', '--name-only', '--no-renames', '-z', have ?? atStart, tree, '--']))}`);
 
@@ -313,7 +333,7 @@ export async function folderLeft(folder, start, have, env) {
     if (fs.lstatSync(there, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(there).length) kept.push(`files in the submodule folder ${name}`);
   }
   const ignored = [...new Set((await list(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--no-empty-directory', '-z']))
-    .filter(name => !moved.some(([, to]) => under(name, to))) // it is in the tree above
+    .filter(name => !moved.some(([, to]) => under(name, to))).concat(below) // the files below those are in the tree or in this list
     .map(name => name.includes('/') ? `${name.slice(0, name.indexOf('/'))}/` : name))];
   return { kept, ignored: ignored.length ? few(ignored) : '' };
 
@@ -420,15 +440,21 @@ export function folderKeeper({ mine, env, report, confinedly = async () => { thr
   // `have` is the tree of the files that Dalan has; `delivered` says that it has the result and that only ignored files
   // may stay behind. A job that its sender cancelled is the one exception.
   // `unconfirmed` says that the result was sent and no answer came, so what Dalan has is not known.
+  // A fault in one step is thrown at the end: a folder that stays is disarmed, or the person is told, also when nothing else works.
   const settle = async (record, fate = {}) => {
-    const left = await decide(record, fate);
+    const faults = [], tried = async step => { try { return await step(); } catch (error) { faults.push(error); } };
+    const left = await tried(() => decide(record, fate));
     const { folder } = record;
-    if (!folder || !fs.existsSync(folder)) return;
-    if (left?.later) again(record, fate);
-    else if (left && noted(folder).later) alsoNote(folder, { later: undefined });
-    if (!shutIn(folder)) return;
+    if (folder && fs.existsSync(folder)) {
+      if (left?.later) await tried(() => again(record, fate));
+      else if (left && noted(folder).later) await tried(() => alsoNote(folder, { later: undefined }));
+      if (shutIn(folder)) await tried(() => setAsideIn(folder, tried));
+    }
+    if (faults.length) throw faults[0];
+  };
+  const setAsideIn = async (folder, tried) => {
     const { aside, project, whole, moved = [] } = await ask('disarm', folder).catch(() => ({ whole: false }));
-    if (moved.length) alsoNote(folder, { aside: [...(noted(folder).aside ?? []), ...moved] });
+    if (moved.length) await tried(() => alsoNote(folder, { aside: [...(noted(folder).aside ?? []), ...moved] }));
     if (aside) report(`Git's settings and hooks in ${folder} have a new name, with "${ASIDE}" at the end, so that Git starts nothing that they name.${project ? ` Some are files of the project itself: ${project}. Look at them before you give them their old names back.` : ''}`);
     // On a Mac a program that the command left can write them again.
     if (!whole || process.platform === 'darwin') report(`Do not use Git in ${folder}: ${whole ? 'a program that the command left can still write settings there that start programs' : 'the command could write settings there that start programs, and Dalan could not rename them all'}. You can open and copy its files.`);
@@ -456,8 +482,8 @@ export function folderKeeper({ mine, env, report, confinedly = async () => { thr
     if (left.kept.length || !delivered) { report((withheld ? `${NOT_HANDED_OUT} The work is kept in ${folder}` : `The work is kept in ${folder}\n       ${left.unread && delivered ? 'The result was sent. The folder stays because of' : unconfirmed ? 'Delivery not confirmed:' : 'Not sent:'} ${some(left)}`) + drop); return left; }
     // Only ignored files are left, of a job whose result Dalan has. One such folder stays, so they cannot fill the disk.
     let before;
-    try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')).folder; } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (before !== folder) remove(before);
+    try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')).folder; } catch { /* it is not there, or cannot be read: no older folder is known */ }
+    if (typeof before === 'string' && before !== folder) remove(before);
     writeAtomic(ignoredKept, `${JSON.stringify({ folder })}\n`);
     report(`Files that the repository ignores were not sent (${left.ignored}). They stay in ${folder} until a later job leaves such files.`);
     return left;

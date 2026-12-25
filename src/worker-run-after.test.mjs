@@ -48,7 +48,7 @@ test('a folder that Dalan could not look at is looked at again at the next start
   const w = await world(), broken = path.join(w.runnerFiles, 'ignored-kept.json');
   const brief = 'mode:script\nBEGIN\nmkdir -p .git/info out\necho out/ >> .git/info/exclude\necho K > out/x\necho K >> README.md\necho Done.\nEND';
   await w.send(t, 'script', { brief, inputs: [{ github_repo: 'ex/repo', base_sha: w.sha }], scope_paths: ['.'], execution_scope: 'implementation' });
-  fs.mkdirSync(w.runnerFiles, { recursive: true }); fs.writeFileSync(broken, 'broken');
+  fs.mkdirSync(path.join(broken, 'x'), { recursive: true }); // it cannot be written
   const first = runner(t, w);
   await first.exited;
   const [name] = jobFolders(w), folder = path.join(w.runnerFiles, 'jobs', name);
@@ -58,7 +58,7 @@ test('a folder that Dalan could not look at is looked at again at the next start
   assert.ok(second.includes(could) && second.includes('The folder stays. The next start looks at it again.') && !second.includes(looks), second);
   const third = await start(); // from the list, and still broken
   assert.ok(third.includes(looks) && third.includes(could), third);
-  fs.rmSync(broken);
+  fs.rmSync(broken, { recursive: true });
   const fourth = await start();
   assert.ok(fourth.includes(looks) && fourth.includes(`They stay in ${folder}`) && !fourth.includes(could), fourth);
   assert.ok(!(await start()).includes(looks), 'done');

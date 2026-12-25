@@ -9,7 +9,7 @@ import { scratchDir } from './test-support/scratch.mjs';
 import { childOutput, every, until } from './test-support/until.mjs';
 import { build, jobFolders, pidOfCommand, runner, world } from './test-support/worker-run-world.mjs';
 import { disarm, folderCalls, folderKeeper, folderPatch, patchPieces, prepareFolder } from './worker-folder.mjs';
-import { unprotected } from './confined-reading.mjs';
+import { checked, unprotected } from './confined-reading.mjs';
 import { sandboxRefusal } from './host-sandbox-probe.mjs';
 import { validateIntegrationPatch } from './workspace.mjs';
 import { endCommand } from './worker-command.mjs';
@@ -789,6 +789,80 @@ test('what was sent is not called "Not sent" when the same folder is read again,
   assert.match(await again(), /Not sent: changed files: .*testdata\/repo\.git\/config/);
 });
 
+// A folder whose project has a folder that looks like a repository, `store`, with these files at the start.
+async function twice(files, { rules = '', ignore = '' } = {}) {
+  const mine = scratchDir('wf-again-'), folder = path.join(mine, 'jobs', 'job'), at = (...parts) => path.join(folder, 'work', ...parts), said = [];
+  const write = (name, bytes) => { fs.mkdirSync(path.dirname(at(name)), { recursive: true }); fs.writeFileSync(at(name), bytes); };
+  const start = await prepareFolder(assignment, folder, env), keeper = folderKeeper({ mine, env, report: line => said.push(line), confinedly: (call, args) => folderCalls[call](...args, env) });
+  for (const name of ['objects/a', 'refs/a']) write(`store/${name}`, '');
+  if (rules) write('.gitattributes', rules);
+  if (ignore) fs.appendFileSync(at('.gitignore'), ignore);
+  for (const [name, bytes] of Object.entries(files)) write(name, bytes);
+  git(at(), 'add', '-A'); git(at(), 'commit', '-qm', 'start');
+  start.base = git(at(), 'rev-parse', 'HEAD'); start.commits.push(start.base);
+  return { mine, folder, at, write, said, start, keeper, settle: async (fate = {}) => { said.length = 0; await keeper.settle({ folder, start }, fate); return said.join('\n'); } };
+}
+
+test('a change of only line ends, an ID or an encoding in a renamed file is not lost on the second reading', async () => {
+  // The project's rules leave these files alone under their own names only.
+  const rules = '* text=auto\n*.js ident\nconfig -text -ident\nstore/hooks/*.js -text -ident\n', files = { 'store/config': 'a\nb\n', 'store/hooks/a.js': '$Id$\nx\n' };
+  const changed = { 'store/config': 'a\r\nb\r\n', 'store/hooks/a.js': '$Id: mine $\nx\n' };
+  const each = await twice(files, { rules });
+  each.write('out/x', 'K\n');
+  await each.settle({ delivered: true }); // nothing but an ignored file differs, so the folder stays, with the new names
+  for (const [name, bytes] of Object.entries(changed)) {
+    const file = each.at(name.replace(/(config|hooks)/, '$1.set-aside-by-dalan')), before = fs.readFileSync(file);
+    fs.writeFileSync(file, bytes);
+    assert.match(await each.settle({ delivered: true }), new RegExp(`Not sent: changed files: ${name}`));
+    // The control: by the project's rules alone, git sees no change in the new name.
+    const oid = (...args) => execFileSync('git', ['-C', each.at(), 'hash-object', ...args], { env, encoding: 'utf8' }).trim();
+    assert.equal(oid(`--path=${path.relative(each.at(), file)}`, file), git(each.at(), 'rev-parse', `HEAD:${name}`));
+    fs.writeFileSync(file, before);
+    assert.doesNotMatch(await each.settle({ delivered: true }), /Not sent/);
+  }
+});
+
+test('what the repository ignores stays in the list of ignored files after a renaming', async () => {
+  // Ignored by its folder; ignored by its own old name; and tracked although it is ignored.
+  const each = await twice({ 'store/hooks/a.js': '//\n' }, { ignore: 'vendor/\nstore/config\n' });
+  fs.mkdirSync(each.at('vendor')); execFileSync('git', ['clone', '-q', '--bare', source, each.at('vendor/repo.git')]);
+  each.write('store/config', 'mine\n');
+  const { tree } = await folderPatch(each.folder, each.start, env);
+  for (let reading = 0; reading < 3; reading++)
+    assert.match(await each.settle({ have: tree, delivered: true }), /^Files that the repository ignores were not sent \((?:store\/, vendor\/|vendor\/, store\/)\)/, `reading ${reading}`);
+  assert.deepEqual(['store/config', 'store/hooks', 'vendor/repo.git/config'].map(name => [fs.existsSync(each.at(name)), fs.existsSync(each.at(`${name}.set-aside-by-dalan`))]), Array(3).fill([false, true]));
+  const tracked = await twice({ 'store/hooks/a.js': '//\n' }, { ignore: 'store/config\n' });
+  tracked.write('store/config', 'one\n'); git(tracked.at(), 'add', '-f', 'store/config'); git(tracked.at(), 'commit', '-qm', 'two');
+  tracked.start.base = git(tracked.at(), 'rev-parse', 'HEAD'); tracked.start.commits.push(tracked.start.base);
+  tracked.write('store/config', 'two\n');
+  for (let reading = 0; reading < 2; reading++) assert.match(await tracked.settle(), /Not sent: changed files: store\/config$/m, `reading ${reading}`);
+});
+
+test('a renamed file in a repository of its own does not get in the way of the second reading', async () => {
+  const each = await twice({ 'README.md': '# Hello\n', 'store/hooks/a.js': '//\n' });
+  for (const name of ['lib', 'out/lib']) { // one that git lists as one entry, and one that it ignores
+    execFileSync('git', ['clone', '-q', source, each.at(name)]); execFileSync('git', ['clone', '-q', '--bare', source, each.at(name, 'data/repo.git')]);
+  }
+  fs.appendFileSync(each.at('README.md'), 'K\n'); each.write('store/hooks/a.js', '// mine\n');
+  for (let reading = 0; reading < 3; reading++)
+    assert.match(await each.settle(), /Not sent: changed files: README\.md, lib, store\/hooks\/a\.js; files that the repository ignores: out\/$/m, `reading ${reading}`);
+  assert.equal(fs.existsSync(each.at('lib/data/repo.git/config.set-aside-by-dalan')), true);
+  // The same in the folder of a submodule that is not set up.
+  const sub = await twice({ 'README.md': '# Hello\n' }), commit = git(source, 'rev-parse', 'HEAD');
+  git(sub.at(), 'update-index', '--add', '--cacheinfo', `160000,${commit},sub`); git(sub.at(), 'commit', '-qm', 'two');
+  sub.start.base = git(sub.at(), 'rev-parse', 'HEAD'); sub.start.commits.push(sub.start.base);
+  for (const name of ['objects/a', 'refs/a', 'config']) sub.write(`sub/data/${name}`, 'K\n');
+  fs.appendFileSync(sub.at('README.md'), 'K\n');
+  for (let reading = 0; reading < 2; reading++) assert.match(await sub.settle(), /Not sent: changed files: README\.md; files in the submodule folder sub$/m, `reading ${reading}`);
+});
+
+test('the runner takes only names that the renaming can have given', () => {
+  const answer = name => checked('disarm', { aside: true, project: '', whole: true, moved: [name] });
+  for (const name of ['config.set-aside-by-dalan', 'a b/hooks.set-aside-by-dalan-12', 'hooks.set-aside-by-dalan/x.git/config.worktree.set-aside-by-dalan']) assert.deepEqual(answer(name).moved, [name]);
+  for (const name of ['/config.set-aside-by-dalan', '../config.set-aside-by-dalan', 'a/../config.set-aside-by-dalan', 'a//config.set-aside-by-dalan', './config.set-aside-by-dalan', 'README.md', 'config', 'config.set-aside-by-dalan/x', 'myconfig.set-aside-by-dalan', 'config.set-aside-by-dalan-', 'a\0/config.set-aside-by-dalan', ''])
+    assert.throws(() => answer(name), { code: 'READING_FAILED' }, name);
+});
+
 test('work in a submodule folder is still named when a folder above it was renamed', async () => {
   const mine = scratchDir('wf-below-'), folder = path.join(mine, 'jobs', 'job'), at = (...parts) => path.join(folder, 'work', ...parts), said = [];
   const start = await prepareFolder(assignment, folder, env), keeper = folderKeeper({ mine, env, report: line => said.push(line), confinedly: (call, args) => folderCalls[call](...args, env) });
@@ -806,17 +880,24 @@ test('work in a submodule folder is still named when a folder above it was renam
 
 test('a folder that could not be settled is on the list of the next start, and leaves it once that works', async () => {
   for (const shutIn of [true, false]) {
-    const mine = scratchDir('wf-again-'), folder = path.join(mine, 'jobs', 'job'), keeper = folderKeeper({ mine, env, report: () => {}, confinedly: (call, args) => folderCalls[call](...args, env) });
+    const said = [], mine = scratchDir('wf-again-'), folder = path.join(mine, 'jobs', 'job'), keeper = folderKeeper({ mine, env, report: line => said.push(line), confinedly: (call, args) => folderCalls[call](...args, env) });
     const start = await prepareFolder(assignment, folder, env), record = { folder, start }, file = path.join(mine, 'ignored-kept.json');
     keeper.note(folder, shutIn);
     fs.mkdirSync(path.join(folder, 'work/out')); fs.writeFileSync(path.join(folder, 'work/out/x'), 'K\n');
-    fs.writeFileSync(file, 'broken');
-    await assert.rejects(keeper.settle(record, { delivered: true }), SyntaxError);
+    fs.mkdirSync(path.join(file, 'x'), { recursive: true }); // it cannot be written
+    await assert.rejects(keeper.settle(record, { delivered: true }));
+    assert.equal(/have a new name/.test(said.join('\n')), shutIn, 'the settings that git would use are set aside all the same');
+    assert.equal(fs.existsSync(path.join(folder, 'work/.git/config')), !shutIn);
     assert.deepEqual(keeper.unread(), []);
     keeper.again(record, { delivered: true });
     assert.deepEqual(keeper.unread(), [{ record, fate: { delivered: true } }]);
-    fs.rmSync(file);
-    for (const { record, fate } of keeper.unread()) await keeper.settle(record, fate);
+    fs.rmSync(file, { recursive: true });
+    // One that cannot be read counts as missing, and is written new.
+    for (const broken of ['broken', 'null', '{"folder":5}']) {
+      fs.writeFileSync(file, broken);
+      await keeper.settle(record, { delivered: true });
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { folder });
+    }
     assert.deepEqual(keeper.unread(), []);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(mine, 'folders/job.json'), 'utf8')), { shut_in: shutIn });
   }
