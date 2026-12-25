@@ -757,6 +757,41 @@ test('a noncooperative candidate health probe cannot postpone rollback', async t
   assert.equal(serviceStatus({home:f.home}).last_result.outcome,'rolled_back');
 });
 
+test('a new service that needs longer to answer is kept while one process stays up and time is left', async () => {
+  const run = async ({ servicePid, answersAfter = 250, restartTook = 0 }) => {
+    let clock = 0, first = null;
+    const f = fixture();
+    const healthy = f.seams.probeService;
+    f.seams.probeService = async (home, receipt, options) => {
+      if (receipt.repo.includes('/0.7.0/')) {
+        first ??= performance.now();
+        if (performance.now() - first < answersAfter) throw new Error('not answering yet');
+      }
+      return healthy(home, receipt, options);
+    };
+    const control = f.seams.controlService;
+    f.seams.controlService = async (receipt, action) => { if (action === 'restart' && !clock) clock = restartTook; return control(receipt, action); };
+    try { return (await updateService({ home: f.home }, { ...f.seams, now: () => clock, healthTimeoutMs: 100, slowStartMs: 2000, slowStartLookMs: 40, servicePid })).outcome; }
+    catch (error) { assert.match(error.message, /service health check timed out after 100ms/); return serviceStatus({ home: f.home }).last_result.outcome; }
+  };
+  assert.equal(await run({ servicePid: async () => 4242 }), 'updated');
+  assert.equal(await run({ servicePid: async () => null }), 'rolled_back', 'a stopped process gets no extra time');
+  let next = 1;
+  assert.equal(await run({ servicePid: async () => next++ }), 'rolled_back', 'a process that is started again and again gets no extra time');
+  assert.equal(await run({ servicePid: undefined }), 'rolled_back', 'without a process to ask about, the window is as before');
+  assert.equal(await run({ servicePid: async () => 4242, restartTook: updateModule.UPDATE_DEADLINE_MS - 60_000 }), 'rolled_back',
+    'the time that going back needs is never used for waiting');
+});
+
+test('the process of the service is read from the service manager, and an unclear answer names none', async () => {
+  const { servicePid } = await import('../src/service-update-runtime.mjs');
+  const ask = (receipt, answer) => servicePid(receipt, { execFileSync: (command, args) => { assert.ok(args.at(-1).includes('fixture')); return answer(command); } });
+  assert.equal(await ask({ unit: 'fixture-unit' }, () => 'MainPID=812\n'), 812);
+  assert.equal(await ask({ unit: 'fixture-unit' }, () => 'MainPID=0\n'), null);
+  assert.equal(await ask({ unit: 'fixture-unit', platform: 'darwin' }, () => '\tstate = running\n\tpid = 77\n'), 77);
+  assert.equal(await ask({ unit: 'fixture-unit' }, () => { throw new Error('no service manager'); }), null);
+});
+
 test('a visible but non-durable commit has its own outcome', async t => {
   const f=fixture();
   const marker=path.join(f.home,'update-transaction.json');

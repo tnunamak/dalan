@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { controlLaunchd } from './service-launchd.mjs';
+import { controlLaunchd, launchdLabels } from './service-launchd.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -461,4 +461,17 @@ export async function controlService(receipt, action, options = {}) {
   if (receipt.platform === 'darwin') { (options.launchd ?? controlLaunchd)(receipt, action, options.launchdSeams); return; }
   const name = unit.endsWith('.service') ? unit : `${unit}.service`;
   await (options.run ?? run)('systemctl', ['--user', action, ...(action === 'daemon-reload' ? [] : [name])], { timeout: TIMEOUT });
+}
+
+/** The process ID of the running service, or null when it has none or the service manager does not say. */
+export async function servicePid(receipt, options = {}) {
+  const unit = String(receipt.unit ?? '');
+  if (!/^[A-Za-z0-9_.@-]+$/.test(unit)) return null;
+  try {
+    const [command, args, pattern] = receipt.platform === 'darwin'
+      ? ['launchctl', ['print', `user/${process.getuid()}/${launchdLabels(unit).service}`], /^\s*pid = (\d+)$/m]
+      : ['systemctl', ['--user', 'show', '--property=MainPID', unit.endsWith('.service') ? unit : `${unit}.service`], /^MainPID=(\d+)$/m];
+    const out = (options.execFileSync ?? execFileSync)(command, args, { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } });
+    return Number(pattern.exec(out)?.[1]) || null;
+  } catch { return null; }
 }

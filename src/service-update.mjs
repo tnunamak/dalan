@@ -23,11 +23,15 @@ import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from
 import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
 import { COMPLETE_BUT_BACKUPS, backupsParked, bytesOf, finishedBackups, leavesBackupsInPlace, notInSavedCopy, parkBackups, putBackupsBack, validLeftOut } from './finished-backups.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
-import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
+import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, servicePid as defaultPid, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
 const PACKAGE = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
 const HEALTH_TIMEOUT_MS = 30_000;
+// A restarted service on a loaded computer can need longer than that before it answers. While one and the same process stays up, the
+// update waits up to this long, but only with time this run can spare; a process that ended or was replaced gets no extra time.
+export const SLOW_START_MS = 90_000;
+const SLOW_START_LOOK_MS = 5_000;
 // The new release migrates the live database before it answers. The switch waits the base window plus this many times the
 // migration time the rehearsal measured on a copy: the live disk and a loaded host can be slower than the copy. v3 names no
 // figure; 2 is the smallest margin that covers a live start twice as slow as the rehearsal.
@@ -369,6 +373,16 @@ export function prune(home, active, previous, receiptRepo) {
   }
   for (const name of dirs) { if (keep.size >= 3) break; keep.add(name); }
   for (const name of dirs) if (!keep.has(name)) fs.rmSync(path.join(root, name), { recursive: true, force: true });
+}
+async function probeStarting(probe, home, receipt, healthTimeoutMs, { extraMs, pid, lookMs = SLOW_START_LOOK_MS }) {
+  let failure;
+  try { return await probeReady(probe, home, receipt, healthTimeoutMs); } catch (error) { failure = error; }
+  const started = await pid(receipt);
+  for (const end = performance.now() + extraMs; started && performance.now() < end && await pid(receipt) === started;) {
+    try { return await probeReady(probe, home, receipt, Math.min(lookMs, Math.max(1, end - performance.now()))); }
+    catch { /* the first failure names the window that every update has */ }
+  }
+  throw failure;
 }
 async function probeReady(probe, home, receipt, healthTimeoutMs = HEALTH_TIMEOUT_MS) {
   const deadline = performance.now() + healthTimeoutMs;
@@ -1256,6 +1270,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const control = seams.controlService ?? defaultControl, pruneVersions = seams.pruneVersions ?? prune;
   const sealRestart = seams.sealServiceRestart ?? sealServiceRestart, rehearseMigration = seams.rehearseMigration ?? defaultRehearse, readCarried = seams.carriedUncertain ?? defaultCarried;
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
+  // Without the real service control there is no process to ask about.
+  const pid = seams.servicePid ?? (seams.controlService ? async () => null : defaultPid);
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
     const checkFile = path.join(home, 'update-result.json'), seenAtStart = readRecord(checkFile);
@@ -1428,7 +1444,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, candidate_version: r.version, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
-    let stopRequested=false, drain, carried;
+    let stopRequested=false, drain, carried, snapshotMs=0;
     const backupDb=defaultPath(home,'.local/share/dot-bridge','bridge.db');
     try {
       // Older bridges still use the complete process stop as their snapshot barrier.
@@ -1454,7 +1470,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (formatChange) requireExactSavedCopy(home, tx);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
-      const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
+      snapshotMs = now() - snapshotStarted;
+      const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, snapshotMs);
       if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
       tx.phase = 'switched'; tx.fence_release = r.version;
       if(configPlan.length) tx.config_migration_target = r.version;
@@ -1473,7 +1490,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
-      const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthWindow);
+      // Extra time never touches what a rollback needs: stop, reload, restart, its health window and the copy back.
+      const spare = deadline - now() - healthWindow - 3 * CONTROL_STEP_MS - healthTimeoutMs - snapshotMs;
+      const live = await probeStarting(probe, home, { ...receipt, repo: candidate }, healthWindow,
+        { extraMs: Math.min((seams.slowStartMs ?? SLOW_START_MS) - healthWindow, spare), pid, lookMs: seams.slowStartLookMs });
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
       const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: expectedIssuer, workspace: receipt.enable_workspace });
       if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
@@ -1592,7 +1612,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
           databaseRestored = true;
         }
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
-        const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
+        const restored = await probeStarting(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs,
+          { extraMs: Math.min((seams.slowStartMs ?? SLOW_START_MS) - healthTimeoutMs, deadline - now()), pid, lookMs: seams.slowStartLookMs });
         readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         discardJournal(home, { ...tx, fence_release: oldVersion });
