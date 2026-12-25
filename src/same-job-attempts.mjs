@@ -579,7 +579,7 @@ function movePlan(store,old,how) {
   if(basis===null||store.workerPushAsk(id)) return null;
   const a=assignmentRow(db,id);
   // Past the sender's own deadline the job is not offered again. A learned queue deadline does not count against a claimed job.
-  if(!ordinary(store,a)||a.valid_until&&a.valid_until_source!=='queue_p90'&&a.valid_until<=store.stamp()) return null;
+  if(!ordinary(store,a)||a.valid_until_source!=='queue_p90'&&store.deadlinePassed(id)) return null;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return null; }
   const routes=nextRoutes(store,ledger,a,payload,old.worker);
@@ -913,7 +913,7 @@ function passUnclaimed(store,id,since,ms) {
   if(!held||held.ledger.terminal||held.ledger.handOver!==true||a.status!=='queued'||!ordinary(store,a)) return false;
   const {ledger}=held, cur=ledger.attempts.at(-1), from=a.target_worker;
   if(cur.grant||cur.route.worker!==from||ledger.attempts.length>=ledger.cap||called(store,from,ms)) return false;
-  if(since>new Date(store.nowMs()-ms).toISOString()||a.valid_until&&a.valid_until_source!=='queue_p90'&&a.valid_until<=store.stamp()) return false;
+  if(since>new Date(store.nowMs()-ms).toISOString()||a.valid_until_source!=='queue_p90'&&store.deadlinePassed(id)) return false;
   if(db.prepare("SELECT 1 FROM question_parks WHERE request_id=? AND state='parked'").get(id)) return false;
   const payload=JSON.parse(a.payload);
   try { validateAssignmentAttemptControls(payload); } catch { return false; }

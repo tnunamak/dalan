@@ -10800,6 +10800,8 @@ export class Store {
     }
     this.deadlines.wake({worker,jobs,capacity,wakeId,at,bound:this.limits.dispatchBoundMs??defaultRedeliveryLimits.dispatchBoundMs});
   }
+  // Whether the sender's deadline ends this job now, by the one rule that the list, the claim and the sweep use.
+  deadlinePassed(id) { return !!this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id); }
   openStartDeadline(a,worker,claimId,at) {
     // A start is seen only through workspace reads, and a workspace exists only for a job with one pinned input.
     let workspace=false;
@@ -10807,10 +10809,12 @@ export class Store {
     // W1: the start bound is a per-route policy clamped to the earlier job, grant-lease and run-cap bound.
     const held=this.db.prepare('SELECT lease_deadline_at,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(a.request_id,claimId);
     const ms=value=>value?Date.parse(value):null,atMs=Date.parse(at);
+    // A deadline in the past, on a job that was just claimed, is one that an answer lifted.
+    const due=ms(this.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(a.request_id)?.valid_until);
     // R3 (audit ruling 12-15): a route-width record's pending_start_ms qualifies the route; with the go-live switch off the record is ignored.
     const {bound_ms,policy}=pendingStartBound({worker,legacyBoundMs:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,atMs,
       routePendingStartMs:w1Live()?routePendingStartMs(this,worker):null,
-      jobDeadlineMs:ms(this.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(a.request_id)?.valid_until),
+      jobDeadlineMs:due>atMs?due:null,
       leaseDeadlineMs:ms(held?.lease_deadline_at),runCapMs:ms(held?.run_cap_deadline_at)});
     this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:bound_ms,policy,
       observable:workspace&&this.workspaceReadsAvailable(worker,a.request_id)});

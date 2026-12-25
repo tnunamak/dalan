@@ -97,7 +97,7 @@ test('updating an agent preserves its existing plist when launchd state is unkno
     };
     assert.throws(() => setUpdateAgent({ receipt, home: dir, enabled: true }, { uid: 501, spawn, plistSpawn: () => ({ status: 0 }) }), /Cannot determine|bootout/);
     assert.equal(fs.readFileSync(file, 'utf8'), old);
-    assert.deepEqual(calls, failure === 'unknown' ? ['print'] : ['print', 'bootout']);
+    assert.deepEqual(calls, failure === 'unknown' ? ['print'] : ['print', 'bootout', 'print', 'print', 'print']);
   }
 });
 

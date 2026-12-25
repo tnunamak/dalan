@@ -464,7 +464,7 @@ test('beside `dalan try --local`, one answer signs the runner in and the trial\'
   // The two terminals show one code: the person compares them before answering.
   assert.equal(ASKED_CODE.exec(both.out())[1], OWN_CODE.exec(both.runOut())[1]);
   both.child.stdin.write('y\n');
-  await both.runSays(/done: answer sent, not tested by Dalan/);
+  await both.runSays(/done: answer sent, tests not reported by the agent/);
   await both.says(/Your worker finished req_.*Report:\n  \| The trial job is done\./);
   // The trial prints the whole line for the second terminal, with its own home.
   assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- (?:claude -p --permission-mode acceptEdits|opencode run --standalone --auto)$/m);

@@ -232,7 +232,7 @@ test('a terminal shows the title, that the job runs, what came out and which fil
   await fs.promises.writeFile(path.join(seen, 'go'), 'go\n');
   await saying(/Full text: /);
   assert.match(shown(), /\r\d\d:\d\d {2}still running, \d+ seconds[^\n\u001b]*\u001b\[K/);
-  assert.match(shown(), /\r\u001b\[K\d\d:\d\d {2}done: 7 files changed, not tested by Dalan\n {2}f1\.txt, f2\.txt, f3\.txt, f4\.txt, f5\.txt, and 2 more\n {2}Full text: /);
+  assert.match(shown(), /\r\u001b\[K\d\d:\d\d {2}done: 7 files changed, tests not reported by the agent\n {2}f1\.txt, f2\.txt, f3\.txt, f4\.txt, f5\.txt, and 2 more\n {2}Full text: /);
   assert.ok(shown().includes('mode:script \\x1b]0;x\\x07 end'), shown());
   assert.doesNotMatch(shown(), /HIDDEN-WORDS\n|\u001b\]|\u0007/);
   // A command that fails still shows its last lines.

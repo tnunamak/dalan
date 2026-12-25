@@ -80,9 +80,10 @@ function canBeOf(record, pid) {
     const mark = markOf(`/proc/${pid}/environ`, record.marker);
     if (mark === 'other') return 'no';
     const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8'), stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    if (/^State:\s+[ZX]/m.test(status)) return 'gone';
-    return Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) === process.getuid()
-      && Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]) >= Number(record.start ?? record.after ?? 0) ? mark : 'no';
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' '); // state 0, flags 6, start 19
+    if (Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) !== process.getuid() || Number(fields[19]) < Number(record.start ?? record.after ?? 0)) return 'no';
+    // One on its way out (PF_EXITING) has given up its environment before it is a zombie.
+    return /^State:\s+[ZX]/m.test(status) || mark === 'hidden' && (Number(fields[6]) & 4) !== 0 ? 'gone' : mark;
   } catch { return 'gone'; }
 }
 // -E adds the environment, -ww keeps the whole line.
@@ -95,7 +96,11 @@ const groupIsEmpty = group => { try { process.kill(-group, 0); return false; } c
 // what is in it is still that start's. A later process must prove it, and must also rule out what hides its mark.
 export function whatIsLeft(record, look = {}) {
   // A process that hid its mark can end, and start the next one, after the list was read. Then the list is read again.
-  for (let turn = 0; turn < 100; turn++) { const left = lookOnce(record, look); if (left) return left; }
+  for (let turn = 0; turn < 100; turn++) {
+    if (turn) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); // lets a busy computer finish what ends
+    const left = lookOnce(record, look);
+    if (left) return left;
+  }
   return { state: 'unknown', pids: [], why: 'its processes start and end faster than they can be listed' };
 }
 
