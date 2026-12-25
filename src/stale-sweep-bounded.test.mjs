@@ -73,6 +73,6 @@ test('every question about the jobs held now starts from the open jobs, not from
       if(open<0||claims<open) bad.push(`${file}: ${sql.replace(/\s+/g,' ').slice(0,160)}\n  ${plan.join('\n  ')}`);
     }
   // Exact, so that a statement this search no longer sees fails here. Added or removed one on purpose: change the number.
-  assert.equal(seen,26,'statements about the jobs held now');
+  assert.equal(seen,27,'statements about the jobs held now');
   assert.deepEqual(bad,[]);
 });

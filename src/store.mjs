@@ -4890,7 +4890,7 @@ export class Store {
     return previous===null?basis:null;
   }
   // Tool edges (list_tools, call_tool_*) disclose or use effect-capable authority with no claim write of their own. Before the reply or
-  // the dispatch, every active claim of the worker takes the mark, with the tools in force at that moment (a later tool joins the set).
+  // the dispatch, every claim of the worker that still needs it (claimsNeedingExposureMark) takes the mark, with the tools in force at that moment (a later tool joins the set).
   // The handler kind of a registered tool now, or null when it is not registered or its handler has no kind.
   registeredToolKind(name) {
     const row=this.db.prepare('SELECT handler FROM registered_tools WHERE name=?').get(name);
@@ -4938,9 +4938,20 @@ export class Store {
       return true;
     });
   }
+  // The claims whose mark something can still read. A finished job keeps its claim row in state 'active', so a walk over the
+  // worker's active claims reads every past job. Read the mark: every release decision on a claimed job; the stop observer, the
+  // cancelled-hold sweep and the retirement on an open hold, whatever its job's status (a job can be cancelled, or end on an
+  // unanswered question, while its run is held); and the finish exchange on the finished job whose place it gives away.
+  // A claim that is none of these never becomes one again: its next epoch is a new grant, which resets the mark.
+  claimsNeedingExposureMark(worker) {
+    return this.db.prepare(`SELECT c.* FROM (SELECT a.request_id FROM assignments a WHERE a.status='claimed'
+        UNION SELECT request_id FROM stop_unproved_holds INDEXED BY stop_unproved_holds_open WHERE resolved_at IS NULL
+        UNION SELECT request_id FROM w1_exchanges WHERE worker=?1 AND disposition IS NULL) o
+      CROSS JOIN claims c ON c.request_id=o.request_id WHERE c.worker=?1 AND c.state='active'`).all(worker);
+  }
   markWorkerExposure(worker,edge) {
     // Read first, so a worker with nothing to mark (the usual case) never takes the write lock on a tool call.
-    const pending=()=>this.db.prepare("SELECT * FROM claims WHERE worker=? AND state='active'").all(worker).flatMap(claim=>{
+    const pending=()=>this.claimsNeedingExposureMark(worker).flatMap(claim=>{
       const tools=this.outsideEffectTools(claim);
       if(!tools.length) return [];
       const update=this.claimToolExposureUpdate(claim,tools);

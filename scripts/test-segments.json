@@ -1014,5 +1014,6 @@
   "node --test src/patch-mode.test.mjs",
   "node scripts/forecast-history-test.mjs",
   "node scripts/owner-states-give-way-test.mjs",
-  "node --test src/ended-sign-in.test.mjs"
+  "node --test src/ended-sign-in.test.mjs",
+  "node --test src/exposure-mark-bounded.test.mjs"
 ]
