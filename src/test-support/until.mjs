@@ -1,5 +1,6 @@
 // Wait for a condition by event, not by a fixed sleep. `check` runs once at once and again on every event that
-// `subscribe` delivers; the wait ends when it returns true, rejects when it throws, and fails at the deadline.
+// `subscribe` delivers, and once more at the deadline, because an event can be lost. The wait ends when it returns true, rejects
+// when it throws, and fails at the deadline.
 import fs from 'node:fs';
 
 export function until(check, subscribe, { timeoutMs, label }) {
@@ -11,7 +12,7 @@ export function until(check, subscribe, { timeoutMs, label }) {
       if (error) reject(error); else resolve();
     };
     const test = () => { try { if (check()) finish(); } catch (error) { finish(error); } };
-    const timer = setTimeout(() => finish(new Error(`timed out after ${timeoutMs} ms waiting for ${label}`)), timeoutMs);
+    const timer = setTimeout(() => { test(); finish(new Error(`timed out after ${timeoutMs} ms waiting for ${label}`)); }, timeoutMs);
     unsubscribe = subscribe(test);
     test();
   });

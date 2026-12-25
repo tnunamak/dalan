@@ -193,3 +193,62 @@ test('daily evidence from the real tables: the finishing worker, receipts only, 
     assert.doesNotMatch(JSON.stringify(one),/fixture_|inert|fixture output/);
   }finally{store.db.close();}
 });
+
+test('adoption reads only claim rows needed for unmatched timing, preserving historical answers',async()=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const db=new DatabaseSync(':memory:');
+  try{
+    // Minimal synthetic report tables; no actual worker, job or user records.
+    db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,caller_waiting INTEGER,owner_hash TEXT,target_worker TEXT);
+      CREATE TABLE owner_submit_commands(request_id TEXT);
+      CREATE TABLE continuing_subagent_jobs(request_id TEXT);
+      CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY,request_id TEXT,claim_id TEXT,epoch INTEGER,worker TEXT,type TEXT,at TEXT,outcome TEXT,source TEXT);
+      CREATE TABLE claims(request_id TEXT PRIMARY KEY,worker TEXT,claim_id TEXT,epoch INTEGER,lease_deadline_at TEXT,state TEXT);
+      CREATE TABLE consumption_receipts(request_id TEXT,at TEXT);
+      CREATE TABLE owner_use_receipts(request_id TEXT,at TEXT);
+      CREATE TABLE reports(request_id TEXT,worker TEXT);`);
+    const insertJob=db.prepare("INSERT INTO assignments(request_id,caller_waiting,owner_hash,target_worker) VALUES(?,1,?,'dot')");
+    const insertClaim=db.prepare('INSERT INTO claims(request_id,worker,claim_id,epoch,lease_deadline_at,state) VALUES(?,?,?,?,?,?)');
+    const insertEvent=db.prepare('INSERT INTO lifecycle_events(request_id,claim_id,epoch,worker,type,at,outcome,source) VALUES(?,?,?,?,?,?,?,?)');
+    const allJobs=[],allEvents=[],allClaims=[];
+    const add=(id,cl,finished,finishAt=c)=>{
+      insertJob.run(id,'fictional-owner');
+      allJobs.push(ownerJob(id,{durable_offer:false}));
+      const claim={request_id:id,worker:'dot',claim_id:cl,epoch:1,lease_deadline_at:d,state:'active'};
+      allClaims.push(claim);
+      insertClaim.run(id,'dot',cl,1,d,'active');
+      const events=[event(id,cl,1,'claimed',b)];
+      if(finished)events.push(event(id,cl,1,'completed',finishAt));
+      for(const item of events){
+        allEvents.push(item);
+        insertEvent.run(item.request_id,item.claim_id,item.epoch,item.worker,item.type,item.at,null,item.source);
+      }
+    };
+    for(let i=0;i<3000;i++)add('finished-'+i,'old-'+i,true);
+    add('open','open-claim',false);
+    add('later-close','later-claim',true,d);
+    // An incomplete journal must retain the old answer, irrespective of status today.
+    add('unknown-close','unknown-claim',false);
+    const opts={day:'2026-12-05',now:Date.parse(e),handoffs:[]};
+    const expected=releaseAdoptionReport({...opts,jobs:allJobs,events:allEvents,claims:allClaims});
+    const reads=[];
+    const counted={prepare(sql){
+      const statement=db.prepare(sql);
+      if(!sql.includes('FROM claims'))return statement;
+      return {all(...args){
+        const rows=statement.all(...args);
+        const plan=db.prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(row=>row.detail).join(' ');
+        assert.match(plan,/SEARCH claims .*request_id=\?/,'claim lookup must use the request key');
+        reads.push(...rows.map(row=>row.request_id));return rows;
+      }};
+    }};
+    assert.deepEqual(collectReleaseAdoption(counted,opts),expected);
+    assert.deepEqual(reads.sort(),['open','unknown-close']);
+    // For a report taken before that later close, the same retained claim is needed.
+    reads.length=0;
+    const earlier={...opts,now:Date.parse(c)+30*60_000};
+    const earlierEvents=allEvents.filter(item=>Date.parse(item.at)<=earlier.now);
+    assert.deepEqual(collectReleaseAdoption(counted,earlier),releaseAdoptionReport({...earlier,jobs:allJobs,events:earlierEvents,claims:allClaims}));
+    assert.deepEqual(reads.sort(),['later-close','open','unknown-close']);
+  }finally{db.close();}
+});

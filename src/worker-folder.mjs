@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { removeAgentFolder } from './agent-confinement.mjs';
 import { writeAtomic } from './as-files.mjs';
-import { binaryAttribute, gitEnv, unreadableParts } from './git-env.mjs';
+import { SKIP_FOLDERS, binaryAttribute, gitEnv, skipInput, submoduleFolders, unreadableParts } from './git-env.mjs';
 import { artifactSecretPlace, artifactSecretRule } from './redaction.mjs';
 import { isAgentSettings } from './runs-later.mjs';
 import { sensitivePolicyPaths, withheldRepoPath } from './submission-policy.mjs';
@@ -176,8 +176,19 @@ async function checker(folder, env, again = false) {
   };
   const list = async args => (await whole(args)).split('\0').filter(Boolean);
   const indexOf = async commit => { fs.rmSync(index, { force: true }); await raw(['read-tree', commit]); };
-  // The files as they are now, as a tree of git. Files that the repository ignores are not in it.
-  const now = async base => { await indexOf(base); await whole(['add', '-A']); return text(['write-tree']); };
+  // The files as they are now, as a tree of git. Files that the repository ignores are not in it, and a submodule's folder counts
+  // as unchanged: folderLeft says when it holds something.
+  const now = async base => {
+    await indexOf(base);
+    const { folders } = submoduleFolders(work, await raw(['ls-files', '--stage', '-z'], 'buffer'));
+    if (folders.length) {
+      const marking = run('git', ['-C', work, ...config, ...SKIP_FOLDERS], { env: settings, timeout: 600_000 });
+      marking.child.stdin.end(skipInput(folders));
+      await marking;
+    }
+    await whole(['add', '-A']);
+    return text(['write-tree']);
+  };
   return { work, repository, raw, text, list, theirs, indexOf, now };
 
   async function make() {

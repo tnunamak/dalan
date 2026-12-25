@@ -87,6 +87,6 @@ Through Dalan, a worker sees only the repositories, tools and jobs you grant. An
 
 - **Run length.** Many hosted agents end a run after a few minutes, and end a single tool call sooner. Keep jobs small, or let the worker save progress and resume in its next run. If a client always stops at a fixed time, set it in `limits.json` as `worker_run_cap_ms` (see the [worker client guide](../worker-clients.md#hosted-clients-with-a-fixed-run-limit)).
 - **Account limits.** Each worker uses its own plan's usage. When a worker reports a usage break, `dalan wait` exits with code 5.
-- **Checks on macOS.** Running a repository's tests on the bridge computer needs Linux. On macOS, jobs run with `--execution none`.
+- **Checks on macOS.** Running a repository's tests on the bridge computer needs Linux. On macOS, these checks are not available: a change comes back untested, or tested by the worker with `--execution worker`.
 
 More: [connect a worker client](../worker-clients.md) has exact steps for Claude Code, Codex CLI and opencode, and the rules for any client.

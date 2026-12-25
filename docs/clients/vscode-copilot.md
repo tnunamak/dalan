@@ -38,20 +38,12 @@ An older VS Code session using the editor-managed **Local** harness reads its pr
 
 ## Send one job and read the report
 
-Ask Copilot to call `dalan_submit` using parameters like these. Replace `WORKER` and choose a fresh request ID for this job; keep the same ID when recovering a missing reply.
+Ask Copilot to call `dalan_submit` using parameters like these. Replace `WORKER`. Dalan makes the request ID; to send the same job again after an unclear answer, add `request_id` with that ID.
 
 ```json
 {
   "worker": "WORKER",
-  "execution": "none",
-  "assignment": {
-    "schema_version": 1,
-    "request_id": "vscode_first_0001",
-    "brief": "Reply with: VS Code received the result. Do not read files, run commands, or use external services.",
-    "inputs": [],
-    "expected_output": "One plain-text sentence.",
-    "execution_scope": "read-only"
-  }
+  "brief": "Reply with: VS Code received the result. Do not read files, run commands, or use external services."
 }
 ```
 

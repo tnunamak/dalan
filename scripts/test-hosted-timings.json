@@ -552,6 +552,7 @@
   "node --test src/worker-run-after.test.mjs": 167,
   "node --test src/worker-run-cap.test.mjs": 2.6,
   "node --test src/worker-run-handover.test.mjs": 125,
+  "node --test src/git-env.test.mjs": 3,
   "node --test src/worker-run.test.mjs": 110,
   "node --test src/worker-stall-nudge.test.mjs": 2.5,
   "node --test src/worker-starvation.test.mjs": 1.5,

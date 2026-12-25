@@ -48,6 +48,32 @@ test('two claimed normal places stop the pickup clock even before their start is
   h.advance(S); h.scan(); assert.equal(h.episodes().length,2,'only cumulative eligible time reaches 180 s');
 });
 
+test('declared width stops background pickup alerts at two held normal jobs despite configured free places',t=>{
+  const h=fixture(t); h.wake('background-1'); h.wake('background-2');
+  const claims=[{observable:1,started_at:null},{observable:1,started_at:null}];
+  const capacity={state:'known',free_lanes:6,lane_capacity:8,scope:'worker'};
+  const worker={finishHandoff:{maxJobs:2,declaredMaxJobs:2}};
+  const store={workers:{workers:new Map([['dot',worker]])},deadlineCapacity:()=>capacity,
+    db:{prepare:()=>({all:()=>claims})},leaseExpired:()=>false,paused:()=>false,
+    allDeadlineLanesStarted:Store.prototype.allDeadlineLanesStarted};
+  const refresh=()=>{
+    h.d.clock('dot',h.at(),Store.prototype.pickupClockStopped.call(store,'dot'));
+    h.state.value=Store.prototype.pickupStageState.call(store,{worker:'dot'},()=>capacity); h.scan();
+  };
+  refresh();
+  assert.equal(h.state.value,'held');
+  h.advance(600*S); refresh();
+  assert.equal(h.A('background-1'),0); assert.equal(h.episodes().length,0);
+  claims.pop(); capacity.free_lanes=7; refresh();
+  assert.equal(h.state.value,'eligible');
+  h.advance(179*S); refresh(); assert.equal(h.episodes().length,0);
+  h.advance(S); refresh(); assert.equal(h.episodes().length,2);
+  assert.equal(h.A('background-2'),180*S);
+  assert.equal(capacity.free_lanes,7,'configured capacity unchanged');
+  worker.finishHandoff={maxJobs:1};
+  assert.equal(Store.prototype.pickupClockStopped.call(store,'dot'),false,'implicit default is not a width declaration');
+});
+
 test('a previously lapsed deadline still pauses eligible and confirmed wait, and a full poll cannot renew capacity',t=>{
   const h=fixture(t); h.wake(); h.poll(2); h.advance(60*S);
   h.db.prepare('UPDATE pickup_deadlines SET lapsed_at=? WHERE id=?').run(h.at(),h.row().id);

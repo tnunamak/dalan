@@ -11,7 +11,11 @@ const dayMs=86_400_000;
 const elapsed=(a,b)=>Math.max(0,b-a);
 const clean=Math.round;
 
-export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[],reads=[],uses=[]}){
+export function releaseAdoptionReport({now=Date.now(),...input}){
+  return releaseAdoptionReportFromTiming({...input,now},collectWorkTiming(input.events));
+}
+
+function releaseAdoptionReportFromTiming({day,now=Date.now(),jobs,claims,handoffs=[],reads=[],uses=[]},timing){
   const start=Date.parse(day+'T00:00:00.000Z');
   if(typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day)||!Number.isFinite(start)||
     new Date(start).toISOString().slice(0,10)!==day||!Number.isFinite(now)||now<start)throw Error('invalid UTC report day');
@@ -25,7 +29,6 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
   const active=new Map(claims.filter(c=>c.state==='active').map(c=>[identity(c),c]));
   const fleetFiller=new Set(handoffs.filter(h=>h.kind==="fleet_filler"&&typeof h.request_id==="string").map(h=>h.request_id));
   const grouped=new Map(), observed=new Map();let excluded=0,unattributed=0;
-  const timing=collectWorkTiming(events);
   const add=(groups,key,lo,hi)=>{ if(hi>lo){const list=groups.get(key)??[];list.push([lo,hi]);groups.set(key,list);} };
   for(const [requestId,attempts] of timing.byJob)for(const entry of attempts){
     const key=entry.key, begin=entry.claimed, job=byJob.get(requestId), worker=entry.worker;
@@ -109,11 +112,19 @@ export function collectReleaseAdoption(db,{day,now,handoffs}){
   const events=db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source
     FROM lifecycle_events WHERE source='live' AND type IN (${WORK_TIMING_TYPES})
     AND at <= ? ORDER BY id`).all(new Date(now).toISOString());
-  const claims=db.prepare("SELECT request_id,worker,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
+  // Only an attempt without an observed close can use a claim's lease in the report.
+  // Do not infer a close from today's job status: the journal may be incomplete,
+  // or this may be a report for an earlier day. Look up just those request IDs.
+  const end=Math.min(Date.parse(day+'T00:00:00.000Z')+dayMs,now);
+  const timing=collectWorkTiming(events);
+  const needed=[...timing.byJob].filter(([,attempts])=>
+    attempts.some(entry=>entry.claimed<end&&!Number.isFinite(entry.end))).map(([id])=>id);
+  const current=db.prepare("SELECT request_id,worker,claim_id,epoch,lease_deadline_at,state FROM claims WHERE request_id=? AND state='active'");
+  const claims=needed.flatMap(id=>current.all(id));
   // Both tables are append-only. The worker is the one that finished the job (reports.worker); the day is filtered by the pure report.
   const reads=db.prepare(`SELECT c.request_id,c.at,r.worker FROM consumption_receipts c JOIN reports r ON r.request_id=c.request_id
     WHERE c.at >= ? AND c.at < ?`).all(...dayBounds(day,now));
   const uses=db.prepare(`SELECT u.request_id,u.at,r.worker FROM owner_use_receipts u JOIN reports r ON r.request_id=u.request_id
     WHERE u.at >= ? AND u.at < ?`).all(...dayBounds(day,now));
-  return releaseAdoptionReport({day,now,jobs,events,claims,handoffs,reads,uses});
+  return releaseAdoptionReportFromTiming({day,now,jobs,claims,handoffs,reads,uses},timing);
 }

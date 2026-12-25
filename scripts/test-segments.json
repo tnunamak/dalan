@@ -999,6 +999,7 @@
   "node --test src/local-work.test.mjs",
   "node --test src/requester-advice-submit-codes.test.mjs",
   "node --test src/approval-screen.test.mjs",
+  "node --test src/git-env.test.mjs",
   "node --test src/worker-run.test.mjs",
   "node --test src/worker-run-after.test.mjs",
   "node --test src/worker-run-handover.test.mjs",
@@ -1048,5 +1049,6 @@
   "node --test scripts/dalan-try-slow-read-test.mjs",
   "node scripts/history-thread-test.mjs",
   "node --test src/operator-pause.test.mjs",
-  "node scripts/pause-end-test.mjs"
+  "node scripts/pause-end-test.mjs",
+  "node --test src/lender-record-diagnostics.test.mjs"
 ]

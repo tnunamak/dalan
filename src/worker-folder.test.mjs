@@ -104,6 +104,21 @@ for (const [kind, { script, sent, lost, ignored, refused }] of Object.entries(KI
   });
 }
 
+test('a job\'s folder is read without entering a submodule in it, and what the submodule holds is said', async () => {
+  const marker = path.join(scratchDir('wf-sub-'), 'ran'), mine = scratchDir('wf-keep-');
+  const setUp = `mkdir -p lib; cd lib; git init -q .; echo a > f; git add f; GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000' ${me} commit -qm s`;
+  // The start holds the submodule's commit; the command then sets the folder up with settings that name a program.
+  const each = await job(`${setUp}; cd ..; git add lib; ${me} commit -qm start; cd lib; git config filter.x.clean "touch '${marker}'; cat"; echo '* filter=x' > .gitattributes; echo b > f`, mine);
+  const work = path.join(each.record.folder, 'work'), start = { ...each.record.start, base: git(work, 'rev-parse', 'HEAD') };
+  start.commits = [...start.commits, start.base];
+  const made = await folderPatch(each.record.folder, start, env);
+  assert.deepEqual([made.files, made.patch, fs.existsSync(marker)], [[], '', false]);
+  assert.deepEqual((await each.inspect({ ...each.record, start })).kept, ['files in the submodule folder lib']);
+  assert.equal(fs.existsSync(marker), false);
+  git(work, 'status', '--porcelain');
+  assert.equal(fs.existsSync(marker), true, 'the control');
+});
+
 test('of the jobs whose only leftover is ignored files, one folder stays: the last', async () => {
   const mine = scratchDir('wf-mine-');
   const folders = [];
