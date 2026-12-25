@@ -776,7 +776,7 @@ export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM 
   WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
     AND n.wake_kind IN ('submit','rewake','owner_note')
     AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
-const STOP_UNPROVED_PLACE='until the stop of its run is proved';
+const STOP_UNPROVED_PLACE='until the stop of its run is proved', HOST_CHECK_PLACE='until its host check is stopped';
 // Every claim row with the facts that sort it (Store.chargeBucket). ?1: one worker, or null for all.
 const CHARGE_ROWS=`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
   FROM claims c JOIN assignments a USING(request_id) LEFT JOIN stop_unproved_holds h ON h.request_id=c.request_id AND h.claim_id=c.claim_id
@@ -8830,14 +8830,21 @@ export class Store {
     for(const {request_id} of stops)charged.add(request_id);
     return charged.size;
   }
+  // What a worker still has to do after the finish of a cancelled job: a release, when only its place is left (releaseWorkerClaim).
+  afterCancelledFinish(id,claimId) {
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+    const place=claim&&this.stopUnprovedHold(id,claimId)?this.cancelledPlaceUntil(claim):null;
+    const freedByRelease=place&&place!==HOST_CHECK_PLACE&&!this.ownerAbandonReason(id,claimId)&&!this.endedExecutionUnknown(id);
+    return freedByRelease?`${id} still takes one of your places, so call release for it once your run is over`:`nothing more is needed for ${id}`;
+  }
   // How long a cancelled job's run still takes a place, or null when it takes none. Nobody has confirmed that it stopped.
   cancelledPlaceUntil(claim) {
     if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND claim_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(claim.request_id,claim.claim_id))
-      return 'until its host check is stopped';
+      return HOST_CHECK_PLACE;
     const hold=this.stopUnprovedHold(claim.request_id,claim.claim_id);
     if(!hold) return null;
     if(!this.heldLaneFreesAlone(hold)) return STOP_UNPROVED_PLACE;
-    return this.leaseExpired(claim)?'until the next check of its lease, which is over':`until ${this.leaseExpiresAt(claim)}`;
+    return this.leaseExpired(claim)?'until Dalan next checks its expired lease':`until ${this.leaseExpiresAt(claim)}`;
   }
   // The runs of cancelled jobs among the places in use, one row per job. subject: one lane's only.
   cancelledRuns(worker,subject=null,stops=this.chargesWithoutStopProof(worker)) {
@@ -9294,7 +9301,7 @@ export class Store {
     }
     // Thrown after the transaction commits so the evidence row stays. TERMINAL: the worker has nothing more to do for this request.
     // The stored outcome counts, not the submitted one: finishPatchOutcome turns an implementation whose every patch was refused into a failure.
-    if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); nothing more is needed for ${id}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
+    if(done.cancelled) throw new Error(JSON.stringify({error:'assignment_cancelled',message:`${id} was cancelled${done.reason?` (reason: ${done.reason})`:''} before this finish. Your output was kept as audit evidence only (not a result); ${this.afterCancelledFinish(id,claimId)}; your other assignments are unaffected.${done.contradiction?' A different output was already kept for this request; this one was not stored.':''}`,request_id:id}));
     return done;
   }
   // A committed report retry reads its receipt; the original grant still binds worker and subject, but needs no live lease.

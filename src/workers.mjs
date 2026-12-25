@@ -769,7 +769,7 @@ export function setWorkerSelfPush(file,name,value) {
     if((stat.mode&0o777)!==0o600) fail('file must be mode 0600');
     const raw=JSON.parse(fs.readFileSync(file,'utf8'));
     const profile=parseOwnerWorkers(raw);
-    if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+    if(!profile.workers.has(name)) failUnknownWorker(file,profile,name);
     const before=raw.workers[name].worker_push===true;
     if(before!==value) {
       raw.workers[name].worker_push=value;
@@ -836,7 +836,7 @@ function applyWorkerRepoPolicy(file,name,action,repo,db,effectiveRepos) {
   const raw=JSON.parse(fs.readFileSync(file,'utf8'));
   const parseProfile=()=>parseOwnerWorkers(raw);
   const profile=parseProfile();
-  if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+  if(!profile.workers.has(name)) failUnknownWorker(file,profile,name);
   const selected=raw.workers[name];
   const {raw:rawRepos,before,after,changed}=planWorkerRepoPolicyChange(normalizeRepoSettings(selected,name).repos,effectiveRepos,action,repo);
   if(!changed)return after;
@@ -922,6 +922,12 @@ export function lenderNames(authDir) {
   finally { try { db?.close(); } catch {} }
 }
 const unreadLenders="Dalan cannot read which workers were made for other people's computers";
+// The refusal of a command that edits the workers file: it lists the owner's own workers, never one made for a lender.
+function failUnknownWorker(file,profile,name) {
+  const lenders=lenderNames(path.dirname(file));
+  fail(`unknown worker "${name}"; ${lenders===null?`${unreadLenders}, so it lists none. Run dalan doctor`:
+    `configured workers: ${[...profile.workers.keys()].filter(other=>!lenders.has(other)).join(', ')}`}`);
+}
 // What a profile's `lenders` asks, each time it matters. It keeps no copy, so a name that the owner takes back is theirs at
 // once. One line in the log when the record cannot be read, until it can be again.
 export function lenderRecord(authDir,log) {

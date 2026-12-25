@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { assertTarget, earlierWorkerRefusal, lenderNames, ownWorkers, removeWorker, submitTarget } from './workers.mjs';
+import { assertTarget, earlierWorkerRefusal, lenderNames, ownWorkers, removeWorker, setWorkerSelfPush, submitTarget } from './workers.mjs';
+import { reinstallWorkerConflictMessage } from './service.mjs';
 
 const unread = /Dalan cannot read which workers were made for other people's computers/;
 const profile = { workers: new Map([['local', {}], ['lent', {}]]), lenders: () => null };
@@ -37,4 +38,27 @@ test('a worker is not removed while Dalan cannot tell which ones are the owner\'
   const before = fs.readFileSync(file, 'utf8');
   assert.throws(() => removeWorker(file, 'second', dir), unread);
   assert.equal(fs.readFileSync(file, 'utf8'), before);
+});
+
+test('reinstall refusal does not name any workers when the lending record is unreadable', () => {
+  const text = reinstallWorkerConflictMessage('fixture workers file', ['fixture-a', 'fixture-b'], null);
+  assert.match(text, unread);
+  assert.match(text, /run dalan doctor, then try again/i);
+  assert.doesNotMatch(text, /fixture-[ab]/);
+});
+
+test('reinstall refusal preserves the known owner-worker diagnostic', () => {
+  const text = reinstallWorkerConflictMessage('fixture workers file', ['fixture-a'], new Set());
+  assert.match(text, /already exists with worker fixture-a; pass the whole worker set or omit --worker/);
+});
+
+test('a command that names an unknown worker lists the owner\'s own ones only', t => {
+  const dir = folder(t), file = path.join(dir, 'workers.json'), record = path.join(dir, 'as.sqlite');
+  fs.writeFileSync(file, JSON.stringify({ workers: { local: { repos: [] }, lent: { repos: [] } } }), { mode: 0o600 });
+  const db = new DatabaseSync(record);
+  db.exec("CREATE TABLE app_workers(worker TEXT PRIMARY KEY); INSERT INTO app_workers VALUES('lent')");
+  db.close();
+  assert.throws(() => setWorkerSelfPush(file, 'missing', true), /unknown worker "missing"; configured workers: local$/);
+  fs.writeFileSync(record, 'not a database '.repeat(100));
+  assert.throws(() => setWorkerSelfPush(file, 'missing', true), error => unread.test(error.message) && !/local|lent\b/.test(error.message));
 });
