@@ -22,11 +22,11 @@ Falsifiers: `ExchangeCrossesPartition`, `ExactIdJumpsOldest`, `ExchangeSkipsOppo
 
 ## 2. Exposure and bounded debt retirement
 
-**Owner:** W1 grant/credit maintainer. **Files:** `src/store.mjs`, `src/server.mjs`, `src/w1-disclosure-fence.mjs`, `src/w1-debt-retirement.mjs`, `scripts/w1-disclosure-fence-test.mjs`, `scripts/w1-debt-retirement-test.mjs` (**new** for two W1 modules and tests). Depends on Slice 1 writer, caps and identity. W4 owns held/terminal settlement and due decisions at its published contract; W6 qualifies dual role/route, W2 owns notices. Until those seams are accepted, keep fixture adapters inert and retirement disabled.
+**Owner:** W1 grant/credit maintainer. **Files:** `src/store.mjs`, `src/server.mjs`, two new W1 modules with their tests (the models of 14 December were removed on 25 December: nothing used them). Depends on Slice 1 writer, caps and identity. W4 owns held/terminal settlement and due decisions at its published contract; W6 qualifies dual role/route, W2 owns notices. Until those seams are accepted, keep fixture adapters inert and retirement disabled.
 
 **Invariant:** No effect-capable disclosure before durable exposure marker. An uncertain charge stays counted/fenced after a terminal job or failed stop. A wholly scoped individually approved accounting exception releases at most one seat, never authorizes old-lineage replay or proves physical capacity. Decisions are bounded even if allowance or consent is absent.
 
-**Command:** `node --test scripts/w1-disclosure-fence-test.mjs scripts/w1-debt-retirement-test.mjs`.
+**Command:** `node --test` on those two tests, which must run against the real Store.
 
 | Exact test | Deciding observations |
 | --- | --- |
