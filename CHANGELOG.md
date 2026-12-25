@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.123
+
+Dalan tells you when a worker stops asking for jobs, and a cancelled job reads as cancelled.
+
+### Changes
+
+- **You get a message when a worker goes silent.** A worker that asked for jobs regularly and stopped was noticed only when a job waited for it. Now you get one message about 20 minutes after its last call, also when no job waits, and one when it is back. `dalan status` says it in its first line. Workers that Dalan wakes, workers that you paused, gave a break or declared manual, and `dalan worker run` do not cause this message.
+- **A cancelled job reads as cancelled.** When the reason you gave ended in a word such as "session" or "token", your agent saw "[redacted secret]" in place of the job's ID and status.
+- **A follow-up without a worker is refused at once,** and the message names the worker that had the first job. Before, Dalan took the follow-up and cancelled it when the first job ended.
+- **A job that a worker refuses because it is not allowed stays refused,** also when the worker writes the reason with other punctuation. In rare cases such a job was offered to another worker.
+- **A worker's check can test only what the change touches.** Your check command finds the changed files in the list that `DALAN_CHANGED_FILES` names. A check that finds no test for the change can say so, and then counts as not run, not as failed.
+- **`dalan worker run` keeps your project's own programs away from the job's command, also when `node_modules` in your checkout is a link.** A command that ran the project's tools could get those of your folder in place of the ones in the job's copy.
+- **`dalan service update` says that the new version opened a copy of your data without a fault,** and how long that took.
+- **After a restart, the backup check reads only the newest backup.** Before, it unpacked every kept copy, which kept the disk busy for minutes with a large database.
+- **Stopping Dalan while it checks a backup also stops that check,** and no copy of the storage key is written to disk for it.
+- **`dalan status` no longer says that a cancelled job's place comes free by itself** when it waits for a check on your computer to be proved stopped.
+- **In T3 Code and other editors, a read job that you send from outside a repository gets the repository you link.** Inside a repository, Dalan keeps your current one and says that the linked one is not included.
+
 ## 0.9.122
 
 A job that you cancel stays cancelled, and a job whose question you answer goes on.
