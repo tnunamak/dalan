@@ -23,8 +23,13 @@ function check(name,fault,invariants,size={}) {
 test('every rule holds: a helper that stops, goes or comes back, an exclusion, the switch and a restart, in every order',async()=>{
   const {code,result}=await check('all','none',rules); assert.equal(code,0,JSON.stringify(result).slice(0,4000));
 });
+// An excluded account needs three changes to meet a thread that is gone: the thread moves, the owner excludes, the thread ends.
+const deeper={MaxMessages:2,MaxMoves:3,MaxCrashes:0,MaxLosses:0};
+test('every rule holds with three changes by the owner and the threads',async()=>{
+  const {code,result}=await check('deeper','none',rules,deeper); assert.equal(code,0,JSON.stringify(result).slice(0,4000));
+});
 for(const [fault,rule,size] of [['tell-again','NamedOnce'],['limit-by-sender','WithinLimit',{Limit:1}],['ignore-above','NoneExcluded'],['ignore-above','AllLookedAt'],['ignore-above','NoneClosed'],
-  ['gone-first','NoneExcluded'],['settled-is-harmless','NoneClosed'],['switch-unseen','AllLookedAt'],['no-last-check','NoneExcluded'],['up-when-stopped','OnlyWhenGone'],['silent','Explained'],
+  ['gone-first','NoneExcluded',deeper],['settled-is-harmless','NoneClosed'],['switch-unseen','AllLookedAt'],['no-last-check','NoneExcluded'],['up-when-stopped','OnlyWhenGone'],['silent','Explained'],
   ['none','NeverToParent'],['none','NeverToChild'],['none','NeverRepeated']])
   test(`${fault==='none'?'the model reaches it':`the fault "${fault}" is caught`}: ${rule}`,async()=>{
     const {code,result}=await check(`${fault}-${rule}`,fault,[rule],size);
