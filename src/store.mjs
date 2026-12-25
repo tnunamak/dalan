@@ -11022,10 +11022,10 @@ export class Store {
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
     const eligible=this.deadlineEligibility(),rows=[];
-    // Limit the displayed live obligations, not the unfiltered candidates.
+    // Show at most 100 live obligations; rows that are over do not count, and one status reads at most 1000 of them.
     for(const {paused_ms,paused_since,...row} of this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
       CASE WHEN lapsed_at IS NULL THEN 'open' ELSE 'overdue' END state
-      FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id`).iterate()) {
+      FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id LIMIT 1000`).iterate()) {
       if(this.pickupDeadlineClosure(row,eligible))continue;
       rows.push({...row,age_ms:pickupAge({opened_at:row.opened_at,paused_ms,paused_since},this.nowMs())});
       if(rows.length===100)break;
