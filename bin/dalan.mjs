@@ -110,7 +110,8 @@ if (help) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
     const { fix } = explainRouteError(error);
     const { ownCommands } = await import('../src/connect-cli.mjs');
-    process.stderr.write(ownCommands(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`));
+    process.stderr.write(process.argv.slice(4).includes('--json') ? `${JSON.stringify({ error: error.message, kind: 'local', ...(fix ? { fix: [fix] } : {}) })}\n`
+      : ownCommands(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`));
     process.exitCode = automaticRecovery ? RECOVERY_FAILED_EXIT : 1;
   }
 } else if (process.argv[2] === 'try') {

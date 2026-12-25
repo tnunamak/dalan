@@ -2396,7 +2396,7 @@ async function main() {
       const warning=folderWarning();
       result=json?{written:true,repo,check_id:plan.check_id,...written,host_checks:step,...(warning?{warning}:{})}
         :[...(warning?[`WARNING: ${warning}`]:[]),written.already_enabled?`already enabled: ${repo} ${plan.check_id} (nothing changed)`:`enabled ${repo} ${plan.check_id}${[written.checks.backup,written.allowlist.backup].filter(Boolean).map(b=>`\n  backup: ${b}`).join('')}`,
-          `host checks: ${step.message}`,...(step.restart?[`restart the service to apply: ${step.restart}`]:[]),...(step.restarted?['service restarted']:[]),...(step.state==='on'||step.state==='enabled'?[]:[`jobs on this repository return untested patches until host checks are on`])].join('\n');
+          `host checks: ${step.message}`,...(step.restart?[`restart the service to apply: ${step.restart}`]:[]),...(step.restarted?['service restarted']:[]),...(step.restarted||(step.state==='on'&&!(args.includes('--yes')&&step.restart))?[]:[`jobs on this repository return untested patches until host checks are on`])].join('\n');
       plainOutput=!json; break;
     }
     default: throw new Error(`unknown command "${command}"`);
