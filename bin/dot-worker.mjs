@@ -1718,7 +1718,22 @@ async function main() {
     }
     case 'untell': { const worker=option('--worker'),rest=parsedArgs.positionals;if(parsedArgs.has('--worker')&&!worker)throw new Error('--worker requires a name');if(parsedArgs.unknown.length||rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }
     case 'audit': { const since=option('--since'); result=await request('/audit'+(since?'?since='+encodeURIComponent(since):''),'GET',null,{'x-operator-key':operator()}); break; }
-    case 'pause': { const reason=option('--reason'); if(!reason) throw new Error('pause requires --reason'); result=await request('/pause','POST',{reason},{'x-operator-key':operator()}); break; }
+    case 'pause': {
+      const asked={};
+      for(let i=0;i<args.length;i++) {
+        const arg=args[i], name=arg.slice(2);
+        if(arg==='--json') continue;
+        if(!['--reason','--for','--until'].includes(arg)) throw new Error('pause accepts only --reason TEXT, --for 30m (or 2h), --until TIME and --json');
+        if(Object.hasOwn(asked,name)) throw new Error(`pause: repeated option ${arg}`);
+        const value=args[++i];
+        if(!value||value.startsWith('--')) throw new Error(`${arg} requires a value`);
+        asked[name]=value;
+      }
+      if(!asked.reason) throw new Error('pause requires --reason');
+      result=await request('/pause','POST',asked,{'x-operator-key':operator()});
+      if(result?.paused===true&&!result.until) process.stderr.write('The running Dalan service is older than this command and does not know an end: this pause lasts until you run dalan resume.\n');
+      break;
+    }
     case 'break': {
       const selection={}, seen=new Set();
       let clear=false;

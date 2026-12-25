@@ -91,6 +91,7 @@ import { Store, SUPPORTED_SCHEMA_VERSION, HANDOFF_ACQUISITION_PREFIX, HANDOFF_ST
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
+import { pauseLength } from './operator-pause.mjs';
 import { stewardHealth, stewardStatus } from './steward-health.mjs';
 import { baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
@@ -1932,8 +1933,9 @@ async function waitForPending(principal,a,signal) {
   const {worker}=principal, setting=workers.workers.get(worker)?.pendingWait, key=pendingWaitKey(principal);
   if(!batchClaimProfile||!setting||!principal.scopes.has('dalan.work')||!(Number.isInteger(a.free_slots)&&a.free_slots>0)||
       pendingWaitsInFlight.has(key)) return 0;
-  const stop=()=>signal?.aborted||quiescing()||store.paused();
-  const ready=(fresh=false)=>pendingGate.ready(worker,fresh)||store.pendingResumeOffers(worker,pollGeneration(principal)).some(row=>!row.blocked);
+  // A pause ends by itself, so a call that arrives during one waits like a call on an empty queue: work goes out when it ends.
+  const stop=()=>signal?.aborted||quiescing();
+  const ready=(fresh=false)=>!store.paused()&&(pendingGate.ready(worker,fresh)||store.pendingResumeOffers(worker,pollGeneration(principal)).some(row=>!row.blocked));
   if(stop()||!pendingGate.enter(worker)) return 0;
   // The first check is a fresh scan: work queued before the call is answered at once, as before.
   let queued;
@@ -4030,7 +4032,7 @@ const adminServer=http.createServer(async(req,res)=>{
           },
           preflight:p=>preflightPR(p),
           // Advisory only, like Store.submit: a supersede target leaves the queued count unchanged. Store.submit rechecks it in its transaction.
-          state:r=>({paused:store.paused(),pause_reason:store.db.prepare('SELECT reason FROM operator_state WHERE id=1').get().reason,
+          state:r=>({...(pause=>({paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?new Date(pause.until).toISOString():null}))(store.pause()),
             worker_break:store.holdingBreak(r.target),
             ...store.admissionQueueCounts(r.target,body.background===true?'background':'normal',body.caller_waiting===true,supersedes?.target_id??null)}),
           kind:(r,p)=>r.meta?.task_kind??(r.review?'review':p.execution_scope??'unknown'),
@@ -5061,7 +5063,13 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(['/pause','/resume','/reconcile'].includes(url.pathname)) {
       adminOperator(req);
-      if(url.pathname==='/pause') return json(res,200,store.setPause(str(body.reason,'reason',512)));
+      if(url.pathname==='/pause') {
+        const reason=str(body.reason,'reason',512);
+        let length;
+        try { length=pauseLength({for:body.for,until:body.until},store.wallClockNow()); }
+        catch(error) { return json(res,400,{code:error.code,error:error.message,request_certainty:'declined'}); }
+        return json(res,200,store.setPause(reason,length));
+      }
       if(url.pathname==='/resume') return json(res,200,store.setPause(null));
       const requestId=id(body.id),adopt=body.adopt===true;
       if(adopt) store.adopt(requestId,str(body.owner_token,'owner_token',128));
@@ -5347,6 +5355,8 @@ function maintain() {
     answerSettled();
   }
   if(sealing())return;
+  try { const settled=store.settlePause(); if(settled) log({kind:'pause_settled',state:settled.state,...(settled.until?{until:settled.until}:{})}); }
+  catch(error) { log({kind:'pause_settle_error',reason:String(error?.message).slice(0,200)}); }
   try { store.sweepW2Effects(); } catch(error) { log({kind:'w2_effect_retire_error',reason:String(error?.message).slice(0,200)}); }
   try { const n=store.sweepPublications(); if(n) log({kind:'publication_indeterminate',count:n}); } catch(error) { log({kind:'publication_sweep_error',reason:String(error?.message).slice(0,200)}); }
   try {

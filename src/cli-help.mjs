@@ -175,7 +175,8 @@ export const COMMANDS = [
   { name: 'doctor', group: 'operator', summary: 'Check the host setup', usage: 'dalan doctor [--readiness | --checks | --auth [--worker NAME]] [--json]',
     detail: ['Reports whether this host can run jobs.', '', 'Options:', '  --readiness  read the private install record only, without starting or contacting the bridge', '  --checks  lint the owner\'s checks.json instead (local only)', '  --auth    walk the public MCP URL as an OAuth client: challenge, discovery, sign-in, token, tools. Needs a running bridge and a resource-url file in this home.', '            It approves one pairing for the worker through the owner socket and revokes it after. A worker that already has a connection is not touched: only the steps that need no approval run (exit 2).', '  --worker  the worker to walk with --auth (required when several are configured)', '  --json    print JSON'] },
   { name: 'paths', summary: 'Print where Dalan keeps its files', usage: 'dalan paths [--json | --workspace-root | --config-root | --data-root | --state-root]' },
-  { name: 'pause', group: 'operator', summary: 'Stop handing out new jobs', usage: 'dalan pause --reason TEXT' },
+  { name: 'pause', group: 'operator', summary: 'Stop handing out new jobs for a while', usage: 'dalan pause --reason TEXT [--for 30m | --until TIME] [--json]',
+    detail: ['Workers finish what they hold; new jobs wait. The pause ends by itself, also after a restart of Dalan, and the answer says when.', '', 'Options:', '  --reason TEXT  why, shown in dalan status (required)', '  --for LENGTH   how long, in minutes or hours: 30m, 2h (default: 60 minutes; at most 24 hours)', '  --until TIME   when it ends, with the time zone: 2026-12-24T18:30:00Z', '', 'Pause again to set a new end. dalan resume ends the pause now.'] },
   { name: 'resume', group: 'operator', summary: 'Resume handing out jobs', usage: 'dalan resume' },
   // Reachable, but not on the first screen.
   { name: 'backup', summary: 'Copy the bridge database, safe while the bridge runs', usage: 'dalan backup [--out FILE] [--keep N] [--json]',
@@ -363,7 +364,7 @@ const OTHER_NAMES = new Map([
   ['stop', `Dalan has no "stop". Use the command for what you want to stop:
   the trial:                    press Ctrl-C in the terminal where dalan try runs
   one job:                      dalan cancel REQUEST_ID
-  taking new jobs, for a while: dalan pause --reason TEXT
+  taking new jobs, for a while: dalan pause --reason TEXT (60 minutes, or --for 2h)
   the installed service:        dalan service uninstall (your data is kept)`],
   ['uninstall', `Dalan has no "uninstall". To remove the installed service: dalan service uninstall (your data is kept)
 To remove the dalan command itself afterwards: npm uninstall -g @tnunamak/dalan`],

@@ -239,7 +239,7 @@ export function withExpectedWait(acknowledgement, status, worker) {
 export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiting=false) {
   const unnamed = unnamedWorkerRefusal(status, worker);
   if (unnamed) throw new Refusal(unnamed, 'worker_unavailable');
-  if (status.paused) return `worker paused${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
+  if (status.paused) return `worker paused${status.paused_until ? ` until ${status.paused_until}` : ''}${status.pause_reason ? `: ${status.pause_reason}` : ''}`;
   // Only evidence holds work: an owner-confirmed break. An inferred break is silence; estimated limits are metrics.
   if (status.worker_break?.active && status.worker_break.source === 'owner') return `worker_break active since ${status.worker_break.since}`;
   const workers = status.by_worker;

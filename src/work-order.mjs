@@ -255,7 +255,7 @@ export function accountBytes(submitted, expanded, {privateOwnerProse=false}={}) 
 // request:  { assignment, review, priority ('normal' | 'background'), excludeSensitive, sensitiveScopeOverride, jobExecution, requiredCapabilities,
 //             meta, maxQueued, target, deferQueued }
 // deps:     { render(assignment), shapeOk(payload), validate(payload, opts), admitExecution(payload, request), admitReadiness(payload, request),
-//             preflight(payload), state(request) -> {paused, pause_reason, worker_break, queued, claimed, ...}, kind(request, payload),
+//             preflight(payload), state(request) -> {paused, pause_reason, paused_until, worker_break, queued, claimed, ...}, kind(request, payload),
 //             defaultValidity(kind, request) -> queue-window evidence, retryAfterSeconds(request) }
 // Resolves to {verdict, reasons, bytes, normalized_scope, valid_until, warnings, retry_after_seconds?, refusal?}. `refusal` (a
 // non-enumerable property) is the first thrown error, so a caller that must keep its message can rethrow it.
@@ -306,7 +306,7 @@ export async function compileWorkOrder(request, deps) {
   let retryAfter = null, state = null;
   if (!reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {
     state = deps.state(request);
-    if (state.paused) reasons.push({ verdict: 'defer', code: 'worker_paused', field: 'worker', message: `the bridge is paused${state.pause_reason ? `: ${state.pause_reason}` : ''}`, fix: 'the work will queue and start after the owner resumes the bridge; use --refuse-defer to leave it unsubmitted', retry: true });
+    if (state.paused) reasons.push({ verdict: 'defer', code: 'worker_paused', field: 'worker', message: `the bridge is paused${state.paused_until ? ` until ${state.paused_until}` : ''}${state.pause_reason ? `: ${state.pause_reason}` : ''}`, fix: 'the work will queue and start when the pause ends or the owner resumes the bridge; use --refuse-defer to leave it unsubmitted', retry: true });
     if (state.worker_break) reasons.push({ verdict: 'defer', code: 'usage_break', field: 'worker', message: `the worker is on a usage break since ${state.worker_break.since}`, fix: 'the work will queue and start after the usage break; use --refuse-defer to leave it unsubmitted', retry: true });
     const threshold = request.deferQueued ?? deps.deferQueued ?? null;
     if (threshold !== null && state.queued >= threshold) reasons.push({ verdict: 'defer', code: 'queue_depth', field: 'worker', message: `${state.queued} items are queued for the worker (defer threshold ${threshold})`, fix: 'the work will queue; use --refuse-defer to leave it unsubmitted', retry: true });

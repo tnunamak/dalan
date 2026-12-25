@@ -1,4 +1,5 @@
 import {openBridgeDatabase} from './restore-start-fence.mjs';
+import { DEFAULT_PAUSE_MS, pauseInterval, storedPause } from './operator-pause.mjs';
 import { validStatedMinutes } from './stated-minutes.mjs';
 import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
 import {assertNamedFinishPatch,assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
@@ -427,7 +428,7 @@ const createdSinceSql=`(SELECT w.request_id FROM (WITH RECURSIVE used(status) AS
     SELECT status FROM used WHERE status IS NOT NULL) s CROSS JOIN (SELECT 'normal' priority UNION ALL SELECT 'background') p
   CROSS JOIN assignments w INDEXED BY assignments_pending_priority ON w.status=s.status AND w.priority=p.priority AND w.created_at>=:since)`;
 // The pause is temporary: a worker that gave up after this error never claimed again, so the message says to come back.
-export const pausedClaimMessage='bridge paused (temporary): new claims are refused until the operator resumes. Keep working on jobs you already hold, then call list_pending and claim again later; claims are accepted as soon as the pause ends.';
+export const pausedClaimMessage='bridge paused (temporary): new claims are refused until the pause ends. Keep working on jobs you already hold, then call list_pending and claim again later; claims are accepted as soon as the pause ends.';
 // Priority orders list_pending and re-wake; it never hides or refuses work. Within a priority, an item the worker passed over
 // (skipped_at) goes behind the others, then oldest first.
 // What a coordinator needs to decide which queued jobs can start together: the pinned repository, the execution scope, where the
@@ -7582,6 +7583,7 @@ export class Store {
   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its
   // peers in queue order). Every eligible listing is stamped as seen, which claim() uses to tell a pass-over from news.
   recordListed(listed,freeLanes,worker='dot',claimsAccepted=true) { return this.transaction(() => {
+    this.settlePause(); // a pause that ended since the last maintenance tick is not time the worker passed a job over
     const now=this.nowMs(), at=iso(now), cutoff=iso(now-LISTED_POLL_GAP_MS), due=iso(now-SKIP_AFTER_ELIGIBLE_MS);
     const assignments=listed.filter(x=>x.kind==='assignment'&&!x.blocked);
     if(freeLanes<=0||this.paused()||!claimsAccepted) { for(const item of assignments) this.db.prepare("UPDATE assignments SET eligible_since=NULL WHERE request_id=?").run(item.request_id); return; }
@@ -9896,7 +9898,33 @@ export class Store {
   retryDelivery(id,reason,delayMs=1000) {
     return this.db.prepare("UPDATE notifications SET state='pending',next_at=?,last_error=?,uncertain_reason=NULL WHERE id=? AND state IN ('pending','failed')").run(this.nowMs()+delayMs,String(reason).slice(0,500),id).changes===1;
   }
-  paused() { return this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get().paused_at !== null; }
+  // The pause in force now ({reason, until}), or null. It ends at its end time by itself: every reader comes through here.
+  // Either clock can end it. The wall clock counts a sleep of the computer; the elapsed clock counts on when the wall clock
+  // is put back. So a pause never lasts longer than was asked for while this process runs.
+  pause() {
+    const stored=storedPause(this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get());
+    if(!stored||stored.until===null) return stored;
+    const wall=this.wallClockNow(), elapsed=this.monotonicNow();
+    if(this.pauseRun?.value!==stored.value) this.pauseRun={value:stored.value,endsAt:elapsed+Math.min(stored.until-wall,stored.until-stored.since)};
+    return wall<stored.until&&elapsed<this.pauseRun.endsAt?stored:null;
+  }
+  paused() { return this.pause()!==null; }
+  // The bookkeeping of a pause, for the maintenance timer. A pause whose time is over is cleared as `resume` does. One without
+  // an end was set by an older version: it gets the default length from the moment this version first sees it. If the wall
+  // clock was put back to before the start, the times are written again, so that a restart does not wait for the old end.
+  settlePause() {
+    if(this.db.prepare('SELECT paused_at FROM operator_state WHERE id=1').get().paused_at===null) return null;
+    return this.inTransaction(()=>{
+      const stored=storedPause(this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get());
+      if(!stored) return null;
+      if(!this.paused()) { this.setPause(null); return {state:'ended',reason:stored.reason}; }
+      const wall=this.wallClockNow();
+      if(stored.until!==null&&wall>=stored.since) return null;
+      const left=stored.until===null?DEFAULT_PAUSE_MS:Math.max(1,Math.ceil(this.pauseRun.endsAt-this.monotonicNow()));
+      this.db.prepare('UPDATE operator_state SET paused_at=? WHERE id=1').run(pauseInterval(wall,wall+left));
+      return {state:stored.until===null?'given_an_end':'clock_put_back',reason:stored.reason,until:iso(wall+left)};
+    });
+  }
   // Claims reopening restarts the skip clock: time claims were refused is not time the worker passed a job over.
   restartSkipClock({releaseReservations=false}={}) {
     return this.inTransaction(()=>{
@@ -9904,7 +9932,13 @@ export class Store {
       if(releaseReservations&&this.db.prepare('DELETE FROM admission_reservations').run().changes>0) this.laneFreed();
     });
   }
-  setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); for(const worker of this.workers.workers.keys()) this.updatePickupClock(worker); return {paused:!!reason,reason:reason||null}; }); }
+  setPause(reason,lengthMs=DEFAULT_PAUSE_MS) { return this.inTransaction(() => {
+    const since=this.wallClockNow(), until=since+lengthMs;
+    this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?pauseInterval(since,until):null,reason||null);
+    if(!reason) this.restartSkipClock();
+    for(const worker of this.workers.workers.keys()) this.updatePickupClock(worker);
+    return {paused:!!reason,reason:reason||null,until:reason?iso(until):null};
+  }); }
   w2CancellationActor(id) {
     return this.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type='cancelled' ORDER BY id DESC LIMIT 1").get(id)?.actor??null;
   }
@@ -10997,7 +11031,7 @@ export class Store {
     const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${claimable('assignments')}${this.legacyClosedSql('assignments')}`).get().oldest;
     const lastClaim=this.claimHistoryTime('dot',true);
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
-    const pause=this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get();
+    const pause=this.pause();
     const queuedByWorker=new Map(this.db.prepare(`WITH live_queue AS (
       SELECT target_worker worker,request_id,min(created_at) OVER (PARTITION BY target_worker) oldest,
         count(*) OVER (PARTITION BY target_worker) n,
@@ -11022,7 +11056,7 @@ export class Store {
     const freeLanes=dotCapacity.free_lanes;
     const legacyScope=this.workers.legacy===true||this.workers.workers.has('dot')?'dot':'none';
     const dispatchState=(free,first)=>({
-      state:pause.paused_at?'paused':free===null?'unknown':free<=0?'full':(first?.n??0)>0?'dispatch_gap':'supply_gap',
+      state:pause?'paused':free===null?'unknown':free<=0?'full':(first?.n??0)>0?'dispatch_gap':'supply_gap',
       free_lanes:free,queued_live:first?.n??0,oldest_unclaimed_age_ms:first?.oldest?this.nowMs()-Date.parse(first.oldest):null,
       oldest_unclaimed_request_id:first?.request_id??null
     });
@@ -11070,7 +11104,7 @@ export class Store {
       const deadlines=this.deadlines.view(worker,eligibleJobs,workerCapacity,statusNow,
         row=>this.pickupDeadlineClosure(row,()=>eligibleIds),row=>this.deadlineClaimActive(row));
       // A background job can be waiting its turn without a missed pickup; this is status only, not a wake or a page.
-      if(!pause.paused_at&&this.allDeadlineLanesStarted(worker,workerCapacity)) {
+      if(!pause&&this.allDeadlineLanesStarted(worker,workerCapacity)) {
         deadlines.pickup.capacity_full=true;
         deadlines.pickup.waiting_turn=liveQueued.filter(row=>row.priority==='background').length;
       }
@@ -11100,13 +11134,13 @@ export class Store {
     const stallCoverage=this.db.prepare('SELECT state,start_ms,end_ms FROM worker_starvation_intervals WHERE worker=? ORDER BY start_ms DESC LIMIT 1');
     for(const [worker,view] of Object.entries(by_worker)) view.stall=Store.workerStall({eligible:stallEligibleByWorker.get(worker),coverage:stallCoverage.get(worker),
       lastClaimAt:this.claimHistoryTime(worker,true),lastPollAt:view.last_list_pending_at,freeLanes:view.capacity?.free_lanes,
-      paused:!!pause.paused_at,onBreak:!!view.worker_break,now:statusNow,thresholdMs:stallMs});
+      paused:!!pause,onBreak:!!view.worker_break,now:statusNow,thresholdMs:stallMs});
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
+    return {release_fill:this.releaseFillEvidence(iso(statusNow)),...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause,pause_reason:pause?.reason??null,paused_until:pause?.until?iso(pause.until):null,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
