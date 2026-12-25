@@ -4,12 +4,12 @@
 
 The first try of Dalan ends with a tested change, also without an account.
 
-- **A newcomer gets a real result on the first try.** `dalan try` puts a small project with failing tests into its folder (`example`), and the next step in the terminal is to have another agent fix it. This works with opencode on your own computer, without Muse, ChatGPT, GitHub or a sign-in. The front page shows this way early.
+- **A newcomer gets a real result on the first try.** `dalan try` puts a small project with failing tests into its folder (`example`), and the next step in the terminal is to have another agent fix it. This way needs no account, no sign-in and no address on the internet. The front page shows this way early.
 - **The question before a public address is shorter.** It starts with who can read the traffic, what it costs and how to end it. The terms of the provider follow. The default answer stays no.
 - **`dalan try` no longer does an old first job again.** A first job that no worker took is withdrawn at the next start.
 - **An agent that was killed is reported as killed.** When something other than Dalan stops the command of `dalan worker run`, often because memory ran out, you read that, and not the command's last line.
-- **`dalan status` says when the Dalan plugin in Claude Code or Codex is out of date,** also for a plugin that you set up by hand, and prints the commands that refresh it. The update to this version still runs in the old way, so the new plugin folder is built by the update after it.
-- **A worker with a computer of its own is asked to keep each job in one folder where there is room, and to remove it at the end.** Leftovers of earlier jobs could fill a small shared folder, and then no test could run. When a test cannot run for lack of room, the report names the place and the free space.
+- **`dalan status` says when the Dalan plugin in Claude Code or Codex is out of date,** also for a plugin that you set up by hand, and prints the commands that refresh it once the new plugin folder is there. The update to this version still runs in the old way, so the new plugin folder is built by the update after it.
+- **A worker with a computer of its own is asked to keep each job in one folder where there is room, and to remove at the end what it no longer needs.** Leftovers of earlier jobs could fill a small shared folder, and then no test could run. When a test cannot run for lack of room, the report names the place and the free space.
 - **A job on a repository whose checks do not run by themselves says so.** Before, the change came back untested without a reason.
 - **Removing Dalan no longer stops with "another service update is already running"** when none is.
 - **A job for a silent worker no longer holds up the service for a moment** on a computer with many results.

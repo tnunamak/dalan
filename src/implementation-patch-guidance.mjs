@@ -32,7 +32,7 @@ export function repositoryReadJob(assignment) {
 }
 
 // Jobs of one cloud computer can share a small /tmp. What earlier jobs left there takes the room that the next one needs for its tests.
-export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own for this job: make one new folder for it on the file system with the most free room (see df; /tmp is often small and shared), and point TMPDIR and the package caches there. Remove that folder before you finish or hand back, also after a failure, and nothing that this job did not make. If a test could not run for lack of room, name the path, its size and the free space in the report.";
+export const JOB_FOLDER_GUIDANCE="Only if you use a computer of your own for this job: make one new folder for it on the file system with the most free room (see df; /tmp is often small and shared), and point TMPDIR and the package caches there. Before you finish or hand back, also after a failure, remove what you made there and no longer need. Keep any patch, log or other work not handed in yet, and never touch another job's files. If a test could not run for lack of room, report the path, its size and the free space.";
 // A job without a repository, or one that is read page by page inside Dalan, needs no folder.
 const mayNeedFolder=assignment=>assignment?.execution_scope==='implementation'||repositoryReadJob(assignment);
 

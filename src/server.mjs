@@ -3951,7 +3951,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // So does a send to a named worker that shows no sign of life: its warning names a better one.
       const namedSilent=!retry&&freshExplicit&&!routingBinding&&!scopeApproval&&Boolean(silentPickup(store,body.worker));
       if(!retry&&(unnamed||routed&&autoAllowed||namedSilent)) await store.refreshForecasts(()=>preferredWorkers(store,
-        unnamed?choosableWorkers(workers,payload.execution_scope):namedSilent?ownWorkers(workers).filter(w=>w!==body.worker):autoCandidates(),{consumer:consumer??null,scope:payload.execution_scope}).filter(name=>candidate(name)),kind);
+        unnamed?choosableWorkers(workers,payload.execution_scope):namedSilent?ownWorkers(workers).filter(w=>w!==body.worker):autoCandidates(),{consumer:consumer??null,scope:payload.execution_scope}).filter(name=>candidate(name,false,!namedSilent)),kind);
       const target=unnamed
         ? (retry?storedTarget:pickWorker())
         : continuingSelection&&!legacyContinuing
@@ -4151,7 +4151,7 @@ const adminServer=http.createServer(async(req,res)=>{
           admittedW5(store.verificationRequirements(payload,jobExecution,{warn:false}),payload,jobExecution,
             order?.check_readiness?.host_check_observation,preparedCheckDefinitions);
       }
-      const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
+      const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):(existingRequest??store.get(payload.request_id)).destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
