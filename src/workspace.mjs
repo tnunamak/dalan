@@ -2814,7 +2814,7 @@ export class Workspace {
   async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null,assertAuthority}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
-      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
+      throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, and referenced local package archives`),{code});
     };
     const unchangedFromBase=(files,options,requireProof=false)=>{
       let unchanged=true;
@@ -2865,6 +2865,7 @@ export class Workspace {
     const goInputs=['go.mod'];
     unchangedFromBase(npmInputs,{optional:true});
     unchangedFromBase(goInputs,{optional:true});
+    unchangedFromBase(['pnpm-lock.yaml'],{optional:true});
     if(fs.existsSync(path.join(dir,'package-lock.json'))) {
       unchangedFromBase(['package-lock.json'],undefined,true);
       unchangedFromBase(['package.json'],{optional:true},true);
@@ -2901,6 +2902,7 @@ export class Workspace {
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
     if(fs.existsSync(path.join(dir,'go.mod'))) {
       unchangedFromBase(goInputs,undefined,true);
+      unchangedFromBase(['go.work'],{optional:true},true);
       unchangedFromBase(['go.sum'],{optional:true},true);
       if(unprepared(resolvePreparedGoModules)) await prepare(prepareGoModulesInChild);
     }

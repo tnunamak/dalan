@@ -60,6 +60,20 @@ test('the bridge cleanup deletes a frozen tombstone over an hour old in the node
   assert.ok(fs.existsSync(young), 'a tombstone renamed under an hour ago stays: a check may still read it');
 });
 
+test('the hourly bridge sweep finishes its own renamed entries without another preparation', async () => {
+  const old = tombstone(preparedNodeStore({}), '.bridge-pruned-');
+  const young = tombstone(preparedGoStore({}), '.bridge-pruned-');
+  await sweep();
+  assert.ok(fs.existsSync(old));
+  assert.ok(fs.existsSync(young));
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * H;
+  try { assert.ok((await sweep()).summary.prepared_tombstones_removed >= 2); }
+  finally { Date.now = realNow; }
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(fs.existsSync(young), false);
+});
+
 test('a tombstone is held while a check that started before its rename may still be live', async () => {
   const dir = tombstone(preparedNodeStore({}));
   store.db.exec('PRAGMA foreign_keys=OFF');
@@ -107,6 +121,35 @@ test('default pruning renames an old attributed entry only when its repository s
   assert.ok(!fs.existsSync(cold.dir));
   for(const entry of [replacement,sole,unknown,otherKind]) assert.ok(fs.existsSync(entry.dir),entry.key);
   assert.equal(pass.unattributed_entries,1);
+});
+
+test('pressure evicts old attributed entries but keeps default pins and the last hour',()=>{
+  const base=fs.mkdtempSync(path.join(root,'bridge-cap-fixture-'));
+  const now=Date.now(),repo='fixture/cap';
+  const seed=(lock,ageHours)=>{
+    const key=lock.repeat(64)+'/'+ 'd'.repeat(64),dir=path.join(base,key),tree=path.join(dir,'node_modules');
+    fs.mkdirSync(tree,{recursive:true,mode:0o700});
+    fs.writeFileSync(path.join(tree,'fixture'),'fictional cache');
+    const meta=path.join(dir,'metadata.json');
+    fs.writeFileSync(meta,'{}',{mode:0o400});
+    const at=(now-ageHours*H)/1000;
+    fs.utimesSync(meta,at,at);
+    assert.ok(rememberBridgePreparation(tree,repo));
+    return {key,dir};
+  };
+  const pinned=seed('a',48),old=seed('b',6),older=seed('c',3),recent=seed('d',0.5);
+  const options={base,defaults:{[repo]:[pinned.key]},capBytes:1,keep:1,mayEvict:()=>true};
+  const pass=pruneBridgePreparedStore({...options,now});
+  assert.deepEqual(pass.renamed,[old.key,older.key]);
+  assert.deepEqual(pass.deleted,[]);
+  assert.equal(pass.over_cap,true,'protected entries can keep the store over cap');
+  assert.ok(fs.existsSync(pinned.dir));
+  assert.ok(fs.existsSync(recent.dir));
+  assert.deepEqual(pruneBridgePreparedStore({...options,now:now+H/2-1000}).deleted,[]);
+  // Keep the currently resolved entry recent on the later pass.
+  const later=now+H+2000;
+  fs.utimesSync(path.join(recent.dir,'metadata.json'),later/1000,later/1000);
+  assert.equal(pruneBridgePreparedStore({...options,now:later}).deleted.length,2);
 });
 
 test('a store that fails its safety check is reported as a cleanup error, not skipped silently', async () => {
