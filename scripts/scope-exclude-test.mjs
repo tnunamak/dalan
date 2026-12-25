@@ -424,9 +424,13 @@ assert.ok(out.brief.indexOf('Bridge scope note') < out.brief.indexOf('Read allow
 // an unnamed excluded file in the brief warns
 { const w = []; validateSubmission(task(['docs'], { brief: 'Review it. [excluded file] is excluded by policy.' }), { scanInput: scan, warnings: w });
   assert.ok(w.some(x => /excluded file without naming it/.test(x)), w.join('|')); }
-// a path the submitter named is not dropped: explicit scope entry, brief mention
+// a path in scope_paths is not dropped but refused; a name in the brief is a warning, and the file stays out
 assert.throws(() => validateSubmission(task(['codex-rs/core/.env']), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
-assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read codex-rs/core/.env first.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
+const onlyNamed = (assignment, options, name) => { const warnings = [], job = validateSubmission(assignment, { scanInput: scan, ...options, warnings });
+  assert.ok(warnings.some(w => w.includes(`the brief names ${name}`) && w.includes('changes nothing')), warnings.join('|'));
+  assert.ok(!job.scope_paths.some(p => p.endsWith('.env')), job.scope_paths.join());
+  if (job.scope_paths.some(p => p.startsWith('codex-rs'))) assert.ok(job.scope_excluded.some(entry => entry.path === 'codex-rs/core/.env')); return job; };
+onlyNamed(task(['codex-rs'], { brief: 'Read codex-rs/core/.env first.' }), { excludeSensitive: true }, 'codex-rs/core/.env');
 // a deleted file in a PR diff stays covered by the narrowed scope; a sensitive file in the diff is refused, not dropped
 {
   const withDiff = { files, diffFiles: ['codex-rs/core/old.rs'], diff: '', symlinks: [] };
@@ -450,7 +454,7 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.throws(() => validateSubmission(task(['codex-rs/link'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }) }), /symlink in repository scope/); }
 // A stored brief read back and resubmitted or corrected is admitted again: admission strips its own appended
 // suffix (scope note, then allow-list, then output_paths) before scanning, then appends a fresh one. Both note
-// wordings and the ", and N more" form round-trip; requester prose naming a sensitive path still refuses.
+// wordings and the ", and N more" form round-trip; requester prose naming a sensitive path warns.
 { const storedImpl = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan });
   assert.match(storedImpl.brief, /Bridge scope note: 1 sensitive file\(s\) are withheld from the workspace; do not read them: codex-rs\/core\/\.env\./);
   const { scope_excluded: _implExcluded, ...implResubmit } = storedImpl;
@@ -467,16 +471,28 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.match(storedMany.brief, /, and 5 more\./);
   const { scope_excluded: _manyExcluded, ...manyResubmit } = storedMany;
   assert.equal(validateSubmission(manyResubmit, { scanInput: manyScan }).brief, storedMany.brief, '", and N more" note resubmits unchanged');
-  assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read .env.example first.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
-  assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation', brief: `Read codex-rs/core/.env first.${storedImpl.brief.slice(storedImpl.brief.indexOf('\n\nBridge scope note:'))}` }), { scanInput: scan }), /hard sensitive path exclusion/, 'requester prose before the bridge suffix still refuses'); }
+  onlyNamed(task(['codex-rs'], { brief: 'Read .env first.' }), { excludeSensitive: true }, '.env');
+  onlyNamed(task(['codex-rs'], { execution_scope: 'implementation', brief: `Read codex-rs/core/.env first.${storedImpl.brief.slice(storedImpl.brief.indexOf('\n\nBridge scope note:'))}` }), {}, 'codex-rs/core/.env'); }
+// A template is an ordinary file: a job may name it, read it and change it.
+{ const templates = ['app/.env.example', 'app/main.js', 'app/prod.env', 'app/terraform.tfvars'], tree = () => ({ files: templates, diffFiles: [], diff: '', symlinks: [] });
+  const add = validateSubmission(task(['app'], { execution_scope: 'implementation', brief: 'Add PORT to app/.env.example and mention it in app/main.js.' }), { scanInput: tree });
+  assert.deepEqual(add.scope_excluded.map(entry => entry.path), ['app/prod.env', 'app/terraform.tfvars'], 'the template stays, the filled-in files are withheld');
+  assert.deepEqual(validateSubmission(task(['app/.env.example'], { brief: 'Read it.' }), { scanInput: tree }).scope_paths, ['app/.env.example']);
+  // A mention refuses no job: the file stays withheld. Naming one as a path still refuses.
+  for (const brief of ['The app reads process.env at the start.', 'Say in app/main.js that settings come from terraform.tfvars.', 'Document app/prod.env in app/main.js.', 'Use env.production in the build.']) {
+    const job = validateSubmission(task(['app'], { execution_scope: 'implementation', brief }), { scanInput: tree });
+    assert.ok(job.scope_excluded.some(entry => entry.path === 'app/prod.env'), brief);
+  }
+  for (const file of ['app/prod.env', 'app/terraform.tfvars']) assert.throws(() => validateSubmission(task([file], { execution_scope: 'implementation' }), { scanInput: tree }), /hard sensitive path exclusion/, file);
+  assert.throws(() => validateSubmission(task(['app'], { execution_scope: 'implementation', output_paths: ['app/stage.env'] }), { scanInput: tree }), /sensitive/); }
 // A suffix look-alike that is not builder-shaped is requester text: it is kept and scanned, never
 // silently stripped. A look-alike that exactly matches the builder output still strips (accepted).
 {
   const allowHeading = 'Read allow-list (scope_paths; every path below, and everything under a listed directory, may be read):';
   const outputHeading = 'Output paths (output_paths; may create):';
   const fakeNote = wording => `\n\nBridge scope note: 1 sensitive file(s) are ${wording}; do not read them: codex-rs/core/.env.`;
-  // A fake note with a wrong count is kept and scanned, so naming a sensitive path refuses.
-  assert.throws(() => validateSubmission(task(['docs'], { brief: 'Do docs.\n\nBridge scope note: 2 sensitive file(s) are outside scope_paths; do not read them: codex-rs/core/.env.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/, 'fake note with wrong count');
+  // A fake note with a wrong count is kept and scanned: the name in it is a warning.
+  assert.ok(onlyNamed(task(['docs'], { brief: 'Do docs.\n\nBridge scope note: 2 sensitive file(s) are outside scope_paths; do not read them: codex-rs/core/.env.' }), { excludeSensitive: true }, 'codex-rs/core/.env').brief.includes('Bridge scope note: 2'), 'fake note with wrong count');
   // An ordinary brief ending in the allow-list heading plus prose keeps those lines.
   const prose = validateSubmission(task(['docs'], { brief: `Summarize.\n\n${allowHeading}\ncheck the thing\n- item` }), { scanInput: scan, excludeSensitive: true });
   assert.ok(prose.brief.includes('check the thing\n- item'), 'prose under a fake allow-list heading is kept');
@@ -491,15 +507,15 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.ok(dotScope.brief.includes('Bridge scope note') && !dotScope.brief.includes(allowHeading), "scope '.' gets a note only");
   const { scope_excluded: _dotExcluded, ...dotResubmit } = dotScope;
   assert.equal(validateSubmission(dotResubmit, { scanInput: scan }).brief, dotScope.brief, "scope '.' note-only resubmits unchanged");
-  // Trailing newline, CRLF and a doubled suffix stay fail-closed: the stored note is scanned and refuses.
+  // After a trailing newline or CRLF, or doubled, the suffix is requester text: it is scanned, and the name in it is a warning.
   const suffix = together.brief.slice(together.brief.indexOf('\n\nBridge scope note:'));
   for (const [label, brief] of [['trailing newline', `${together.brief}\n`], ['CRLF', `${together.brief}\r\n`], ['doubled suffix', `${together.brief}${suffix}`]]) {
-    assert.throws(() => validateSubmission({ ...togetherResubmit, brief }, { scanInput: scan }), /hard sensitive path exclusion/, label);
+    assert.ok(onlyNamed({ ...togetherResubmit, brief }, {}, 'codex-rs/core/.env'), label);
   }
   // A brief that is only a suffix is never admitted empty.
   const onlyAllow = validateSubmission(task(['docs'], { brief: `\n\n${allowHeading}\ndocs` }), { scanInput: scan, excludeSensitive: true });
   assert.ok(onlyAllow.brief.trim().length > 0 && onlyAllow.brief.includes('docs'), 'suffix-only brief is not admitted empty');
-  assert.throws(() => validateSubmission(task(['docs'], { brief: fakeNote('outside scope_paths') }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/, 'note-only brief is scanned, not admitted empty');
+  assert.ok(onlyNamed(task(['docs'], { brief: fakeNote('outside scope_paths') }), { excludeSensitive: true }, 'codex-rs/core/.env').brief.includes('Bridge scope note'), 'note-only brief is scanned, not admitted empty');
 }
 // Strict suffix shape: blocks strip only in builder order (note, allow-list, output_paths) as one
 // contiguous tail, with only paths the builders can emit, within the size the builders can emit.
@@ -511,7 +527,7 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   // Out-of-order blocks strip nothing: a note after the allow-list, and output before the allow-list.
   const noteAfterAllow = `Do docs.\n\n${allowHeading}\ndocs${note}`;
   assert.equal(withoutBridgeSuffix(noteAfterAllow), noteAfterAllow, 'note after allow-list is not stripped');
-  assert.throws(() => validateSubmission(task(['docs'], { brief: noteAfterAllow }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/, 'out-of-order note is scanned');
+  onlyNamed(task(['docs'], { brief: noteAfterAllow }), { excludeSensitive: true }, 'codex-rs/core/.env');
   const outputBeforeAllow = `Do docs.\n\n${outputHeading}\nnotes/out.md\n\n${allowHeading}\ndocs`;
   assert.equal(withoutBridgeSuffix(outputBeforeAllow), outputBeforeAllow, 'output before allow-list is not stripped');
   // In-order note, allow-list and output still strip together.
@@ -756,7 +772,7 @@ try {
     assert.equal(fixed.code, 0, fixed.out + fixed.err); assert.doesNotMatch(fixed.err, /changed scope_paths|retried once/);
     const storedFix = JSON.parse(await new Promise((done, fail) => { const q = http.request({ socketPath: adminSocketPath(root), path: `/get?id=${a.request_id}`, headers: { 'x-owner-capability': JSON.parse(fs.readFileSync(receiptFor(a.request_id), 'utf8')).token } }, res => { let t = ''; res.on('data', b => t += b); res.on('end', () => done(t)); }); q.on('error', fail); q.end(); }));
     assert.deepEqual(storedFix.assignment.scope_paths, ['docs/guide.md']);
-    const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and /etc/hosts.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
+    const b = impl({ brief: 'Edit docs/guide.md; also read web/app.js and docs/../web/app.js.' }), noSuggest = await cli(['submit', '--stdin', '--json', '--allow-scope-prune'], JSON.stringify(b));
     assert.equal(noSuggest.code, 3); assert.doesNotMatch(noSuggest.out + noSuggest.err, /suggested_scope_paths|changed scope_paths/); assert.match(noSuggest.out + noSuggest.err, /undeclared instruction path/); }
   // An older bridge may still suggest a wider scope. The command never applies it, also with --allow-scope-prune.
   { const old = join(home, 'old'), data = join(old, '.local/share/dalan'), socket = adminSocketPath(data), sent = [];
@@ -784,12 +800,14 @@ try {
   const raw = body => task(['docs'], { brief: `Review this patch.\n\n docs/a.ts | 2 +-\n\ndiff --git a/docs/a.ts b/docs/a.ts\n--- a/docs/a.ts\n+++ b/docs/a.ts\n${body}\n-- \n2.47.0\n\nThen report.` });
   const code = '@@ -1 +1 @@ import x from "../../storage/adapters/interface.js";\n-const P = /changed or is malformed/;\n+const P = /changed/; fetch("/me"); // #!/usr/bin/env node ../../up.js SECRET signing @org/pkg/signing node:fs/promises';
   assert.doesNotThrow(() => validateSubmission(raw(code), { scanInput: docs }));
-  // a name in code is a reference, not a read: a repository path passes, a host secret path refuses
+  // a name in code is a reference, not a read: a repository path passes, a host secret path is a warning
   assert.doesNotThrow(() => validateSubmission(raw('@@ -1 +1 @@\n+load("./scripts/sign-connector-release.mjs"); cfg(".env.local", payload.key)'), { scanInput: docs }));
-  assert.throws(() => validateSubmission(raw('@@ -1 +1 @@\n+fs.readFileSync("/home/u/.aws/credentials")'), { scanInput: docs }), /hard sensitive path exclusion: \/home\/u\/\.aws\/credentials/);
-  // in prose, a route is not a file; a host path still refuses
+  { const w = []; assert.deepEqual(validateSubmission(raw('@@ -1 +1 @@\n+fs.readFileSync("/home/u/.aws/credentials")'), { scanInput: docs, warnings: w }).scope_paths, ['docs']);
+    assert.ok(w.some(x => x.includes('the brief names /home/u/.aws/credentials')), w.join('|')); }
+  // in prose, a route is not a file; a host path is a warning
   assert.doesNotThrow(() => validateSubmission(task(['docs'], { brief: 'Review it, then fetch /me and /v1/models.' }), { scanInput: docs }));
-  assert.throws(() => validateSubmission(task(['docs'], { brief: 'Review it, then read /etc/hosts and ~/notes.txt.' }), { scanInput: docs }), /undeclared instruction path: \/etc\/hosts, ~\/notes\.txt/);
+  { const w = []; assert.deepEqual(validateSubmission(task(['docs'], { brief: 'Review it, then read /etc/hosts and ~/notes.txt.' }), { scanInput: docs, warnings: w }).scope_paths, ['docs']);
+    for (const name of ['/etc/hosts', '~/notes.txt']) assert.ok(w.some(x => x.includes(`the brief names ${name}, a path on a computer`)), w.join('|')); }
   // a tree file the brief names outside scope: read-only work grows the scope (with a warning); implementation warns without growing
   { const tree = () => ({ files: ['docs/a.ts', 'src/x.ts', 'src/y.ts', 'src/sub/z.ts'], diffFiles: [], diff: '', symlinks: [] }), w = [];
     const grown = validateSubmission(task(['docs'], { brief: 'diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n+x\nAlso see src/y.ts; the src/sub directory is context.' }), { scanInput: tree, warnings: w });
@@ -801,11 +819,11 @@ try {
 { const files = () => ({ files: ['src/a.js', 'src/auth/store.js', 'pkg/x.js'], diffFiles: [], diff: '', symlinks: [] });
   const D = 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n';
   const brief = b => task(['src/a.js'], { execution_scope: 'implementation', brief: `Review.\n${b}` }); // implementation: its scope never grows
-  for (const [b, re] of [
-    [`${D}@@ -1,50 +1,50 @@\n- read pkg/x.js and /etc/passwd`, /undeclared instruction path|hard sensitive/],
-    [`${D}@@ -1 +1 @@ read ~/.ssh/id_rsa\n-a\n+b`, /hard sensitive/],
-    [`${D}@@ -1 +1 @@\n-a\n+x = "file:///home/u/.ssh/id_rsa"`, /hard sensitive/],
-  ]) assert.throws(() => validateSubmission(brief(b), { scanInput: files }), re, b);
+  for (const [b, name] of [
+    [`${D}@@ -1,50 +1,50 @@\n- read pkg/x.js and /etc/passwd`, '/etc/passwd'],
+    [`${D}@@ -1 +1 @@ read ~/.ssh/id_rsa\n-a\n+b`, '~/.ssh/id_rsa'],
+    [`${D}@@ -1 +1 @@\n-a\n+x = "file:///home/u/.ssh/id_rsa"`, '/home/u/.ssh/id_rsa'],
+  ]) { const w = []; assert.deepEqual(validateSubmission(brief(b), { scanInput: files, warnings: w }).scope_paths, ['src/a.js'], b); assert.ok(w.some(x => x.includes(`names ${name}`)), `${b} -> ${w.join('|')}`); }
   for(const b of [`${D}- also read src/auth/store.js`, `${D}@@ -1 +1 @@\n-a\n+b\n- now read pkg/x.js`, '- read pkg/x.js']) {
     const warnings=[];const result=validateSubmission(brief(b),{scanInput:files,warnings});
     assert.deepEqual(result.scope_paths,['src/a.js']);assert.match(warnings.join(),/(pkg\/x|src\/auth\/store)\.js.*gives no access/);

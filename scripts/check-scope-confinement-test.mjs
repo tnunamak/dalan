@@ -103,7 +103,7 @@ const exists = (a, file) => fs.existsSync(path.join(a.dir, file)) || (() => { tr
 
 try {
   if (want('withheld')) {
-    const withheld = ['.env.example', 'docs/security/credentials.json', '.github/scripts/release-signing/signing.key', 'target/.env'];
+    const withheld = ['prod.env', 'docs/security/credentials.json', '.github/scripts/release-signing/signing.key', 'target/.env'];
     for (const file of withheld) {
       fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
       fs.writeFileSync(path.join(repo, file), 'WITHHELD_SENTINEL\n');

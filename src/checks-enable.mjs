@@ -60,12 +60,12 @@ function detectFrom({ repo, dir }) {
     return defaultOwnerCheck(path.resolve(dir));
   }
   const mirror = mirrorPath(repo);
-  if (!fs.existsSync(mirror)) throw refuse('checkout_needed', 'pass --dir PATH_TO_A_CLONE');
+  if (!fs.existsSync(mirror)) throw refuse('checkout_needed', 'pass --dir PATH_TO_A_CLONE or --argv JSON to name the test command');
   const caches = path.join(workspaceRoot(), 'caches');
   fs.mkdirSync(caches, { recursive: true, mode: 0o700 });
   const stage = fs.mkdtempSync(path.join(caches, 'checks-enable-'));
   try {
-    if (!stageMirror(mirror, stage)) throw refuse('checkout_needed', 'the local mirror has no readable default branch; pass --dir PATH_TO_A_CLONE');
+    if (!stageMirror(mirror, stage)) throw refuse('checkout_needed', 'the local mirror has no readable default branch; pass --dir PATH_TO_A_CLONE or --argv JSON to name the test command');
     return defaultOwnerCheck(stage);
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }

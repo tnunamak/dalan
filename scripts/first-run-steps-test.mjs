@@ -128,11 +128,17 @@ test('repository tools turn on after install and keep the home', async () => {
   assert.match(fs.readFileSync(unitFile, 'utf8'), /DALAN_ENABLE_WORKSPACE=0/);
   assert.deepEqual(control, [['daemon-reload', true], ['restart', true], ['daemon-reload', false], ['restart', false]]);
 
-  // The installer names the command instead of a bare refusal when its flag disagrees with the receipt.
+  // The same install command again keeps tools that were turned on later. A flag that asks for tools which are off is refused, and
+  // the refusal names the command.
   await setWorkspace({ home, enabled: true }, seams);
-  await assert.rejects(installService({ home, origin: 'https://own.example.test', port: receipt.port, target: `127.0.0.1:${receipt.port}`, workers: ['assistant'], autoUpdate: false }, {
+  const again = enableWorkspace => installService({ home, origin: 'https://own.example.test', port: receipt.port, target: `127.0.0.1:${receipt.port}`, workers: ['assistant'], autoUpdate: false, enableWorkspace }, {
     env, platform: 'linux', node: '/usr/bin/node', repo, waitForSocket: async () => true, spawn: () => ({ status: 0, stdout: '', stderr: '' }),
-  }), /dalan service workspace on\|off/);
+  });
+  await again(false);
+  assert.match(fs.readFileSync(unitFile, 'utf8'), /DALAN_ENABLE_WORKSPACE=1/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(config, 'service-install.json'), 'utf8')).enable_workspace, true);
+  await setWorkspace({ home, enabled: false }, seams);
+  await assert.rejects(again(true), /dalan service workspace on\|off/);
 });
 
 test('a macOS service gets the same setting in its plist', async () => {

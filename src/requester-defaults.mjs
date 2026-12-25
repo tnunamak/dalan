@@ -114,8 +114,8 @@ async function lookBeforeDefault(repo, context) {
 }
 
 // base "working-tree": the pushed commit under HEAD, and the tracked changes since as a diff the worker applies. A review
-// with a diff keeps an explicit whole-repository scope, which the bridge refuses when the repository holds a secret file (an
-// .env.example is enough), so such a send asks for those files to be left out (excludeSensitive). A diff that touches one
+// with a diff keeps an explicit whole-repository scope, which the bridge refuses when the repository holds a secret file (one .env
+// is enough), so such a send asks for those files to be left out (excludeSensitive). A diff that touches one
 // is still refused.
 async function workingTreeInput(repo, context, filled) {
   if (context.change) throw notSent('working_tree_read_only',
@@ -348,7 +348,7 @@ export async function completeRequest(args, { resolve, allowRepository=requester
   const attached = out.local_context_file !== undefined || out.require_local_context === true;
   // A build gets the whole repository; its secret files are withheld by the bridge. A read-only job leaves scope_paths out,
   // which the bridge reads as the whole repository minus secret files: an explicit "." would instead refuse any repository
-  // that holds one (an .env.example is enough), as plain `dalan submit` does for the same shape.
+  // that holds one (one .env is enough), as plain `dalan submit` does for the same shape.
   // Only the plain read-only shape the bridge widens itself loses scope_paths; any other read-only job (read lists, a protocol,
   // outputs, a patch, several inputs) keeps the explicit "." it always got. A scope_paths that is not a list is left for the bridge to refuse.
   if (a && pinned && !attached && (a.scope_paths === undefined || Array.isArray(a.scope_paths) && !a.scope_paths.length)) {

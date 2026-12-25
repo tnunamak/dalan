@@ -189,7 +189,8 @@ try{
   const plain=open();const blank=await check(plain);
   assert.notEqual(blank.row.exit_code,0,'unpinned sensitive source stays masked and import fails');
 
-  writePolicy([entry()]);
+  // An entry for a name that is withheld since 0.9.121 does nothing, and the policy file still loads.
+  writePolicy([entry(),entry({path:'db/dump.sql'})]);
   const pinned=open(),success=await check(pinned);
   assert.equal(success.row.exit_code,0,success.output);
   assert.match(success.output,/PINNED_SOURCE_IMPORT_OK/);

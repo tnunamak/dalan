@@ -676,6 +676,7 @@
   "node scripts/ecosystem-checks-test.mjs": 0.1,
   "node --test scripts/ecosystem-prepared-fixtures.test.mjs": 0.292,
   "node scripts/checks-enable-test.mjs": 1.156,
+  "node scripts/checks-enable-missing-input-test.mjs": 1,
   "timeout --kill-after=5s 300s nice -n 10 node --test scripts/prepared-env-test.mjs": 5.04,
   "node scripts/publish-from-any-client-test.mjs": 5.273,
   "node --test scripts/forge-verification-test.mjs": 1.324,
