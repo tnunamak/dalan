@@ -79,7 +79,7 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - **`--show-output`** passes everything that the command prints to your terminal as it comes. No line then says that the command still runs or has said nothing for 2 minutes. **`--quiet`** shows none of it, also not its last lines or the line that says it still runs. What Dalan sends back to the sender is the same in all three cases.
 - **A command that ends at once with an error** (a used-up allowance, a missing sign-in) gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.
-- **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job.
+- **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job. On Linux that includes a program that may be the command's but does not show it, such as a key agent that the command started: the message gives its process number.
 
 ## Not covered
 
@@ -87,8 +87,8 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - Changes go back as one patch: no symbolic links, no new submodules, and no file whose own part of the patch is over 256 KB.
 - A command cannot ask you a question while it works, and reads no notes: a note you send then is not given to it, and the job's result says so.
 - The runner does not start by itself after a restart of the computer.
-- On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, a later start cannot prove that a command has stopped when its first process has ended, and a process that leaves the command's process group is not found.
-- On Linux, a process that leaves the group and also clears its environment is not found.
+- On macOS it has been run with a stand-in command only, on macOS 15, not with Claude Code or OpenCode. There, macOS does not show whether one of its own programs (such as `sleep`) came from the command. One that outlives the command's first process keeps the next start from taking jobs until you stop it; one that also leaves the command's process group is not found.
+- On Linux, a process that leaves the group and also replaces its environment is not found. Neither is one that runs as another user.
 - A job that should only answer is reported `done` when its command exits successfully, also when what it printed is a message that a usage limit was reached. Read the answer.
 
 A worker on another computer cannot use `worker run`. [Waking a worker](pull-workers.md) shows the other ways.
