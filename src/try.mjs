@@ -13,7 +13,7 @@ import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { isDiskFull } from './disk-full.mjs';
-import { cliCommand } from './cli-name.mjs';
+import { cliCommand, NPX_DALAN, ownPathFolders } from './cli-name.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
 import { approveIfShown, pendingSummary, shownName } from './client-approval.mjs';
 import { docsUrl } from './docs-url.mjs';
@@ -35,7 +35,8 @@ const BRIEF = 'Report the exact phrase: bridge first report. Do not read files, 
 const REPORT = 'bridge first report';
 const MARKER = '.dalan-trial';
 const DEFAULT_CALLBACKS = ['http://127.0.0.1/callback', 'http://localhost/callback'];
-const USAGE = 'usage: dalan try [--local | --public [--route NAME]] [--home DIR] [--port N] [--callback PATTERN]...';
+const USAGE = 'usage: dalan try [--local | --public [--route NAME]] [--home DIR] [--port N] [--callback PATTERN]... [--verbose]';
+const RUNNER_NAME = 'Dalan worker runner'; // what `dalan worker run` signs in as (worker-run.mjs)
 const DEMO_REPO = 'dalan-demo/hello';
 const DENIED_REPO = 'dalan-demo/other';
 const DEMO_TITLE = 'Hello from the Dalan demo repository';
@@ -202,6 +203,7 @@ export function parseTryArgs(argv) {
       out.mode = mode;
       continue;
     }
+    if (flag === '--verbose') { out.verbose = true; continue; }
     if (!['--home', '--port', '--callback', '--route'].includes(flag)) throw new Error(`unknown option ${JSON.stringify(flag)}\n${USAGE}`);
     if (!value || value.startsWith('--')) throw new Error(`${flag} needs a value\n${USAGE}`);
     if (flag !== '--callback' && seen.has(flag) && seen.get(flag) !== value) throw new Error(`conflicting ${flag} values\n${USAGE}`);
@@ -373,13 +375,13 @@ function acquireTrialHome(home) {
 }
 
 // A one-commit repository that lives in the trial home. The commit time is fixed, so the revision is the same on every run.
-// Returns the bare repository path and the full revision, or null with a reason when git or python3 (which the mirror
-// fetch needs) is missing.
+// Returns the bare repository path and the full revision, or `skipped` with what to say when git or python3 (which the mirror
+// fetch needs) is missing. That is no failure of the trial: a job without a repository needs neither.
 async function prepareDemoRepository(home, signal, tryAgain) {
   const run = (cmd, args, options = {}) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: 30_000, signal, ...options },
     (error, stdout, stderr) => error ? reject(new Error(`${cmd} ${args.join(' ')} failed: ${safeDiagnostic((stderr || error.message).trim(), 4000)}`)) : resolve(stdout.trim())));
   for (const [tool, arg, fix] of [['git', '--version', 'install Git'], ['python3', '--version', 'install Python 3.8 or newer']]) {
-    try { await run(tool, [arg]); } catch (error) { if (signal?.aborted) throw error; return { reason: `${tool} was not found on PATH; ${fix}, then run this command again to see the repository step:\n${commandLine(tryAgain)}` }; }
+    try { await run(tool, [arg]); } catch (error) { if (signal?.aborted) throw error; return { skipped: `Skipped one check: ${tool} is not installed, or does not start. Questions work without it. For jobs about code, ${fix}, then start the trial again.` }; }
   }
   const dir = path.join(home, 'demo'), bare = path.join(dir, 'hello.git');
   if (fs.existsSync(dir) && (fs.lstatSync(dir).isSymbolicLink() || !fs.lstatSync(dir).isDirectory())) throw new Error(`${dir} is not a plain directory; remove it, then run this command again:\n${commandLine(tryAgain)}`);
@@ -427,28 +429,36 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
-// After the first job, when the worker is proved: what is left before the agent that a person works in can send it a real job.
-export const nextSteps = ownCommand => `
-Next, send it real work from the agent you work in:
-1. Give that agent Dalan. For OpenCode:
-${commandLine(ownCommand('setup', '--client', 'opencode', '--write'))}
-   Other agents: ${docsUrl('docs/clients/README.md')}
-2. Let jobs use a repository of yours on GitHub:
-${commandLine(ownCommand('worker', 'allow', WORKER, 'OWNER/REPO'))}
-3. Tell that agent, in a checkout of the repository: "Use Dalan to make this change: ..."
-Leave this terminal and the worker's terminal open.`;
-
-// The line that starts the user's agent for each job. OpenCode 2 runs `run` in a background program unless it is told
-// `--standalone`, and OpenCode 1 does not know that flag. When the version cannot be read, the form for 1.x is given:
-// that is what `npm install -g opencode-ai` installs today.
-export async function openCodeRun(env) {
-  const major = await new Promise(resolve => {
-    const child = execFile('opencode', ['--version'], { env: { PATH: env.PATH, HOME: env.DALAN_CALLER_HOME ?? env.HOME }, timeout: 10_000 },
-      (error, stdout) => resolve(error ? null : Number(/(\d+)\.\d+\.\d+/.exec(stdout)?.[1]) || null));
-    child.stdin?.end();
-  });
-  return { words: major >= 2 ? 'opencode run --standalone --auto' : 'opencode run --auto', known: major !== null };
+// The agents that `dalan try` has a command for, best known first. `run` is the README's command for the agent that does the jobs.
+const AGENTS = [
+  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits' },
+  { program: 'opencode', name: 'opencode', run: 'opencode run --auto', note: ' With opencode 2, add --standalone after run.' },
+];
+// The first of them on the person's own PATH, or null. The program is only looked up: starting somebody's agent to ask its
+// version can update it, sign it in or take seconds, so opencode's two forms are both said.
+export function installedAgent(env) {
+  const executable = file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
+  return AGENTS.find(({ program }) => ownPathFolders(env).some(dir => executable(path.join(dir, program)))) ?? null;
 }
+
+// How the agent that a person works in gets Dalan's tools, with this trial's home.
+export function connectAgent({ agent, home, cli, ownCommand }) {
+  if (agent?.program === 'opencode') return commandBlock('For opencode:', ownCommand('setup', '--client', 'opencode', '--write'));
+  return commandBlock('For Claude Code, in your project:', `claude mcp add dalan --env DALAN_HOME=${shellQuote(home)} -- ${cli === NPX_DALAN ? 'npx -y @tnunamak/dalan' : cli} mcp`);
+}
+// A first real job that needs no repository. `who` does it.
+export const firstQuestion = who => `"Use Dalan to have ${who} explain what a database index does, in two sentences. Show me its answer."`;
+
+// After the first job, when the worker is proved: what is left before the agent that a person works in can send it a real job.
+export const nextSteps = ({ agent, home, cli, ownCommand }) => `
+Next, send it real work from the agent that you work in:
+1. Connect that agent. ${connectAgent({ agent, home, cli, ownCommand })}
+   Other agents: ${docsUrl('docs/clients/README.md')}
+2. Start that agent there and ask it: ${firstQuestion('another agent')}
+3. For jobs about code, first let jobs use a repository of yours on GitHub:
+${commandLine(ownCommand('worker', 'allow', WORKER, 'OWNER/REPO'))}
+   Then tell that agent, in a checkout of the repository: "Use Dalan to make this change: ..."
+Leave this terminal and the worker's terminal open.`;
 
 export async function runTry({ argv = [], env = process.env, out = process.stdout, input = process.stdin, signal, pickPort = choosePort, errorContext = {}, clock = { now: () => performance.now(), sleep }, beforeCommand = null, hosted = {}, spawnServer = spawn } = {}) {
   const options = parseTryArgs(argv);
@@ -531,7 +541,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin',
     DALAN_ENABLE_WORKSPACE: '1', DALAN_WORKSPACE_ROOT: path.join(home, 'workspace'), DALAN_MIN_FREE_BYTES: String(256 * 2 ** 20),
   };
-  let demoRepo = { reason: 'not prepared' };
+  let demoRepo = { skipped: 'Skipped one check: the demo repository was not prepared.' };
   let port = null;
   // Approving is the one command a person must confirm. This process already asked them on its own terminal (or is
   // approving its own demo worker), so the child gets a one-use nonce handoff, never an environment switch.
@@ -715,8 +725,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       let selfCheck = `a demo worker, approved by this command, finished a job`;
 
       // 2. A repository job: refused before a grant, then finished by the same demo worker through the real claim path.
-      if (!demoRepo.bare) printTryError(out, new Error(`Repository step skipped: ${demoRepo.reason}`), errorContext);
-      else {
+      if (demoRepo.bare) {
         const submitRepo = async (repoName, requestId) => {
           const file = path.join(home, `${requestId}.json`);
           fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: 'Read README.md at the pinned commit and report its title. Do not run checks or change files.',
@@ -743,6 +752,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         selfCheck += '; the repository grant works and a second repository is refused';
       }
       say(`✔ Self-check passed in ${firstJobSeconds} s: ${selfCheck}.`);
+      if (!demoRepo.bare) say(demoRepo.skipped);
     }
     fs.rmSync(demoRunFile, { force: true });
     // The demo's work is done, so end its connection. Your worker then pairs without replacing anything.
@@ -754,22 +764,25 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       say(`  ${cli} try --home ${shellHome}`);
     } else {
       const jobId = await submit();
+      let promptShown = false;
+      const sayPrompt = lead => { promptShown = true; say(`${lead}\n  "${workerPrompt(jobId)}"`); };
       say('');
-      // The short way first: a new user starts at the top.
-      say(`Job ${jobId} is queued for your worker. Let Dalan start your agent for each job. Run this in a second terminal:`);
-      const agent = await openCodeRun(env);
-      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${agent.words}`));
-      say(`The part after -- can be another agent's command.${agent.known ? '' : ' With OpenCode 2, add --standalone after run.'}`);
+      const agent = installedAgent(env);
+      say(`Job ${jobId} is queued for your worker. Now let a real agent do it. Open a second terminal and run:`);
+      say(commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${(agent ?? AGENTS[0]).run}`));
+      if (!agent) say('This line starts Claude Code, but Dalan did not find Claude Code or opencode on your PATH.');
+      say(`For another agent, put its command after the two dashes.${agent?.note ?? ''} More: ${docsUrl('docs/worker-run.md')}`);
       say('');
-      say('Or connect your worker yourself, as an HTTP MCP server with OAuth:');
+      say(`To connect an agent by hand instead: ${docsUrl('docs/worker-clients.md')}`);
       say(`  MCP URL file: ${urlFile}`);
-      say(`  MCP URL (secret hidden): ${shownMcpUrl}`);
-      say('  Keep the URL private.');
-      say(`  How to connect Claude Code, Codex or another client: ${docsUrl('README.md', 'connect-your-own-worker')}`);
-      say(`  Callbacks: ${[...DEFAULT_CALLBACKS, ...options.callbacks].join(', ')}. To add one, restart with:`);
-      say(commandLine(`${cli} try --home ${shellHome}${options.callbacks.map(pattern => ` --callback ${shellQuote(pattern)}`).join('')} --callback PATTERN`));
-      say('When it is connected, send it:');
-      say(`  "${workerPrompt(jobId)}"`);
+      if (options.verbose) {
+        say(`  MCP URL (secret hidden): ${shownMcpUrl}`);
+        say('  It is an HTTP MCP server with OAuth. Keep the URL private.');
+        say(`  Callbacks: ${[...DEFAULT_CALLBACKS, ...options.callbacks].join(', ')}. To add one, restart with:`);
+        say(commandLine(`${cli} try --home ${shellHome}${options.callbacks.map(pattern => ` --callback ${shellQuote(pattern)}`).join('')} --callback PATTERN`));
+        sayPrompt('When it is connected, send it:');
+      }
+      say('');
       say('Waiting for your worker. Ctrl-C stops the bridge.');
 
       const seen = new Set();
@@ -779,7 +792,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const remind = current => {
         // A job that was taken and is queued again was given back: the worker's own terminal knows why.
         if (current.timing?.attempts?.length) return say(`\nStill waiting: a worker took ${jobId} and gave it back. If you use "dalan worker run", its terminal says why.`);
-        say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ' It was approved but has not claimed the job yet. If you have not sent it the prompt above, send it now; if its sign-in failed, a new attempt appears here for approval.' : ''} Check from another terminal:`);
+        say(`\nStill waiting for your worker to claim ${jobId}.${approved ? ` It was approved but has not claimed the job yet.${promptShown ? ' If you have not sent it the prompt above, send it now.' : ''} If its sign-in failed, a new attempt appears here for approval.` : ''} Check from another terminal:`);
         for (const words of [['connect', 'pending'], ['connect', 'start', '--worker', WORKER], ['status']]) say(commandLine(ownCommand(...words)));
       };
       // From here a person may be using the URL, so only these end the trial.
@@ -798,7 +811,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) { say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps(ownCommand)}`); await untilStopRequested(); }
+          if (!stopRequested()) { say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand })}`); await untilStopRequested(); }
           break;
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
@@ -832,6 +845,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
               if (result !== 'gone') {
                 if (result.replaced) say(`Replaced connection ${result.replaced}, your worker's earlier sign-in.`);
                 approved = true; say('Approved. Waiting for the worker to finish the job.');
+                // `dalan worker run` fetches the job itself. The name is the program's own claim; here it only leaves out a hint.
+                if (!promptShown && attempt.client_name !== RUNNER_NAME) sayPrompt('If you connected your agent by hand, send it:');
               } else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
                 else say('That attempt is no longer waiting.');
@@ -887,7 +902,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 export { cliCommand };
 
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo };
+export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion };
 
 export async function main() {
   const controller = new AbortController();

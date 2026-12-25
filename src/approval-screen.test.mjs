@@ -355,7 +355,8 @@ async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
     const auth = await send(`${oauth}/auth?${new URLSearchParams({ client_id: client.client_id, response_type: 'code', redirect_uri: redirect, scope: 'dalan.read dalan.work', state: 's',
       code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', resource: mcp })}`);
     const interaction = auth.headers.get('location');
-    const code = /class="code">([A-Z0-9-]+)</.exec(await (await send(interaction)).text())[1];
+    const waiting = await send(interaction), page = await waiting.text();
+    const code = /class="code">([A-Z0-9-]+)</.exec(page)[1];
     dalan('connect', 'approve', code, '--worker', 'assistant', '--confirm-redirect', redirect);
     const done = await send(interaction);
     const back = await send(done.headers.get('location'));
@@ -364,7 +365,7 @@ async function ownBridge(t, { worker = {}, extraEnv = {} } = {}) {
     assert.ok(token.access_token, JSON.stringify(token));
     const call = (name, args = {}) => fetch(mcp, { method: 'POST', headers: { connection: 'close', authorization: `Bearer ${token.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }).then(async reply => ({ status: reply.status, challenge: reply.headers.get('www-authenticate'), text: await reply.text() }));
-    return { call };
+    return { call, page, headers: waiting.headers, code, clientId: client.client_id, oauth };
   };
   const live = () => JSON.parse(dalan('connect', 'list')).connections.filter(item => item.revoked_at === null).length;
   return { home, env, dalan, start, stop, ended, signIn, live };
@@ -399,6 +400,41 @@ test('a trial bridge ends its sign-in when it stops and when it starts, and ends
   await within(bridge.ended(), 'a trial bridge outlived its parent');
   await bridge.start();
   assert.equal(bridge.live(), 0, 'the sign-in ended with it');
+  await bridge.stop();
+});
+
+test('the sign-in page of a trial sends the person to the terminal, that of a service names the commands, and the app has no say', async t => {
+  const bridge = await ownBridge(t);
+  // Everything an owner may want to check stays on the page, in both.
+  const details = ({ page, headers, code, clientId }) => {
+    const [top, facts] = page.split('<h2>Details</h2>');
+    assert.ok(top.includes(`class="code">${code}<`) && !top.includes(clientId), page);
+    assert.match(top, /Not checked: the app calls itself &quot;Some App&quot;/);
+    for (const label of ['Client ID', 'Redirect', 'Issuer', 'Resource', 'Scopes', 'Plan digest', 'Window ends']) assert.match(facts, new RegExp(`<dt>${label}`), label);
+    assert.ok(facts.includes(clientId));
+    assert.match(facts, /identity not verified/);
+    assert.match(headers.get('content-security-policy'), /^default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'/);
+    assert.doesNotMatch(page, /<script|<link|url\(|@import/i);
+  };
+  const refusal = async ({ oauth }) => { bridge.dalan('connect', 'stop'); const reply = await fetch(`${oauth}/auth?response_type=code`, { redirect: 'manual' }); assert.equal(reply.status, 403); return reply.text(); };
+
+  // The setting alone does not make a trial; the home must be one too.
+  await bridge.start(TRIAL);
+  const service = await bridge.signIn();
+  details(service);
+  assert.ok(service.page.includes(`check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${service.code} --worker assistant</pre>`), service.page);
+  assert.doesNotMatch(service.page, /trial/i);
+  assert.match(await refusal(service), /<code>dalan connect start --worker NAME<\/code>/);
+  await bridge.stop();
+
+  fs.writeFileSync(path.join(bridge.home, '.dalan-trial'), '');
+  await bridge.start(TRIAL);
+  const trial = await bridge.signIn();
+  details(trial);
+  assert.ok(trial.page.includes('Look at the terminal where the trial runs. If it shows this code, answer <strong>y</strong> there. If it shows another code, or none, close this page.'), trial.page);
+  const refused = await refusal(trial);
+  assert.match(refused, /This Dalan trial is not waiting for a sign-in right now\./);
+  for (const text of [trial.page, refused]) assert.doesNotMatch(text, /dalan (connect|try|service)|<pre>/, 'a trial page names no command');
   await bridge.stop();
 });
 

@@ -805,7 +805,7 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttpAllowed,loopback,workerNames:()=>[...workers.workers.keys()],
-    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,appLine,
+    workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,workerAccess,log,t3Tools:t3ToolsEnabled,appLine,trial:Boolean(trialWorker),
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;

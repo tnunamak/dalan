@@ -85,7 +85,7 @@ try {
   frozenNow = undefined;
   const unknown = await hit(`${pub}/secret/oauth/interaction/not-a-real-session`);
   assert.equal(unknown.status, 404); const errorPage = await unknown.text();
-  assert.match(errorPage, /Connection attempt unavailable/); assert.match(errorPage, /Ask the bridge owner to start a new one/);
+  assert.match(errorPage, /Connection attempt unavailable/); assert.match(errorPage, /This sign-in has ended or was already used\. Go back to the app/);
   console.log('PASS authorization-code 600-second lifetime, 90-second exchange, expiry, binding, PKCE, replay revocation, and generic interaction error');
 } finally {
   offset = 0; Date.now = realNow;

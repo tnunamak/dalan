@@ -1109,7 +1109,7 @@ try {
     main.sql('UPDATE windows SET expires_at=?', Date.now() - 1000);
     const expiredWindow = await hit(main.pub + flow.loc, { jar: flow.jar }); const windowText = await expiredWindow.text();
     assert.equal(expiredWindow.status, 404);
-    assert.match(windowText, /This connection attempt is not available\. Ask the bridge owner to start a new one\./);
+    assert.match(windowText, /This sign-in has ended or was already used\. Go back to the app that you are connecting and start the sign-in again\./);
     assert.doesNotMatch(windowText, /expired|not accepting new connections/i);
     // The attempt itself ran out while the window stayed open.
     main.start_window('lark');

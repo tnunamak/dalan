@@ -979,7 +979,8 @@ test('beside `dalan try --local`, one answer signs the runner in and the trial\'
   await both.runSays(/done: answer sent, not tested by Dalan/);
   await both.says(/Your worker finished req_.*Report:\n  \| The trial job is done\./);
   // The trial prints the whole line for the second terminal, with its own home.
-  assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- opencode run (?:--standalone )?--auto$/m);
+  assert.match(both.out(), /^ *DALAN_HOME='?[^ ]*wr-try-[^ ]*'? .* worker run local -- (?:claude -p --permission-mode acceptEdits|opencode run --auto)$/m);
+  assert.doesNotMatch(both.out(), /send it:/, 'the runner fetches the job itself');
   assert.doesNotMatch(both.runOut(), /type the first|connect approve/, 'one thing to do, not two');
   assert.equal(both.out().match(/Approve this connection/g).length, 1);
 });

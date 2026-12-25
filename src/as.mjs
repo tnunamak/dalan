@@ -47,7 +47,7 @@ function page(res, status, title, body, { refresh = 0 } = {}) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
   res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' });
   res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refresh ? `<meta http-equiv="refresh" content="${refresh}">` : ''}<title>${html(title)}</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}.code{font:700 2rem/1.2 ui-monospace,monospace;letter-spacing:.1em}pre{background:#eee;padding:.6rem;overflow:auto}</style></head><body><h1>${html(title)}</h1>${body}</body></html>`);
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}.code{font:700 2rem/1.2 ui-monospace,monospace;letter-spacing:.1em}pre{background:#eee;color:#111;padding:.6rem;overflow:auto}h2{font-size:1rem;margin-top:2.5rem;border-top:1px solid #ccc;padding-top:1rem}dl,h2~p{font-size:.875rem}dt{font-weight:600}dd{margin:0 0 .5rem;overflow-wrap:anywhere}</style></head><body><h1>${html(title)}</h1>${body}</body></html>`);
 }
 
 export function createAs(options) {
@@ -56,7 +56,9 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }), appLine = null }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], workerAccess = () => null, log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }), appLine = null, trial = false }, owner) {
+  // trial: this is the Dalan of a running `dalan try`. Its owner decides, never a request. The person answers in that terminal, so
+  // a trial's pages show no command: `dalan` may not be installed there, and without the trial's home it would ask another Dalan.
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
@@ -349,12 +351,13 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     }
     if (route === '/auth' && store.window() && store.interactionsFull()) {
       ctx.set('retry-after', '60');
-      return refuse(503, 'Busy', 'Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.');
+      return refuse(503, 'Busy', trial ? 'Too many sign-ins are waiting. Look at the terminal where the trial runs: it says how to clear them. Then start the sign-in again in your app.'
+        : 'Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.');
     }
     if (route === '/auth' && !store.window()) {
-      ctx.status = 403; ctx.type = 'html';
-      ctx.body = '<!doctype html><title>Not accepting connections</title><h1>Not accepting connections</h1><p>This bridge is not accepting new connections right now.</p>';
-      return;
+      return refuse(403, 'Not accepting connections', trial
+        ? 'This Dalan trial is not waiting for a sign-in right now. If its terminal still waits for one, try again in a few seconds. If not, stop the trial there and start it again.'
+        : 'This Dalan is not accepting new connections right now. On the computer where it runs, start with: <code>dalan connect start --worker NAME</code>. Then start the sign-in again in your app.');
     }
     await next();
     // Discovery tells the truth about what this server accepts (the library lists modes and types it also supports).
@@ -472,7 +475,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     if (req.method !== 'GET') { res.writeHead(405, { allow: 'GET' }); res.end(); return; }
     let details;
     // One answer for an unknown, expired, finished or guessed attempt: the same status and text, whatever the reason. The owner's own status view shows the reason.
-    const unavailable = () => page(res, 404, 'Connection attempt unavailable', '<p>This connection attempt is not available. Ask the bridge owner to start a new one.</p>');
+    const unavailable = () => page(res, 404, 'Connection attempt unavailable', '<p>This sign-in has ended or was already used. Go back to the app that you are connecting and start the sign-in again.</p>');
     try { details = await provider.interactionDetails(req, res); } catch { return unavailable(); }
     // The cookie names the interaction. The path must name the same one.
     if (details.uid !== uid) return unavailable();
@@ -501,7 +504,14 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
     // Anyone with the connector URL can open this page, so it says who asks and nothing about what this bridge holds.
     const summary = approvalWho(view, pairing.worker).map(line => `<p>${html(line)}</p>`).join('');
     const factList = `<dl>${[...facts, ...(planShort ? [['Plan digest', planShort], ['Window ends', new Date(window.expires_at).toISOString()]] : [])].map(([label, value]) => `<dt>${html(label)}</dt><dd>${html(value)}</dd>`).join('')}</dl>`;
-    page(res, 200, 'Connect to Dalan', `<p>Pairing code</p><p class="code">${html(code)}</p>${summary}${factList}<p>Run approval on the bridge computer:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>${native ? '<p>Native client, identity not verified: host and name prove nothing. The owner approves only the code that the person at this browser reads from this page. The redirect confirmation is only a typo check, not proof of identity.</p>' : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>'}<p>This page waits. It checks again every few seconds.</p>`, { refresh: 3 });
+    const check = trial
+      ? '<p>Look at the terminal where the trial runs. If it shows this code, answer <strong>y</strong> there. If it shows another code, or none, close this page.</p>'
+      : `<p>On the computer where Dalan runs, check that <code>dalan connect pending</code> shows this code. Then run:</p><pre>dalan connect approve ${html(code)} --worker ${html(pairing.worker)}</pre>`;
+    const caution = native
+      ? '<p>Native client, identity not verified: host and name prove nothing. The owner approves only the code that the person at this browser reads from this page. The redirect confirmation is only a typo check, not proof of identity.</p>'
+      : '<p>The client name and redirect above are set by the app and are not verified. The owner approves only the code that matches this page.</p>';
+    // The page reloads itself, which would close a <details> element while somebody reads it. So the facts stay open, at the end.
+    page(res, 200, 'Connect to Dalan', `<p>Your code:</p><p class="code">${html(code)}</p>${summary}${check}<p>This page waits. It checks again every few seconds.</p><h2>Details</h2>${factList}${caution}`, { refresh: 3 });
   }
   async function complete(req, res, details, pairing, client) {
     const connection = store.connectionByGrant(pairing.grant_id);
