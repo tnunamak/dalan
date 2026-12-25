@@ -40,3 +40,6 @@ export function hostCheckPairAllowed(repo, checkId) {
   const pairs = readHostCheckAllowlist();
   return !!pairs && pairs.has(`${repo}\0${checkId}`);
 }
+
+/** The check IDs that the owner allows for this repository. */
+export const hostCheckIds = repo => [...readHostCheckAllowlist() ?? []].filter(pair => pair.startsWith(`${repo}\0`)).map(pair => pair.slice(repo.length + 1));
