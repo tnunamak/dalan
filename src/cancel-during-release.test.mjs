@@ -21,7 +21,7 @@ test('a follow-up whose cancel answered "cancelled" is never handed to a worker'
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\n[ -f "${marker}" ] && sleep 0.4\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
   const work = path.join(dir, 'work');
   seedPinnedFixtureMirror(origin, work, 'dot', 'example-owner/fixture');
-  const b = await bridge(t, { dot: { repos: ['example-owner/fixture'], workspaceAllowed: true }, env: { DALAN_ENABLE_WORKSPACE: '1', DALAN_WORKSPACE_ROOT: work,
+  const b = await bridge(t, { worker: { repos: ['example-owner/fixture'], workspaceAllowed: true }, env: { DALAN_ENABLE_WORKSPACE: '1', DALAN_WORKSPACE_ROOT: work,
     DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: origin, PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` } });
   await b.submit('req_s1_prior');
   const held = await b.submit('req_s1_next', { inputs: [{ github_repo: 'example-owner/fixture', base_sha: base }] }, ['--after', 'req_s1_prior']);

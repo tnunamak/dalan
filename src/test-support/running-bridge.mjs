@@ -14,10 +14,10 @@ export const sleep = ms => scheduler.wait(ms);
 const { fixtureEnv } = await load('src/test-support/fixture-env.mjs');
 export const job = (id, extra = {}) => ({ schema_version: 1, request_id: id, brief: 'Read the text.', inputs: [], expected_output: 'One line', execution_scope: 'read-only', ...extra });
 
-export async function bridge(t, { dot = {}, limits = null, env: more = {} } = {}) {
+export async function bridge(t, { worker = {}, limits = null, env: more = {} } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'j-'));
   const env = { ...fixtureEnv(home), HOME: home, DALAN_HOME: home, DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1', DALAN_BIND_HOST: '127.0.0.1', ...more };
-  fs.writeFileSync(path.join(home, 'workers' + '.json'), JSON.stringify({ default_execution: 'none', workers: { dot: { connections: [{ issuer: 'https://issuer.example', subject: 'fixture', client_id: 'fixture' }], ...dot } } }), { mode: 0o600 });
+  fs.writeFileSync(path.join(home, 'workers' + '.json'), JSON.stringify({ default_execution: 'none', workers: { ['dot']: { connections: [{ issuer: 'https://issuer.example', subject: 'fixture', client_id: 'fixture' }], ...worker } } }), { mode: 0o600 });
   env.DALAN_WORKERS_FILE = path.join(home, 'workers' + '.json');
   if (limits) for (const d of ['dalan', 'dot-bridge']) { fs.mkdirSync(path.join(home, '.config', d), { recursive: true, mode: 0o700 }); fs.chmodSync(path.join(home, '.config'), 0o700); fs.writeFileSync(path.join(home, '.config', d, 'limits' + '.json'), JSON.stringify(limits), { mode: 0o600 }); }
   const b = { home, env, log: '' };

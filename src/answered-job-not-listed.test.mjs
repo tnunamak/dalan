@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { bridge, sleep, short, ask } from './test-support/running-bridge.mjs';
 for (const late of [false, true])
 test(`an answered question puts the job back in list_pending (answered ${late ? 'after' : 'before'} valid_until)`, async t => {
-  const b = await bridge(t, { dot: { unmediated_effects: true } });
+  const b = await bridge(t, { worker: { unmediated_effects: true } });
   await b.submit('req_h1_job', { valid_until: new Date(Date.now() + 15000).toISOString() });
   const due = Date.now() + 15000;
   const c = await b.rpc('claim', { request_id: 'req_h1_job', claimant: 'run-a', acquisition_id: 'a1' }); assert.ok(c.claim_id, short(c));
@@ -30,7 +30,7 @@ test(`an answered question puts the job back in list_pending (answered ${late ? 
 });
 
 test('a job nobody claimed before its deadline still expires', async t => {
-  const b = await bridge(t, { dot: { unmediated_effects: true } });
+  const b = await bridge(t, { worker: { unmediated_effects: true } });
   await b.submit('req_h1_never', { valid_until: new Date(Date.now() + 2500).toISOString() });
   await sleep(4000);
   const pending = await b.rpc('list_pending');
@@ -39,7 +39,7 @@ test('a job nobody claimed before its deadline still expires', async t => {
   assert.ok(c.error, 'never-claimed expired job was claimable: ' + short(c));
 });
 test('a job whose question is never answered is not offered after its deadline', async t => {
-  const b = await bridge(t, { dot: { unmediated_effects: true } });
+  const b = await bridge(t, { worker: { unmediated_effects: true } });
   await b.submit('req_h1_unanswered', { valid_until: new Date(Date.now() + 8000).toISOString() });
   const due = Date.now() + 8000;
   const c = await b.rpc('claim', { request_id: 'req_h1_unanswered', claimant: 'run-a', acquisition_id: 'a1' }); assert.ok(c.claim_id, short(c));
@@ -52,7 +52,7 @@ test('a job whose question is never answered is not offered after its deadline',
   assert.ok(again.error, 'unanswered job past its deadline was claimable: ' + short(again));
 });
 test('an answer does not lift the deadline while another question waits', async t => {
-  const b = await bridge(t, { dot: { unmediated_effects: true } });
+  const b = await bridge(t, { worker: { unmediated_effects: true } });
   const due = Date.now() + 12000;
   await b.submit('req_h1_second', { valid_until: new Date(due).toISOString() });
   const first = await b.rpc('claim', { request_id: 'req_h1_second', claimant: 'run-a', acquisition_id: 'a1' }); assert.ok(first.claim_id, short(first));
