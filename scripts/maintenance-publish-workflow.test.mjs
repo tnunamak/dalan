@@ -37,6 +37,16 @@ test('tag publication keeps the exact push Tests and release gates on both eligi
   assert.match(step(workflow,'Publish'),/if: github\.ref_type == 'tag'\n\s+run: npm publish --provenance --access public --tag latest/u);
 });
 
+test('only the publish job, on a tag and after the checks, can get the npm identity',()=>{
+  const [head,jobs]=load('publish').split(/^jobs:\n/mu);
+  const [check,publish]=jobs.split(/^  publish:\n/mu);
+  assert.ok(check.startsWith('  check:\n')&&publish);
+  assert.doesNotMatch(head+check,/id-token: write|npm publish/u,'the checks run install scripts and tests, so they get no identity');
+  assert.match(publish,/^    if: github\.ref_type == 'tag'\n    needs: check\n/u);
+  assert.match(publish,/^      id-token: write/mu);
+  assert.doesNotMatch(publish,/npm ci|--test/u);
+});
+
 test('a release never moves npm latest backwards',()=>{
   const guard=step(load('publish'),'Release is newer than npm latest');
   assert.match(guard,/npm view @tnunamak\/dalan dist-tags\.latest/u);

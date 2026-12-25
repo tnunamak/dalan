@@ -5,7 +5,8 @@ name: Publish
 # configured once on npmjs.com for this workflow file (publish.yml).
 #
 # A pull request that edits this file runs the checks and tests but does not
-# publish: the tag check and publish steps run only for tag pushes.
+# publish: the publish job runs only for tag pushes, after the checks. Only that
+# job can get the npm identity. It installs no dependencies and runs no tests.
 on:
   push:
     tags:
@@ -19,13 +20,12 @@ permissions:
   actions: read
 
 jobs:
-  publish:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       actions: read # read the Tests run of the tagged commit
-      id-token: write # npm trusted publishing and provenance
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,10 +42,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
-      # Trusted publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@11
-      - run: npm --version
       - name: Tag must equal v + package.json version
         if: github.ref_type == 'tag'
         run: |
@@ -94,6 +90,24 @@ jobs:
       - run: node scripts/check-release-crosswalk.mjs
       # v3 route records: release notes may not call a client route supported or qualified without its live receipts.
       - run: node scripts/check-release-route-claims.mjs
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11
+      - run: npm --version
       # Publishing always moves npm latest, which installed updaters read: never move it backwards.
       - name: Release is newer than npm latest
         if: github.ref_type == 'tag'
