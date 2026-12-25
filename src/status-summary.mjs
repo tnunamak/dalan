@@ -136,6 +136,17 @@ export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qu
 const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
   : ` until ${new Date(status.paused_until).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
+// What Dalan's own folders take on disk (home-size.mjs); null from a service that does not measure it.
+const gb = bytes => bytes < 1e8 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+export function folderSizeLine(size, { now = Date.now() } = {}) {
+  if (!size) return null;
+  const at = Date.parse(size.measured_at);
+  if (!Number.isFinite(at) || !Number.isFinite(size.total_bytes)) return 'Folder size: not measured yet';
+  const minutes = Math.max(0, Math.round((now - at) / 60000));
+  const parts = (size.parts ?? []).slice(0, 3).map(part => `${part.name} ${gb(part.bytes)}`);
+  return `Folder size: ${size.complete === false ? 'at least ' : ''}${gb(size.total_bytes)}${parts.length ? `, most of it: ${parts.join(', ')}` : ''} (measured ${minutes < 120 ? `${minutes} min` : `${Math.round(minutes / 60)} h`} ago)`;
+}
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -156,6 +167,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
       lines.push(terminalSafeLine(`Backup check: verified at ${new Date(verified).toISOString()}${now-verified>7*86400000?` (checked ${days} days ago)`:''}`));
     } else lines.push('Backup check: verified (check time unknown)');
   }
+  const size = folderSizeLine(status?.folder_size, { now });
+  if (size) lines.push(terminalSafeLine(size));
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
