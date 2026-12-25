@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { claudeFiles } from '../integrations/harnesses/generate-claude.mjs';
 import { codexFiles } from '../integrations/harnesses/codex/generate.mjs';
@@ -26,6 +27,17 @@ const readSmall=file=>{
   } catch { return null; }
 };
 const parse=raw=>{try { return raw===null?null:JSON.parse(raw); } catch { return null; }};
+// A plugin set up by hand can name its Dalan home and its folder of local context files. A new folder keeps those two paths and no other
+// value, so nothing that could hold a key is copied.
+const carriedNames=['DALAN_HOME','DALAN_REQUESTER_CONTEXT_ROOT'];
+function carryPaths(body,oldText) {
+  const old=parse(oldText)?.mcpServers?.dalan?.env??{}, doc=JSON.parse(body);
+  const kept=carriedNames.filter(name=>typeof old[name]==='string'&&old[name].length<=1024&&path.isAbsolute(old[name])&&!/[\0-\x1f]/.test(old[name]));
+  if(!kept.length) return body;
+  const server=doc.mcpServers.dalan;
+  server.env={...server.env,...Object.fromEntries(kept.map(name=>[name,old[name]]))};
+  return json(doc);
+}
 const inside=(home,value)=>typeof value==='string'&&path.isAbsolute(value)&&value.startsWith(home+path.sep)&&path.normalize(value)===value;
 // Claude Code and Codex keep their settings in the home folder of the person's account. Live Dalan may run in a home of its own.
 export function accountHome(home) {
@@ -160,6 +172,7 @@ async function buildBundles({home,candidate,version,targets}) {
       data[pluginManifest[h]]=json({...manifest,version});
       if(h==='claude_code') for(const name of claudeScripts)
         data[name]=fs.readFileSync(path.join(source,'claude',name),'utf8');
+      data['.mcp.json']=carryPaths(data['.mcp.json'],(repoint?readSmall:ownText)(path.join(row.source,market.plugin,'.mcp.json')));
       for(const [relative,body] of Object.entries(data)) asset(plugin,relative,body);
       const oldEntry=market.doc.plugins[0];
       asset(loc,market.relative,json({...market.doc,plugins:[{...oldEntry,...(Object.hasOwn(oldEntry,'version')?{version}:{})}]}));
@@ -260,9 +273,9 @@ function installedPlugin(settings,h,{name,source,market},read) {
   const rows=parse(read(path.join(settings,'.claude/plugins/installed_plugins.json')).text??null)?.plugins?.['dalan@'+name];
   const plugin=Array.isArray(rows)&&rows.length?pluginAt(h,path.join(source,market.plugin),read):null;
   if(!plugin) return null;
-  // One plugin can be installed for the person and again for a project: name the oldest saved copy.
-  const saved=rows.map(row=>row?.version).filter(versionOK).sort(compareVersions)[0];
-  return {...plugin,...(saved&&saved!==plugin.version?{saved}:{})};
+  // One plugin can be installed for the person and again for a project.
+  const saved=[...new Set(rows.map(row=>row?.version).filter(version=>versionOK(version)&&version!==plugin.version))].sort(compareVersions).slice(0,5);
+  return {...plugin,saved};
 }
 // A plugin built by hand can carry a number of its own (1.0.1), which says nothing about its age. Then its files decide.
 const claudeScripts=['session-start-inbox.mjs','user-prompt-present.mjs'];
@@ -270,7 +283,8 @@ const expectedFiles={codex:codexFiles,claude_code:()=>({...claudeFiles(),
   ...Object.fromEntries(claudeScripts.map(name=>[name,fs.readFileSync(new URL('../integrations/harnesses/claude/'+name,import.meta.url),'utf8')]))})}, expected={};
 function sameFiles(h,folder,read) {
   try { expected[h]??=Object.entries(expectedFiles[h]()).filter(([name])=>name!==pluginManifest[h]); } catch { return null; }
-  const found=expected[h].map(([name,body])=>{const {text,unreadable}=read(path.join(folder,name));return unreadable?null:text===body;});
+  const found=expected[h].map(([name,body])=>{const {text,unreadable}=read(path.join(folder,name));return unreadable?null:
+    name==='.mcp.json'&&text!==undefined?isDeepStrictEqual(parse(text),JSON.parse(carryPaths(body,text))):text===body;});
   return found.includes(false)?false:found.includes(null)?null:true;
 }
 const looksLikeDalan=(h,text)=>h==='codex'?/^[ \t]*\[marketplaces\.[^\]\n]*dalan/m.test(text):Object.keys(parse(text)??{}).some(name=>name.includes('dalan'));
@@ -300,8 +314,9 @@ export function requesterPluginStatus(home,bridgeVersion,{account=accountHome(ho
     const comparable=installed&&versionOK(bridgeVersion)&&compareVersions(installed.version,bridgeVersion)<=0;
     const matches=!installed?null:comparable?installed.version===bridgeVersion:sameFiles(h,installed.folder,read);
     return {state:'found',marketplace:row.name,marketplace_version:versionOK(offered)?offered:null,installed_version:installed?.version??null,matches_bridge:matches,
-      ...(versionOK(offered)&&offered!==bridgeVersion?{marketplace_differs_from_bridge:true}:{}),...(installed?.saved?{saved_copy_version:installed.saved}:{}),
+      ...(versionOK(offered)&&offered!==bridgeVersion?{marketplace_differs_from_bridge:true}:{}),...(installed?.saved?.length?{saved_copy_versions:installed.saved}:{}),
       ...(comparable&&!matches?{installed_older_than_bridge:true}:{}),...(installed&&!comparable?{numbered_above_bridge:true}:{}),
+      ...(registered(home,h,settings,settings===home?readSmall:ownText).length===1?{update_builds_folder:true}:{}),
       // The folder of this release, when the update has built it: refresh from there.
       ...(row.source!==target&&dalanMarket(h,target,row.name,textOf)?{refresh_folder:target}:{})};
   };

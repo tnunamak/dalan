@@ -45,14 +45,14 @@ function pluginWords(plugin, key, label) {
     return `can't tell whether it is up to date. If you use Dalan in ${label}, open its plugin settings, ${available ? `update Dalan to ${available} if it is older` : 'update Dalan if an update is offered'}, then start a new session.`;
   const own = plugin.numbered_above_bridge === true, outdated = pluginOutdated(plugin);
   const match = plugin.matches_bridge ? own ? 'a higher number than Dalan, but the files of this release' : 'matches bridge' : own ? 'a higher number than Dalan, and other files than this release' : outdated ? 'older than bridge' : 'does not match bridge';
-  const commands = outdated && pluginCommands(plugin, key), saved = plainVersion(plugin.saved_copy_version);
+  const commands = outdated && pluginCommands(plugin, key), saved = (Array.isArray(plugin.saved_copy_versions) ? plugin.saved_copy_versions : []).filter(plainVersion);
   // An update helps only when the folder it installs from offers another version; one set up by hand can stay old.
   const advice = !outdated ? '' : commands ? `. Run ${commands}, then start a new session.`
     : !available || available !== plugin.installed_version && plugin.marketplace_differs_from_bridge !== true
       ? `. Update the Dalan plugin in ${label}, then start a new session.${available ? '' : ` If the update finds nothing newer, point ${label}'s Dalan marketplace at this version's plugin folder and update again.`}`
-      : `. An update there does not bring this release: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session. The next Dalan update builds that folder.`;
+      : `. An update there does not bring this release: point ${label}'s Dalan marketplace at this version's plugin folder, update the plugin, then start a new session.${plugin.update_builds_folder ? ' The next Dalan update builds that folder.' : ''}`;
   return `installed ${plainVersion(plugin.installed_version) ?? 'unknown'} (${match}); ${available ? `marketplace ${available}` : 'available version not readable'}${advice}`
-    + (saved && !outdated ? `. The copy that Claude Code saved is ${saved}, and an older Claude Code loads that copy. To refresh it, run claude plugin update ${shellQuote(`dalan@${plugin.marketplace}`)}` : '');
+    + (saved.length && !outdated ? `. Claude Code also saved ${saved.join(' and ')}, and an older Claude Code loads that copy. To refresh it, run claude plugin update ${shellQuote(`dalan@${plugin.marketplace}`)}; for a copy saved for one project, run it in that project's folder` : '');
 }
 
 const countOf = (counts, status) => (counts ?? []).find(c => c.status === status)?.count ?? 0;
