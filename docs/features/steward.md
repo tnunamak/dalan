@@ -30,7 +30,7 @@ A job that says nothing about publication comes back as a patch, and someone has
 - **Which jobs.** A code change that asks for no publication, is tested on your computer by your [owner check](check-setup.md), starts from one public GitHub repository, and does not continue an earlier job. Its target branch must be one of `branches`; a job that names no branch gets the first one. The permission in `materialize.json`, the publisher login and the worker's publication grant must already cover the repository. `auto_draft` adds no permission.
 - **The requester knows.** The answer to the hand-over says that a draft will be opened and against which branch (`automatic_draft`). To refuse it, send the job with `--publication patch_only`. A job handed over while the setting or the steward's timer was off stays a patch, also when you turn them on later.
 - **What the public sees.** The changed files, the base and head commits, and the result of your check. The title is made from the file names. The job's title, brief, ID, report and notes are not shown, because nobody wrote them for the public. A patch with a secret, or with a path or the name of this computer, is not published.
-- **What stays a patch.** A patch that changes anything under `.github`, one whose check failed, and one whose worker was asked to push by itself.
+- **What stays a patch.** A patch that changes anything under `.github` (also when the job asked for a draft by name), one whose check failed, and one whose worker was asked to push by itself.
 - **What runs on GitHub.** The branch is in your repository, not in a fork. As soon as it is pushed, before anyone reads the change, the workflows that run on `push` or `pull_request` run the code that the worker wrote, and they can get your repository's secrets. Refusing changes under `.github` does not prevent this: a test, a build script or `package.json` that a workflow runs is enough. [Check your workflows](#before-you-turn-it-on-check-your-workflows) before you turn the setting on. The same holds for a draft that a job asked for by name.
 - **Not too many.** At most `max_open` of these drafts are open at one time (default 5). The next job waits until you merge or close one, and after 3 days it stays a patch. When GitHub does not say how many are open, none is opened.
 - **To stop.** Take `auto_draft` out of `steward.json`. Dalan reads it again right before each write, so no further draft is opened. A job that waited stays a patch.
@@ -50,13 +50,13 @@ As an example, this is the answer for Dalan's own repository (25 December 2026).
 | Public scan | Always (`pull_request`) | Read the code | The same on one machine, up to 10 minutes. The scan itself comes from the branch, so a pass proves nothing if the patch changes it. |
 | Stranger walk | When the patch changes one of the files it lists, such as `package.json` or `src/setup.mjs` | Read the code | The same on Linux and Mac machines, up to 15 minutes each. One job also opens a public address through a relay on the internet, without an account of the owner. |
 | README first command | When the patch changes `README.md` | Read the code | Run the first command block of the changed `README.md` on a Linux and a Mac machine, up to 5 minutes each. |
-| Publish | No. A pull request starts it only when it changes `publish.yml`, and `auto_draft` refuses changes under `.github` | Publish to npm | Nothing. For a draft that a job asked for by name, see below. |
+| Publish | No. A pull request starts it only when it changes `publish.yml`, and the steward publishes no change under `.github` | Publish to npm | Nothing. |
 | Release | No. A person starts it, on `main` only | Read; it asks for a release login that can write | Nothing. It reads no cache and no file of another workflow. |
 
 Two things follow:
 
 - **A green check is not a review.** The tests and the scan run as the patch wrote them. Read changes to tests, scripts and `package.json` before you trust the result.
-- **A draft asked for by name may change files under `.github`.** Give the publisher login no permission for workflows: then GitHub refuses a branch that adds or changes a workflow file. GitHub documents an exception for some logins, a file that another branch already holds unchanged. So do not let a job that asks for a draft write in `.github/workflows`.
+- **The steward publishes no change under `.github`,** also when a job asked for a draft or a branch by name. It tells you once, with the command to publish it by hand after your review. When you do that, the changed workflow runs as soon as the branch is on GitHub. A publisher login without the permission for workflows makes GitHub refuse a branch that adds or changes a workflow file.
 
 ### A result you already dealt with
 

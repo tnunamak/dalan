@@ -125,7 +125,7 @@ export function writeLastPass(dir, summary) {
   privateDir(dir);
   const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0, ...summary.counts };
   const body = { schema_version: 1, started_at: summary.started_at, finished_at: summary.finished_at, version: summary.version,
-    policy_sha256: summary.policy_sha256, ok: summary.ok, period_seconds: PASS_PERIOD_SECONDS, counts, errors: summary.errors ?? [] };
+    policy_sha256: summary.policy_sha256, ok: summary.ok, period_seconds: PASS_PERIOD_SECONDS, counts, errors: summary.errors ?? [], refused: summary.refused ?? [] };
   writeAtomic(path.join(dir, 'last-pass.json'), JSON.stringify(body, null, 2) + '\n');
   return body;
 }

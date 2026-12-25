@@ -28,7 +28,7 @@ const no = code => ({ code });
  * `autoDraft` reads the owner's auto_draft setting now. A job that asked for nothing is published only while that setting names its branch.
  * `decision` is the latest decision on the result, read in the same transaction. Nothing is published on its own after the requester dealt
  * with the result: not at the start, not when a stopped publication resumes, not between the branch and the draft. `automatic` is how the
- * steward says that no person asked for this write; it can only add this refusal. A person (or their agent) who names the job in
+ * steward says that no person asked for this write; it can only add this refusal, and is needed for a job of the owner's setting. A person (or their agent) who names the job in
  * `dalan materialize` or dalan_publish makes a newer choice than the decision, for example to publish what they first applied and tried.
  * Without `write` the proof is only an answer to "may this start?" (bound_to_write false); reserve and check always pass their write.
  */
@@ -41,10 +41,13 @@ export function issuePublicationProof({ db, got, effect, bar, write = null, auto
   if (!source || source.operation !== declared || !EFFECTS.includes(declared) || !EFFECTS.includes(effect) ||
       effect === 'draft' && declared !== 'draft') return no('publication_not_requested');
   if (!source.base_ref) return no('publication_binding_unavailable');
+  // Only the steward acts on the owner's setting and counts its drafts; for anyone else the job asked for nothing. The rule
+  // is kept here, as every rule that must hold for each caller.
+  if (result.requirements.publication_by !== undefined && !automatic) return no('publication_intent_not_declared');
   // The worker of a job that was asked to push opens the change itself; a second one would only repeat it.
   if (result.requirements.publication_by !== undefined && (result.requirements.publication_by !== OWNER_SETTING || got.worker_push ||
       !autoDraft?.(input?.github_repo, id)?.branches.includes(source.base_ref))) return no('automatic_draft_off');
-  if (dealtWith(decision) && (automatic || result.requirements.publication_by === OWNER_SETTING)) return no('result_already_decided');
+  if (dealtWith(decision) && automatic) return no('result_already_decided');
   if (foreignContent(db, id, assignment)) return no('content_origin_not_public');
   const sealed = readPublicationSealedPatch(db, id);
   if (!sealed || !/^[a-f0-9]{40}$/.test(input.base_sha) || checkReceiptProblem(got, { id, sha256: sealed.patch_sha256, baseSha: input.base_sha })) return no('check_receipt_absent');

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { untrustedFolders } from '../../src/delegated-materialized-candidate.mjs';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../../src/demo-worker.mjs';
 import { markTestHuman } from '../../src/human-confirmation.mjs';
 import { reservedPort } from '../../src/test-support/port.mjs';
@@ -23,6 +24,8 @@ export const REPO = 'example-owner/example-repo';
 export async function draftBridge() {
   const source = path.resolve(import.meta.dirname, '../..'), REMOTE = `https://github.com/${REPO}.git`;
   fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true, mode: 0o700 });
+  const open = untrustedFolders(path.join(os.homedir(), '.tmp'));
+  if (open.length) throw new Error(`this test cannot run here: the owner's check refuses a folder that its group or others can write (${open.join(', ')}). Run the test with umask 022 and a new scratch folder`);
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'pp-'))), home = path.join(root, 'h'), config = path.join(home, '.config/dalan'), data = path.join(home, '.local/share/dalan');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 });
   for (const key of Object.keys(process.env)) if (/^GIT_/.test(key)) delete process.env[key];

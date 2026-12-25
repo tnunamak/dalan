@@ -57,9 +57,11 @@ A job that declares no publication can still get a draft, when `steward.json` ha
 
 #### The requester's decision
 
-`issuePublicationProof` also reads the latest decision, in the transaction of each reserve and check. So a start, a resume and the step from the branch to the draft share one rule: after a decision other than `accepted`, nothing is published on its own (`result_already_decided`). The steward marks each of its questions and writes `automatic`; the mark can only add this refusal, never remove one.
+`issuePublicationProof` also reads the latest decision, in the transaction of each reserve and check. So a start, a resume and the step from the branch to the draft share one rule: after a decision other than `accepted`, nothing is published on its own (`result_already_decided`). The steward marks each of its questions and writes `automatic`; the mark can only add this refusal. A job of the owner's setting is for the steward only: without the mark the proof answers `publication_intent_not_declared`.
 
 A person's `dalan materialize` or an agent's `dalan_publish` is not marked, on purpose. It names one job after the decision, so it is the newer choice, and it is in use: apply a result, try it, then publish it. A job of the owner's setting is refused there, because the steward alone counts those drafts.
+
+A patch that changes anything under `.github` is refused in the steward's own program (`github_files_changed`), whoever asked for the draft.
 
 A decision between the branch and the draft ends the publication. The branch stays, because the steward has no right to delete on GitHub, and the owner is told once.
 
