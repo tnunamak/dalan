@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.122
+
+A job that you cancel stays cancelled, and a job whose question you answer goes on.
+
+### Changes
+
+- **A cancelled follow-up no longer runs.** If you cancelled a follow-up job at the moment its first job ended, Dalan said "cancelled", and a worker could take it anyway. A follow-up of that follow-up now ends too.
+- **An answer counts after the deadline.** If you answered a worker's question after the job's deadline, the job waited forever and no worker was offered it. Now it is offered again. While another question of the job is open, the deadline stays.
+- **A result that arrives just after a restart is taken.** If a job's time ran out while Dalan was down, Dalan refused the finished result of its worker for a while. Now the worker that holds the job can deliver it at once.
+- **Waiting on a job that a correction replaced ends at once,** not at the time limit.
+- **Alerts come again.** After one "recovered" message that may not have arrived, Dalan stayed silent when the same problem came back. Notices of deleted jobs no longer hold up newer ones.
+- **On a Mac, `dalan service` no longer reports an error when the service stops a moment late.**
+- **`dalan service go-back` checks the saved release first,** and changes nothing if it is not the one in the record.
+- **Letters such as é or 你 in a long answer are no longer damaged** on the way to your terminal or agent.
+- **In a trial, `dalan apply` prints commands that work for the trial.** Dalan also knows when it runs through `pnpm dlx`, and then tells you to install it before you set up the service.
+- **Clearer words:** a worker is told when a job waits in the queue again, `dalan worker run` says when the agent did not report tests, and it says how to check a service that is not complete.
+- **Codex passes the name of its thread to Dalan** when T3 Code runs it. Update the Dalan plugin in Codex to get this.
+- **Short keys after "Basic" are hidden too,** from 12 characters on, when they mix letters and digits.
+
 ## 0.9.121
 
 Files with passwords and keys are better protected from the agents that work for you, and an `.env.example` no longer stops a job.
