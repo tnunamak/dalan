@@ -1,11 +1,13 @@
 // How long each worker is usually quiet, learned from its own pauses, so that a stop is noticed for a worker that asks every
 // minute, one that Dalan wakes and one that comes once an hour, without a list of names or a setting.
-// A sign is a call for work or work itself. Reading the tool list or a T3 thread is none: another program with the same login does that.
+// A sign is a call for work or work itself. Reading the tool list or a chat thread is none: another program with the same login does that.
 const MIN = 60_000, DAY = 24 * 60, KEEP_MIN = 14 * DAY;
 export const PAUSE_MIN = 5;                    // calls at most this many minutes apart are one visit
 const USUAL = 0.98, MIN_PAUSES = 12, MIN_RECORD_MIN = 12 * 60;
 const LEAST_MIN = 75, MOST_MIN = DAY, GRACE_MIN = 10;
-const SIGN = "count>0 AND tool<>'list_tools' AND tool NOT GLOB 't3_*'";
+const SIGNS = ['list_pending', 'claim', 'get', 'list_files', 'read_file', 'artifact_chunk', 'checkpoint', 'progress', 'apply_patch', 'run_check',
+  'workspace_result', 'ask_question', 'consume_answer', 'ack_message', 'finish', 'release'];
+const SIGN = `count>0 AND tool IN ('${SIGNS.join("','")}')`;
 const minuteOf = ms => Math.floor(ms / MIN);
 
 export function ensureWorkerPausesTable(db) {
@@ -21,7 +23,7 @@ export function lastSignMinute(db, worker) {
 
 // Before a call is recorded: the pause that it ends. A pause in which Dalan was away says nothing about the worker.
 export function recordPause(db, worker, tool, nowMs) {
-  if (tool === 'list_tools' || tool.startsWith('t3_')) return;
+  if (!SIGNS.includes(tool)) return;
   const last = lastSignMinute(db, worker), now = minuteOf(nowMs);
   if (last === null || now - last <= PAUSE_MIN || last * MIN + MIN <= awakeSince(db)) return;
   db.prepare('INSERT OR IGNORE INTO worker_pauses(worker,started_minute,minutes) VALUES(?,?,?)').run(worker, last, now - last);

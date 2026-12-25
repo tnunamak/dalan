@@ -21,10 +21,11 @@ function fixture(t,worker='w') {
   const h={store,sent,file:join(dir,'bridge.db'),get now(){return now;},
     call:(tool='list_pending')=>store.recordWorkerCall(conn.subject,tool,worker),
     tick:()=>checkAlerts(store,()=>{},{alert:async(title,body)=>{if(/worker_(silent|cannot_work|break)/.test(body))sent.push([title,body]);return true;}}),
-    // Dalan looks every minute; here every five, which is still "without a break", or every minute where a test counts them.
-    pass:async(minutes,step=5)=>{for(let i=0;i<minutes;i+=step){now+=step*MIN;await h.tick();}},
+    // Dalan looks every minute. Here it is awake every five minutes, which is still "without a break", and looks at every one of them,
+    // or only every half hour where nothing depends on the exact minute.
+    pass:async(minutes,look=minutes<6*HOUR?5:30)=>{for(let i=5;i<=minutes;i+=5){now+=5*MIN;watchTick(store.db,now);if(i%look===0)await h.tick();}},
     // `visits` calls, each `every` minutes after the one before.
-    visits:async(visits,every)=>{for(let i=0;i<visits;i++){await h.pass(every);h.call();}},
+    visits:async(visits,every)=>{for(let i=0;i<visits;i++){await h.pass(every,Math.min(every,30));h.call();}},
     away:minutes=>{now+=minutes*MIN;},
     rhythm:()=>workerRhythm(store.db,worker,now),
     screen:()=>formatStatusScreen(store.status(),{home:'fixture',now})};
@@ -59,7 +60,7 @@ test('one missed visit, a new worker and a worker without a rhythm cause no mess
 
 test('a worker that Dalan wakes is reported with no job waiting, by its own pauses',async t=>{
   const h=fixture(t); h.call();
-  h.store.db.prepare("INSERT INTO subscriptions(id,principal,url,args,secret,expires_at,verified_at,worker) VALUES('sub_fixture','p','https://worker.example.com/','{}','x','2027-12-01T00:00:00.000Z','2026-12-14T00:00:00.000Z','w')").run();
+  h.store.subscribe('sub_fixture','http://127.0.0.1:1/hook','fixture-signing-value','2027-12-01T00:00:00.000Z',conn.subject,'w');
   await h.visits(60,15);
   assert.equal(h.store.workerMode('w').evidenced_mode,'push');
   await h.pass(70);
@@ -92,7 +93,7 @@ test('time in which Dalan was away is neither silence nor a pause',async t=>{
 
 test('no message for a worker that was switched off, is paused, on a break, declared manual, removed or at work',async t=>{
   const quiet=async(name,after)=>{const h=fixture(t); h.call(); await h.visits(24,60); await after(h); await h.pass(8*HOUR); assert.deepEqual(h.sent,[],name);};
-  await quiet('no places',h=>h.store.setPoolCap('w',0,h.store.pools().pools.find(p=>p.pool==='w').generation,'fixture'));
+  await quiet('no places',h=>h.store.setPoolCap('w',0,h.store.pools().pools.find(p=>p.pool==='w').generation,'operator'));
   await quiet('pause',h=>h.store.setPause('fixture',24*60*MIN));
   await quiet('break',h=>h.store.setBreak('fixture',null,undefined,'w'));
   await quiet('manual',h=>declareWorkerMode(h.store.db,'w','manual',h.now));
