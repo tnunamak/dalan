@@ -343,7 +343,7 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   // A status with no planned work is a result field, not a terminal obligation.
   if(checkable) insert.run(receipt,requestId,'verification','open',receipt+':verification',null,at,at);
   // Settled with the same state mapping as the owner check's follow-up: an unrun check is not a failed one.
-  else if(frozen) insert.run(receipt,requestId,'verification',verificationObligationState(fields.verification,{terminal:true}),receipt+':verification',
+  else if(frozen&&fields.verification.reason!=='no_change_to_check') insert.run(receipt,requestId,'verification',verificationObligationState(fields.verification,{terminal:true}),receipt+':verification',
     JSON.stringify({state:'not_run',reason:fields.verification.reason}),at,at);
   else if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
     fields.verification.state==='passed'?'done':'failed',receipt+':verification',JSON.stringify(fields.verification),at,at);
@@ -477,7 +477,9 @@ export function readDelegatedResult(db,receipt) {
     // Old stores wrote no-op rows; do not expose them as success or refusal.
     .filter(({kind,operation_id})=>!(kind==='verification'&&fields.verification.state==='not_run'&&operation_id!==receipt+':verification')&&
       !(kind==='landing'&&fields.landing.state==='not_requested'))
-    .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
+    .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}))
+    .filter(o=>!(o.kind==='verification'&&o.state==='refused'&&fields.verification.state==='not_run'&&
+      fields.verification.reason==='no_change_to_check'&&o.receipt?.state==='not_run'&&o.receipt.reason==='no_change_to_check'));
   const landing=obligations.find(o=>o.kind==='landing'&&o.receipt?.operation_id===o.operation_id);
   if(landing) {
     fields.landing=observed(landing.state==='done'?'published':landing.state==='indeterminate'?'indeterminate':'pending',landing.receipt);

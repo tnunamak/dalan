@@ -7,6 +7,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
+import { withConsumer } from '../src/test-support/fixture-consumer.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
@@ -35,7 +36,7 @@ function fixture(t) {
 function start(store,id) {
   const payload={schema_version:1,request_id:id,brief:'Record local structured receipt fixtures',
     inputs:[],execution_scope:'implementation',expected_output:'fixture',scope_paths:['src']};
-  store.submit(payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,worker,'worker');
+  store.submit(...withConsumer(Store,[payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,worker,'worker'],'owner-digest'));
   return store.claim(id,'fixture',subject,10,null,worker,'first',10000);
 }
 // The bridge turns back the first blocked finish of a sealed patch once per claim (it should be filed as completed);
@@ -616,7 +617,15 @@ test('a frozen job that sealed no change settles as nothing to check, not a mate
   assert.equal(await workspace.scheduleCommittedMaterialization(id,receipt.receipt_id,async()=>{launched=true;return null;}),null);
   assert.equal(launched,false);
   assert.deepEqual([result().verification.state,result().verification.reason],['not_run','no_change_to_check']);
-  assert.equal(result().obligations.find(o=>o.kind==='verification')?.receipt?.reason,'no_change_to_check');
+  assert.equal(result().obligations.find(o=>o.kind==='verification'),undefined);
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(receipt.receipt_id).n,0);
+  // Earlier versions recorded a no-change refusal. Keep that durable row but do not display it as an obligation.
+  const at=store.stamp();
+  store.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
+    VALUES(?,?,'verification','refused',?,?,?,?)`).run(receipt.receipt_id,id,receipt.receipt_id+':verification',JSON.stringify({state:'not_run',reason:'no_change_to_check'}),at,at);
+  assert.equal(result().verification.reason,'no_change_to_check');
+  assert.equal(result().obligations.find(o=>o.kind==='verification'),undefined);
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(receipt.receipt_id).n,1);
 });
 // M-342: an owner check needs a candidate. Without one the result settles at intake, so it never reads pending.
 test('a frozen job with no candidate to check settles at intake as typed not_run',async t=>{
@@ -644,7 +653,8 @@ test('a frozen job with no candidate to check settles at intake as typed not_run
     assert.deepEqual([result.verification.state,result.verification.reason],['not_run',expected],shape);
     const obligation=result.obligations.find(o=>o.kind==='verification');
     // R-136: an unrun check is not a failed one; intake maps it as the owner check's follow-up does.
-    assert.deepEqual([obligation?.state,obligation?.receipt],['refused',{state:'not_run',reason:expected}],shape);
+    if(expected==='no_change_to_check') assert.equal(obligation,undefined,shape);
+    else assert.deepEqual([obligation?.state,obligation?.receipt],['refused',{state:'not_run',reason:expected}],shape);
     assert.equal(store.verificationSettling(id),false,shape);
   });
 });
