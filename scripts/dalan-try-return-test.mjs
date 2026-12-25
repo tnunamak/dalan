@@ -4,10 +4,12 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession } from '../src/demo-worker.mjs';
-import { tryInternals } from '../src/try.mjs';
+import { nextSteps, tryInternals } from '../src/try.mjs';
+import { placeExample } from '../src/trial-example.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { dalanBin, liveTry, runCwd, tryUrl } from '../src/test-support/try-world.mjs';
 
@@ -131,4 +133,16 @@ test('a first job that no worker took is withdrawn at the next start, so a worke
   }
   assert.notEqual(ids[0], ids[1]);
   assert.deepEqual(statuses, ['cancelled', 'queued']);
+});
+
+test('a later trial keeps a repaired example, and then does not say that its tests fail', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-example-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const steps = () => nextSteps({ agent: null, home, cli: 'dalan', ownCommand: (...words) => words.join(' '), example: placeExample(home) });
+  assert.match(steps(), /two of three tests fail:/);
+  const cart = path.join(home, 'example/src/cart.js');
+  fs.writeFileSync(cart, 'export const repaired = true;\n');
+  assert.doesNotMatch(steps(), /two of three tests fail/);
+  assert.match(steps(), /was changed in an earlier trial/);
+  assert.equal(fs.readFileSync(cart, 'utf8'), 'export const repaired = true;\n');
 });

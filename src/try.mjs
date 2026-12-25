@@ -25,7 +25,7 @@ import { beginPairing, DEMO_REDIRECT, workJob, workRepositoryJob } from './demo-
 import { writeWorkerInstructions } from './worker-instructions.mjs';
 import { adminSocketPath, adminSocketPathError } from './admin-socket.mjs';
 import { waitForChildExit } from './child-exit.mjs';
-import { placeExample } from './trial-example.mjs';
+import { exampleLine, placeExample } from './trial-example.mjs';
 import { githubCloneOverrideKey } from './projects.mjs';
 import { clockStopRemedy, W4_CLOCK_REQUALIFY_MS } from './w4-clock.mjs';
 
@@ -456,7 +456,7 @@ export const firstQuestion = who => `"npm test fails. Have ${who} fix it with Da
 // After the first job, when the worker is proved: what is left before the agent that a person works in can send it a real job.
 export const nextSteps = ({ agent, home, cli, ownCommand, example }) => `
 Next, have it fix something. Open another terminal:
-1. Go to a small example project, where two of three tests fail:
+1. ${exampleLine(example)}
 ${commandLine(`cd ${shellQuote(example)}`)}
 2. Connect the agent that you work in. ${connectAgent({ agent, home, cli, ownCommand })}
    Other agents: ${docsUrl('docs/clients/README.md')}

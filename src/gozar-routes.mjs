@@ -152,7 +152,7 @@ export function describeTemporaryAddress(candidate, { ends }) {
     `- Who can read it: ${reads}`, '  An agent gets in only with the private link and after you approve its code here.',
     `- Cost: ${price}; ${account}.`, `- How to end it: ${ends}`,
     '', `The terms of ${candidate.display.label}:`,
-    `Address: ${p.address.stability} (${p.address.scope}${p.address.conditions.length ? `; ${p.address.conditions.join('; ')}` : ''}); ends TLS at: ${p.traffic.tlsTermination}`,
+    `Address: ${p.address.stability} (${p.address.scope}${p.address.conditions.length ? `; ${p.address.conditions.join('; ')}` : ''}); ends TLS at: ${p.traffic.tlsTermination}; lifetimes: ${p.lifetimes.join(', ')}${p.traffic.providerCanReadPayload === false && p.traffic.readers.length ? `; traffic readers: ${readers}` : ''}`,
     ...describeDisclosure(candidate), ''];
 }
 

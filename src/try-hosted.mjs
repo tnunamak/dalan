@@ -25,7 +25,7 @@ import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
-import { placeExample } from './trial-example.mjs';
+import { exampleLine, placeExample } from './trial-example.mjs';
 import { describeProofFailure, describeRouteError, routeCheckLog } from './try-route-log.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -60,8 +60,8 @@ export function realJobSteps({ worker, left, connect, claude, question, folder }
   return `
 It works: ${who} did a job for you. ${left === null ? 'Until you stop this trial' : `For at most ${left} more`}, you can send it real jobs.
 Whoever provides the address may be able to read what passes through it, so keep private code out of this trial.
-1. Open another terminal and go to a small example project, where two of three tests fail:
-${folder}
+Open another terminal.
+1. ${folder}
 2. Connect the agent that you work in. ${connect}
 ${claude ? '   If Claude Code says that "dalan" exists already, run this first, then the line above again:\n  claude mcp remove dalan --scope local\n' : ''}   Other agents: ${docsUrl('docs/clients/README.md')}
 3. Start that agent there and ask it: ${question(worker ?? 'another agent')}
@@ -683,7 +683,7 @@ async function runHostedAttempt({ options, env, out, input, signal, errorContext
           claudeShown = agent?.program !== 'opencode';
           say(realJobSteps({ worker: displayFor(connection.redirect_uri)?.name ?? null, left: trialEndsAt === null ? null : timeLeft(trialEndsAt - clock.now()),
             connect: connectAgent({ agent, home, cli, ownCommand }), claude: claudeShown, question: firstQuestion,
-            folder: commandLine(`cd ${shellQuote(placeExample(home))}`) }));
+            folder: `${exampleLine(placeExample(home))}\n${commandLine(`cd ${shellQuote(placeExample(home))}`)}` }));
           await untilStopRequested();
         }
         break;

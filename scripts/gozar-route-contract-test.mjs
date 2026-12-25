@@ -433,6 +433,7 @@ test('the question before a temporary address says who can read it, the cost and
     assert.ok(['- Who can read it: ', '- Cost: ', '- How to end it: press Ctrl-C here.'].every(start => lines.slice(1, 5).some(line => line.startsWith(start))), text);
     for (const line of describeDisclosure(candidate)) assert.ok(text.includes(line), line);
     for (const condition of candidate.properties.address.conditions) assert.ok(text.includes(condition), condition);
+    for (const fact of [...candidate.properties.traffic.readers, `lifetimes: ${candidate.properties.lifetimes.join(', ')}`]) assert.ok(text.includes(fact), fact);
     assert.ok(text.includes(`ends TLS at: ${candidate.properties.traffic.tlsTermination}`), 'the release walk looks for these words');
   }
   const [candidate] = candidates, traffic = candidate.properties.traffic;
