@@ -95,6 +95,10 @@ export function unreadByReaderLine(byReader) {
 // One plain line per delivery route: how far it is proven and what it can read back.
 export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
 
+// When a pause ends by itself, in words; a service older than 0.9.120 reports no end.
+const pauseEnds = status => Number.isNaN(Date.parse(status?.paused_until)) ? ''
+  : ` until ${new Date(status.paused_until).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -102,7 +106,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const oldestMs = queuedWorkers.length === 1 ? status?.oldest_queue_age_ms ?? null : null;
   const workers = byWorker.map(([name, w]) => workerLine(name, w, { now, oldestMs: queuedWorkers[0]?.[0] === name ? oldestMs : null }));
   const paused = status?.paused === true;
-  const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
+  const lines = [`Bridge: ${paused ? `running, paused${pauseEnds(status)}` : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
   const point=status?.recovery_point;
   if(point?.enforced===false&&['checking','held'].includes(point.state))
@@ -218,7 +222,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
   const late = oldestMs !== null && oldestMs > WAITING_TOO_LONG_MS ? waiting.filter(w => w.sinceCall === null || w.sinceCall > WAITING_TOO_LONG_MS || (w.stalled && !w.capacityFull)) : [];
 
   let state = 'Dalan is working.', todo = 'nothing. To send a job: ' + `${cli} submit --help`;
-  if (paused) { state = `Dalan is running but paused, so no job is handed out${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}.`; todo = `${cli} resume`; }
+  if (paused) { state = `Dalan is running but paused${pauseEnds(status)}, so no job is handed out${status.pause_reason ? ` (${terminalSafeLine(status.pause_reason)})` : ''}.`; todo = `${cli} resume`; }
   else if (holding) { state = 'Dalan is running, but new jobs wait until a backup is verified.'; todo = `${cli} backup`; }
   else if (!workers.length) { state = 'Dalan is running, but it has no worker yet.'; todo = `${cli} worker add NAME, then ${cli} connect start --worker NAME`; }
   else if (never.length === workers.length) { state = `Dalan is running, but no worker has connected yet.`; todo = `connect one: ${cli} connect start --worker ${never[0].name} (steps: ${CONNECT_URL})`; }
@@ -289,7 +293,7 @@ export function statusVerdict(status, { now = Date.now(), cli = 'dalan' } = {}) 
   }).map(([name]) => name);
   const paused = status?.paused === true;
   const healthy = !paused && connected.length > 0;
-  const summary = paused ? `Not healthy: the bridge is paused, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
+  const summary = paused ? `Not healthy: the bridge is paused${pauseEnds(status)}, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
     : !byWorker.length ? 'Not healthy: the bridge is running, but no worker is set up, so a job you queue will wait.'
       : !connected.length ? `Not healthy: the bridge is running, but no worker is connected (${byWorker.map(([name, w]) => w.wake_mode?.runner === 'stopped' ? `the runner of ${name} is not running` : `${name} has not called in the last 10 minutes`).join(', ')}), so a job you queue will wait.`
         : agent ? `Healthy: the bridge is running and ${agent.agent} is connected, signed in from ${agent.signed_in_from}. In this trial its worker name is "${agent.worker}"${agent.name_not_accepted ? `. ${agent.name_not_accepted}` : ", and dalan_submit also takes the agent's own name."}`

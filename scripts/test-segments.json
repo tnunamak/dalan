@@ -1018,5 +1018,7 @@
   "node --test src/exposure-mark-bounded.test.mjs",
   "node --test src/hidden-text.test.mjs",
   "node --test scripts/dalan-try-slow-read-test.mjs",
-  "node scripts/history-thread-test.mjs"
+  "node scripts/history-thread-test.mjs",
+  "node --test src/operator-pause.test.mjs",
+  "node scripts/pause-end-test.mjs"
 ]

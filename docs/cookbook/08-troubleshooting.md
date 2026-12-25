@@ -22,7 +22,7 @@ dalan worker list WORKER    # does the worker have the repositories the job need
 dalan breaks --json         # is a usage break holding re-wakes?
 ```
 
-A paused bridge holds dispatch until `dalan resume`. If the job must move now, cancel it and resubmit: `dalan cancel REQUEST_ID --reason "stuck"`.
+A paused bridge holds dispatch until the pause ends, which `dalan status` shows, or until `dalan resume`. If the job must move now, cancel it and resubmit: `dalan cancel REQUEST_ID --reason "stuck"`.
 
 ## A refused job
 

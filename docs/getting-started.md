@@ -265,7 +265,7 @@ The same grant lets a job return a patch. Save this as `change-job.json`, with y
 dalan submit --worker assistant --execution none --consumer owner-digest --file change-job.json --wait
 ```
 
-`--execution none` means no tests run on your computer. To get changes back tested, [turn on tested results](features/tested-results.md).
+`--execution none` means that no tests are asked for: the worker still changes files and hands in a patch, and says that no tests ran. Without the option, the worker may also run tests on its own machine. To get changes back tested, [turn on tested results](features/tested-results.md).
 
 ### Apply or publish a patch
 

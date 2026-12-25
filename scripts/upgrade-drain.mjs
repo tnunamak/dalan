@@ -120,7 +120,9 @@ async function main() {
   if(before.paused)console.log(`Claims were already paused${before.pause_reason?` (${before.pause_reason})`:''}; this drain leaves that pause as it is.`);
   else {
     pausedByRun=true;
-    if(cli('pause','--reason','upgrade drain')?.paused!==true)fail('dalan pause did not report claims as paused.');
+    // The pause must outlast the drain and the restart after it: 60 minutes (the default) unless the drain itself may take longer.
+    const minutes=Math.min(1440,Math.ceil(timeoutMs/60000)+60);
+    if(cli('pause','--reason','upgrade drain',...(timeoutMs>1800000?['--for',`${minutes}m`]:[]))?.paused!==true)fail('dalan pause did not report claims as paused.');
     console.log('Claims paused. New submissions are still accepted while the drain waits.');
   }
   while(true) {
@@ -135,7 +137,7 @@ async function main() {
   }
   console.log('No unexpired claims remain. An expired lease revokes its old claim ID but does not prove its process stopped; the new service will sweep the row back to the queue, where the claimant can resume the work only with a fresh claim epoch after stopping the old run.');
   pausedByRun=false;
-  console.log('Stop the old service, update the code, start the new service with the same HOME and configuration, then run `dalan resume` to release the persisted pause.');
+  console.log('Stop the old service, update the code, start the new service with the same HOME and configuration, then run `dalan resume` to release the persisted pause. If you do not, it ends by itself (`dalan status` shows when).');
 }
 
 main().catch(error=>{

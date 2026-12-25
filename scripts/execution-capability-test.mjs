@@ -13,7 +13,7 @@ import { seedPinnedFixtureMirror } from '../src/test-support/pinned-fixture-mirr
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { parseWorkers } from '../src/workers.mjs';
-import { admitHostExecution, admissionExecution, mayObserveImplicitHost, hostBackend, hostReadiness } from '../src/execution.mjs';
+import { admitHostExecution, admissionExecution, mayFillInWorker, mayObserveImplicitHost, hostBackend, hostReadiness } from '../src/execution.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import { childOutput, directoryChanges, until } from '../src/test-support/until.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
@@ -38,8 +38,20 @@ const unavailableHost = process.platform === 'linux' ? /capability_not_available
   for(const [over,expected] of [[{implicitHostReady:true},'host'],[{implicitHostReady:false},'none'],
     [{requested:'none',implicitHostReady:true},'none'],[{requested:'worker',implicitHostReady:true},'worker'],
     [{admitted:'none',implicitHostReady:true},'none'],[{admitted:'host',implicitHostReady:true},'host'],
-    [{profileDefault:'worker',implicitHostReady:true},'worker']]) {
+    [{profileDefault:'worker',implicitHostReady:true},'worker'],
+    // The owner's check comes first; then the worker's own machine. A mode that somebody chose or that was admitted never changes.
+    [{implicitHostReady:true,implicitWorker:true},'host'],[{implicitWorker:true},'worker'],
+    [{requested:'none',implicitWorker:true},'none'],[{admitted:'none',implicitWorker:true},'none'],
+    [{profileDefault:'host',implicitWorker:true},'host']]) {
     assert.equal(admissionExecution({...base,...over}).effective,expected);
+  }
+  // The fields of the job decide, never its words: a brief that forbids or demands tests changes nothing.
+  for(const [over,expected] of [[{},true],[{assignment:{execution_scope:'implementation',inputs:[]}},true],
+    [{assignment:{execution_scope:'implementation',brief:'Run nothing. Change nothing.'}},true],
+    [{assignment:{execution_scope:'read-only',brief:'Change src/a.js and run the tests.'}},false],
+    [{requested:'none'},false],[{requested:'worker'},false],[{requested:'host'},false],[{admitted:'none'},false],
+    [{isNew:false},false],[{review:true},false],[{profileDefault:'worker'},false],[{profileDefault:'host'},false]]) {
+    assert.equal(mayFillInWorker({...base,...over}),expected,JSON.stringify(over));
   }
   const one = { dot: { connections: [{ issuer: 'https://i.test', subject: 's', client_id: 'c' }] } };
   assert.equal(parseWorkers({ workers: one }).defaultExecution, 'none', 'profile mode without default_execution means none');
@@ -212,15 +224,71 @@ await withServer({ port: 0, hideBwrap: true }, async ({ submit, task, row }) => 
 // Profile mode: default_execution from workers.json; absent means none.
 const dotWorker = { dot: { connections: [{ issuer: 'https://issuer.test', subject: 's', client_id: 'c' }] } };
 await withServer({ port: 0, workersFile: { workers: dotWorker } }, async ({ submit, task, row }) => {
-  const t = task(), r = await submit(t); assert.equal(r.code, 200, JSON.stringify(r)); assert.equal(r.body.execution, 'none'); assert.equal(row(t.request_id).execution, 'none');
+  const t = task(), r = await submit(t); assert.equal(r.code, 200, JSON.stringify(r)); assert.equal(r.body.execution, 'worker', 'a change that names no execution lets the worker run commands on its own machine'); assert.equal(row(t.request_id).execution, 'worker');
   assert.equal((await submit(t)).code, 200, 'retry keeps the stored default');
-  assert.equal(row(t.request_id).execution,'none');
-  assert.ok(r.body.requester_advice?.some(a=>a.code==='implementation_untested'));
+  assert.equal(row(t.request_id).execution,'worker');
+  assert.ok(r.body.requester_advice?.some(a=>a.code==='implementation_untested'),'the sender still reads that Dalan runs no tests');
   const host = task(), h = await submit(host, { execution: 'host' }); assert.equal(h.code, 400, 'an explicit host job is refused while execution is disabled'); assert.match(h.body.error, unavailableHost);
 });
 await withServer({ port: 0, workersFile: { workers: dotWorker, default_execution: 'worker' } }, async ({ submit, task, row }) => {
   const t = task(), r = await submit(t); assert.equal(r.code, 200, JSON.stringify(r)); assert.equal(row(t.request_id).execution, 'worker');
 });
+
+// A job that asks for a change has the right to make it, whichever way it is sent. No check is set up on this computer.
+await withServer({ port: 0, workersFile: { default_execution: 'none', workers: dotWorker } }, async ({ submit, task, row, admin, home }) => {
+  const cli = (...args) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args, '--json'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' });
+  const file = (assignment, name = assignment.request_id) => { const to = path.join(home, `${name}.json`); fs.writeFileSync(to, JSON.stringify(assignment)); return to; };
+  const own = ['--worker', 'dot', '--deliver', 'none', '--consumer', 'owner-digest'];
+  const sendCli = (assignment, ...more) => { const run = cli('submit', '--file', file(assignment), ...own, ...more); assert.equal(run.status, 0, run.stderr + run.stdout); return JSON.parse(run.stdout); };
+  const tool = async (name, args) => { const got = await agentTool(home, name, args); assert.ok(got.request_id, `${name}: ${JSON.stringify(got)}`); return got; };
+  const ways = {
+    'dalan submit': (assignment, execution) => sendCli(assignment, ...(execution ? ['--execution', execution] : [])),
+    dalan_submit: (assignment, execution) => tool('dalan_submit', { return_to: 'none', consumer: 'owner-digest', worker: 'dot', assignment, ...(execution ? { execution } : {}) }),
+    dalan_work_offer: (assignment, execution) => tool('dalan_work_offer', { return_to: 'none', worker: 'dot', assignment, ...(execution ? { execution } : {}) }),
+  };
+  for (const [way, send] of Object.entries(ways)) {
+    const left = await send(task());
+    assert.equal(row(left.request_id).execution, 'worker', `${way}: execution left out`);
+    // `none` is a lawful wish (no tests wanted, or a computer without host checks): it is taken as it was sent, never refused.
+    const none = await send(task(), 'none');
+    assert.equal(row(none.request_id).execution, 'none', `${way}: none was asked for`);
+    const reading = await send(task({ execution_scope: 'read-only', brief: 'Read src/a.js and change it in your answer.' }));
+    assert.equal(row(reading.request_id).execution, 'none', `${way}: a reading job is as before, whatever its brief says`);
+  }
+  // The preview names the same mode as the send.
+  const seen = await admin('/submit-preview', { delivery: 'none', assignment: task(), owner_token: 'exec-cap-owner' });
+  assert.equal(seen.body.execution, 'worker', JSON.stringify(seen.body));
+  // A review takes no edits, so it keeps the profile's mode.
+  const review = task(), reviewed = await submit(review, { review: true });
+  assert.equal(reviewed.code, 200, JSON.stringify(reviewed)); assert.equal(row(review.request_id).execution, 'none');
+  // A job from before this version: stored as none with the field left out. The same send again keeps it.
+  const before = task(); assert.equal((await submit(before)).code, 200);
+  const db = new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db'));
+  try { db.exec('PRAGMA busy_timeout=5000'); db.prepare("UPDATE assignments SET execution='none' WHERE request_id=?").run(before.request_id); } finally { db.close(); }
+  const again = await submit(before);
+  assert.equal(again.code, 200, JSON.stringify(again)); assert.equal(again.body.duplicate, true); assert.equal(again.body.execution, 'none');
+  assert.equal(row(before.request_id).execution, 'none', 'a stored job keeps its mode');
+  // A routing policy takes reading jobs only. A change is refused when it is sent, so none can wait there without its rights.
+  const policy = path.join(home, 'policy.json');
+  fs.writeFileSync(policy, JSON.stringify({ version: 1, allowed_workers: ['dot'] }));
+  const routed = task(), refused = cli('submit', '--file', file(routed), '--policy', policy, '--deliver', 'none', '--consumer', 'owner-digest');
+  assert.notEqual(refused.status, 0, refused.stdout); assert.match(refused.stderr + refused.stdout, /read-only assignments/);
+  assert.equal(row(routed.request_id), undefined);
+});
+console.log('PASS a change that names no execution goes out with worker rights on every way to send it');
+
+// A worker with a declared destination: the approval names the execution, so it decides. Nothing widens an approval for none.
+{
+  const destination = { operator: 'Fixture operator', provider: 'Fixture provider', data_categories: ['assignment', 'repository', 'results'], retention: '30 days', training: 'not used', terms: 'v1', region: null };
+  await withServer({ port: 0, workersFile: { default_execution: 'none', workers: { dot: { ...dotWorker.dot, destination } } } }, async ({ submit, task, row, admin }) => {
+    const revision = async execution => { const got = await admin('/submit-preview', { delivery: 'none', assignment: task(), owner_token: 'exec-cap-owner', execution }); assert.ok(got.body.destination_disclosure?.revision, JSON.stringify(got.body)); return got.body.destination_disclosure.revision; };
+    for (const execution of ['none', 'worker']) {
+      const job = task(), sent = await submit(job, { destination_revision: await revision(execution) });
+      assert.equal(sent.code, 200, JSON.stringify(sent)); assert.equal(row(job.request_id).execution, execution, `approved for ${execution}`);
+    }
+    const unapproved = task(); assert.equal((await submit(unapproved)).code === 200, false); assert.equal(row(unapproved.request_id), undefined);
+  });
+}
 
 // The real ordinary submit route sees owner policy and pinned prerequisites; no check is launched by this test.
 const hostPositive = process.platform==='linux'&&['/usr/bin/bwrap','/usr/bin/bash','/usr/bin/systemd-run','/usr/bin/python3','/sys/fs/cgroup/cgroup.controllers'].every(p=>fs.existsSync(p));
@@ -324,10 +392,10 @@ if(hostPositive) {
     }
     const explicit=task({scope_paths:['.']});assert.equal((await submit(explicit,{execution:'none'})).body.execution,'none');
     fs.unlinkSync(path.join(home,'.config/dot-bridge/host-check-allowlist.json'));
-    const fallback=task({scope_paths:['.']});assert.equal((await submit(fallback)).body.execution,'none');
+    const fallback=task({scope_paths:['.']});assert.equal((await submit(fallback)).body.execution,'worker');
     const unapproved=await handOver(home,{worker:'dot',assignment:task({scope_paths:['.']})});
-    assert.equal(unapproved.execution,'none',JSON.stringify(unapproved));assert.equal(row(unapproved.request_id).execution,'none');
-    assert.equal(row(fallback.request_id).execution,'none');
+    assert.equal(unapproved.execution,'worker',JSON.stringify(unapproved));assert.equal(row(unapproved.request_id).execution,'worker');
+    assert.equal(row(fallback.request_id).execution,'worker');
     assert.equal((await submit(job)).body.execution,'host','owner policy change does not rewrite the existing admission');
   });
 }else console.log('SKIP host-default submit positive control: host prerequisites unavailable');
@@ -349,7 +417,7 @@ if (hostPositive) {
     assert.equal(doctor.host_executor.ready, true, JSON.stringify(doctor.host_executor));
     // A job that names only some paths cannot run a check that reads all of them; it says so.
     const narrow = await submit(task());
-    assert.equal(narrow.body.execution, 'none');
+    assert.equal(narrow.body.execution, 'worker');
     assert.match(narrow.body.submission_warnings.join('\n'), /untested: scope_paths names only part/);
     const job = task({ scope_paths: ['.'] }), accepted = await submit(job);
     assert.equal(accepted.body.execution, 'host', JSON.stringify(accepted.body));
@@ -377,7 +445,7 @@ if (hostPositive) {
   };
   await withServer({ port: 0, hostChecksOn: true, workersFile: profile, files, ownerSetup: earlier }, async ({ submit, task, home }) => {
     const accepted = await submit(task({ scope_paths: ['.'] }));
-    assert.equal(accepted.body.execution, 'none');
+    assert.equal(accepted.body.execution, 'worker');
     assert.match(accepted.body.submission_warnings.join('\n'), /untested.*dalan checks enable test\/fixture/s);
     const listed = spawnSync(process.execPath, ['bin/dalan.mjs', 'checks', 'list'], { cwd: repo, env: requesterEnv(home), encoding: 'utf8' });
     assert.match(listed.stdout, /test\/fixture +default .*not run by itself.*dalan checks enable test\/fixture/s);

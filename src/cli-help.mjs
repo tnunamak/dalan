@@ -90,7 +90,7 @@ export const COMMANDS = [
       '  --allow-scope-prune       when submit rejects the brief for naming files outside scope_paths, let it fix scope_paths and retry once',
       '  --minutes N               how many minutes of work this job is, as you judge it. A worker that the owner gives only',
       '                            shorter jobs is left out; if you named that worker, nothing is queued and the reply names others',
-      '  --execution none|worker|host   execution capability for the job (default: the profile\'s default_execution, none for a new profile; if none, a new pinned single-repo code change can use host when an owner-approved check is ready)',
+      '  --execution none|worker|host   who may run commands and tests for the job (default: the profile\'s default_execution, none for a new profile; if none, a new code change uses host when an owner-approved check is ready, otherwise worker: the worker may run them on its own machine). With none the worker can still change files and hand in a patch, untested',
       '  --publication patch_only|branch|draft', '                            what Dalan may do with the checked patch. Left out, nothing is published.', '                            branch and draft need a target branch (--base);', '                            without one the job is refused at submit',
       '  --base BRANCH             the branch the published patch targets, recorded with the job at submit;', '                            the receipt and dalan jobs show it (never the repository\'s default branch)',
       '  --attempt-pin WORKER      pin to a named worker, preventing hand-over; does not select the initial worker',
@@ -175,7 +175,8 @@ export const COMMANDS = [
   { name: 'doctor', group: 'operator', summary: 'Check the host setup', usage: 'dalan doctor [--readiness | --checks | --auth [--worker NAME]] [--json]',
     detail: ['Reports whether this host can run jobs.', '', 'Options:', '  --readiness  read the private install record only, without starting or contacting the bridge', '  --checks  lint the owner\'s checks.json instead (local only)', '  --auth    walk the public MCP URL as an OAuth client: challenge, discovery, sign-in, token, tools. Needs a running bridge and a resource-url file in this home.', '            It approves one pairing for the worker through the owner socket and revokes it after. A worker that already has a connection is not touched: only the steps that need no approval run (exit 2).', '  --worker  the worker to walk with --auth (required when several are configured)', '  --json    print JSON'] },
   { name: 'paths', summary: 'Print where Dalan keeps its files', usage: 'dalan paths [--json | --workspace-root | --config-root | --data-root | --state-root]' },
-  { name: 'pause', group: 'operator', summary: 'Stop handing out new jobs', usage: 'dalan pause --reason TEXT' },
+  { name: 'pause', group: 'operator', summary: 'Stop handing out new jobs for a while', usage: 'dalan pause --reason TEXT [--for 30m | --until TIME] [--json]',
+    detail: ['Workers finish what they hold; new jobs wait. The pause ends by itself, also after a restart of Dalan, and the answer says when.', '', 'Options:', '  --reason TEXT  why, shown in dalan status (required)', '  --for LENGTH   how long, in minutes or hours: 30m, 2h (default: 60 minutes; at most 24 hours)', '  --until TIME   when it ends, with the time zone: 2026-12-24T18:30:00Z', '', 'Pause again to set a new end. dalan resume ends the pause now.'] },
   { name: 'resume', group: 'operator', summary: 'Resume handing out jobs', usage: 'dalan resume' },
   // Reachable, but not on the first screen.
   { name: 'backup', summary: 'Copy the bridge database, safe while the bridge runs', usage: 'dalan backup [--out FILE] [--keep N] [--json]',
@@ -363,7 +364,7 @@ const OTHER_NAMES = new Map([
   ['stop', `Dalan has no "stop". Use the command for what you want to stop:
   the trial:                    press Ctrl-C in the terminal where dalan try runs
   one job:                      dalan cancel REQUEST_ID
-  taking new jobs, for a while: dalan pause --reason TEXT
+  taking new jobs, for a while: dalan pause --reason TEXT (60 minutes, or --for 2h)
   the installed service:        dalan service uninstall (your data is kept)`],
   ['uninstall', `Dalan has no "uninstall". To remove the installed service: dalan service uninstall (your data is kept)
 To remove the dalan command itself afterwards: npm uninstall -g @tnunamak/dalan`],

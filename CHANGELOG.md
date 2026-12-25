@@ -26,6 +26,8 @@ You can try Dalan with the agent that you have, install it with two commands, an
 - **The sign-in page of an agent on your own computer names a command that works.** It tells you to run the line that `dalan connect pending` prints after `APPROVE`. Before, it showed a shorter command, which Dalan then refused.
 - **`npx @tnunamak/dalan service install` no longer makes a service that can break by itself.** npx keeps Dalan in a temporary folder that can change or go away. Now nothing is installed, and you read the two commands to use: `npm install -g @tnunamak/dalan`, then the same `dalan service install`. A service that you installed this way before still runs, updates and uninstalls; its next update moves it out of that folder.
 - **When the first download of a large repository takes too long, Dalan says so.** It stops after two minutes, and sending the job again most likely fails the same way. The message now says this and links to a way that works today: download the repository once yourself. Before, you read only `mirror fetch timed out`.
+- **A pause ends by itself.** `dalan pause` lasts 60 minutes, or as long as you say with `--for 30m` or `--until`, at most 24 hours. Then jobs go out again, also after a restart. `dalan status` shows when. Before, a forgotten pause held all jobs until somebody ran `dalan resume`.
+- **A worker that is asked for a change is told that it may make it.** When you do not say where tests run and your computer has no approved check, the worker may run them on its own machine. With `--execution none` it hands in the change untested and says so. Before, some workers read such a job as a ban and returned nothing.
 
 ## 0.9.119
 

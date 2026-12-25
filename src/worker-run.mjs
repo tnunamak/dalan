@@ -79,7 +79,7 @@ export function jobText(assignment, notes = []) {
     'A job from Dalan.', '', assignment.brief,
     assignment.expected_output && `\nExpected result: ${assignment.expected_output}`,
     code && paths?.length && !(paths.length === 1 && paths[0] === '.') && `\nChange files only in: ${paths.join(', ')}`,
-    code && assignment.output_paths?.length && `\nNew files you may create: ${assignment.output_paths.join(', ')}`,
+    code && assignment.output_paths?.length && `\nNew files you may also create: ${assignment.output_paths.join(', ')}`,
     input?.head_sha && !code && '\nThe change to look at is: git diff dalan-base HEAD',
     notes.length && `\nNotes from the sender:\n${notes.map(note => `- ${note.text}`).join('\n')}`,
     '', code ? 'Work in the current folder. Edit the files; do not commit. End with a short summary of what you changed and what you ran.'

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createHash} from 'node:crypto';
 import {Store} from './store.mjs';
-import {IMPLEMENTATION_PATCH_GUIDANCE,SEALED_PATCH_TURN_BACK,hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
+import {IMPLEMENTATION_PATCH_GUIDANCE,changeRights,SEALED_PATCH_TURN_BACK,hasSealedWorkspacePatch} from './implementation-patch-guidance.mjs';
 
 const patch=Buffer.from('diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n');
 const sha=createHash('sha256').update(patch).digest('hex');
@@ -71,4 +71,30 @@ test('guidance tells implementation workers that a sealed patch is a completed r
   assert.equal(hasSealedWorkspacePatch(sealed),true);
   assert.equal(hasSealedWorkspacePatch(empty),false);
   assert.equal(hasSealedWorkspacePatch({...sealed,diff_bytes:sealed.diff_bytes+1}),false);
+});
+
+test('the claim of a change job says plainly what its worker may do, for the mode that the job was stored with', t=>{
+  const s=new Store(':memory:');
+  t.after(()=>s.db.close());
+  const claimed=(id,execution,{scope='implementation',review=false}={})=>{
+    s.submit({schema_version:1,request_id:id,brief:'Fixture build',execution_scope:scope,scope_paths:['src/'],expected_output:'patch'},
+      {mode:'none'},null,'fixture-owner',review,null,'normal',null,undefined,null,undefined,execution);
+    const text=s.claim(id,'fixture worker','local-principal',9).guidance;
+    assert.equal(s.guidanceFor('dot',s.get(id).assignment).includes('This job asks for a change'),text.includes('This job asks for a change'),'get says the same as claim');
+    return text;
+  };
+  const none=claimed('rights-none-01','none'),worker=claimed('rights-worker-01','worker'),host=claimed('rights-host-01','host');
+  for(const text of [none,worker,host]) {
+    assert.match(text,/you may change files and hand in a patch/);
+    assert.match(text,/output_paths .*if it is empty or missing, you may still add new files inside scope_paths/);
+    assert.match(text,/delivery none, that only means that Dalan sends no notice/);
+  }
+  assert.match(none,/you cannot run tests through Dalan for this job\. It does not limit your edits\. An untested patch is accepted/);
+  assert.match(worker,/you may run commands and tests on your own machine; Dalan runs none on the owner's computer/);
+  assert.doesNotMatch(host,/execution (?:none|worker)/);
+  // Neither a reading job nor a review is told that it may change files.
+  assert.doesNotMatch(claimed('rights-reading-01','none',{scope:'read-only'}),/you may change files/);
+  assert.doesNotMatch(claimed('rights-review-01','none',{review:true}),/you may change files/);
+  // Without scope_paths there is no place to name.
+  assert.doesNotMatch(changeRights({execution_scope:'implementation'},'none'),/scope_paths/);
 });

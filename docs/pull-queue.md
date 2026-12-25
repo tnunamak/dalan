@@ -16,7 +16,8 @@ carries a `valid_until` field), then submit:
 dalan submit --file review.json --eligible alpha,beta --execution worker
 ```
 
-The assignment must use `execution_scope: "read-only"`. Version 1 accepts
+The assignment must use `execution_scope: "read-only"`; a job that asks for a change is refused
+when you send it, so send that one with `--worker` or without a worker name. Version 1 accepts
 `execution=none` or `execution=worker`, one result only (a single worker's report,
 not several) and explicit worker names. It rejects host execution, protocol jobs,
 fan-out greater than 1, worker classes, superseding, command keys and backend

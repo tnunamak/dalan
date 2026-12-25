@@ -83,7 +83,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-worker.mjs:1841#174a5f0db8f0",
+        "bin/dot-worker.mjs:1856#174a5f0db8f0",
         "scripts/revises-e2e.mjs"
       ]
     }

@@ -82,7 +82,7 @@ const facts = new Map(Object.entries({
   no_eligible_worker:['admission','No worker may take this job.','If the reply has a detail field, it says why for each worker: change what it names. If a worker is not allowed for the repository, ask your user to run `dalan worker allow NAME OWNER/REPO`.'],
   continuing_worker_conflict:['admission','Another worker already has this job.','Leave worker out, or name the one that already has this job. Keep the same subagent_id.'],
   stated_minutes_too_long:['admission','The stated time is longer than the longest job this worker is given.','Leave the worker out or name another one, or cut the job into shorter parts and state the time of each part.'],
-  worker_paused:['activation','Dalan is paused, so no worker takes jobs now.','Wait, or ask your user to run `dalan resume`.'],
+  worker_paused:['activation','Dalan is paused, so no worker takes jobs now.','Wait: the pause ends by itself (`dalan status` shows when). To end it now, ask your user to run `dalan resume`.'],
   worker_break:['activation','The worker is on a usage break.','Wait with the same request_id, and do not send a second job.'],
   usage_cap:['activation','The worker has used up its allowance.','Wait until the allowance is renewed, or ask your user whether another worker may have the work.'],
   provider_refusal:['runner','The service that runs the worker refused the work.','Read the refusal with dalan_result and tell your user. Do not send the same work to another worker to get around it.'],
