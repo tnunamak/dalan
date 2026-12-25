@@ -41,6 +41,8 @@ npm install -g opencode-ai
 DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local -- opencode run --auto
 ```
 
+With opencode 2, write `opencode run --standalone --auto`; without `--standalone`, Dalan cannot stop its work.
+
 Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report.
 
 **3. Ask from Claude Code.** In a third terminal, go to the example project that Dalan has put on your computer. It is a small shop. In a new trial, two of its three tests fail.

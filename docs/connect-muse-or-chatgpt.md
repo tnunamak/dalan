@@ -58,6 +58,6 @@ Keep code with secrets out of this trial. Run the `claude mcp add` line in its f
 
 Press Ctrl-C in the first terminal and wait for `Public route removed`. If it does not say that, keep the folder and run the command of step 1 again, which tries to close the address. The trial also ends by itself after three hours. An address that you saved with `dalan setup` stays and has no time limit.
 
-In each folder where you added Dalan, run `claude mcp remove dalan --scope local`. Then delete `~/dalan-trial`, and remove Dalan Trial from Muse or ChatGPT. To try again later, do all of that first: a temporary link is new each time.
+In each folder where you added Dalan, run `claude mcp remove dalan --scope local`. Once the address is closed, delete `~/dalan-trial`, and remove Dalan Trial from Muse or ChatGPT. To try again later, do all of that first: a temporary link is new each time.
 
 To keep Dalan, and let the other agent work on whole repositories, [install it](whole-repositories.md).
