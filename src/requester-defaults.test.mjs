@@ -508,7 +508,7 @@ test('a job with no single pinned repository is refused with a named reason the 
   assert.equal(reason.code, 'missing_inputs');
   const fields = requesterErrorFields({ kind: 'http', http_status: 400, request_certainty: 'declined', verdict: reason.verdict, reasons: [reason] }, { mutationSent: true, action: 'submit' });
   assert.equal(fields.cause_code, 'missing_inputs');
-  assert.notEqual(fields.error, 'No supported refusal detail was returned.');
+  assert.doesNotMatch(fields.error, /gave no reason/);
 });
 
 test('only the plain read-only shape loses scope_paths; other read-only jobs and unknown kinds keep the whole repository, and a malformed scope is left to the bridge', async () => {

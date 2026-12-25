@@ -18,7 +18,7 @@ export const SHORT_INSTRUCTIONS = 'Local requester tools for a Dalan bridge. To 
 // One flat form. Each name is a top-level argument that the full dalan_submit accepts; the server checks the values.
 const text = description => ({ type: 'string', description });
 const submitForm = {
-  description: 'Give one job to a Dalan worker. With repo and brief it is a reading job (a report, no patch); if files must change, set execution_scope to implementation. Code in no GitHub repository: put it in brief. Returns the request_id for dalan_wait. A refusal gives the reasons: change the job and send again.',
+  description: 'Give one job to a Dalan worker. With repo and brief it is a reading job (a report, no patch); if files must change, set execution_scope to implementation. Code in no GitHub repository: put it in brief. Returns the request_id for dalan_wait. A refusal says why and what to do next; nothing was queued unless request_certainty is unconfirmed.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['brief'], properties: {
     brief: text('The job, used exactly as written.'),
     repo: text('GitHub owner/repo, if the job is about one.'),
