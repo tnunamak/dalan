@@ -111,11 +111,14 @@ try {
       ['check_receipt_absent', g => { g.report.delegated_result.verification.checks[0].state = 'failed'; }], ['check_receipt_absent', g => { g.report.delegated_result.receipts.e5_check_runs[0].exit_code = 1; }], ['check_receipt_absent', g => { g.report.delegated_result.candidate.patch_sha256 = '0'.repeat(64); }], ['check_receipt_absent', g => { delete g.report.delegated_result.verification; }],
       ['relationship_ended', g => { g.publication_authority.ended = true; }], ['no_work_grant', g => { g.publication_authority = null; }], [/relationship_scope|no_work_grant/, g => { g.publication_authority.publish_grant = ['repo:example-owner/other']; }],
     ]) assert.match(ask(change).code ?? 'a proof', code instanceof RegExp ? code : new RegExp(`^${code}$`), change.toString());
-    // Dealt with: the steward's question gets a no, a person's does not, and a job of the owner's setting gets a no from everyone.
+    // Dealt with: the steward's question gets a no, a person's does not.
     for (const [decision, automatic, code] of [['not_useful', true, 'result_already_decided'], ['applied', true, 'result_already_decided'], ['stale', true, 'result_already_decided'], ['applied', false, undefined], ['accepted', true, undefined], [undefined, true, undefined]])
       assert.equal(issuePublicationProof({ db: store.db, got, effect: 'draft', bar: () => null, decision, automatic }).code, code, `${decision} ${automatic}`);
     { const bySetting = structuredClone(got); bySetting.report.delegated_result.requirements.publication_by = 'owner_setting';
-      assert.equal(issuePublicationProof({ db: store.db, got: bySetting, effect: 'draft', bar: () => null, autoDraft: () => ({ branches: ['main'] }), decision: 'applied' }).code, 'result_already_decided'); }
+      const setting = extra => issuePublicationProof({ db: store.db, got: bySetting, effect: 'draft', bar: () => null, autoDraft: () => ({ branches: ['main'] }), ...extra });
+      assert.ok(setting({ automatic: true }).proof); assert.equal(setting({ automatic: true, decision: 'applied' }).code, 'result_already_decided');
+      // Not marked: a person or an agent.
+      for (const effect of ['branch', 'draft']) for (const decision of [undefined, 'accepted', 'applied']) assert.equal(setting({ effect, decision }).code, 'publication_intent_not_declared'); }
     for (const code of ['no_standing_grant', 'draft_not_allowed', 'permission_audience_unstated', 'route_unqualified', 'draft_route_unfenced']) assert.equal(ask(undefined, () => ({ code })).code, code);
     const branchOnly = g => { g.publication_source.operation = 'branch'; g.report.delegated_result.requirements.publication = 'branch'; };
     assert.equal(ask(branchOnly).code, 'publication_not_requested', 'a job that asked for a branch gets no draft');

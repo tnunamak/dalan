@@ -7,7 +7,7 @@ import path from 'node:path';
 import { draftBridge, draftBridgeMissing, REPO } from './lib/draft-bridge-fixture.mjs';
 
 if (draftBridgeMissing) { console.log('SKIP automatic drafts: this computer cannot run host checks'); process.exit(0); }
-const { config, bare, work, base, git, json, creates, moment, merged, lost, dalan, agentTool, task, db, branches, drafts, deliver, checked, publish, decideWhen, close } = await draftBridge();
+const { config, data, bare, work, base, git, json, creates, moment, merged, lost, dalan, agentTool, task, db, branches, drafts, deliver, checked, publish, decideWhen, close } = await draftBridge();
 try {
   const steward = (auto = { branches: ['main'] }) => ({ schema_version: 1, publish_since: '2026-01-01T00:00:00Z', repos: { [REPO]: { clone: work, publish: true, ...(auto ? { auto_draft: auto } : {}) } } });
   const receiptFile = path.join(config, 'service-install.json'), installed = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : {};
@@ -120,6 +120,16 @@ try {
   fs.rmSync(merged); const byHand = await publish(declined); assert.match(byHand.pr_url ?? '', /\/pull\/1$/, JSON.stringify(byHand)); count(sent + 1, 4, 'by hand');
   const nothingAsked = await silentOne('ten'), answer = await publish(nothingAsked);
   assert.match(JSON.stringify(answer), /publication_intent_not_declared/); count(sent + 1, 4, 'nothing asked');
+  fs.writeFileSync(merged, ''); ticked(); count(sent + 2, 5, 'the steward opens that one');
+  // A patch that changes what runs on GitHub: not on its own, also when the draft was asked for by name. The owner is told once; by hand it goes.
+  const wanted = await submit({ publication: 'draft', output_paths: ['.github/workflows/by-name.yml'] });
+  await deliver(wanted.request_id, '', { patch: patchOf('.github/workflows/by-name.yml', 'on: push') }); assert.equal(await checked(wanted.request_id), 'passed');
+  const lastPass = () => JSON.parse(fs.readFileSync(path.join(data, 'steward', 'last-pass.json'), 'utf8')).refused;
+  const kept = ticked();
+  assert.match(said(kept, wanted.request_id), /github_files_changed/); count(sent + 2, 5, 'files under .github by name');
+  assert.deepEqual(lastPass().filter(item => item.object === wanted.request_id), [{ object: wanted.request_id, reason: 'github_files_changed' }], 'the bridge reads it there and tells the owner');
+  ticked(); assert.deepEqual(lastPass(), [], 'told once'); count(sent + 2, 5, 'and later');
+  fs.rmSync(merged); assert.match((await publish(wanted.request_id)).pr_url ?? '', /\/pull\/1$/); count(sent + 3, 6, 'files under .github by hand');
   console.log('PASS a decision stops the next write, and a person can still publish what was asked for');
 } finally { await close(); }
 console.log('automatic-draft-test: PASS');

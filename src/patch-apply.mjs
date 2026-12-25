@@ -98,7 +98,7 @@ const reasonHelp = {
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   automatic_draft_off: ['the job asked for no publication, and the owner\'s auto_draft setting does not (or no longer) open a draft for it, so it stays a patch', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   result_already_decided: ['the result was already applied, declined or filed as stale, so Dalan does not publish it on its own', id => 'if you still want it, publish it by hand with dalan materialize ' + id + ' --dir DIR, or apply it with dalan apply ' + id + ' --dir DIR'],
-  github_files_changed: ['the job asked for no publication and its patch changes files under .github, which Dalan never publishes on its own, so it stays a patch', id => 'review it and apply it with dalan apply ' + id + ' --dir DIR'],
+  github_files_changed: ['its patch changes files under .github, which decide what runs on GitHub, so Dalan never publishes it on its own', id => 'review it; then publish it by hand with dalan materialize ' + id + ' --dir DIR if the job asked for that, or apply it with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json with GH_CONFIG_DIR=<that folder> gh auth login --insecure-storage --with-token < TOKEN_FILE (folder 0700, hosts.yml 0600 holding the token) and records it in publisher.json'],
   publisher_attestation_invalid: ['publisher.json does not hold every field this version requires (the decision names the first field that fails), so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner corrects publisher.json: schema, service, custody, principal, credential_kind, credential_id, generation, repositories, permissions and reserved_namespace are required, commit_email is optional, and nothing else is allowed'],
@@ -363,11 +363,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
     const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
     if(outside.length) return refused(result,decision,'patch_outside_scope',{outside_scope:outside});
-    // The owner's setting speaks for a job that asked for nothing. A changed workflow file is not opened that way.
+    // What decides what runs on GitHub is not published without a person, also not for a job that asked for a branch or a draft by name.
     // This does not make the branch harmless: it lies in the same repository, so the workflows that are already there run the changed code
     // before anyone reads it, with whatever secrets they get (docs/features/steward.md, "What runs on GitHub").
     const byOwnerSetting=frozen?.publication_by===OWNER_SETTING;
-    if(couldWrite && byOwnerSetting && result.files.some(file=>/^\.github\//i.test(file))) return refused(result,decision,'github_files_changed');
+    if(couldWrite && automatic && result.files.some(file=>/^\.github\//i.test(file))) return refused(result,decision,'github_files_changed');
     if(couldWrite && addsLocalIdentity(body.toString('utf8'),result.files)) return refused(result,decision,'private_content');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // Custody is for the actual, already-approved publication only. Preview

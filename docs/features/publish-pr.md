@@ -102,7 +102,7 @@ The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the
 | `publication_intent_not_declared` | The requester did not say at submit what to do with the patch. See *The requester says what to publish*. Apply it yourself, or submit the work again with `--publication branch` or `--publication draft`. |
 | `automatic_draft_off` | The requester asked for no publication, and the owner's `auto_draft` setting no longer opens a draft for this job. Apply it yourself with `dalan apply`. |
 | `result_already_decided` | The result was already applied, declined or filed as stale, so the steward does not publish it. To publish it all the same, run `dalan materialize REQUEST_ID --dir DIR` yourself. |
-| `github_files_changed` | The requester asked for no publication, and the patch changes files under `.github`. Dalan never opens a draft for that by itself. Review it and apply it with `dalan apply`. |
+| `github_files_changed` | The patch changes files under `.github`, which decide what runs on GitHub. The steward never publishes such a patch, also when the job asked for a draft or a branch. Review it. Then publish it with `dalan materialize REQUEST_ID --dir DIR`, if the job asked for that, or apply it with `dalan apply`. |
 | `publication_not_requested` | The requester asked for the patch only (`--publication patch_only`). Apply it yourself with `dalan apply`. |
 | `draft_not_requested` | `--require-draft` was given for a job whose requester asked for a branch only. Publish the branch with `--branch-only`. |
 | `publication_binding_unavailable` | The job named no target branch when it was sent, so it cannot be published. Send it again with one (CLI `dalan submit --base BRANCH`, MCP `base_ref`), or apply the patch yourself. |

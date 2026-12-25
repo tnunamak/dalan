@@ -9,6 +9,7 @@ import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { installService, serviceMain } from '../src/service.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
 import { Store } from '../src/store.mjs';
+import { writeLastPass } from '../src/steward-record.mjs';
 import { defaultPath } from '../src/paths.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp');
@@ -187,6 +188,19 @@ test('steward_publication_refused names the job the steward will not publish, at
       assert.equal(alerts.length, 1, 'it pages at once, and once');
       assert.match(alerts[0].message, /^steward_publication_refused: the steward will not publish job job-nocheck-1: no passed owner host check is recorded for it\. Run dalan get job-nocheck-1/);
       assert(!alerts[0].message.includes('and 1 more'), 'a malformed entry is dropped, not counted');
+    });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('what a real pass refuses reaches the owner, once: a patch that changes files under .github', async () => {
+  const f = fixture({ steward: true });
+  try {
+    await withAlerts(f, async h => {
+      const at = new Date(h.now() - MIN).toISOString();
+      writeLastPass(path.join(defaultPath(f.home, '.local/share/dot-bridge'), 'steward'), { started_at: at, finished_at: at, version: '0', policy_sha256: 'x', ok: true, counts: {}, errors: [], refused: [{ object: 'job-github-1', reason: 'github_files_changed' }] });
+      await h.tick(); await h.tick();
+      const alerts = h.stewardAlerts(); assert.equal(alerts.length, 1);
+      assert.match(alerts[0].message, /job-github-1: its patch changes files under \.github.*review it; then publish it yourself with dalan materialize job-github-1 --dir DIR/);
     });
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
