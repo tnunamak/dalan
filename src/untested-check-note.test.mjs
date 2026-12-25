@@ -23,7 +23,7 @@ const check = { argv: ['/usr/bin/true'] };
 
 test('a repository whose checks a job must ask for by name says that nothing runs by itself', () => {
   const note = own({ 'ri-changed': check, 'console-changed': check });
-  assert.equal(note, 'This job is untested: test/fixture has checks, but none that a job runs by itself. The owner can add one with `dalan checks enable test/fixture`.');
+  assert.equal(note, 'This job is untested: test/fixture has checks, but none that a job runs by itself. The owner can add one with `dalan checks enable test/fixture`. After that, a change sent under a new request ID can be tested.');
   assert.doesNotMatch(note, /ri-changed|console-changed/, 'the names of the checks stay with the owner');
 });
 
