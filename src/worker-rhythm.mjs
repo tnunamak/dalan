@@ -9,7 +9,7 @@ const SIGN = "count>0 AND tool<>'list_tools' AND tool NOT GLOB 't3_*'";
 const minuteOf = ms => Math.floor(ms / MIN);
 
 export function ensureWorkerPausesTable(db) {
-  db.exec('CREATE TABLE IF NOT EXISTS worker_pauses(worker TEXT NOT NULL, started_minute INTEGER NOT NULL, minutes INTEGER NOT NULL CHECK(minutes>0), PRIMARY KEY(worker,started_minute)) WITHOUT ROWID;');
+  db.exec('CREATE TABLE IF NOT EXISTS worker_pauses(worker TEXT NOT NULL, started_minute INTEGER NOT NULL, minutes INTEGER NOT NULL CHECK(minutes>0), PRIMARY KEY(worker,started_minute)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS worker_watch(id INTEGER PRIMARY KEY CHECK(id=1), since_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL);');
 }
 
 // The minute of the newest sign, or null. The calls are kept for two days, so null also means "longer ago than that".
@@ -43,15 +43,13 @@ export function workerRhythm(db, worker, nowMs) {
 }
 
 // Since when Dalan has watched without a break of more than five minutes (restart, sleep of the computer), in milliseconds.
-const SEEN = 'worker_watch_seen_ms', SINCE = 'worker_watch_since_ms', AWAY_MS = 5 * MIN;
-const read = (db, key) => { const n = Number(db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value ?? NaN); return Number.isFinite(n) ? n : null; };
-const awakeSince = db => {
-  const since = read(db, SINCE);
-  return since ?? 0;
-};
+// It has its own table and not a row in bridge_state: a backup and the way back to an older version compare that table row by row,
+// and this row changes every minute.
+const AWAY_MS = 5 * MIN;
+const watch = db => db.prepare('SELECT since_ms,seen_ms FROM worker_watch WHERE id=1').get();
+const awakeSince = db => watch(db)?.since_ms ?? 0;
 export function watchTick(db, nowMs) {
-  const seen = read(db, SEEN), put = db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
-  if (seen === null || nowMs - seen > AWAY_MS || nowMs < seen) put.run(SINCE, String(nowMs));
-  put.run(SEEN, String(nowMs));
-  return awakeSince(db);
+  const row = watch(db), since = !row || nowMs - row.seen_ms > AWAY_MS || nowMs < row.seen_ms ? nowMs : row.since_ms;
+  db.prepare('INSERT INTO worker_watch(id,since_ms,seen_ms) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET since_ms=excluded.since_ms,seen_ms=excluded.seen_ms').run(since, nowMs);
+  return since;
 }

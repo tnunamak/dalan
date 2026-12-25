@@ -17,7 +17,7 @@ import {isDeepStrictEqual} from 'node:util';
 // settlement_retries, settlement_clock, settlement_profile and settlement_incidents are the settlement drain's own
 // bookkeeping (retry backoff, trusted-clock state, profile version, clock incidents), rewritten each drain pass or
 // clock check and never by an assignment call. worker_modes is refreshed from every list_pending call (store.mjs
-// worker evidence), which is call accounting that runs before any claim check. worker_pauses is the same accounting.
+// worker evidence), which is call accounting that runs before any claim check. worker_pauses is the same accounting, and worker_watch is when the alert check last ran.
 // transport_sessions records each MCP transport session when it is issued or ends (transport-sessions.mjs), keyed by
 // session, worker and subject; the lifecycle of a connection, not of any assignment call.
 // settlement_service is the single service-progress row the background settlement drain rewrites each pass
@@ -26,7 +26,7 @@ import {isDeepStrictEqual} from 'node:util';
 // deadline (expireAllocatorHolds), so a deadline passing mid-test is not a refused call's change.
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations','admission_record_migrations','executor_readiness','worker_response_meters','workspace_mirror_generations',
-  'subscription_storage_meta','worker_activity','worker_calls','worker_pauses','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','settlement_retries','settlement_clock','settlement_profile','settlement_incidents','worker_modes','w2_installation_auth_nonces','w2_owner_presence','w2_clarify_optin','pickup_digest','pickup_digest_attempts']);
+  'subscription_storage_meta','worker_activity','worker_calls','worker_pauses','worker_watch','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','settlement_retries','settlement_clock','settlement_profile','settlement_incidents','worker_modes','w2_installation_auth_nonces','w2_owner_presence','w2_clarify_optin','pickup_digest','pickup_digest_attempts']);
 // Not scoped to one assignment, but a refused bound call must not change them.
 // hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
 // and outlive an individual claim. Compare it globally rather than ignoring it.

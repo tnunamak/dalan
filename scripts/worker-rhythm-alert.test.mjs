@@ -8,7 +8,8 @@ import {checkAlerts} from '../src/alerts.mjs';
 import {declareWorkerMode} from '../src/worker-mode.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {formatStatusScreen} from '../src/status-summary.mjs';
-import {workerRhythm} from '../src/worker-rhythm.mjs';
+import {recordPause,watchTick,workerRhythm} from '../src/worker-rhythm.mjs';
+import {historyState} from '../src/restore-witness.mjs';
 
 const MIN=60_000, HOUR=60, conn={issuer:'inert',subject:'w_subject',client_id:'fixture'};
 function fixture(t,worker='w') {
@@ -17,7 +18,7 @@ function fixture(t,worker='w') {
   const store=new Store(join(dir,'bridge.db'),{workers:parseWorkers({workers:{[worker]:{connections:[conn]}},default_execution:'none'}),now:()=>now});
   t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
   const sent=[];
-  const h={store,sent,get now(){return now;},
+  const h={store,sent,file:join(dir,'bridge.db'),get now(){return now;},
     call:(tool='list_pending')=>store.recordWorkerCall(conn.subject,tool,worker),
     tick:()=>checkAlerts(store,()=>{},{alert:async(title,body)=>{if(/worker_(silent|cannot_work|break)/.test(body))sent.push([title,body]);return true;}}),
     // Dalan looks every minute; here every five, which is still "without a break", or every minute where a test counts them.
@@ -65,6 +66,7 @@ test('a worker that Dalan wakes is reported with no job waiting, by its own paus
   assert.deepEqual(h.sent,[]);
   await h.pass(10);
   assert.deepEqual(titles(h),['Dalan attention']);
+  assert.match(h.sent[0][1],/Dalan wakes this worker, and it no longer answers\. Open the app where it runs, refresh its connection/);
   assert.match(h.screen(),/^Dalan is running, but w asked for jobs regularly and stopped\./);
 });
 
@@ -134,15 +136,41 @@ test('a worker that asks but cannot work is reported once, after a second report
   await h.pass(5); report(h,'full_three','blocked',FULL); await h.pass(20);
   assert.deepEqual(titles(h),['Dalan attention']);
   assert.match(h.sent[0][1],/^worker_cannot_work: worker w asks for jobs, but its computer has no space left/);
-  report(h,'ran_one','completed','done',true); await h.pass(5);
+  // It works once, is full again, works again: one state, one message.
+  report(h,'ran_one','completed','done',true); await h.pass(30);
+  report(h,'full_four','blocked',FULL); await h.pass(15); report(h,'full_five','blocked',FULL); await h.pass(15);
+  report(h,'ran_two','completed','done',true); await h.pass(40);
+  assert.equal(h.sent.length,1);
+  await h.pass(20);
   assert.deepEqual(h.sent.slice(1),[['Dalan recovered','worker_cannot_work:w resolved']]);
 });
 
-test('without proof that a command ran, the end of that state is not announced',async t=>{
+test('time alone does not end that state: only a command that ran does',async t=>{
   const h=fixture(t); h.call();
-  report(h,'full_one','blocked',FULL); await h.pass(15); report(h,'full_two','blocked',FULL); await h.pass(90);
+  report(h,'full_one','blocked',FULL); await h.pass(15); report(h,'full_two','blocked',FULL); await h.pass(6*HOUR);
+  report(h,'read_one','completed','a review, no command'); await h.pass(6*HOUR);
+  report(h,'full_three','blocked',FULL); await h.pass(15); report(h,'full_four','blocked',FULL); await h.pass(2*HOUR);
   assert.deepEqual(titles(h),['Dalan attention']);
-  assert.equal(h.store.db.prepare("SELECT active FROM alert_episodes WHERE condition='worker_cannot_work:w'").get().active,0);
+  report(h,'ran_one','completed','done',true); await h.pass(5);
+  assert.deepEqual(titles(h),['Dalan attention','Dalan recovered']);
+});
+
+test('a worker that stopped after it said that its computer is full gets that step',async t=>{
+  const h=fixture(t); h.call(); await h.visits(24,60);
+  report(h,'full_one','blocked',FULL); await h.pass(3*HOUR);
+  assert.match(h.sent[0][1],/^worker_silent: .*Its last report said that its computer has no space left: free space there, or start that computer again\.$/);
+});
+
+test('an older version finds its own facts unchanged beside the new tables',t=>{
+  const h=fixture(t), db=h.store.db;
+  // What an older version, and a copy that it made, knows: every table but the new ones.
+  const {fact_shape:shape,fact_digest:before}=historyState(h.file);
+  assert.deepEqual(['worker_pauses','worker_watch'].filter(name=>Object.hasOwn(shape,name)),[]);
+  h.call(); watchTick(db,h.now); h.away(4); watchTick(db,h.now); h.away(4); watchTick(db,h.now); recordPause(db,'w','list_pending',h.now);
+  assert.deepEqual(['worker_pauses','worker_watch'].map(name=>db.prepare(`SELECT count(*) n FROM ${name}`).get().n),[1,1]);
+  assert.equal(historyState(h.file,{shape}).fact_digest,before);
+  db.exec('DROP TABLE worker_pauses; DROP TABLE worker_watch;');
+  assert.equal(historyState(h.file,{shape}).fact_digest,before);
 });
 
 test('a worker that asks and gets no job is a line in the status, never a message',()=>{

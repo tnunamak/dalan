@@ -10,7 +10,7 @@ import { loadRedeliveryLimits } from './store.mjs';
 import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
 import { classifyDisposition, runPickupDigests } from './pickup-digest.mjs';
-import { cannotRunRepeatedly, ranCommandSince } from './worker-commands.mjs';
+import { cannotRunRepeatedly, fullDiskReports, ranCommandSince } from './worker-commands.mjs';
 import { lastSignMinute, watchTick, workerRhythm } from './worker-rhythm.mjs';
 
 function config() {
@@ -237,6 +237,13 @@ const WORKER_SILENT='worker_silent:', SILENT_AFTER_MS=15*60_000, REGULAR_MINUTES
 const SILENT_ATTENTION_DELAY_MS=5*60_000;
 const openEpisodes=(store,prefix)=>new Map(store.db.prepare("SELECT condition,started_at,attention_sent_at FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(prefix.length,prefix).map(row=>[row.condition,row]));
 const silenceWasSaid=(store,worker)=>!!store.db.prepare('SELECT 1 FROM alert_episodes WHERE condition=? AND active=1 AND attention_sent_at IS NOT NULL').get(WORKER_SILENT+worker);
+// The one step for the owner, from what Dalan has seen of this worker. It never sees the app where a worker runs, and says so.
+function wayBack(store,worker,mode,signMs) {
+  const [full]=fullDiskReports(store.db,worker,signMs,1);
+  if(full&&!ranCommandSince(store.db,worker,full)) return 'Its last report said that its computer has no space left: free space there, or start that computer again.';
+  if(mode.evidenced_mode==='push') return 'Dalan wakes this worker, and it no longer answers. Open the app where it runs, refresh its connection to Dalan there, and write "Take the next Dalan job."';
+  return 'It comes by itself, so Dalan cannot wake it and does not know why it stopped. If it runs in a chat, that chat must be open: open it and write "Take the next Dalan job." If a timer or a program starts it, start that again.';
+}
 function workerSilentConditions(store,status) {
   const conditions={}, now=store.nowMs(), watchedSince=watchTick(store.db,now), open=openEpisodes(store,WORKER_SILENT);
   for(const [worker,view] of Object.entries(status.by_worker??{})) {
@@ -264,7 +271,7 @@ function workerSilentConditions(store,status) {
     conditions[name]={active:asks&&(started?!back:quiet&&(constant()||longerThanUsual())),delayMs:SILENT_ATTENTION_DELAY_MS,hold,unsaid:!back,
       message:()=>{
         const at=sign===null?last:new Date(Math.max(sign*60_000,Math.min(Date.parse(last),sign*60_000+59_999))).toISOString(), usual=workerRhythm(store.db,worker,now)?.usual;
-        return `worker_silent: worker ${worker} asked Dalan for jobs regularly and stopped. Its last call was ${minutes(now-Date.parse(at))} min ago, at ${at}.${usual?` Usually it is quiet for ${usual} min at most.`:''} A new job for it waits until it asks again. Start it again where it runs: in a chat, open the chat and write "Take the next Dalan job." Or send the job to another worker.`;
+        return `worker_silent: worker ${worker} asked Dalan for jobs regularly and stopped. Its last call was ${minutes(now-Date.parse(at))} min ago, at ${at}.${usual?` Usually it is quiet for ${usual} min at most.`:''} A new job for it waits until it asks again. ${wayBack(store,worker,mode,Date.parse(at)+60_000)}`;
       }};
   }
   // The episode of any other worker ends without a word: nobody came back.
@@ -272,18 +279,20 @@ function workerSilentConditions(store,status) {
   return conditions;
 }
 // A worker that asks for jobs but whose computer is full takes them and hands them back empty. One report can be a passing shortage,
-// so two reports at least 10 minutes apart say it. It is over, with a word, when a command ran again; an hour without a new report
-// ends it without one, because nothing shows that the worker can work again.
+// so two reports at least 10 minutes apart say it. Only a command that ran ends it, and then only after an hour without a new report:
+// a computer that is full, works once and is full again is one state and one message.
 const WORKER_CANNOT_WORK='worker_cannot_work:';
 function workerCannotWorkConditions(store,status) {
   const conditions={}, open=openEpisodes(store,WORKER_CANNOT_WORK);
   for(const [worker,view] of Object.entries(status.by_worker??{})) {
-    if(!view.cannot_run_commands||!store.workers.workers.has(worker)) continue;
-    const name=WORKER_CANNOT_WORK+worker;
-    conditions[name]={active:open.has(name)||cannotRunRepeatedly(store.db,worker,store.nowMs()),delayMs:0,hold:!!status.paused,
-      message:()=>`worker_cannot_work: worker ${worker} asks for jobs, but its computer has no space left, so no command runs there. It said so at least twice, last at ${view.cannot_run_commands.at}. Jobs that only read or write code still work. Free space on that computer or start it again: in a chat, open the chat and ask for a new computer.`};
+    if(!store.workers.workers.has(worker)) continue;
+    const name=WORKER_CANNOT_WORK+worker, since=open.get(name)?.started_at, [newest]=fullDiskReports(store.db,worker,store.nowMs(),1);
+    const active=since?!!newest||!ranCommandSince(store.db,worker,since):!!view.cannot_run_commands&&cannotRunRepeatedly(store.db,worker,store.nowMs());
+    conditions[name]={active,delayMs:0,hold:!!status.paused,
+      message:()=>`worker_cannot_work: worker ${worker} asks for jobs, but its computer has no space left, so no command runs there. It said so at least twice${newest?`, last at ${newest}`:''}. Jobs that only read or write code still work. Free space on that computer or start it again: in a chat, open the chat and ask for a new computer.`};
   }
-  for(const [name,{started_at}] of open) conditions[name]??={active:false,unsaid:!ranCommandSince(store.db,name.slice(WORKER_CANNOT_WORK.length),started_at)};
+  // The worker was removed: nothing came back.
+  for(const name of open.keys()) conditions[name]??={active:false,unsaid:true};
   return conditions;
 }
 // One condition for each job: such a job can stay blocked for days, and must not hide the next one.

@@ -15,7 +15,7 @@ export function cannotRunCommands(db, worker, nowMs) {
 
 // The times, newest first, of the newest reports of the last hour in which the worker gave up a job as impossible for it, up to the
 // first one that names another cause.
-function fullDiskReports(db, worker, nowMs, most) {
+export function fullDiskReports(db, worker, nowMs, most) {
   const rows = db.prepare(`SELECT created_at,summary,result FROM reports
     WHERE created_at>=? AND worker=? AND outcome='blocked' AND (summary GLOB 'reason: other*' OR summary GLOB 'reason: tests_not_runnable*' OR summary GLOB 'reason: pin_unavailable*')
     ORDER BY created_at DESC,request_id DESC LIMIT ?`).all(new Date(nowMs - CANNOT_RUN_MS).toISOString(), worker, most);
