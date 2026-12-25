@@ -10,6 +10,7 @@ import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
 const HOUR_MS = 3600 * 1000;
+const CLOSED_PULL_REREAD_MS = 24 * HOUR_MS;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
 // The base branch moved and the change no longer fits it, or is already in it: nothing was pushed and the owner decides.
 // A refusal that cannot change; the others can change when the owner edits a grant or the policy.
@@ -558,6 +559,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     }
     for (const [object,receipt] of wanted) {
       if (!receipt) continue;
+      // A merge is final. A closed pull request can be opened again, so it is looked at once a day.
+      const settledKey = 'pr:' + object, settled = record.get(settledKey);
+      if (settled?.detail === 'merged' ||
+          settled?.detail === 'closed' && now().getTime() - Date.parse(settled.updated_at) < CLOSED_PULL_REREAD_MS) continue;
       await guard(object, async () => {
         const {id,entry,url,pr,head,branch} = receipt;
         if (!(await ops.owns(id))) return;
@@ -567,7 +572,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
             pull.headRepositoryOwner?.toLowerCase() !== entry.name.split('/')[0].toLowerCase()) return;
         const state = pull.state === 'merged' && pull.merged === true ? 'merged'
           : pull.merged === false && ['open','closed'].includes(pull.state) ? pull.state : null;
-        if (state) act(object,'reconcile_pull','reconcile:'+object,'observed_'+state);
+        if (!state) return;
+        if (state !== 'open') write(() => record.note(settledKey,object,'pr_state',state));
+        else if (settled?.detail === 'closed') write(() => record.forget(settledKey));
+        act(object,'reconcile_pull','reconcile:'+object,'observed_'+state);
       });
     }
   }
