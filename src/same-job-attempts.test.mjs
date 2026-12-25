@@ -2065,12 +2065,41 @@ test('a job sent to a computer approved from an app stays with it, also after th
   // What an end of the approval does in the store: the connection is no longer live, and its listeners go.
   f.store.connectionIsLive=id=>id!==conn.kite&&Object.values(conn).includes(id);
   f.store.retireConnectionSubscriptions(conn.kite,'connection revoked');
+  f.store.approvalEnded=worker=>worker==='kite';
   f.quiet(3_700_000);
-  for(const [id,worker] of [['job_named','kite'],['job_round','heron']]) {
+  for(const [id,worker,told] of [['job_named','kite',ENDED_KITE],['job_round','heron','It waits for heron.']]) {
     assert.equal(f.job(id).target_worker,worker);
     assert.equal(f.job(id).attempts?.list.length??1,1);
-    assert.match(f.told(id).join('\n'),new RegExp(`It waits for ${worker}\\.`));
+    assert.equal(f.told(id).length,1);
+    assert.ok(f.told(id)[0].startsWith(`[bridge] BLOCKED: ${worker} went quiet on this job`)&&
+      f.told(id)[0].endsWith(` ${told} You can run it yourself instead: dalan cancel ${id}, then do the task.`),f.told(id)[0]);
   }
+});
+const ENDED_KITE='The approval of kite has ended, so it can no longer take this job unless that computer is approved again in the app.';
+
+test('a job that nobody took says that the approval ended, also after the sender read that it waits',t=>{
+  const f=bridge(t,{names:['lark','kite']}), last=id=>f.job(id).dalan_notice??'';
+  const ended=new Set(), sweep=()=>{f.tick(silence+60_000);f.store.sweepStaleLeases();};
+  f.store.workers.lenders=()=>new Set(['kite']);
+  f.store.approvalEnded=worker=>ended.has(worker);
+  f.submit('job_quiet',{to:'kite',named:true}); f.claim('kite','job_quiet');
+  f.submit('job_untaken',{to:'kite',named:true}); f.quiet(); sweep();
+  assert.match(last('job_untaken'),/waited \d+ min for kite/);
+  assert.match(last('job_quiet'),/It waits for kite\./);
+  // The approval ends after that: what the sender reads changes, with no second message.
+  ended.add('kite'); f.submit('job_later',{to:'kite',named:true}); sweep(); sweep();
+  for(const id of ['job_untaken','job_quiet','job_later']) {
+    assert.equal(last(id),`${ENDED_KITE} You can run it yourself instead: dalan cancel ${id}, then do the task.`);
+    assert.equal(f.told(id).length,1,id);
+    assert.equal(f.events(id,'attempt_expired').filter(reason=>reason==='owner_told:ended').length,1,id);
+  }
+  // Approved again, the computer takes the job, and the sentence is gone.
+  ended.clear(); f.claim('kite','job_quiet');
+  assert.equal(last('job_quiet'),'');
+  // A question that cannot be answered says nothing about an approval.
+  f.store.approvalEnded=()=>{throw new Error('the sign-in data cannot be read');};
+  f.submit('job_unread',{to:'kite',named:true}); sweep();
+  assert.match(last('job_unread'),/for kite and kite has not taken it/);
 });
 
 test('a first worker that is gone never passes a job to one that may do more',t=>{

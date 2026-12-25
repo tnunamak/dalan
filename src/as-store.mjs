@@ -629,6 +629,13 @@ export class AsStore {
     return this.db.prepare('SELECT connection_id FROM connections WHERE worker=? AND revoked_at IS NULL ORDER BY connection_id').all(worker)
       .map(row=>row.connection_id).filter(id=>this.connectionIsLive(id));
   }
+  // Whether this worker is a computer approved from an app (app-approval.mjs) whose last approval no longer stands. False for a
+  // worker of the owner's own, and for a name whose approval was never completed.
+  approvalEnded(worker) {
+    const last = this.db.prepare('SELECT connection_id,redirect_uri FROM connections WHERE worker=? ORDER BY rowid DESC LIMIT 1').get(worker);
+    return last?.redirect_uri === APP_APPROVAL_REDIRECT && !this.connectionIsLive(last.connection_id)
+      && this.db.prepare('SELECT 1 FROM app_workers WHERE worker=?').get(worker) !== undefined;
+  }
   connections() { return this.db.prepare('SELECT * FROM connections ORDER BY created_at').all().map(row => this.#resource(row)); }
   // Whether this connection's grant still holds a token that can be used or renewed. A connection stays unrevoked after its
   // sign-in expired. A lender has no token to renew and its passes name no grant: it is signed in while its approval stands.
