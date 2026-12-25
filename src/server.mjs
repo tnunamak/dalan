@@ -4962,7 +4962,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const action=url.pathname.slice('/w2/wake/'.length);
       if(action==='status'&&req.method==='GET') return json(res,200,w2Wake.status());
-      if(action==='threads'&&req.method==='GET') return json(res,200,threadMessages.status());
+      if(action==='threads'&&req.method==='GET') return json(res,200,await threadMessages.overview());
       if(action==='w24'&&req.method==='GET') return json(res,200,w2Wake.w24Status());
       if(req.method!=='POST') return json(res,405,{error:'method not allowed'});
       if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref,route:body.route}));
@@ -4977,8 +4977,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const rule=body.rule??{...body.never,list:'never'}, kept=threadMessages.setRule(rule);
         return json(res,200,kept.ok&&rule.add!==false?{...kept,in_t3:await threadMessages.inT3(rule)}:kept);
       }
+      if(action==='threads'&&body.limit) return json(res,200,threadMessages.setLimit(body.limit));
       if(action==='threads'&&typeof body.on!=='boolean') return json(res,400,{error:'on must be true or false'}); // never read an unknown request as "off"
-      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
+      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true,helpers:body.helpers===true}):threadMessages.off());
       return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }

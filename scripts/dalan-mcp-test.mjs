@@ -1279,7 +1279,9 @@ try {
   await workerCall('finish', { request_id: againId, claim_id: quickClaim, outcome: 'completed', summary: 'quick', result: 'quick' });
   assert.equal(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, againId);
   assert.equal(textOf(await call('dalan_result', { request_id: againId })).status, 'finished');
-  assert.notEqual(textOf(await as(mineSession, 'dalan_submit', lost)).request_id, againId);
+  const afterRead = await as(mineSession, 'dalan_submit', lost);
+  assert.notEqual(afterRead.isError, true, JSON.stringify(afterRead)); // an error names no job, so it would pass the next line
+  assert.notEqual(textOf(afterRead).request_id, againId);
   assert.equal(rowsOf(lost.brief).length, 6);
   // The notes of earlier sends stay as long as a later send uses them: 29 days on, the open job is still found, and again after that.
   const notes = path.join(home, '.local/share/dalan/submit-intents'), age = days => { const at = new Date(Date.now() - days * 86_400_000); for (const name of fs.readdirSync(notes)) fs.utimesSync(path.join(notes, name), at, at); };

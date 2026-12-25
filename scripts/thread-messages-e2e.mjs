@@ -5,6 +5,7 @@
 //   3. T3's answer is lost: the thread shows the message once. T3 refuses a message: a new one names the result.
 //   4. The thread reads as itself after a change of account; a caller without the job's owner key is refused.
 //   5. An account the owner excluded gets nothing; a held follow-up is told; `--deliver none` is a no.
+//   6. The owner's own limit holds messages; with `--helpers` the thread above a helper that is gone is told in its place.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -131,5 +132,21 @@ try {
   assert.equal((await post({ unknown: true })).status, 400); assert.equal((await dalan(['wake', 'threads', 'status'])).on, true, 'still on');
   await waitFor(() => waits('never_model'), 'the look at the excluded model'); assert.equal(told(alone), 0); await dalan(['wake', 'threads', 'never', 'remove', 'model:fixture-model']); await waitFor(() => told(alone), 'the result after the model is allowed');
   console.log('PASS an excluded account waits, a held follow-up is told, and none means none');
+
+  for (const bad of [['limit'], ['limit', '--per-thread', '0'], ['limit', '--total', 'many'], ['off', '--helpers']]) assert.notEqual((await dalan(['wake', 'threads', ...bad], { ok: false })).code, 0, bad.join(' '));
+  assert.deepEqual((await dalan(['wake', 'threads', 'limit', '--per-thread', '1', '--total', '200'])).limits, { per_thread_24h: 1, total_24h: 200 });
+  const over = await finish(await submit()); await waitFor(() => waits('limit'), 'the look at the limit'); assert.equal(told(over), 0);
+  await dalan(['wake', 'threads', 'limit', '--per-thread', '200']); await waitFor(() => told(over), 'the result after the limit is raised');
+  const helper = 'another-thread-0001', lineage = (parentThreadId, relationshipToParent) => ({ lineage: { parentThreadId, relationshipToParent } });
+  t3.threads.get(thread).fields = lineage(null, null); t3.threads.get(helper).fields = lineage(thread, 'subagent');
+  assert.deepEqual((await dalan(['wake', 'threads', 'never', 'add', `thread:${thread}`])).ok, true);
+  assert.deepEqual((await dalan(['wake', 'threads', 'status'])).excluded_but_has_helpers, [{ thread, helpers: 1 }]);
+  assert.equal((await dalan(['wake', 'threads', 'on', '--questions', '--helpers'])).helpers, true);
+  const child = () => submit({ ...session(1), T3CODE_THREAD_ID: helper }), inHelper = id => t3.threads.get(helper).messages.some(m => m.text.includes(id));
+  const kept = await finish(await child()); await waitFor(() => waits('never_thread'), 'the look at the thread above'); assert.ok(!inHelper(kept));
+  await dalan(['wake', 'threads', 'never', 'remove', `thread:${thread}`]); await waitFor(() => inHelper(kept), 'the helper is told itself'); assert.equal(told(kept), 0);
+  t3.threads.get(helper).fields.archivedAt = '2026-01-01T00:00:00Z'; const orphan = await finish(await child()); await waitFor(() => told(orphan), 'the thread above is told');
+  assert.match(texts().at(-1), /A helper that this thread started sent these jobs/); assert.ok(!inHelper(orphan)); assert.equal(told(orphan), 1);
+  console.log('PASS the owner\'s limit holds messages, and the thread above a helper that is gone is told');
   assert.equal((await dalan(['wake', 'threads', 'off'])).on, false); assert.ok(existsSync(data));
 } finally { await stop(); t3.close(); rmSync(root, { recursive: true, force: true }); }
