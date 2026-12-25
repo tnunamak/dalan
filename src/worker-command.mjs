@@ -64,6 +64,9 @@ function processTable(platform, marker, ps) {
 }
 
 const cgroupOf = pid => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8'); } catch { return null; } };
+// Linux: the present moment as /proc counts the start of a process, in hundredths of a second since the computer started. What
+// is started from now on is not older.
+const ticksNow = () => { try { return Math.floor(parseFloat(fs.readFileSync('/proc/uptime', 'utf8')) * 100) || null; } catch { return null; } };
 // Linux: whether a living process that hides its mark can be the start's: this user's, not older, and in the same control
 // group, which a process keeps when it leaves its parent and its process group.
 function canBeOf(record, pid) {
@@ -73,7 +76,7 @@ function canBeOf(record, pid) {
     if (markOf(`/proc/${pid}/environ`, record.marker) === 'other') return false;
     const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8'), stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
     return !/^State:\s+[ZX]/m.test(status) && Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) === process.getuid()
-      && Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]) >= Number(record.start);
+      && Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]) >= Number(record.start ?? record.after ?? 0);
   } catch { return false; } // it just ended
 }
 // -E adds the environment, -ww keeps the whole line.
@@ -81,9 +84,9 @@ const macProcesses = () => spawnSync('ps', ['-A', '-E', '-ww', '-o', 'pid=,pgid=
 const groupIsEmpty = group => { try { process.kill(-group, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
 
 // What is left of one start: { state: 'ended' } (proved), { state: 'running', pids } or { state: 'unknown', pids, why }.
-// `record` is { pid, start, boot, marker, cgroup }. `own` is true while the process that started the command asks: a group
-// keeps its number while it has a member, so what is in it is still that start's. A later process must prove it, and must
-// also rule out what hides its mark.
+// `record` is { pid, start, after, boot, marker, cgroup }; `after` is a moment before the start, for when `start` was never
+// saved. `own` is true while the process that started the command asks: a group keeps its number while it has a member, so
+// what is in it is still that start's. A later process must prove it, and must also rule out what hides its mark.
 export function whatIsLeft(record, { own = false, platform = process.platform, inspect = processCommand, ps = macProcesses } = {}) {
   const boot = bootId(platform);
   if (record.boot && boot && record.boot !== boot) return { state: 'ended' }; // the computer restarted since
@@ -142,7 +145,8 @@ export async function endCommand(record, { graceMs = 10_000, killMs = 10_000, ev
 // needs to find it again. `note` gets it before the start and again as soon as each part is known, so a caller that is
 // killed in between still finds what it started.
 export function startCommand(argv, { cwd, env, marker, note = () => {} }) {
-  const record = { pid: null, start: null, boot: bootId(), marker, cgroup: process.platform === 'linux' ? cgroupOf('self') : null };
+  const linux = process.platform === 'linux';
+  const record = { pid: null, start: null, after: linux ? ticksNow() : null, boot: bootId(), marker, cgroup: linux ? cgroupOf('self') : null };
   note(record);
   const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...env, [RUN_MARKER]: marker }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   record.pid = child.pid ?? null;
