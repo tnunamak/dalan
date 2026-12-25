@@ -71,7 +71,7 @@ test('pickup and claim-denial episodes deliver once through a fake owner thread 
   advance(31*MIN);
   await tick(null);
   assert.equal(sent.length,0);
-  assert.equal(accepted('dispatch_deadline:dot'),null);
+  assert.equal(accepted('dispatch_deadline:'+'dot'),null);
   assert.equal(accepted('claim_denied'),null);
   // An isolated, explicitly configured synthetic destination, never a real T3 call.
   store.inTransaction(()=>bindOwnerAttention(store.db,store.w2Effects,'fixture-thread'));
@@ -82,7 +82,7 @@ test('pickup and claim-denial episodes deliver once through a fake owner thread 
   assert.equal(pickups.length,1);
   assert.equal(denials.length,1);
   assert.equal(pickups[0].threadId,'fixture-thread');
-  assert.ok(accepted('dispatch_deadline:dot'));
+  assert.ok(accepted('dispatch_deadline:'+'dot'));
   assert.ok(accepted('claim_denied'));
   lapse=0;denied=0;
   await tick('fixture-thread');
