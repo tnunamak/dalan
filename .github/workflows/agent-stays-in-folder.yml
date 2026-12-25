@@ -1,0 +1,34 @@
+name: The trial's agent stays in its folder
+# The tests of the protection on Macs, where it works in another way than on Linux. The Linux ones run with all other tests.
+on:
+  pull_request:
+    paths: [.github/workflows/agent-stays-in-folder.yml, src/agent-confinement*.mjs, src/confined-reading*.mjs, src/reading-starts-nothing.test.mjs, src/plain-git-folder.mjs, src/git-env.mjs,
+      src/worker-command.mjs, src/worker-folder.mjs, src/worker-run.mjs, src/test-support/worker-run-world.mjs]
+  schedule:
+    - cron: '41 9 * * 1' # a new version of macOS can change its sandbox
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      DALAN_CONSUMER: owner-digest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - name: Tests of the protection and of the reading after it
+        run: |
+          TMPDIR=$(cd "$(mktemp -d /tmp/dalan.XXXXXX)" && pwd -P)
+          export TMPDIR GIT_CONFIG_GLOBAL=/dev/null NODE_OPTIONS="--import=$PWD/src/test-support/fixture-consumer-preload.mjs"
+          node --test src/agent-confinement.test.mjs src/reading-starts-nothing.test.mjs

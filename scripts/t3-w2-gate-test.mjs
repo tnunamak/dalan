@@ -20,6 +20,8 @@ import {W24_PARTS} from '../src/w2-route-qualification.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {wakeCommand,wakeStatus} from '../src/wake-cli.mjs';
+import {Store} from '../src/store.mjs';
+import {NO_WORK_YET} from '../src/worker-signs.mjs';
 import {backfillAttentionReceipts,bindOwnerAttention,ownerAttention} from '../src/owner-attention.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
@@ -252,6 +254,28 @@ test('the policy\'s chain and owner caps bound a T3 start too', async t => {
   assert.equal((await g.send(g.job())).state,'delivered');
   const over=await g.send(g.job());
   assert.deepEqual([over.state,over.reason],['suppressed','inbox_only:budget_exhausted:owner']); assert.equal(g.sends.length,1);
+});
+
+test('the notice that no work is visible yet ends a wait and uses no turn: a question and the result still start theirs', async t => {
+  const f=fixture(t,{clarify:true}), dir=mkdtempSync(join(tmpdir(),'readback-t3-notice-')), store=new Store(join(dir,'bridge.db'));
+  t.after(()=>{ store.db.close(); rmSync(dir,{recursive:true,force:true}); });
+  const id=store.submit({schema_version:1,request_id:'req_t3_notice',brief:'x',inputs:[],expected_output:'x',execution_scope:'read-only'},THREAD,ENV,'owner').request_id;
+  // What the real store has to send, through the real gate.
+  f.rows.set(id,{...f.rows.get(f.job('blocker').request_id),request_id:id});
+  f.db.prepare('INSERT INTO assignments VALUES(?, ?)').run(id,'dot');
+  const sendDue=async()=>{ const out=[]; for(const row of store.due()) { out.push([row.kind,(await f.send(row)).state]); store.db.prepare("UPDATE notifications SET state='delivered' WHERE id=?").run(row.id); } return out; };
+  const claim=store.claim(id,'dot'), waiting=store.deliveryCursor(id);
+  store.progress(id,claim.claim_id,NO_WORK_YET,'local-principal',true);
+  assert.deepEqual(await sendDue(),[]);
+  const ends=store.claimWaiterDelivery(id,waiting);
+  assert.equal(JSON.parse(ends.body).note,NO_WORK_YET);
+  store.settleWaiterDelivery(ends.id);
+  store.progress(id,claim.claim_id,'BLOCKED: Which branch?','local-principal',true);
+  assert.deepEqual(await sendDue(),[['blocker','delivered']]);
+  store.finish(id,claim.claim_id,'completed','done','done');
+  Object.assign(f.rows.get(id),{status:'finished'});
+  assert.deepEqual(await sendDue(),[['t3','delivered']]);
+  assert.equal(f.sends.length,2);
 });
 
 test('a policy that names no cap uses the v3:476 defaults: 2 per chain, 4 per thread, 8 per owner', async t => {

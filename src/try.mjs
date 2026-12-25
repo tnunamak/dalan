@@ -26,6 +26,7 @@ import { writeWorkerInstructions } from './worker-instructions.mjs';
 import { adminSocketPath, adminSocketPathError } from './admin-socket.mjs';
 import { waitForChildExit } from './child-exit.mjs';
 import { exampleLine, placeExample } from './trial-example.mjs';
+import { AGENTS } from './worker-signs.mjs';
 import { githubCloneOverrideKey } from './projects.mjs';
 import { clockStopRemedy, W4_CLOCK_REQUALIFY_MS } from './w4-clock.mjs';
 
@@ -430,11 +431,6 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
-// The agents that `dalan try` has a command for, best known first. `run` is the README's command for the agent that does the jobs.
-const AGENTS = [
-  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits' },
-  { program: 'opencode', name: 'opencode', run: 'opencode run --standalone --auto', older: { name: 'opencode 1', run: 'opencode run --auto' } },
-];
 // The first of them on the person's own PATH, or null. The program is only looked up: starting somebody's agent to ask its
 // version can update it, sign it in or take seconds, so the lines for both versions of opencode are printed.
 export function installedAgent(env) {

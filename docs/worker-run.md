@@ -15,7 +15,7 @@ dalan worker run NAME -- opencode run --standalone --auto
 
 OpenCode 1.x does not know `--standalone`; leave it out there. `dalan try --local` prints the line for Claude Code or OpenCode, whichever it finds; for OpenCode it prints one line for each version. OpenCode 1.x needs Dalan 0.9.112 or newer: with 0.9.111 it works in the folder where you started the runner and can change your files there. On OpenCode 2 keep `--standalone`: without it the work runs in OpenCode's background program, which the runner cannot stop.
 
-Read this before you start it: **the command runs with your own rights, without a sandbox.** The text of a job can come from outside, for example from a GitHub issue that your agent read. `opencode run --auto` approves every tool call that your OpenCode settings do not deny.
+Read this before you start it: **with an installed service, the command runs with your own rights, without a sandbox.** In a trial it is [kept in its job's folder](#in-a-trial-the-agent-is-kept-in-its-jobs-folder). The text of a job can come from outside, for example from a GitHub issue that your agent read. `opencode run --auto` approves every tool call that your OpenCode settings do not deny.
 
 A repository can also carry settings for your agent, such as hooks, plugins and tool servers in `.claude/`, `.mcp.json` or `.opencode/`. Your agent may run them as soon as it starts, before it reads the job. So the runner does not start your command when the job's commit holds such files and is on no branch of the repository. That is what a pull request from a fork looks like. The job is `blocked` and its sender reads why. If you trust the commit, start the runner with `--allow-agent-settings` and send the job again. A commit on a branch is taken as it is: only somebody who may push to the repository can put one there. Changes that the sender sends along are checked for such files too. A change to a script that your own settings already call is not noticed, and settings that are reached through more than one link are not always noticed.
 
@@ -24,6 +24,34 @@ The check knows the settings of Claude Code, OpenCode, Codex, Gemini and Cursor 
 The code of a stranger's pull request can still do harm when your agent runs its tests. For such jobs, use a container or a separate account.
 
 Leave about 1.5 GB of memory free for each OpenCode that runs at the same time. When the computer runs out of memory, the system kills the command, and the runner says so.
+
+## In a trial, the agent is kept in its job's folder
+
+Beside `dalan try`, the command cannot change your other files or read your home folder, so your SSH keys, cloud sign-ins and browser data are out of its reach. Linux does this with bubblewrap (`bwrap`), macOS with its own `sandbox-exec`; neither needs an administrator while it runs. Before the first job, Dalan tries it with a test file, and it goes on only if that file is out of reach.
+
+**What the agent can write to:** the job's folder, and a home folder of its own that Dalan makes for each job and removes after it. Its settings, cache and temporary files go there. On Linux `/tmp` is a part of it; on a Mac it is a folder `/private/tmp/dalan-…`.
+
+**What it can read:** these two, the programs and settings of the system (such as `/usr`, `/etc` and `/opt`), and, from your home folder, only the program of the agent, the one version of Node.js that runs Dalan, the usual tools for JavaScript and Git when they are installed there, and a file that you name in the command by its full path, such as a script. Python is the system's. npm's settings for everybody on the computer (`etc/npmrc`) are hidden, because they can hold a key. On a Mac, everything outside your home folder that is not another disk or a temporary folder can be read.
+
+**Its sign-in.** It gets none of your settings, and only a few of your environment variables, such as `PATH`, the language and a proxy. The address of a proxy can hold a password; the agent then knows it. opencode uses its free model. Claude Code gets the short-lived pass of its own sign-in, which ends by itself after some hours, and never a lasting key, also not one in your terminal such as `ANTHROPIC_API_KEY`. Without such a pass, or with one that ends too soon for a job, Dalan says so and asks whether Claude Code may work without the protection; the default answer is no. Another agent starts without a sign-in, so one that needs it stops at once and Dalan says why that can be.
+
+**After the agent,** Dalan reads the job's folder and makes the patch inside the same protection, there also without the network. It uses Git with a repository and settings of its own, never with those that the agent left, so nothing of the job starts then. Dalan remembers this for each folder: a kept folder is read in the same way after a restart, also when you start the runner with `--unconfined`. Where the protection does not work, Dalan does not read such a folder. It keeps it, says how to repair the protection, and reads the folder at the first start after the repair. The runner says so, and takes jobs after that.
+
+In a folder that is kept, Git's settings and hooks get a new name with `.set-aside-by-dalan` at the end (`config`, `config.worktree` and `hooks`), so that Git starts nothing that they name. Nothing is deleted. This also happens to files of your project when they lie in a folder that looks like a Git repository, such as test data; Dalan names those. Look at such a file before you give it its old name back. On Linux you can then use Git in the folder, unless Dalan says that it could not rename them all. **On a Mac, do not use Git in a kept folder:** a program that the agent left can write such settings again, and Git would start what they name. Open the files, or copy those that you want.
+
+**What is not closed:**
+
+- The network. The agent can reach the internet, and also servers on your own computer and in your network that let anyone in, such as a development database without a password. What it reads in the job's folder it can send away.
+- Servers on your computer that do things for whoever asks, such as a debugger or a Docker that listens on a port. They act with your rights, not with the agent's.
+- Claude Code's pass. The agent can read it, and somebody who gets it can use your Claude account until it ends.
+- The result. When you put the change into your project and run it or its tests, it runs with your rights. Read it first.
+- On a Mac, a program that the agent started can go on after the job. It stays shut in, but it keeps the network and the pass.
+- Names. On a Mac it can see that a file exists, and its size and date, but not what is in it.
+- How much memory, processor time and disk it uses.
+- Printing the list of processes: `ps` does not run in there on a Mac, and `mktemp` needs a file name there, because macOS gives it a folder that is closed.
+- A fault in the system's own protection.
+
+**When your computer cannot do it,** for example because bubblewrap is missing or AppArmor refuses it, Dalan starts nothing. It says that the agent could read and change all your files, says what to repair, and asks whether to go on without the protection. The default answer is no. `--unconfined` before the two dashes answers yes beforehand, also for an agent that needs your own settings or sign-in.
 
 ## First start
 
@@ -36,10 +64,16 @@ A repository must be allowed for the worker: `dalan worker allow NAME OWNER/REPO
 ## What happens for each job
 
 1. Dalan makes a new folder with the exact commit of the job. A private repository needs the GitHub CLI (`gh`), signed in on this computer with `gh auth login`. An SSH key alone is not enough. Files that Dalan withholds are not in the folder.
-2. It starts the command in that folder, with the job as its last argument. You see the time and the job's title, and on a terminal one line that says that it still runs and for how long. When the command has said nothing for 2 minutes, that line says so too: some agents wait without a word once their free limit is used up. Nothing is stopped for that. What the command prints is not shown; `--show-output` shows all of it, and then neither of those two lines comes. When a command succeeds and its error output has a line that reads like a warning, you see the last such line; the sender does not get it. The command gets your environment without Dalan's own settings, and without the programs, libraries and Python environment of the project you started the runner in (the Git repository around that folder, or else the folder itself): they would run your copy of the code in place of the job's. A Python environment or `PATH` entry outside the project stays, and so does everything when you start the runner in your home folder.
+2. It starts the command in that folder, with the job as its last argument. You see the time and the job's title, and on a terminal one line that says that it still runs and for how long. When the command has said nothing for a minute, that line says so too. Nothing is stopped for that. What the command prints is not shown; `--show-output` shows all of it, and then neither of those two lines comes. When a command succeeds and its error output has a line that reads like a warning, you see the last such line; the sender does not get it. The command gets your environment without Dalan's own settings, and without the programs, libraries and Python environment of the project you started the runner in (the Git repository around that folder, or else the folder itself): they would run your copy of the code in place of the job's. A Python environment or `PATH` entry outside the project stays, and so does everything when you start the runner in your home folder.
 3. It sends back the changes and what the command said, removes the folder when nothing in it would be lost, and waits for the next job. A very long answer keeps its start and its end, and says that the middle was cut.
 
 The result line says `done` or `blocked`. Below it are the names of the changed files (at most five, then how many more) and the command that shows the full text, `dalan get ID`. When the command did not deliver, its last lines are there too. `tests not reported by the agent` means that the command reported no test run that Dalan could read, and Dalan checked nothing itself; `the worker says: tests passed` is what the command printed, not a check by Dalan.
+
+## When nothing can be seen of the work
+
+Silence does not show that an agent is stuck: Claude Code prints nothing before it is done, and one answer of a model can take minutes. So Dalan never ends a job because of silence. A minute after the start it looks for a sign of work: something printed, a changed file, a tool that the agent started, an answer in Claude Code's transcript for the job's folder, or an answer in OpenCode's log. When there is none, whoever sent the job reads that no work is visible yet and that the job goes on, and a `dalan wait` ends with that message. They can wait again or cancel.
+
+A usage limit is different, because the agent says it. OpenCode 1 then waits for as long as its provider asks and prints nothing, so the runner has OpenCode write its log to the error output too, and reads there whether the limit is reached. The runner takes the lines of that log out of what it shows and sends. The same words in a job, a file or another program's log do not count. A few seconds after such a message, if the agent does not go on, the runner stops the command, and the job ends as described below for a command at its limit. In a trial the runner also shows the command for another agent that it finds on this computer. It never starts one by itself: that agent may use your own plan.
 
 ## When the command does not deliver
 
@@ -70,7 +104,7 @@ After a result that Dalan would not take, the runner also stops. When it takes t
 
 The agent that the command starts is the worker, so it cannot hand the work on. Its Dalan plugin refuses to send jobs, and the `dalan` command only reads: `submit`, `correct`, `cancel`, `materialize` (publishing), `worker allow` and `deny`, `checks enable`, `connect` and every other command that sends work or changes a setting answer `You are the worker; do this work yourself.`
 
-This stops mistakes, not a hostile agent. The command runs with your own rights, so a program that means to can get around it.
+This stops mistakes, not a hostile agent. Outside a trial the command runs with your own rights, so a program that means to can get around it.
 
 ## Stop, limits and failures
 
@@ -78,8 +112,9 @@ This stops mistakes, not a hostile agent. The command runs with your own rights,
 - **A job you cancel** is stopped within a few seconds, and the next one is taken. On an installation made before 0.9.110, the next one may wait until the cancelled job's time is up.
 - **`--max 60m`** is the longest one job may take; `90s` and `2h` work too. Time in which the computer sleeps does not count.
 - **`--allow-agent-settings`** also takes a commit from outside the repository, or changes sent with the job, that hold settings for your agent (see the top of this page).
-- **`--show-output`** passes everything that the command prints to your terminal as it comes. No line then says that the command still runs or has said nothing for 2 minutes. **`--quiet`** shows none of it, also not its last lines or the line that says it still runs. What Dalan sends back to the sender is the same in all three cases.
-- **A command that ends at once with an error** (a used-up allowance, a missing sign-in), or that prints only a usage-limit message of Claude Code, Codex or OpenCode, gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
+- **`--unconfined`** lets the agent of a trial work with your own rights (see above). With an installed service it changes nothing.
+- **`--show-output`** passes everything that the command prints to your terminal as it comes. No line then says that the command still runs or has said nothing for a minute. **`--quiet`** shows none of it, also not its last lines or the line that says it still runs. What Dalan sends back to the sender is the same in all three cases.
+- **A command that ends at once with an error** (a used-up allowance, a missing sign-in), or that meets its usage limit in the first 30 s (a known message of Claude Code, Codex or OpenCode is all that it prints, or the last line before it ends with an error, or OpenCode's log says so), gives the job back, and the runner stops with what the command said. It takes no job until you start it again. The job stays with this worker, and whoever sent it is told at once what the command said, which other workers are free and how to use one. After a refusal of the job, that message gives no command. Changes the command made before it stopped are kept and are not sent; the next start names the folder again.
 - **Three jobs in a row that fail within 30 s** also stop the runner.
 - **A runner that was killed** stops what its command left running when you start it again, then puts that job back if it is still its own. If it cannot prove that the command has stopped, it says so and takes no job. On Linux that includes a program that may be the command's but does not show it, such as a key agent that the command started: the message gives its process number.
 

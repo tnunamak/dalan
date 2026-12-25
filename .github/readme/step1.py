@@ -2,7 +2,7 @@
 
 It runs the README's first command and the worker command of step 2, each in a terminal of its own, and answers y as the README
 says. Only the agent is replaced, by one that prints the answer to the trial's first job, so no account is needed.
-Exit 0: the first job came back and was accepted.
+Exit 0: the first job came back and was accepted, and with PACKAGE.tgz also: the worker was kept in its job's folder.
 """
 import os
 import pathlib
@@ -31,7 +31,7 @@ print('Dalan', subprocess.run(['bash', '-c', first.replace('try --local', '--ver
 class Terminal:
     def __init__(self, command):
         print('$', command, flush=True)
-        self.text = ''
+        self.text, self.answered = '', 0
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.execvp('bash', ['bash', '-c', 'exec env ' + command if command.startswith('DALAN_HOME') else 'exec ' + command])
@@ -59,16 +59,16 @@ class Terminal:
 
 
 def wait_for(words, seconds, why):
-    answered = 0
     end = time.time() + seconds
     while time.time() < end:
         alive = all([terminal.read() for terminal in terminals])
         if words in trial.text:
             return
-        asked = len(re.findall(r'\[y/N\]', trial.text))
-        if asked > answered:
-            answered = asked
-            os.write(trial.fd, b'y\r')
+        for terminal in terminals:
+            asked = len(re.findall(r'\[y/N\]', terminal.text))
+            if asked > terminal.answered:
+                terminal.answered = asked
+                os.write(terminal.fd, b'y\r')
         if not alive:
             break
     for terminal in terminals:
@@ -84,4 +84,6 @@ wait_for('Recorded as accepted', 120, "the agent's first job did not come back")
 for terminal in reversed(terminals):
     terminal.close()
 print(re.sub(r'https?://\S+', 'URL', terminals[1].text).strip()[-600:])
+if len(sys.argv) > 1 and "is kept in its job's folder" not in terminals[1].text:
+    raise SystemExit("the worker was not kept in its job's folder")
 print('README steps 1 and 2 work')

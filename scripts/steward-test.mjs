@@ -1652,6 +1652,7 @@ test('Steward preview leaves the owner Git database byte-for-byte unchanged', as
   };
   function prepared() {
     const {bare,clone} = repoFixture('readonly-preview');
+    git(clone,'config','maintenance.auto','false'); // after a fetch, git would work on in the background and change the files that are compared
     const other = scratch('readonly-preview-other');
     const cloned=spawnSync('git', ['clone','-q',bare,other], {encoding:'utf8'});
     assert.equal(cloned.status,0,cloned.stderr);

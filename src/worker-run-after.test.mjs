@@ -11,6 +11,7 @@ import { shellWord } from './patch-apply.mjs';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveHelp } from './cli-help.mjs';
+import { confinementRefusal } from './agent-confinement.mjs';
 import { beginPairing } from './demo-worker.mjs';
 import { defaultPath } from './paths.mjs';
 import { reservedPort } from './test-support/port.mjs';
@@ -295,7 +296,7 @@ test('inside a job the dalan command reads, and refuses what would send work or 
 });
 
 test('the command line is read as written, and the command gets your environment without Dalan in it', () => {
-  assert.deepEqual(parseRunArgs(['a', '--max', '90s', '--', 'x', '--help', '--']), { name: 'a', command: ['x', '--help', '--'], quiet: false, showOutput: false, allowAgentSettings: false, max: '90s', maxMs: 90_000 });
+  assert.deepEqual(parseRunArgs(['a', '--max', '90s', '--', 'x', '--help', '--']), { name: 'a', command: ['x', '--help', '--'], quiet: false, showOutput: false, allowAgentSettings: false, unconfined: false, max: '90s', maxMs: 90_000 });
   assert.equal(parseRunArgs(['a', '--allow-agent-settings', '--', 'x']).allowAgentSettings, true);
   for (const bad of [[], ['a'], ['a', '--'], ['--', 'x'], ['a', '--max', '1d', '--', 'x'], ['a', '--fast', '--', 'x'], ['a', '--quiet', '--show-output', '--', 'x']]) assert.throws(() => parseRunArgs(bad), /usage: dalan worker run/);
   assert.equal(resolveHelp(['worker', 'run', 'a', '--', 'x', '--help']), null);
@@ -364,7 +365,7 @@ test('a missing program and a stopped Dalan each name the command to type', asyn
   const config = defaultPath(home, '.config/dot-bridge');
   fs.writeFileSync(path.join(config, 'env'), `BRIDGE_PATH_SECRET=${'a'.repeat(64)}\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(config, 'operator.key'), 'fixture-operator\n', { mode: 0o600 });
-  const start = program => runWorker({ name: 'local', command: [program], max: '60m', maxMs: 3_600_000 }, { env, cli: 'npx @tnunamak/dalan', out: { write() {} } });
+  const start = program => runWorker({ name: 'local', command: [program], unconfined: true, max: '60m', maxMs: 3_600_000 }, { env, cli: 'npx @tnunamak/dalan', out: { write() {} } });
   await assert.rejects(start('no-such-agent'), /^Error: Cannot find the program "no-such-agent"\. Look for it in this terminal: command -v no-such-agent\n/);
   await assert.rejects(start('./no such'), /^Error: Cannot find the program "\.\/no such", or it may not be run\. Look at it: ls -l '\.\/no such'$/);
   await assert.rejects(start(node), error => error.message === `Dalan is not running. See why, and how to start it: DALAN_HOME=${shellWord(home)} npx @tnunamak/dalan service status\nThen run this again.`);
@@ -452,7 +453,9 @@ async function trial(t, env = {}, beforeRunner) {
   t.after(async () => { await stopChild(child, { signal: 'SIGINT', graceMs: 15_000 }); });
   await says(/Waiting for your worker\./);
   const before = await beforeRunner?.(home);
-  const run = spawn(node, [bin, 'worker', 'run', 'local', '--', ...w.command], { env: { ...w.env, DALAN_HOME: home, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  // Kept in its job's folder, as for a person, where this computer can do that.
+  const open = confinementRefusal(node, { dir: home, env: process.env, userHome: w.user }) ? ['--unconfined'] : [];
+  const run = spawn(node, [bin, 'worker', 'run', 'local', ...open, '--', ...w.command], { env: { ...w.env, DALAN_HOME: home, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const runOut = collected(run.stdout), runErr = collected(run.stderr);
   const exited = new Promise(resolve => run.once('close', (code, signal) => resolve(signal ?? code)));
   t.after(async () => { await stopChild(run, { signal: 'SIGINT', graceMs: 15_000 }); });

@@ -270,6 +270,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
+import { NO_WORK_YET } from './worker-signs.mjs';
 import { assertCurrentTransportSession, currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
 import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations, readPublicationSealedPatch } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
@@ -9183,7 +9184,8 @@ export class Store {
     const old=question?null:this.db.prepare(`SELECT n.id FROM notifications n WHERE n.kind IN ('blocker','wait') AND n.request_id=? AND
       (n.body=? OR n.body=? AND NOT EXISTS(SELECT 1 FROM owner_notes o WHERE o.request_id=n.request_id AND o.at>=n.created_at)
       AND (?=1 OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=n.request_id AND e.type='claimed' AND e.claim_id=? AND e.at<n.created_at)))`).get(id,body,JSON.stringify({note}),claim.epoch,claimId);
-    if(!old) this.db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)').run(`evt_${randomUUID()}`,this.deliveryKind(id,'blocker'),id,body,this.stamp());
+    // The runner's notice that no work is visible yet asks nothing: it ends a wait, and starts no turn that the result may need.
+    if(!old) this.db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)').run(`evt_${randomUUID()}`,note===NO_WORK_YET?'wait':this.deliveryKind(id,'blocker'),id,body,this.stamp());
   }
   // Output filed after cancel is audit evidence in late_evidence: never a result, never delivered, never a lane freed. Cancellation wins.
   static resultAuthority(late) { return {result_authority:!late,status:late?'cancelled':'finished',terminal:true}; }

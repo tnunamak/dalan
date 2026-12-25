@@ -1,11 +1,26 @@
 # Changelog
 
+## 0.9.127
+
+When you try Dalan, the agent that does the jobs stays inside the folder of its job, and you are told when that agent has used up its limit.
+
+- **The trial's agent can change only the folder of its job.** It cannot change your other files or read your home folder, so your SSH keys and the sign-ins of other programs are out of its reach. It can still use the network and servers on your computer. This needs no account. If your computer cannot protect you like this, for example a Linux without bubblewrap, Dalan says why, what to install, and asks before anything runs. `--unconfined` says yes beforehand. An installed service works as before. When a change could not be sent, its folder stays and loses nothing: Git's settings and hooks in it get another name, and Dalan says which of them are files of your project.
+- **An agent at its limit no longer leaves you waiting.** The terminal and the agent that asked both read that the usage limit is reached. When that happens in the first 30 seconds, the job goes back into the queue; later it ends with a report, and the changes made so far are sent. No further job is taken until you start the runner again, and in a trial you see the command for another agent on your computer. When nothing can be seen of the work after a minute, the one who waits is told so and the job goes on.
+- **The first job that you send from a new trial is accepted at once.** Before, it was refused and had to be sent again. A public trial waits up to 130 seconds for its address, and says after 20 that it is still waiting.
+- **You hear about every finished job that Dalan refuses to publish.** Until now you heard about five at most.
+- **No more "nobody picks up this job" for a worker that is simply full** by its own limit.
+- **The list of waiting jobs no longer fails with "database is locked"** when something else writes at the same moment.
+- **A review job with `base "#12"` gets what the pull request changes,** not only the finished files.
+- **Dalan does not enter submodules when it reads a worker's changes.** A change of the submodule's recorded commit still shows.
+- **The guides say what the program does.** Among others, the Claude Code guide left out a step without which `dalan wake on` is refused.
+- **A message for an agent that is only stopped reads "not sent yet",** and not as if it had failed.
+
 ## 0.9.126
 
 A finished and tested change can open its own draft pull request, and work goes past a worker that cannot do it. New ways of working are off until you turn them on.
 
 - **Finished and tested work can open its own draft pull request.** You can turn on `auto_draft` for a repository in `steward.json`. When a job that asked for no publication passes your check, Dalan then opens a draft against the branch you listed, and the person who handed the job over is told so beforehand. The draft shows the changed files and the check result, and nothing from the request. **Your workflows run the code of such a draft before anyone reads it, so look first at which of them get secrets.** It is off by default, needs the publishing permission you already gave, never merges, and stops at 5 open drafts unless you choose another number. See [Drafts for jobs that ask for nothing](docs/features/steward.md#drafts-for-jobs-that-ask-for-nothing). **If the steward's timer is on and a repository has `"publish": true`, the steward now also opens the drafts that jobs asked for by name.** Before, it only said why it could not. It leaves alone every result that you already applied or declined, and every patch that changes files under `.github`. When it will not publish a job, you now get the message about it; before, that message was never sent. It waits for a check that still runs, and finishes a pull request that a restart interrupted, without opening a second one. `dalan get` shows the link of the draft.
-- **A job that needs commands goes past a worker whose computer is full.** When a worker's newest failed job says that its disk is full, the next job that has to run something goes to another allowed worker for up to an hour. Reading jobs still go to it. `dalan status` and the reply to a send say it.
+- **A job that needs commands goes past a worker whose computer is full.** When a worker's newest failed job says that its disk is full, the next job that has to run something goes to another allowed worker for up to an hour, when Dalan chooses the worker. A job for a worker that you name stays there, and the reply warns you. Reading jobs still go to it. `dalan status` and the reply to a send say it.
 - **A waiting job can go to a worker that is free.** Off by default: set `"take_waiting_jobs": true` in `limits.json` and restart Dalan. A job that nobody started for five minutes may then go to another worker that you allow for it and that asks for work. A job for a named worker stays there, unless you send it with `--also-worker NAME`. The reply to a send says who will probably do the job and who else may get it.
 - **An attempt that nobody started no longer uses up a try,** and a job can return to its first worker.
 - **A result that says it is only partly done is marked as such** in more of the wordings that workers use, and `dalan inbox` says how many parked notices it does not list.

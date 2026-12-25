@@ -34,7 +34,7 @@ You need Claude Code, or opencode in its place. On Windows, use WSL.
 npx @tnunamak/dalan try --local
 ```
 
-**2. Let opencode do the jobs.** Run this in a second terminal. With `--auto`, opencode works without asking you, and no sandbox keeps it away from your other files. So give it only the example in step 3.
+**2. Let opencode do the jobs.** Run this in a second terminal. With `--auto`, opencode works without asking you, but Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer.
 
 ```sh
 npm install -g opencode-ai
@@ -43,7 +43,7 @@ DALAN_HOME="$HOME/.local/share/dalan-trial" npx @tnunamak/dalan worker run local
 
 With opencode 2, write `opencode run --standalone --auto`; without `--standalone`, Dalan cannot stop its work.
 
-Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report.
+Both terminals now show a code, so that you know who asks to be let in. If it is the same, type `y` in the first one. opencode does a small test job; type `y` again to accept its report. The free model has a usage limit; when it is reached, Dalan says so in both places, and you can wait or let another agent do the job.
 
 **3. Ask from Claude Code.** In a third terminal, go to the example project that Dalan has put on your computer. It is a small shop. In a new trial, two of its three tests fail.
 
@@ -53,7 +53,7 @@ claude mcp add dalan --env DALAN_HOME="$HOME/.local/share/dalan-trial" -- npx -y
 claude
 ```
 
-Then say:
+Claude Code first asks whether you trust this folder. Choose "Yes"; "No, exit" is preselected. Then say:
 
 > npm test fails. Have another agent fix it with Dalan.
 
