@@ -110,7 +110,14 @@ test('with two workers a job with no named worker is queued for one of them; wit
   const previewed = bridge.cli(['submit', '--dry-run', '--revises', 'req_pin_earlier', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_again'));
   assert.notEqual(previewed.code, 0, previewed.stdout);
   assert.match(previewed.stderr + previewed.stdout, /add --worker beta, which had the earlier job req_pin_earlier; configured: alpha, beta/);
+  // A follow-up that waits for the earlier job is refused now, not cancelled when that job ends.
+  const waits = bridge.cli(['submit', '--after', 'req_pin_earlier', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_after'));
+  assert.notEqual(waits.code, 0, waits.stdout);
+  assert.match(waits.stderr + waits.stdout, /add --worker beta, which had the earlier job req_pin_earlier; configured: alpha, beta/);
   assert.deepEqual(rows(bridge).map(x => x.request_id), ['req_pin_earlier'], 'the refusal admits nothing');
+  const held = bridge.cli(['submit', '--after', 'req_pin_earlier', '--worker', 'beta', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_after'));
+  assert.equal(held.code, 0, held.stderr + held.stdout);
+  assert.match(held.stdout, /"status": ?"held"/);
 });
 
 test('after three jobs come back blocked, the next submit says so and an unnamed job goes to the other worker', async t => {

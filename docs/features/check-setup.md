@@ -44,6 +44,12 @@ The sandbox points each package manager at `/cache`, so whatever setup installs 
 
 A check that picks its tests at run time, for example only the test files a change touched, can find none. Declare `"no_tests_exit_code": N` (1 to 124) on the check and make the command exit with N in that case: Dalan then reports the run as not run with reason `no_tests_selected` and keeps its output, instead of a failed test. Dalan never infers this from output; without the declaration, any non-zero exit is a failure.
 
+## A check that runs only the tests a change touched
+
+The sandbox has no git history, and file times do not show what changed: on a busy computer one checkout can spread over seconds. So Dalan gives every check the list. `DALAN_CHANGED_FILES` names a read-only file with a JSON array of the paths the change adds, edits or deletes, relative to the repository root. A path in the list may no longer exist. If Dalan could not work out the change, the variable is not set. The command picks its tests from the list, and exits with its `no_tests_exit_code` when there are none.
+
+This works for the owner's `verification_plan` and for `run_check`. Paths can hold any character, also `(`, `[` and spaces, so pass them on as separate arguments; `node --test` reads `[` in an argument as a pattern.
+
 ## A build that may change only some files
 
 A build whose `scope_paths` name only part of the repository can read and change only those paths. Its tests often import files outside them, and the worker can make a check print any file it reads. So by default the bridge refuses such a build when it would run checks on this machine (`scope_paths_read_isolation_unavailable`).

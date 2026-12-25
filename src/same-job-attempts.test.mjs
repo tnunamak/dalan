@@ -1583,7 +1583,8 @@ test('a worker that will not do a job ends it at the first report, also in a rep
 test('a worker that says in its own words that it cannot do the job ends it, and the sender gets those words',t=>{
   const said=[
     ['job_plain','The brief arrived with every line blacked out.','R','reason: other, The brief arrived with every line blacked out.'],
-    ['job_near','Reason: scope_denied - no access','R','reason: other, Reason: scope_denied - no access'],
+    ['job_file','scope_denied.py is missing','R','reason: other, scope_denied.py is missing'],
+    ['job_near','Reason: not_a_code - no access','R','reason: other, Reason: not_a_code - no access'],
     ['job_code_only','reason: scope_denied','no access','reason: other, reason: scope_denied'],
     ['job_comma',', I stop here','R','reason: other, I stop here'],
     ['job_result_only','','\nI cannot open the repository.\nMore.','reason: other, I cannot open the repository.'],
@@ -1602,6 +1603,22 @@ test('a worker that says in its own words that it cannot do the job ends it, and
     assert.deepEqual([f.finish('lark',c,'blocked',summary,result).receipt_id],[done.receipt_id],id);
     f.quiet();
     assert.deepEqual(f.listed('heron'),[],`${id}: no other worker gets it`);
+  }
+});
+
+test('a refusal by policy written with other punctuation is still that refusal, and the job is not passed on',t=>{
+  for(const [i,summary] of ['scope_denied: no access','reason: scope_denied: no access','Reason: scope_denied - no access','reason:scope_denied; no access'].entries()) {
+    const f=readingBridge(t), id='job_denied_'+i;
+    f.submit(id,{...onRepo}); const c=f.claim('lark',id);
+    // With this failure type any other reason would pass the job on.
+    const finish=()=>f.store.finish(id,c.claim_id,'blocked',summary,'R',subject,null,'lark',null,null,conn.lark,[],[],'adapter_error');
+    const done=finish();
+    assert.equal(done.terminal,true,summary);
+    const {report}=f.job(id);
+    assert.deepEqual([report.blocked_reason,report.summary],['scope_denied','reason: scope_denied, no access'],summary);
+    assert.deepEqual([finish().receipt_id],[done.receipt_id],summary);
+    f.quiet();
+    assert.deepEqual(f.listed('heron'),[],`${summary}: no other worker gets it`);
   }
 });
 

@@ -54,6 +54,24 @@ test('public trial ends after two answers from somebody else at its address and 
   } finally { await watcher.stop(); }
 });
 
+for (const [part, checks] of [['oauth-protected-resource', 2], ['oauth-authorization-server', 2], ['/mcp', 3]])
+  test(`an address that changes hands at the ${part} request of a check is lost after ${checks} checks`, async () => {
+    let armed = false, taken = false, failed = 0;
+    const watcher = await watchPublicIdentity({ origin, secret, identity, intervalMs: 5, retryMs: 5, timeoutMs: 500, fetchImpl: async (...args) => {
+      const path = new URL(args[0]).pathname;
+      if (armed && (part === '/mcp' ? !path.startsWith('/.well-known/') : path.includes(part))) taken = true;
+      if (!taken) return readyFetch(...args);
+      failed++;
+      return new Response('', { status: 404 });
+    } });
+    try {
+      await watcher.ready;
+      armed = true;
+      assert.equal((await withTimeout(watcher.lost, 1000, 'the address was not given up')).reason, 'unresponsive');
+      assert.equal(failed, checks);
+    } finally { await watcher.stop(); }
+  });
+
 test('public trial treats an announced issuer or origin change as immediate identity loss', async () => {
   const changed = async (input, options) => {
     const url = new URL(input);

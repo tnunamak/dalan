@@ -72,6 +72,38 @@ function resolver() {
 const prepare = (cwd, brief, options = {}) => prepareAssignmentWithContext({ cwd, requestId: 'build_route_1', brief, validUntil: '2099-01-01T00:00:00Z' }, { repoOf, ...options }, env);
 const refused = code => error => { assert.equal(error.code, code, error.message); assert.equal(error.failure_type, 'admission_refused'); return true; };
 
+test('a read outside a repository works on the one repository the brief links', async () => {
+  const empty = join(root, 'no-repository'); fs.mkdirSync(empty);
+  for (const link of ['https://github.com/acme/waspflow', 'github.com/acme/waspflow.git']) {
+    const { calls, resolveCommit } = resolver();
+    const { assignment, repositoryContext } = await prepare(empty, `Review the parser in ${link}.`, { resolveCommit });
+    assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/waspflow', base_sha: remoteSha, head_sha: remoteSha }]);
+    assert.equal(assignment.execution_scope, 'read-only');
+    assert.deepEqual(calls, [['acme/waspflow', undefined]]);
+    assert.doesNotMatch(repositoryContext, /Not included/);
+  }
+  // Two links, a repository that may not be read, and one that cannot be resolved: no repository, and the requester is told.
+  for (const [brief, asked, names] of [
+    ['Compare github.com/acme/waspflow and github.com/acme/two', [], 'acme/waspflow, acme/two'],
+    ['Review github.com/acme/excluded', [], 'acme/excluded'],
+    ['Review github.com/acme/missing', [['acme/missing', undefined]], 'acme/missing'],
+  ]) {
+    const { calls, resolveCommit } = resolver();
+    const { assignment, repositoryContext } = await prepare(empty, brief, { resolveCommit });
+    assert.deepEqual([assignment.inputs, calls], [[], asked], brief);
+    assert.ok(repositoryContext.includes(`Not included: ${names}, which the brief only links.`), repositoryContext);
+  }
+});
+
+test('a link in a read never replaces the current checkout, and the requester is told', async () => {
+  const { calls, resolveCommit } = resolver();
+  const { assignment, repositoryContext } = await prepare(own.work, 'Compare our parser with https://github.com/acme/waspflow (see https://github.com/acme/own/issues/5)', { resolveCommit });
+  assert.deepEqual(assignment.inputs.map(input => input.github_repo), ['acme/own']);
+  assert.deepEqual(calls, []);
+  assert.match(repositoryContext, /Not included: acme\/waspflow, which the brief only links\. To have the worker read one, name it as owner\/repo@FULL_SHA\./);
+  assert.doesNotMatch((await prepare(own.work, 'Review https://github.com/acme/own', { resolveCommit })).repositoryContext, /Not included/);
+});
+
 test('operator name terms can vary by repository without changing the default', async () => {
   const file = join(root, 'producer-repo-terms.json');
   const scopedEnv = {...env, DALAN_ACP_REPO_CONFIG: file};
