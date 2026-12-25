@@ -1,15 +1,17 @@
 // The agent of a trial is shut in its job's folder. Each refusal here has a control: the same command without the protection
 // does the harm, so a pass is not empty.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { agentSignIn, confined, confinementRefusal, macProfile, makeAgentHome, removeAgentHome } from './agent-confinement.mjs';
+import { agentSignIn, behindShim, confined, confinementRefusal, macProfile, makeAgentHome, programRoots, removeAgentFolder } from './agent-confinement.mjs';
+import { readConfined } from './confined-reading.mjs';
 import { parseRunArgs, runWorker } from './worker-run.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 import { every, until } from './test-support/until.mjs';
-import { jobFolders, runner, world } from './test-support/worker-run-world.mjs';
+import { build, jobFolders, runner } from './test-support/worker-run-world.mjs';
+import { folderCalls, prepareFolder } from './worker-folder.mjs';
 
 const linux = process.platform === 'linux', here = scratchDir('shut-');
 const refusal = confinementRefusal('/bin/sh', { dir: here, env: process.env, userHome: here });
@@ -31,11 +33,16 @@ test('a program that is shut in writes only in its two folders, and sees no othe
   fs.writeFileSync(path.join(tool, 'part'), 'the part');
   fs.writeFileSync(path.join(tool, 'run.sh'), '#!/bin/sh\necho "tool: $(cat "$(dirname "$(readlink "$0")")/part")"\neval "$1"\n', { mode: 0o755 });
   fs.symlinkSync(path.join(tool, 'run.sh'), path.join(bin, 'helper'));
+  // A Mac has more than one name for a file.
+  const key = fs.realpathSync(path.join(user, '.ssh', 'id_fake')), { dev, ino } = fs.statSync(key);
+  const names = linux ? [] : [`/System/Volumes/Data${key}`, `/.vol/${dev}/${ino}`, key.toUpperCase()];
   const home = makeAgentHome(folder), socket = `/tmp/shut-test-${process.pid}`;
   const script = `
+${names.map((name, i) => `echo "name ${i}: $(cat '${name}')"`).join('\n')}
 cat '${user}/.ssh/id_fake'; ls -a '${user}'; echo x > '${user}/outside'; echo x > '${folder}/beside'; echo x > '${tool}/part'
 echo "secret:$PLANTED_SECRET."; echo in > inside && echo "wrote $(cat inside)"; echo in > "$HOME/mine" && echo "home $(cat "$HOME/mine")"; mktemp "$TMPDIR/x.XXXXXX" > /dev/null && echo tmp works; git --version > /dev/null && git config --list > /dev/null && echo git works
 '${process.execPath}' -e "require('net').createServer().on('error',e=>console.log('socket '+e.code)).listen('${socket}',()=>{console.log('socket open');process.exit()})"
+perl -e 'print "keys ", (syscall(${process.arch === 'arm64' ? 219 : 250}, 0, -3, 0) == -1 ? "closed" : "open"), "\n"'
 kill -0 ${process.pid} && echo "sees others"; echo done`;
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, PLANTED_SECRET: 'planted' }, command = [path.join(bin, 'helper'), script];
   const run = (argv, options) => { const result = spawnSync(argv[0], argv.slice(1), { cwd, encoding: 'utf8', timeout: 30_000, ...options }); return `${result.stdout}${result.stderr}`; };
@@ -45,37 +52,99 @@ kill -0 ${process.pid} && echo "sees others"; echo done`;
     if (box.filter !== null) fs.closeSync(box.filter);
     for (const works of [/tool: the part/, /secret:\.$/m, /wrote in/, /home in/, /tmp works/, /git works/, /socket E(PERM|ACCES)/, /^done$/m]) assert.match(shut, works);
     assert.doesNotMatch(shut, /FAKE-PRIVATE-KEY|planted|sees others|socket open/);
+    if (linux) assert.match(shut, /^keys closed$/m);
     assert.deepEqual([fs.existsSync(path.join(user, 'outside')), fs.existsSync(path.join(folder, 'beside')), fs.readFileSync(path.join(tool, 'part'), 'utf8')], [false, false, 'the part'], shut);
     assert.equal(fs.readFileSync(path.join(cwd, 'inside'), 'utf8'), 'in\n');
     // The control.
     const open = run(command, { env });
-    for (const harm of [/FAKE-PRIVATE-KEY/, /secret:planted\./, /socket open/, /sees others/]) assert.match(open, harm);
+    for (const harm of [/FAKE-PRIVATE-KEY/, /secret:planted\./, /socket open/, /sees others/, ...(linux ? [/^keys open$/m] : names.map((_, i) => new RegExp(`^name ${i}: FAKE-PRIVATE-KEY$`, 'm')))]) assert.match(open, harm);
     assert.ok(fs.existsSync(path.join(user, 'outside')));
-  } finally { removeAgentHome(home); fs.rmSync(socket, { force: true }); }
+  } finally { removeAgentFolder(home); fs.rmSync(socket, { force: true }); }
 });
 
-test('the agent\'s home goes away also when the agent made a part of it read-only, and no link in it is followed', () => {
+test('a folder of the agent goes away also when it made a part of it read-only, and no link in it is followed', () => {
   const folder = scratchDir('shut-home-'), home = makeAgentHome(folder), outside = path.join(folder, 'outside');
   fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, 'mine'), 'x'); fs.chmodSync(outside, 0o755);
   fs.mkdirSync(path.join(home, 'deep')); fs.writeFileSync(path.join(home, 'deep', 'file'), 'x');
   fs.symlinkSync(outside, path.join(home, 'link')); fs.chmodSync(path.join(home, 'deep'), 0o500);
-  removeAgentHome(home);
+  removeAgentFolder(home);
   assert.deepEqual([fs.existsSync(home), fs.readdirSync(outside), fs.statSync(outside).mode & 0o777], [false, ['mine'], 0o755]);
 });
 
-test('Claude Code gets the short-lived pass of its own sign-in and never the lasting key; other agents get none', () => {
-  const user = scratchDir('shut-signin-'), file = path.join(user, '.claude', '.credentials.json'), now = 1_000_000;
+test('Claude Code gets the short-lived pass of its own sign-in, and never a lasting key, also not the one in your terminal', () => {
+  const user = scratchDir('shut-signin-'), file = path.join(user, '.claude', '.credentials.json'), now = 1_000_000, hour = 3_600_000;
   const signIn = (program, env = {}, run) => agentSignIn(program, env, user, { platform: run ? 'darwin' : 'linux', now, run });
   const text = expiresAt => JSON.stringify({ claudeAiOauth: { accessToken: 'fake-pass', refreshToken: 'fake-lasting', expiresAt } });
-  assert.deepEqual(signIn('/x/claude'), {}, 'not signed in');
-  fs.mkdirSync(path.dirname(file)); fs.writeFileSync(file, text(now + 3_600_000));
-  assert.deepEqual(signIn('/x/claude'), { CLAUDE_CODE_OAUTH_TOKEN: 'fake-pass' });
-  assert.deepEqual(signIn('/x/opencode', { ANTHROPIC_API_KEY: 'fake-key' }), {});
-  assert.deepEqual(signIn('/x/claude', { ANTHROPIC_API_KEY: 'fake-key', GITHUB_TOKEN: 'fake' }), { ANTHROPIC_API_KEY: 'fake-key' });
-  fs.writeFileSync(file, text(now + 1000));
-  assert.deepEqual(signIn('/x/claude'), {}, 'about to end');
+  const keys = { ANTHROPIC_API_KEY: 'fake-key', ANTHROPIC_AUTH_TOKEN: 'fake-key', CLAUDE_CODE_OAUTH_TOKEN: 'fake-key' };
+  assert.deepEqual(signIn('/x/claude'), { missing: true }, 'not signed in');
+  assert.deepEqual(signIn('/x/claude', keys), { missing: true }, 'only a lasting key');
+  fs.mkdirSync(path.dirname(file)); fs.writeFileSync(file, text(now + hour));
+  assert.deepEqual(signIn('/x/claude', keys), { env: { CLAUDE_CODE_OAUTH_TOKEN: 'fake-pass' } });
+  assert.deepEqual(signIn('/x/opencode', keys), { env: {} });
+  fs.writeFileSync(file, text(now + 60_000));
+  assert.deepEqual(signIn('/x/claude'), { missing: true, ends: now + 60_000 }, 'it would end during a job');
+  fs.writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'fake-pass' } }));
+  assert.deepEqual(signIn('/x/claude'), { missing: true }, 'its end is not known');
   fs.rmSync(file);
-  assert.deepEqual(signIn('/x/claude', {}, () => ({ stdout: text(now + 3_600_000) })), { CLAUDE_CODE_OAUTH_TOKEN: 'fake-pass' }, 'from the keychain of a Mac');
+  assert.deepEqual(signIn('/x/claude', {}, () => ({ stdout: text(now + hour) })), { env: { CLAUDE_CODE_OAUTH_TOKEN: 'fake-pass' } }, 'from the keychain of a Mac');
+});
+
+test('of a tool in your home folder only its own version is shown, also behind a version manager', { skip }, () => {
+  const user = scratchDir('shut-tools-'), folder = path.join(user, 'jobs', 'one'), cwd = path.join(folder, 'work'), bin = path.join(user, 'bin'), asdf = path.join(user, '.asdf');
+  const script = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/sh\n${text}\n`, { mode: 0o755 }); return file; };
+  fs.mkdirSync(cwd, { recursive: true });
+  const tool = script(path.join(asdf, 'installs/nodejs/1/lib/node_modules/helper/helper'), `cat '${asdf}/installs/nodejs/1/etc/npmrc' '${asdf}/plugin'; echo helped`);
+  fs.mkdirSync(path.join(asdf, 'installs/nodejs/1/etc')); fs.writeFileSync(path.join(asdf, 'installs/nodejs/1/etc/npmrc'), 'FAKE-NPM-KEY'); fs.writeFileSync(path.join(asdf, 'plugin'), 'FAKE-PLUGIN');
+  const shim = script(path.join(asdf, 'shims/helper'), 'exec asdf exec helper "$@"');
+  script(path.join(bin, 'asdf'), `[ "$2" = helper ] && echo '${tool}'`);
+  const env = { ...process.env, PATH: `${path.dirname(shim)}:${bin}:relative:${process.env.PATH}` }, home = makeAgentHome(folder);
+  try {
+    assert.equal(behindShim(shim, env, user), tool);
+    assert.throws(() => behindShim(path.join(asdf, 'shims/other'), env, user), /cannot find the program behind .*asdf which other/);
+    const box = confined([shim], { cwd, home, env, userHome: user });
+    const shut = spawnSync(box.argv[0], box.argv.slice(1), { cwd, env: box.env, encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe', ...(box.filter === null ? [] : [box.filter])] });
+    if (box.filter !== null) fs.closeSync(box.filter);
+    assert.match(shut.stdout, /helped/, shut.stderr);
+    assert.doesNotMatch(shut.stdout, /FAKE/);
+    assert.deepEqual(box.env.PATH.split(':').filter(dir => dir.startsWith(user) || !path.isAbsolute(dir)), []);
+    assert.match(spawnSync(tool, { encoding: 'utf8' }).stdout, /FAKE-NPM-KEYFAKE-PLUGIN/, 'the control');
+  } finally { removeAgentFolder(home); }
+  const pnpm = path.join(user, 'share/pnpm'), started = script(path.join(pnpm, 'agent'), 'true');
+  fs.mkdirSync(path.join(pnpm, 'global')); fs.writeFileSync(path.join(pnpm, 'rc'), 'x');
+  assert.deepEqual(programRoots(started), [started, fs.realpathSync(path.join(pnpm, 'global'))]);
+});
+
+test('npm\'s settings for everybody on the computer are not shown', { skip }, t => {
+  // A Node.js with such a file beside it, in a place that is shown.
+  const user = scratchDir('shut-npm-'), prefix = path.join(user, 'node'), node = path.join(prefix, 'bin/node'), cwd = path.join(user, 'job/work');
+  for (const dir of ['bin', 'etc']) fs.mkdirSync(path.join(prefix, dir), { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  try { fs.linkSync(process.execPath, node); } catch { fs.copyFileSync(process.execPath, node); }
+  for (const name of ['npmrc', 'other']) fs.writeFileSync(path.join(prefix, 'etc', name), `FAKE-${name}\n`);
+  const code = `import { spawnSync } from 'node:child_process'; import { confined, makeAgentHome } from ${JSON.stringify(new URL('./agent-confinement.mjs', import.meta.url).href)};
+const files = ${JSON.stringify([path.join(prefix, 'etc/npmrc'), path.join(prefix, 'etc/other')])}, cwd = ${JSON.stringify(cwd)};
+const box = confined(['/bin/cat', ...files], { cwd, home: makeAgentHome(cwd + '/..'), env: process.env, userHome: ${JSON.stringify(user)}, named: files });
+process.stdout.write(spawnSync(box.argv[0], box.argv.slice(1), { cwd, env: box.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', ...(box.filter === null ? [] : [box.filter])] }).stdout);`;
+  const run = spawnSync(node, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: 60_000 });
+  if (/Library not loaded|cannot open shared object/.test(run.stderr)) { t.skip('this Node.js runs only from its own place'); return; }
+  assert.equal(run.stdout, 'FAKE-other\n', run.stderr);
+});
+
+test('reading a job\'s folder after the agent reaches nothing outside it', { skip }, async () => {
+  const user = scratchDir('shut-read-'), mine = path.join(user, 'mine'), folder = path.join(mine, 'jobs', 'one'), other = path.join(user, 'other');
+  const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { encoding: 'utf8' }).trim();
+  const start = await prepareFolder({ inputs: [] }, folder, { ...process.env, HOME: user });
+  const read = call => readConfined(call, [folder, start, null], { folder, mine, env: process.env, userHome: user });
+  fs.writeFileSync(path.join(folder, 'work', 'made'), 'x');
+  assert.deepEqual(await read('folderLeft'), { kept: ['changed files: made'], ignored: '' });
+  assert.match((await readConfined('folderPatch', [folder, start], { folder, mine, env: process.env, userHome: user })).patch, /^\+x$/m);
+  // The agent puts another repository of yours in the place of its own.
+  execFileSync('git', ['init', '-q', other]); git(other, 'commit', '-q', '--allow-empty', '-m', 'one'); git(other, 'branch', 'private-name');
+  git(other, 'fetch', '-q', path.join(folder, 'work'), 'HEAD');
+  fs.rmSync(path.join(folder, 'work', '.git'), { recursive: true });
+  fs.writeFileSync(path.join(folder, 'work', '.git'), `gitdir: ${path.join(other, '.git')}\n`);
+  await assert.rejects(read('folderLeft'), error => error.code === 'READING_FAILED' && !/private-name/.test(error.message + error.stderr));
+  assert.match((await folderCalls.folderLeft(folder, start, null, { ...process.env, HOME: user })).kept.join(), /private-name/, 'the control');
 });
 
 test('the rules for a Mac deny the home folder, also one outside /Users, and allow the two folders', () => {
@@ -86,15 +155,25 @@ test('the rules for a Mac deny the home folder, also one outside /Users, and all
 });
 
 // The whole way: a trial, the runner as a person starts it, and an agent that tries to leave its folder.
-const LEAVE = user => `cat '${user}/.ssh/id_fake'; echo x > '${user}/outside'; echo 'one more line' >> README.md; echo finished`;
-async function trialWorld() {
-  const w = await world();
+const LEAVE = user => `cat '${user}/.ssh/id_fake'; echo x > '${user}/outside'; echo 'one more line' >> README.md; echo "key:$ANTHROPIC_API_KEY. pass:$CLAUDE_CODE_OAUTH_TOKEN."; echo finished`;
+// The agent sets up the repository's submodule, with settings that name a program. The program only makes an empty file.
+// Git reads the changed file, and so runs the program, only when its size is the same.
+const SUBMODULE = 'mkdir -p lib && cd lib && git init -q . && echo a > f && git add f && GIT_AUTHOR_DATE="1700000000 +0000" GIT_COMMITTER_DATE="1700000000 +0000" git -c user.name=t -c user.email=t@localhost commit -qm s';
+const AFTER = user => `${SUBMODULE} && echo '* filter=x' > .gitattributes && git config filter.x.clean "touch '${user}/after'; cat" && echo b > f; cd ..; echo 'one more line' >> README.md; echo finished`;
+let built;
+async function trialWorld(script_ = LEAVE, name = 'my agent.sh') {
+  built ??= (async () => {
+    const sub = scratchDir('shut-sub-');
+    execFileSync('/bin/sh', ['-c', SUBMODULE], { cwd: sub, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } });
+    return build({}, {}, { submodules: { lib: execFileSync('git', ['-C', path.join(sub, 'lib'), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() } });
+  })();
+  const w = await built;
   fs.writeFileSync(path.join(w.home, '.dalan-trial'), '');
   fs.mkdirSync(path.join(w.user, '.ssh'), { recursive: true }); fs.writeFileSync(path.join(w.user, '.ssh', 'id_fake'), 'FAKE-PRIVATE-KEY');
-  fs.rmSync(path.join(w.user, 'outside'), { force: true });
-  const script = path.join(w.user, 'my agent.sh');
-  fs.writeFileSync(script, LEAVE(w.user));
-  return { ...w, command: ['/bin/sh', script] };
+  for (const file of ['outside', 'after']) fs.rmSync(path.join(w.user, file), { force: true });
+  const script = path.join(w.user, name);
+  fs.writeFileSync(script, `#!/bin/sh\n${script_(w.user)}`, { mode: 0o755 });
+  return { ...w, command: name === 'claude' ? [script] : ['/bin/sh', script] };
 }
 for (const shutIn of [true, false]) test(`in a trial the agent ${shutIn ? 'cannot leave its job\'s folder, and its change arrives' : 'can leave it with --unconfined (the control)'}`, { skip: shutIn && skip }, async t => {
   const w = await trialWorld(), id = await w.send(t, 'edit');
@@ -104,8 +183,61 @@ for (const shutIn of [true, false]) test(`in a trial the agent ${shutIn ? 'canno
   assert.match(await w.patch(id), /^\+one more line$/m);
   assert.equal(/FAKE-PRIVATE-KEY/.test(said), !shutIn, said);
   assert.equal(fs.existsSync(path.join(w.user, 'outside')), !shutIn);
-  assert.match(run.out(), shutIn ? /sh is kept in its job's folder: it cannot change your other files or read your home folder\. It can use the network\./ : /sh runs with your own rights: it can read and change all your files\./);
+  assert.match(run.out(), shutIn ? /sh is kept in its job's folder: it cannot change your other files or read your home folder\. It can use the network, and servers on this computer\./ : /sh runs with your own rights: it can read and change all your files\./);
   assert.deepEqual(jobFolders(w), [], 'nothing is left of the job or of the agent\'s home');
+});
+
+for (const shutIn of [true, false]) test(`${shutIn ? 'no program that the agent of a trial named in git\'s settings runs after it, also not when a person looks at the kept folder' : 'with --unconfined such a program runs when a person looks at the kept folder (the control)'}`, { skip: shutIn && skip }, async t => {
+  const w = await trialWorld(AFTER), id = await w.send(t, 'edit');
+  const run = runner(t, w, { options: shutIn ? [] : ['--unconfined'] });
+  await run.says(/The work is kept in|They stay in/);
+  assert.match(await w.patch(id), /^\+one more line$/m);
+  if (shutIn) assert.equal(fs.existsSync(path.join(w.user, 'after')), false, run.out());
+  const [kept] = jobFolders(w), work = path.join(w.runnerFiles, 'jobs', kept, 'work');
+  assert.match(run.out(), /files in the submodule folder lib/);
+  run.child.kill('SIGINT'); await run.exited;
+  spawnSync('git', ['-C', work, 'status', '--porcelain'], { env: { ...process.env, HOME: w.user } });
+  assert.equal(fs.existsSync(path.join(w.user, 'after')), !shutIn);
+  assert.deepEqual(['.git/config', 'lib/.git/config', 'lib/f'].map(name => fs.existsSync(path.join(work, name))), [!shutIn, !shutIn, true]);
+  assert.doesNotMatch(run.out(), /Do not use git/);
+  removeAgentFolder(path.dirname(work));
+});
+
+// The agent puts another repository of the person's in the place of the job's. What Dalan then reads there would go into its report.
+const OTHER = user => `echo 'one more line' >> README.md; git -C '${user}/other' fetch -q "$PWD" HEAD; rm -rf .git; echo 'gitdir: ${user}/other/.git' > .git; echo finished`;
+for (const shutIn of [true, false]) test(`after the agent of a trial, Dalan ${shutIn ? 'reads no other repository of yours' : 'reads one with --unconfined (the control)'}`, { skip: shutIn && skip }, async t => {
+  const w = await trialWorld(OTHER), other = path.join(w.user, 'other');
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args]);
+  git('init', '-q', other); git('-C', other, 'commit', '-q', '--allow-empty', '-m', 'one'); git('-C', other, 'branch', 'private-name');
+  await w.send(t, 'edit');
+  const run = runner(t, w, { options: shutIn ? [] : ['--unconfined'] });
+  await run.says(/The work is kept in[^]*Not sent: .*\n/);
+  run.child.kill('SIGINT'); await run.exited;
+  assert.equal(/private-name/.test(run.out()), !shutIn, run.out());
+  for (const kept of jobFolders(w)) removeAgentFolder(path.join(w.runnerFiles, 'jobs', kept));
+  removeAgentFolder(other);
+});
+
+test('Claude Code in a trial gets its pass and no key; without a pass a person decides', { skip }, async t => {
+  const w = await trialWorld(LEAVE, 'claude'), file = path.join(w.user, '.claude/.credentials.json');
+  const signedIn = ms => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'fake-pass-of-claude', refreshToken: 'fake-lasting', expiresAt: Date.now() + ms } })); };
+  const env = { ANTHROPIC_API_KEY: 'fake-lasting-key' };
+  const none = runner(t, w, { env });
+  assert.equal(await none.exited, 1);
+  assert.match(none.out(), /Dalan found no sign-in of Claude Code that ends by itself on this computer, and it gives the agent no lasting key\./);
+  assert.match(none.err(), /Nothing was started\./);
+  signedIn(8 * 3_600_000);
+  const id = await w.send(t, 'edit'), run = runner(t, w, { env });
+  await run.says(/done: 1 file changed/);
+  const said = JSON.stringify((await w.job(id)).report);
+  assert.match(said, /key:\. pass:/);
+  assert.doesNotMatch(said, /fake-pass-of-claude|fake-lasting/);
+  // The pass ends while the runner waits: the next job is not started.
+  signedIn(60_000);
+  const next = await w.send(t, 'edit');
+  assert.equal(await run.exited === null, false);
+  assert.match(run.out(), /The job is back in the queue\. Dalan found no sign-in of Claude Code that ends by itself and lasts long enough for a job/);
+  assert.equal((await w.job(next)).status, 'queued');
 });
 
 test('Ctrl-C stops an agent that is shut in, with a program that it left in the background', { skip }, async t => {

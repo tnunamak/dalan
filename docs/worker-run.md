@@ -31,13 +31,19 @@ Beside `dalan try`, the command cannot change your other files or read your home
 
 **What the agent can write to:** the job's folder, and a home folder of its own that Dalan makes for each job and removes after it. Its settings, cache and temporary files go there. On Linux `/tmp` is a part of it; on a Mac it is a folder `/private/tmp/dalan-…`.
 
-**What it can read:** these two, the programs and settings of the system (such as `/usr`, `/etc` and `/opt`), and, from your home folder, only the program of the agent, Node.js, the usual tools for JavaScript, Python and Git when they are installed there, and a file that you name in the command by its full path, such as a script. On a Mac, everything outside your home folder that is not another disk or a temporary folder can be read.
+**What it can read:** these two, the programs and settings of the system (such as `/usr`, `/etc` and `/opt`), and, from your home folder, only the program of the agent, the one version of Node.js that runs Dalan, the usual tools for JavaScript and Git when they are installed there, and a file that you name in the command by its full path, such as a script. Python is the system's. npm's settings for everybody on the computer (`etc/npmrc`) are hidden, because they can hold a key. On a Mac, everything outside your home folder that is not another disk or a temporary folder can be read.
 
-**Its sign-in.** It gets none of your settings, and only a few of your environment variables, such as `PATH`, the language and a proxy. opencode uses its free model. Claude Code gets the short-lived pass of its own sign-in, which ends by itself after some hours, and never the lasting key. Another agent starts without a sign-in, so one that needs it stops at once and Dalan says why that can be.
+**Its sign-in.** It gets none of your settings, and only a few of your environment variables, such as `PATH`, the language and a proxy. The address of a proxy can hold a password; the agent then knows it. opencode uses its free model. Claude Code gets the short-lived pass of its own sign-in, which ends by itself after some hours, and never a lasting key, also not one in your terminal such as `ANTHROPIC_API_KEY`. Without such a pass, or with one that ends too soon for a job, Dalan says so and asks whether Claude Code may work without the protection; the default answer is no. Another agent starts without a sign-in, so one that needs it stops at once and Dalan says why that can be.
+
+**After the agent,** Dalan reads the job's folder and makes the patch inside the same protection, there also without the network. Settings that the agent left for Git can therefore start nothing outside. A folder that is kept loses its Git settings and hooks, so that you can look at it with Git; its files, commits and stashes stay.
 
 **What is not closed:**
 
 - The network. The agent can reach the internet, and also servers on your own computer and in your network that let anyone in, such as a development database without a password. What it reads in the job's folder it can send away.
+- Servers on your computer that do things for whoever asks, such as a debugger or a Docker that listens on a port. They act with your rights, not with the agent's.
+- Claude Code's pass. The agent can read it, and somebody who gets it can use your Claude account until it ends.
+- The result. When you put the change into your project and run it or its tests, it runs with your rights. Read it first.
+- On a Mac, a program that the agent started can go on after the job. It stays shut in, but it keeps the network and the pass.
 - Names. On a Mac it can see that a file exists, and its size and date, but not what is in it.
 - How much memory, processor time and disk it uses.
 - Printing the list of processes: `ps` does not run in there on a Mac, and `mktemp` needs a file name there, because macOS gives it a folder that is closed.

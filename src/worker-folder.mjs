@@ -4,6 +4,7 @@ import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { removeAgentFolder } from './agent-confinement.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { binaryAttribute, gitEnv, unreadableParts } from './git-env.mjs';
 import { artifactSecretPlace, artifactSecretRule } from './redaction.mjs';
@@ -278,6 +279,25 @@ export async function folderLeft(folder, start, have, env) {
   }
 }
 
+// Takes from every git folder below `folder` what can start a program: its settings and its hooks. The command wrote them, and a person
+// who looks at a kept folder with git would run them. The files, commits and stashes stay. Follows no link.
+export async function disarm(folder) {
+  const there = file => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
+  const dirs = [folder];
+  for (const dir of dirs) {
+    const { mode } = fs.lstatSync(dir);
+    if ((mode & 0o700) !== 0o700) fs.chmodSync(dir, mode & 0o777 | 0o700);
+    // Git takes a folder for its own by two of these names, and the one with the settings need not have `HEAD`.
+    if (['HEAD', 'commondir', 'objects', 'refs'].filter(name => there(path.join(dir, name))).length > 1)
+      for (const name of ['config', 'config.worktree', 'hooks']) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) dirs.push(path.join(dir, entry.name));
+  }
+}
+
+// What reads or changes a job's folder after its command. Each takes the environment for git last. For a command that was shut in,
+// they run in confined-reading.mjs.
+export const folderCalls = { folderPatch, folderLeft, disarm };
+
 // Whole files per piece; one file's part is never cut.
 export function patchPieces(patch, limit = PATCH_BYTES) {
   const pieces = [];
@@ -296,46 +316,53 @@ export const anything = left => left.kept.length > 0 || Boolean(left.ignored);
 export const some = left => [...left.kept, ...(left.ignored ? [`files that the repository ignores: ${left.ignored}`] : [])].join('; ');
 
 // The folders of one runner, under `mine`: what Dalan does not have of one, and the one place that deletes one.
-export function folderKeeper({ mine, env, report }) {
+// `ask(record, call, ...args)` does one of the calls above for a record.
+export function folderKeeper({ mine, env, report, ask = async (record, call, ...args) => folderCalls[call](...args, env) }) {
   const jobs = path.join(mine, 'jobs'), ignoredKept = path.join(mine, 'ignored-kept.json');
-  // Removes one job's folder, and nothing outside this runner's own jobs folder.
-  const remove = folder => {
+  // Removes one job's folder, and nothing outside this runner's own jobs folder. A record names the folder and whether its command was shut in.
+  const remove = ({ folder, shut_in }) => {
     if (!folder || path.dirname(path.resolve(folder)) !== jobs) return;
-    try { fs.rmSync(folder, { recursive: true, force: true }); }
+    try { if (shut_in) removeAgentFolder(folder); else fs.rmSync(folder, { recursive: true, force: true }); }
     catch (error) { report(`Could not remove ${folder}: ${error.code ?? error.message}`); }
   };
   // What is in a job's folder that differs from its start and is not in `have`. What cannot be read counts as such.
   const inspect = async (record, have = null) => {
-    try { return await folderLeft(record.folder, record.start, have, env); }
+    try { return await ask(record, 'folderLeft', record.folder, record.start, have); }
     catch (error) { return { kept: [`what Dalan cannot read in it (${firstLine(error.stderr || error.message)})`], ignored: '' }; }
   };
   // A job's folder is deleted only when Dalan has everything in it that differs from the start, or nothing differs.
   // `have` is the tree of the files that Dalan has; `delivered` says that it has the result and that only ignored files
   // may stay behind. A job that its sender cancelled is the one exception.
   // `unconfirmed` says that the result was sent and no answer came, so what Dalan has is not known.
-  const settle = async (record, { have = null, delivered = false, cancelled = false, unconfirmed = false, withheld = false } = {}) => {
+  const settle = async (record, fate) => {
+    await decide(record, fate);
+    if (!record.shut_in || !record.folder || !fs.existsSync(record.folder)) return;
+    try { await ask(record, 'disarm', record.folder); }
+    catch { report(`Do not use git in ${record.folder}: the command could write settings there that start programs, and Dalan could not remove them.`); }
+  };
+  const decide = async (record, { have = null, delivered = false, cancelled = false, unconfirmed = false, withheld = false } = {}) => {
     const { folder } = record;
     if (!folder || !fs.existsSync(folder)) return;
     // Only a look: nothing is signalled here. A command that is not proved to have ended keeps its folder. `own`, because the
     // runner has already asked the stricter question of a later process before it settles an earlier run's job.
     if (record.command && whatIsLeft(record.command, { own: true }).state !== 'ended') { report(`The work is kept in ${folder}`); return; }
     // Without a start, the command never ran: nothing in the folder is its work.
-    if (!record.start) { remove(folder); return; }
+    if (!record.start) { remove(record); return; }
     // The one folder that goes with work in it, so that is said.
     if (cancelled) {
       const lost = await inspect(record, have);
-      remove(folder);
+      remove(record);
       if (anything(lost)) report(`The job's folder is removed, and these changes with it: ${some(lost)}`);
       return;
     }
     const left = await inspect(record, have);
-    if (!anything(left)) { remove(folder); return; }
+    if (!anything(left)) { remove(record); return; }
     if (left.kept.length || !delivered) { report(withheld ? `${NOT_HANDED_OUT} The work is kept in ${folder}` : `The work is kept in ${folder}\n       ${unconfirmed ? 'Delivery not confirmed' : 'Not sent'}: ${some(left)}`); return; }
     // Only ignored files are left, of a job whose result Dalan has. One such folder stays, so they cannot fill the disk.
-    let before;
-    try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')).folder; } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (before !== folder) remove(before);
-    writeAtomic(ignoredKept, `${JSON.stringify({ folder })}\n`);
+    let before = {};
+    try { before = JSON.parse(fs.readFileSync(ignoredKept, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (before.folder !== folder) remove(before);
+    writeAtomic(ignoredKept, `${JSON.stringify({ folder, shut_in: record.shut_in })}\n`);
     report(`Files that the repository ignores were not sent (${left.ignored}). They stay in ${folder} until a later job leaves such files.`);
   };
   return { inspect, settle };

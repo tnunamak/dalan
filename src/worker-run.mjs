@@ -11,8 +11,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { adminRequest } from './admin-http-client.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
-import { agentSignIn, confined, confinementRefusal, makeAgentHome, removeAgentHome } from './agent-confinement.mjs';
+import { agentSignIn, confined, confinementRefusal, makeAgentHome, removeAgentFolder } from './agent-confinement.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { readConfined } from './confined-reading.mjs';
 import { connectCommand } from './connect-cli.mjs';
 import { parseTestSummary } from './delegated-candidate-verifier.mjs';
 import { beginPairing, DEMO_REDIRECT, openSession, refreshTokens } from './demo-worker.mjs';
@@ -31,7 +32,7 @@ import { endCommand, startCommand } from './worker-command.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { tryCommand } from './try-command.mjs';
 import { passingStop } from './w4-clock.mjs';
-import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
+import { NOT_HANDED_OUT, anything, fault, folderCalls, folderKeeper, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
 // How long the computer has worked since the start, in ms. A clock on the wall also runs while a closed laptop sleeps, and on a Mac so
@@ -296,7 +297,10 @@ export async function runWorker(options, deps = {}) {
   let state = read(stateFile), signIn = read(signInFile), session = null;
   const save = change => { state = { ...state, ...change }; writeAtomic(stateFile, `${JSON.stringify(state)}\n`); };
   const forget = () => { state = null; fs.rmSync(stateFile, { force: true }); };
-  const { inspect, settle } = folderKeeper({ mine, env: yours, report });
+  const userHome = yours.HOME || os.homedir();
+  // A folder that a shut-in agent wrote in is read inside the same protection, also the one of an earlier run.
+  const ask = async (record, call, ...args) => record.shut_in ? readConfined(call, args, { folder: record.folder, mine, env: commandEnv(yours), userHome }) : folderCalls[call](...args, yours);
+  const { inspect, settle } = folderKeeper({ mine, env: yours, report, ask });
   // Stops what is left of a command, or ends the runner: a job is not given back while its command may still run.
   const stopped = async (record, how) => {
     const end = await endCommand(record, { graceMs: timing.graceMs, ...how });
@@ -305,24 +309,26 @@ export async function runWorker(options, deps = {}) {
   };
 
   // In a trial the agent is shut in its job's folder. Where that cannot be done, a person decides before anything runs.
-  const trial = fs.existsSync(path.join(home, '.dalan-trial')), agent = path.basename(command[0]), userHome = yours.HOME || os.homedir();
+  const trial = fs.existsSync(path.join(home, '.dalan-trial')), agent = path.basename(command[0]);
   let shutIn = trial && !unconfined;
+  // The agent's own pass must last for a usual job, or for the longest time that you allow one.
+  const passNow = () => agentSignIn(program, yours, userHome, { needsMs: Math.min(maxMs, 15 * 60_000) });
+  const noPass = ({ ends }) => `Dalan found no sign-in of Claude Code that ends by itself ${ends ? 'and lasts long enough for a job' : 'on this computer'}, and it gives the agent no lasting key.${ends > Date.now() ? ` The one here ends at ${clock(ends)}.` : ''} To repair: start "claude" by itself${ends > Date.now() ? ' after that' : ''}, sign in if it asks, send it one message, and run the same line again.`;
   const decideShutIn = async () => {
-    const refusal = shutIn && confinementRefusal(program, { dir: mine, env: commandEnv(yours), userHome });
-    if (refusal) {
-      say(`Dalan cannot keep ${agent} in its job's folder on this computer, so it could read and change all your files.\nWhy: ${refusal}\n`);
-      const answer = await (deps.ask ?? askHere)(`Let ${agent} work without that protection? [y/N] `);
+    const refusal = shutIn && confinementRefusal(program, { dir: mine, env: commandEnv(yours), userHome }), agentPass = shutIn && !refusal && passNow();
+    if (refusal || agentPass?.missing) {
+      say(refusal ? `Dalan cannot keep ${agent} in its job's folder on this computer, so it could read and change all your files.\nWhy: ${refusal}\n` : `${noPass(agentPass)}\n`);
+      const answer = await (deps.ask ?? askHere)(`Let ${agent} work without ${refusal ? 'that protection' : 'being kept in its job\'s folder'}? ${refusal ? '' : 'It can then read and change all your files. '}[y/N] `);
       if (answer.trim().toLowerCase() !== 'y') throw new Error(`Nothing was started. Repair what is named above and run the same line again, or answer y. Where nobody can answer, "--unconfined" before the two dashes says the same as y.`);
       shutIn = false;
     }
     if (!trial) return;
-    say(shutIn ? `${agent} is kept in its job's folder: it cannot change your other files or read your home folder. It can use the network.`
+    say(shutIn ? `${agent} is kept in its job's folder: it cannot change your other files or read your home folder. It can use the network, and servers on this computer.`
       : `${agent} runs with your own rights: it can read and change all your files.`);
-    if (shutIn && agent === 'claude' && !Object.keys(agentSignIn(program, yours, userHome)).length) say('Dalan found no valid sign-in of Claude Code to give to it. Start "claude" once by itself and sign in, then run this again.');
   };
   const dropAgentHome = () => {
     if (!state?.agent_home) return;
-    try { removeAgentHome(state.agent_home); } catch (error) { report(`Could not remove ${state.agent_home}: ${error.code ?? error.message}`); }
+    try { removeAgentFolder(state.agent_home); } catch (error) { report(`Could not remove ${state.agent_home}: ${error.code ?? error.message}`); }
     save({ agent_home: undefined });
   };
 
@@ -574,6 +580,13 @@ export async function runWorker(options, deps = {}) {
       report(why);
       return;
     }
+    const agentPass = shutIn ? passNow() : null;
+    if (agentPass?.missing) {
+      await handBack(job, 'The agent\'s sign-in on the worker\'s computer has ended.', { end_kind: 'handed_back', detail: 'no_worker_started' });
+      report(`The job is back in the queue. ${noPass(agentPass)}`);
+      halt = true;
+      return;
+    }
     const stopping = async () => {
       await tellSender(job, state);
       report(await handBack(job, 'The runner was stopped.') ? 'stopped; the job is back in the queue' : 'stopped');
@@ -599,13 +612,13 @@ export async function runWorker(options, deps = {}) {
       if (stop.aborted) { await stopping(); return; }
       const stdout = capture(), stderr = capture();
       if (!cause) {
-        save({ start });
+        save({ start, shut_in: shutIn });
         const cwd = path.join(folder, 'work');
         let box = { argv: [program, ...command.slice(1), text], env: commandEnv(yours, secrets(), cwd), filter: null };
         try {
           if (shutIn) {
             save({ agent_home: makeAgentHome(folder) });
-            box = confined(box.argv, { cwd, home: state.agent_home, env: box.env, userHome, named: command.slice(1), signIn: agentSignIn(program, yours, userHome) });
+            box = confined(box.argv, { cwd, home: state.agent_home, env: box.env, userHome, named: command.slice(1), signIn: agentPass.env });
           }
           running = startCommand(box.argv, { cwd, env: box.env, files: box.filter === null ? [] : [box.filter], marker: randomUUID(), note: command_ => save({ command: command_ }) });
         }
@@ -680,7 +693,7 @@ export async function runWorker(options, deps = {}) {
           const last = repeat ? lastLines(output, errors) : [];
           if (repeat && !wasKilled(exit)) say(indented(last.length ? last : [said]));
           say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
-          if (shutIn) say(`${agent} was kept in the job's folder, so it had none of your settings${agent === 'claude' ? '' : ' or sign-ins'}. If it needs them, put "--unconfined" before the two dashes: it can then read and change all your files.`);
+          if (shutIn && !atLimit) say(`${agent} was kept in the job's folder, so it had none of your settings${agent === 'claude' ? '' : ' or sign-ins'}. If it needs them, put "--unconfined" before the two dashes: it can then read and change all your files.`);
           halt = true;
           return;
         }
@@ -691,7 +704,7 @@ export async function runWorker(options, deps = {}) {
       let files = [], have = null, unsent = false, withheld = false, place = '';
       if (running && input && changesCode(assignment)) {
         try {
-          const made = await folderPatch(folder, start, yours);
+          const made = await ask(state, 'folderPatch', folder, start);
           files = made.files;
           if (made.patch) {
             const foreign = notFromThisRun(await answered('workspace_result', ids(job)), input.input_patch, start.known);

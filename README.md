@@ -34,7 +34,7 @@ You need Claude Code, or opencode in its place. On Windows, use WSL.
 npx @tnunamak/dalan try --local
 ```
 
-**2. Let opencode do the jobs.** Run this in a second terminal. With `--auto`, opencode works without asking you, but Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network.
+**2. Let opencode do the jobs.** Run this in a second terminal. With `--auto`, opencode works without asking you, but Dalan keeps it in its job's folder: it cannot change your other files or read your home folder. If your computer can't do that, Dalan says so and asks you before anything runs. opencode can still use the network, and servers on this computer.
 
 ```sh
 npm install -g opencode-ai

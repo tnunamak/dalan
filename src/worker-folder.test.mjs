@@ -8,7 +8,7 @@ import test from 'node:test';
 import { scratchDir } from './test-support/scratch.mjs';
 import { childOutput, every, until } from './test-support/until.mjs';
 import { build, jobFolders, pidOfCommand, runner, world } from './test-support/worker-run-world.mjs';
-import { folderKeeper, folderPatch, patchPieces, prepareFolder } from './worker-folder.mjs';
+import { disarm, folderKeeper, folderPatch, patchPieces, prepareFolder } from './worker-folder.mjs';
 import { validateIntegrationPatch } from './workspace.mjs';
 import { endCommand } from './worker-command.mjs';
 import { lintLocalAttachmentPatch } from './local-attachment-route.mjs';
@@ -681,4 +681,19 @@ test('agent settings in a commit that no branch has stop the job, and nothing el
 test('dalan apply names the files that can run code later', () => {
   const later = ['.husky/pre-commit', 'package.json', 'web/package.json', '.github/workflows/ci.yml', '.claude/settings.json', '.vscode/tasks.json', '.envrc', 'Makefile', '.gitattributes', 'mise.toml', '.cargo/config.toml', 'AGENTS.md'];
   assert.deepEqual(runsLater([...later, 'src/a.mjs', 'README.md', 'docs/package.json.md', '.github/readme/a.gif', 'claude/x']), later);
+});
+
+test('a disarmed folder keeps its files and commits, and git starts nothing in it that the command named', async () => {
+  const folder = scratchDir('wf-disarm-'), outside = scratchDir('wf-outside-'), marker = path.join(outside, 'ran');
+  const at = (...parts) => path.join(folder, 'work', ...parts), status = dir => { fs.rmSync(marker, { force: true }); execFileSync('git', ['-C', dir, 'status', '--porcelain'], { env, stdio: 'ignore' }); return fs.existsSync(marker); };
+  const repository = dir => { execFileSync('git', ['init', '-q', dir], { env }); git(dir, 'commit', '-q', '--allow-empty', '-m', 'one'); git(dir, 'config', 'core.fsmonitor', `touch '${marker}'; false`); };
+  repository(outside); repository(at()); repository(at('deep/inner'));
+  git(at(), 'worktree', 'add', '-q', '--detach', at('second'));
+  fs.symlinkSync(outside, at('link')); fs.chmodSync(at('deep/inner/.git'), 0o500);
+  const all = [at(), at('deep/inner'), at('second')];
+  assert.deepEqual(all.map(status), [true, true, true], 'the control');
+  await disarm(folder);
+  assert.deepEqual(all.map(status), [false, false, false]);
+  assert.equal(git(at('deep/inner'), 'log', '--format=%s'), 'one');
+  assert.equal(fs.existsSync(path.join(outside, '.git/config')), true, 'no link is followed');
 });

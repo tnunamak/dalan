@@ -66,8 +66,8 @@ if (mode === 'look') {
 export const collected = stream => { let text = ''; stream.on('data', chunk => { text += chunk; }); return () => text; };
 
 // `first` and `second` are added to the two workers' settings before the bridge starts; `files` to the repository;
-// `server` to the bridge's Node options. A `legacy` bridge has no workers.json: its one worker is "dot".
-export async function build(first = {}, files = {}, { second = {}, server: serverArgs = [], legacy = false } = {}) {
+// `server` to the bridge's Node options; `submodules` (name: commit) to the repository, with no place to get them from. A `legacy` bridge has no workers.json: its one worker is "dot".
+export async function build(first = {}, files = {}, { second = {}, server: serverArgs = [], legacy = false, submodules = {} } = {}) {
   const home = scratchDir('wr-home-'), user = scratchDir('wr-user-'), host = scratchDir('wr-host-'), seen = scratchDir('wr-seen-');
   markTestHuman(home); markTestHuman(user);
   const source = path.join(host, 'source');
@@ -76,7 +76,9 @@ export async function build(first = {}, files = {}, { second = {}, server: serve
   fs.writeFileSync(path.join(source, 'README.md'), '# Hello\n');
   fs.writeFileSync(path.join(source, '.env'), 'WITHHELD_VALUE=do-not-copy-me\n');
   for (const [name, bytes] of Object.entries(files)) fs.writeFileSync(path.join(source, name), bytes);
-  git('-C', source, 'add', '-A', '-f'); git('-C', source, 'commit', '-qm', 'one');
+  git('-C', source, 'add', '-A', '-f');
+  for (const [name, commit] of Object.entries(submodules)) git('-C', source, 'update-index', '--add', '--cacheinfo', `160000,${commit},${name}`);
+  git('-C', source, 'commit', '-qm', 'one');
   const sha = git('-C', source, 'rev-parse', 'HEAD');
   git('clone', '-q', '--bare', source, path.join(host, 'ex', 'repo'));
   git('-C', path.join(host, 'ex', 'repo'), 'config', 'uploadpack.allowAnySHA1InWant', 'true');
