@@ -646,6 +646,31 @@ test('the mode question: an input that ends chooses the local path, never a publ
   assert.deepEqual(await pending, { mode: 'local' });
 });
 
+test('Ctrl-C at the mode question stops without choosing local', async () => {
+  const input = new PassThrough();
+  input.isTTY = true;
+  input.setRawMode = () => {};
+  const out = new PassThrough();
+  out.isTTY = true;
+  out.resume();
+  const pending = chooseMode({ input, out });
+  input.write('\x03');
+  assert.deepEqual(await pending, { mode: 'cancelled' });
+  input.end();
+});
+
+test('a cancelled first mode question starts no trial', async () => {
+  let text = '';
+  await runTry({
+    argv: [],
+    out: { write: line => { text += line; } },
+    hosted: { interactive: true, chooseMode: async () => ({ mode: 'cancelled' }) },
+    pickPort: () => assert.fail('nothing should start'),
+    spawnServer: () => assert.fail('nothing should start'),
+  });
+  assert.equal(text, 'Stopped. Nothing was started.\n');
+});
+
 test('handoff text: the same text for the same inputs, with no unfilled value, and the clicks for each known app', () => {
   const text = handoffText({ url: 'https://x.example/s/mcp' });
   assert.doesNotMatch(text, /<[^>]+>|PATTERN|NAME\b|PORT\b|undefined|null/);

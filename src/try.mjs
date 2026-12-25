@@ -470,6 +470,7 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   if (options.mode === 'public' || (!options.mode && interactive)) {
     const hostedMode = await import('./try-hosted.mjs');
     if (!options.mode) Object.assign(options, await (hosted.chooseMode ?? hostedMode.chooseMode)({ input, out, signal }));
+    if (options.mode === 'cancelled' || signal?.aborted) { out.write('Stopped. Nothing was started.\n'); return; }
     if (options.mode === 'public') {
       if (options.callbacks.length) throw new Error(PUBLIC_CALLBACK_ERROR);
       const cli = errorContext.cli ?? `node ${errorContext.shellCli ?? shellQuote(path.join(repo, 'bin/dalan.mjs'))}`;

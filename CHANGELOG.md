@@ -12,6 +12,9 @@ You can try Dalan with the agent that you have, install it with two commands, an
 - **Your coding agent sees eleven Dalan tools, where it saw twenty-seven.** `DALAN_TOOLS=full` in the settings of `dalan mcp` shows all.
 - **If you installed an agent package of Dalan earlier, it needs that setting** to keep the tools for work in several rounds. For Codex, run `dalan service update`, then update the plugin in Codex. For Amp, Copilot, Cursor, Factory, Goose, Kiro, OpenCode and Pi, add `DALAN_TOOLS=full` to the `dalan` entry yourself: `dalan service update` does not change them. An installed Claude Code plugin keeps all tools; an entry that you added to Claude Code by hand needs the setting for `dalan_delegate`. See [the short list](docs/local-agent-mcp.md#the-short-list).
 - **A refusal says whether the job was sent, what is wrong and what to do next.** Where the next step changes rights, settings or your own files, your agent is told to ask you first. This includes putting a finished change into your checkout.
+- **Extra words in a job brief are refused before sending it,** and `dalan wait` accepts one job ID at a time.
+- **When your installed Dalan is not running,** the error tells you to check its service status.
+- **Ctrl-C at the trial's first question stops the trial before it starts.**
 - **A job that you send just after your computer slept or restarted waits for up to 90 seconds and then goes out.** Before, it was refused.
 - **An agent that prints only its usage-limit message has not answered the job.** At the start of a job, the job goes back to wait for the same worker, and you read what the agent said. Later, the job is reported as blocked.
 - **When a finished change does not fit your files, `dalan apply` says why.** It names your own files that are in the way, also those that git ignores. If you made other commits since, it gives you one command that applies the change in a new folder and one that brings it back as a commit.

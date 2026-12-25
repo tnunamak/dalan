@@ -118,6 +118,30 @@ test('a home that is not a trial home names DALAN_HOME and the setup guide inste
   assert.match(run.stderr, /docs\/manual-setup\.md#owner-and-requester-setup/);
 });
 
+test('a recorded installed home gets service status advice, not manual setup advice', () => {
+  const installed = path.join(tmp, 'recorded');
+  const config = path.join(tmp, 'recorded-config');
+  fs.mkdirSync(path.join(installed, '.config'), { recursive: true });
+  fs.mkdirSync(path.join(config, 'dalan'), { recursive: true });
+  fs.writeFileSync(path.join(config, 'dalan', 'home'), installed + '\n');
+  for (const extra of [{ XDG_CONFIG_HOME: config }, { XDG_CONFIG_HOME: config, DALAN_HOME: installed }]) {
+    const run = dalan(['status'], extra);
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /the installed Dalan is not running/);
+    assert.match(run.stderr, /dalan service status/);
+    assert.doesNotMatch(run.stderr, /docs\/manual-setup/);
+  }
+});
+
+test('wait rejects extra IDs and drained with an ID before looking up a job', () => {
+  const more = dalan(['wait', 'req_first_0001', 'req_second_0002']);
+  assert.equal(more.status, 1);
+  assert.match(more.stderr, /wait accepts one request ID at a time/);
+  const drained = dalan(['wait', '--drained', 'req_first_0001']);
+  assert.equal(drained.status, 1);
+  assert.match(drained.stderr, /wait --drained takes no request ID/);
+});
+
 test('an unknown request ID names the ID and the command that lists your jobs', () => {
   for (const command of ['get', 'wait']) {
     const run = dalan([command, 'nope-123']);

@@ -11,6 +11,7 @@ import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-prob
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,hasInstallation,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
+import { callerHome, readDefaultHome } from '../src/default-home.mjs';
 import { producerReceipts } from '../src/receipt-index.mjs';
 import { fixtureOAuthHttpAllowed, readEnv } from '../src/env.mjs';
 import { parseResumeAddress } from '../src/destinations/index.mjs';
@@ -281,6 +282,8 @@ function bridgeNotRunning(error) {
   const selected=process.env.DALAN_HOME, trialHome=selected&&fs.existsSync(path.join(home,'.dalan-trial'));
   const cause=`connect ${error.code} ${socket}`;
   if(trialHome) return Object.assign(error,{message:`cannot reach the bridge: the trial bridge in ${home} is not running (${cause}; that socket path is inside the trial home by design, and nothing is listening on it)`,fix:[`start it in another terminal, then run this command again: ${cli} try --home ${shellQuote(home)}`]});
+  const recorded=readDefaultHome({...process.env, HOME: callerHome(process.env)});
+  if(selected&&recorded===path.resolve(selected)) return Object.assign(error,{message:`the installed Dalan is not running (${cause})`,fix:[`check it with: ${cli} service status`]});
   const details=selected?{message:`cannot reach the bridge: no bridge is running for DALAN_HOME=${selected} (${cause})`,fix:[`start the bridge for this home the way you set it up (${docsUrl('docs/manual-setup.md','owner-and-requester-setup')}), then run this command again`]}:
     {message:`cannot reach the bridge: DALAN_HOME is not set and no bridge is running in ${home} (${cause})`,fix:[`export DALAN_HOME=DIR for the bridge home you made, or start a trial bridge with: ${cli} try`]};
   // A setup hint explains a confirmed disconnected fresh home. It is not an admission check for reads.
@@ -1083,6 +1086,7 @@ async function main() {
     }
     case 'submit': {
       if(submitOptions.unknown.length) throw new Error(`submit: unknown option ${JSON.stringify(submitOptions.unknown[0])}. See the options with: dalan submit --help`);
+      if(submitOptions.positionals.length) throw new Error(submitOptions.has('--brief') ? 'put the whole text in quotes after --brief; nothing was sent' : 'submit takes job input with --file, --stdin or --brief; nothing was sent');
       validateSubmitCliEarly(submitOptions);
       let activeW2=null;
       const parsedOptions=[...parsedArgs.values('--attempt-pin').map(v=>['--attempt-pin',v]),...parsedArgs.values('--attempt-opt-out').map(()=>['--attempt-opt-out'])];
@@ -1654,6 +1658,8 @@ async function main() {
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
       if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:'repository' in result?ownCommands(terminalSafe(formatUnread(result))):formatInbox(result,line=>ownCommands(line.replace(/^start the runner again: dalan /,()=>`start the runner again: ${dalanCommand()} `))); plainOutput=true; } break; }
     case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
+      if(parsedArgs.positionals.length>1) throw new Error('wait accepts one request ID at a time');
+      if(parsedArgs.has('--drained')&&parsedArgs.positionals.length) throw new Error('wait --drained takes no request ID');
       const forChecks=parsedArgs.has('--for-checks'), checkMs=option('--timeout-ms');
       if(forChecks&&parsedArgs.has('--drained') || checkMs!==null&&(!forChecks||!/^\d+$/.test(checkMs)||Number(checkMs)<1||Number(checkMs)>FORGE_FOLLOW_MAX_MS))
         throw new Error('--timeout-ms needs --for-checks and a bound of 1 ms to 2 hours; --drained cannot follow checks');

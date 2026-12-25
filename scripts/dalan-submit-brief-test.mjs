@@ -46,6 +46,17 @@ async function bridge(home, refusals = []) {
   return { seen, close: () => new Promise(resolve => server.close(resolve)) };
 }
 
+test('unquoted extra brief words are refused before any bridge request', async () => {
+  const home = fresh('extra-brief');
+  const b = await bridge(home);
+  try {
+    const out = await run(['submit', '--brief', 'Fix', 'the', 'bug'], fresh('extra-brief-real'), { DALAN_HOME: home });
+    assert.equal(out.code, 1, out.stderr);
+    assert.match(out.stderr, /put the whole text in quotes after --brief; nothing was sent/);
+    assert.equal(b.seen.length, 0);
+  } finally { await b.close(); }
+});
+
 test('submit --brief sends a repository-free job with the text byte for byte', async () => {
   const home = fresh('exact'), marker = path.join(tmp, 'PWNED');
   const b = await bridge(home);

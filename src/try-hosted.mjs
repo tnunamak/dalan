@@ -122,6 +122,10 @@ export async function chooseMode({ input, out, signal }) {
   const terminal = muteableTerminal(input, out);
   const lines = readline.createInterface({ input, terminal: terminal.terminal, output: terminal.output });
   let ended = false;
+  let interrupted = Boolean(signal?.aborted);
+  const interrupt = () => { interrupted = true; lines.close(); };
+  lines.once('SIGINT', interrupt);
+  signal?.addEventListener('abort', interrupt, { once: true });
   lines.once('close', () => { ended = true; });
   const ask = question => ended || signal?.aborted ? Promise.resolve(null) : new Promise(resolve => {
     const finish = answer => { lines.off('line', finish); lines.off('close', onClose); resolve(answer); };
@@ -141,8 +145,9 @@ export async function chooseMode({ input, out, signal }) {
   try {
     out.write('Which agent will do the jobs?\n  1. One on this computer, such as Claude Code or opencode\n  2. ChatGPT, Claude or Muse, in the cloud. This opens a public address.\n');
     const where = await pick('Choose [1]: ', 2);
+    if (interrupted || signal?.aborted) return { mode: 'cancelled' };
     return where === 2 ? { mode: 'public' } : { mode: 'local' }; // Enter, or an input that ends, opens no public address
-  } finally { lines.close(); }
+  } finally { signal?.removeEventListener('abort', interrupt); lines.close(); }
 }
 
 // A trial that was killed (a crash, a closed laptop, a power cut) leaves its route recorded in its own home, and Gozar then refuses a
