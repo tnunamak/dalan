@@ -216,4 +216,5 @@ export const pidOfCommand = async w => {
   fs.rmSync(file);
   return pid;
 };
+export const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 export const jobFolders = w => fs.readdirSync(path.join(w.runnerFiles, 'jobs'));

@@ -9947,8 +9947,8 @@ export class Store {
       if(releaseReservations&&this.db.prepare('DELETE FROM admission_reservations').run().changes>0) this.laneFreed();
     });
   }
-  setPause(reason,lengthMs=DEFAULT_PAUSE_MS) { return this.inTransaction(() => {
-    const since=this.wallClockNow(), until=since+lengthMs;
+  setPause(reason,lengthMs=DEFAULT_PAUSE_MS,since=this.wallClockNow()) { return this.inTransaction(() => {
+    const until=since+lengthMs;
     this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?pauseInterval(since,until):null,reason||null);
     if(!reason) this.restartSkipClock();
     for(const worker of this.workers.workers.keys()) this.updatePickupClock(worker);

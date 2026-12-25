@@ -5102,10 +5102,10 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(url.pathname==='/pause') {
         const reason=str(body.reason,'reason',512);
-        let length;
-        try { length=pauseLength({for:body.for,until:body.until},store.wallClockNow()); }
+        const now=store.wallClockNow(); let length; // one reading: a second one would move the end that --until names
+        try { length=pauseLength({for:body.for,until:body.until},now); }
         catch(error) { return json(res,400,{code:error.code,error:error.message,request_certainty:'declined'}); }
-        return json(res,200,store.setPause(reason,length));
+        return json(res,200,store.setPause(reason,length,now));
       }
       if(url.pathname==='/resume') return json(res,200,store.setPause(null));
       const requestId=id(body.id),adopt=body.adopt===true;
