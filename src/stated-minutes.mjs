@@ -10,13 +10,13 @@ export const STATED_MINUTES_SHAPE = `must be a whole number of minutes from 1 to
 export const tooLongFor = (longest, worker, minutes) =>
   minutes !== undefined && Object.hasOwn(longest ?? {}, worker) && minutes > longest[worker];
 
-/** others: workers that could take the job as stated. They are named, so that the sender can choose at once. */
-export function statedMinutesRefusal(longest, worker, minutes, others = []) {
+/** others: workers that could take the job as stated. They are named, so that the sender can choose at once. Undefined: nobody has looked. */
+export function statedMinutesRefusal(longest, worker, minutes, others) {
   const unit = n => `${n} minute${n === 1 ? '' : 's'}`;
   const message = `${worker} takes jobs of up to ${unit(longest[worker])} here, and this job is stated as ${unit(minutes)}. Nothing was queued.`;
-  const fix = `${others.length ? `Name another worker (${others.join(', ')}), or cut` : 'Cut'} the job into parts of up to ${unit(longest[worker])} and state the time of each part.`;
+  const fix = `${others?.length ? `Name another worker (${others.join(', ')}), or cut` : others ? 'No other worker that may take this job accepts that length. Cut' : 'Cut'} the job into parts of up to ${unit(longest[worker])} and state the time of each part.`;
   return Object.assign(new Error(`${message} ${fix}`), { code: STATED_MINUTES_TOO_LONG, verdict: 'reject',
-    reasons: [{ code: STATED_MINUTES_TOO_LONG, field: 'minutes', message, fix, workers: others }] });
+    reasons: [{ code: STATED_MINUTES_TOO_LONG, field: 'minutes', message, fix, worker_limit_minutes: longest[worker], workers: others }] });
 }
 
 // Muse has no known time limit for a run, but it hands long jobs back unfinished more often: on one bridge in December 2026 a job

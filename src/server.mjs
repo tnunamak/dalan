@@ -54,7 +54,7 @@ import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import {fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv, t3DeliveryDryRun} from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
-import { acquirePrivateLock } from './service-update-lock.mjs';
+import { acquirePrivateLock, privateLockHeld } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
 import { archiveReaderQualified, boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
@@ -82,7 +82,8 @@ import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor 
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
 import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval, addWorker, ownWorkers, lenderRecord } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
-import {resolveContinuingWorker,choosableWorkers,earlierWorkerRefusal} from './workers.mjs';
+import {resolveContinuingWorker,choosableWorkers,earlierWorkerRefusal,pickupWarningFor} from './workers.mjs';
+import {publicTitleWarnings} from './public-text.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
@@ -416,6 +417,7 @@ const acceptedRecoveryReplay=createAcceptedRecoveryReplay();
 const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   required:managedRecoveryPoint,
   enforced:MANAGED_RECOVERY_POINT_ENFORCED,
+  mayStart:()=>{ try { return !privateLockHeld(path.join(home,'update-lock.sqlite')); } catch { return true; /* no update has run in this home */ } },
   canCheck:()=>!updateWindowOpen()&&!quiescing()&&!fs.existsSync(path.join(configDir,'service-catalog.json')),
   onState:state=>log({kind:'managed_recovery_point',...state}),
 });
@@ -2352,7 +2354,7 @@ function linkedSubmitTarget(requested,{follows,revises,supersedes},payload) {
 function refuseStatedMinutes(worker,minutes,payload) {
   const longest=redeliveryLimits.workerLongestStatedMinutes;
   if(worker===null||!tooLongFor(longest,worker,minutes)) return;
-  throw statedMinutesRefusal(longest,worker,minutes,payload===null?[]:otherWorkersFor(worker,minutes,payload));
+  throw statedMinutesRefusal(longest,worker,minutes,payload===null?undefined:otherWorkersFor(worker,minutes,payload));
 }
 function otherWorkersFor(worker,minutes,payload) {
   return ownWorkers(workers).filter(name=>{
@@ -3833,7 +3835,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const allowed=ruled.filter(passes(name=>store.relationshipForSubmission(name)));
         return {repo:namedRepo(),configured,allowed,ended:allowed.length?[]:ruled,alsoEnded:ruled.length?[]:configured.filter(relationshipEnded)};
       };
-      const candidate=(name,rank=false)=>{
+      const candidate=(name,rank=false,recordMode=url.pathname!=='/submit-preview')=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
           refuseStatedMinutes(name,statedMinutes,null);
@@ -3862,7 +3864,7 @@ const adminServer=http.createServer(async(req,res)=>{
             unavailableCandidate=true;
             return null;
           }
-          const mode=store.workerMode(name,{record:url.pathname!=='/submit-preview'});
+          const mode=store.workerMode(name,{record:recordMode});
           candidateModes.set(name,mode);
           const evidenced_mode=mode.evidenced_mode;
           if(!rank)return {worker:name,evidenced_mode};
@@ -3958,31 +3960,33 @@ const adminServer=http.createServer(async(req,res)=>{
             unnamed:autoImplementation&&!autoCandidates().length?unnamedChange():undefined})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):linkedSubmitTarget(body.worker,{follows,revises,supersedes},payload);
-      // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
-      // (a fresh install's worker has not pulled yet), but the reply says so, so the wait is never silent. Pinned offers are unchanged.
-      let pickupWarning=null;
-      // The effective target: on a legacy profile submitTarget returns undefined and the job goes to the default worker,
-      // so warn for that effective target too. A preview reads the mode without writing worker_modes.
+      // R-15: a new send without pickup evidence still queues at its chosen
+      // worker, whether named or not. Replays and bound successors keep their
+      // existing receipt and binding; advice never changes the selected worker.
+      let pickupWarning=null,pickupEvidence=null;
       const effectiveTarget=target??'dot';
-      if(!retry&&body.worker===undefined&&!routingBinding){
+      if(!retry&&!routingBinding){
         try{
-          const mode=candidateModes.get(effectiveTarget)??store.workerMode(effectiveTarget,{record:url.pathname!=='/submit-preview'});
-          if(mode.evidenced_mode!=='push'&&mode.evidenced_mode!=='poll')
-            pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:mode.evidenced_mode,
-              message:mode.declared_mode==='manual'||mode.evidenced_mode==='manual'
-                ?`Queued for ${effectiveTarget}, which is declared manual, so nothing shows it will pick this up unattended. Start that worker, or name it explicitly if a person will run it.`
-                :mode.runner==='stopped'?`Queued for ${effectiveTarget}, but nobody takes it now: its runner (dalan worker run) is not running. Start it again, or name another worker explicitly.`
-                :`Queued for ${effectiveTarget}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Tell your agent: "take the next Dalan job." Or start that worker so it subscribes or pulls, or name a worker explicitly.`};
-        }catch{ pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:'unknown',
-              message:`Queued for ${effectiveTarget}, but pickup evidence could not be read, so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`}; }
+          pickupEvidence=store.workerPickupEvidence(effectiveTarget,{mode:candidateModes.get(effectiveTarget),record:url.pathname!=='/submit-preview'});
+          // A person who named the worker knows it: a call a moment ago or a job in its hands is enough. A choice that Dalan made needs a pickup route.
+          if(body.worker===undefined) pickupEvidence={...pickupEvidence,recent:false,holding:false};
+        }catch{}
+        pickupWarning=pickupWarningFor(effectiveTarget,pickupEvidence);
+        // Only a fresh choice may be compared with others. Use the same
+        // admission candidate checks, and read other modes without writing them.
+        if(pickupWarning&&pickupEvidence&&(freshExplicit||unnamed||routed&&autoAllowed)&&!scopeApproval) {
+          try {
+            const names=(freshExplicit?ownWorkers(workers):unnamed?choosableWorkers(workers,payload.execution_scope):autoCandidates()).filter(w=>w!==effectiveTarget);
+            const ready=preferredWorkers(store,names,{consumer:consumer??null,scope:payload.execution_scope}).map(w=>candidate(w,true,false)).filter(c=>c&&['push','poll'].includes(c.evidenced_mode)&&c.free_lanes>0);
+            const alternative=ready.length?resolveContinuingWorker({candidates:ready}):null;
+            pickupWarning=pickupWarningFor(effectiveTarget,pickupEvidence,alternative);
+          }catch{} // advisory failure does not alter the send or its observed warning
+        }
       }
       // Every send says how its job starts, with or without a named worker. A worker seen polling or subscribed needs no line.
       let howItStarts=null;
-      if(!retry&&!continuingSelection&&!routingBinding) {
-        let mode=null;
-        try{ mode=candidateModes.get(effectiveTarget)??store.workerMode(effectiveTarget,{record:url.pathname!=='/submit-preview'}); }catch{}
-        if(!['push','poll'].includes(mode?.evidenced_mode)) howItStarts=mode?.runner==='stopped'?stoppedLine(effectiveTarget):agent?.worker===effectiveTarget?agentStartLine(agent):startLine(effectiveTarget);
-      }
+      if(!retry&&!continuingSelection&&!routingBinding&&!['push','poll'].includes(pickupEvidence?.mode.evidenced_mode))
+        howItStarts=pickupEvidence?.mode.runner==='stopped'?stoppedLine(effectiveTarget):agent?.worker===effectiveTarget?agentStartLine(agent):startLine(effectiveTarget);
       if(!retry) { assertTarget(workers,target??'dot'); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
@@ -4145,7 +4149,7 @@ const adminServer=http.createServer(async(req,res)=>{
             order?.check_readiness?.host_check_observation,preparedCheckDefinitions);
       }
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
-      const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload),
+      const submissionWarnings=[...(order?.warnings??[]),...publicTitleWarnings(payload),...implementationSubmissionWarnings(payload),
         ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       const warnUntested=()=>{if(untestedBecause)submissionWarnings.push(`This job is untested although the repository has a check: ${untestedBecause}. For a tested change, send it under a new request ID, or ask for --execution host.`);else if(untestedNote)submissionWarnings.push(untestedNote);};
       if(dryRun)warnUntested();

@@ -614,7 +614,7 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
     const check = () => Workspace.prototype.prepareDependencies.call({}, dir, baseSha);
     const refused = file => assert.rejects(check, {
       code: 'dependencies_changed_by_job',
-      message: `dependencies_changed_by_job: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`,
+      message: `dependencies_changed_by_job: ${file} differs from the base commit; checks use the base commit's manifests, lockfiles, and referenced local package archives`,
     });
     const importerPath = path.join(dir, importer);
     const original = JSON.parse(fs.readFileSync(importerPath));

@@ -98,12 +98,16 @@ test('a progress note does not meet a start deadline; a read of the job\'s works
   assert.equal(started().started_at,at);
 }));
 
-test('a claim made before start deadlines existed holds its lane, and status leaves out a deadline a sweep would close',()=>withStore(store=>{
-  queue(store,'upgrade-held-01');queue(store,'status-blocked-01');
+test('a claim made before start deadlines existed holds its lane',()=>withStore(store=>{
+  queue(store,'upgrade-held-01');
   store.deadlineCapacity=()=>({state:'known',free_lanes:0,lane_capacity:1,scope:'worker'});
   store.claim('upgrade-held-01','dot','fixture-subject',1,null,'dot');
   store.db.prepare("DELETE FROM start_deadlines WHERE request_id='upgrade-held-01'").run();
   assert.equal(store.allDeadlineLanesStarted('dot'),true,'a claim with no start row does not keep the clock running');
+}));
+
+test('status leaves out a deadline a sweep would close',()=>withStore(store=>{
+  queue(store,'status-blocked-01');
   store.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,?,?,?,?,?)`)
     .run('status-blocked-01','dot','wake-1','known',at,180000);
   store.deadlineEligibleJobs=()=>[];

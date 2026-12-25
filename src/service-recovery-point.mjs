@@ -15,7 +15,16 @@ import { writeAtomic } from './as-files.mjs';
 export const MANAGED_RECOVERY_POINT_ENFORCED = false;
 const REPORT_ONLY_RETRY_MS = 6*60*60*1000;
 const REPORT_SETTINGS_RETRY_MS = 10*60*1000;
-const settingsRetryMs=value=>Number.isSafeInteger(value)&&value>0&&value<=REPORT_SETTINGS_RETRY_MS;
+// A backup that moved during its check says nothing about the backup, so the check looks again soon. Each look reads and writes the
+// whole database, so one run of the service does that at most this often; after that the six hours apply again.
+const REPORT_CHANGED_RETRY_MS = 15*60*1000;
+const REPORT_CHANGED_TRIES = 3;
+const SHORT_RETRIES=Object.freeze({
+  owner_configuration_changed:{ms:REPORT_SETTINGS_RETRY_MS,detail:'Owner settings changed during the backup check; retrying.'},
+  backup_changed:{ms:REPORT_CHANGED_RETRY_MS,detail:'The backup or its record changed during the check, for example because another backup was made; retrying.'},
+});
+const shortRetryMs=(kind,value)=>Object.hasOwn(SHORT_RETRIES,kind??'')&&Number.isSafeInteger(value)&&value>0&&value<=SHORT_RETRIES[kind].ms;
+const MOVED_DURING_CHECK=new Set(['recovery_backup_changed','recovery_witness_changed']);
 const reportRetryMs=value=>Number.isSafeInteger(value)&&value>0&&value<=REPORT_ONLY_RETRY_MS;
 const reportRemedy = 'The backup check has not verified a recovery point. Run `dalan backup` for this service home if a fresh backup is needed.';
 export const RECOVERY_POINT_REQUIRED = 'recovery_point_unverified';
@@ -166,15 +175,19 @@ function isManagedSealerLeftover(staged, name, dbFile, stat) {
 }
 
 export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,preview=restoreDatabase,now=Date.now}={}) {
-  const {dbFile,configRoot,witnessRoot,supported,reportOnly=false}=options;
+  const {dbFile,configRoot,witnessRoot,supported,reportOnly=false,retryChanged=false}=options;
   const parent=path.dirname(dbFile), root=path.join(parent,'.service-recovery-work');
   privateDirectory(root);
   const unlock=acquirePrivateLock(path.join(root,'owner.sqlite'),'another recovery point check is running');
   const staged=path.join(root,'candidate'), scratch=path.join(root,'scratch');
-  let cooldownFile=null, verified=false, scratchOwned=false, settingsChanged=false;
+  let cooldownFile=null, verified=false, scratchOwned=false, shortRetry=null;
+  // The newest backup record this check knows of. When it names another one at the end, another backup was made meanwhile.
+  const newestRecord=()=>{ try { return latestBackupWitness(witnessRoot,homeIdOf(dbFile))?.witness_generation??null; } catch { return null; } };
+  let knownRecord=null;
   const accept=proof=>{verified=true;return proof;};
   try {
     if(reportOnly)cooldownFile=reserveReportCheck(root,now);
+    knownRecord=newestRecord();
     privateDirectory(staged);
     privateDirectory(scratch);
     // This is only the scratch directory of the single managed check, not the
@@ -277,7 +290,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
             JSON.stringify({file:path.basename(file),reason,at:new Date().toISOString()})+'\n',{mode:0o600});
         } catch { /* the note explains the hold; failing to write it must not delete the copy */ }
         throw Object.assign(operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so ${reportOnly?'the backup check remains unverified':'new work stays on hold'} until the next recovery check re-verifies it. ${reason}.`),
-          {ownerConfigurationChanged:recheckError?.ownerConfigurationChanged===true});
+          {ownerConfigurationChanged:recheckError?.ownerConfigurationChanged===true,movedDuringCheck:MOVED_DURING_CHECK.has(recheckError?.code)});
       }
       return finalProof;
     };
@@ -377,15 +390,18 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     const out=path.join(staged,name);
     const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
+    if(recordedName()===name)knownRecord=newestRecord();
     // The new copy is sealed and recorded, so an older staged copy is no longer the newest recovery point.
     if(recordedName()===name)for(const old of names)if(old!==name&&fs.existsSync(path.join(staged,old)))discard(path.join(staged,old));
     const proof=checkCandidate(out,{fresh:true});
     if(!proof)throw new Error(RECOVERY_POINT_REQUIRED);
     return accept(proof);
   } catch(error) {
-    if(reportOnly&&cooldownFile&&(error?.code==='owner_configuration_changed'||error?.ownerConfigurationChanged===true)) {
-      settingsChanged=true;
-      error.reportRetryMs=REPORT_SETTINGS_RETRY_MS;
+    if(reportOnly&&cooldownFile) {
+      const record=newestRecord();
+      if(error?.code==='owner_configuration_changed'||error?.ownerConfigurationChanged===true)shortRetry='owner_configuration_changed';
+      else if(retryChanged&&(MOVED_DURING_CHECK.has(error?.code)||error?.movedDuringCheck===true||record!==null&&knownRecord!==null&&record!==knownRecord))shortRetry='backup_changed';
+      if(shortRetry)Object.assign(error,{reportRetryMs:SHORT_RETRIES[shortRetry].ms,reportRetryKind:shortRetry});
     }
     throw error;
   } finally {
@@ -394,8 +410,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(cooldownFile) {
         // The pre-call receipt survives a killed child or failed timestamp refresh.
         if(verified){fs.unlinkSync(cooldownFile);syncDirectory(root);}
-        // After a settings change, date the receipt so only the short wait remains. It stays a plain time, which older releases read.
-        else writeAtomic(cooldownFile,`${now()-(settingsChanged?REPORT_ONLY_RETRY_MS-REPORT_SETTINGS_RETRY_MS:0)}\n`);
+        // Before a short retry, date the receipt so only the short wait remains. It stays a plain time, which older releases read.
+        else writeAtomic(cooldownFile,`${now()-(shortRetry?REPORT_ONLY_RETRY_MS-SHORT_RETRIES[shortRetry].ms:0)}\n`);
       }
     } finally {unlock();}
   }
@@ -420,8 +436,8 @@ export function runIsolatedRecoveryCheck(options,launch=execFile) {
         if(!error.killed&&!error.signal&&error.code===1) {
           try {
             const cause=JSON.parse(detail);
-            if(cause?.kind==='owner_configuration_changed'&&settingsRetryMs(cause.retryAfterMs))
-              return reject(Object.assign(operatorError('Owner settings changed during the backup check; retrying.'),{reportRetryMs:cause.retryAfterMs}));
+            if(shortRetryMs(cause?.kind,cause?.retryAfterMs))
+              return reject(Object.assign(operatorError(SHORT_RETRIES[cause.kind].detail),{reportRetryMs:cause.retryAfterMs,reportRetryKind:cause.kind}));
             if(cause?.kind==='report_only_cooldown'&&reportRetryMs(cause.retryAfterMs))
               return reject(Object.assign(operatorError('The report-only backup check is in its cooldown after the previous attempt.'),{reportRetryMs:cause.retryAfterMs}));
           } catch { /* ordinary stderr remains the existing operator diagnostic */ }
@@ -449,25 +465,46 @@ function confirmReportedRecoveryPoint({dbFile},proof) {
     !!proof.state?.witness&&equal(fileIdentity(proof.file),proof.state.file_id);
 }
 
-export function createRecoveryPointGate(options,{required,enforced=true,canCheck,check=runIsolatedRecoveryCheck,
+const backupCheckReasons=new Map([
+  ['restore_artifact_unverified','The backup contents could not be verified.'],
+  ['restore_config_unverified','The backup settings could not be verified.'],
+  ['restore_check_timeout','The backup verification did not finish within its time limit.'],
+  ['restore_check_failed','The backup verification did not complete successfully.'],
+  ['recovery_backup_changed','The backup changed during verification.'],
+  ['recovery_witness_changed','The verification evidence changed during the check.'],
+  ['recovery_serving_state_changed','Dalan’s state changed during the backup check.'],
+]);
+
+export function backupCheckReason(code) {
+  if(backupCheckReasons.has(code))return backupCheckReasons.get(code);
+  return typeof code==='string'&&/^(restore|recovery)_[a-z0-9_]{1,48}$/.test(code)
+    ? `The cause of the backup check failure is unknown (${code}).`
+    : 'The cause of the backup check failure is unknown.';
+}
+
+// `mayStart`: false while an update of this service runs. A check that has begun may end; only a new one waits.
+export function createRecoveryPointGate(options,{required,enforced=true,canCheck,mayStart=()=>true,check=runIsolatedRecoveryCheck,
   confirm=proof=>enforced?confirmServiceRecoveryPoint(options,proof):confirmReportedRecoveryPoint(options,proof),
   schedule=(fn,ms)=>setTimeout(fn,ms).unref(),onState=()=>{},
 }={}) {
-  let state=required?{state:'checking'}:{state:'not_required'}, flight=null, failures=0, operatorDetail=null;
+  let state=required?{state:'checking'}:{state:'not_required'}, flight=null, failures=0, changedTries=0, operatorDetail=null;
+  let waitingSince=null;
   let scheduled=false;
   const unresolved=()=>!['verified','not_required'].includes(state.state);
   const blocked=()=>enforced&&unresolved();
-  const diagnostic=()=>operatorDetail??(enforced?remedy:reportRemedy);
+  const waitingDetail=()=>waitingSince?`The backup check has been waiting for Dalan to be ready since ${waitingSince}.`:null;
+  const diagnostic=()=>waitingDetail()??operatorDetail??(enforced?remedy:reportRemedy);
   const holdDetails=()=>{
     const bytes=recoveryDiskEstimate(options.dbFile);
     const advice=enforced?remedy:reportRemedy;
-    const base=operatorDetail?`${operatorDetail} ${advice}`:advice;
+    const detail=waitingDetail()??operatorDetail;
+    const base=detail?`${detail} ${advice}`:advice;
     const message=bytes===null?base:`${base} Allow at least ${bytes.toLocaleString('en-US')} bytes of free disk for the backup and scratch copy; this estimate comes from the current Store and WAL files and does not include filesystem overhead.`;
     return {message,...(bytes===null?{}:{backup_minimum_free_bytes:bytes})};
   };
   const status=()=>({
     backup:null,reason:null,...state,enforced:required&&enforced,
-    ...(unresolved()?{reason:diagnostic(),...holdDetails(),...(enforced?{code:RECOVERY_POINT_REQUIRED}:{})}:{}),
+    ...(unresolved()?{reason:diagnostic(),...holdDetails(),...(waitingSince?{wait_reason:'check_deferred',waiting_since:waitingSince}:{}),...(enforced?{code:RECOVERY_POINT_REQUIRED}:{})}:{}),
   });
   const set=value=>{state=value;onState(status());};
   const retry=(ms)=>{
@@ -477,14 +514,20 @@ export function createRecoveryPointGate(options,{required,enforced=true,canCheck
   };
   function attempt(){
     if(!unresolved()||flight||scheduled)return flight;
-    if(!canCheck()){retry(enforced?250:30_000);return null;}
-    flight=Promise.resolve().then(()=>check(enforced?options:{...options,reportOnly:true})).then(proof=>{
+    if(!canCheck()||!mayStart()){
+      waitingSince??=new Date().toISOString();
+      retry(enforced?250:30_000);
+      return null;
+    }
+    waitingSince=null;
+    flight=Promise.resolve().then(()=>check(enforced?options:{...options,reportOnly:true,retryChanged:changedTries<REPORT_CHANGED_TRIES})).then(proof=>{
       if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
       set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file),
         // Report-only does not recheck after this; the time says how old the proof is.
         verified_at:new Date().toISOString()});
     }).catch(error=>{
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
+      if(error?.reportRetryKind==='backup_changed')changedTries++;
       const delay=enforced?Math.min(900_000,15_000*2**Math.min(failures++,6)):reportRetryMs(error?.reportRetryMs)?error.reportRetryMs:REPORT_ONLY_RETRY_MS;
       set({state:'held',retry_after_seconds:delay/1000});
       retry(delay);
@@ -502,9 +545,10 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   catch(error) {
     // A refusal about the login-token database reaches the owner's status by its name, not as a generic hold.
     if(error?.reportRetryKind==='cooldown'&&reportRetryMs(error.reportRetryMs))process.stderr.write(JSON.stringify({kind:'report_only_cooldown',retryAfterMs:error.reportRetryMs}));
-    else if(settingsRetryMs(error?.reportRetryMs))process.stderr.write(JSON.stringify({kind:'owner_configuration_changed',retryAfterMs:error.reportRetryMs}));
+    else if(shortRetryMs(error?.reportRetryKind,error?.reportRetryMs))process.stderr.write(JSON.stringify({kind:error.reportRetryKind,retryAfterMs:error.reportRetryMs}));
     else if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
     else if(error?.code?.startsWith('token_store_'))process.stderr.write(`${error.code}: ${error.message}`);
+    else process.stderr.write(backupCheckReason(error?.code));
     process.exitCode=1;
   }
 }
