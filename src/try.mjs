@@ -676,7 +676,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const serverAt = clock.now();
       startServer();
       const result = await waitForListening({
-        clock, signal, startedAt: serverAt, say,
+        // Real time, also when a test makes up the trial's: the server is a real process.
+        clock: { now: () => performance.now(), sleep }, signal, say,
         isListening: () => listening, isExited: () => exited,
         exitStatus: () => ({ exitCode: server.exitCode, signalCode: server.signalCode }),
       });
