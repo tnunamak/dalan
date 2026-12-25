@@ -284,7 +284,9 @@ try {
     const r = await ws.check(n.id, n.claim, 'subject', 'default');
     assert.equal(r.status, 'capability_not_available'); assert.equal(r.capability, 'host_execution'); assert.match(r.reason, new RegExp(`execution=${execution}`));
     assert.equal(store.db.prepare('SELECT count(*) n FROM check_jobs WHERE request_id=?').get(n.id).n, 0, 'no job row');
-    assert.equal(store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").get(n.id).n, 0, 'no check lifecycle events');
+    // The refusal is recorded once, as skipped with its reason, so that the sender reads why no check ran. No start, pass or failure is.
+    const events = store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").all(n.id).map(row => ({ ...row }));
+    assert.deepEqual(events, [{ type: 'check_skipped', reason: `check_id=default;${r.reason}` }], 'one skipped check, and no check that ran');
     assert.equal(fs.existsSync(path.join(home, 'work/caches', n.id)), false, 'no sandbox was prepared');
   }
   // A host job on a host with no executor behaves the same way and never falls back to an unconfined run.

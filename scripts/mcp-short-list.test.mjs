@@ -330,7 +330,7 @@ test('setup asks for the full list where the packaged @dalan agent is installed'
     const run = setup();
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /"DALAN_TOOLS": "full"/, row.id);
-    assert.match(run.stderr, /needs the full list/, row.id);
+    assert.match(run.stderr, /asks for the full list: DALAN_TOOLS set to full\./, row.id);
 
     // An entry that already asks for the short list is not up to date beside the agent file, and each way out works.
     const config = row.config.file({ env: at, platform: process.platform });

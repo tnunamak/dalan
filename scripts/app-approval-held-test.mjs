@@ -254,7 +254,9 @@ describe('an ordinary worker whose sign-in is revoked during a call', () => {
     const call = await openSession(world.origin + workPath(world), await pairHostedWorker(world, 'local'));
     const seen = await call('get', { request_id: first });
     assert.equal(seen.status, 'finished');
-    assert.equal(seen.report_exists, true);
+    // Its report is there, and an ended claim does not get it back to read.
+    assert.equal(seen.report, null);
+    assert.match(seen.result_withheld, /does not authorize previous work or its receipt/);
     const offered = (await call('list_pending', {})).assignments.map(item => item.request_id);
     assert.deepEqual(offered, [next]);
   });

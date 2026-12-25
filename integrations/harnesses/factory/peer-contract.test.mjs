@@ -22,7 +22,9 @@ for(const [kind,profile,mcp] of [
   assert.deepEqual(Object.keys(cfg.mcpServers),[contract.type]);
   const server=cfg.mcpServers.dalan;
   assert.equal(server.command,'dalan');assert.deepEqual(server.args,['mcp']);
-  assert.equal(server.url,undefined);assert.equal(server.env,undefined);
+  assert.equal(server.url,undefined);
+  // The packaged agent uses tools that the short list hides, so its entry asks for the full list, and sets nothing else.
+  assert.deepEqual(server.env,{DALAN_TOOLS:'full'});
   if(kind==='factory'){assert.deepEqual(server.enabledTools,contract.tools);assert.match(body,/Task\.resume/);}
   if(kind==='copilot')assert.deepEqual(server.tools,contract.tools);
   const readme=readFileSync(join(root,kind,'README.md'),'utf8');

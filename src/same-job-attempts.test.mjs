@@ -1482,7 +1482,9 @@ const EVERY_ATTEMPT={
   'history, and the notes of every attempt as the sender reads them':[
     ['same-job-attempts',"SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge] BLOCKED"],['server',"SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='set-aside-patch'"],
     ['lifecycle','SELECT request_id,note,created_at FROM progress'],['lifecycle','SELECT j.*,r.phase'],['owner-report-artifact','SELECT id,typeof(note)'],
-    ['owner-unseen','SELECT p.request_id,p.note'],['same-job-attempts','SELECT note FROM progress',3],['server','SELECT note FROM progress'],
+    ['owner-unseen','SELECT p.request_id,p.note'],
+    // What Dalan told the sender about the last failed command. It is read from that failure on, and a later run or a move ends it.
+    ['same-job-attempts','SELECT note FROM progress WHERE request_id=? AND created_at>=?'],['same-job-attempts','SELECT note FROM progress',3],['server','SELECT note FROM progress'],
     ['store','SELECT count(*) n FROM check_runs'],['store','SELECT id,note text FROM progress'],['store','SELECT count(*) n FROM progress'],
     ['store','SELECT note,created_at FROM progress'],['w2-owner-inbox','SELECT request_id,at,open_q,rn']],
   'the next worker\'s copy is marked where the rows become notes':[['store','SELECT CAST(p.id AS TEXT) AS cursor']],

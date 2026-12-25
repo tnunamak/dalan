@@ -509,7 +509,7 @@ try {
       // Verbatim but for the line ends, which are the chat's.
       const exact=`[worker outcome: refused_by_provider]\n${result.replaceAll('\r\n','\n')}`;
       assert.equal(got.slice(0,exact.length),exact);
-      assert.match(got.slice(exact.length),/^\n\nThe execution provider refused the work\. Next: [\s\S]+policy refusal does not change/);
+      assert.match(got.slice(exact.length),/^\n\nThe service that runs the worker refused the work\. Next: [\s\S]+Do not send the same work to another worker to get around it\./);
     } finally { adapter.kill('SIGKILL'); }
   });
   for (const [mode, expected] of [['http', 'status unavailable (HTTP 503)'], ['connection', 'bridge unreachable']]) {
