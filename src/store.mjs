@@ -7845,7 +7845,6 @@ export class Store {
     this.assertWorkerEnrollment(worker);
     if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
       throw new Error('assignment withdrawal pending');
-    if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
     if(a.status==='queued'&&!Number.isFinite(this.nowMs())) {
@@ -7885,6 +7884,7 @@ export class Store {
       if(batchMode!=='retry'&&!readinessOptedIn) {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload),old.claim_id),...this.destinationClaimFields(id)};
     }
+    if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
     assertCurrentTransportSession(this.db);
     if(readinessOptedIn&&old&&acquisitionId!==null&&old.acquisition_id===acquisitionId) throw new Error('stale_authority: this acquisition cannot grant a new epoch');
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));

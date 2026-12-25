@@ -342,7 +342,7 @@ export class PullQueue {
         if(status==='queued')throw new Error('assignment hold ended; job is queued again. Check the current queue for an authorized offer.');
         if(status!=='claimed')throw new Error('assignment finished or cancelled');
         const receipt=JSON.parse(row.receipt),held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-        if(held?.claimant!==claimant||held?.lease_ms!==(leaseMs??this.store.limits.leaseMs))throw new Error('acquisition_id conflict');
+        if(held?.claimant!==claimant||held?.lease_ms!==this.store.cappedClaimLeaseMs(leaseMs??this.store.limits.leaseMs,worker))throw new Error('acquisition_id conflict');
         this.store.assertClaim(id,receipt.claim_id,subject,worker);
         this.store.assertRetryConnection(id,held,worker,connectionId);
         return {...receipt,duplicate:true};

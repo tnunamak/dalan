@@ -51,8 +51,15 @@ export function heldView(db, id) {
 
 // Held rows have no assignment or worker progress yet. Report only facts
 // recorded by this row; in particular, creation time is not cancellation time.
+// The ordinary assignment is authoritative once it exists. Keep the internal
+// heldView available for release bookkeeping, but never let it shadow owner reads.
+const assignmentExists = (db, id) => db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(id) !== undefined;
+export function heldOwnerView(db, id) {
+  return assignmentExists(db, id) ? null : heldView(db, id);
+}
+
 export function heldOwnerState(db, id) {
-  const view = heldView(db, id);
+  const view = heldOwnerView(db, id);
   if (!view) return null;
   return {request_id:id,status:view.status,worker_break:false,blocker_count:0,last_blocker:null,
     inbox:view.status==='held'?null:{
@@ -62,10 +69,15 @@ export function heldOwnerState(db, id) {
 }
 
 export function cancelHeld(store, id, reason = null) {
-  const r = row(store.db, id);
-  if (!r || r.state === 'released') return null;
-  if (r.state === 'held') store.transaction(() => store.db.prepare("UPDATE held_followups SET state='cancelled',reason=?,submit_body='{}' WHERE request_id=? AND state='held'").run(reason ?? 'cancelled_by_owner', id));
-  return { request_id: id, status: 'cancelled', cancellation_requested: true, authority_revoked: true, compute_stopped: false };
+  return store.transaction(() => {
+    // Do not report a bookkeeping cancellation instead of cancelling the
+    // ordinary assignment. Its existing cancellation path owns stop proof.
+    if (assignmentExists(store.db, id)) return null;
+    const r = row(store.db, id);
+    if (!r || r.state === 'released') return null;
+    if (r.state === 'held') store.db.prepare("UPDATE held_followups SET state='cancelled',reason=?,submit_body='{}' WHERE request_id=? AND state='held'").run(reason ?? 'cancelled_by_owner', id);
+    return { request_id: id, status: 'cancelled', cancellation_requested: true, authority_revoked: true, compute_stopped: false };
+  });
 }
 
 // How the predecessor ended: null while it is open, 'cancelled', or the report outcome of a finished job.

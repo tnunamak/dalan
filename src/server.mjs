@@ -126,7 +126,7 @@ import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from '
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { parseWorkerPushAsk, checkWorkerPushAsk, previewWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
-import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldOwnerState, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -1693,7 +1693,7 @@ async function waitHeld(req,res,requestId,timeoutMs,consume) {
   const end=Date.now()+timeoutMs;
   for(;;) {
     if(!ownerWaitResponses.check(res,requestId)) return;
-    const view=heldView(store.db,requestId);
+    const view=heldOwnerView(store.db,requestId);
     if(!view) return attachWaiter(req,res,requestId,Math.max(1000,end-Date.now()),consume);
     if(view.status==='cancelled') return json(res,200,{status:'cancelled',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],after:view.after,cancelled_reason:view.cancelled_reason});
     if(Date.now()>=end||sealing()) return json(res,200,{status:'timeout',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],held:true,after:view.after});
@@ -4324,7 +4324,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // An authorized owner read of this request, peek and recover reads included, ends a woken turn's fetch watch
       // (src/w2-host-receipt.mjs). Called only after adminOwner accepted the caller.
       const noteFetch=()=>{ try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); } };
-      const heldRead=heldView(store.db,requestId);
+      const heldRead=heldOwnerView(store.db,requestId);
       if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,heldRead); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res,json}))return;
@@ -4470,7 +4470,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('timeout must be an integer from 1 to 3600 seconds');
       res.dalanReaders=readersOf(url.searchParams.get('reader'));
       ownerWaitResponses.bind(res,requestId,req.headers['x-owner-capability']);
-      if(heldView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
+      if(heldOwnerView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
       return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }
     // The owner's inbox stream: the bridge keeps one position; a read returns the next page and the states of its jobs.
