@@ -147,6 +147,10 @@ test('OpenCode\'s log is read in pieces, only for OpenCode, and the helper that 
   // Nothing of a log line is left, also when words stand before it, when it comes in two pieces, or when the output ends inside it.
   assert.deepEqual(read('opencode', `half ${real}`, 'more timestamp=2026-12-25T13:14:0'), ['half \nmore ', true]);
   for (let cut = 1; cut < real.length; cut++) assert.deepEqual(read('opencode', real.slice(0, cut), real.slice(cut)), ['', true]);
+  // Without a line end, words go on at once and a log line is dropped, however long; what follows the line end is read as before.
+  const long = 'x'.repeat(100_000), log = logReader(['opencode']);
+  assert.ok(log.take(Buffer.from(long)).length > 99_000);
+  assert.deepEqual(read('opencode', long, 'timest', `${real.slice(6, -1)} ${long}`, long, `\n${real}the end`), [`${long}\nthe end`, true]);
 });
 
 test('signs of work: OpenCode\'s header is none, a changed file and an answer in the job\'s own transcript are', () => {

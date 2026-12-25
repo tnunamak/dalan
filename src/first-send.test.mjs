@@ -2,7 +2,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { defaultPath } from './paths.mjs';
 import { stopChild } from './test-support/process.mjs';
 import { bin, world } from './test-support/worker-run-world.mjs';
 
@@ -46,4 +49,36 @@ test('a send that itself names the session or how the result returns is still re
     assert.equal(refused, true, JSON.stringify(value));
     assert.equal(value.code, 'consumer_unreachable');
   }
+});
+
+test('an ID that is taken is refused: by another session\'s job, and for other content', async t => {
+  const w = await world(), id = `req_first_${randomUUID().slice(0, 8)}`, file = path.join(defaultPath(w.home, '.local/share/dot-bridge'), 'bridge.db');
+  const job = brief => ({ worker: 'w1', execution: 'none', assignment: { schema_version: 1, request_id: id, brief, inputs: [], expected_output: 'A result.', execution_scope: 'read-only' } });
+  const kept = to => {
+    const db = new DatabaseSync(file, { timeout: 5000 });
+    try {
+      if (to) db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(to, id);
+      return { ...db.prepare('SELECT consumer, payload FROM assignments WHERE request_id=?').get(id) };
+    } finally { db.close(); }
+  };
+  const first = await call(t, w, 'dalan_submit', job('mode:answer'));
+  t.after(() => w.cli('cancel', id).catch(() => {}));
+  assert.equal(first.refused, false, JSON.stringify(first.value));
+  assert.match(first.value.result_return, /^Nobody is woken/);
+  const refused = async (brief, why) => {
+    const { refused, value } = await call(t, w, 'dalan_submit', job(brief));
+    assert.equal(refused, true, JSON.stringify(value));
+    assert.match(JSON.stringify(value), why);
+    assert.doesNotMatch(JSON.stringify(value), /Nobody is woken/);
+  };
+  await refused('mode:other', /conflict/);
+  const other = kept(`session:claude:${randomUUID()}`);
+  assert.match(other.payload, /mode:answer/);
+  await refused('mode:answer', /consumer_changed/);
+  assert.deepEqual(kept(), other);
+});
+
+test('a dry run says nothing about a result that will not come', async t => {
+  const { value } = await call(t, await world(), 'dalan_submit', { brief: 'mode:answer', worker: 'w1', execution: 'none', dry_run: true });
+  assert.doesNotMatch(JSON.stringify(value), /Nobody is woken/);
 });

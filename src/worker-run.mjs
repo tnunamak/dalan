@@ -697,12 +697,13 @@ export async function runWorker(options, deps = {}) {
               if (status) why = `over:${status}`;
               else if (!first && active.read() >= timing.silentMs / 2) first = new Set(processes());
               else if (first && !looked && active.read() >= timing.silentMs) {
-                looked = true;
-                if (!worked()) {
-                  // This ends the sender's wait, so that the sender can decide. The job goes on.
+                // This ends the sender's wait, so that the sender can decide. The job goes on. When Dalan does not answer, the next
+                // look tries again: waiting for it here would hide the time limit and the end of the command.
+                if (worked()) looked = true;
+                else await call('progress', { ...ids(job), note: NO_WORK_YET }).then(() => {
+                  looked = true;
                   report('No work of the command is visible yet. The sender is told, and the job goes on.');
-                  await answered('progress', { ...ids(job), note: NO_WORK_YET }).catch(error => { if (!error.refused) throw error; });
-                }
+                }, error => { if (error.fatal) throw error; looked = !!error.refused; });
               }
               else if (Date.now() - beat >= timing.beatMs || job.unread && !told) {
                 told = !!job.unread;
@@ -822,6 +823,7 @@ export async function runWorker(options, deps = {}) {
       // A finish of a cancelled job does not say who cancelled it.
       if (reply.cancelled) { const status = await jobStatus(job) ?? 'stopped'; fate = { cancelled: status === 'cancelled' }; over(status, false); return; }
       fate = { have, delivered: passing, withheld };
+      save({ confirmed: true });
       const test = parseTestSummary(output).test_count;
       const tests = test?.fail ? 'the worker says: tests failed' : test?.pass ? 'the worker says: tests passed' : 'tests not reported by the agent';
       if (cause) {
@@ -887,7 +889,7 @@ export async function runWorker(options, deps = {}) {
         // The answer to taking a job was lost. Asking again gives the same job, never a second one.
         try { granted.push(await answered('claim', left.claim)); } catch (error) { if (!error.refused) throw error; }
       }
-      await settle(left, { ...(sent ? { have: left.sent, delivered: left.passing } : {}), cancelled, withheld: left.withheld });
+      await settle(left, { ...(sent || left.confirmed ? { have: left.sent, delivered: left.passing } : {}), cancelled, withheld: left.withheld });
       forget();
     }
     // Folders that an earlier run could not read for want of the protection: looked at once in each start.
@@ -935,8 +937,10 @@ export async function runWorker(options, deps = {}) {
       told = '';
       save({ claim_id: job.claim_id, request_id: job.request_id, epoch: job.epoch });
       await work(job);
-      // A folder that is kept when the runner stops by itself stays on record, so the next start names it again.
-      const stays = (halt || failures >= 3) && state.folder && fs.existsSync(state.folder) ? { folder: state.folder, start: state.start } : null;
+      // A folder that is kept when the runner stops by itself stays on record, so the next start names it again, and
+      // with it what Dalan has of it.
+      const stays = (halt || failures >= 3) && state.folder && fs.existsSync(state.folder)
+        ? { folder: state.folder, start: state.start, ...(state.confirmed ? { confirmed: true, sent: state.sent, passing: state.passing, withheld: state.withheld } : {}) } : null;
       forget();
       if (stays) save(stays);
       if (halt) return 1;

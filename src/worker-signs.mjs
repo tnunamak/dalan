@@ -28,6 +28,8 @@ const programOf = command => path.basename(command[0] ?? '').replace(/\.(?:exe|c
 // option --print-logs, sends a copy of its log to the error output, which the runner reads anyway.
 export const signsEnv = command => programOf(command) === 'opencode' ? { OPENCODE_PRINT_LOGS: '1' } : {};
 
+// The longest piece without a line end that is kept. A log line starts with `timestamp=`.
+const PIECE = 64 << 10, LOG_START = 'timestamp=';
 const LOG_LINE = /timestamp=\d{4}-\S+ level=[A-Za-z]+ run=(\S+) /;
 // `small=true` is the helper that names the session: its limit is not the job's.
 const LOG_LIMIT = / message="stream error" .*\bsmall=false .*\berror\.error="(?:AI_\w+: )?(?:Failed after \d+ attempts\. Last error: (?:AI_\w+: )?)?(?:Free usage limit reached\.|(?:OpenCode Go (?:\S+ )?|Workspace )usage limit reached\.)/;
@@ -56,10 +58,16 @@ export function logReader(command) {
         // An answer of the model after a limit message: it goes on, for example with another model.
         else if (LOG_STEP.test(text)) { reader.worked = true; reader.limit = false; }
       }
+      // Output without a line end does not grow here: words go on, and of what may be a log line only the start is kept.
+      if (part.length > PIECE) {
+        const at = part.indexOf(LOG_START), from = at < 0 ? part.length - LOG_START.length + 1 : at;
+        rest.push(part.subarray(0, from), Buffer.from(at > 0 ? '\n' : ''));
+        part = Buffer.from(part.subarray(from, from + PIECE));
+      }
       return Buffer.concat(rest);
     },
     // The end can come in the middle of a log line, also before its ID.
-    end: () => { const at = part.indexOf('timestamp='), rest = at < 0 ? part : part.subarray(0, at); part = Buffer.alloc(0); return rest; } };
+    end: () => { const at = part.indexOf(LOG_START), rest = at < 0 ? part : part.subarray(0, at); part = Buffer.alloc(0); return rest; } };
   return reader;
 }
 
