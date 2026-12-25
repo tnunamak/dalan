@@ -33,7 +33,7 @@ for time-dependent behavior.
 
 ## Hosted PR checks
 
-Every PR runs the full manifest on five GitHub-hosted runners. The account can
+Every PR runs the full manifest on nine GitHub-hosted runners. The account can
 run about 20 jobs at once, so the number of jobs per run sets how many PRs can
 be tested at the same time. `scripts/hosted-test-shards.mjs` balances the
 ordinals by the measured times in `scripts/test-hosted-timings.json` and by
@@ -41,10 +41,18 @@ the reviewed classes in `scripts/test-qualification-policy.json`:
 
 - One shared-network lane runs the runner's host and local segments.
 - Two loopback lanes run under `bwrap --unshare-net --unshare-pid`.
-- After the lanes finish, the runner's unreviewed segments run with nothing else running.
+- After the lanes finish, the runner's `alone` and unreviewed segments run with nothing else running.
+
+The `alone` class is for tests that fail when an operation takes too long, such as
+"`/status` answers within 1000 ms". Other lanes use the same CPUs, so in a lane such a
+test measures the neighbours too. A runner with much `alone` work gets shorter lanes.
 
 To add a test, add its command anywhere in `scripts/test-segments.json`. It runs alone
 until you also name the command in a class of `scripts/test-qualification-policy.json`.
+Do this soon: unreviewed segments run one after another on an otherwise idle runner,
+and by December 2026 they took two thirds of every run. Use `loopback` for a test that needs only its
+own files and `127.0.0.1`, `local` for one that reads `/proc`, file owners, systemd or a
+sandbox or needs the internet or a name lookup, and `alone` for one that asserts a speed.
 If you rename or remove a command, change it in both files.
 
 `scripts/hosted-test-lanes.mjs` stages one clean worktree per lane at the
@@ -57,13 +65,7 @@ segment. After a lane ends by signal the unreviewed phase does not start.
 Loopback lanes run in a user namespace, where root-owned paths appear owned by
 `nobody`. Tests that check filesystem owners, or watch host processes, belong in
 the host or local class. A test that fails only under the lanes' CPU load stays
-out of every class, so it runs in the unreviewed phase until its wait is fixed
-(`check-adoption-test.mjs` and `prepare-kill-scope-test.mjs` today: a timed-out
-dependency preparation gives up waiting after `STOP_CLEANUP_GRACE_MS` (100 ms) in
-`src/prepared-node-modules.mjs`, so under load it can report before the killed
-process is reaped). `question-relationship-e2e.mjs` also runs alone: its T3
-held-result wake once missed its 15 s wait on a runner at 83% CPU, and the cause
-is not yet known. Refresh the timings from a passing run when the
+out of the lanes until its wait is fixed. Refresh the timings from a passing run when the
 estimated and actual shard times drift apart:
 
 ```sh
