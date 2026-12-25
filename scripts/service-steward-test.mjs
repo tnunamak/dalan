@@ -100,7 +100,7 @@ function writePass(f, pass) {
 }
 async function withAlerts(f, run) {
   const originalHome = process.env.HOME, originalAlerts = process.env.DALAN_ALERTS_FILE;
-  let now = origin, skipped = 0;
+  let now = origin, skipped = 0, accepting = true;
   process.env.HOME = f.home;
   process.env.DALAN_ALERTS_FILE = path.join(f.root, 'alerts.env');
   const store = new Store(path.join(f.root, 'bridge.db'), { now: () => now });
@@ -112,10 +112,10 @@ async function withAlerts(f, run) {
   store.ackDenialNotes = () => {};
   const sent = [];
   // An episode pages once it has lasted 30 minutes; check at the start, then again after it.
-  const tick = () => checkAlerts(store, () => {}, { alert: async (title, message, key) => { sent.push({ title, message, key }); return true; } });
+  const tick = () => checkAlerts(store, () => {}, { alert: async (title, message, key) => { if (!accepting) return false; sent.push({ title, message, key }); return true; } });
   const pass = async () => { await tick(); now += 31 * MIN; await tick(); };
   const stewardAlerts = () => sent.filter(n => /^steward_/.test(n.message));
-  try { await run({ pass, tick, skip: value => { skipped = value; }, stewardAlerts, sent, advance: ms => { now += ms; }, now: () => now }); }
+  try { await run({ pass, tick, skip: value => { skipped = value; }, accept: value => { accepting = value; }, stewardAlerts, sent, advance: ms => { now += ms; }, now: () => now }); }
   finally {
     store.db.close();
     if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome;
@@ -212,10 +212,16 @@ test('when one pass refuses many jobs, each of them is named to the owner', asyn
     await withAlerts(f, async h => {
       const refused = Array.from({ length: 30 }, (_, i) => ({ object: `job-many-${String(i).padStart(2, '0')}`, reason: 'check_failed' }));
       writePass(f, { finished_at: new Date(h.now() - MIN).toISOString(), refused });
-      await h.tick(); await h.tick();
-      const alerts = h.stewardAlerts();
-      assert.equal(alerts.length, 5, 'four alone and one for the others, once');
-      assert.match(alerts[4].message, /will not publish 26 more jobs.*job-many-04, .*job-many-23 and 6 more\. Run dalan get ID/);
+      h.accept(false); await h.tick();
+      assert.equal(h.stewardAlerts().length, 0, 'a message that was not sent does not count');
+      h.accept(true); await h.tick(); await h.tick();
+      const named = h.stewardAlerts().map(alert => [...new Set(alert.message.match(/job-many-\d\d/g))]);
+      assert.deepEqual(named.map(jobs => jobs.length), [1, 1, 1, 1, 20, 6]);
+      assert.deepEqual(named.flat().sort(), refused.map(item => item.object), 'each job once');
+      // The next pass refuses other jobs beside one that was told already.
+      writePass(f, { finished_at: new Date(h.now() - MIN).toISOString(), refused: [refused[29], { object: 'job-later-1', reason: 'check_failed' }] });
+      await h.tick();
+      assert.equal(h.stewardAlerts().length, 7); assert.match(h.stewardAlerts()[6].message, /will not publish job job-later-1:/);
     });
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });

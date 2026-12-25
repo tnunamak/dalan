@@ -191,7 +191,7 @@ async function dispatchDeadlineAlerts(store,status,send) {
 }
 // A job the steward ended for good and only the owner can take further (steward-health.mjs#cleanRefused). The pass lists it once, so it
 // pages at once (no 30-minute episode), for good: the alert_episodes row for steward_refused:<job> remembers that it was sent. The first
-// jobs get a page each; when one pass ends many, one more page names the others.
+// jobs get a page each; when one pass ends many, the others share pages that name them all.
 const STEWARD_REFUSED_PAGES=4, STEWARD_REFUSED_NAMED=20;
 async function stewardRefusedAlerts(store,steward,send) {
   const told=job=>store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(`steward_refused:${job}`)?.attention_sent_at;
@@ -207,10 +207,11 @@ async function stewardRefusedAlerts(store,steward,send) {
     if(published)remember(job);
   }
   const rest=refused.slice(single).map(item=>item.object).filter(job=>!told(job));
-  if(!rest.length)return;
-  const named=rest.slice(0,STEWARD_REFUSED_NAMED).join(', ')+(rest.length>STEWARD_REFUSED_NAMED?` and ${rest.length-STEWARD_REFUSED_NAMED} more`:'');
-  if(await send('Dalan attention',`steward_publication_refused: the steward will not publish ${rest.length} more jobs, whose patches stay with Dalan: ${named}. Run dalan get ID for each one; dalan apply ID --dir DIR applies its patch.`,`alert:steward-refused:${rest[0]}`))
-    store.inTransaction(()=>rest.forEach(remember));
+  for(let at=0;at<rest.length;at+=STEWARD_REFUSED_NAMED) {
+    const named=rest.slice(at,at+STEWARD_REFUSED_NAMED);
+    if(await send('Dalan attention',`steward_publication_refused: the steward will not publish ${named.length===1?'one more job, whose patch stays':`${named.length} more jobs, whose patches stay`} with Dalan: ${named.join(', ')}. Run dalan get ID for each one; dalan apply ID --dir DIR applies its patch.`,`alert:steward-refused:${named[0]}`))
+      store.inTransaction(()=>named.forEach(remember));
+  }
 }
 // One spaced digest page per (worker, stage), naming every waiting job; src/pickup-digest.mjs owns spacing, keys and marking.
 function pickupNoticeAlerts(store,sendResult,log) { return runPickupDigests(store,sendResult,log); }
