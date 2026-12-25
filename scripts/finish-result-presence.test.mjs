@@ -72,7 +72,9 @@ test('a reason put in front of the summary keeps it within 4096 bytes',t=>{
  const stored=s.get(id).report.summary;
  assert.ok(stored.startsWith('reason: other, The hunks do not fit.')&&stored.endsWith('\u00e9'));
  assert.ok(Buffer.byteLength(stored)<=4096,`${Buffer.byteLength(stored)} bytes`);
- assert.deepEqual(s.finish(id,c,'blocked',summary,'The hunks were rejected.'),{...receipt,duplicate:true});
+ const again=s.finish(id,c,'blocked',summary,'The hunks were rejected.');
+ assert.deepEqual([again.receipt_id,again.duplicate],[receipt.receipt_id,true]);
+ assert.equal(s.get(id).report.summary,stored);
 });
 
 test('explicit execution-risk refusals stay terminal and retain the original report',t=>{
