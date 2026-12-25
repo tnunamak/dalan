@@ -933,7 +933,7 @@ try {
       const pendingText = tls.cli(['connect', 'pending']).stdout;
       assert.match(pendingText, /identity not verified/i);
       assert.match(pendingText, /redirect confirmation is a typo check only; it is not identity proof/, 'the printed redirect is not presented as proof of identity');
-      assert.match(flow.page, /pairing code/i);
+      assert.ok(flow.page.includes(`<p>Your code:</p><p class="code">${flow.code}</p>`), flow.page);
       assert.doesNotMatch(flow.page, /--confirm-redirect/, 'the interaction page must not present a copyable confirmation flag');
       const compactCode = flow.code.replaceAll('-', '');
       const unconfirmed = tls.cli(['connect', 'approve', compactCode, '--worker', 'lark', '--verbose']);
