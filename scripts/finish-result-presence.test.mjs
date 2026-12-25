@@ -41,7 +41,8 @@ test('intentional text, explicit blocked legacy output and exact historical rece
  const b=fixture(t);
  const historical='No submitted patch applied at the exact pin. No changes produced.';
  const result='The supplied hunks were rejected.';
- assert.throws(()=>b.s.finish(b.id,b.c,'blocked',historical,result),error=>{
+ // A blocked report that says nothing is turned back, with every code named.
+ assert.throws(()=>b.s.finish(b.id,b.c,'blocked',' , ',''),error=>{
   const body=finishResultWorkerReply(error).structuredContent;
   assert.equal(body.error_code,'blocked_reason_required');
   assert.equal(body.retry_same_claim,true);
@@ -52,12 +53,13 @@ test('intentional text, explicit blocked legacy output and exact historical rece
  });
  assert.equal(b.s.get(b.id).status,'claimed');
  assert.equal(b.s.get(b.id).report,null);
- const summary='reason: patch_does_not_apply, hunks rejected at the pin';
- const blocked=b.s.finish(b.id,b.c,'blocked',summary,result);
- assert.equal(b.s.get(b.id).report.blocked_reason,'patch_does_not_apply');
+ // One that says why in its own words ends the job at once.
+ const receiptB=b.s.finish(b.id,b.c,'blocked',historical,result);
+ assert.deepEqual([b.s.get(b.id).report.blocked_reason,b.s.get(b.id).report.summary],['other',`reason: other, ${historical}`]);
+ // Represent the same report as an earlier release stored it, without a code: it still replays.
  b.s.db.prepare('UPDATE reports SET summary=? WHERE request_id=?').run(historical,b.id);
  assert.equal(b.s.get(b.id).report.blocked_reason,null);
- assert.equal(b.s.finish(b.id,b.c,'blocked',historical,result).receipt_id,blocked.receipt_id);
+ assert.equal(b.s.finish(b.id,b.c,'blocked',historical,result).receipt_id,receiptB.receipt_id);
  // Represent a legacy persisted report; no new finish can write this placeholder shape.
  a.s.db.prepare('UPDATE reports SET summary=?,result=? WHERE request_id=?').run('undefined',placeholder,a.id);
  assert.equal(a.s.finish(a.id,a.c,'completed','undefined',placeholder).receipt_id,receipt.receipt_id);

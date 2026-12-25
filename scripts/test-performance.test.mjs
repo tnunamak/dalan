@@ -9,6 +9,7 @@ import { planAffectedOrdinals, readTestChanges } from './test-affected.mjs';
 import { checkFixturePerformance, checkPerformance } from './check-test-performance.mjs';
 import { planHostedTestRunners } from './hosted-test-shards.mjs';
 import { parseHostedTimings } from './hosted-test-timings.mjs';
+import './hosted-test-shards-test.mjs';
 
 const a = 'scripts/a-test.mjs';
 const b = 'scripts/b-test.mjs';
@@ -30,7 +31,6 @@ test('Git discovery sees local edits and PR merge commits, while detached merge 
   write('package.json', JSON.stringify({scripts:{test:'node scripts/test-segments.mjs'}}));
   write('scripts/test-segments.json', manifest);
   write('scripts/test-affected.json', '[]');
-  write('scripts/test-qualification-policy.json', JSON.stringify({manifest_sha256:hash(manifest)}));
   for (const file of ['test-segments.mjs', 'test-affected.mjs', 'test-dependencies.mjs']) {
     copyFileSync(new URL('./' + file, import.meta.url), path.join(dir, 'scripts', file));
   }
@@ -102,8 +102,8 @@ test('source feedback follows imports, spawned scripts and grouped commands', t 
   write('bin/tool.mjs', "export { value } from '../src/value.mjs';");
   write('src/value.mjs', 'export const value = 1;');
   const source = JSON.stringify([`node --test ${a}`, `node ${b}`, `node ${b} && node ${a}`]);
-  const pick = (changes, commands = source, digest = hash(commands)) => planAffectedOrdinals({
-    root: dir, manifest: commands, manifestSha256: digest, changes,
+  const pick = (changes, commands = source) => planAffectedOrdinals({
+    root: dir, manifest: commands, changes,
   });
   const ordinals = file => pick([edited(file)]).ordinals;
   assert.deepEqual(ordinals('src/value.mjs'), [1, 3]);
@@ -113,7 +113,7 @@ test('source feedback follows imports, spawned scripts and grouped commands', t 
   assert.equal(pick([edited('src/value.mjs'), edited('package.json')]).selection, 'full');
   assert.equal(pick([{status:'D', path:'src/value.mjs'}]).selection, 'full');
   assert.equal(pick([edited('src/missing.mjs')]).reason, 'unknown-source-dependency');
-  assert.equal(pick([edited('src/value.mjs')], source, '0'.repeat(64)).reason, 'manifest-mismatch');
+  assert.equal(pick([edited('src/value.mjs'), edited('scripts/test-segments.json')]).reason, 'global-or-unknown-input');
   assert.equal(pick([edited('src/value.mjs')], JSON.stringify(['node --test'])).reason, 'unverifiable-segment-command');
   write(b, "import { execFileSync } from 'node:child_process'; execFileSync('git', ['ls-files']);");
   assert.deepEqual(ordinals('src/value.mjs'), [1, 2, 3], 'a whole-tree scan is selected and never read-traced');
@@ -301,10 +301,10 @@ test('the checkout enforces the performance decisions', () => {
 });
 
 test('hosted runners cover every original ordinal once and keep each isolation class in its lane', () => {
-  const commands = ['slow host', 'quick', 'quick', 'local', 'loop a', 'loop b', 'loop c', 'new unreviewed', 'unreviewed'];
+  const commands = ['slow host', 'quick-a', 'quick-b', 'local', 'loop a', 'loop b', 'loop c', 'new unreviewed', 'unreviewed'];
   const source = JSON.stringify(commands);
-  const timings = {'slow host': 100, quick: 1, local: 5, 'loop a': 40, 'loop b': 30, 'loop c': 20, unreviewed: 2};
-  const policy = {manifest_sha256: hash(source), local_lanes: 1, host: [1], local: [4], loopback: [2, 3, 5, 6, 7]};
+  const timings = {'slow host': 100, 'quick-a': 1, 'quick-b': 1, local: 5, 'loop a': 40, 'loop b': 30, 'loop c': 20, unreviewed: 2};
+  const policy = {local_lanes: 1, host: ['slow host'], local: ['local'], loopback: ['quick-a','quick-b','loop a','loop b','loop c']};
   const plan = planHostedTestRunners(source, timings, policy, {runners: 2, loopbackLanes: 2});
   assert.equal(plan.manifestSha256, hash(source));
   const runners = plan.matrix.include.map(entry => ({...entry, plan: JSON.parse(entry.plan)}));
@@ -317,9 +317,7 @@ test('hosted runners cover every original ordinal once and keep each isolation c
   ]);
   const covered = runners.flatMap(runner => [...runner.plan.lanes.flatMap(lane => lane.ordinals), ...runner.plan.serial]);
   assert.deepEqual(covered.sort((x, y) => x - y), commands.map((_, index) => index + 1));
-  assert.throws(() => planHostedTestRunners(source, timings, {...policy, manifest_sha256: hash('other')}),
-    /isolation policy does not match/);
-  assert.throws(() => planHostedTestRunners(source, timings, {...policy, local: [1]}), /repeats an ordinal/);
+  assert.throws(() => planHostedTestRunners(source, timings, {...policy, local: ['slow host']}), /repeats a command/);
   assert.throws(() => planHostedTestRunners(source, timings, policy, {runners: 0}), /invalid hosted runner count/);
   assert.throws(() => planHostedTestRunners(source, timings, policy, {loopbackLanes: 0}), /invalid loopback lane count/);
 });
@@ -414,15 +412,13 @@ test('each main push tip has its own test slot without changing PR cancellation 
   assert.match(publish,/No completed Tests run on \$GITHUB_SHA after 45 minutes; no release/);
 });
 
-test('port race registration preserves preexisting manifest positions and leaves the new command unreviewed',()=>{
+test('port race registration leaves the new command unreviewed',()=>{
   const text=readFileSync(new URL('./test-segments.json',import.meta.url),'utf8');
   const manifest=JSON.parse(text);
   const policy=JSON.parse(readFileSync(new URL('./test-qualification-policy.json',import.meta.url),'utf8'));
-  const previousLast=manifest.indexOf('node --test src/t3-wait-transport.test.mjs');
-  const added=manifest.indexOf('node --test src/port-race.test.mjs');
-  assert.ok(previousLast>=0 && added>previousLast,'new fixture must follow the old manifest rather than shifting its ordinals');
-  assert.equal(policy.manifest_sha256,hash(text));
-  assert.ok(![...policy.host,...policy.local,...policy.loopback].includes(added+1));
+  const added='node --test src/port-race.test.mjs';
+  assert.ok(manifest.includes(added),'new fixture is registered');
+  assert.ok(![...policy.host,...policy.local,...policy.loopback].includes(added));
 });
 
 test('the shared try lifecycle requires four portless attempts and one intentional changed route',()=>{

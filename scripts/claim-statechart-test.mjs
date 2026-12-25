@@ -199,6 +199,38 @@ test('CancelWins: cancelled finish keeps audit evidence, no result',t=>{
   assert.equal(f.store.get('req_statechart').report,null);assert.equal(f.store.db.prepare('SELECT count(*) n FROM late_evidence').get().n,1);
 });
 
+// The place of a run is freed by its worker's own word or by its fenced, ended lease. Neither touches the job.
+const release=(f,c)=>f.store.releaseWorkerClaim(ID,c.claim_id,c.epoch,'stopped',{subject:'owner',worker:'dot',connectionId:f.a.connection_id});
+const ask=(f,c)=>f.store.askQuestion(ID,c.claim_id,'q1','Which one?','owner','dot',null,f.a.connection_id,'clarification');
+const send=(f,state)=>f.store.db.prepare("INSERT INTO notifications(id,kind,request_id,body,state,created_at) VALUES(?,'wait',?,'{}',?,?)").run('evt_'+state,ID,state,f.store.stamp());
+test('CancelledPlace: a release or the lease sweep after a cancel frees the place, and the job stays cancelled',t=>{
+  for(const [way,free] of [['release',(f,a)=>assert.throws(()=>release(f,a),/^Error: This job was cancelled\. Nothing more to do; its place is free\.$/)],['sweep',f=>f.store.sweepStaleLeases()]]) {
+    const f=fixture(t,{unmediatedEffects:true});f.submit();const a=f.claim();ask(f,a);f.store.cancel(ID,'requester');
+    const before=stateOf(db(f),ID);
+    assert.equal(f.store.workerOccupiedClaims('dot'),1,way);
+    free(f,a);
+    assert.equal(f.store.workerOccupiedClaims('dot'),0,way);
+    assert.deepEqual(stateOf(db(f),ID),before,`${way}: only the place changed`);
+    // CancelWins and AtMostOnce: no later grant, and no result from the old run.
+    assert.throws(()=>f.claim(ID,'again','acq-2'),/cancelled/,way);
+    assert.throws(()=>f.store.finish(ID,a.claim_id,'completed','s','r','owner',null,'dot',null,null,f.a.connection_id),undefined,way);
+    f.clock(86_400_000);f.store.sweepStaleLeases();
+    assert.deepEqual(stateOf(db(f),ID),before,way);
+  }
+});
+
+test('ReleaseWhileSending: the job is queued again, not lost, and the next grant waits for the message',t=>{
+  const f=fixture(t);f.submit();const a=f.claim();send(f,'sending');
+  assert.equal(release(f,a).released,true);
+  assert.equal(stateOf(db(f),ID).assignment.status,'queued');
+  assert.equal(f.store.workerOccupiedClaims('dot'),0);
+  assert.throws(()=>f.claim(ID,'run-2','acq-2'),/uncertain_delivery/);
+  // The old run is fenced, so there is never a second live grant.
+  assert.throws(()=>f.store.finish(ID,a.claim_id,'completed','s','r','owner',null,'dot',null,null,f.a.connection_id));
+  f.store.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id=?").run(ID);
+  assert.equal(f.claim(ID,'run-2','acq-2').epoch,a.epoch+1);
+});
+
 test('fresh, idle rotation and takeover refuse drift; ordinary expiry frees dead claim',t=>{
   const f=fixture(t);f.submit();const a=f.claim();
   assert.equal(f.store.mayAct('other','req_statechart'),false);

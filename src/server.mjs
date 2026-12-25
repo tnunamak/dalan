@@ -4455,16 +4455,20 @@ const adminServer=http.createServer(async(req,res)=>{
     // would be held. Unlike /get it records no 'consumed' event, so a polling waiter does not fake owner reads.
     if(url.pathname==='/owner-states'&&req.method==='POST') {
       if(!Array.isArray(body.items)||body.items.length>500) throw new Error('items must be an array of at most 500');
-      const states=body.items.map(item=>{
+      // Each row costs about a millisecond of the one thread that answers everybody, so others get a turn after every 20 rows.
+      const states=[];
+      for(const item of body.items) {
+        if(states.length&&states.length%20===0) await new Promise(resolve=>setImmediate(resolve));
+        if(res.destroyed) return; // the caller hung up
         const requestId=id(item?.id);
-        return readOwnedState(store,requestId,item.capability,() => {
+        states.push(readOwnedState(store,requestId,item.capability,() => {
           if(Object.hasOwn(body,'notice_consumer')) {
             if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
             return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
           }
           return ownerStateRow(requestId);
-        });
-      });
+        }));
+      }
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
       const held=paused?'paused':dotBreak?'worker_break':null;

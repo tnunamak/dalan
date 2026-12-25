@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { cliCommand } from '../src/cli-name.mjs';
+import { cliCommand, onlyThroughNpx } from '../src/cli-name.mjs';
+import { dalanCommand } from '../src/connect-cli.mjs';
+import { npxLayout } from '../src/test-support/npx-layout.mjs';
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-cli-path-'));
@@ -39,7 +41,33 @@ test('empty and missing PATH directories are skipped', t => {
   }), 'dalan');
 });
 
-test('npm exec keeps its npx rerun command', t => {
+test('real npx keeps its npx rerun command', t => {
+  const { root, selfPath, oldDir } = fixture(t);
+  const { bin, script } = npxLayout(root, selfPath);
+  assert.equal(cliCommand(script, { PATH: bin, npm_command: 'exec' }), 'npx @tnunamak/dalan');
+  assert.equal(onlyThroughNpx(script, { PATH: bin, npm_command: 'exec' }), true);
+  assert.equal(cliCommand(script, { PATH: [bin, oldDir].join(path.delimiter), npm_command: 'exec' }), 'npx @tnunamak/dalan');
+  assert.equal(onlyThroughNpx(script, { PATH: [bin, oldDir].join(path.delimiter), npm_command: 'exec' }), false);
+});
+
+test('an installed CLI inside npm exec still names itself dalan', t => {
   const { selfPath, newDir } = fixture(t);
-  assert.equal(cliCommand(selfPath, { PATH: newDir, npm_command: 'exec' }), 'npx @tnunamak/dalan');
+  const env = { PATH: newDir, npm_command: 'exec' };
+  assert.equal(cliCommand(selfPath, env), 'dalan');
+  assert.equal(onlyThroughNpx(selfPath, env), false);
+});
+
+test('npm exec with a project-local package never advises a bare dalan, which only npm finds there', t => {
+  const { root } = fixture(t);
+  const modules = path.join(root, 'project', 'node_modules');
+  const localBin = path.join(modules, '.bin');
+  const script = path.join(modules, '@tnunamak', 'dalan', 'bin', 'dalan.mjs');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.mkdirSync(localBin, { recursive: true });
+  fs.writeFileSync(script, '#!/usr/bin/env node\n', { mode: 0o755 });
+  fs.symlinkSync(script, path.join(localBin, 'dalan'));
+  const env = { PATH: localBin, npm_command: 'exec' };
+  assert.equal(cliCommand(script, env), `node '${fs.realpathSync(script)}'`);
+  assert.equal(onlyThroughNpx(script, env), true);
+  assert.equal(dalanCommand({ HOME: root, ...env }, script), 'npx @tnunamak/dalan', 'advice that the own shell can run');
 });

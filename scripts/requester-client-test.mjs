@@ -14,6 +14,7 @@ import {
   REQUESTER_CLIENTS, configFilePath, requesterClientIds, requesterClientProfile, serverEntry,
 } from '../src/requester-client-profile.mjs';
 import { mergeClientConfig, parseClientSetupArgs, runClientSetup, snapshotConfigFile, writeAtomically } from '../src/requester-client-setup.mjs';
+import { npxLayout } from '../src/test-support/npx-layout.mjs';
 
 const repo = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const bin = path.join(repo, 'bin', 'dalan.mjs');
@@ -250,9 +251,7 @@ test('--write creates the file for a fresh home and honors --path', () => {
 });
 
 test('under npx the entry starts Dalan with npx, because npx leaves no `dalan` to start', () => {
-  const home = scratch(), npx = path.join(home, '.npm', '_npx', '0a1b', 'node_modules', '.bin');
-  fs.mkdirSync(npx, { recursive: true });
-  fs.symlinkSync(bin, path.join(npx, 'dalan'));
+  const home = scratch(), { bin: npx } = npxLayout(home, bin);
   // What npx gives the program it runs: its own temporary folder on PATH, and npm_command=exec.
   const run = args => spawnSync(process.execPath, ['--import', guard, path.join(npx, 'dalan'), 'setup', ...args], {
     env: { ...fixtureEnv(home), PATH: `${npx}${path.delimiter}${process.env.PATH}`, npm_command: 'exec' }, encoding: 'utf8', timeout: 20_000,
@@ -271,10 +270,21 @@ test('under npx the entry starts Dalan with npx, because npx leaves no `dalan` t
   assert.equal(JSON.parse(run(['--client', 'cursor', '--command', '/opt/dalan']).stdout).mcpServers.dalan.command, '/opt/dalan', '--command still wins');
 });
 
+test('installed CLI setup stays installed even inside a program started by npm exec', () => {
+  const home = scratch(), own = path.join(home, 'installed');
+  fs.mkdirSync(own);
+  fs.symlinkSync(bin, path.join(own, 'dalan'));
+  for (const id of ['zed', 'claude-desktop']) {
+    const printed = cli(home, ['setup', '--client', id], { PATH: `${own}${path.delimiter}${process.env.PATH}`, npm_command: 'exec' });
+    assert.equal(printed.status, 0, printed.stderr);
+    const entry = JSON.parse(printed.stdout)[requesterClientProfile(id).config.key[0]].dalan;
+    assert.equal(entry.command, process.execPath, id);
+    assert.deepEqual(entry.args, [bin, 'mcp', '--client', id]);
+  }
+});
+
 test('under npx, a client that needs absolute paths gets npx by its path, which starts with a short PATH', () => {
-  const home = scratch(), npxBin = path.join(home, '.npm', '_npx', '0a1b', 'node_modules', '.bin');
-  fs.mkdirSync(npxBin, { recursive: true });
-  fs.symlinkSync(bin, path.join(npxBin, 'dalan'));
+  const home = scratch(), { bin: npxBin } = npxLayout(home, bin);
   // gh in a folder of the user's own: the entry replaces the client's PATH, so it must name that folder.
   const own = path.join(home, 'own-bin');
   fs.mkdirSync(own);

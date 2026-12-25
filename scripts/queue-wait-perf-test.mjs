@@ -33,7 +33,7 @@ try {
 
   // Capture the real prepared SQL of the queue-wait query instead of exporting a test-only API.
   const realPrepare=s.db.prepare.bind(s.db), captured=[];
-  s.db.prepare=sql=>{ if(/FROM assignments a WHERE a\.created_at/.test(sql)) captured.push(sql); return realPrepare(sql); };
+  s.db.prepare=sql=>{ if(/'expired_requeued'\) requeued/.test(sql)) captured.push(sql); return realPrepare(sql); };
   const started=performance.now();
   const evidence=s.queueWaitEvidence('dot','review',7);
   const elapsed=performance.now()-started;
@@ -46,7 +46,7 @@ try {
   console.log(`timing: ${Math.round(elapsed)}ms for ${CLAIMED+EXPIRED} samples over ${CLAIMED*CLAIMS_EACH+EXPIRED} lifecycle events (diagnostic only)`);
 
   // EXPLAIN: both per-request correlated lookups must use lifecycle_events_request and never the type_at index.
-  const plan=realPrepare('EXPLAIN QUERY PLAN '+captured[0]).all('2026-10-19T12:00:00.000Z','dot','review').map(r=>r.detail).join('\n');
+  const plan=realPrepare('EXPLAIN QUERY PLAN '+captured[0]).all({since:'2026-10-19T12:00:00.000Z',worker:'dot',kind:'review'}).map(r=>r.detail).join('\n');
   console.log(`plan:\n${plan}`);
   assert.doesNotMatch(plan,/lifecycle_events_type_at/,'no per-request lookup may scan the type_at index');
   const requestIndexUses=plan.match(/^SEARCH .+ USING (?:COVERING )?INDEX lifecycle_events_request \(request_id=\?/gm)?.length??0;

@@ -36,7 +36,8 @@ export function planHostedTestRunners(manifest, historicalSeconds, policy,
   assert(Number.isInteger(runners) && runners > 0, 'invalid hosted runner count');
   assert(Number.isInteger(loopbackLanes) && loopbackLanes > 0, 'invalid loopback lane count');
   const manifestSha256 = createHash('sha256').update(manifest).digest('hex');
-  assert.equal(policy.manifest_sha256, manifestSha256, 'isolation policy does not match the test manifest');
+  const positions = new Map(commands.map((command, index) => [command, index + 1]));
+  assert.equal(positions.size, commands.length, 'the test manifest repeats a command');
   const seconds = ordinal => {
     const command = commands[ordinal - 1];
     const value = Object.hasOwn(historicalSeconds, command) ? historicalSeconds[command] : 3;
@@ -45,10 +46,10 @@ export function planHostedTestRunners(manifest, historicalSeconds, policy,
   };
   const reviewed = new Map();
   for (const network of ['host', 'local', 'loopback']) {
-    for (const ordinal of policy[network]) {
-      assert(Number.isSafeInteger(ordinal) && ordinal >= 1 && ordinal <= commands.length,
-        'isolation policy ordinal is outside the manifest');
-      assert(!reviewed.has(ordinal), 'isolation policy repeats an ordinal');
+    for (const command of policy[network]) {
+      const ordinal = positions.get(command);
+      assert(ordinal, `isolation policy names a command that is not in the manifest: ${command}`);
+      assert(!reviewed.has(ordinal), `isolation policy repeats a command: ${command}`);
       reviewed.set(ordinal, network);
     }
   }

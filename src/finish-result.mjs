@@ -40,6 +40,14 @@ export function blockedReportReason(summary) {
   const match=/^reason: ([a-z_]+),? ([\s\S]+)$/.exec(summary);
   return match&&BLOCKED_CODES.has(match[1])&&match[2].trim()&&!match[2].trimStart().startsWith(',')?match[1]:null;
 }
+// What a worker says in its own words counts as its reason: only a report that says nothing is turned back. The words come from
+// the summary, or else from the first line of the result.
+export function blockedSummary(summary,result) {
+  if(blockedReportReason(summary)) return summary;
+  const words=text=>typeof text==='string'?text.replace(/^[\s,]+/,''):'';
+  const said=words(summary)||[...words(result).split('\n')[0].trimEnd()].slice(0,300).join('');
+  return said?`reason: other, ${said}`:summary;
+}
 export function checkBlockedReportReason(outcome,summary) {
   if(outcome==='blocked'&&!blockedReportReason(summary))
     throw new FinishResultInputError('blocked_reason_required',BLOCKED_FIX);

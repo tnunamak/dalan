@@ -17,7 +17,10 @@ const FEEDBACK_LINES = [
   'Use `t3_feedback` only when the user asks you to send T3 feedback.',
   "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools.",
 ].flatMap(line => ['</runtime_info>\n', '</pull_request_linking>\n'].map(before => ({ line, end: before + line })));
+// In a project of several folders T3 ends its block with this list. It writes no < or > in a name or path.
+const FOLDER_LIST = /\n\n<workspace_folders>\nThis project spans several folders\. Each Git repository has its own history and branches: run Git commands inside the repository you change, and commit each one separately\.\n[^<>]*\n<\/workspace_folders>\s*$/;
 function withoutFeedbackLine(text) {
+  text = text.replace(FOLDER_LIST, '');
   const trimmed = text.trimEnd(), found = FEEDBACK_LINES.find(({ end }) => trimmed.endsWith(end));
   return found ? trimmed.slice(0, -found.line.length - 1) : text;
 }

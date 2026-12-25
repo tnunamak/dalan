@@ -580,12 +580,11 @@ async function main() {
     if (existsSync(path.join(root, '.git')) && existsSync(path.join(root, 'scripts/test-affected.mjs'))) {
       const { planAffectedOrdinals, readTestChanges } = await import('./test-affected.mjs');
       const changes = readTestChanges(root, hostedBase || (pr ? args[1] : undefined));
-      const {manifest_sha256: manifestSha256} = JSON.parse(await readFile(path.join(root,'scripts/test-qualification-policy.json'),'utf8'));
       const reviewedFixtures = JSON.parse(await readFile(path.join(root,'scripts/test-affected.json'),'utf8'));
       const canTrace = process.platform === 'linux' && !shellOverride &&
         spawnSync('strace', ['-f', '-qq', '-e', 'trace=none', '--', '/bin/true'], {stdio:'ignore'}).status === 0;
       const plan = planAffectedOrdinals({
-        manifest, manifestSha256, changes, reviewedFixtures, root: canTrace ? root : undefined,
+        manifest, changes, reviewedFixtures, root: canTrace ? root : undefined,
       });
       if (canTrace) graph = plan.graph;
       if (exactOrdinals) {

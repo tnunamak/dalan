@@ -194,8 +194,8 @@ export const cleanups = [];
 after(async () => { for (const clean of cleanups.reverse()) await clean(); });
 
 // Starts the runner and collects what it prints. Whatever the test does, it is stopped with its command.
-export function runner(t, w, { worker = 'w1', options = [], env = {}, cwd } = {}) {
-  const child = spawn(node, [bin, 'worker', 'run', worker, ...options, '--', ...w.command], { cwd, env: { ...w.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+export function runner(t, w, { worker = 'w1', options = [], env = {}, cwd, launcher = bin } = {}) {
+  const child = spawn(node, [launcher, 'worker', 'run', worker, ...options, '--', ...w.command], { cwd, env: { ...w.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const out = collected(child.stdout), err = collected(child.stderr);
   const exited = new Promise(resolve => child.once('close', (code, signal) => resolve(signal ?? code)));
   t.after(async () => {

@@ -43,6 +43,10 @@ the reviewed classes in `scripts/test-qualification-policy.json`:
 - Two loopback lanes run under `bwrap --unshare-net --unshare-pid`.
 - After the lanes finish, the runner's unreviewed segments run with nothing else running.
 
+To add a test, add its command anywhere in `scripts/test-segments.json`. It runs alone
+until you also name the command in a class of `scripts/test-qualification-policy.json`.
+If you rename or remove a command, change it in both files.
+
 `scripts/hosted-test-lanes.mjs` stages one clean worktree per lane at the
 tested commit, with its own `npm ci`. Each lane is an ordinary
 `test-segments.mjs --ordinals` run with its own suite HOME, TMPDIR, unit suffix
@@ -87,7 +91,7 @@ skip count by original ordinal. A changed capability or skip needs a new
 serial reference under that host configuration.
 
 Commands absent from the reviewed policy run in the serial phase. Changing the
-manifest requires a new policy digest and a matching serial baseline.
+manifest requires a matching serial baseline.
 The loopback lanes have separate network and PID namespaces. Tests that inspect
 the original filesystem owners, use normal DNS behavior, or exercise the native
 trial tools share the host network with independent checkout and fixture roots.
