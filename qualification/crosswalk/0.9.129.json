@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "independent reviews of the secret filter and the lost reply (#1139, #1140) with no blocking finding left; the reading of the joined version is still to come",
-    "head_sha": "35f8762b1d01e8680d825174be4c9f3d0dab476f",
+    "review_id": "independent reviews of the secret filter and the lost reply (#1139, #1140), then of the joined version, its repairs and its changelog; GitHub runs the whole test suite; no blocking finding left",
+    "head_sha": "f61f0b034ecb9c0a19cfc50dd6c7f2fd23bc2170",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.129",
     "release_id": "v0.9.129",
-    "commit": "35f8762b1d01e8680d825174be4c9f3d0dab476f"
+    "commit": "f61f0b034ecb9c0a19cfc50dd6c7f2fd23bc2170"
   },
   "rollback_proof": {
     "status": "not_observed",
