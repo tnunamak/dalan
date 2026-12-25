@@ -13,6 +13,7 @@ Dalan tells you when a worker stops asking for jobs, and a cancelled job reads a
 - **A worker's check can test only what the change touches.** Your check command finds the changed files in the list that `DALAN_CHANGED_FILES` names. A check that finds no test for the change can say so, and then counts as not run, not as failed.
 - **`dalan worker run` keeps your project's own programs away from the job's command, also when `node_modules` in your checkout is a link.** A command that ran the project's tools could get those of your folder in place of the ones in the job's copy.
 - **`dalan service update` says that the new version opened a copy of your data without a fault,** and how long that took.
+- **`dalan service update` ends with an error code when it did not update.** A script or timer that runs it can now tell. If you turned on daily updates, the update service shows as failed on a day when an update was refused or needs your yes; the next day it tries again.
 - **After a restart, the backup check reads only the newest backup.** Before, it unpacked every kept copy, which kept the disk busy for minutes with a large database.
 - **Stopping Dalan while it checks a backup also stops that check,** and no copy of the storage key is written to disk for it.
 - **`dalan status` no longer says that a cancelled job's place comes free by itself** when it waits for a check on your computer to be proved stopped.
