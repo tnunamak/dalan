@@ -6545,7 +6545,12 @@ export class Store {
     const gap=this.workerClaimGapMs(worker)?`${base} Work this claim and report it before you claim another.`:base;
     const heartbeat=this.workerHeartbeatMs(worker);
     return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
-      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment,claimId)});
+      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.storedMode(assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment,claimId)});
+  }
+  // The execution and review flag that the job was stored with, for the text that tells the worker what it may do.
+  storedMode(id) {
+    const row=id?this.db.prepare('SELECT execution,review FROM assignments WHERE request_id=?').get(id):null;
+    return row?{execution:row.execution,review:row.review===1}:{};
   }
   // v3 Amendment 12 item 3a: push guidance only when the worker's setting is on, this job asked, its repository is on that
   // worker's allowlist and (for a requester who is not the owner) the owner's relationship grant covers it. Every other job,
@@ -8061,7 +8066,7 @@ export class Store {
       this.protocolEventInTransaction(id,'claimed',{claim_id:claimId,resumed:true},old.epoch+1);
     }
     const assignment=JSON.parse(a.payload);
-    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,this.publicationGuidanceOptions(old.worker,assignment,claimId)),...this.destinationGrantedInTransaction(id)};
+    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,{...this.storedMode(id),...this.publicationGuidanceOptions(old.worker,assignment,claimId)}),...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
   // A refused retirement (an owner abandon of a held run) rolls back; its typed disposition is then journaled on the review.

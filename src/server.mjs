@@ -132,7 +132,7 @@ import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation, unfinishedLook, untestedCheckNote } from './check-readiness.mjs';
 import { publicationBar, readMaterializeGrant } from './publication-permission.mjs';
-import { hostReadiness, admissionExecution, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
+import { hostReadiness, admissionExecution, mayFillInWorker, mayObserveImplicitHost, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead, hostCheckAuthorization } from './host-execution-policy.mjs';
 import { admitWholeRoute } from './w4-route.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
@@ -3766,6 +3766,19 @@ const adminServer=http.createServer(async(req,res)=>{
       if(continuingSelection&&retry)store.owner(payload.request_id,owner);
       const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
       const admittedExecution=retry?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id)?.execution:undefined;
+      const fillsInWorker=mayFillInWorker({requested:body.execution,admitted:admittedExecution,
+        profileDefault:workers.defaultExecution,assignment:payload,isNew:!retry,review:body.review===true});
+      // A worker with a declared destination may run commands only if the sender approved exactly that: the revision names the
+      // execution. An approval for `none` stays an approval for `none`.
+      const mayRunCommands=name=>{
+        if(!fillsInWorker) return false;
+        try {
+          const scope=store.destinationSnapshot(name,'worker',payload);
+          return (scope?.revision??null)===destinationRevision;
+        } catch { return false; } // the send meets the same error below, with its own words
+      };
+      const executionFor=(name,implicitHostReady=false)=>admissionExecution({requested:body.execution,admitted:admittedExecution,
+        profileDefault:workers.defaultExecution,implicitHostReady,implicitWorker:mayRunCommands(name)});
       let {explicit:explicitExecution,effective:jobExecution}=admissionExecution({requested:body.execution,
         admitted:admittedExecution,profileDefault:workers.defaultExecution});
       const quietOffer=quietRoute&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
@@ -3801,7 +3814,7 @@ const adminServer=http.createServer(async(req,res)=>{
           assertRepoAllowed(name,payload);
           // A worker whose relationship ended is not a candidate: picking it would only end in a relationship_ended refusal.
           store.relationshipForSubmission(name);
-          const snapshot=store.destinationSnapshot(name,jobExecution,payload);
+          const snapshot=store.destinationSnapshot(name,executionFor(name).effective,payload);
           if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
             refusals.set(name,'The worker destination is not approved for this request.');
             unavailableCandidate=true;
@@ -3856,9 +3869,10 @@ const adminServer=http.createServer(async(req,res)=>{
       let scopeApproval=null;
       const scopePreview=(payload, worker, exceeds)=>{
         const relationship=store.relationshipForSubmission(worker,body.relationship_id??null)?.relationship_id??null;
-        const disclosure=store.destinationSnapshot(worker,jobExecution,payload);
+        const execution=executionFor(worker).effective;
+        const disclosure=store.destinationSnapshot(worker,execution,payload);
         const {assignment:ignored,owner_token:ignoredOwner,...admission}=body;
-        return scopeSnapshot({payload,worker,delivery:body.delivery??'none',disclosure,execution:jobExecution,exceeds,relationship,admission});
+        return scopeSnapshot({payload,worker,delivery:body.delivery??'none',disclosure,execution,exceeds,relationship,admission});
       };
       if(requesterScope) {
         const scopeWorker=body.worker??(ownWorkers(workers).length===1?ownWorkers(workers)[0]:null);
@@ -3897,7 +3911,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(ranked.length) return resolveContinuingWorker({candidates:ranked,refusals});
         // Nothing is connected yet: queue for a worker that is allowed, as a named submit would.
         const fits=preferredWorkers(store,names,who).filter(w=>!tooLongFor(redeliveryLimits.workerLongestStatedMinutes,w,statedMinutes)&&
-          allowedNow(store,w,payload,{execution:jobExecution,requiredCapabilities}));
+          allowedNow(store,w,payload,{execution:executionFor(w).effective,requiredCapabilities}));
         // One whose relationship ended is picked only when no other fits; the send then says why it is refused.
         const allowed=fits.find(w=>!relationshipEnded(w))??fits[0];
         if(allowed) return allowed;
@@ -4000,6 +4014,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const exactRetry=store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,retry?namedTarget:target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
       validateSubmitWaiting(body,{exactReplay:commandKey!==null&&exactRetry?.duplicate===true});
       const assignedWorker=storedTarget??target??'dot';
+      jobExecution=executionFor(assignedWorker).effective;
       const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
       // Before the checks of the job, which use the queue waits, and again after them: they can take longer than a figure is kept.
       const refreshForecast=()=>store.refreshForecasts(()=>[assignedWorker],meta.task_kind??(body.review===true?'review':payload.execution_scope??'unknown'));
@@ -4056,7 +4071,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A preview never says "admissible" for a submit the real call would refuse; it checks the allowance and records nothing.
       if(dryRun&&payload&&!store.hasAssignment(payload.request_id)&&heldToRequesterAllowance()) assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
-      // Baseline admission has already validated the none route and sealed the
+      // Baseline admission has already validated the route without host checks and sealed the
       // requested repository scope. A positive host observation may improve
       // only that ordinary job, never replace a required disclosure or approval.
       let untestedBecause=null,untestedNote=null;
@@ -4087,8 +4102,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const baselineReadiness=order?.check_readiness??null;
       const baselineDefinitions=new Map(preparedCheckDefinitions);
       const applyImplicitHost=proposal=>{
-        jobExecution=admissionExecution({requested:body.execution,admitted:admittedExecution,
-          profileDefault:workers.defaultExecution,implicitHostReady:!!proposal}).effective;
+        jobExecution=executionFor(assignedWorker,!!proposal).effective;
         if(order)order.check_readiness=proposal?.checked??baselineReadiness;
         preparedCheckDefinitions.clear();
         for(const [id,spec] of proposal?.definitions??baselineDefinitions)preparedCheckDefinitions.set(id,spec);
@@ -4231,7 +4245,7 @@ const adminServer=http.createServer(async(req,res)=>{
       catch(error) { log({kind:'open_results_note_failed',error:String(error?.message).slice(0,200)}); }
       const jobLengthNote=result.duplicate||!takesIt?null:lengthNote(takesIt,statedMinutes,stored);
             const sentTo=!trialWorker?null:result.duplicate?takerOfJob(payload.request_id,agent):agent&&shownAgent(agent);
-            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&storedExecution==='none'&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
+            return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(sentTo?{sent_to:sentTo}:{}),...(workerRecordNote?{worker_record:workerRecordNote}:{}),...(jobLengthNote?{job_length_note:jobLengthNote}:{}),...(openResults?{open_results:openResults}:{}),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...(!result.duplicate&&(storedExecution==='none'||storedExecution==='worker'&&fillsInWorker)&&stored.execution_scope==='implementation'?{requester_advice:[...(result.requester_advice??[]),adviceFor('implementation_untested')]}:{}),...(storedCapabilities.includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES)?{required_capabilities:storedCapabilities}:{}),target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{}),...(howItStarts?{how_it_starts:howItStarts}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {

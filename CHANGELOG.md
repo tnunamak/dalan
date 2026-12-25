@@ -16,6 +16,7 @@ You can try Dalan with the agent that you have, install it with two commands, an
 - **An agent that prints only its usage-limit message has not answered the job.** At the start of a job, the job goes back to wait for the same worker, and you read what the agent said. Later, the job is reported as blocked.
 - **When a finished change does not fit your files, `dalan apply` says why.** It names your own files that are in the way, also those that git ignores. If you made other commits since, it gives you one command that applies the change in a new folder and one that brings it back as a commit.
 - **A pause ends by itself.** `dalan pause` lasts 60 minutes, or as long as you say with `--for 30m` or `--until`, at most 24 hours. Then jobs go out again, also after a restart. `dalan status` shows when. Before, a forgotten pause held all jobs until somebody ran `dalan resume`.
+- **A worker that is asked for a change is told that it may make it.** When you do not say where tests run and your computer has no approved check, the worker may run them on its own machine. With `--execution none` it hands in the change untested and says so. Before, some workers read such a job as a ban and returned nothing.
 
 ## 0.9.119
 
