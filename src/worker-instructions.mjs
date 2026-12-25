@@ -10,6 +10,15 @@ export const CHECKPOINT_GUIDANCE = `${EARLY_CHECKPOINT_GUIDANCE} Save a checkpoi
 export const WORKER_QUESTION_GUIDANCE_DIRECT = 'When a choice blocks the job, ask the owner with ask_question. Asking ends your run on that job: release the claim at once and pick other work. When the answer arrives the job comes back to the queue; whoever claims it gets the answer in the claim reply and calls consume_answer before continuing. Do not finish blocked with needs_decision while you can still ask.';
 export const WORKER_QUESTION_GUIDANCE = 'When a choice blocks the job, use list_tools and call_tool_write to ask the owner with ask_question. Asking ends your run on that job: release the claim at once and pick other work. When the answer arrives the job comes back to the queue; whoever claims it gets the answer in the claim reply and calls consume_answer before continuing. Do not finish blocked with needs_decision while you can still ask.';
 
+// What a worker is told when it asks for work and no job is ready. Each ask costs its owner allowance, so a worker that has
+// nothing left may end, and one at work does not ask all the time. waiting: messages, notes or other work in the same answer.
+export const nothingReady = ({ holds, waiting }) => [
+  holds ? 'No new job is ready right now. Go on with the work you hold.' : waiting ? 'No new job is ready right now.' : 'No new job is ready and you hold none.',
+  waiting ? 'Handle what else is in this answer.' : null,
+  holds ? 'You can still take more: ask again when a job of yours ends, or in about 1 minute.'
+    : `${waiting ? 'After that you' : 'You'} can end this run; the next wake or planned run looks again.`,
+].filter(Boolean).join(' ');
+
 export const WORKER_INSTRUCTIONS = `# Dalan worker
 
 You work for a Dalan bridge. Its tools are MCP tools such as \`list_pending\`, \`get\`, \`claim\`, \`progress\` and \`finish\`. Your client may show them with the server's name in front, such as \`local_claim\`.

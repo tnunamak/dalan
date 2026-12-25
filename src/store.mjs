@@ -4091,6 +4091,13 @@ export class Store {
     this.db.prepare('DELETE FROM worker_response_meters WHERE minute<?').run(before);
     return this.db.prepare('DELETE FROM worker_calls WHERE minute<?').run(before).changes;
   });}
+  // How often each worker asked for work in the last day, and how many jobs it took: an ask without a job costs its owner allowance.
+  asksPerJob() {
+    const since=this.nowMs()-24*HOUR, found=new Map(), row=worker=>{if(!found.has(worker))found.set(worker,{asks:0,jobs:0});return found.get(worker);};
+    for(const r of this.db.prepare("SELECT worker,sum(count) n FROM worker_calls WHERE minute>? AND tool='list_pending' GROUP BY worker").all(Math.floor(since/60000))) row(r.worker).asks=r.n;
+    for(const r of this.db.prepare("SELECT worker,count(*) n FROM lifecycle_events WHERE type='claimed' AND at>? AND worker IS NOT NULL AND source='live' AND COALESCE(reason,'')<>'resume' GROUP BY worker").all(iso(since))) row(r.worker).jobs=r.n;
+    return found;
+  }
   // Rolling-hour usage and the throttle verdicts. Claims are new claim epochs (lifecycle 'claimed', not 'resume').
   // Effective byte limits: the configured value, lowered by anything learned from a break ledger.
   byteLimits(limits=this.limits) {
@@ -11212,6 +11219,7 @@ export class Store {
     const stallEligibleByWorker=new Map();
     // An open episode of the alert for a worker that asked for jobs regularly and stopped (alerts.mjs).
     const stoppedAsking=this.db.prepare('SELECT 1 FROM alert_episodes WHERE condition=? AND active=1');
+    const asks=this.cachedStatusRead('worker_asks',()=>this.asksPerJob()).value;
     const by_worker=Object.fromEntries([...workerNames].sort().map(worker=>{
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
@@ -11252,7 +11260,7 @@ export class Store {
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
       const noCommands=this.cannotRunCommands(worker);
-      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},asks_24h:asks.get(worker)??{asks:0,jobs:0},wake_mode:this.workerMode(worker),...(stoppedAsking.get('worker_silent:'+worker)?{stopped_asking:true}:{}),...(noCommands?{cannot_run_commands:noCommands}:{}),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);

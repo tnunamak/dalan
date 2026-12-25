@@ -1081,3 +1081,18 @@ test('A-22 ZeroGrantPlanKeepsTheRequesterHoldAndReplaysUnchanged',async t=>{
   const fresh=await store.claimBatch({...options,next:1,available:1,acquisitionId:'zero-demand-after'},claim);
   assert.deepEqual(fresh.claims.map(x=>x.request_id),['zero_requester']);
 });
+
+test('status says how often a worker asked for work and how many jobs it took in a day',t=>{
+  const {store,advance}=fixture(t,['asked_count_fixture']);
+  advance(30*3_600_000);
+  const now=store.nowMs(), minute=ago=>Math.floor((now-ago)/60000);
+  const call=store.db.prepare("INSERT INTO worker_calls(worker,subject,minute,tool,count,bytes) VALUES(?,'asks',?,?,?,0)");
+  call.run(worker,minute(3_600_000),'list_pending',5); call.run(worker,minute(20*3_600_000),'list_pending',2);
+  call.run(worker,minute(25*3_600_000),'list_pending',100); call.run(worker,minute(3_600_000),'progress',9);
+  const event=store.db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason,worker) VALUES('asked_count_fixture','claimed',?,'worker:asks','live',?,?)");
+  const claimed=(ago,reason=null)=>event.run(new Date(now-ago).toISOString(),reason,worker);
+  claimed(3_600_000); claimed(2*3_600_000); claimed(3_600_000,'resume'); claimed(25*3_600_000);
+  const status=store.status();
+  assert.deepEqual(status.by_worker[worker].asks_24h,{asks:7,jobs:2});
+  assert.match(formatStatusSummary(status,{home:'/fixture',now}),/Worker dot: .*asked 7 times for 2 jobs in 24 h/);
+});

@@ -110,6 +110,10 @@ export const ALLOWED = [
   { table: 'status_assignment_counts', cache: null,
     sql: 'SELECT DISTINCT worker FROM status_assignment_counts',
     reason: 'Reads only worker/status buckets; the status response itself names every represented worker.' },
+  { table: 'worker_calls', cache: 'worker_asks', sql: "SELECT worker,sum(count) n FROM worker_calls WHERE minute>? AND tool='list_pending' GROUP BY worker",
+    reason: 'how often each worker asked for work in the last day (Store.asksPerJob): one row per connection, minute and tool, and old rows are deleted; bounded by the 60 s status cache' },
+  { table: 'lifecycle_events', cache: 'worker_asks', sql: "SELECT worker,count(*) n FROM lifecycle_events WHERE type='claimed' AND at>? AND worker IS NOT NULL AND source='live' AND COALESCE(reason,'')<>'resume' GROUP BY worker",
+    reason: 'the jobs each worker took in the same day: the index lifecycle_events_type_at narrows it to one type and 24 hours; bounded by the 60 s status cache' },
   { table: 'progress', sql: 'SELECT id row_id,request_id,created_at at FROM progress ORDER BY id DESC LIMIT ?',
     cache: null, reason: 'status evidence (src/status-evidence.mjs): walks the primary key backwards and stops at LIMIT, so it reads a fixed number of the newest notes' },
   // Notification states that only a few rows hold at once (live 2026-12-15: 39 held and open, 0 uncertain, 37
