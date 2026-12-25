@@ -1,6 +1,6 @@
 {
   "name": "@tnunamak/dalan",
-  "version": "0.9.124",
+  "version": "0.9.125",
   "description": "Let Claude Code hand work to Muse or ChatGPT. The fix comes back into your terminal.",
   "repository": {
     "type": "git",
@@ -47,6 +47,7 @@
     "scripts/a2a-live-config-check.mjs",
     "scripts/live-trial/common.mjs",
     "docs/",
+    ".github/readme/example/",
     "CONTRIBUTING.md",
     "systemd/",
     "CHANGELOG.md",

@@ -119,6 +119,13 @@ pass(`the status counts of the thread and of the Store agree on ${ROUNDS} made-u
 // The made-up jobs are spread over 30 days, and only a week with more than 500 results is read on the thread: 2400 give 560.
 const JOBS = 2400, HISTORY_CACHE_KEYS = new Set(STATUS_READS);
 buildStatusCostFixture(join(dataDir(home), 'bridge.db'), { shape: { ...LIVE_SHAPE, finished: JOBS, cancelled: 0, queued: 0, claimed: 0, wakes: 0, payloadBytes: 200, resultBytes: 100 } });
+{ // One connected worker, so that a send which names the other one has somebody to compare it with.
+  const live = new Store(join(dataDir(home), 'bridge.db')), id = 'sub_connected', at = days => new Date(Date.now() + days * 24 * 60 * MIN).toISOString();
+  live.db.prepare(`INSERT INTO subscriptions(id,principal,url,args,secret,expires_at,verified_at,state,last_event_2xx_at,auth_failures,rotation_blocked,worker,connection)
+    VALUES(?,'fixture-dot','http://127.0.0.1:9/mcp','{}',?,?,?,'active',?,0,0,'dot',?)`).run(id, live.sealSubscription(id, 'secret', 'fixture-secret'), at(6), at(-1), at(0),
+    live.sealSubscription(id, 'connection', JSON.stringify({ issuer: 'https://fixture.invalid', subject: 'fixture-' + WORKERS[0], client_id: 'fixture' })));
+  live.db.close();
+}
 const bridge = await startStatusBridge(home, { extraEnv: { STATUS_SPY_HISTORY_THREAD: '1' } });
 const call = (path, body) => new Promise((resolve, reject) => {
   const request = http.request({ socketPath: bridge.socket, path, method: body ? 'POST' : 'GET', headers: body ? { 'content-type': 'application/json' } : {} }, response => {
@@ -126,11 +133,14 @@ const call = (path, body) => new Promise((resolve, reject) => {
   });
   request.on('error', reject).end(body && JSON.stringify(body));
 });
-let log, status, preview;
+let log, status, preview, silent;
 try {
   status = await call('/status');
-  const job = path => call(path, { assignment: { schema_version: 1, request_id: 'req_history_thread_send', brief: 'say one word', inputs: [], expected_output: 'one word', execution_scope: 'read-only' },
-    owner_token: 'fixture-owner-token-for-one-send', worker: 'dot', delivery: 'none', consumer: 'owner-digest', meta: { source: 'agent' } });
+  const job = (path, worker = 'dot') => call(path, { assignment: { schema_version: 1, request_id: 'req_history_thread_send', brief: 'say one word', inputs: [], expected_output: 'one word', execution_scope: 'read-only' },
+    owner_token: 'fixture-owner-token-for-one-send', worker, delivery: 'none', consumer: 'owner-digest', meta: { source: 'agent' } });
+  // A worker that shows no sign of life: the send looks for a better one, so it asks for the forecast of the others too.
+  // It goes first, before another send has read those figures.
+  silent = await job('/submit-preview', 'muse');
   preview = await job('/submit-preview');
 } finally { log = await bridge.stop(); }
 assert.equal(status.status, 200);
@@ -143,6 +153,7 @@ pass('a status request leaves the counts over the history to the history thread'
 const HISTORY_SQL = /delegated_results dr|WITH selected AS MATERIALIZED|expired_requeued'\) requeued/;
 const sending = log.filter(row => row.path === '/submit-preview');
 assert.equal(preview.status, 200, JSON.stringify(preview.body).slice(0, 600));
+assert.equal(silent.body.pickup_warning?.code, 'worker_not_listening', JSON.stringify(silent.body).slice(0, 600));
 assert.ok(preview.body.admission?.track_record.n > 0, JSON.stringify(preview.body).slice(0, 600));
 assert.ok(sending.length > 20, `the spy saw the send (${sending.length} statements)`);
 assert.deepEqual(sending.filter(row => HISTORY_SQL.test(row.sql)).map(row => row.sql.slice(0, 80)), [], 'the thread that answers everybody read the history for a forecast');

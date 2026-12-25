@@ -528,6 +528,22 @@ test('a time limit, a late error and a command that changes nothing leave the jo
   assert.doesNotMatch(second.out(), / started$/m);
 });
 
+test('a command that something else killed is said to be killed, not to have failed on its last line', async t => {
+  const w = await world(), id = await w.send(t, 'killed'), run = runner(t, w);
+  assert.equal(await run.exited, 1);
+  assert.match(run.out(), /ended at once with an error\. The job is back in the queue.* It was killed \(SIGKILL\).* memory ran out\.\n/);
+  assert.doesNotMatch(run.out(), /File not found|The command said/);
+  assert.match((await w.job(id)).dalan_notice, /^w1's command ended at once with an error: "It was killed \(SIGKILL\)/);
+});
+
+test('a command that the runner itself had to kill at the time limit says nothing about memory', async t => {
+  const w = await world(), id = await w.send(t, 'stubborn'), run = runner(t, w, { options: ['--max', '2s'] });
+  await run.says(/blocked: the command of worker "w1" was stopped at the time limit of 2s\./);
+  const job = await w.job(id);
+  assert.match(job.report.summary, /still here/);
+  assert.doesNotMatch(run.out() + JSON.stringify(job), /It was killed|memory/);
+});
+
 test('a command that ends at once with an error gives the job back, and no job is taken again by itself', async t => {
   const w = await world(), id = await w.send(t, 'fail'), other = await w.send(t, 'edit'), run = runner(t, w);
   assert.equal(await run.exited, 1);

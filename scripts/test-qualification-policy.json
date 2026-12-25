@@ -984,6 +984,7 @@
     "node --test src/reachability-disposition.test.mjs",
     "node --test src/requester-check-refusal.test.mjs",
     "node --test src/worker-handback.test.mjs",
+    "node --test src/untested-check-note.test.mjs",
     "node --test src/w1-head-of-line.test.mjs",
     "node --test src/admission-preview-scope.test.mjs",
     "node --test scripts/executor-readiness-boundary.test.mjs",

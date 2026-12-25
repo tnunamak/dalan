@@ -26,7 +26,7 @@ import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
-import { acquirePrivateLock } from './service-update-lock.mjs';
+import { acquirePrivateLock, acquireUpdateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
@@ -988,7 +988,7 @@ export async function uninstallService({ home, confirmRouteStop, revoke = [] }, 
     // journal is pending so its recovery path stays in place.
     let releaseUpdateLock;
     if (readReceipt(home)) {
-      releaseUpdateLock = acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running');
+      releaseUpdateLock = acquireUpdateLock(home);
       if (fs.existsSync(path.join(home, 'update-transaction.json'))) {
         releaseUpdateLock();
         fail('a service update is pending recovery for this home; run dalan service recover before uninstalling');

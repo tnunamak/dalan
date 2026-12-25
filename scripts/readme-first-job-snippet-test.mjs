@@ -54,10 +54,14 @@ for (const shell of ['bash', 'zsh']) {
   });
 }
 
-test('each page that leads from a trial to the service says once how to remove the trial from Claude Code and from Codex', () => {
+test('each trial says once how to remove it from Claude Code, and each page once how to remove it from Codex', () => {
   for (const page of ['README.md', 'docs/getting-started.md', 'docs/service-setup.md']) {
     const text = fs.readFileSync(new URL(`../${page}`, import.meta.url), 'utf8');
-    for (const command of ['claude mcp remove dalan --scope local', 'codex mcp remove dalan']) assert.equal(text.split(command).length - 1, 1, `${page}: ${command}`);
+    // The README has two trials, each with its own folder and its own end. A person follows one of them.
+    const trials = page === 'README.md' ? text.split('<a id="other-agents"></a>') : [text];
+    assert.equal(trials.length, page === 'README.md' ? 2 : 1);
+    for (const trial of trials) assert.equal(trial.split('claude mcp remove dalan --scope local').length - 1, 1, `${page}: remove from Claude Code`);
+    assert.equal(text.split('codex mcp remove dalan').length - 1, 1, `${page}: remove from Codex`);
   }
 });
 

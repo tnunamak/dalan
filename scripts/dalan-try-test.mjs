@@ -968,7 +968,9 @@ test('one command finishes a demo job, then pairs, runs and accepts a second cli
     await run.until(/Recorded as accepted\.\nThe bridge stays up[\s\S]*Leave this terminal and the worker's terminal open\./);
     // Nobody has to find out alone how the agent they work in, and a repository of theirs, come in.
     assert.deepEqual(argvOf(commandLines(run.stdout).find(line => line.startsWith('claude '))), ['claude', 'mcp', 'add', 'dalan', '--env', `DALAN_HOME=${home}`, '--', 'node', path.resolve(dalanBin), 'mcp']);
-    assert.match(run.stdout, /ask it: "Use Dalan to have another agent explain what a database index does/);
+    assert.match(run.stdout, /ask it: "npm test fails\. Have another agent fix it with Dalan\."/);
+    const [, shop] = /^ {2}cd '(.+)'$/m.exec(run.stdout);
+    assert.deepEqual([shop, fs.readdirSync(shop).sort()], [path.join(home, 'example'), ['README.md', 'package.json', 'src', 'test']], 'the project is there before the person is sent to it');
     assert.equal(fs.existsSync(path.join(agents, 'started')), false, 'the trial only looks for the agent');
     assert.match(run.stdout, /^ {2}DALAN_HOME=\S+ .*worker allow local OWNER\/REPO$/m);
 

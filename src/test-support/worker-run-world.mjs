@@ -45,6 +45,8 @@ if (mode === 'nothing') console.log('I looked and did nothing.');
 if (mode === 'limit') console.log("You've hit your session limit · resets 3:45pm");
 if (mode === 'quota') console.log('The free quota of this account is used up.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
+if (mode === 'killed') fs.writeSync(2, 'File not found\\n'), process.kill(process.pid, 'SIGKILL');
+if (mode === 'stubborn') { process.on('SIGTERM', () => {}); console.log('still here'); setInterval(() => {}, 1000); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
 if (mode === 'wait') { console.log('working on it'); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => {}, 1000); }
 if (mode === 'look') {
