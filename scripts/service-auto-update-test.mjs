@@ -41,6 +41,9 @@ test('on/off persist the preference and control only this timer', async () => {
     const spawn = (cmd, args) => { calls.push([cmd, ...args]); return { status: 0 }; };
     await setAutoUpdate({ home: f.home, enabled: false }, { spawn, platform: 'linux' });
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'))).auto_update, false);
+    assert.deepEqual([fs.readdirSync(f.unitDir), calls], [[], []], 'off without an installed timer makes no files and asks systemd nothing');
+    await setAutoUpdate({ home: f.home, enabled: true }, { spawn, platform: 'linux' });
+    await setAutoUpdate({ home: f.home, enabled: false }, { spawn, platform: 'linux' });
     assert(calls.some(call => call.join(' ') === 'systemctl --user disable --now dalan-123-update.timer'));
     await setAutoUpdate({ home: f.home, enabled: true }, { spawn, platform: 'linux' });
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'))).auto_update, true);
