@@ -217,7 +217,7 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
       sinceCall: Number.isFinite(last) ? Math.max(0, now - last) : null, stalled: w.stall?.state === 'stalled',
       waitingTurn:w.pickup?.waiting_turn??0,
       capacityFull:w.pickup?.capacity_full===true,
-      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped' };
+      push: w.wake_mode?.evidenced_mode === 'push', stopped: w.wake_mode?.runner === 'stopped', silent: w.stopped_asking === true };
   });
   const paused = status?.paused === true, holding = status?.recovery_point?.code === 'recovery_point_unverified' && status.recovery_point.enforced !== false;
   const oldestMs = status?.oldest_queue_age_ms ?? null;
@@ -244,6 +244,11 @@ export function formatStatusScreen(status, { home, url = null, trial = false, no
     const names = late.map(w => w.name).join(', ');
     state = `Dalan is running, but ${plural(late.reduce((n, w) => n + w.queued, 0), 'job')} wait${late.reduce((n, w) => n + w.queued, 0) === 1 ? 's' : ''} for ${names}, which ${late.length === 1 ? 'has' : 'have'} not come for work.`;
     todo = `see if an agent is connected: ${cli} connect list. If so, wake it: paste the output of ${cli} worker prompt ${late[0].name} into that agent. If not, ${late[0].push ? '' : `start one: ${elsewhere} worker run ${late[0].name} -- COMMAND, or `}connect one: ${cli} connect start --worker ${late[0].name}`;
+  }
+  else if (workers.some(w => w.silent)) {
+    const silent = workers.filter(w => w.silent), names = silent.map(w => w.name).join(', '), it = silent.length === 1 ? 'it' : 'them';
+    state = `Dalan is running, but ${names} asked for jobs regularly and stopped. A new job for ${it} waits.`;
+    todo = `start ${names} again where ${silent.length === 1 ? 'it runs' : 'they run'}, or send new jobs to another worker`;
   }
 
   // A call by `dalan doctor`, or by an agent whose access has ended, looks like a worker that was here. Only a job in its hands

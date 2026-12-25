@@ -222,6 +222,32 @@ function workerPushMissingConditions(store,status) {
     if(!conditions[condition])conditions[condition]={active:false};
   return conditions;
 }
+// A worker that asks for jobs by itself (no push, no runner of ours, not declared manual) and then stops tells nobody, and a
+// new job for it waits unseen. "Regularly" is a call for jobs in at least 20 of the 60 minutes before its last call, so a
+// worker that somebody asks now and then never raises this. Once open, only a new call ends it: the record of the regular
+// calls is pruned after two days, and that must not read as a return.
+const WORKER_SILENT='worker_silent:', SILENT_AFTER_MS=15*60_000, REGULAR_MINUTES=20;
+// The computer may just have woken from sleep: give the worker this long to call before the message goes out.
+const SILENT_ATTENTION_DELAY_MS=5*60_000;
+function workerSilentConditions(store,status) {
+  const conditions={}, now=store.nowMs();
+  const open=new Map(store.db.prepare("SELECT condition,started_at FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(WORKER_SILENT.length,WORKER_SILENT).map(row=>[row.condition,row.started_at]));
+  for(const [worker,view] of Object.entries(status.by_worker??{})) {
+    const name=WORKER_SILENT+worker, started=open.get(name), mode=view.wake_mode;
+    const last=store.db.prepare('SELECT max(last_call_at) at FROM worker_activity WHERE worker=?').get(worker).at;
+    const asks=!!last&&!mode.runner&&mode.declared_mode!=='manual'&&mode.evidenced_mode!=='push';
+    const stopped=()=>{
+      if(status.paused||store.activeBreak(worker)||now-Date.parse(last)<SILENT_AFTER_MS) return false;
+      const minute=Math.floor(Date.parse(last)/60_000);
+      return store.db.prepare("SELECT count(DISTINCT minute) n FROM worker_calls WHERE worker=? AND tool='list_pending' AND minute>? AND minute<=?").get(worker,minute-60,minute).n>=REGULAR_MINUTES;
+    };
+    conditions[name]={active:asks&&(started?last<started:stopped()),delayMs:SILENT_ATTENTION_DELAY_MS,
+      message:()=>`worker_silent: worker ${worker} asked Dalan for jobs regularly and stopped. Its last call was ${minutes(now-Date.parse(last))} min ago, at ${last}. A new job for it waits until it asks again. Start it again where it runs, or send the job to another worker.`};
+  }
+  // A worker removed from the status must not leave its episode open.
+  for(const name of open.keys()) conditions[name]??={active:false};
+  return conditions;
+}
 export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log) {
   let attempt;
   try {
@@ -357,14 +383,14 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
   // While a check runs, for example after a restart, nothing is known yet: an open episode stays open.
   if(['held','verified','not_required'].includes(recoveryPoint?.state)) conditions.backup_unproved={active:recoveryPoint.state==='held',
     message:()=>`backup_unproved: Dalan has no backup that it has proved it can restore. ${recoveryPoint.message??''}`.trim()};
-  Object.assign(conditions,workerPushMissingConditions(store,status));
-  for(const [name,{active,message}] of Object.entries(conditions)) {
+  Object.assign(conditions,workerPushMissingConditions(store,status),workerSilentConditions(store,status));
+  for(const [name,{active,message,delayMs=ALERT_ATTENTION_DELAY_MS}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();
     if(active) {
       const started=old?.active&&old.started_at?old.started_at:now;
       if(!old?.active||!old.started_at)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,1,?,?,NULL) ON CONFLICT(condition) DO UPDATE SET active=1,started_at=excluded.started_at,last_change_at=excluded.last_change_at,attention_sent_at=NULL').run(name,started,now);
-      if(store.nowMs()-Date.parse(started)>=ALERT_ATTENTION_DELAY_MS&&!old?.attention_sent_at) {
+      if(store.nowMs()-Date.parse(started)>=delayMs&&!old?.attention_sent_at) {
         // The episode start is stored before publishing; use it to reproduce the same key after any retry or restart.
         const idempotencyKey=`alert:attention:${name}:${started}`;
         const published=await send('Dalan attention',message?message():`${name}: inspect dalan status --json`,idempotencyKey);
