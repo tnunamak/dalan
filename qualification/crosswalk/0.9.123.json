@@ -208,14 +208,14 @@
   ],
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
-    "review_id": "the review of 0.9.122, which this version starts from: no blocking finding. The changes since then are not covered by it; their review is still to come",
-    "head_sha": "77ce268b9ec428c12db351a9f09650466f91fd13",
+    "review_id": "independent review of all changes since 0.9.122 up to dd49b02eb, then of the repairs up to e7a24a2b9; by reading and with single test files, GitHub runs the whole test suite; no blocking finding left",
+    "head_sha": "e7a24a2b9473bf4d1396064ba961c07d58c50d70",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.123",
     "release_id": "v0.9.123",
-    "commit": "1cade188f0a424fa15dd783ed458e463430c0923"
+    "commit": "e7a24a2b9473bf4d1396064ba961c07d58c50d70"
   },
   "rollback_proof": {
     "status": "not_observed",
