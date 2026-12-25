@@ -33,7 +33,7 @@ for time-dependent behavior.
 
 ## Hosted PR checks
 
-Every PR runs the full manifest on six GitHub-hosted runners. The account can
+Every PR runs the full manifest on eight GitHub-hosted runners. The account can
 run about 20 jobs at once, so the number of jobs per run sets how many PRs can
 be tested at the same time. `scripts/hosted-test-shards.mjs` balances the
 ordinals by the measured times in `scripts/test-hosted-timings.json` and by
@@ -52,7 +52,7 @@ until you also name the command in a class of `scripts/test-qualification-policy
 Do this soon: unreviewed segments run one after another on an otherwise idle runner,
 and by December 2026 they took two thirds of every run. Use `loopback` for a test that needs only its
 own files and `127.0.0.1`, `local` for one that reads `/proc`, file owners, systemd or a
-sandbox, and `alone` for one that asserts a speed.
+sandbox or needs the internet or a name lookup, and `alone` for one that asserts a speed.
 If you rename or remove a command, change it in both files.
 
 `scripts/hosted-test-lanes.mjs` stages one clean worktree per lane at the

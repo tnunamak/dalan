@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 // account's concurrent-job limit. Four lanes per runner kept the CPUs 78-83%
 // busy on the slowest runners, and timing-sensitive tests failed there; three
 // lanes leave headroom.
-export const HOSTED_RUNNERS = 6;
+export const HOSTED_RUNNERS = 8;
 export const HOSTED_LOOPBACK_LANES = 2;
 
 // `head` holds the seconds that each bin already has before its first ordinal.
