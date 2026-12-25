@@ -2,7 +2,7 @@ import { NO_WORK_YET } from './worker-signs.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
-import { checkedSecretPlace, secretPlaceText } from './secret-place.mjs';
+import { checkedHeldPlace, checkedSecretPlace, secretPlaceText } from './secret-place.mjs';
 import { STATED_MINUTES_TOO_LONG, otherWorkers, validStatedMinutes } from './stated-minutes.mjs';
 import { acceptabilityOf, retryWord, withAcceptability } from './refusal-acceptability.mjs';
 import { safeHiddenLabel, taskHiddenFix, taskHiddenMessage } from './hidden-text.mjs';
@@ -191,6 +191,7 @@ export function safeExcludedScopePath(value) {
   return value;
 }
 export const safeSecretPlace=place=>checkedSecretPlace(place,safeExcludedScopePath);
+export const safeHeldPlace=place=>checkedHeldPlace(place,safeExcludedScopePath);
 const hasPathDetail=code=>code==='sensitive_path'||code==='sensitive_path_hard';
 // The assignment fields a refused path can be reported in. Anything else is not echoed.
 const pathFields=new Set(['scope_paths','output_paths','read_paths','read_list','brief','expected_output','objective','stop_rule','scope_text','inputs']);

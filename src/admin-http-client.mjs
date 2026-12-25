@@ -1,10 +1,9 @@
-import { checkedHeld } from './patch-parts.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INTEGRITY_FAILURE} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
 import { ownerAccessConcealed, ownerActionProblem } from './owner-http-problems.mjs';
-import { safeRequesterAdvice, isContinuingSelectionCode, safeDeferHint } from './requester-advice.mjs';
+import { safeHeldPlace, safeRequesterAdvice, isContinuingSelectionCode, safeDeferHint } from './requester-advice.mjs';
 
 export class BridgeError extends Error {
   constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
@@ -154,8 +153,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             admissionRefusal,
-            // The owner's own patch with a held file: which file and why, and the digest of the patch without it.
-            url.pathname==='/artifact'&&res.statusCode===422&&value.code==='artifact_secret_content'&&checkedHeld(value)?{code:value.code,held_patch:checkedHeld(value)}:{},
+            // The owner's own file that Dalan does not hand out: where and why.
+            url.pathname==='/artifact'&&res.statusCode===422&&value.code==='artifact_secret_content'&&safeHeldPlace(value.held)?{code:value.code,held:safeHeldPlace(value.held)}:{},
             // A send held because its repository is not allowed yet: the two names that the command to allow it needs.
             /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(value.held_repository?.worker)&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(value.held_repository?.repo)
               ?{held_repository:{worker:value.held_repository.worker,repo:value.held_repository.repo}}:{},

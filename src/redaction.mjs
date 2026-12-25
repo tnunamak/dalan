@@ -1061,24 +1061,12 @@ export function artifactSecretRule(bytes) {
 
 // Where in a patch the scan above finds something, for the person who has to change it: " in FILE, line N", and never the
 // text. Empty when the bytes are no patch, or when what was found lies in no single line or is the file name itself.
-export function artifactSecretPlace(bytes) {
-  const spot=artifactSecretSpot(bytes);
-  return spot?` in ${spot.file}, line ${spot.line}${spot.removed?' (removed)':''}`:'';
+export function artifactSecretPlace(bytes,spot=artifactSecretSpot(bytes)) {
+  return spot?` in ${spot.file}, line ${spot.line}${spot.change==='removed'?' (removed)':''}`:'';
 }
 // A file name of a patch that may be repeated: short, on one line, and with nothing in it that looks like a secret.
-export const safePatchName=name=>typeof name==='string'&&name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
-const nameOfHeader=line=>line.slice(4).replace(/\t?\r?$/,'').replace(/^("?)[ab]\//,'$1');
-// The paths a file of a patch touches, the old one first, and what becomes of it. Both forms of a name (plain and quoted) stay as
-// git wrote them, so that they can be compared.
-export function patchHeader(text) {
-  const end=text.search(/^(?:@@ |GIT binary patch|Binary files )/m), head=end<0?text:text.slice(0,end);
-  const line=name=>new RegExp(`^${name} (.+?)\\r?$`,'m').exec(head)?.[1];
-  const change=/^deleted file mode /m.test(head)?'deleted':/^new file mode /m.test(head)?'new':line('rename from')!==undefined?'renamed':line('copy from')!==undefined?'copied':null;
-  const same=/^diff --git a\/(.+) b\/\1\r?$/m.exec(head)?.[1]??/^diff --git (")a\/(.+") "b\/\2\r?$/m.exec(head)?.slice(1).join('');
-  const names=[line('rename from')??line('copy from'),...[...head.matchAll(/^(?:---|\+\+\+) .*$/gm)].map(match=>nameOfHeader(match[0])),line('rename to')??line('copy to'),same];
-  return {paths:[...new Set(names.filter(name=>name!==undefined&&name!=='/dev/null'))],change};
-}
-// The same place as fields: {file, line, removed}, or null.
+const safePatchName=name=>typeof name==='string'&&name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
+// The same place as fields: {file, line, change}, or null.
 export function artifactSecretSpot(bytes) {
   const lines=Buffer.from(bytes).toString('utf8').split('\n');
   const found=(from,to)=>artifactTextRule(Buffer.from(lines.slice(from,to).join('\n')))!==null;
@@ -1092,7 +1080,7 @@ export function artifactSecretSpot(bytes) {
   for(let i=0;i<=from;i++) {
     const line=lines[i],mark=line[0];
     if(oldLeft>0||newLeft>0) {
-      if(i===from) return file?{file,line:mark==='-'?oldLine:newLine,removed:mark==='-'}:null;
+      if(i===from) return file?{file,line:mark==='-'?oldLine:newLine,change:mark==='-'?'removed':mark==='+'?'added':'context'}:null;
       if(mark!=='+'&&mark!=='\\') { oldLine++;oldLeft--; }
       if(mark!=='-'&&mark!=='\\') { newLine++;newLeft--; }
       continue;
@@ -1101,7 +1089,7 @@ export function artifactSecretSpot(bytes) {
     if(hunk) { oldLine=+hunk[1];oldLeft=+(hunk[2]??1);newLine=+hunk[3];newLeft=+(hunk[4]??1); }
     else if(line.startsWith('diff --git ')) file=null;
     else if(/^(?:---|\+\+\+) /.test(line)) {
-      const name=nameOfHeader(line);
+      const name=line.slice(4).replace(/\t?\r?$/,'').replace(/^("?)[ab]\//,'$1');
       if(name!=='/dev/null') file=safePatchName(name);
     }
   }
@@ -1126,8 +1114,8 @@ export function publicChallengeParameterValue(name,value) {
 }
 
 // What stands after "Bearer" is a login challenge with public values only: `error=invalid_token`, or a quoted parameter that
-// publicChallengeParameterValue accepts, and so for every parameter after it. An address may begin with a variable, as in
-// `resource_metadata="${origin}/.well-known/..."`.
+// publicChallengeParameterValue accepts. Every parameter after it has one of the names of a challenge and holds no opaque value.
+// An address may begin with a variable, as in `resource_metadata="${origin}/.well-known/..."`.
 function challengeParameter(found,after) {
   const values=[];let rest=after;
   if(!/^error=(?:invalid_request|invalid_token|insufficient_scope)\.?$/i.test(found)) {
@@ -1136,7 +1124,9 @@ function challengeParameter(found,after) {
     values.push([found,first[1]]);rest=rest.slice(first[0].length);
   }
   for(let next;(next=/^\s*,\s*([A-Za-z_]{1,40}=)(?:"([^"\r\n]*)"|([^\s"',]*))/.exec(rest));rest=rest.slice(next[0].length)) values.push([next[1],next[2]??next[3]]);
+  if(/^\s*,\s*[^\s"',=]{1,60}\s*=/.test(rest)) return false;
   return values.every(([name,value],i)=>{
+    if(!/^(?:error|error_description|error_uri|scope|realm|resource_metadata)=$/i.test(name)) return false;
     if(i>0&&!/^resource_metadata=$/i.test(name)) return !opaqueChallengeValue(value);
     const address=value.replace(/^\$\{[A-Za-z_$][\w$.]{0,60}\}(?=\/)/,'https://unit.invalid');
     // The parts of an address are also read together, so that "/" does not hide a key.
@@ -1145,22 +1135,14 @@ function challengeParameter(found,after) {
   });
 }
 
-// A test value that says so: lower-case words only, without a digit, and one of them says that it is made up.
-const madeUpWord=/^(?:dummy|example|fake|fixture|placeholder|sample|test)$/;
-function madeUpValue(value) {
-  const words=value.split(/[-_.]/);
-  return words.length>1&&words.length<=6&&words.every(word=>/^[a-z]{2,10}$/.test(word))&&words.some(word=>madeUpWord.test(word));
-}
-
 function artifactTextRule(bytes,scanEncoded=true) {
   const text=bytes.toString('utf8');
   if(knownPattern&&text.search(knownPattern)!==-1) return 'registered_credential';
   if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
   for(const match of text.matchAll(bearerText)) {
-    // A parameter of a login challenge (RFC 6750: `Bearer error="..."`) is not itself a bearer value, and neither is a text that
-    // says that it is made up. Every other scanner still sees the original text, including the parameter's value.
-    if(scanEncoded&&(challengeParameter(match[2],text.slice(match.index+match[0].length,match.index+match[0].length+2000))||
-      madeUpValue(match[2].replace(/\.$/,'')))) continue;
+    // A parameter of a login challenge (RFC 6750: `Bearer error="..."`) is not itself a bearer value. Every other scanner
+    // still sees the original text, including the parameter's value.
+    if(scanEncoded&&challengeParameter(match[2],text.slice(match.index+match[0].length,match.index+match[0].length+2000))) continue;
     return 'bearer_credential';
   }
   for(const match of text.matchAll(basicText)) if(basicLogin(match)) return 'basic_credential';

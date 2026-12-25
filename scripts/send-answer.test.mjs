@@ -15,7 +15,7 @@ const env=(home,more={})=>{const e={...process.env,HOME:home,DALAN_HOME:home,NO_
   for(const key of ['DALAN_WORKERS_FILE','npm_command','CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete e[key];return e;};
 
 // `lose` replies to a send are lost after the job was stored (`stores`) or before.
-async function bridge(t,{lose=0,stores=true,notStored=false}) {
+async function bridge(t,{lose=0,stores=true,notStored=false,silent=false}) {
   const home=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'sa-'));
   const once=(...args)=>spawnSync(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env:env(home,{DALAN_LOOPBACK:'1'}),encoding:'utf8'});
   assert.equal(once('init','--worker','local','--public-url','http://127.0.0.1:8799').status,0);
@@ -23,6 +23,7 @@ async function bridge(t,{lose=0,stores=true,notStored=false}) {
   const jobs=new Map();let sends=0;
   const server=http.createServer((req,res)=>{let body='';req.on('data',b=>{body+=b;});req.on('end',()=>{
     const say=(code,value)=>{res.writeHead(code,{'content-type':'application/json'});res.end(JSON.stringify(value));},url=new URL(req.url,'http://x');
+    if(silent&&sends) return req.socket.destroy();
     if(url.pathname==='/admission') return say(200,{exists:jobs.has(url.searchParams.get('id'))});
     if(url.pathname!=='/submit') return say(404,{error:'not found'});
     const id=JSON.parse(body).assignment.request_id;sends++;
@@ -47,13 +48,18 @@ test('the job is there and only its reply was lost: the sender gets the reply',a
 });
 test('the job is there and no reply gets through: the sender is told that it was sent, and one command',async t=>{
   const b=await bridge(t,{lose:9}),r=await b.submit(),e=r.error();
-  assert.equal(r.code,1);assert.match(e.error,/^The job was sent and Dalan has it, as send_answer_fixture/);
+  assert.equal(r.code,1);assert.match(e.error,/^The job was sent and Dalan has it, as send_answer_fixture/);assert.equal(e.request_certainty,undefined);
   assert.equal(e.fix.length,1);assert.match(e.fix[0],/^do not send it again; read it with: dalan get send_answer_fixture$/);
 });
 test('the job is not there yet: the sender is told how to find out and which ID to keep',async t=>{
   const b=await bridge(t,{lose:9,stores:false}),r=await b.submit(),e=r.error();
   assert.equal(r.code,1);assert.equal(e.request_certainty,'unconfirmed');assert.match(e.error,/not there yet; it may still arrive/);
   assert.match(e.fix[0],/dalan get send_answer_fixture$/);assert.match(e.fix[1],/the same ID never makes a second job/);assert.equal(b.sends(),1);
+});
+test('Dalan stops answering: the sender is told that nobody knows, not that the job is missing',async t=>{
+  const b=await bridge(t,{lose:9,silent:true}),r=await b.submit(),e=r.error();
+  assert.equal(r.code,1);assert.equal(e.request_certainty,'unconfirmed');assert.match(e.error,/^Dalan does not answer\. Whether the job arrived is not known; its ID is send_answer_fixture\.$/);
+  assert.match(e.fix[0],/dalan get send_answer_fixture$/);assert.equal(b.sends(),1);
 });
 test('the bridge failed before it stored the job: nothing was sent, for the command line and for the agents\' tools',async t=>{
   const b=await bridge(t,{notStored:true}),r=await b.submit(),e=r.error();

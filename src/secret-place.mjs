@@ -25,3 +25,14 @@ export function checkedSecretPlace(place,safePath) {
   return {field:place.field,...(file?{file}:{}),...(line?{line}:{}),...(['added','removed','context'].includes(place.change)?{change:place.change}:{}),rule:place.rule};
 }
 export const secretPlaceText=({field,file,line,change,rule})=>`${line?`Line ${line} of ${file??field}`:file??field}${change==='removed'?' (a line that the change removes)':change==='added'?' (a line that the change adds)':''} holds what looks like ${secretRules[rule]}.`;
+// A finished patch or file that Dalan does not hand out: the place that the bridge found, checked again by whoever repeats it, and
+// what helps. A value that the change adds goes with a correction; one that it removes or only touches is in the repository already.
+export function checkedHeldPlace(place,safePath) {
+  if(!place||typeof place!=='object'||!Object.hasOwn(secretRules,place.rule)) return null;
+  const file=safePath(place.file), line=file&&Number.isSafeInteger(place.line)&&place.line>0?place.line:null;
+  return {...(file?{file}:{}),...(line?{line}:{}),...(line&&['added','removed','context'].includes(place.change)?{change:place.change}:{}),rule:place.rule};
+}
+export const heldPlaceText=place=>`Dalan holds this file back and gives no part of it. ${secretPlaceText({field:'It',...place})}`;
+export const heldPlaceNext=(place,correct)=>['removed','context'].includes(place.change)
+  ?'That line is in the repository already, so a correction does not help: make this change by hand, and replace the value where it is still in use.'
+  :`Ask the worker for a correction with ${correct}: put a made-up value in that place, and in every other place like it.`;

@@ -10316,10 +10316,9 @@ export class Store {
     const verified=delegated?.verification??null;
     let completion=null;
     if(a.status==='finished'&&report) try {
-      const evidence=report.workspace_evidence?JSON.parse(report.workspace_evidence):undefined;
-      const facts=completionFacts({status:a.status,request_id:id,patch_held:this.heldPatchOf?.(id,{workspace_evidence:evidence}),assignment:JSON.parse(a.payload),report:{outcome:report.outcome,summary:report.summary,
-        receipt_id:report.receipt_id,delegated_result:delegated,workspace_evidence:evidence}});
-      if(facts.held||facts.tests||facts.partial) completion=facts;
+      const facts=completionFacts({status:a.status,request_id:id,assignment:JSON.parse(a.payload),report:{outcome:report.outcome,summary:report.summary,
+        receipt_id:report.receipt_id,delegated_result:delegated,workspace_evidence:report.workspace_evidence?JSON.parse(report.workspace_evidence):undefined}});
+      if(facts.tests||facts.partial) completion=facts;
     } catch { /* As above: a listing never fails on unreadable evidence. */ }
     const cancelActor=a.status==='cancelled'?this.w2CancellationActor(id):null;
     const lastAnswer=one('SELECT max(at) at FROM owner_notes WHERE request_id=?',id)?.at??null;

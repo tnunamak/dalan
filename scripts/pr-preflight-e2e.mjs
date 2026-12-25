@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { directoryChanges, until } from '../src/test-support/until.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
@@ -36,6 +37,7 @@ const fs=require('fs');const args=process.argv.slice(2);
 if(args.length!==4||args[0]!=='api'||args[1]!=='--hostname'||args[2]!=='github.com'||args[3]!=='repos/test/fixture/pulls/7') {console.error('unexpected gh operation or implicit host');process.exit(2);}
 fs.appendFileSync(process.env.HOME+'/gh-api.log',JSON.stringify(args)+'\\n');
 const observation=JSON.parse(fs.readFileSync(process.env.HOME+'/pr-observation.json','utf8'));
+for(const until=Date.now()+20000;observation.hold&&!fs.existsSync(observation.hold)&&Date.now()<until;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
 if(observation.error) {console.error('inert fixture observation unavailable');process.exit(1);}
 process.stdout.write(JSON.stringify(observation));
 `,{mode:0o755});
@@ -66,6 +68,20 @@ process.stdout.write(JSON.stringify(observation));
   const unsent=await submit(assignment());assert.equal(unsent.code,503);assert.equal(unsent.body.request_certainty,'declined');assert.equal(unsent.body.stored,false);
   await rejectSubmit(assignment(),notSent,503);
   observe({});await rejectSubmit(assignment(),notSent,503);
+  // Two sends of one job: the first waits for GitHub, the second fails meanwhile. The second must not say that no job exists,
+  // because the first stores it afterwards. The same holds while the bridge still reads another send, whose ID it cannot know.
+  const twice=assignment(),hold=path.join(home,'release-first'),before=calls();
+  observe({...open,hold});const first=submit(twice);await until(()=>calls()===before+1,directoryChanges(home),{timeoutMs:20000,label:'the first send to reach GitHub'});
+  observe({error:true});const second=await submit(twice);
+  assert.equal(second.code,503);assert.equal(second.body.request_certainty,'unconfirmed');assert.equal(second.body.stored,undefined);
+  await rejectSubmit(assignment(),notSent,503); // another job is not touched by it
+  fs.writeFileSync(hold,'');assert.equal((await first).code,200);assert.equal(countRows('assignments',twice.request_id),1);
+  const half=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}});
+  half.on('error',()=>{});half.write('{"assignment":');
+  const certainty=async()=>{const reply=await submit(assignment());assert.equal(reply.body.stored,reply.body.request_certainty==='declined'?false:undefined);return reply.body.request_certainty;};
+  // The bridge says nothing about a send that it still reads, so the replies to other sends show when it counts and when not.
+  const becomes=async wanted=>{for(let tries=0;tries<100;tries++) if(await certainty()===wanted) return;assert.fail(`never ${wanted}`);};
+  await becomes('unconfirmed');half.destroy();await becomes('declined');
   observe(open);
   fs.writeFileSync(path.join(home,'bin','git'),'#!/bin/sh\nexit 9\n',{mode:0o755});
   try {await rejectSubmit(assignment(),notSent,503);}

@@ -91,7 +91,6 @@ import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.m
 import {validateWorkerFailureType,workerFailureTypes} from './failure-type.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
-import {artifactBytesDigest} from './artifact-journal.mjs'; import {heldFields,heldText,splitHeldPatch} from './patch-parts.mjs'; import {appliesToBase} from './patch-rest-check.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { pauseLength } from './operator-pause.mjs';
@@ -99,7 +98,7 @@ import { stewardHealth, stewardStatus } from './steward-health.mjs';
 import { autoDraftOf, baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
-import { artifactSecretRule, artifactSecretRuleEpoch, redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
+import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
 import { NOTE_ACKS_HINT, advertiseToolList, selectWorkerToolList } from './worker-tool-list.mjs';
@@ -129,6 +128,7 @@ import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from '
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { parseWorkerPushAsk, checkWorkerPushAsk, previewWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
+import { createSendsInPreparation } from './sends-in-preparation.mjs';
 import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldOwnerState, heldOwnerView, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
@@ -981,33 +981,8 @@ function ownerProgressContinuation(response,requestId) {
   return {...response,progress_history:{...history,
     next_path:next_before===null?null:`/progress-history?id=${encodeURIComponent(requestId)}&before=${encodeURIComponent(next_before)}`}};
 }
-// What a finished patch holds back from its owner, or null. Stored bytes do not change, so one reading per patch is enough until
-// the values that Dalan itself uses change. Names, lines and kinds only.
-const heldPatches=new Map();
-function heldPatchOf(requestId,report) {
-  const art=report?.workspace_evidence?.patch_artifact;
-  if(!art?.artifact_id||!art.size||!workspaceHost.available) return null;
-  const key=`${artifactSecretRuleEpoch()}:${art.artifact_id}:${art.sha256}`;
-  if(heldPatches.has(key)) return heldPatches.get(key);
-  let held=null;
-  try {
-    const {row,bytes}=(workspace||new Workspace(store,false)).artifact(art.artifact_id,requestId), rule=artifactSecretRule(bytes);
-    if(rule) held=heldFields(splitHeldPatch(bytes)??{files:1,held:[{rule:typeof rule==='string'?rule:'unscannable'}],other_files:[],not_given:'only_held'},{from:row});
-  } catch { return null; /* a patch that is gone or damaged says so where it is read */ }
-  heldPatches.set(key,held);
-  if(heldPatches.size>5000) heldPatches.delete(heldPatches.keys().next().value);
-  return held;
-}
-store.heldPatchOf=heldPatchOf;
-// Whether the smaller patch is given at all is found out when it is asked for, so a status read does not claim it.
-const withHeldPatch=row=>{
-  const held=row?.status==='finished'?heldPatchOf(row.request_id,row.report):null;
-  if(!held) return row;
-  const {not_given:_,...patch_held}=held;
-  return {patch_incomplete:heldText(held),...row,patch_held};
-};
 function projectedOwnerRead(response,exactOwner=false) {
-  const out=ownerBuildRead(withHeldPatch(exactOwner?response:withholdRequesterText(response)),{exactOwner});
+  const out=ownerBuildRead(exactOwner?response:withholdRequesterText(response),{exactOwner});
   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
   if(out.claim?.activity) out.claim={...out.claim,activity:{...out.claim.activity,last_tool_error:maskText(out.claim.activity.last_tool_error)}};
   const advice=lifecycleAdvice(out);
@@ -1479,9 +1454,8 @@ function waitSummary(requestId, attention=null) {
   const failure=checking?{failure_type:null,failure_type_source:null}:store.failureFields(requestId);
   const refusal = report?.refusal_notice ? {...(report.outcome===PROVIDER_REFUSAL?{outcome:PROVIDER_REFUSAL}:{}),refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status,note});
-  const patchHeld=status==='finished'?withHeldPatch({status,request_id:requestId,report}):{};
-  const testSummary=report?buildTestSummary({...row,...patchHeld}):null;
-  return {...(patchHeld.patch_held?{patch_incomplete:patchHeld.patch_incomplete,patch_held:patchHeld.patch_held}:{}),status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  const testSummary=report?buildTestSummary(row):null;
+  return {status,request_id:requestId,timing:row.timing,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId),...(row.moved_notice?{moved_notice:row.moved_notice}:{}),...(row.dalan_notice&&status==='cancelled'?{dalan_notice:row.dalan_notice}:{}),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,...(!checking&&body?.owner_note_seq!==undefined&&!body.question_reminder?{blocker_text_is:REPORT_NOTICE}:{}),artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...artifactHostProjection,...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId),...(needsDecision(requestId)?{decision_open:true}:{})}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -3560,10 +3534,11 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }
   } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
 });
+const sendsInPreparation=createSendsInPreparation();
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let controlRequestId=null, rejected=null, sentId=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null;
+  let controlRequestId=null, rejected=null, sentId=null, preparing=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null;
   try {
     const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
     if(operation){
@@ -3575,7 +3550,9 @@ const adminServer=http.createServer(async(req,res)=>{
       url.pathname=operation.legacy;
     }
     ownerActionPath=url.pathname;
+    if(req.method==='POST'&&url.pathname==='/submit') preparing=sendsInPreparation.begin();
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
+    preparing?.names(body?.assignment?.request_id);
     const continuesRecoveryIntent=!operation&&req.method==='POST'&&url.pathname==='/submit'
       ? acceptedRecoveryReplay.accept(req.headers['x-dalan-accepted-recovery-replay'],raw) : ()=>false;
 
@@ -4515,30 +4492,19 @@ const adminServer=http.createServer(async(req,res)=>{
       const ownerRow=store.get(row.request_id);
       if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       if(!workspaceHost.available)throw confinedWorkspaceUnavailable();
-      const part=url.searchParams.get('part');
-      if(part!==null&&part!=='rest') throw new Error('part must be rest');
-      let artifact, rest=null;
+      let artifact;
       try {
         artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
         if(!isExactOwnerArtifact(artifact.row,ownerRow.report,artifact.bytes))
           guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:artifact.row.sha256,bytes:artifact.bytes});
       } catch(error) {
+        if(error.code==='artifact_secret_content') return json(res,422,{code:error.code,error:error.message,...(error.held?{held:error.held}:{})});
         if(error.code===ARTIFACT_INTEGRITY_FAILURE) return json(res,400,{code:error.code,error:error.message});
-        if(error.code!=='artifact_secret_content') throw error;
-        // The files that are not held are a patch of their own, which has passed the same scan.
-        const split=splitHeldPatch(artifact.bytes), base=ownerRow.report?.workspace_evidence?.base_sha, source=ownerRow.assignment.inputs?.find(input=>input.github_repo);
-        const applies=split?.rest&&source?await appliesToBase({repository:mirrorPath(source.github_repo,{worker:ownerRow.target_worker??'dot'}),base:base??source.base_sha,patch:split.rest}).catch(()=>null):null;
-        const held=heldFields(split,{digest:artifactBytesDigest,applies,from:artifact.row});
-        if(part!=='rest'||!held.rest_sha256) return json(res,422,{code:error.code,error:error.message,...held});
-        rest=split.rest;
-        // The same bytes that go out pass the guard that every download passes.
-        guardArtifactDownload({id:artifactId,requestId:row.request_id,sha256:held.rest_sha256,bytes:rest});
+        throw error;
       }
-      if(part==='rest'&&!rest) return json(res,400,{error:'no file of this artifact is held back; read it without part'});
-      const sent=rest??artifact.bytes;
-      res.writeHead(200,{'content-type':'application/octet-stream','content-length':sent.length,'x-artifact-sha256':rest?artifactBytesDigest(rest):artifact.row.sha256,
+      res.writeHead(200,{'content-type':'application/octet-stream','content-length':artifact.bytes.length,'x-artifact-sha256':artifact.row.sha256,
         ...(projection?{'cache-control':'no-store','x-dalan-artifact-work':row.request_id,'x-dalan-artifact-id':artifactId}:{})});
-      res.end(sent);return;
+      res.end(artifact.bytes);return;
     }
     if(['/protocol/wait','/protocol/inbox','/protocol/ack'].includes(url.pathname)&&req.method==='POST') {
       if(catalogProfile!=='protocol-v0') throw new Error('protocol owner routes require DALAN_CATALOG_PROFILE=protocol-v0');
@@ -5279,14 +5245,14 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='invalid_cancel_reason') return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
     const shown=publicErrorText(e,'admin request');
     // The bridge failed before it stored this job (GitHub did not answer, for example): that is a clear "not sent". It stays
-    // unconfirmed when an earlier send stored the job, or when the store cannot be read.
+    // unconfirmed when an earlier send stored the job, when another send of it is still at work, or when the store cannot be read.
     let notStored=false;
-    if(infrastructure&&sentId!==null&&!mutationMayHaveCommitted)
+    if(infrastructure&&sentId!==null&&!mutationMayHaveCommitted&&preparing?.only())
       try { notStored=!store.hasAssignment(sentId)&&!store.pullQueue.row(sentId)&&!hasHeldFollowup(store.db,sentId); } catch { /* unreadable store: stay unconfirmed */ }
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:notStored?[adviceFor('send_not_stored')]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
       ...(rejected?{request_certainty:(infrastructure&&!notStored)||mutationMayHaveCommitted?'unconfirmed':'declined',...(notStored?{stored:false}:{})}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:notStored?adviceFor('send_not_stored').cause:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
-  } finally { if(tracked)admittedInFlight--; }
+  } finally { preparing?.end(); if(tracked)admittedInFlight--; }
 });
 
 let reconciliationFlight=null;
