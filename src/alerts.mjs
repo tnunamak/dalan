@@ -373,11 +373,10 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     } else if(old?.active) {
       if(old.attention_sent_at) {
         const idempotencyKey=`alert:recovery:${name}:${old.started_at??old.attention_sent_at}`;
-        // Close the episode unless the recovered message certainly did not go out: an uncertain send may have
+        // Close the episode unless the recovered message did not go out, as far as Dalan can tell: an uncertain send may have
         // arrived, and keeping the episode open would swallow every later occurrence of the condition.
-        // ('unconfirmed' is the boolean-only fallback above, where a false may still be an uncertain send.)
         const recovered=await sendResult('Dalan recovered',`${name} resolved`,idempotencyKey);
-        if(classifyDisposition(recovered)==='retry'&&recovered.disposition!=='unconfirmed')continue;
+        if(classifyDisposition(recovered)==='retry')continue;
       }
       store.db.prepare('UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,name);
     }
