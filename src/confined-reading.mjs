@@ -26,7 +26,7 @@ const names = value => Array.isArray(value) && value.every(name => typeof name =
 const SHAPES = {
   folderPatch: value => /^[0-9a-f]{40,64}$/.test(value?.tree) && names(value.files) && typeof value.patch === 'string' && typeof value.withheld === 'boolean' && typeof value.place === 'string',
   folderLeft: value => names(value?.kept) && typeof value.ignored === 'string',
-  disarm: value => typeof value?.aside === 'boolean' && typeof value.project === 'string' && typeof value.whole === 'boolean',
+  disarm: value => typeof value?.aside === 'boolean' && typeof value.project === 'string' && typeof value.whole === 'boolean' && names(value.moved),
 };
 const failed = (message, more = {}) => Object.assign(new Error(message), { code: 'READING_FAILED', ...more });
 
@@ -34,10 +34,11 @@ const failed = (message, more = {}) => Object.assign(new Error(message), { code:
 const line = (text, most = 1000) => { const safe = terminalSafeLine(String(text ?? '').slice(0, most)); return safe.length > most ? `${safe.slice(0, most)}…` : safe; };
 
 // Without the protection a folder stays unread for now: `later` says that a later start can read it. The repair is said too, with its
-// commands on the same line.
-export function unprotected(refusal) {
+// commands on the same line, and `own`, the line of bubblewrap itself, because the repair is found with a smaller test that can fail
+// for another reason.
+export function unprotected(refusal, own = '') {
   const [why, ...commands] = refusal.split('\n').map(part => part.trim()).filter(Boolean);
-  return failed(line(`it is read only inside the protection, which does not work here: ${[why, commands.join(' && ')].filter(Boolean).join(' ')}`), { later: true });
+  return failed(line(`it is read only inside the protection, which does not work here${own && !refusal.includes(own.slice(0, 200)) ? ` (${line(own, 300)})` : ''}: ${[why, commands.join(' && ')].filter(Boolean).join(' ')}`), { later: true, unprotected: true });
 }
 
 // What a run that was cut off left of its readings.
@@ -83,7 +84,7 @@ async function answer(box, request, { folder, signal }) {
   try { reply = JSON.parse(Buffer.concat(said).toString('utf8')); } catch { /* said below */ }
   if (status !== 0 || !reply) {
     const words = Buffer.concat(errors).toString('utf8').trim(), refusal = !why && process.platform === 'linux' && /^bwrap: /m.test(words) && sandboxRefusal();
-    if (refusal) throw unprotected(refusal);
+    if (refusal) throw unprotected(refusal, words.split('\n').find(said => said.startsWith('bwrap: ')));
     throw failed(`the folder could not be read (${why || line(words.split('\n').at(-1) || `status ${status}`, 300)})`, { later: Boolean(signal?.aborted) });
   }
   if (reply.error) {
