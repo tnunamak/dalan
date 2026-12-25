@@ -27,7 +27,9 @@ export function sweepStoreTombstones(base, { now = Date.now(), mayDelete = () =>
   checkParents(base); checkDirectory(base, true);
   const eligible = [];
   for (const name of list(base)) {
-    const limit = name.startsWith('.pruned-') ? HOUR : /^\.(replaced|stage)-/.test(name) ? DAY : Infinity;
+    const renamed = name.startsWith('.pruned-') || /^\.bridge-pruned-[a-f0-9-]{36}$/.test(name);
+    // The bridge's own rename pass must finish even if no further preparation runs.
+    const limit = renamed ? HOUR : /^\.(replaced|stage)-/.test(name) ? DAY : Infinity;
     if (limit === Infinity) continue;
     const target = path.join(base, name);
     const st = optionalStat(target);

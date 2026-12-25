@@ -975,6 +975,28 @@ export function submitFreshExplicitTarget(profile,requested) {
   return assertTarget(profile,requested);
 }
 
+// This is advice for the accepted target, not a routing decision. A call or a
+// live claim is sufficient evidence even when a pickup mode is not established.
+export function pickupWarningFor(worker,evidence,alternative=undefined) {
+  if(evidence&&(['push','poll'].includes(evidence.mode.evidenced_mode)||evidence.recent||evidence.holding))return null;
+  const mode=evidence?.mode;
+  const target=`worker "${worker}"`;
+  if(!evidence)return {code:'worker_not_listening',worker,evidenced_mode:'unknown',
+    message:`Queued for ${target}, but pickup evidence could not be read. Start that worker so it subscribes or pulls.`};
+  const seen=evidence.last_seen_at===null
+    ?'has no pickup evidence yet and has never been seen'
+    :`was last seen at ${evidence.last_seen_at}; it has no current pickup evidence`;
+  const detail=mode.declared_mode==='manual'||mode.evidenced_mode==='manual'
+    ?'It is declared manual; have someone run it.'
+    :mode.runner==='stopped'?'Its runner (dalan worker run) is stopped. Start it again.'
+      :'Tell your agent: "take the next Dalan job." Or start that worker so it subscribes or pulls.';
+  const choice=alternative===undefined?'':alternative===null
+    ?' No other eligible worker has current pickup evidence and room.'
+    :` Worker "${alternative}" has pickup evidence and a free lane; you may name it for a new send.`;
+  return {code:'worker_not_listening',worker,evidenced_mode:mode.evidenced_mode,last_seen_at:evidence.last_seen_at,
+    ...(alternative?{other_worker:alternative}:{}),message:`Queued for ${target}, which ${seen}. ${detail}${choice}`};
+}
+
 // Pure ranking over candidates whose authorization was checked by the owner
 // route. Capacity is advisory and never overrides a pin or durable binding.
 export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllowed=true,refusals=new Map(),unavailableCandidate=false,unnamed,pinnedEnded}){

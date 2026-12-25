@@ -185,6 +185,14 @@ export function validateProtocol(value) {
 
 // Dalan's own notes start with "[bridge]"; a worker's note that does so is shown as the worker's.
 const asWorkerNote=note=>/^\s*\[bridge\]/i.test(note)?`The worker wrote: ${note}`:note;
+// A note that the next claim of the job may read, or null: no blocker, question or telemetry, and never a note that looks sensitive.
+const BLOCKER_NOTE=/^\s*(?:BLOCKED:|QUESTION:)/im;
+const handoverNote=note=>{
+  const text=typeof note==='string'?note.trim():'';
+  if(!text||text.startsWith('dispatched_at=')||BLOCKER_NOTE.test(text))return null;
+  return hasSecretContent(text)||hasCredentialFieldText(text)||artifactSecretRule(Buffer.from(text))||redactOutput(text)!==text
+    ?null:Store.clipBytes(asWorkerNote(text),2048);
+};
 const questionError=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
 // Who is answering. A purpose other than clarification marks a question only a human may answer, so the Store refuses it
 // unless the caller states 'operator' authority. A caller that states nothing, or 'owner', has owner authority only.
@@ -3993,6 +4001,19 @@ export class Store {
   // How this worker is woken now. The server sets runnerState (worker-mode.mjs), which knows whether its "dalan worker run" runs.
   workerMode(worker,{record=false}={}) {
     return (record?refreshWorkerMode:readOnlyWorkerMode)(this.db,worker,this.nowMs(),this.runnerState?.(worker)??null);
+  }
+  // Advice only: a verified pickup route, recent call, or an active held
+  // claim suppresses the warning. Do not mutate claims; the mode's record
+  // option retains the existing real-send versus preview behavior.
+  workerPickupEvidence(worker,{mode=null,record=false}={}) {
+    mode??=this.workerMode(worker,{record});
+    if(['push','poll'].includes(mode.evidenced_mode))return {mode,recent:false,holding:false,last_seen_at:null};
+    const at=this.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?').get(worker).at??null;
+    const seen=at===null?null:Date.parse(at);
+    if(seen!==null&&!Number.isFinite(seen))throw new Error('worker pickup time unreadable');
+    const recent=seen!==null&&this.nowMs()-seen<(this.limits.silenceMs??defaultRedeliveryLimits.silenceMs);
+    const holding=!recent&&Boolean(this.db.prepare("SELECT 1 FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? LIMIT 1").get(worker));
+    return {mode,recent,holding,last_seen_at:seen===null?null:new Date(seen).toISOString()};
   }
   recordCompletedPoll(subject,worker='dot') {
     this.db.prepare('UPDATE worker_activity SET last_list_pending_at=? WHERE worker=? AND subject=?')
@@ -8413,6 +8434,8 @@ export class Store {
       const work=this.handbackProgress(claim);
       const checkpoint=this.handbackCheckpoint(claim);
       const handback=work||checkpoint?'handback_with_progress':'handback_without_progress';
+      // The words of the release say what is saved and what comes next, so they go before the last progress note.
+      const nextNote=work||checkpoint?(this.isProtocolJob(id)?null:handoverNote(note))??work?.note??null:null;
       const generationKey=this.handbackGenerationKey(claimGeneration(claim));
       const holdUntil=handback==='handback_with_progress'&&generationKey!==null&&!w1Live()&&!this.pullQueue.row(id)?
         iso(this.nowMs()+(this.limits.workerHandbackHoldMs?.[worker]??600_000)):null;
@@ -8422,7 +8445,7 @@ export class Store {
       this.db.prepare(`INSERT INTO voluntary_release_receipts
         (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note,end_context_json,work_observation_json)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(id,claimId,epoch,subject,worker,connectionKey,handback,this.stamp(),generationKey,released.handed_over?null:holdUntil,work?.note??null,
+        .run(id,claimId,epoch,subject,worker,connectionKey,handback,this.stamp(),generationKey,released.handed_over?null:holdUntil,nextNote,
           disposition===null?null:JSON.stringify(disposition),workObservation===null?null:JSON.stringify(workObservation));
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(continuity??''))
         this.enqueueProgressBlocker(id,claimId,claim,continuity,null);
@@ -8470,7 +8493,23 @@ export class Store {
     return {available,gap_wait_ms};
   }
   // A claimed assignment left its lane: the next reannounceQueued tick may wake the worker at once instead of waiting out rewakeMs.
-  laneFreed() { this.dispatchWake=true; }
+  laneFreed() {
+    this.dispatchWake=true;
+    // A caller can free a lane before its final assignment write. Observe
+    // the committed state, never a transient or rolled-back capacity change.
+    const refresh=()=>this.inTransaction(()=>{
+      if(this.paused())return;
+      const at=this.stamp();
+      for(const {worker} of this.db.prepare("SELECT DISTINCT worker FROM pickup_deadlines WHERE closed_at IS NULL AND paused_since IS NOT NULL").all()) {
+        const capacity=this.deadlineCapacity(worker);
+        if(capacity.state==='known'&&capacity.free_lanes>0)this.updatePickupClock(worker,at);
+      }
+    });
+    // Observation failure must not undo a lane release. The sweep remains
+    // the conservative fallback (a later clock resume, not a fabricated one).
+    if(this.db.isTransaction&&Array.isArray(this.afterCommitQueue))this.afterCommit(refresh);
+    else if(!this.db.isTransaction)try{refresh();}catch(error){this.afterCommitFailed?.(error);}
+  }
   // Up to `free` live queued assignments in list_pending order (oldest, normal work first), never `exceptId`, with the one-line prompt to claim them.
   // The claim count the bridge suggests to a worker (limits.json worker_claim_hint), or null. A suggestion only: free_lanes and every claim check stay as they are.
   claimHint(worker) { const hints=this.limits.workerClaimHint??{}; return Object.hasOwn(hints,worker)?hints[worker]:null; }
@@ -9004,10 +9043,9 @@ export class Store {
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
-    if(changed&&!blocker&&!/^\s*(?:BLOCKED:|QUESTION:)/im.test(text)) {
+    if(changed&&!blocker&&!BLOCKER_NOTE.test(text)) {
       // A sensitive note can count as work without being copied into a successor's recovery context.
-      const safe=hasSecretContent(text)||hasCredentialFieldText(text)||artifactSecretRule(Buffer.from(text))||redactOutput(text)!==text
-        ?null:Store.clipBytes(text,2048);
+      const safe=handoverNote(text);
       this.db.prepare(`INSERT INTO handback_progress(request_id,claim_id,epoch,note) VALUES(?,?,?,?)
         ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,epoch=excluded.epoch,note=excluded.note`)
         .run(id,claimId,claim.epoch,safe);
@@ -11005,11 +11043,16 @@ export class Store {
   }
   dispatchObligations() {
     // Keep the old status key; project the new open deadlines rather than the old per-worker row.
-    return this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
+    const eligible=this.deadlineEligibility(),rows=[];
+    // Show at most 100 live obligations; rows that are over do not count, and one status reads at most 1000 of them.
+    for(const {paused_ms,paused_since,...row} of this.db.prepare(`SELECT wake_id id,request_id,worker,opened_at,bound_ms,paused_ms,paused_since,
       CASE WHEN lapsed_at IS NULL THEN 'open' ELSE 'overdue' END state
-      FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id LIMIT 100`).all()
-      .filter((eligible=>row=>!this.pickupDeadlineClosure(row,eligible))(this.deadlineEligibility()))
-      .map(({paused_ms,paused_since,...row})=>({...row,age_ms:pickupAge({opened_at:row.opened_at,paused_ms,paused_since},this.nowMs())}));
+      FROM pickup_deadlines WHERE closed_at IS NULL ORDER BY opened_at,id LIMIT 1000`).iterate()) {
+      if(this.pickupDeadlineClosure(row,eligible))continue;
+      rows.push({...row,age_ms:pickupAge({opened_at:row.opened_at,paused_ms,paused_since},this.nowMs())});
+      if(rows.length===100)break;
+    }
+    return rows;
   }
   eventResult(subscriptionId,status) { this.db.prepare('UPDATE subscriptions SET last_event_2xx_at=CASE WHEN ? BETWEEN 200 AND 299 THEN ? ELSE last_event_2xx_at END,auth_failures=CASE WHEN ? IN (401,403) THEN auth_failures+1 ELSE 0 END WHERE id=?').run(status,this.stamp(),status,subscriptionId); }
   adopt(id,ownerToken) { return this.transaction(() => { const row=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id); if(!row) throw new Error('assignment not found'); if(row.owner_hash) throw new Error('request already owned'); this.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run(hash(ownerToken),id); return {request_id:id,adopted:true}; }); }

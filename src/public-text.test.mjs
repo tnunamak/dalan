@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addsLocalIdentity, localIdentityPattern, publicTitle } from './public-text.mjs';
+import { addsLocalIdentity, localIdentityPattern, publicTitle, publicTitleWarnings } from './public-text.mjs';
 
 const local = localIdentityPattern({ homes: ['/home/jane.doe', '/'], host: 'heron.example.net' });
 const patch = line => `diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+${line}\n`;
@@ -18,4 +18,16 @@ test('a title that names a private place is replaced, any other is kept', () => 
   for (const title of ['Tidy /home/x/notes', 'Fix ~/code/app', 'Call 192.168.1.4', 'Restart nas.local', 'Deploy to heron', '', null]) assert.equal(publicTitle(title, 'job1', local), 'Dalan patch job1', String(title));
   for (const title of ['Fix the login page', 'Support src/home/index.js', 'Bump to 10.2.0', 'Read version 1.10.0.1 notes']) assert.equal(publicTitle(title, 'job1', local), title);
   assert.equal(publicTitle('First line\nsecond', 'job1', local), 'First line'); assert.equal(publicTitle('x'.repeat(300), 'job1', local).length, 120);
+});
+
+test('a send that may be published says at once that its title will not be', () => {
+  const said = (title, publication) => publicTitleWarnings({ title, publication }, local).join();
+  for (const publication of ['branch', 'draft']) {
+    for (const none of [undefined, '  ', '\nAdd x']) assert.match(said(none, publication), /has no title.*Dalan patch.*new request ID/);
+    assert.match(said('Tidy /home/x/notes', publication), /names a folder/);
+    assert.doesNotMatch(said('Tidy /home/x/notes', publication), /home\/x/);
+    assert.equal(said('Fix the login page', publication), '');
+  }
+  for (const publication of ['patch_only', undefined]) assert.equal(said(undefined, publication), '');
+  assert.deepEqual(publicTitleWarnings(null, local), []);
 });

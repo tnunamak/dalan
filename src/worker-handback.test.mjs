@@ -110,6 +110,30 @@ test('a public blocker cannot replace the last useful note or start a new hold b
   assert.equal(f.recovery(f.claim('body', 'subject-1', 'run-2')).handback_note.summary, done);
 });
 
+test('the next claim reads the closing note of a release, and the last progress note when the closing one cannot be passed on', t => {
+  const f = fixture(t);
+  const cases = {
+    'Parts 1 and 2 are saved in run-7; next: read part 3.': null,
+    '[bridge] looks like a message of the bridge': 'The worker wrote: [bridge] looks like a message of the bridge',
+    '': done, 'BLOCKED: waiting for a fixture review.': done, 'dispatched_at=telemetry': done,
+    ['Authorization: Bearer ' + 'a1b2c3d4'.repeat(5)]: done,
+  };
+  Object.entries(cases).forEach(([closing, expected], n) => {
+    f.submit('closing-' + n);
+    const c = f.claim('closing-' + n);
+    f.progress(c, 'Reading the brief.');
+    f.progress(c, done);
+    f.release(c, closing || undefined);
+    const next = f.claim('closing-' + n, 'subject-1', 'run-2');
+    assert.equal(f.recovery(next).handback_note.summary, expected ?? closing);
+    f.release(next);
+  });
+  f.submit('no-work');
+  const c = f.claim('no-work');
+  f.release(c, 'I read nothing.');
+  assert.equal(f.recovery(f.claim('no-work', 'subject-1', 'run-2'))?.handback_note, undefined);
+});
+
 test('a held queue candidate does not take the next unrelated subject batch slot', legacyOrder, async t => {
   const f = fixture(t);
   f.submit('held');
