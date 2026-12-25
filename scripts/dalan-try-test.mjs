@@ -1021,7 +1021,8 @@ test('without python3 one check is skipped with the fix, not as an error, and th
   assert.equal(exit.code, 0, run.stderr);
   assert.match(run.stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job\./);
   assert.match(run.stdout, /Self-check passed.*\nSkipped one check: python3 is not installed, or does not start\. Questions work without it\. For jobs about code, install Python 3\.8 or newer, then start the trial again\.\n/);
-  assert.doesNotMatch(run.stdout, /dalan: |server\.log|error/i);
+  // Every trial names its log once, on the line that says it is up. Nothing after that sends the person there.
+  assert.doesNotMatch(run.stdout.replace(/^✔ Bridge up on \S+ Loopback only\. Log: \S+\n/m, ''), /dalan: |server\.log|error/i);
   assertNoLooseCommands(run.stdout);
   assert.deepEqual(commandLines(run.stdout).map(argvOf).find(argv => argv[0] === 'node'), ['node', path.resolve(dalanBin), 'try', '--home', path.join(tmp, 'no-python')]);
   assert.doesNotMatch(run.stdout, /Granted dalan-demo/);
@@ -1276,6 +1277,7 @@ test('every command the walk prints sits alone on a line, runs the checkout CLI 
       [home, ...cli, 'decide', jobId, 'accepted'],
       ['claude', 'mcp', 'add', 'dalan', '--env', home, '--', ...cli, 'mcp'],
       [home, ...cli, 'worker', 'allow', 'local', 'OWNER/REPO'],
+      ['claude', 'mcp', 'remove', 'dalan', '--scope', 'local'], // as the trial ends
     ]);
     assertNoLooseCommands(stdout);
   } finally { await run.close(); }
