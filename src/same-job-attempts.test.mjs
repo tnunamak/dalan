@@ -1431,6 +1431,8 @@ test('a runner that takes its job again starts from a clean copy, and any other 
     // A crash right after the claim: the next use of the copy does what was missed.
     if(variant==='missed') f.store.onAttemptEnded=null;
     if(variant!=='resumed') f.release('lark',first,'the report was refused');
+    // A worker that lost its connection goes on once its lease ran out.
+    if(variant==='resumed') f.tick(f.store.limits.leaseMs+1);
     const second=variant==='resumed'?f.store.resume(id,subject,conn.lark):take(2);
     assert.notEqual(second.claim_id,first.claim_id,variant);
     space.apply(id,second.claim_id,subject,newFile('right.txt','from the second try'),'lark');
