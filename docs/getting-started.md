@@ -197,7 +197,7 @@ After the first report, try [answering a worker's question](cookbook/03-answer-a
 
 ## Repository jobs and pull requests
 
-The text-only job shows that the connection works. Repository access is a separate grant. Use the same installed service and connected worker. You need Git and Python 3.8 or newer on the bridge computer. A private repository also needs a GitHub credential that can read it (`gh auth login`).
+The text-only job shows that the connection works. Repository access is a separate grant. Use the same installed service and connected worker. You need Git and Python 3.8 or newer on the bridge computer. A private repository also needs the GitHub CLI, signed in on the bridge computer with an account that can read it (`gh auth login`). An SSH key alone is not enough.
 
 Turn repository tools on once. This restarts the service and keeps your workers and jobs. Then refresh the connector in a hosted worker so it sees the new tools:
 
