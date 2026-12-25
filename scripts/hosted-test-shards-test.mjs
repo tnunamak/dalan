@@ -38,3 +38,14 @@ test('a missing, renamed or repeated command is refused', () => {
   assert.throws(() => plan([...commands, first]), /manifest repeats a command/);
   assert.throws(() => plan(commands, {...policy, local: [...policy.local, first]}), /policy repeats a command/);
 });
+
+test('time-measuring tests run after the lanes, and their runner gets shorter lanes', () => {
+  const list = ['measure', 'a', 'b', 'c', 'd', 'unreviewed'];
+  const seconds = {measure: 50, a: 40, b: 40, c: 40, d: 30, unreviewed: 1};
+  const classes = {host: [], local: [], loopback: ['a', 'b', 'c', 'd'], alone: ['measure']};
+  const runners = planHostedTestRunners(JSON.stringify(list), seconds, classes, {runners: 2, loopbackLanes: 1})
+    .matrix.include.map(row => JSON.parse(row.plan));
+  assert.deepEqual(runners.map(runner => runner.lanes.map(lane => lane.ordinals)), [[[4]], [[2, 3, 5]]]);
+  assert.deepEqual(runners.map(runner => runner.serial), [[1, 6], []]);
+  assert.throws(() => planHostedTestRunners(JSON.stringify(list), seconds, {...classes, alone: ['a']}), /policy repeats a command/);
+});
