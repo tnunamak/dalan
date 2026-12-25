@@ -470,6 +470,23 @@ test('a job moves no further once as many workers have started it as the setting
   assert.deepEqual([after(3),after(2)],['kite','heron']);
 });
 
+test('a worker that cannot run commands now takes no job that runs on its computer, and leaves such a job to another at once',t=>{
+  const f=taking(t), unable=new Set(['heron']);
+  f.store.cannotRunCommands=name=>unable.has(name);
+  f.submit('job_runs_there'); f.submit('job_no_run'); f.store.db.prepare("UPDATE assignments SET execution='none' WHERE request_id='job_no_run'").run();
+  assert.equal(f.job('job_runs_there').execution,'worker');
+  f.tick(6*MINUTE);
+  assert.equal(takeWaiting(f.store,'heron',room),'job_no_run');
+  assert.equal(takeWaiting(f.store,'heron',room),null);
+  for(let i=0;i<4;i++) { f.tick(8*MINUTE); for(const name of ['lark','heron']) f.store.recordWorkerCall(subject,'list_pending',name); }
+  f.store.sweepStaleLeases();
+  assert.equal(f.job('job_runs_there').target_worker,'lark','nor from the regular pass');
+  unable.delete('heron'); unable.add('lark');
+  f.submit('job_new'); f.submit('job_new_no_run'); f.store.db.prepare("UPDATE assignments SET execution='none' WHERE request_id='job_new_no_run'").run();
+  f.store.startedMs=f.store.nowMs();
+  assert.deepEqual([takeWaiting(f.store,'heron',room),takeWaiting(f.store,'heron',room),takeWaiting(f.store,'heron',room)],['job_runs_there','job_new',null]);
+});
+
 test('the sender reads which worker it allowed cannot get the job',t=>{
   const f=taking(t,{names:['lark','heron','kite'],worker:{kite:{unmediated_effects:true}}});
   f.submit('job_none',{named:true,attempts:{allow:['kite']}});

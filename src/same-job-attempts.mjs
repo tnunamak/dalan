@@ -955,29 +955,34 @@ const TAKE_AFTER_MS=5*60_000;
 // A worker that is given only jobs up to a stated length gets no waiting job whose length nobody stated.
 const onlyStated=(store,to)=>Object.hasOwn(store.limits?.workerLongestStatedMinutes??{},to);
 const knownToFit=(store,ledger,to)=>ledger.minutes!==undefined||!onlyStated(store,to);
+// Whether this worker lately could not run a command on its own computer (for example a full disk), so that a job that runs there
+// is not for it now. The store answers it, when it can tell.
+const cannotRun=(store,worker)=>!!store.cannotRunCommands?.(worker);
+const canRun=(store,to,a)=>a.execution!=='worker'||!cannotRun(store,to);
 // A job whose pull request changed since it was sent is in nobody's list.
 const prBlocked=(db,id)=>!!db.prepare('SELECT 1 FROM pr_claim_blocks WHERE request_id=?').get(id);
 const waitsFor=`max(a.created_at,COALESCE((SELECT max(m.at) FROM lifecycle_events m WHERE m.request_id=a.request_id AND m.type='queued' AND m.reason GLOB 'handed_over to *'),''))`;
 // This worker asked for work. When it has room and nothing of its own to start (hasRoom), it gets one job that another worker
-// has left unstarted. Nobody is woken for it. If it does not claim the job, the same rule frees the job again.
+// has left unstarted for five minutes, or for no time at all when that worker cannot run it now. Nobody is woken for it. If it
+// does not claim the job, the same rule frees the job again.
 export function takeWaiting(store,worker,hasRoom) {
   if(!carrying(store)||store.limits.takeWaitingJobs!==true) return null;
-  // While the bridge was down no worker could start its jobs.
-  if(store.nowMs()-store.startedMs<TAKE_AFTER_MS) return null;
-  const before=new Date(store.nowMs()-TAKE_AFTER_MS).toISOString();
-  const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
-    WHERE a.status='queued' AND a.target_worker<>? AND a.created_at<=? AND json_extract(l.body,'$.handOver')=1
-      AND json_extract(l.body,'$.attempts[#-1].grant') IS NULL AND ${waitsFor}<=?${onlyStated(store,worker)?"\n      AND json_extract(l.body,'$.minutes') IS NOT NULL":''}
+  // While the bridge was down no worker could start its jobs, so that time does not count.
+  const now=store.nowMs(), before=now-store.startedMs<TAKE_AFTER_MS?'':new Date(now-TAKE_AFTER_MS).toISOString();
+  const unable=[...store.workers.workers.keys()].filter(name=>cannotRun(store,name));
+  const rows=store.db.prepare(`SELECT a.request_id,${waitsFor} since,a.execution='worker' AND a.target_worker IN (SELECT value FROM json_each(?)) stuck FROM assignments a JOIN same_job_attempt_ledgers l ON l.job=a.request_id
+    WHERE a.status='queued' AND a.target_worker<>? AND (stuck OR a.created_at<=?) AND json_extract(l.body,'$.handOver')=1
+      AND json_extract(l.body,'$.attempts[#-1].grant') IS NULL AND (stuck OR ${waitsFor}<=?)${onlyStated(store,worker)?"\n      AND json_extract(l.body,'$.minutes') IS NOT NULL":''}
       AND EXISTS(SELECT 1 FROM json_each(l.body,'$.routes') r WHERE json_extract(r.value,'$.worker')=?)
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=a.request_id)
-    ORDER BY a.priority='background',a.created_at`).all(worker,before,before,worker);
+    ORDER BY a.priority='background',a.created_at`).all(JSON.stringify(unable),worker,before,before,worker);
   if(!rows.length||!hasRoom()) return null;
   // One that lately gave this sender's jobs of this kind back undone does not take more of them unasked.
-  const may=(to,{from,a,payload})=>to===worker&&
+  const may=(to,{from,a,payload})=>to===worker&&canRun(store,to,a)&&
     preferredWorkers(store,[from,to],{consumer:a.consumer,scope:payload.execution_scope}).includes(to);
   for(const row of rows) {
-    const passed=passUnclaimed(store,row.request_id,row.since,{ms:TAKE_AFTER_MS,may,end:'not_started'});
+    const passed=passUnclaimed(store,row.request_id,row.since,{ms:row.stuck?0:TAKE_AFTER_MS,may,end:'not_started'});
     if(passed===true) return row.request_id;
     if(passed) return null;
   }
@@ -1046,7 +1051,7 @@ export function noticeUnclaimed(store,limit=20) {
     if(passed>=limit) break;
     const from=assignmentRow(store.db,row.request_id).target_worker, there=called(store,from,ms);
     if(there&&(store.limits.takeWaitingJobs!==true||prBlocked(store.db,row.request_id))) continue;
-    const may=(to,{ledger})=>called(store,to,ms)&&(!there||to===ledger.attempts[0].route.worker||freePlace(to)&&knownToFit(store,ledger,to));
+    const may=(to,{ledger,a})=>called(store,to,ms)&&(!there||canRun(store,to,a)&&(to===ledger.attempts[0].route.worker||freePlace(to)&&knownToFit(store,ledger,to)));
     if(passUnclaimed(store,row.request_id,row.since,{ms,may,end:there?'not_started':'never_taken'})===true) passed++;
   }
   passAbandoned(store,before,ms,limit);
