@@ -77,8 +77,9 @@ export async function setAutoUpdate({ home, enabled }, seams = {}) {
       const actual = fs.lstatSync(file).isFile() ? fs.readFileSync(file, 'utf8') : null;
       if (actual !== text && actual !== previousFiles[name]) throw new Error(`${file} has different contents; refusing to replace it`);
     }
-    // Off where no timer was ever installed: there is nothing to stop, so no unit files are made for it.
-    if (enabled || Object.keys(files).some(name => fs.existsSync(path.join(receipt.unit_dir, name)))) {
+    // Off where no timer was ever installed: there is nothing to stop, so no unit files are made for it. A timer that was on can
+    // still be loaded after its files were deleted by hand, so it is stopped as well.
+    if (enabled || receipt.auto_update === true || Object.keys(files).some(name => fs.existsSync(path.join(receipt.unit_dir, name)))) {
       for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(receipt.unit_dir, name), text, { mode: 0o644 });
       run(['daemon-reload']);
       run([enabled ? 'enable' : 'disable', '--now', timer]);
