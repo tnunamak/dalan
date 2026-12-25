@@ -104,3 +104,9 @@ test('a changed file with a secret is left out of a review only while something 
     assert.throws(() => validateSubmission(job(scope), { scanInput: scan(clean) }), error => error.message === 'hard sensitive patch content exclusion: src/a.ts (added line 2, rule token_format)' &&
       error.secret_place.file === 'src/a.ts' && error.secret_place.line === 2 && !error.message.includes(token), JSON.stringify(scope));
 });
+
+test('a value of very short pieces stays hidden in a JSON text with several lines', () => {
+  const value = '9f:86:d0:81:88:4c:7d:65';
+  for (const text of [`{\n "pass\\u0077ord": "${value}",\n "n": "x"\n}`, `[\n "Authorization: Bearer",\n "${value}"\n]`])
+    assert.ok(!maskText(text).includes(value), text);
+});

@@ -1391,6 +1391,8 @@ const hidesAsMuch = (shown, strict, source) => {
   const words = text => new Set(text.match(/[^\s"\\,:[\]{}]{3,}/g));
   const allowed = words(strict), seen = words(shown);
   for (const word of words(source)) if (!allowed.has(word) && seen.has(word)) return false;
+  // A value of pieces shorter than three, such as "9f:86:d0", has no word to compare, so the one-line text decides.
+  for (const [text] of source.matchAll(/"(?:[^"\\]|\\.)*"/g)) if (text.length > 7 && !/[^\s"\\,:[\]{}]{3}/.test(text)) return false;
   return true;
 };
 
