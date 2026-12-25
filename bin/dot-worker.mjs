@@ -692,6 +692,8 @@ const inboxStreamRoute=path=>parsedArgs?.has('--installation')?`${path}?installa
 // stream, or a missing operator key, leaves the receipt-based inbox as the only source and says so.
 async function readOwnerInboxStream() {
   const out={pages:[],states:[],gaps:[],held:[],parked:[]};
+  // The newest page read counts, also when the walk ends before one is shown. `gaps`: those of the page that are listed.
+  const showParked=(page,gaps=[])=>{ out.parked=page.parked_effects??[]; out.parkedMore=Math.max(0,(page.parked_total??0)-gaps.length-out.parked.length); };
   try {
     const headers={'x-operator-key':operator()};
     for(let i=0;i<inboxStreamPageCap;i++) {
@@ -701,12 +703,12 @@ async function readOwnerInboxStream() {
       const seen=new Set(out.held.map(h=>h.request_id));
       if(page.events.length||page.gaps?.some(g=>!g.standing)||!page.hasMore) {
         // Shown page: acknowledged only after the listing is built, so a crash before display loses nothing.
-        if(!out.parked.length) out.parked=page.parked_effects??[];
+        showParked(page,page.gaps);
         out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id))); out.more=page.hasMore;
         break;
       }
       out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id)));
-      if(!out.parked.length) out.parked=page.parked_effects??[];
+      showParked(page);
       // Rows the audience filter hides: advance the stored position over them, nobody has anything to read there.
       if(!await acknowledgeOwnerInboxPage(page,headers)) break;
     }
@@ -802,7 +804,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.parkedMore?{inbox_parked_more:stream.parkedMore}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
