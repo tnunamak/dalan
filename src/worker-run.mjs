@@ -26,6 +26,8 @@ import { terminalSafeLine } from './terminal-safe.mjs';
 import { cliCommand } from './cli-name.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
 import { signInEnding } from './client-approval.mjs';
+import { tryCommand } from './try-command.mjs';
+import { passingStop } from './w4-clock.mjs';
 import { NOT_HANDED_OUT, anything, fault, folderKeeper, folderPatch, patchPieces, prepareFolder, some } from './worker-folder.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
 
@@ -135,6 +137,33 @@ const short = text => text.length <= 60 ? text : `${text.slice(0, 60).replace(/\
 const span = ms => ms < 120_000 ? `${Math.round(ms / 1000)} seconds` : `${Math.round(ms / 60_000)} minutes`;
 const cutNote = bytes => `\n\n[The middle was cut here: ${bytes} bytes.]\n\n`;
 
+// What an agent prints when its allowance is used up, in the words of their own code and docs: Claude Code
+// (code.claude.com/docs/en/errors), Codex (openai/codex, codex-rs/protocol/src/error.rs) and OpenCode (anomalyco/opencode,
+// packages/core/src/session/to-session-error.ts). Each one is the whole text: a sentence about a limit is not one of these.
+const LIMIT_MESSAGES = [
+  /^You(?:'ve)? hit your (?:(?:session|weekly|Opus|Sonnet|usage|individual usage|(?:(?:org|channel)'s )?monthly spend|individual spend) )?limit(?: · .+|\.)?$/,
+  /^You've hit your team's shared budget(?: · .+)?$/,
+  /^Credit balance is too low\.?$/,
+  /^You've hit your usage limit(?: for [^.]{1,60})?\. ?(?:(?:Upgrade to |To get more access now, send a request to your admin|Visit https:\/\/chatgpt\.com\/|Switch to another model now|Try again (?:at|later)).*)?$/,
+  /^You hit your spend cap set (?:in|by the owner of) your workspace\. .+ your spend cap to continue\.$/,
+  /^Your workspace is out of credits\. (?:Add credits|Ask your workspace owner to refill in order) to continue\.$/,
+  /^Free usage limit reached\. Connect a provider or .+$/,
+  /^OpenCode Go (?:\S+ )?usage limit reached\. Switch to a free model, or .+$/,
+  /^Workspace usage limit reached\. Model use is paused until the limit resets\.$/,
+  /^You've reached the spend limit for this model\. Switch models to keep going\.$/,
+  /^ChatGPT usage limit reached\. Check ChatGPT Settings → Usage for details\.$/,
+  /^You've reached the usage limit your ChatGPT workspace admin set for you\. .+$/,
+];
+// 'only' when `text` is one of these messages and nothing else. 'maybe' when it is as short and says something like it: it can
+// still be the answer to a question about limits. Otherwise null.
+export function limitMessage(text) {
+  if (text.length > 400 || text.includes('\n')) return null;
+  const line = text.replaceAll('’', "'").replace(/^(?:API )?error: /i, '');
+  if (LIMIT_MESSAGES.some(message => message.test(line))) return 'only';
+  return /\b(?:hit|reached|exceeded|used up|exhausted|out of)\b.{0,60}\b(?:limit|quota|allowance|credits)\b|\b(?:limit|quota|allowance|credits)\b.{0,30}\b(?:reached|exceeded|used up|exhausted)\b/i.test(line) ? 'maybe' : null;
+}
+const MAYBE_LIMIT = 'This looks like a usage-limit message from the agent and not like an answer. If it is one, send the job again when the limit resets.';
+
 // The start and the end of what the command says, in whole lines where there are lines.
 const capture = () => {
   let head = Buffer.alloc(0), end = Buffer.alloc(0), total = 0;
@@ -214,7 +243,8 @@ export async function runWorker(options, deps = {}) {
   if (policy.error) throw new Error(`Dalan cannot read which files to withhold, so it takes no job: ${policy.error}`);
   // Found once, here, and started by its full path: the command's own PATH can be shorter than yours.
   const program = findProgram(command[0], env.PATH);
-  if (!program) throw new Error(`Cannot find the program "${command[0]}".`);
+  if (!program) throw new Error(command[0].includes('/') ? `Cannot find the program "${command[0]}", or it may not be run. Look at it: ls -l ${shellWord(command[0])}`
+    : `Cannot find the program "${command[0]}". Look for it in this terminal: command -v ${shellWord(command[0])}\nIf that prints a path, put this path after "--". If it prints nothing, the program is not installed or has another name.`);
 
   const mine = path.join(root, 'worker-run', name), jobs = path.join(mine, 'jobs');
   fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
@@ -239,7 +269,9 @@ export async function runWorker(options, deps = {}) {
   const owner = async (route, method, body, headers) => {
     try { return await adminRequest(adminSocketPath(root), route, { method, payload: body, headers }); }
     catch (error) {
-      if (error.kind === 'transport') throw new Error('The Dalan service is not running. Start it, then run this again.');
+      if (error.kind === 'transport') throw new Error(fs.existsSync(path.join(home, '.dalan-trial'))
+        ? `Dalan is not running. Start the trial in another terminal: ${tryCommand(deps.cli ?? 'dalan', home, env.DALAN_CALLER_HOME ?? os.homedir())} --local\nThen run this again.`
+        : `Dalan is not running. See why, and how to start it: ${dalan} service status\nThen run this again.`);
       throw error;
     }
   };
@@ -553,16 +585,19 @@ export async function runWorker(options, deps = {}) {
         if (!why && !stop.aborted) { const status = await jobStatus(job); if (status) why = `over:${status}`; }
         if (why?.startsWith('over:')) { fate = { cancelled: why === 'over:cancelled' }; over(why.slice(5), !exited); return; }
         if (why === 'stopped') { await stopping(); return; }
+        // Some agents end without an error when their allowance is used up. Their message is then all that they say.
+        const atLimit = !why && !exit.error && exit.code === 0 && limitMessage(output || errors.trim()) === 'only';
         if (why === 'time') cause = undone(`was stopped at the time limit of ${max}`, output, errors);
-        else if ((exit.error || exit.code !== 0) && elapsed < timing.fastMs) {
+        else if ((exit.error || exit.code !== 0 || atLimit) && elapsed < timing.fastMs) {
           // Not this job's fault, most likely: a used-up allowance, a missing sign-in. Only the command's own words could
           // tell which, so none is guessed. The job goes back, and no job is taken until a person starts the runner again.
           const said = lastLine([errors, output]) || exit.error || exit.signal || `status ${exit.code}`;
+          const what = atLimit ? 'The command printed only a usage-limit message' : 'The command ended at once with an error';
           await tellSender(job, state);
-          await handBack(job, `The command ended at once with an error.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
+          await handBack(job, `${what}.${COMMAND_SAID}${said}`, { end_kind: 'handed_back', detail: 'no_worker_started' });
           // With --quiet none of the command's words are shown, and with --show-output they have been shown.
           const repeat = !quiet && !showOutput;
-          report(`The command ended at once with an error. The job is back in the queue, and no job is taken until you start the runner again.${repeat ? ' The command said:' : ''}`);
+          report(`${what}. The job is back in the queue, and no job is taken until you start the runner again.${repeat ? ' The command said:' : ''}`);
           const last = repeat ? lastLines(output, errors) : [];
           if (repeat) say(indented(last.length ? last : [said]));
           say(`The runner takes this job again when you start it. To drop the job instead: ${dalan} cancel ${job.request_id}`);
@@ -570,6 +605,7 @@ export async function runWorker(options, deps = {}) {
           return;
         }
         else if (exit.error) cause = blocked('needs_decision', `the command could not be started (${exit.error})`);
+        else if (atLimit) cause = undone(`printed only a usage-limit message after ${span(elapsed)}`, output, errors);
         else if (exit.code !== 0) cause = undone(`stopped with an error (${exit.signal ?? `status ${exit.code}`}) after ${span(elapsed)}`, output, errors);
       }
       let files = [], have = null, unsent = false, withheld = false;
@@ -610,6 +646,8 @@ export async function runWorker(options, deps = {}) {
         : !anything(left) || noChange ? null
           : passing ? `Not sent, because the repository ignores them: ${left.ignored}. They are in ${folder} on the worker's computer until a later job leaves such files.`
             : `Not sent, and kept in ${folder} on the worker's computer: ${some(left)}`;
+      const maybeLimit = !cause && !files.length && limitMessage(output) === 'maybe';
+      if (maybeLimit) args = { ...args, result: `${args.result}\n\n${MAYBE_LIMIT}` };
       if (note) args = { ...args, result: `${middleCut(args.result, RESULT_BYTES - Buffer.byteLength(note) - 200)}\n\n${note}` };
       save({ sent: have, passing, withheld });
       let reply;
@@ -642,6 +680,7 @@ export async function runWorker(options, deps = {}) {
       }
       else {
         report(`done: ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'} changed` : 'answer sent'}, ${tests}`);
+        if (maybeLimit) say(`  ${MAYBE_LIMIT}`);
         // A command that succeeds can still warn there. It is for the person here, not part of the answer. Many agents
         // also write their name or progress there, which says nothing.
         const warning = lastLine([errors.split('\n').filter(line => /warn|error|fail|deprecat|limit|quota|expire/i.test(line)).join('\n')]);
@@ -721,7 +760,7 @@ export async function runWorker(options, deps = {}) {
         catch (error) {
           if (!error.refused) throw error;
           forget();
-          tell(`Dalan did not give out the waiting job: ${error.message}`);
+          tell(passingStop(error) ? 'A job waits. Dalan checks the clock first. It does this after the computer slept or restarted, and it can take about a minute. The runner then takes the job.' : `Dalan did not give out the waiting job: ${error.message}`);
           await pause(timing.pollMs);
           continue;
         }

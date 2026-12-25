@@ -42,6 +42,8 @@ if (mode === 'echo') console.log(text);
 if (mode === 'hold') { fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('Done holding.'); process.exit(0); } }, 50); }
 if (mode === 'keep') { edit(); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => { if (fs.existsSync(seen + '/go')) { console.log('I added a line.'); process.exit(0); } }, 50); }
 if (mode === 'nothing') console.log('I looked and did nothing.');
+if (mode === 'limit') console.log("You've hit your session limit · resets 3:45pm");
+if (mode === 'quota') console.log('The free quota of this account is used up.');
 if (mode === 'fail') { console.error('You have used up your free quota.'); process.exit(3); }
 if (mode === 'crash') setTimeout(() => { console.error('It broke half way.'); process.exit(3); }, 3500);
 if (mode === 'wait') { console.log('working on it'); fs.writeFileSync(seen + '/pid', String(process.pid)); setInterval(() => {}, 1000); }
