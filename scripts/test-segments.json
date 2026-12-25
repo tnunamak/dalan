@@ -1045,6 +1045,8 @@
   "node --test scripts/dalan-try-agent-name-test.mjs",
   "node --test src/redaction-code.test.mjs",
   "node --test src/screened-files.test.mjs",
+  "node --test src/smaller-patch.test.mjs",
+  "node scripts/held-patch-e2e.mjs",
   "node --test scripts/send-answer.test.mjs",
   "node --test src/patch-mode.test.mjs",
   "node scripts/forecast-history-test.mjs",

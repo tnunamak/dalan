@@ -41,7 +41,7 @@ export function workArtifactProjection(parameters,method) {
   if(!parameters.has('work'))return null;
   const requestId=parameters.get('work');
   if(method!=='GET'||parameters.getAll('work').length!==1||parameters.getAll('id').length!==1||
-    [...parameters.keys()].some(key=>key!=='work'&&key!=='id')||!/^[-\w]{8,128}$/.test(requestId))
+    [...parameters.keys()].some(key=>!['work','id','part'].includes(key))||parameters.getAll('part').length>1||!/^[-\w]{8,128}$/.test(requestId))
     throw artifactProjectionRefusal(NATIVE_HTTP_IDENTITY_MISMATCH);
   return {requestId,artifactId:parameters.get('id')};
 }

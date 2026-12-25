@@ -3,6 +3,7 @@ import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH,ARTIFACT_INT
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
 import { ownerAccessConcealed, ownerActionProblem } from './owner-http-problems.mjs';
+import { checkedSmaller } from './held-patch.mjs';
 import { safeHeldPlace, safeRequesterAdvice, isContinuingSelectionCode, safeDeferHint } from './requester-advice.mjs';
 
 export class BridgeError extends Error {
@@ -154,7 +155,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             admissionRefusal,
             // The owner's own file that Dalan does not hand out: where and why.
-            url.pathname==='/artifact'&&res.statusCode===422&&value.code==='artifact_secret_content'&&safeHeldPlace(value.held)?{code:value.code,held:safeHeldPlace(value.held)}:{},
+            url.pathname==='/artifact'&&res.statusCode===422&&value.code==='artifact_secret_content'&&safeHeldPlace(value.held)?{code:value.code,held:safeHeldPlace(value.held),...(checkedSmaller(value.smaller)?{smaller:checkedSmaller(value.smaller)}:{})}:{},
             // A send held because its repository is not allowed yet: the two names that the command to allow it needs.
             /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(value.held_repository?.worker)&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(value.held_repository?.repo)
               ?{held_repository:{worker:value.held_repository.worker,repo:value.held_repository.repo}}:{},
