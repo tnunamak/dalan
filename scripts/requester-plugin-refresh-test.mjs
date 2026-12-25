@@ -5,7 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins, requesterPluginStatus } from '../src/requester-plugins.mjs';
 
-import { formatStatusSummary } from '../src/status-summary.mjs';
+import { formatStatusScreen, formatStatusSummary } from '../src/status-summary.mjs';
+import { claudeFiles } from '../integrations/harnesses/generate-claude.mjs';
 
 const candidate=path.resolve(import.meta.dirname,'..');
 const fixture=fn=>async()=>{
@@ -25,7 +26,7 @@ const fixture=fn=>async()=>{
 };
 
 test('authenticated generated assets repoint only enrolled Dalan marketplaces and rollback only those pointers',fixture(async({home,source,claude,codex})=>{
-  const plans=await prepareRequesterPlugins({home,candidate,version:'0.9.91'});
+  const plans=await prepareRequesterPlugins({home,candidate,version:'0.9.91',account:home});
   assert.equal(plans.length,2);
   const before=fs.readFileSync(codex,'utf8');
   assert.match(before,/requester-integrations-0.9.86/,'prepare does not point live settings at a partially built tree');
@@ -46,16 +47,16 @@ test('authenticated generated assets repoint only enrolled Dalan marketplaces an
 }));
 
 test('status distinguishes installed cache from offered version and keeps one previous managed release',fixture(async({home,put})=>{
-  const first=await prepareRequesterPlugins({home,candidate,version:'0.9.91'});
+  const first=await prepareRequesterPlugins({home,candidate,version:'0.9.91',account:home});
   switchRequesterPlugins(home,first);
   put('.codex/plugins/cache/dalan-local/dalan/local/.codex-plugin/plugin.json',{name:'dalan',version:'0.9.86'});
   const installed=put('.claude/plugins/cache/dalan-local/dalan/0.9.91/.claude-plugin/plugin.json',{name:'dalan',version:'0.9.91'});
   put('.claude/plugins/installed_plugins.json',{version:2,plugins:{'dalan@dalan-local':[{scope:'user',version:'0.9.91',installPath:path.dirname(path.dirname(installed))}]}});
-  const status=requesterPluginStatus(home,'0.9.91');
-  assert.deepEqual(status.codex,{marketplace_version:'0.9.91',installed_version:'0.9.86',matches_bridge:false,installed_older_than_bridge:true});
-  assert.deepEqual(status.claude_code,{marketplace_version:'0.9.91',installed_version:'0.9.91',matches_bridge:true});
+  const status=requesterPluginStatus(home,'0.9.91',{account:home});
+  assert.deepEqual(status.codex,{state:'found',marketplace:'dalan-local',marketplace_version:'0.9.91',installed_version:'0.9.86',matches_bridge:false,installed_older_than_bridge:true});
+  assert.deepEqual(status.claude_code,{state:'found',marketplace:'dalan-local',marketplace_version:'0.9.91',installed_version:'0.9.91',matches_bridge:true});
   const summary=formatStatusSummary({requester_plugins:status},{home});
-  assert.match(summary,/Codex: installed 0\.9\.86 \(older than bridge\); marketplace 0\.9\.91\. Update the Dalan plugin in Codex, then start a new session\./);
+  assert.match(summary,/Codex: installed 0\.9\.86 \(older than bridge\); marketplace 0\.9\.91\. Run codex plugin add 'dalan@dalan-local', then start a new session\./);
   // The folder the plugin installs from is as old as the plugin: "check for an update" would find nothing.
   const stale=formatStatusSummary({requester_plugins:{claude_code:{marketplace_version:'0.9.86',installed_version:'0.9.86',matches_bridge:false,installed_older_than_bridge:true}}},{home});
   assert.match(stale,/Claude Code: installed 0\.9\.86 \(older than bridge\); marketplace 0\.9\.86\. An update there finds nothing newer: point Claude Code's Dalan marketplace at this version's plugin folder/);
@@ -64,8 +65,8 @@ test('status distinguishes installed cache from offered version and keeps one pr
   assert.match(unread,/available version not readable\. Update the Dalan plugin in Codex, then start a new session\. If the update finds nothing newer, point/);
   assert.match(summary,/Claude Code: installed 0\.9\.91 \(matches bridge\); marketplace 0\.9\.91/);
   for(const [version,previous] of [['0.9.92','0.9.91'],['0.9.93','0.9.92']]) {
-    switchRequesterPlugins(home,await prepareRequesterPlugins({home,candidate,version}));
-    pruneRequesterPlugins(home,version,previous);
+    switchRequesterPlugins(home,await prepareRequesterPlugins({home,candidate,version,account:home}));
+    pruneRequesterPlugins(home,version,previous,[],home);
   }
   assert.deepEqual(fs.readdirSync(path.join(home,'requester-integrations')).sort(),['0.9.92','0.9.93']);
 }));
@@ -74,9 +75,9 @@ test('an unrelated or unconfigured marketplace is never enrolled or rewritten',f
   fs.rmSync(claude);
   put('.codex/config.toml','[marketplaces.unrelated]\nsource_type = "git"\nsource = "https://example.invalid/plugins"\n');
   const before=fs.readFileSync(codex,'utf8');
-  assert.deepEqual(await prepareRequesterPlugins({home,candidate,version:'0.9.91'}),[]);
+  assert.deepEqual(await prepareRequesterPlugins({home,candidate,version:'0.9.91',account:home}),[]);
   assert.equal(fs.readFileSync(codex,'utf8'),before);
-  assert.deepEqual(requesterPluginStatus(home,'0.9.91').codex,{marketplace_version:null,installed_version:null,matches_bridge:null});
+  assert.deepEqual(requesterPluginStatus(home,'0.9.91',{account:home}).codex,{marketplace_version:null,installed_version:null,matches_bridge:null,state:'none'});
 }));
 
 test('status says exactly how to check a requester plugin with an unreadable match',()=>{
@@ -105,7 +106,7 @@ test('status says exactly how to check a requester plugin with an unreadable mat
 });
 
 test('each failed revalidation reports its plan without rewriting that registration',fixture(async({home,claude,codex})=>{
-  const first=await prepareRequesterPlugins({home,candidate,version:'0.9.91'});
+  const first=await prepareRequesterPlugins({home,candidate,version:'0.9.91',account:home});
   const claudePlan=first.find(({h})=>h==='claude_code');
   const codexPlan=first.find(({h})=>h==='codex');
   const edits=fs.readFileSync(codex,'utf8').replace(codexPlan.old.source,codexPlan.old.source+'-owner-edit');
@@ -122,4 +123,94 @@ test('each failed revalidation reports its plan without rewriting that registrat
   assert.deepEqual(switchRequesterPlugins(home,[codexPlan]),[
     {h:'codex',name:'dalan-local',reason:'registration_unavailable'},
   ]);
+}));
+
+// Live Dalan runs in a home of its own; Claude Code and Codex keep their settings in the person's home. The folder names are the ones found
+// on a real computer.
+const byHand=fn=>async()=>{
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-plugin-by-hand-'))), home=path.join(root,'service'), account=path.join(root,'person');
+  const put=(file,body,mode=0o600)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof body==='string'?body:JSON.stringify(body));fs.chmodSync(file,mode);return file;};
+  const bundles=path.join(home,'requester-integrations'), folder={claude:path.join(bundles,'market-0.9.86'),codex:path.join(bundles,'market-0.9.86-codex')};
+  fs.mkdirSync(bundles,{recursive:true,mode:0o700});fs.mkdirSync(account);
+  put(path.join(folder.claude,'.claude-plugin/marketplace.json'),{name:'dalan-local',owner:{name:'owner'},plugins:[{name:'dalan',source:'./plugins/dalan'}]});
+  put(path.join(folder.claude,'plugins/dalan/.claude-plugin/plugin.json'),{name:'dalan',version:'1.0.1'});
+  put(path.join(folder.codex,'.agents/plugins/marketplace.json'),{name:'dalan-local',plugins:[{name:'dalan',source:{source:'local',path:'./plugins/dalan'}}]});
+  put(path.join(folder.codex,'plugins/dalan/.codex-plugin/plugin.json'),{name:'dalan',version:'0.9.86'});
+  const settings={claude:path.join(account,'.claude/plugins/known_marketplaces.json'),installed:path.join(account,'.claude/plugins/installed_plugins.json'),codex:path.join(account,'.codex/config.toml')};
+  put(settings.claude,{'dalan-local':{source:{source:'directory',path:folder.claude},installLocation:folder.claude}});
+  put(settings.codex,`[marketplaces.dalan-local]\nsource_type = "local"\nsource = ${JSON.stringify(folder.codex)}\n`);
+  const cached=(h,version,body={name:'dalan',version})=>{
+    const dir=path.join(account,h==='claude'?'.claude':'.codex','plugins/cache/dalan-local/dalan',version);
+    put(path.join(dir,h==='claude'?'.claude-plugin/plugin.json':'.codex-plugin/plugin.json'),body);return dir;
+  };
+  const install=(...versions)=>put(settings.installed,{version:2,plugins:{'dalan@dalan-local':versions.map((version,i)=>({scope:i?'project':'user',version,installPath:cached('claude',version)}))}},0o664);
+  const status=(version='0.9.124')=>requesterPluginStatus(home,version,{account});
+  const words=(version='0.9.124')=>formatStatusSummary({requester_plugins:status(version)},{home}).split('\n').filter(line=>line.startsWith('Requester plugin ')).map(line=>line.slice(17));
+  try { await fn({root,home,account,put,settings,folder,cached,install,status,words,prepare:(version='0.9.124')=>prepareRequesterPlugins({home,candidate,version,account})}); }
+  finally { fs.rmSync(root,{recursive:true,force:true}); }
+};
+
+test('a plugin set up by hand in the person\'s home is found, and an update builds its new folder but changes no setting there',byHand(async f=>{
+  f.install('1.0.1','1.0.1');f.cached('codex','0.9.70');f.cached('codex','0.9.86');
+  const before=[f.settings.claude,f.settings.codex].map(file=>fs.readFileSync(file,'utf8'));
+  assert.deepEqual(f.status().codex,{state:'found',marketplace:'dalan-local',marketplace_version:'0.9.86',installed_version:'0.9.86',matches_bridge:false,installed_older_than_bridge:true});
+  assert.deepEqual(f.status().claude_code,{state:'found',marketplace:'dalan-local',marketplace_version:'1.0.1',installed_version:'1.0.1',matches_bridge:false,numbered_above_bridge:true});
+  assert.match(f.words()[1],/An update there finds nothing newer.*The next Dalan update builds that folder\./);
+  assert.deepEqual(await f.prepare(),[],'nothing to repoint');
+  assert.deepEqual([f.settings.claude,f.settings.codex].map(file=>fs.readFileSync(file,'utf8')),before);
+  const at=h=>path.join(f.home,'requester-integrations/0.9.124',h);
+  assert.deepEqual(f.words(),[
+    `Claude Code: installed 1.0.1 (a higher number than Dalan, and other files than this release); marketplace 1.0.1. Run claude plugin marketplace add '${at('claude')}' && claude plugin update 'dalan@dalan-local', then start a new session.`,
+    `Codex: installed 0.9.86 (older than bridge); marketplace 0.9.86. Run codex plugin marketplace remove 'dalan-local' && codex plugin marketplace add '${at('codex')}' && codex plugin add 'dalan@dalan-local', then start a new session.`,
+  ]);
+  const screen=formatStatusScreen({requester_plugins:f.status()},{home:f.home});
+  assert.match(screen,/The Dalan plugin in Claude Code is out of date \(1\.0\.1\)\. Refresh it: claude plugin marketplace add /);
+  assert.match(screen,/The Dalan plugin in Codex is out of date \(0\.9\.86\)\. Refresh it: codex plugin marketplace remove /);
+  // The person ran the commands: the settings name the folder now, so the next cleaning keeps it.
+  f.put(f.settings.codex,`[marketplaces.dalan-local]\nsource_type = "local"\nsource = ${JSON.stringify(at('codex'))}\n`);f.cached('codex','0.9.124');
+  assert.equal(f.words()[1],'Codex: installed 0.9.124 (matches bridge); marketplace 0.9.124');
+  assert.doesNotMatch(formatStatusScreen({requester_plugins:f.status()},{home:f.home}),/in Codex is out of date/);
+  await f.prepare('0.9.125');await f.prepare('0.9.126');pruneRequesterPlugins(f.home,'0.9.126','0.9.125',[],f.account);
+  assert.ok(fs.existsSync(at('codex')),'a folder that a client still installs from stays');
+  assert.equal(f.words('0.9.126')[1].includes("add '"+path.join(f.home,'requester-integrations/0.9.126/codex')),true);
+}));
+
+test('a plugin numbered higher than Dalan is judged by its files',byHand(async f=>{
+  f.install('1.0.1');const dir=path.join(f.account,'.claude/plugins/cache/dalan-local/dalan/1.0.1');
+  for(const [name,body] of Object.entries(claudeFiles())) if(name!=='.claude-plugin/plugin.json') f.put(path.join(dir,name),body);
+  assert.equal(f.words()[0],'Claude Code: installed 1.0.1 (a higher number than Dalan, but the files of this release); marketplace 1.0.1');
+  assert.doesNotMatch(formatStatusScreen({requester_plugins:f.status()},{home:f.home}),/in Claude Code is out of date/);
+  f.put(path.join(dir,'skills/dalan/SKILL.md'),'older instructions');
+  assert.equal(f.status().claude_code.matches_bridge,false);
+}));
+
+test('two installed copies report the older one; one that cannot be read reports nothing',byHand(async f=>{
+  f.install('0.9.124','0.9.100');
+  assert.equal(f.status().claude_code.installed_version,'0.9.100');
+  f.put(path.join(f.account,'.claude/plugins/cache/dalan-local/dalan/0.9.100/.claude-plugin/plugin.json'),'{');
+  assert.deepEqual([f.status().claude_code.installed_version,f.status().claude_code.matches_bridge],[null,null]);
+  assert.match(f.words()[0],/can't tell whether it is up to date\. If you use Dalan in Claude Code/);
+}));
+
+test('status names which case it is: none, two, unreadable, or one that Dalan does not understand',byHand(async f=>{
+  const claude=JSON.parse(fs.readFileSync(f.settings.claude,'utf8')), codex=fs.readFileSync(f.settings.codex,'utf8');
+  const second=path.join(f.home,'requester-integrations/market-0.9.85');fs.cpSync(f.folder.claude,second,{recursive:true});
+  f.put(path.join(second,'.claude-plugin/marketplace.json'),{name:'dalan-dev',plugins:[{name:'dalan',source:'./plugins/dalan'}]});
+  f.put(f.settings.claude,{...claude,'dalan-dev':{source:{source:'directory',path:second},installLocation:second}});
+  assert.equal(f.words()[0],"Claude Code: can't tell which one is used, because 2 are set up (dalan-local, dalan-dev). Remove all but one in Claude Code's plugin settings.");
+  const other=path.join(f.root,'other/requester-integrations/0.9.86/claude');fs.cpSync(f.folder.claude,other,{recursive:true});
+  f.put(f.settings.claude,{'dalan-local':{source:{source:'directory',path:other},installLocation:other}});
+  assert.deepEqual(f.words()[0],`Claude Code: set up from ${other}, which does not belong to this Dalan, so this Dalan does not check it.`);
+  f.put(f.settings.claude,'{ half a file');
+  assert.equal(f.words()[0],`Claude Code: can't tell whether it is up to date, because ${f.settings.claude} could not be read.`);
+  f.put(f.settings.claude,{'dalan-github':{source:{source:'github',repo:'example/dalan'},installLocation:'/x'}});
+  assert.match(f.words()[0],/is not a folder with only the Dalan plugin\.$/);
+  f.put(f.settings.codex,codex+'note = """\nx\n"""\n');
+  assert.equal(f.status().codex.state,'unrecognized');
+  fs.rmSync(f.settings.codex);fs.mkdirSync(f.settings.codex);
+  assert.equal(f.status().codex.state,'unreadable');
+  fs.rmdirSync(f.settings.codex);fs.rmSync(f.settings.claude);
+  assert.deepEqual(f.words(),['Claude Code: not set up.','Codex: not set up.']);
+  f.put(f.settings.codex,'x'.repeat(1024*1024+1));
+  assert.equal(f.status().codex.state,'unreadable','a file that is too large is not read');
 }));
