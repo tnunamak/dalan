@@ -211,7 +211,7 @@ export function loadPolicy() {
   const sourceExemptions=(p.sandbox_source_exemptions||[]).map(e=>{
     if(!e||Object.keys(e).sort().join(',')!=='blob_sha,github_repo,path,reason'||typeof e.github_repo!=='string'||!/^[-A-Za-z0-9_.]+\/[-A-Za-z0-9_.]+$/.test(e.github_repo)||e.github_repo.split('/').some(part=>part==='.'||part==='..'||part.includes('..'))||typeof e.blob_sha!=='string'||!/^[a-f0-9]{40}$/.test(e.blob_sha)||typeof e.reason!=='string'||!e.reason.trim()) throw new Error('invalid sandbox source exemption');
     const [normalized]=paths([e.path],'sandbox source exemption path');
-    if(normalized!==e.path||e.path.length>256||e.path.split('/').some(part=>!part||part==='.'||part==='..'||part==='.git')||!isSourceExemptionPath(e.path)) throw new Error('invalid sandbox source exemption path');
+    if(normalized!==e.path||e.path.length>256||e.path.split('/').some(part=>!part||part==='.'||part==='..'||part==='.git')||!codeFile.test(e.path)||hardPath(e.path)) throw new Error('invalid sandbox source exemption path');
     return {github_repo:e.github_repo,path:e.path,blob_sha:e.blob_sha,reason:e.reason};
   });
   const loaded={version:1,sensitive_paths:(p.sensitive_paths||[]).map(s=>paths([s],'sensitive_paths')[0]),exceptions:(p.exceptions||[]).map(e=>({...e,path:paths([e.path],'exception path')[0]})),sandbox_source_exemptions:sourceExemptions}; return {...loaded,digest:policyDigest(loaded)};
@@ -230,6 +230,7 @@ const secretBackupSuffix=/(?:(?:\.(?:bak|backup|orig|old|save))|~)+$/i;
 // Bare token stores are distinct from names such as design-tokens.json.
 const tokenStore=/(?:^|\/)(?:\.?token(?:\.(?:txt|json|env|ya?ml|key|secret|cfg|conf|ini))?|\.?tokens\.(?:txt|env|key|secret))$/i;
 const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix|sql)$/i;
+// An older policy file may still list a name that is withheld today (dump.sql). It stays valid, and that entry does nothing.
 export function isSourceExemptionPath(file) {
   return typeof file==='string'&&codeFile.test(file)&&!withheldName(file);
 }
@@ -817,8 +818,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const warnOutside=(file,inRepository)=>warn(`the brief names ${file}, a path on a computer and not in the repository. Dalan gives the worker no such file; ${namingChangesNothing}${inRepository?` For the file in the repository, write ${inRepository}.`:''}`);
   const warnKeptAway=file=>environmentObject.test(file)?undefined:hostPath.test(file)||file.startsWith('/')?warnOutside(file):warn(`the brief names ${file}. Dalan keeps files with this name away from the worker; ${namingChangesNothing}`);
   // A name in the text gives no access: the fields decide (scope_paths, output_paths, read lists, the files of a pull request).
-  // So a secret file that the text only names is a warning to the sender. It never enters a scope, and the warning is the same
-  // whether the file exists or not. What someone chose to protect still refuses, and so does a secret name behind "..".
+  // So a secret file that the text only names is a warning to the sender. It never enters a scope. A bare word such as id_rsa
+  // that the repository lacks gives no warning. What someone chose to protect still refuses, and so does a secret name behind "..".
   // Returns true for a secret name: the caller must then leave the name alone.
   const inspectMention=(file,{directory=false,quiet=false}={})=>{
     if(!hardSensitiveRepoPath(file,{directory})||file.split('/').includes('..')) { inspectPath(file,{directory});return false; }
@@ -913,8 +914,8 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
       }
     }
     // A list under one of Dalan's own headings reads like a grant to the worker, so no secret file may stand in it.
-    for(const heading of [allowListHeading,outputPathsHeading]) for(const list of text.split(`${heading}\n`).slice(1))
-      for(const file of list.split(/\n\s*\n/,1)[0].split('\n').map(line=>line.trim())) if(hardSensitiveRepoPath(file)) inspectPath(file);
+    for(const heading of [allowListHeading,outputPathsHeading]) for(const list of text.replaceAll('\r\n','\n').split(`${heading}\n`).slice(1))
+      for(const file of list.split(/\n\s*\n/,1)[0].split('\n').map(line=>line.trim().replace(/^[-*+]\s+/,'').replace(/^`(.*)`$/,'$1'))) if(hardSensitiveRepoPath(file)) inspectPath(file);
   }
   const repositoryImplementation=rendered.execution_scope==='implementation'&&scope.includes('.');
   // Every implementation directory keeps its write grant while withholding sensitive files.

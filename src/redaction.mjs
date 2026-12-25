@@ -671,6 +671,8 @@ const loginBytes = /^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/;
 const plainWords = /^[A-Z]?[a-z]+(?:[-_/][A-Z]?[a-z]+)*$/;
 const loginPlace = /(?:(?:auth[\w-]{0,30}|credentials?|token|login|password|secret)["'\\\]]{0,4}\s{0,9}(?:[:=]|=>|,)\s{0,9}["'`[\\]{0,4}|\s(?:-H|--header|-u|--user)[ =]?["'\\]{0,3})$/i;
 const isBasicLogin = (value, before) => {
+  // Some services take one opaque key here, without a name. Such a key mixes letters and digits, or its capitals follow no word.
+  if (value.length >= 16 && (mixed(value) || randomLetters(value))) return true;
   const decoded = Buffer.from(value, 'base64').toString('latin1');
   return decoded.includes(':') && loginBytes.test(decoded) && (!plainWords.test(value) || loginPlace.test(before));
 };
@@ -1061,7 +1063,7 @@ export function artifactSecretPlace(bytes) {
     else if(line.startsWith('diff --git ')) file=null;
     else if(/^(?:---|\+\+\+) /.test(line)) {
       const name=line.slice(4).replace(/\t?\r?$/,'').replace(/^("?)[ab]\//,'$1');
-      if(name!=='/dev/null') file=name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null?name:null;
+      if(name!=='/dev/null') file=name.length<=300&&!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)&&artifactTextRule(Buffer.from(name))===null&&maskCredentialFields(name,{code:false})===name?name:null;
     }
   }
   return '';

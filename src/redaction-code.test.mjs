@@ -307,6 +307,14 @@ test('"Basic" before ordinary words is prose, before a login it is hidden', () =
         assert.equal(artifactSecretRule(Buffer.from(line)), 'basic_credential', line);
       }
   }
+  // One opaque key without a name, as some services take it, also where no "Authorization:" stands before it, and a login that
+  // is wrapped before its colon.
+  const id = '1a11111b-2222-3333-4444-5555555c5555';
+  for (const key of [Buffer.from(id).toString('base64'), id, Buffer.from('5e'.repeat(16), 'hex').toString('hex'), Buffer.from(`${id}${id}`).toString('base64').slice(0, 76), Buffer.from(`reader:${secret}`, 'utf16le').toString('base64')])
+    for (const line of [`PUSH_AUTH=Basic ${key}`, `const PUSH_HEADER = "Basic ${key}"`, `headers.set("Authorization", "Basic ${key}")`, `auth_header: "Basic ${key}"`]) {
+      assert.ok(!maskText(line).includes(key), `${line} -> ${maskText(line)}`);
+      assert.equal(artifactSecretRule(Buffer.from(line)), 'basic_credential', line);
+    }
   // Letters alone, which may be a word: a header, a credential name or an option before it says that it is a login.
   const letters = 'Operations';
   for (const line of [`Authorization: Basic ${letters}`, `curl -H "Authorization: Basic ${letters}"`, `auth = "Basic ${letters}"`, `{"authorization":"Basic ${letters}"}`]) assert.equal(artifactSecretRule(Buffer.from(line)), 'basic_credential', line);
@@ -318,6 +326,8 @@ test('a refused patch names the file and the line, and never the text', () => {
   assert.equal(artifactSecretPlace(patch('-two', `+${login}`, ' three')), ' in docs/my guide.md, line 12');
   assert.equal(artifactSecretPlace(patch(`-${login}`, '+two', ' three')), ' in docs/my guide.md, line 11 (removed)');
   assert.equal(artifactSecretPlace(patch('-two', '+++ b/other.md', ` ${login}`)), ' in docs/my guide.md, line 13');
+  const named = `password=${secret}.txt`;
+  assert.equal(artifactSecretPlace(Buffer.from([`diff --git a/${named} b/${named}`, `--- a/${named}`, `+++ b/${named}`, '@@ -1 +1 @@', '-a', `+${login}`, ''].join('\n'))), '', 'a file name that holds a password is not shown');
   assert.equal(artifactSecretPlace(patch('-two', '+2', ' three')), '');
   assert.equal(artifactSecretPlace(Buffer.from(`a report\n${login}\n`)), '', 'no patch, no place');
 });

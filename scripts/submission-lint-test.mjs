@@ -214,6 +214,7 @@ for(const extra of [{scope_paths:['src','.env']},{output_paths:['.env']},{scope_
   assert.throws(()=>validateSubmission({...task('Update src/app.js'),...extra},{scanInput:()=>({...scan(),files:[...files,'.env']})}),/hard sensitive path exclusion|contradictory/,JSON.stringify(extra));
 refused('Update src/app.js.\nRead-list: .env',/hard sensitive/);
 for(const heading of [allowListHeading,outputPathsHeading]) refused(`Update src/app.js.\n\n${heading}\n.env\n\nThen stop.`,/hard sensitive/);
+for(const row of ['- .env','* `.env`','src/app.js\r\n.env\r']) refused(`Update src/app.js.\n\n${allowListHeading}${row.endsWith('\r')?'\r':''}\n${row}\n\nThen stop.`,/hard sensitive/);
 assert.throws(()=>validateSubmission({...task('Review src/app.js'),execution_scope:'read-only',inputs:[{github_repo:'example-org/example-repo',base_sha:'a'.repeat(40),head_sha:'b'.repeat(40)}]},{scanInput:()=>({...scan(),diffFiles:['.env']})}),/hard sensitive/);
 console.log('PASS submission lint: bare words warn, bare filenames resolve against the tree, design tokens pass, secret files and host paths that the text names warn and give nothing; ordinary out-of-scope names warn, router segments ([id], (group), +page) read as one path');
 
