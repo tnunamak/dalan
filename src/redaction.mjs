@@ -781,7 +781,7 @@ const likelyValue = value => value.length >= 8 && !/\s|:\/\/|^\d{4}-\d\d-\d\d|^[
 const oneWord = value => !/\s/.test(value) && secretValue(value) && !commonWord.test(value) && !outcome.test(value);
 // The password in an address. One for a real host is hidden with its whole address (passwordUrl). What is left has no user name
 // (redis://:VALUE@host), or a local or example host, where only a value that looks made up counts: user:password@localhost stays.
-const localHost = /^@(?:(?:tcp|udp|unix)\()?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|host\.docker\.internal|(?:[\w-]{1,60}\.){0,4}(?:example(?:\.(?:com|org|net))?|test|invalid|localhost))(?![\w.-])/i;
+const localHost = /^@(?:(?:tcp|udp|unix)\()?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|(?:db|postgres|mysql|redis|mongo)(?:[-_][\w-]{0,60})?|host\.docker\.internal|(?:[\w-]{1,60}\.){0,4}(?:example(?:\.(?:com|org|net))?|test|invalid|localhost))(?![\w.-])/i;
 const samplePassword = /^(?:pass(?:word)?|postgres|mysql|redis|root|admin|user|secret|test|example|changeme)[-_]?\d{0,4}$/i;
 const addressPassword = (value, after) => !samplePassword.test(value) && (likelyValue(value) || (secretValue(value) && !localHost.test(after)));
 const inCode = (key, value) => names(key) && (secretName(key) ? oneWord(value) : likelyValue(value));

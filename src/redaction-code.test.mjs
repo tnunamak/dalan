@@ -260,7 +260,7 @@ test('a password under a short name, in an address, or in the form of a known ke
     ...['DB_PASS', 'SMTP_PASS', 'MYSQL_PWD', 'DB_PW', 'db_admin_pw', 'SECRET_KEY_BASE', 'dbPass', 'spring.mail.smtp_pass'].flatMap(name => [`${name}=${word}`, `export ${name}="${word}"`, `${name}: ${word}`, `"${name}": "${word}"`, `const ${name.replaceAll('.', '_')} = '${word}';`, `ENV ${name} ${word}`].map(line => [line, word])),
     ['npmAuthIdent: "me:' + word + '"', word],
     ...['postgres', 'mysql', 'mongodb+srv', 'amqp', 'https'].map(scheme => [`${scheme}://app:${word}@db.internal/x`, word]),
-    [`redis://:${word}@cache.internal:6379/0`, word], [`postgres://app:${word}@localhost:5432/x`, word], [`url = "mysql://root:${word}@db/x"`, word], [`dsn := "app:${word}@tcp(db.internal:3306)/x"`, word],
+    [`redis://:${word}@cache.internal:6379/0`, word], [`postgres://app:${word}@localhost:5432/x`, word], [`url = "mysql://root:${word}@db/x"`, word], [`postgres://app:${word}@postgres-db:5432/x`, word], [`dsn := "app:${word}@tcp(db.internal:3306)/x"`, word],
     [`redis://:correcthorse@cache.internal`, 'correcthorse'],
     ['DefaultEndpointsProtocol=https;AccountName=a;AccountKey=' + account + ';EndpointSuffix=x', account],
     [`mail.key(${send})`, send], [`key: ${send}`, send], [`"${send}"`, send], [`login(${hug})`, hug], [`HF=${hug}`, hug],
@@ -284,7 +284,7 @@ test('a password under a joined name is hidden, and a word that ends in "pass" i
 });
 
 test('ordinary code and example addresses near those shapes stay readable', () => {
-  for (const line of ['postgres://user:password@localhost:5432/app', 'postgres://postgres:postgres@localhost/test', 'mysql://root:root@127.0.0.1/x', 'redis://localhost:6379', 'postgres://user:pass@db/x', 'root:password@tcp(localhost:3306)/x',
+  for (const line of ['postgres://user:password@localhost:5432/app', 'postgres://postgres:postgres@localhost/test', 'mysql://root:root@127.0.0.1/x', 'redis://localhost:6379', 'postgres://user:pass@db/x', 'postgres://app:changeit@postgres-db:5432/x', 'redis://default:local@redis_cache:6379', 'root:password@tcp(localhost:3306)/x',
     'DATABASE_URL=postgres://${DB_USER}:${DB_PASS}@localhost/x', 'http://localhost:3000/@scope/name', 'https://example.com:8443/a@b', 'git@github.com:owner/name.git', 'see http://a.example:80 and me@a.example',
     'const last_pass = runPass(module);', 'canary_pass: 3 of 4', '"tests_pass": "yes"', 'render_pass = "shadow"', 'first_pass: optimise the loops', 'result.pass = "yes"', 'max_slices_per_pass=4', 'old_pwd=$(pwd)', 'START_PWD="/srv/app"',
     'DB_PASS=$DB_PASS', 'DB_PASS=${DB_PASS}', 'DB_PASS=', 'pass_count: 12', 'const passed = "all of them";',
