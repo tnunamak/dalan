@@ -209,13 +209,13 @@
   "reviewer_verdict": {
     "reviewer": "independent reviewer, not the author",
     "review_id": "independent reviews of each part (#1126, #1131, #1132, #1135, the kept job folders and the first trial), then of the joined version, its repairs and its changelog; GitHub runs the whole test suite; no blocking finding left",
-    "head_sha": "da4de40e5630b71e5dae6a0e9eeeffbe60546858",
+    "head_sha": "2f89b628a00e125776bd9d8563260b47f78962af",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.128",
     "release_id": "v0.9.128",
-    "commit": "da4de40e5630b71e5dae6a0e9eeeffbe60546858"
+    "commit": "2f89b628a00e125776bd9d8563260b47f78962af"
   },
   "rollback_proof": {
     "status": "not_observed",
