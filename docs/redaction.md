@@ -7,8 +7,8 @@ Dalan masks credentials in what it writes to its logs, sends in alerts, returns 
 The masking rules live in `src/redaction.mjs` and `src/diagnostic.mjs`. Every sink uses the same rules, in this order:
 
 1. **Known values.** Secrets the process holds (the bridge path secret, the operator key, the ntfy token, and environment variables whose names end in `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` and similar) are registered at startup. Each one is masked in its raw form and in its percent-encoded, JSON-escaped, shell-quoted and base64 forms.
-2. **Strong formats.** PEM armor and key bodies, and vendor token prefixes such as `ghp_`, `xoxb-`, `sk_live_` and `whsec_`.
-3. **Credential fields.** Values under credential names (`password`, `token`, `api_key`, `Authorization`, `Cookie`, and names ending in `_token` or `_secret`), and Bearer or Basic credentials.
+2. **Strong formats.** PEM armor and key bodies, and the forms of vendor tokens such as `ghp_`, `xoxb-`, `sk_live_`, `whsec_`, `SG.` and `hf_`, and an address with a user name and a password in it.
+3. **Credential fields.** Values under credential names (`password`, `token`, `api_key`, `Authorization`, `Cookie`, and names ending in `_token`, `_secret`, `_pass`, `_pwd`, `_pw` or `key_base`), and Bearer or Basic credentials.
 
 Text that parses as JSON is checked in its decoded form, so a secret or a credential field name written with a JSON escape (for example `\u0073` for `s`) is found like the plain spelling. JSON with nothing to mask keeps its original formatting.
 
@@ -22,6 +22,8 @@ Redaction catches accidental leaks of registered secrets and known formats, incl
 
 - **Encoded unknown values:** a credential that Dalan did not register is found only in plain text. Its base64 or percent-encoded form, or a JWT payload, is not decoded.
 - **Split across log lines:** a secret that is split over two separate log entries is not found, because each entry is masked on its own.
+- **Example addresses:** a simple password for a local or example host, as in `user:password@localhost`, stays readable.
+- **Names that also mean a step:** after a name such as `last_pass` or `render_pass`, the value stays readable.
 - **Long ordinary-looking values:** there is no entropy or long-run rule, so an unregistered opaque value with no credential name and no known prefix passes.
 
 Keep credentials out of tool arguments, assignment text and error messages; redaction does not catch every shape.

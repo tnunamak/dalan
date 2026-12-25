@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
-import { maskText, redactLogEntry, redactOutput } from './redaction.mjs';
+import { artifactSecretRule, maskText, redactLogEntry, redactOutput } from './redaction.mjs';
 
 const secret = ['hunter2', 'Zx9', 'kQ7'].join('-');
 
@@ -253,6 +253,30 @@ test('a key that is split over two fields in its rows stays hidden', () => {
   assert.equal(redactOutput({ a: rows.slice(0, 2).join('\n'), b: 'Read the file and report.' }).b, 'Read the file and report.');
 });
 
+test('a password under a short name, in an address, or in the form of a known key is hidden', () => {
+  const word = 'hunter' + '2abcZx9', send = 'SG' + '.' + 'aB3dE6gH9jK2mN5pQ8sT1v' + '.' + 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6oP9rS2t', hug = 'hf' + '_' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZaBcDeFgH';
+  const account = 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6oP9rS2t' + 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lM6oP9rS2t==';
+  for (const [line, value] of [
+    ...['DB_PASS', 'SMTP_PASS', 'MYSQL_PWD', 'DB_PW', 'db_admin_pw', 'SECRET_KEY_BASE', 'dbPass', 'spring.mail.smtp_pass'].flatMap(name => [`${name}=${word}`, `export ${name}="${word}"`, `${name}: ${word}`, `"${name}": "${word}"`, `const ${name.replaceAll('.', '_')} = '${word}';`, `ENV ${name} ${word}`].map(line => [line, word])),
+    ['npmAuthIdent: "me:' + word + '"', word],
+    ...['postgres', 'mysql', 'mongodb+srv', 'amqp', 'https'].map(scheme => [`${scheme}://app:${word}@db.internal/x`, word]),
+    [`redis://:${word}@cache.internal:6379/0`, word], [`postgres://app:${word}@localhost:5432/x`, word], [`url = "mysql://root:${word}@db/x"`, word], [`dsn := "app:${word}@tcp(db.internal:3306)/x"`, word],
+    [`redis://:correcthorse@cache.internal`, 'correcthorse'],
+    ['DefaultEndpointsProtocol=https;AccountName=a;AccountKey=' + account + ';EndpointSuffix=x', account],
+    [`mail.key(${send})`, send], [`key: ${send}`, send], [`"${send}"`, send], [`login(${hug})`, hug], [`HF=${hug}`, hug],
+  ]) for (const out of [maskText(line), redactOutput({ note: `See:\n${line}\nend` }).note, maskText(JSON.stringify({ brief: `Fix:\n${line}\nend` }))]) assert.ok(!out.includes(value), `${line} -> ${out}`);
+  for (const key of [send, hug]) assert.equal(artifactSecretRule(Buffer.from(`+key = ${key}\n`)), 'token_format');
+});
+
+test('ordinary code and example addresses near those shapes stay readable', () => {
+  for (const line of ['postgres://user:password@localhost:5432/app', 'postgres://postgres:postgres@localhost/test', 'mysql://root:root@127.0.0.1/x', 'redis://localhost:6379', 'postgres://user:pass@db/x', 'root:password@tcp(localhost:3306)/x',
+    'DATABASE_URL=postgres://${DB_USER}:${DB_PASS}@localhost/x', 'http://localhost:3000/@scope/name', 'https://example.com:8443/a@b', 'git@github.com:owner/name.git', 'see http://a.example:80 and me@a.example',
+    'const last_pass = runPass(module);', 'canary_pass: 3 of 4', '"tests_pass": "yes"', 'render_pass = "shadow"', 'first_pass: optimise the loops', 'result.pass = "yes"', 'max_slices_per_pass=4', 'old_pwd=$(pwd)', 'START_PWD="/srv/app"',
+    'DB_PASS=$DB_PASS', 'DB_PASS=${DB_PASS}', 'DB_PASS=', 'pass_count: 12', 'const passed = "all of them";',
+    'msg.SG.length', 'SG.addRule("https")', 'aws.SG.default.id', 'from huggingface_hub import hf_hub_download', 'hf_transfer = "0.1.4"', 'hf_hub_download(repo_id="a/b")', 'AccountKey=<your key>', 'key_based: true'])
+    assert.equal(maskText(line), line);
+});
+
 // Processor time, not time on the clock, and one length against the double: about twice for a good rule, four times for one that
 // reads the text again from every place in it. A busy machine changes neither.
 test('a text of double length takes about double the time, for every rule', () => {
@@ -273,7 +297,8 @@ test('a text of double length takes about double the time, for every rule', () =
   // One place for each rule in the table, over and over.
   for (const unit of ['--token ', '--token=(', '"--token", "', 'sshpass -p ', 'machine a login b password ', 'mysql ', 'mysql -p', 'docker login -p ', 'mongosh ', 'redis-cli -a ', 'curl ', 'curl -u ', '\nENV token ', 'token := "', 'token["', 'token string = ',
     'token { get; } = ', 'token => "', 'token === "', 'a.token = "', '_token=', 'a.token=', '.set("token", "', '"token", ', 'token = a ?? ', 'token = a ? b ', 'token = a ? "b" : ', 'token = "a" + ', 'token = env("a", ', 'token = a(', 'token=[redacted secret]"a", ',
-    'token=[redacted secret]  ', '\\ntoken: ', 'name: token\n value: ', 'WITH PASSWORD ', 'IDENTIFIED WITH a ', '<token>', '<token ', 'password: |\n x\n', 'front-end key ', 'token: [Bearer abcdefg ', 'token:\\"']) texts[unit] = n => fill(unit, n);
+    'token=[redacted secret]  ', '\\ntoken: ', 'name: token\n value: ', 'WITH PASSWORD ', 'IDENTIFIED WITH a ', '<token>', '<token ', 'password: |\n x\n', 'front-end key ', 'token: [Bearer abcdefg ', 'token:\\"',
+    'a://b:c', 'a://:b@', 'a://b:c@localhost ', '"a:b', ',a:b@tcp(', 'AccountKey=', 'AccountKey=a1B2c3', 'SG.', 'SG.a1B2c3d4e5f6a7b8c9d0e1.', 'hf_', 'hf_a1B2c3d4', 'a_pass=', 'a_pass=x1y2z3 ', 'key_base: ', 'last_pass=a ']) texts[unit] = n => fill(unit, n);
   const fields = {
     'spaces in a key row': n => ({ a: `${begin}\n${fill(' ', n)}x`, b: row }),
     'spaces in a key comment': n => ({ a: `${begin}\nComment:${fill(' ', n)}\rx`, b: row }),

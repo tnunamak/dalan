@@ -218,7 +218,8 @@ export function loadPolicy() {
 }
 // Known secret locations and file formats. A word in an ordinary source or
 // documentation filename is not evidence of a secret.
-const secretLocation=/(?:^|\/)(?:\.env[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|[^/]+\.secrets|\.secrets?|\.credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
+// A template such as .env.example is an ordinary file: it is there to be read, and the content filter still hides values in it.
+const secretLocation=/(?:^|\/)(?:\.env(?![^/]*[-_.](?:example|sample|template)$)[^/]*|\.ssh|\.gnupg|\.aws|\.npmrc|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.?htpasswd|shadow|kubeconfig(?:\.[^/]*)?|id_(?:rsa|dsa|ed25519|ecdsa)(?:[-_.][^/]*)?|[^/]+\.secrets|\.secrets?|\.credentials?)(?:\/|$)|(?:^|\/)(?:\.docker|\.kube)\/config(?:\.json)?$|\.(?:pem|p12|pfx|key|keystore|jks|ppk|tfstate(?:\.backup)?)$/i;
 const credentialStoreName=String.raw`(?:secrets?|credentials?|passwords?|passwd|private[-_.]?key|gpg[-_.]?secret|service[-_]account|(?:github[-_])?recovery[-_.]?(?:keys?|codes?)|(?:aws[-_]credentials|(?:[\w.-]+[-_])?credentials?[-_](?:backup|store)|passwords?[-_](?:backup|store))|(?:client|jwt)[-_]secret|signing(?:[-_]key)?|(?:auth|access|refresh|api|bearer|session|oauth|id|gh|github|gitlab|npm|pypi|slack|discord|telegram|bot|personal|service|deploy|registry|vault|jwt)[-_.]?tokens?)`;
 const credentialStoreFormat=String.raw`(?:json|ya?ml|toml|ini|cfg|conf|txt|png|asc|backup|bak|env|properties|csv)`;
 // These whole-name patterns contain recognized qualifiers only. In particular,
@@ -230,14 +231,42 @@ const secretBackupSuffix=/(?:(?:\.(?:bak|backup|orig|old|save))|~)+$/i;
 const tokenStore=/(?:^|\/)(?:\.?token(?:\.(?:txt|json|env|ya?ml|key|secret|cfg|conf|ini))?|\.?tokens\.(?:txt|env|key|secret))$/i;
 const codeFile=/\.(?:ts|tsx|js|jsx|mjs|cjs|py|pyi|rs|go|java|kt|kts|swift|rb|php|cs|c|h|cc|cpp|hpp|m|mm|scala|css|scss|less|html|vue|svelte|astro|md|mdx|rst|adoc|snap|graphql|gql|proto|dart|ex|exs|elm|lua|r|jl|zig|nix|sql)$/i;
 export function isSourceExemptionPath(file) {
-  return typeof file==='string'&&codeFile.test(file)&&!hardPath(file);
+  return typeof file==='string'&&codeFile.test(file)&&!withheldName(file);
 }
 const knownSecretPath=file=>secretLocation.test(file)||credentialStore.test(file)||tokenStore.test(file);
-const hardPath=file=>{
-  if(knownSecretPath(file)) return true;
+const orItsBackup=(file,test)=>{
+  if(test(file)) return true;
   const original=file.replace(secretBackupSuffix,'');
-  return original!==file&&knownSecretPath(original);
+  return original!==file&&test(original);
 };
+const hardPath=file=>orItsBackup(file,knownSecretPath);
+// Settings, key files and database dumps, known by the file name alone. A directory of such a name withholds nothing.
+// In the text of a job these names say little (process.env, env.production), so there they refuse nothing: the file
+// itself stays withheld. Each pattern reads a name once from its start; none may repeat a part that can match in two ways.
+const stage=String.raw`(?:prod(?:uction)?|stag(?:e|ing)|dev(?:elopment)?|local|test(?:ing)?|qa|uat|preprod|preview|live|ci|docker|secrets?|private)`;
+const templateName=/(?:^|[-_.])(?:example|sample|template)(?:\.[a-z]+)?$/i;
+const secretFileName=new RegExp(String.raw`^(?:${[
+  // prod.env, app.env.local, env.production, .dev.vars, terraform.tfvars
+  String.raw`.+\.env(?:\.${stage})?`, String.raw`env\.${stage}(?:\.local)?`, String.raw`\.dev\.vars(?:\.${stage})?`, String.raw`.+\.tfvars(?:\.json)?`,
+  // Logins and settings that one tool keeps under a fixed name.
+  String.raw`_netrc`, String.raw`\.terraformrc`, String.raw`terraform\.rc`, String.raw`credentials\.tfrc\.json`, String.raw`\.?vault[-_]pass(?:word)?(?:\.txt)?`, String.raw`\.vault-token`,
+  String.raw`\.my\.cnf`, String.raw`\.dockercfg`, String.raw`\.s3cfg`, String.raw`\.boto`, String.raw`local\.settings\.json`, String.raw`wp-config\.php`,
+  // Key files: deploy_key, serviceAccountKey.json, gcp-key.json, client_secret_123.json
+  String.raw`(?:[\w.-]*[-_.])?deploy[-_]?key`,
+  String.raw`(?:[\w.-]*[-_.])?service[-_]?account(?:[-_]?(?:key|file|credentials?))?(?:[-_.](?:${stage}|\d+|[0-9a-f]{8,}))?\.json`,
+  String.raw`(?:[\w.-]*[-_.])?(?:(?:gcp|gcloud|gcs|google|firebase)[-_.](?:sa[-_.])?(?:key(?:file)?|credentials?)|sa[-_.]key)\.json`,
+  String.raw`application_default_credentials\.json`, String.raw`client[-_]?secrets?(?:[-_.][\w.-]*)?\.json`,
+  // backup.sql, prod_dump.sql.gz, dump-2026-01-31.sql, pg_dump_users.sql
+  String.raw`(?:(?:[\w.-]*[-_.])?(?:pg|mysql|sql|db)?(?:dump|backup)(?:[-_.]?\d[\d_.-]*)?|(?:pg_?|mysql|db[-_]?)?dump[-_.][\w.-]*)\.sql(?:\.(?:gz|bz2|xz|zst|zip))?`,
+].join('|')})$`,'i');
+const firebaseKeyName=/firebase[-_]?adminsdk/i;
+const secretFile=file=>{
+  const name=file.slice(file.lastIndexOf('/')+1);
+  return !templateName.test(name)&&(secretFileName.test(name)||(firebaseKeyName.test(name)&&/\.json$/i.test(name)));
+};
+const withheldName=file=>hardPath(file)||orItsBackup(file,secretFile);
+// A name that withholds the file but does not refuse a job whose text mentions it. A path on the host is judged as before.
+const mentionOnly=file=>!hostPath.test(file)&&!file.split('/').includes('..')&&!hardPath(file)&&withheldName(file);
 // A host path the worker is told to read (never a repository path); other leading-slash tokens in prose are routes (/v1, /me).
 // A token shaped like a file (a path, a dotfile, a home path or a known file extension), not an identifier like input.privateKey.
 const fileShaped=file=>/[\/~$]/.test(file)||file.startsWith('.')||sourceExtension.test(file);
@@ -596,7 +625,7 @@ const sensitivePathError=(message,file)=>Object.assign(new Error(message),{sensi
 // each file below is judged on its own name, the content scan and the owner's sensitive_paths.
 function hardSensitiveRepoPath(file,{directory=false}={}) {
   const normalized=file.replace(/\/+$/,'');
-  const matches=candidate=>directory?secretLocation.test(candidate):hardPath(candidate);
+  const matches=candidate=>directory?secretLocation.test(candidate):withheldName(candidate);
   return matches(normalized)||(hasRouterSyntax(normalized)&&matches(normalized.replace(/\[[^\]/]*\]\]?|\([^)/]*\)/g,'')));
 }
 const ownerSensitiveRepoPath=(file,policyPaths)=>policyPaths.some(x=>file===x||file.startsWith(`${x}/`));
@@ -882,7 +911,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     const bare=bareToken(file)&&!firstPass.explicit.has(file);
     if(bare&&bareWord(file)&&!hardPath(file)) continue;
     // Repository work resolves every mention against the tree below; without a repository, mentions are only inspected.
-    if(input) continue;
+    if(input||mentionOnly(file)) continue;
     inspectPath(file);
   }
   if(input) {
@@ -918,6 +947,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     for(const file of [...scope,...declaredReads]) inspectPath(file,{directory:isTreeDir(file)});
     for(const file of treePass) {
       if(file===input.github_repo||outputSet.has(file)) continue;
+      if(mentionOnly(file)&&!isTreeDir(file)&&!policyEntry(file)&&!priorExcluded.has(outputPathKeys[3](file))) { warn(`the brief names ${file}. Dalan withholds files of this name from the worker.`); continue; }
       if(treePass.external.has(file)) {
         inspectPath(file.replaceAll('\\','/'));
         warn(`the brief mentions external path ${file}; this does not grant repository or host-file access`);

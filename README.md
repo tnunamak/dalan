@@ -153,10 +153,12 @@ Dalan is a small program on your computer that sits between the two agents. It k
 | It can | It cannot, through Dalan |
 |---|---|
 | Read the text of the jobs you send | Read a repository you have not allowed |
-| Read files in the repositories you allow, except those that look like secrets, such as `.env` | See changes you have not pushed, unless your agent puts them in the job |
+| Read files in the repositories you allow, except files with a usual name for secrets, such as `.env` | See changes you have not pushed, unless your agent puts them in the job |
 | Send back a report or a patch | Change your files: you or your agent apply the patch |
 | Ask you a question, if it is an agent in the cloud, such as ChatGPT | Merge anything, ever |
 | On Linux, have Dalan run your tests, if you turn that on | Have Dalan run any other command, unless you add it |
+
+**Secrets in a repository.** Dalan withholds files with the usual names for secrets, such as `.env`, `prod.env`, `terraform.tfvars` or `serviceAccountKey.json`. In the files it does pass on, it hides the passwords and keys that it recognizes. Both work from a [list of names and shapes](docs/usage.md#what-counts-as-sensitive), so a secret with another name or shape can be read. Keep secrets out of the repository.
 
 An agent on your own computer is not locked in. It can do what it can do when you start it yourself; Dalan limits only what goes through Dalan. And every program that runs as you can use your Dalan as you.
 

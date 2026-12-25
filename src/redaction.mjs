@@ -7,7 +7,8 @@ import {crc32,gunzipSync,inflateRawSync} from 'node:zlib';
 // (*.test, *.example, *.invalid, *.localhost) are fixtures, so a test that writes one is not refused. The reserved
 // name must end the host (a path, port, query, quote or the end follows) and no later @ may follow before a space, path,
 // query or fragment; tabs and line breaks do not end the search, as URL parsers drop them. So u:p@x.test@real.host is refused.
-const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b/i;
+// SendGrid and Hugging Face keys have one exact length, so a name such as msg.id or hf_hub_download is none.
+const tokenFamilies=/(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|\bsk-[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|(?:xoxe\.)?(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}|xoxe-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|whsec_[A-Za-z0-9+/=_-]{8,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|(?:https:\/\/)?hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9_-]{20,}|\b1\/\/[A-Za-z0-9_-]{30,}|\b\d{8,10}:[A-Za-z0-9_-]{35}|\b[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b|(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_])/i;
 const passwordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])(?![^ \/?#]*@))[^\s\/]+/i;
 const refusablePasswordUrl=/(?<![a-z0-9+.-])\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]+@(?!(?:(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|example\.(?:com|org|net)|host\.docker\.internal)(?:[-_][a-z0-9_-]*)?\.?(?=$|[\/:?#\s"'`)\]>,;])|(?:[a-z0-9-]+\.)+(?:test|example|invalid|localhost)\.?(?=$|[\/:?#\s"'`)\]>,;]))(?![^ \/?#]*@))[^\s\/]+/i;
 const tokenContent=new RegExp(`${tokenFamilies.source}|${passwordUrl.source}`,'i');
@@ -545,7 +546,17 @@ const nonSecretKeyFields = new Set(['idempotency_key', 'cache_key', 'public_key'
 const credentialKeys = new Set(['auth', 'authorization', 'proxy_authorization', 'cookie', 'cookies', 'set_cookie', 'credential', 'credentials',
   'password', 'passwd', 'pwd', 'pass', 'passphrase', 'passcode', 'secret', 'token', 'otp', 'jwt', 'bearer', 'session', 'refresh', 'signature',
   'apikey', 'code_verifier', 'auth_code', 'authorization_code']);
-const credentialSuffix = /(?:^|_)(?:tokens?|secrets?|passwords?|passwd|api_?key|private_?key|access_?key|secret_?key|signing_?key|encryption_?key|credentials?|cookies?)$/;
+const credentialSuffix = /(?:^|_)(?:tokens?|secrets?|passwords?|passwd|api_?key|private_?key|access_?key|secret_?key|signing_?key|encryption_?key|credentials?|cookies?|auth_ident)$/;
+// Short endings, as in DB_PASS, MYSQL_PWD, admin_pw and SECRET_KEY_BASE. A "pass" is also a step or an outcome (render_pass,
+// tests_pass), and these words say so. Only the part after the last dot counts: result.pass is no DB_PASS.
+const shortSecretName = /[a-z0-9]_(?:pass|pwd|pw)$|(?:^|_)key_base$/;
+const ordinaryPass = new RegExp(`(?:^|_)(?:${['first|second|third|fourth|last|next|prev|previous|one|two|three|four|single|multi|double|nth|num|number|per|max|min|total|this|each|every|any|all|both|no|by|to|is|not|if|did|does|must|should|can|will',
+  'tests?|checks?|lint|build|suite|ci|quality|gate|initial|final|full|quick|fast|slow|dry|main|pre|post|warmup|cleanup|canary|worker|bridge|unconfirmed|partial',
+  'render|renderer|shader|shadow|light|lighting|geometry|color|colour|depth|bloom|blur|effect|compute|forward|backward|low|high|band|optimi[sz]er|optimi[sz]ation|opt|compiler|llvm|mlir|module|function|loop|analysis|lowering|transform|rewrite|codegen'].join('|')})_pass$`);
+const isShortSecretName = key => {
+  const name = fieldName(String(key).slice(String(key).lastIndexOf('.') + 1));
+  return shortSecretName.test(name) && !ordinaryPass.test(name);
+};
 const fieldName = key => String(key).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/[-.]/g, '_');
 const isSafeField = key => {
   const name = fieldName(key);
@@ -554,7 +565,7 @@ const isSafeField = key => {
 // A field name that marks its value as a credential, whatever the value looks like.
 export function isCredentialField(key) {
   const name = fieldName(key);
-  return !isSafeField(key) && (credentialKeys.has(name) || credentialSuffix.test(name));
+  return !isSafeField(key) && (credentialKeys.has(name) || credentialSuffix.test(name) || isShortSecretName(key));
 }
 
 // Values that are code or prose about a credential, not a credential: literals, numbers, placeholders, masks.
@@ -692,7 +703,9 @@ function namesCredential(value, separator, before, after) {
   return declared && (value.startsWith('/') || !bareWords(value, after)) && ((expressionStart.test(value) && (value.startsWith('/') || !bracketedValue(value))) || plainName.test(value) ||
     (/^[A-Za-z_$]+$/.test(value) && /^(?:[ \t]+(?:as|satisfies)\s|\s+(?:[?|&=<>]|!=|\.[A-Za-z_$]))/.test(after)));
 }
-const isValue = (key, value) => !headerName.test(key) && isCredentialField(key) && realValue(value);
+// OLD_PWD=$(pwd) and start_pwd="/srv/app" keep a folder.
+const folder = (key, value) => /_pwd$/i.test(key) && /^["']?(?:\$\(pwd\)|~?\/[\w./-]*)["']?$/.test(value) && !mixedRun(value);
+const isValue = (key, value) => !headerName.test(key) && isCredentialField(key) && realValue(value) && !folder(key, value);
 // True when the value reads as code. The text on both sides of the match says whether it is a declaration or goes on.
 // A block such as "auth:\n  password: ...": the value is the next name.
 const nextName = value => isCredentialField(/^["']?([A-Za-z][\w.-]*)["']?:$/.exec(value)?.[1] ?? '');
@@ -731,7 +744,7 @@ const lastPart = key => key.slice(Math.max(key.lastIndexOf('.'), key.lastIndexOf
 const withoutMarks = value => { let end = value.length; while (end > 0 && ',.;:)'.includes(value[end - 1])) end -= 1; return value.slice(0, end); };
 const names = key => isCredentialField(key) || isCredentialField(lastPart(key));
 // These names hold nothing but a secret. A "token", "session" or "pass" in code is often a word or a kind.
-const secretName = key => names(key) && /(?:pass(?:word|wd|phrase|code)|pwd|secret|(?:api|private|access|secret|signing|encryption)_?key)$/.test(fieldName(lastPart(key)));
+const secretName = key => names(key) && /(?:pass(?:word|wd|phrase|code)|[a-z0-9]_pass|pwd|_pw|secret|(?:api|private|access|secret|signing|encryption)_?key|key_base)$/.test(fieldName(lastPart(key)));
 // Flags with such a word that take no secret: a count, an identifier or a kind, a reference, an action (--rotate-token).
 const plainFlag = /^(?:session|auth|refresh|signature)$|(?:tokens|secrets)$|^(?:no|with|without|reset|rotate|print|show|reject|ask|use|skip|require|allow|disable|enable|generate|create|list|delete|revoke)_/;
 const commonWord = /^(?:an?|and|any|are|argument|as|ascii|at|base64(?:url)?|basic|be|before|bigint|binary|boolean|but|by|can|does|email|empty|error|field|flag|flags|for|from|function|given|has|hashed|hex|hidden|if|in|input|instead|into|invalid|is|it|its|literal|may|missing|must|not|nullable|number|object|of|on|only|option|optional|or|parameter|required|should|so|string|symbol|text|than|that|the|then|this|to|undefined|unless|unsupported|updates|use|used|uses|using|utf-?8|value|via|was|when|where|which|will|with|without)$/i;
@@ -750,10 +763,15 @@ const algorithm = /^(?:[a-z]|sha|md|utf|base|rs|es|hs|ps|aes|ed|rsa|oauth|http|i
 const likelyValue = value => value.length >= 8 && !/\s|:\/\/|^\d{4}-\d\d-\d\d|^[A-Z]+(?:_[A-Z\d]+)+$|^[a-z][\w-]*\.[a-z]{2,}\//.test(value) && secretValue(value) &&
   (randomLetters(value) || value.split(/[-_./:,@]/).some(part => part.length >= 5 && mixed(part) && !algorithm.test(part)));
 const oneWord = value => !/\s/.test(value) && secretValue(value) && !commonWord.test(value) && !outcome.test(value);
+// The password in an address. One for a real host is hidden with its whole address (passwordUrl). What is left has no user name
+// (redis://:VALUE@host), or a local or example host, where only a value that looks made up counts: user:password@localhost stays.
+const localHost = /^@(?:(?:tcp|udp|unix)\()?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|db|postgres|mysql|redis|mongo|host\.docker\.internal|(?:[\w-]{1,60}\.){0,4}(?:example(?:\.(?:com|org|net))?|test|invalid|localhost))(?![\w.-])/i;
+const samplePassword = /^(?:pass(?:word)?|postgres|mysql|redis|root|admin|user|secret|test|example|changeme)[-_]?\d{0,4}$/i;
+const addressPassword = (value, after) => !samplePassword.test(value) && (likelyValue(value) || (secretValue(value) && !localHost.test(after)));
 const inCode = (key, value) => names(key) && (secretName(key) ? oneWord(value) : likelyValue(value));
 
 // Only a name with one of these words is read at all, which keeps a text full of other names fast.
-const nameWord = String.raw`(?=[\w.$-]{0,120}?(?:pass|pwd|secret|token|key|credential|cookie|session|auth|refresh|signature|bearer|otp|jwt|code_verifier))`;
+const nameWord = String.raw`(?=[\w.$-]{0,120}?(?:pass|pw|secret|token|key|credential|cookie|session|auth|refresh|signature|bearer|otp|jwt|code_verifier))`;
 // Where a word begins, also straight after a line break that is written as \n.
 const edge = String.raw`(?:(?<![\w.$-]|\\(?=[nrt]))|(?<=\\[nrt]))`;
 const nameAt = String.raw`${edge}${nameWord}(?<name>[A-Za-z_$][\w.$-]*)`;
@@ -775,6 +793,11 @@ const valueShapes = [
   // curl -u user:VALUE
   { at: String.raw`${edge}curl\s(?:${program})?(?:-[A-Za-z]{0,6}[uU]|--(?:proxy-)?user)[ \t=]{0,9}(?=\S)`, afterColon: true, hide: (_, value) => secretValue(value) },
   { at: String.raw`(?:^|\n|\\n)[ \t+>-]{0,40}ENV[ \t]{1,9}${nameWord}(?<name>[A-Za-z_][\w.-]*)[ \t]{1,40}`, word: /()((?:(?!\\n)[^\r\n])+)/y, hide: ({ name }, value) => isCredentialField(name) && secretValue(value) },
+  // redis://:VALUE@host, postgres://app:VALUE@localhost, app:VALUE@tcp(host:3306)
+  { at: String.raw`(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}:\/\/[^\s:@\/"'\`]{0,100}:(?=[^\s@\/"'\`]{1,300}@)`, word: /()([^\s@\/"'`]{1,300})/y, hide: (_, value, open, after) => addressPassword(value, after) },
+  { at: String.raw`(?<![\w.:\/-])[\w.-]{1,60}:(?=[^\s@"'\`]{1,200}@(?:tcp|udp|unix)\()`, word: /()([^\s@"'`]{1,200})/y, hide: (_, value, open, after) => addressPassword(value, after) },
+  // DefaultEndpointsProtocol=https;AccountName=a;AccountKey=VALUE
+  { at: String.raw`\bAccountKey=(?=[a-z0-9+\/]{40})`, word: /()([A-Za-z0-9+/]{40,200}={0,2})/y, hide: (_, value) => secretValue(value) },
   // name := "VALUE", name["key"] = "VALUE", const name string = "VALUE", string Name { get; } = "VALUE"
   { at: String.raw`${nameAt}(?:[ \t]{0,9}:=|\\{0,3}["']\][ \t]{0,9}=|[ \t]{1,9}string[ \t]{0,9}=|[ \t]{0,9}\{[ \t]{0,9}get;[^{}\n]{0,30}\}[ \t]{0,9}=|[ \t]{0,9}[:][ \t]{0,9}(?:&(?:'static )?str|(?:Final\[)?str\]?|String\??|(?:Optional|Secret)[<\[]\w{1,20}[>\]])[ \t]{0,9}=)[ \t]{0,9}${openQuote}`,
     hide: ({ name }, value) => names(name) && secretValue(value) },

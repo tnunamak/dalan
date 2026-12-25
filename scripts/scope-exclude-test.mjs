@@ -467,8 +467,20 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.match(storedMany.brief, /, and 5 more\./);
   const { scope_excluded: _manyExcluded, ...manyResubmit } = storedMany;
   assert.equal(validateSubmission(manyResubmit, { scanInput: manyScan }).brief, storedMany.brief, '", and N more" note resubmits unchanged');
-  assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read .env.example first.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
+  assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read .env first.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
   assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation', brief: `Read codex-rs/core/.env first.${storedImpl.brief.slice(storedImpl.brief.indexOf('\n\nBridge scope note:'))}` }), { scanInput: scan }), /hard sensitive path exclusion/, 'requester prose before the bridge suffix still refuses'); }
+// A template is an ordinary file: a job may name it, read it and change it.
+{ const templates = ['app/.env.example', 'app/main.js', 'app/prod.env', 'app/terraform.tfvars'], tree = () => ({ files: templates, diffFiles: [], diff: '', symlinks: [] });
+  const add = validateSubmission(task(['app'], { execution_scope: 'implementation', brief: 'Add PORT to app/.env.example and mention it in app/main.js.' }), { scanInput: tree });
+  assert.deepEqual(add.scope_excluded.map(entry => entry.path), ['app/prod.env', 'app/terraform.tfvars'], 'the template stays, the filled-in files are withheld');
+  assert.deepEqual(validateSubmission(task(['app/.env.example'], { brief: 'Read it.' }), { scanInput: tree }).scope_paths, ['app/.env.example']);
+  // The newer names refuse no job that only mentions them: the file stays withheld. Naming one as a path still refuses.
+  for (const brief of ['The app reads process.env at the start.', 'Say in app/main.js that settings come from terraform.tfvars.', 'Document app/prod.env in app/main.js.', 'Use env.production in the build.']) {
+    const job = validateSubmission(task(['app'], { execution_scope: 'implementation', brief }), { scanInput: tree });
+    assert.ok(job.scope_excluded.some(entry => entry.path === 'app/prod.env'), brief);
+  }
+  for (const file of ['app/prod.env', 'app/terraform.tfvars']) assert.throws(() => validateSubmission(task([file], { execution_scope: 'implementation' }), { scanInput: tree }), /hard sensitive path exclusion/, file);
+  assert.throws(() => validateSubmission(task(['app'], { execution_scope: 'implementation', output_paths: ['app/stage.env'] }), { scanInput: tree }), /sensitive/); }
 // A suffix look-alike that is not builder-shaped is requester text: it is kept and scanned, never
 // silently stripped. A look-alike that exactly matches the builder output still strips (accepted).
 {
