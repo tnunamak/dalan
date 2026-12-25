@@ -1,5 +1,6 @@
 // Plain doctor: turn observed facts into the v3 W6.4 layers. Pure: no file, socket or database access.
 // A fact that was not observed leaves its layer 'unknown'; only an observed fault makes a layer 'blocked'.
+import { serviceInstallCommand } from './cli-name.mjs';
 import { MIN_FREE_BYTES_DEFAULT } from './disk-floor.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 import { clockStopRemedy } from './w4-clock.mjs';
@@ -48,7 +49,7 @@ export function buildDoctorLayers(facts) {
   // Nothing observed is `unknown`; `ok` needs both the storage and the schema observed.
   const storageObserved = typeof homeStorage?.supported === 'boolean', schemaObserved = Number.isSafeInteger(serviceSchema) && Number.isSafeInteger(supportedSchema);
   if (homeStorage?.supported === false) home.push({ ...finding('store_unsupported', 'blocked', 'storage_unsupported',
-    `move the home to a local, unsynced disk with ${cli} service install --home <new> and restore from a backup`), detail: homeStorageReason ?? 'home_storage_unsupported' });
+    `move the home to a local, unsynced disk with ${serviceInstallCommand(cli)} --home <new> and restore from a backup`), detail: homeStorageReason ?? 'home_storage_unsupported' });
   if (schemaObserved && serviceSchema > supportedSchema) home.push({ ...finding('store_unsupported', 'blocked', 'schema_newer_than_release',
     `update this CLI to the newer release with ${cli} service update --home ${homeArg}; never downgrade`), detail: `service schema ${serviceSchema} is newer than the ${supportedSchema} this CLI supports` });
   if (!home.some(f => f.id === 'store_unsupported')) {

@@ -2,7 +2,7 @@
 
 Install Dalan once to keep your MCP agent connected to your Mac or Linux computer. You do not need to run the trial first.
 
-Before you begin, [install the CLI and check its version](getting-started.md#install-the-cli). Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
+Before you begin, [install the CLI and check its version](getting-started.md#install-the-cli). A service needs that installation (`npm install -g @tnunamak/dalan`): `npx` keeps Dalan in a temporary folder, so `dalan service install` refuses to run from there. Your agent's account must allow custom MCP connectors. Run the commands below in an interactive shell under the account that will own the bridge.
 
 <a id="owner-setup"></a>
 

@@ -460,7 +460,14 @@ test('a person who has Dalan through npx only reads npx commands in advice, on t
   // The shared fixture launcher is the actual cached file, not a symlink out of it.
   const npx = { PATH: `${npxBin}${path.delimiter}/usr/bin${path.delimiter}/bin`, npm_command: 'exec' };
   const home = fresh('npx-only');
-  assert.match(dalan(['submit', '--brief', 'x'], home, npx).stderr, /run npx @tnunamak\/dalan service install --worker NAME, or npx @tnunamak\/dalan init /);
+  assert.match(dalan(['submit', '--brief', 'x'], home, npx).stderr, /run npm install -g @tnunamak\/dalan && dalan service install --worker NAME, or npx @tnunamak\/dalan init /);
+  // npx keeps the package in a cache, so no service is installed from it, and the two commands are printed as they must be typed.
+  const before = fs.readdirSync(home, { recursive: true });
+  const install = dalan(['service', 'install', '--worker', 'local', '--local'], home, npx);
+  assert.equal(install.status, 1);
+  assert.match(install.stderr, /^dalan: service: This Dalan was started with npx, [^\n]*nothing was installed\. [^\n]*\n {2}npm install -g @tnunamak\/dalan\n {2}dalan service install --worker local --local\n$/);
+  assert.equal(install.stdout, '');
+  assert.deepEqual(fs.readdirSync(home, { recursive: true }), before);
   const ask = env => spawnSync(process.execPath, [launcher(env), 'mcp'], { env: { ...process.env, HOME: home, DALAN_HOME: '', ...env }, encoding: 'utf8', timeout: 20_000,
     input: [['initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } }], ['tools/call', { name: 'dalan_status', arguments: {} }]]
       .map(([method, params], id) => `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`).join('') }).stdout;

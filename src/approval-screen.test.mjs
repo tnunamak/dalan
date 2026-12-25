@@ -171,12 +171,21 @@ test('a command names the bridge home when a bare one would act on another, and 
     // Every command that any help page names is one that works. ("the dalan entry" and "the dalan program" are not commands.)
     const pages = [['help'], ['help', '--all'], ['help', '--internal'], ['submit', '--help', '--all'], ...COMMANDS.map(({ name }) => [name, '--help'])].map(args => resolveHelp(args, { freeTextCommandHelp: true }).text);
     const under = pages.map(page => ownCommands(page, { HOME: home, DALAN_HOME: trial, ...npx }, npxScript));
-    assert.deepEqual(under.flatMap(page => page.split('\n')).filter(line => /(?<![\w@/.-])(?!(?<=\bthe )dalan (?:entry|program)\b)dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
+    const installFirst = 'npm install -g @tnunamak/dalan && dalan service install';
+    assert.ok(under.some(page => page.includes(`Install: ${installFirst} --worker NAME`)), 'a service needs an installed Dalan');
+    assert.deepEqual(under.flatMap(page => page.replaceAll(installFirst, '').split('\n')).filter(line => /(?<![\w@/.-])(?!(?<=\bthe )dalan (?:entry|program)\b)dalan [a-z<-]/.test(line)), [], 'plain commands in the help');
     assert.match(under[0], /\n.*npx @tnunamak\/dalan <command> --help/);
     assert.doesNotMatch(under[0], /DALAN_HOME='[^']*' npx @tnunamak\/dalan (help|--version|<command>)/);
     assert.equal(ownCommands('dalan --versions, dalan help2', { HOME: home, ...npx }, npxScript), 'dalan --versions, dalan help2');
     const typedHelp = spawnSync(process.execPath, [path.join(npxBin, 'dalan'), 'help'], { env: { HOME: home, ...npx }, encoding: 'utf8' }).stdout;
     assert.match(typedHelp, /npx @tnunamak\/dalan <command> --help/);
+
+    // An npx copy refuses to install a service, so that advice installs Dalan first, once.
+    const forNpx = text => ownCommands(text, { HOME: home, DALAN_HOME: trial, ...npx }, npxScript);
+    assert.equal(forNpx('Run `dalan service install --worker w` again.'), `Run \`${installFirst} --worker w\` again.`);
+    const told = 'Run:\n  npm install -g @tnunamak/dalan\n  dalan service install --worker w';
+    assert.equal(forNpx(told), told);
+    assert.equal(forNpx('use dalan service install|uninstall'), 'use npx @tnunamak/dalan service install|uninstall');
 
     const advice = 'Start it: `npx @tnunamak/dalan try --local`. Look with `dalan service status`, or run dalan get ID. The dalan word stays.';
     assert.equal(ownCommands(advice, { HOME: home, PATH: installed }, bin), advice);

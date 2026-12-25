@@ -18,7 +18,7 @@ import { forgetWakeAddress, keepWakeAddress } from './signal.mjs';
 import { loadCapacity } from './projects.mjs';
 import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched, sharedFolderRefusal } from './gozar-routes.mjs';
-import { cliCommand, onlyThroughNpx, shellQuote, typedCommand } from './cli-name.mjs';
+import { cliCommand, NPM_INSTALL_DALAN, onlyThroughNpx, packageInNpxCache, shellQuote, typedCommand } from './cli-name.mjs';
 import { ownCommands } from './connect-cli.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
@@ -1087,6 +1087,16 @@ export function rolesLeftLines(roles) {
   return lines;
 }
 
+// A new service starts from the package that installs it. npx keeps its packages in a cache that npm may change or clean, so
+// a service there could change version by itself or stop starting. A home that already has its package link is left to work as
+// before: nothing new would point into the cache, and an installed `dalan` hands its runs to that very package.
+function refuseNpxPackage(home, repo, args) {
+  if (!packageInNpxCache(repo) || fs.lstatSync(path.join(home, 'current'), { throwIfNoEntry: false })) return;
+  fail(`This Dalan was started with npx, which keeps it in a temporary folder that can change or go away. A service cannot run from there, so nothing was installed. Run these two commands instead:
+  ${NPM_INSTALL_DALAN}
+  ${typedCommand('dalan service install', args)}`);
+}
+
 export async function serviceMain(argv, seams = {}) {
   const [action, ...args] = argv;
   if (action === 'migrate-workers') {
@@ -1202,6 +1212,7 @@ export async function serviceMain(argv, seams = {}) {
   if (o.help) return serviceMain(['help'], seams);
   // The command to repeat, when the install has to stop for something the owner can fix.
   o.again = typedCommand(`${cliCommand(process.argv[1], seams.env ?? process.env)} service install`, args);
+  refuseNpxPackage(o.home, seams.repo ?? REPO, args);
   const out0 = seams.out ?? console.log;
   // v3 W6.1: same-UID standalone mode needs an explicit operator-trusted opt-in. The caveat comes before anything is written.
   if (!o.writeUnitsOnly || o.sameUidAccepted) {
