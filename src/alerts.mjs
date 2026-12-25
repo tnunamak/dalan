@@ -9,7 +9,7 @@ import os from 'node:os';
 import { loadRedeliveryLimits } from './store.mjs';
 import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
-import { runPickupDigests } from './pickup-digest.mjs';
+import { classifyDisposition, runPickupDigests } from './pickup-digest.mjs';
 
 function config() {
   const file=readEnv('DALAN_ALERTS_FILE')||defaultPath(os.homedir(),'.config/dot-bridge/alerts.env');
@@ -373,7 +373,11 @@ async function checkAlertsNow(store,log,ownerAttention,recoveryPoint) {
     } else if(old?.active) {
       if(old.attention_sent_at) {
         const idempotencyKey=`alert:recovery:${name}:${old.started_at??old.attention_sent_at}`;
-        if(!await send('Dalan recovered',`${name} resolved`,idempotencyKey))continue;
+        // Close the episode unless the recovered message certainly did not go out: an uncertain send may have
+        // arrived, and keeping the episode open would swallow every later occurrence of the condition.
+        // ('unconfirmed' is the boolean-only fallback above, where a false may still be an uncertain send.)
+        const recovered=await sendResult('Dalan recovered',`${name} resolved`,idempotencyKey);
+        if(classifyDisposition(recovered)==='retry'&&recovered.disposition!=='unconfirmed')continue;
       }
       store.db.prepare('UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,name);
     }

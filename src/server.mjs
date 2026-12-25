@@ -126,7 +126,7 @@ import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from '
 import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { parseWorkerPushAsk, checkWorkerPushAsk, previewWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
-import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
+import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldOwnerState, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
@@ -1033,6 +1033,8 @@ function verificationFields(requestId) {
   return evidence?{verification_evidence:evidence}:{};
 }
 function ownerStateRow(requestId) {
+  const held=heldOwnerState(store.db,requestId);
+  if(held)return held;
   const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
   let blocker_count=0,last_blocker=null;
   for(const {note} of store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').iterate(requestId)) {
@@ -4237,9 +4239,11 @@ const adminServer=http.createServer(async(req,res)=>{
         try { if(!store.hasAssignment(payload.request_id)) mutationMayHaveCommitted=false; } catch { /* unreadable store: stay unconfirmed */ }
         throw error;
       }
-      // Only a committed first replacement wakes the TARGET's already-attached waiter.
-      if(supersedes&&!result.duplicate) {
-        const targetId=supersedes.target_id,waiter=waiters.get(targetId);
+      // Only a committed first replacement wakes the TARGET's already-attached waiter; a correction that
+      // withdraws its prior job replaces it the same way, so its waiter wakes too.
+      const replacedId=supersedes?.target_id??(revises?.withdraw_prior?revises.prior_id:null);
+      if(replacedId&&!result.duplicate) {
+        const targetId=replacedId,waiter=waiters.get(targetId);
         if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,targetId); }
       }
       if(workerPushAsk&&!result.duplicate&&!dryRequested) store.recordWorkerPushAsk(payload.request_id,workerPushAsk.asked_by); // same synchronous step as the admission

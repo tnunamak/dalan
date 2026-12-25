@@ -247,7 +247,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
   return 'person';
 }
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
-import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
+import { assertHeldNotCancelled, cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import { OWNER_ABANDON_HOLD, ownerAbandonRoute, w1RetirementSchema, migrateW1Retirement, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
 import { installClockWitness, installStoreWitness, registerStoreWitness, openConfigWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, assertTenantGate, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, tenantGateRoom, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
@@ -463,7 +463,9 @@ export const validUntilOf=payload=>{const ms=typeof payload?.valid_until==='stri
 // The bridge's own lease expiry of one claim, fenced to the claim row it read (the sweep and a returning holder use this).
 const leaseExpiry=({claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms})=>
   ({actor:'system',reason:'lease_expired',fence:{claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms}});
-const expired=nowMs=>`(valid_until IS NOT NULL AND valid_until<='${iso(nowMs)}' AND NOT (COALESCE(valid_until_source,'')='queue_p90' AND request_id IN (SELECT request_id FROM claims)))`;
+// One shared rule for list, claim and sweep: an accepted answer ends the old deadline's effect (the job was started
+// in time and the answerer wants the work), so a job whose questions are all answered does not expire on valid_until.
+const expired=nowMs=>`(valid_until IS NOT NULL AND valid_until<='${iso(nowMs)}' AND NOT (COALESCE(valid_until_source,'')='queue_p90' AND request_id IN (SELECT request_id FROM claims)) AND NOT (request_id IN (SELECT request_id FROM job_questions WHERE answered_at IS NOT NULL) AND request_id NOT IN (SELECT request_id FROM job_questions WHERE answered_at IS NULL)))`;
 const live=nowMs=>`NOT ${expired(nowMs)} AND (request_id NOT IN (SELECT request_id FROM protocol_jobs) OR request_id IN (
   SELECT p.request_id FROM protocol_jobs p JOIN job_retention_policy r ON r.job=p.request_id
   WHERE CAST(json_extract(p.settings,'$.retain_until_ms') AS INTEGER)>'${nowMs}'
@@ -3275,6 +3277,7 @@ export class Store {
 
   submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null,action=null,requesterRoute=null,returnRequest=null,scopeApproval=null,checkPreparationEvidence=null,admissionDraft=null,placement=null) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
+    if(!this.hasAssignment(payload.request_id)) assertHeldNotCancelled(this.db,payload.request_id);
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
     if(subagentOptions?.id!==undefined&&(inheritedOwnerHash||Object.hasOwn(payload,'protocol')))
@@ -5234,7 +5237,7 @@ export class Store {
   holdExpiredForHolder(c) {
     if(!this.clockAllowsRelease()||!this.leaseExpired(c)||this.isProtocolJob(c.request_id)||this.expiredEpochReleasable(c)||
       this.stopUnprovedHold(c.request_id,c.claim_id)) return;
-    this.inTransaction(()=>this.abandonInTransaction(c.request_id,leaseExpiry(c)));
+    this.inTransaction(()=>this.abandonInTransaction(c.request_id,{...leaseExpiry(c),holderReturned:true}));
   }
   // The held run comes back under its own claim: it is the only run of this job, so it continues under the same epoch.
   // A native protocol grant never comes back to continue or renew: its fixed deadline ends its rights (v3:195, v3:412).
@@ -6171,6 +6174,12 @@ export class Store {
     this.answerQuestionInTransaction(id,questionId,text,false,authority);
     return record('answered');
   }
+  // History line for the shared expiry rule above: recorded once, when an answer is accepted on a job with a deadline.
+  noteAnswerEndsDeadline(id,questionId,claim) {
+    if(!this.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(id)?.valid_until) return;
+    if(this.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND reason LIKE 'deadline_ended_by_answer%'").get(id)) return;
+    this.lifecycle(id,'waiting','owner',`deadline_ended_by_answer:${questionId}`,claim);
+  }
   answerQuestionInTransaction(id,questionId,text,allowExactReplay=false,authority=undefined) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     this.assertAnswerAuthority(id,questionId,authority);
@@ -6190,6 +6199,7 @@ export class Store {
       if(question.answered_at!==null) throw questionError('ALREADY_ANSWERED','question already has an answer');
       if(park.state!=='parked'||this.nowMs()>=park.expires_ms) throw staleQuestion();
       const result=answerParkedInTransaction(this,park,text,hash(text));
+      this.noteAnswerEndsDeadline(id,questionId,{claim_id:park.claim_id,epoch:park.epoch});
       this.notifyQuestionDecision(id,questionId,{worker:question.worker,epoch:park.epoch},false);
       this.recordModelAnswerEffect(id,question);
       // The answered job is ready again. If it already waits in the queue (the fence freed its asking run), wake the workers.
@@ -6202,6 +6212,7 @@ export class Store {
     const answerDigest=hash(text);
     this.db.prepare('UPDATE job_questions SET answer=?,answered_at=?,answer_digest=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),answerDigest,id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
+    this.noteAnswerEndsDeadline(id,questionId,claim);
     this.notifyQuestionDecision(id,questionId,claim,false);
     this.recordModelAnswerEffect(id,question);
     return {request_id:id,question_id:questionId,answered:true,answer_digest:answerDigest};
@@ -8088,7 +8099,8 @@ export class Store {
   // stopped: the exact run {claim_id,epoch} whose command the owner's own program on this computer has proved ended (`dalan worker
   // run`, after a cut). Its deadline then protects nothing, so it ends with the claim, as at a voluntary release. A job that has
   // passed to another run is refused.
-  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null,stopped=null}={}) {
+  // holderReturned: the holder itself calls. The time that a restart gives it to come back is over then, as it is back.
+  abandonInTransaction(id,{actor='operator',reason='abandoned',fence=null,requeued=null,stopped=null,holderReturned=false}={}) {
     if(!this.db.isTransaction) throw new Error('claim abandonment requires a transaction');
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
@@ -8098,7 +8110,7 @@ export class Store {
     if(fence && (a.status!=='claimed'||!old||old.claim_id!==fence.claim_id||old.epoch!==fence.epoch||
       old.lease_deadline_at!==fence.lease_deadline_at||old.lease_boot_id!==fence.lease_boot_id||
       old.lease_deadline_monotonic_ms!==fence.lease_deadline_monotonic_ms||
-      !this.leaseExpired(old)||this.heldAfterStart(old,this.handoffAwaitingStart(old)))) return null;
+      !this.leaseExpired(old)||!holderReturned&&this.heldAfterStart(old,this.handoffAwaitingStart(old)))) return null;
     const at=this.stamp();
     // Only the bridge's own expiry path (actor system) is an expiry; an operator abandon is an owner action whatever its reason.
     const expired=actor==='system'&&reason==='lease_expired'&&this.leaseExpired(old);
@@ -10689,7 +10701,7 @@ export class Store {
     this.settleDelegatedLanding();
     const blocked=this.destinationBlockRecheck();
     const liveOnly=t3DryRun||t3DeliveryDryRun()?` AND NOT (${T3_OWNER_NOTICE})`: '';
-    return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED}${liveOnly} ORDER BY next_at,created_at,id`)
+    return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED} AND NOT EXISTS(SELECT 1 FROM job_deletions WHERE request_id=notifications.request_id)${liveOnly} ORDER BY next_at,created_at,id`)
       .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
@@ -10699,7 +10711,7 @@ export class Store {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
     if(!Number.isInteger(limit)||limit<1||limit>25) throw new Error('invalid reconciliation batch limit');
     const liveOnly=excludeFixtureT3?` AND NOT (${T3_OWNER_NOTICE})`: '';
-    return this.db.prepare(`SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?)${liveOnly} ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC LIMIT ?`).all(now,iso(now-60000),limit);
+    return this.db.prepare(`SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) AND NOT EXISTS(SELECT 1 FROM job_deletions WHERE request_id=notifications.request_id)${liveOnly} ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC LIMIT ?`).all(now,iso(now-60000),limit);
   }
   fixtureT3AckBatch(after=null,now=this.nowMs()) {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];

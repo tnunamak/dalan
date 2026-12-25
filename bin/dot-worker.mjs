@@ -252,7 +252,7 @@ const publicationOpShape=op=>!!op&&typeof op==='object'&&!Array.isArray(op)&&typ
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
-function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue,onOption}) {
+function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue,onOption,helpCommand='dalan'}) {
   let id;
   for(let i=0;i<args.length;i++) {
     const arg=args[i];
@@ -261,9 +261,9 @@ function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleI
     if(requestId&&positionalRequestId(arg)) {
       if(id===undefined) { id=arg; continue; }
       if(multipleIds) continue;
-      if(strictPositionals) throw new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
+      if(strictPositionals) throw new Error(`${name}: unexpected argument ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
     }
-    if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
+    if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: ${helpCommand} ${name} --help`);
   }
   return id;
 }
@@ -322,6 +322,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
     const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
       let out = '';
+      res.setEncoding?.('utf8');
       res.on('data', b => out += b);
       res.on('error',transportFailure);
       res.on('aborted',()=>transportFailure(new Error('admin response aborted')));
@@ -2025,7 +2026,9 @@ async function main() {
       break;
     }
     case 'apply': {
-      const id=refuseUnknownOptions('apply',{flags:['--json','--release','--dry-run'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
+      // A trial's advice must point at this bridge. Keep the existing non-trial and JSON wording.
+      const applyCli=json||!isTrialHome(home)?'dalan':dalanCommand();
+      const id=refuseUnknownOptions('apply',{helpCommand:applyCli,flags:['--json','--release','--dry-run'],values:['--dir'],requestId:true,strictPositionals:true,validateValue:(_flag,value)=>{
         if(!value||value.startsWith('--')) throw new Error('--dir requires a path');
       }});
       if(!id) throw new Error('apply requires request id (optional --dir PATH, default the current directory; --dry-run writes nothing; --release gives up an uncertain apply)');
@@ -2051,7 +2054,7 @@ async function main() {
         result={request_id:id,applied:false,dry_run:true,dir:top,files,...(artifact?{artifact_id:artifact}:{})};
         const warning=warnLater(result);
         if(!json) { result=`would apply ${files.length} file${files.length===1?'':'s'} in ${top}; nothing was written or recorded\n${files.map(f=>'  '+f).join('\n')}${warning}`
-          +(artifact?`\nTo read the patch first: dalan artifact ${artifact} --output NEW_FILE`:''); plainOutput=true; }
+          +(artifact?`\nTo read the patch first: ${applyCli} artifact ${artifact} --output NEW_FILE`:''); plainOutput=true; }
       };
       if(got.report?.workspace_evidence?.local_attachment) {
         // A job that used sent local changes applies only onto a checkout that still holds exactly those changes.
@@ -2063,13 +2066,13 @@ async function main() {
       }
       // A job revised before any reservation is refused here, and again by the bridge when the apply is reserved. An open
       // reservation is not trusted from this read: it may have been released or taken over since, so every run reserves.
-      if(got.revised_by&&!open) throw Object.assign(new Error(`${id} was revised by ${got.revised_by.request_id}; its patch is not applied. Apply the patch of ${got.revised_by.request_id} instead (dalan get ${got.revised_by.request_id}).`),{local_code:'stale_revision'});
+      if(got.revised_by&&!open) throw Object.assign(new Error(`${id} was revised by ${got.revised_by.request_id}; its patch is not applied. Apply the patch of ${got.revised_by.request_id} instead (${applyCli} get ${got.revised_by.request_id}).`),{local_code:'stale_revision'});
       const ev=got.report?.workspace_evidence;
       let art=ev?.patch_artifact;
       const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'dot-apply-')), file=path.join(tmp,'patch.diff');
       const phase=(name,extra={})=>request('/decide','POST',{id,decision:'applied',phase:name,via:'apply',...extra},headers);
       const reserve=async()=>{ try { return await phase('reserve'); } catch(e) { if(e.local_code==='patch_artifact_mismatch'||(e.http_status===400&&/^stale_revision/.test(e.message))) throw e; throw new Error(`not applied: the bridge did not reserve the apply (${e.message}), so ${dir} is unchanged`); } };
-      const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but the bridge did not confirm it (${e.message}). ${id} still shows an apply in progress. Run dalan apply ${id} again: if the tree still holds the patch it confirms without writing.`); } };
+      const confirm=async attempt=>{ try { return await phase('confirm',{attempt}); } catch(e) { throw new Error(`the patch is in ${dir}, but the bridge did not confirm it (${e.message}). ${id} still shows an apply in progress. Run ${applyCli} apply ${id} again: if the tree still holds the patch it confirms without writing.`); } };
       try {
         let patch;
         if(art?.artifact_id&&art.size) {
@@ -2106,7 +2109,7 @@ async function main() {
           // there is nothing to compare.
           let recheckedCorrection;
           if(!got.revised_by) {
-            const stuck=`The reservation is still open; to give up without applying run: dalan apply ${id} --release (it changes no file).`;
+            const stuck=`The reservation is still open; to give up without applying run: ${applyCli} apply ${id} --release (it changes no file).`;
             if(art.sha256&&createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error(`not applied: patch sha256 does not match the recorded digest\n${stuck}`);
             const {baseProblem}=await import('../src/patch-apply.mjs');
             const problem=patchArgs.baseSha?baseProblem(dir,patchArgs.baseSha):'no base commit is recorded for this result';
@@ -2127,11 +2130,11 @@ async function main() {
           }
           catch(e) {
             if(!/^stale_revision/.test(e.message)) throw e;
-            const correction=recheckedCorrection??got.revised_by?.request_id??/revised by (\S+?);/.exec(e.message)?.[1]??'(see dalan get '+id+')';
+            const correction=recheckedCorrection??got.revised_by?.request_id??/revised by (\S+?);/.exec(e.message)?.[1]??'(see '+applyCli+' get '+id+')';
             const keepDir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-revised-')), keep=path.join(keepDir,`${id}.diff`); fs.writeFileSync(keep,patch,{mode:0o600,flag:'wx'});
             throw Object.assign(new Error(`${e.message}\nThe working tree contains the superseded patch from request ${id}; the correction is ${correction}. Nothing was recorded and the reservation is still open.\n`
               +`To undo it: git -C ${quotePath(worktreeRoot(dir)??dir)} apply -R ${quotePath(keep)}\n`
-              +`Or run dalan apply ${id} --release (it changes no file), then revert the files by hand.`),{local_code:'stale_revision'});
+              +`Or run ${applyCli} apply ${id} --release (it changes no file), then revert the files by hand.`),{local_code:'stale_revision'});
           }
           try { files=listPatchFiles(worktreeRoot(dir)??dir,patch); } catch { files=[]; } // for the warning below only
           if(reserved.state!=='applied') { const decided=await confirm(reserved.attempt); result={request_id:id,applied:true,dir,files,already_present:true,decision:decided.decision}; }
@@ -2150,8 +2153,8 @@ async function main() {
               +`Files the patch touches: ${names.join(', ')||'(not listed)'}.\n`
               +`To recover: (1) inspect them: git -C ${quotePath(top)} diff -- ${list}\n`
               +`  (2) restore them: git -C ${quotePath(top)} checkout -- ${list}  (this discards edits to those files only; delete any of them that the patch created, and keep unrelated edits)\n`
-              +`  (3) run: dalan apply ${id} --dir ${quotePath(dir)}\n`
-              +`To give up without applying: dalan apply ${id} --release (it changes no file).`);
+              +`  (3) run: ${applyCli} apply ${id} --dir ${quotePath(dir)}\n`
+              +`To give up without applying: ${applyCli} apply ${id} --release (it changes no file).`);
           }
           const reserved=await reserve();
           if(reserved.state==='applied') { files=applyPatch(patchArgs); written=true; result={request_id:id,applied:true,dir,files,decision:'applied'}; }
@@ -2159,7 +2162,7 @@ async function main() {
             try { files=applyPatch(patchArgs); written=true; }
             catch(e) {
               let released=true; try { await phase('release',{attempt:reserved.attempt,reason:`apply_failed: ${e.message}`.slice(0,500)}); } catch { released=false; }
-              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run dalan apply ${id} --release, or run it again.`}`),{local_code:'apply_failed'});
+              throw Object.assign(new Error(`apply_failed: ${e.message}${released?`. ${id} is not applied and can be applied again.`:`. The bridge could not be told; ${id} still shows an apply in progress: run ${applyCli} apply ${id} --release, or run it again.`}`),{local_code:'apply_failed'});
             }
             const decided=await confirm(reserved.attempt);
             result={request_id:id,applied:true,dir,files,already_present:false,decision:decided.decision};

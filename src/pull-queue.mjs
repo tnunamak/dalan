@@ -338,7 +338,9 @@ export class PullQueue {
       if(!row||!JSON.parse(row.routing).allowed_workers.includes(worker)) throw new Error('assignment not found');
       if(row.child_request_id) {
         if(row.worker!==worker||row.subject!==subject||row.connection_id!==(connectionId??null)||row.acquisition_id!==acquisitionId) throw new Error('work order already acquired');
-        if(this.store.get(id).status!=='claimed')throw new Error('assignment finished or cancelled');
+        const status=this.store.get(id).status;
+        if(status==='queued')throw new Error('assignment hold ended; job is queued again. Check the current queue for an authorized offer.');
+        if(status!=='claimed')throw new Error('assignment finished or cancelled');
         const receipt=JSON.parse(row.receipt),held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
         if(held?.claimant!==claimant||held?.lease_ms!==(leaseMs??this.store.limits.leaseMs))throw new Error('acquisition_id conflict');
         this.store.assertClaim(id,receipt.claim_id,subject,worker);
