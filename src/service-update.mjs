@@ -375,11 +375,16 @@ export function prune(home, active, previous, receiptRepo) {
   for (const name of dirs) if (!keep.has(name)) fs.rmSync(path.join(root, name), { recursive: true, force: true });
 }
 async function probeStarting(probe, home, receipt, healthTimeoutMs, { extraMs, pid, lookMs = SLOW_START_LOOK_MS }) {
-  let failure;
+  // One end for the whole wait. Asking for the process counts as waiting too, and nothing is asked once the time is over.
+  const end = performance.now() + healthTimeoutMs + extraMs, left = () => end - performance.now();
+  let failure, started = null;
   try { return await probeReady(probe, home, receipt, healthTimeoutMs); } catch (error) { failure = error; }
-  const started = extraMs > 0 ? await pid(receipt) : null;
-  for (const end = performance.now() + extraMs; started && performance.now() < end && await pid(receipt) === started;) {
-    try { return await probeReady(probe, home, receipt, Math.min(lookMs, Math.max(1, end - performance.now()))); }
+  if (extraMs <= 0) throw failure;
+  while (left() > 0) {
+    const now = await pid(receipt);
+    if (now === null || started !== null && now !== started || left() <= 0) break; // stopped, unknown or started again: no extra time
+    started = now;
+    try { return await probeReady(probe, home, receipt, Math.min(lookMs, left())); }
     catch { /* the first failure names the window that every update has */ }
   }
   throw failure;
