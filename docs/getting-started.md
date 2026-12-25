@@ -81,12 +81,21 @@ unset DALAN_HOME
 
 On Linux, including WSL, the service requires a running systemd user manager. If that is not available, use the [foreground trial](#2-try-it-in-one-command) instead. See [service prerequisites](service-setup.md#owner-setup).
 
-**If your agent runs on this computer** (Claude Code, Codex CLI, opencode), it needs no public address and no account:
+The install first says that programs running under your own account on this computer can use Dalan as you, and asks you to accept that: answer `y` to go on.
+
+**If your agent runs on this computer** (Claude Code, opencode), it needs no public address and no account. Two commands are enough. The first installs Dalan:
 
 ```sh
 dalan service install --worker assistant --local
-dalan connect start --worker assistant
 ```
+
+The second lets Dalan start your agent for each job. Leave it running in a terminal, and type the six characters it asks for once:
+
+```sh
+dalan worker run assistant -- claude -p --permission-mode acceptEdits
+```
+
+For opencode 2 the command after `--` is `opencode run --standalone --auto`; for opencode 1 leave out `--standalone`. The command runs with your own rights; read [Let Dalan start your agent for each job](worker-run.md) first. After a restart of the computer, start the second command again; it does not ask again while its sign-in lasts. If it says that a sign-in window is open already, stop it with Ctrl-C, run `dalan connect stop` and start it again. Then go on with [step 4](#send-jobs-from-your-local-agent).
 
 **If your agent is hosted** (ChatGPT, Claude, Muse), it reaches Dalan over a public HTTPS address:
 
@@ -95,9 +104,9 @@ dalan service install --worker assistant
 dalan connect start --worker assistant
 ```
 
-The install first says that programs running under your own account on this computer can reach Dalan's owner key, and asks you to accept that: answer `y` to go on. `connect start` then opens a sign-in window for 10 minutes. It prints the window's settings as JSON; without an error, the window is open. Run it again if the time is over.
+`connect start` opens a sign-in window for 10 minutes. It prints the window's settings as JSON; without an error, the window is open. Run it again if the time is over.
 
-For a hosted agent, the install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things first: a provider that keeps your address the same (the install names one with a free plan, and [this list](https://github.com/tnunamak/gozar/blob/main/docs/providers.md) says what each needs), or an HTTPS address you already run. The free addresses that `dalan try --public` uses end with the trial. See [service setup](service-setup.md#how-your-bridge-gets-a-public-address).
+The install shows each route it can use and asks before it opens one. A computer behind a home router needs one of two things first: a provider that keeps your address the same (the install names one with a free plan, and [this list](https://github.com/tnunamak/gozar/blob/main/docs/providers.md) says what each needs), or an HTTPS address you already run. The free addresses that `dalan try --public` uses end with the trial. See [service setup](service-setup.md#how-your-bridge-gets-a-public-address).
 
 The install writes the private connector URL to a file and prints the file's path. Read it, add it to your agent's MCP settings and start the agent's sign-in:
 
@@ -105,27 +114,21 @@ The install writes the private connector URL to a file and prints the file's pat
 cat ~/.local/share/dalan-service/resource-url
 ```
 
-**The shortest way for an agent on this computer** needs none of the rest of this step: let Dalan start the agent for each job. Leave this running in a terminal, and type the six characters it asks for once:
-
-```sh
-dalan worker run assistant -- opencode run --standalone --auto
-```
-
-For Claude Code the command after `--` is `claude -p --permission-mode acceptEdits`. The command runs with your own rights; read [Let Dalan start your agent for each job](worker-run.md) first.
-
-Otherwise, compare the code your agent's browser page shows with the code here:
+Compare the code your agent's browser page shows with the code here:
 
 ```sh
 dalan connect pending
 ```
 
-Only if they match, approve it. For a hosted agent, run this with your code:
+Only if they match, approve it with your code:
 
 ```sh
 dalan connect approve CODE --worker assistant
 ```
 
-For an agent on this computer, copy the command that `pending` prints after `APPROVE`: it also names the address the code goes back to, and the short form is refused. Each time, Dalan then asks you to type a few characters it shows; that is your approval.
+Dalan then asks you to type a few characters it shows; that is your approval.
+
+**If an agent on this computer signs in to Dalan by itself** (Codex CLI, for example), install with `--local` and then follow the same steps from `dalan connect start` on. To approve, copy the command that `pending` prints after `APPROVE`: it also names the address the code goes back to, and the short form is refused. See [local worker clients](worker-clients.md).
 
 Keep the connector URL and pairing codes private. Worker-specific steps are in the [worker guides](workers/README.md).
 
@@ -135,7 +138,13 @@ Keep the connector URL and pairing codes private. Worker-specific steps are in t
 
 You can skip this until after your first result: the first job below is sent from your terminal.
 
-Any agent that can run a shell command can use the `dalan` CLI directly. An agent that speaks MCP can use Dalan's local tools. For Cursor, Claude Desktop, Gemini CLI, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI, one command prints the exact entry for that client's settings file, and `--write` merges it without touching your other servers:
+Any agent that can run a shell command can use the `dalan` CLI directly. An agent that speaks MCP can use Dalan's local tools. For [Claude Code](clients/claude-code.md):
+
+```sh
+claude mcp add --scope user dalan -- "$(command -v dalan)" mcp
+```
+
+For Cursor, Claude Desktop, Gemini CLI, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI, one command prints the exact entry for that client's settings file, and `--write` merges it without touching your other servers:
 
 ```sh
 dalan setup --client cursor --write

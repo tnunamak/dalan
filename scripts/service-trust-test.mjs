@@ -61,7 +61,7 @@ try {
       '--home', path.join(root, 'text-home'), '--worker', 'dot', '--gozar', '--accept-same-uid'], seams(lines));
     assert.ok(lines.includes(SAME_UID_PLAN_LINE));
     // The four facts the owner accepts, in plain words: the account, who is trusted, what they can reach, and that nobody is kept apart.
-    for (const fact of [/runs? under your own user account/, /trusts everything that runs there/, /can read Dalan's owner key, and with that key can act as you/, /does not keep people or teams .* apart/]) assert.match(SAME_UID_PLAN_LINE, fact);
+    for (const fact of [/run under your account on this computer/, /every other program that runs there, your coding agents included, can use Dalan as you/i, /can read Dalan's owner key/, /does not keep people apart: do not install it on an account that you share/]) assert.match(SAME_UID_PLAN_LINE, fact);
     assert.doesNotMatch(SAME_UID_PLAN_LINE, /same-uid|standalone|operator|tenant|isolated|\bsafe|\bsecure/i);
   });
 
