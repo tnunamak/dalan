@@ -353,9 +353,24 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       stagedProof=checkCandidate(file);
     }
     if(stagedProof)return accept(stagedProof);
-    for(const copy of listCopies(dbFile,supported)) {
-      if(!copy.openable||!copy.encrypted)continue;
-      try { const proof=certify(copy.path); if(proof)return accept(proof); } catch { /* leave all retained copies untouched */ }
+    // A full look unpacks the whole copy, several GB each. The report-only check accepts only a backup with exactly the history that the newest
+    // backup record names (checkAdmissionSnapshot), and the header of a copy already says both. The header is not yet proved here, so it may
+    // only rule a copy out: one that says the right thing still gets the full look.
+    // An update makes its own backup just after it starts this service. When that one is recorded meanwhile, look again instead of making another.
+    const newestBackup=()=>{
+      if(!reportOnly)return null;
+      try { return latestBackupWitness(witnessRoot,homeIdOf(dbFile)); } catch { return null; /* the full look says what is wrong with the record */ }
+    };
+    for(let round=0,newest=newestBackup();round<3;round++) {
+      for(const copy of listCopies(dbFile,supported)) {
+        if(!copy.openable||!copy.encrypted)continue;
+        const header=newest&&readSealedHeader(copy.path)?.header;
+        if(newest&&(header?.kind!=='backup'||header.history_digest!==newest.history_digest))continue;
+        try { const proof=certify(copy.path); if(proof)return accept(proof); } catch { /* leave all retained copies untouched */ }
+      }
+      const now=newestBackup();
+      if(!now||now.witness_generation===newest?.witness_generation)break;
+      newest=now;
     }
     if(reportOnly)refuseWhileKeptCopyUnverified(root,parent);
     const name=`${path.basename(dbFile)}.backup-${stampOf(now())}.bak`;

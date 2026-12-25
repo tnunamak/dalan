@@ -362,6 +362,53 @@ test('the report-only check follows its witnessed copy while new jobs and claims
   assert.match(restoreDatabase(h.dbFile,proof.file,h).witness.message,/rollback_past_new_commit/);
 });
 
+test('after a restart the report-only check unpacks only a copy that can pass, and still uses the newest one',t=>{
+  const h=setup(t);
+  let n=0;
+  const later=day=>new Date(Date.parse('2026-01-01T00:00:00Z')+day*86_400_000);
+  const work=()=>{
+    const store=new Store(h.dbFile);
+    try { qualifyFixtureClock(store);store.submit({schema_version:1,request_id:'kept-copy-fixture-'+(++n),brief:'synthetic work',inputs:[],
+      expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'fixture-owner'); } finally {store.db.close();}
+  };
+  const old=[];
+  for(let day=1;day<=3;day++){old.push(backupDatabase(h.dbFile,{...h,now:later(day)}).path);work();}
+  const newest=backupDatabase(h.dbFile,h).path;
+  const looked=[],made=[];
+  const seams={preview(db,copy,options){looked.push(copy);return restoreDatabase(db,copy,options);},
+    backup(file,options){made.push(options.out);return backupDatabase(file,options);}};
+  assert.equal(verifyServiceRecoveryPoint({...h,reportOnly:true},seams).file,newest);
+  assert.deepEqual([looked,made],[[newest],[]],'the newest copy passes and no other is unpacked');
+  fs.renameSync(newest,path.join(h.home,'taken-away.bak'));
+  looked.length=0;
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},seams);
+  assert.equal(made.length,1,'without a copy that can pass, one new copy is made');
+  assert.deepEqual(looked.filter(file=>old.includes(file)),[],'the old copies are not unpacked for nothing');
+  assert.ok(old.every(file=>fs.existsSync(file))&&!old.includes(proof.file),'and none of them is removed');
+});
+
+test('a backup that an update records while the check looks is used, and no other one is made',t=>{
+  const h=setup(t);
+  const first=backupDatabase(h.dbFile,{...h,now:new Date(Date.now()-60_000)}).path;
+  let second=null;
+  const looked=[],made=[];
+  const proof=verifyServiceRecoveryPoint({...h,reportOnly:true},{
+    preview(db,copy,options){
+      looked.push(copy);
+      if(!second) {
+        const store=new Store(h.dbFile);
+        try { qualifyFixtureClock(store);store.submit({schema_version:1,request_id:'update-backup-fixture',brief:'synthetic work',inputs:[],
+          expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'fixture-owner'); } finally {store.db.close();}
+        second=backupDatabase(h.dbFile,{...h,managedUpdate:true}).path;
+      }
+      return restoreDatabase(db,copy,options);
+    },
+    backup(file,options){made.push(options.out);return backupDatabase(file,options);},
+  });
+  assert.equal(proof.file,second);
+  assert.deepEqual([looked,made],[[first,second],[]]);
+});
+
 test('startup replaces the manifest-less recovery gap and reuses the verified point on restart',async t=>{
   const h=setup(t);
   // Construct the manifest-less release format while keeping a genuine
