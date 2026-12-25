@@ -23,7 +23,7 @@ import { COMMAND_AT_LIMIT, COMMAND_SAID } from './release-end-context.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { sensitivePolicyPaths } from './submission-policy.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
-import { cliCommand } from './cli-name.mjs';
+import { cliCommand, serviceInstallCommand } from './cli-name.mjs';
 import { endCommand, startCommand } from './worker-command.mjs';
 import { signInEnding } from './client-approval.mjs';
 import { tryCommand } from './try-command.mjs';
@@ -244,7 +244,7 @@ export async function runWorker(options, deps = {}) {
     registerSecret(fs.readFileSync(path.join(configDir, 'operator.key'), 'utf8').trim());
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    throw new Error(`Dalan is not set up in ${home} yet. For a trial, run "${deps.cli ?? 'dalan'} try --local" in another terminal first, and wait until it shows the line that starts a worker. To set up a service that stays: ${dalan} service install --worker ${name}`);
+    throw new Error(`Dalan is not set up in ${home} yet. For a trial, run "${deps.cli ?? 'dalan'} try --local" in another terminal first, and wait until it shows the line that starts a worker. To set up a service that stays: ${serviceInstallCommand(dalan)} --worker ${name}`);
   }
   if (!workers.has(name)) throw new Error(`There is no worker named "${name}". Add it: ${dalan} worker add ${name}`);
   // Dalan's side reads the Dalan home, like every `dalan` command. Your command and your git get your own HOME back.
