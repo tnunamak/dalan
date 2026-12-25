@@ -110,6 +110,13 @@ if (help) {
   try {
     const result = await (await import('../src/service.mjs')).serviceMain(process.argv.slice(3));
     if (automaticRecovery && result?.outcome === 'held') process.exitCode = RECOVERY_HELD_EXIT;
+    if (process.argv[3] === 'update' && !process.argv.slice(4).includes('--help')) {
+      // Only a confirmed update or an unchanged current release is success.
+      // A check reports availability without promising a switch.
+      const outcomes = process.argv.slice(4).includes('--check')
+        ? ['up_to_date', 'update_available'] : ['up_to_date', 'updated'];
+      if (!outcomes.includes(result?.outcome)) process.exitCode = 1;
+    }
   }
   catch (error) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
