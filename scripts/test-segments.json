@@ -1005,6 +1005,7 @@
   "node --test src/worker-run-handover.test.mjs",
   "node --test src/worker-folder.test.mjs",
   "node --test src/agent-confinement.test.mjs",
+  "node --test src/reading-starts-nothing.test.mjs",
   "node --test src/worker-command-look.test.mjs",
   "node --test scripts/apply-trial-words-test.mjs",
   "node --test src/answered-job-not-listed.test.mjs",

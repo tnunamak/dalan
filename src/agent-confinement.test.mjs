@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { agentSignIn, behindShim, confined, confinementRefusal, macProfile, makeAgentHome, programRoots, removeAgentFolder } from './agent-confinement.mjs';
-import { readConfined } from './confined-reading.mjs';
+import { checked, readConfined, removeOldReadings } from './confined-reading.mjs';
 import { parseRunArgs, runWorker } from './worker-run.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 import { every, until } from './test-support/until.mjs';
@@ -138,13 +138,30 @@ test('reading a job\'s folder after the agent reaches nothing outside it', { ski
   fs.writeFileSync(path.join(folder, 'work', 'made'), 'x');
   assert.deepEqual(await read('folderLeft'), { kept: ['changed files: made'], ignored: '' });
   assert.match((await readConfined('folderPatch', [folder, start], { folder, mine, env: process.env, userHome: user })).patch, /^\+x$/m);
-  // The agent puts another repository of yours in the place of its own.
-  execFileSync('git', ['init', '-q', other]); git(other, 'commit', '-q', '--allow-empty', '-m', 'one'); git(other, 'branch', 'private-name');
-  git(other, 'fetch', '-q', path.join(folder, 'work'), 'HEAD');
-  fs.rmSync(path.join(folder, 'work', '.git'), { recursive: true });
-  fs.writeFileSync(path.join(folder, 'work', '.git'), `gitdir: ${path.join(other, '.git')}\n`);
-  await assert.rejects(read('folderLeft'), error => error.code === 'READING_FAILED' && !/private-name/.test(error.message + error.stderr));
-  assert.match((await folderCalls.folderLeft(folder, start, null, { ...process.env, HOME: user })).kept.join(), /private-name/, 'the control');
+  // Another folder is not there for the reading. The control reads it.
+  const there = await prepareFolder({ inputs: [] }, other, { ...process.env, HOME: user });
+  await assert.rejects(readConfined('folderLeft', [other, there, null], { folder, mine, env: process.env, userHome: user }), { code: 'READING_FAILED' });
+  assert.deepEqual(await folderCalls.folderLeft(other, there, null, process.env), { kept: [], ignored: '' }, 'the control');
+  // It can be stopped, and says too much to nobody.
+  await assert.rejects(readConfined('folderLeft', [folder, start, null], { folder, mine, env: process.env, userHome: user, signal: AbortSignal.abort() }), /it was stopped/);
+  const long = checked('folderLeft', { kept: Array(5000).fill('x'.repeat(5000)), ignored: '\u001b'.repeat(5000) });
+  assert.ok(long.kept.length === 20 && long.kept.every(text => text.length <= 1001) && long.ignored.length <= 1001);
+  // Every reading has a home of its own, which goes away; one of a run that was cut off goes at the next start.
+  assert.deepEqual(fs.readdirSync(mine), ['jobs']);
+  fs.mkdirSync(path.join(mine, 'reading-old')); removeOldReadings(mine);
+  assert.deepEqual(fs.readdirSync(mine), ['jobs']);
+});
+
+test('a link in the place of a folder that an agent may write in opens nothing', { skip }, async () => {
+  const user = scratchDir('shut-link-'), mine = path.join(user, 'mine'), folder = path.join(mine, 'jobs', 'one'), home = path.join(user, 'home'), key = path.join(user, 'key');
+  const start = await prepareFolder({ inputs: [] }, folder, { ...process.env, HOME: user }), options = { cwd: path.join(folder, 'work'), home, env: process.env, userHome: user };
+  fs.writeFileSync(key, 'FAKE-PRIVATE-KEY'); fs.mkdirSync(path.join(home, 'tmp'), { recursive: true });
+  const box = confined(['/bin/sh'], options); if (box.filter !== null) fs.closeSync(box.filter); // the control: with real folders it is made
+  fs.renameSync(home, `${home}-real`); fs.symlinkSync(user, home);
+  assert.throws(() => confined(['/bin/sh'], options), /home is not a folder any more/);
+  fs.renameSync(folder, `${folder}-real`); fs.symlinkSync(user, folder);
+  await assert.rejects(readConfined('folderLeft', [folder, start, null], { folder, mine, env: process.env, userHome: user }), /is not a folder any more/);
+  assert.equal(fs.readFileSync(key, 'utf8'), 'FAKE-PRIVATE-KEY');
 });
 
 test('the rules for a Mac deny the home folder, also one outside /Users, and allow the two folders', () => {
@@ -199,23 +216,42 @@ for (const shutIn of [true, false]) test(`${shutIn ? 'no program that the agent 
   spawnSync('git', ['-C', work, 'status', '--porcelain'], { env: { ...process.env, HOME: w.user } });
   assert.equal(fs.existsSync(path.join(w.user, 'after')), !shutIn);
   assert.deepEqual(['.git/config', 'lib/.git/config', 'lib/f'].map(name => fs.existsSync(path.join(work, name))), [!shutIn, !shutIn, true]);
-  assert.doesNotMatch(run.out(), /Do not use git/);
+  assert.equal(/Do not use Git in/.test(run.out()), shutIn && !linux, 'on a Mac a program that is left can write them again');
   removeAgentFolder(path.dirname(work));
 });
 
-// The agent puts another repository of the person's in the place of the job's. What Dalan then reads there would go into its report.
-const OTHER = user => `echo 'one more line' >> README.md; git -C '${user}/other' fetch -q "$PWD" HEAD; rm -rf .git; echo 'gitdir: ${user}/other/.git' > .git; echo finished`;
-for (const shutIn of [true, false]) test(`after the agent of a trial, Dalan ${shutIn ? 'reads no other repository of yours' : 'reads one with --unconfined (the control)'}`, { skip: shutIn && skip }, async t => {
-  const w = await trialWorld(OTHER), other = path.join(w.user, 'other');
-  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args]);
-  git('init', '-q', other); git('-C', other, 'commit', '-q', '--allow-empty', '-m', 'one'); git('-C', other, 'branch', 'private-name');
-  await w.send(t, 'edit');
-  const run = runner(t, w, { options: shutIn ? [] : ['--unconfined'] });
-  await run.says(/The work is kept in[^]*Not sent: .*\n/);
-  run.child.kill('SIGINT'); await run.exited;
-  assert.equal(/private-name/.test(run.out()), !shutIn, run.out());
-  for (const kept of jobFolders(w)) removeAgentFolder(path.join(w.runnerFiles, 'jobs', kept));
-  removeAgentFolder(other);
+// The protection is a fact of the folder. The next start has none here (it is hidden) and is asked for none, so all that it can do
+// with a folder of a shut-in agent is keep it. That it does not look shows that it would not look outside the protection either.
+const UNREAD = /The work is kept in .*\n +Not sent: what Dalan cannot read in it \(it is read only inside the protection, which does not work here/;
+const again = (t, w, hidden = true) => runner(t, w, { options: ['--unconfined'], env: hidden ? { DALAN_TEST_HIDE_BWRAP: '1' } : {} });
+const stopRunner = async run => { run.child.kill('SIGINT'); await run.exited; };
+test('after the runner stopped by itself, a kept folder is read only inside the protection, whatever the next start says', { skip: skip || !linux && 'only on Linux can the protection be hidden' }, async t => {
+  const w = await trialWorld(user => `${AFTER(user)}; exit 3`), id = await w.send(t, 'edit'), stopped = runner(t, w);
+  assert.equal(await stopped.exited, 1);
+  assert.match(stopped.out(), /The command ended at once with an error/);
+  await w.cli('cancel', id);
+  const record = path.join(w.runnerFiles, 'job.json'), saved = fs.readFileSync(record), [kept] = jobFolders(w), note = path.join(w.runnerFiles, 'folders', `${kept}.json`);
+  assert.deepEqual(JSON.parse(fs.readFileSync(note, 'utf8')), { shut_in: true });
+  const next = async (expected, hidden) => { fs.writeFileSync(record, saved); const run = again(t, w, hidden); await run.says(/Waiting for jobs/); await stopRunner(run); assert.match(run.out(), expected); };
+  await next(UNREAD);
+  await next(/Not sent: changed files: README\.md; files in the submodule folder lib/, false);
+  fs.rmSync(note); await next(UNREAD); // a note that was lost, or an older version's folder
+  fs.writeFileSync(note, '{"shut_in":false}'); await next(/Not sent: changed files: README\.md/); // the control
+  assert.equal(fs.existsSync(path.join(w.user, 'after')), false);
+  removeAgentFolder(path.join(w.runnerFiles, 'jobs', kept));
+});
+
+test('after the runner was killed during a job, the folder is read only inside the protection', { skip: skip || !linux && 'only on Linux can the protection be hidden' }, async t => {
+  const w = await trialWorld(() => `echo "one more line" >> README.md; exec sleep ${7654321}`), id = await w.send(t, 'edit'), killed = runner(t, w);
+  await until(() => jobFolders(w).some(name => { try { return /one more line/.test(fs.readFileSync(path.join(w.runnerFiles, 'jobs', name, 'work/README.md'), 'utf8')); } catch { return false; } }), every(50), { timeoutMs: 30_000, label: 'the change' });
+  const [kept] = jobFolders(w);
+  killed.child.kill('SIGKILL'); await killed.exited;
+  await w.cli('cancel', id);
+  const run = again(t, w);
+  await run.says(/Waiting for jobs/); await stopRunner(run);
+  assert.match(run.out(), /The job's folder is removed, and these changes with it: what Dalan cannot read in it|The work is kept in .*\n +Not sent: what Dalan cannot read in it/);
+  assert.doesNotMatch(run.out(), /changed files: README/);
+  if (jobFolders(w).includes(kept)) removeAgentFolder(path.join(w.runnerFiles, 'jobs', kept));
 });
 
 test('Claude Code in a trial gets its pass and no key; without a pass a person decides', { skip }, async t => {

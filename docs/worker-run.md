@@ -35,7 +35,9 @@ Beside `dalan try`, the command cannot change your other files or read your home
 
 **Its sign-in.** It gets none of your settings, and only a few of your environment variables, such as `PATH`, the language and a proxy. The address of a proxy can hold a password; the agent then knows it. opencode uses its free model. Claude Code gets the short-lived pass of its own sign-in, which ends by itself after some hours, and never a lasting key, also not one in your terminal such as `ANTHROPIC_API_KEY`. Without such a pass, or with one that ends too soon for a job, Dalan says so and asks whether Claude Code may work without the protection; the default answer is no. Another agent starts without a sign-in, so one that needs it stops at once and Dalan says why that can be.
 
-**After the agent,** Dalan reads the job's folder and makes the patch inside the same protection, there also without the network. Settings that the agent left for Git can therefore start nothing outside. A folder that is kept loses its Git settings and hooks, so that you can look at it with Git; its files, commits and stashes stay.
+**After the agent,** Dalan reads the job's folder and makes the patch inside the same protection, there also without the network. It uses Git with a repository and settings of its own, never with those that the agent left, so nothing of the job starts then. Dalan remembers this for each folder: a kept folder is read in the same way after a restart, also when you start the runner with `--unconfined`. Where the protection does not work, Dalan does not read such a folder; it keeps it and says so.
+
+A folder that is kept loses its Git settings and hooks; its files, commits and stashes stay. On Linux you can then look at it with Git, unless Dalan says that it could not remove them. **On a Mac, do not use Git in a kept folder:** a program that the agent left can write such settings again, and Git would start what they name. Open the files, or copy those that you want.
 
 **What is not closed:**
 

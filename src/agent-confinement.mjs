@@ -12,6 +12,13 @@ import { BWRAP } from './lent-wrapper.mjs';
 import { registerSecret } from './redaction.mjs';
 
 const real = file => { try { return fs.realpathSync(file); } catch { return null; } };
+// The path of a folder that an agent may be allowed to write in: its real parent plus its own name. A link in its place is refused, so
+// the rules made from this path can never open what a link leads to.
+function ownPlace(dir) {
+  const place = path.join(fs.realpathSync(path.dirname(dir)), path.basename(dir));
+  if (!fs.lstatSync(place, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${dir} is not a folder any more`);
+  return place;
+}
 const inside = (file, folder) => file === folder || file.startsWith(`${folder}/`);
 
 // Only these variables reach the agent: any other can hold a key, or name a place that it does not see.
@@ -166,7 +173,11 @@ export function removeAgentFolder(dir, platform = process.platform) {
   }
   const open = folder => { if (!fs.lstatSync(folder).isDirectory()) return; fs.chmodSync(folder, 0o700); for (const entry of fs.readdirSync(folder, { withFileTypes: true })) if (entry.isDirectory()) open(path.join(folder, entry.name)); };
   try { fs.rmSync(dir, { recursive: true, force: true }); }
-  catch { open(dir); fs.rmSync(dir, { recursive: true, force: true }); }
+  catch {
+    try { open(dir); } catch { /* a path too long for this way; rm below goes folder by folder */ }
+    spawnSync('/bin/rm', ['-rf', '--', dir], { stdio: 'ignore', timeout: 600_000 });
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })) throw new Error('a part of it cannot be removed');
+  }
 }
 
 // The command as it is started: { argv, env, filter }. On Linux `filter` is an open file that the command gets as its
@@ -174,7 +185,7 @@ export function removeAgentFolder(dir, platform = process.platform) {
 // the program: a file of yours in it, such as a script or a settings file, can be read. The job's text is never in it. `folders`
 // can be read too.
 export function confined(argv, { cwd, home, env, userHome, named = [], folders = [], signIn = {}, network = true, platform = process.platform }) {
-  [cwd, home] = [fs.realpathSync(cwd), fs.realpathSync(home)];
+  [cwd, home] = [ownPlace(cwd), ownPlace(home)];
   const PATH = (env.PATH ?? '').split(path.delimiter).filter(path.isAbsolute);
   argv = [behindShim(argv[0], env, userHome), ...argv.slice(1)];
   const { roots, links } = programs(argv[0], PATH);
@@ -214,8 +225,11 @@ tries(() => fs.writeFileSync('../closed', 'changed')); tries(() => fs.writeFileS
 const say = ok => { console.log(ok ? 'shut' : 'open'); process.exit(); };
 if (!shut || process.platform !== 'linux') say(shut);
 net.createServer().on('error', () => say(true)).listen('\\0dalan-try-' + process.pid, () => say(false));`;
+// Why there can be no protection on this computer at all, or null.
+export const noProtection = (platform = process.platform) => platform === 'linux' && (readEnv('DALAN_TEST_HIDE_BWRAP') === '1' || !fs.existsSync(BWRAP))
+  ? sandboxRefusal({ exists: file => file !== BWRAP && fs.existsSync(file) }) : null;
 export function confinementRefusal(program, { dir, env, userHome, platform = process.platform }) {
-  if (platform === 'linux' && (readEnv('DALAN_TEST_HIDE_BWRAP') === '1' || !fs.existsSync(BWRAP))) return sandboxRefusal({ exists: file => file !== BWRAP && fs.existsSync(file) });
+  if (noProtection(platform)) return noProtection(platform);
   const place = fs.mkdtempSync(path.join(dir, 'try-')), work = path.join(place, 'work');
   let home, box, result, untouched;
   try {
@@ -227,8 +241,7 @@ export function confinementRefusal(program, { dir, env, userHome, platform = pro
     untouched = fs.readFileSync(path.join(place, 'closed'), 'utf8') === 'x' && !fs.existsSync(path.join(place, 'new'));
   } catch (error) { return error.message; } finally {
     if (box?.filter != null) fs.closeSync(box.filter);
-    if (home) removeAgentFolder(home, platform);
-    fs.rmSync(place, { recursive: true, force: true });
+    for (const dir of [home, place]) try { if (dir) removeAgentFolder(dir, platform); } catch { /* it holds nothing of anybody's */ }
   }
   if (result.status === 0 && result.stdout === 'shut\n' && untouched) return null;
   const seen = result.status === 0 ? { status: 1, stderr: 'a test could reach a file or program outside the folder' } : result;

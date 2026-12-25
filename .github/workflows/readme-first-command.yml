@@ -2,7 +2,7 @@ name: README first command
 # What a visitor copies first from README.md must work on a machine that has never had Dalan.
 on:
   pull_request:
-    paths: [README.md, .github/readme/step1.py, .github/workflows/readme-first-command.yml, src/agent-confinement.mjs, src/confined-reading.mjs, src/confined-reading-child.mjs, src/worker-folder.mjs, src/worker-run.mjs]
+    paths: [README.md, .github/readme/step1.py, .github/workflows/readme-first-command.yml, src/agent-confinement.mjs, src/confined-reading.mjs, src/confined-reading-child.mjs, src/plain-git-folder.mjs, src/worker-folder.mjs, src/worker-run.mjs]
   schedule:
     - cron: '17 9 * * 1'
   workflow_dispatch:
