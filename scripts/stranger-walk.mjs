@@ -232,7 +232,8 @@ function walker({ spec, home, commands, markdown, account }) {
   // decide. Both agents are played here: `work` is the other one. Everything between them is Dalan's.
   const fixShop = async (shop, trial, work) => {
     const file = path.join(shop, 'src/cart.js'), broken = fs.readFileSync(file, 'utf8');
-    const tests = async () => { const run = shell('npm test', { cwd: shop }); const code = await finish(run, 60_000); return `${code === 0} ${/pass (\d+)/.exec(run.text)?.[1]}`; };
+    // A failing test prints its own stack trace, so `finish`, which allows none, is for Dalan's commands only.
+    const tests = async () => { const run = shell('npm test', { cwd: shop }); const code = await run.ended(60_000); return `${code === 0} ${/pass (\d+)/.exec(run.text)?.[1]}`; };
     expect(await tests() === 'false 1', 'the example project does not start with two failing tests of three');
     const id = `req_${randomUUID()}`, jobFile = path.join(home, 'walk-shop.json');
     fs.writeFileSync(jobFile, JSON.stringify({ schema_version: 1, request_id: id, brief: `npm test fails. Send back src/cart.js, repaired.\n\n${broken}`, inputs: [], expected_output: 'The whole file.', execution_scope: 'read-only' }));
@@ -242,7 +243,7 @@ function walker({ spec, home, commands, markdown, account }) {
     await work(id, repaired);
     const got = inTrial(`get ${id} --json`);
     expect(await finish(got, 60_000) === 0, 'the answer could not be read');
-    fs.writeFileSync(file, JSON.parse(got.text).report.result);
+    fs.writeFileSync(file, JSON.parse(got.text.slice(got.text.indexOf('{'))).report.result);
     expect(await tests() === 'true 3', 'the three tests do not pass with the answer');
   };
 
