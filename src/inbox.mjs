@@ -64,6 +64,9 @@ function ownerItem(state,v) {
         ? 'A human must take the required operator action.'
         : `dalan answer ${state.request_id} ${question.question_id} "..." --json`)]};
   }
+  // Dalan's own words, with those of the command quoted in them. The job waits until a person does one of the two.
+  if(v.command_failed) return {group:'question',...base,status:'blocker',text:v.command_failed.text,updated_at:v.command_failed.at,
+    next:[`start the runner again: dalan worker run ${v.target_worker} -- COMMAND`,`drop the job: dalan cancel ${state.request_id}`]};
   if(!['finished','cancelled','checking'].includes(state.status)&&v.unanswered_blocker) {
     const question=/^\s*QUESTION:/im.test(v.unanswered_blocker.text);
     const next=question?[

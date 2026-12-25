@@ -12,7 +12,6 @@ import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAtt
 import {canSee,choosableWorkers,isLender,ownWorkers} from './workers.mjs';
 import {repoConfirmed} from './scope-confirmation.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
-import {readOnlyWorkerMode} from './worker-mode.mjs';
 import {w1IsLegacyRow} from './w1-chooser.mjs';
 import {redactOutput} from './redaction.mjs';
 import {blockedReportReason} from './finish-result.mjs';
@@ -452,18 +451,30 @@ export function noteLateEnding(store,id,claimId,actor,words) {
 }
 export const LATE='[bridge] Ended late: ';
 
+// The last of a job's events that say whether Dalan's word to its sender still holds: a later run, or a move to another
+// worker, ends it. In the order of the job's events, not by the clock: two of them can carry the same time.
+const lastWordSql=(job,field='reason')=>`SELECT ${field} FROM lifecycle_events WHERE request_id=${job} AND (type='claimed' OR type='queued' AND reason GLOB 'handed_over to *'
+  OR type='attempt_expired' AND reason GLOB 'owner_told:*') ORDER BY id DESC LIMIT 1`;
+// Jobs whose command ended at once with an error and that wait since then: only a person can fix that. One row {n, oldest}.
+export const FAILED_COMMANDS_SQL=`SELECT count(*) n,min((${lastWordSql('a.request_id','at')})) oldest FROM assignments a
+  WHERE a.status='queued' AND (${lastWordSql('a.request_id')}) GLOB 'owner_told:not_started_*'`;
+
 // Dalan's last word on a job that waits or that it stopped, while it still holds: a message can fail to arrive.
 export function standingNotice(db,id,{status,cancelled_reason}) {
   if(!(['queued','claimed'].includes(status)||status==='cancelled'&&/^(safety_refusal|refusal|allowance_used_up):/.test(cancelled_reason??''))) return null;
   const row=db.prepare("SELECT note FROM progress WHERE request_id=? AND note LIKE '[bridge] BLOCKED: %' ORDER BY id DESC LIMIT 1").get(id);
   if(!row) return null;
-  // Of an open job, what was said before it changed worker or before a later run of it began is over. In the order of the
-  // job's events, not by the clock: two of them can carry the same time.
-  if(status!=='cancelled') {
-    const last=db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND (type='claimed' OR type='queued' AND reason GLOB 'handed_over to *' OR type='attempt_expired' AND reason GLOB 'owner_told:*') ORDER BY id DESC LIMIT 1").get(id);
-    if(!last?.reason?.startsWith('owner_told:')) return null;
-  }
+  // Of an open job, what was said before it changed worker or before a later run of it began is over.
+  if(status!=='cancelled'&&!db.prepare(lastWordSql('?')).get(id)?.reason?.startsWith('owner_told:')) return null;
   return row.note.slice('[bridge] BLOCKED: '.length);
+}
+
+// For the owner's inbox: the job's command ended at once with an error and nothing has run it since. Null otherwise.
+export function commandFailure(db,id,{status}) {
+  const last=status==='queued'?db.prepare(lastWordSql('?','reason,at')).get(id):null;
+  if(!last?.reason?.startsWith('owner_told:not_started_')) return null;
+  const said=standingNotice(db,id,{status}), end=said?.lastIndexOf(', so the job was not done.')??-1;
+  return {text:end>0?`${said.slice(0,end)}.`:'The command of its worker ended at once with an error.',at:last.at};
 }
 
 // The bridge's own messages to a sender, which carry no claim generation: 'refused' still counts after the job was stopped
@@ -581,7 +592,7 @@ const eligibleNow=(store,ledger,a,payload,from,to)=>!ledger?.attempts.some(x=>x.
   mayReceive(store,a,payload,from,to)&&!queueFull(store,ledger,a,to);
 // The workers not tried yet that may take the job now, those that listen first.
 function nextRoutes(store,ledger,a,payload,from) {
-  const listening=worker=>['push','poll'].includes(readOnlyWorkerMode(store.db,worker,store.nowMs()).evidenced_mode);
+  const listening=worker=>['push','poll'].includes(store.workerMode(worker).evidenced_mode);
   if(refusedOf(store.db,a.request_id)) return [];
   return ledger.routes.filter(route=>eligibleNow(store,ledger,a,payload,from,route.worker))
     .sort((x,y)=>listening(y.worker)-listening(x.worker));

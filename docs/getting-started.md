@@ -163,7 +163,7 @@ If `dalan worker run` is running, it takes the job by itself. Otherwise paste th
 
 ### 5. Get the result
 
-`dalan submit --wait` ends with the result as one line of JSON; the answer in it is `report_result`. To read it as text, or if you stopped waiting, run:
+`dalan submit --wait` ends with the answer. For a program (the output is no terminal, or `--json`) it is one line of JSON with the answer in `report_result`. If you stopped waiting, or to read it again, run:
 
 ```sh
 dalan wait REQUEST_ID

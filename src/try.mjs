@@ -408,8 +408,12 @@ export function finishedNotice(jobId, job) {
   if (job.report?.outcome !== 'completed') {
     return terminalSafe(`\nYour worker did not complete ${jobId}. Outcome: ${job.report?.outcome ?? 'unknown'}. Summary:\n${workerLines(job.report?.summary ?? job.report?.result ?? '(empty)')}`);
   }
-  return terminalSafe(`\n✔ Your worker finished ${jobId}. Report:\n${workerLines(job.report?.result ?? '(empty)')}`);
+  const report = workerLines(job.report?.result || '(empty)');
+  // The job asks for an exact phrase, so that this can be seen without judging the answer.
+  return terminalSafe(hasPhrase(job) ? `\n✔ Your worker finished ${jobId}. Report:\n${report}`
+    : `\nYour worker finished ${jobId}, but the job asked for the exact phrase "${REPORT}", and it is not in the report:\n${report}`);
 }
+const hasPhrase = job => String(job.report?.result ?? '').includes(REPORT);
 
 // Shared by runTry and its no-network regression: no non-completed report reaches ask or accept.
 export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, stopRequested, ownCommand }) {
@@ -418,7 +422,7 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   const answer = await ask('Accept this result? [y/N] ');
   if (exited() && !stopRequested()) return false;
   if (answer?.trim().toLowerCase() === 'y') { await accept(); say('Recorded as accepted.'); }
-  else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the bridge runs:\n${commandLine(ownCommand('decide', jobId, 'accepted'))}`);
+  else say(stopRequested() ? '\nNot recorded.' : `Not recorded. Decide later while the bridge runs:\n${commandLine(ownCommand('decide', jobId, hasPhrase(job) ? 'accepted' : 'not_useful'))}`);
   return true;
 }
 

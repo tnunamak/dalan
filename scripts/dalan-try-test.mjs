@@ -198,6 +198,24 @@ test('completed report notice and acceptance remain unchanged', async () => {
   assert.deepEqual(lines, [finishedNotice('req_fixture', job), 'Recorded as accepted.']);
 });
 
+test('a report without the phrase that the job asked for gets no tick, and the person is told before the question', async () => {
+  const review = async (result, reply) => {
+    const events = [];
+    await reviewFinishedJob('req_fixture', { status: 'finished', report: { outcome: 'completed', result } }, {
+      say: line => events.push(line), ask: async prompt => { events.push(prompt); return reply; }, accept: async () => { events.push('ACCEPTED'); },
+      exited: () => false, stopRequested: () => false, ownCommand: (...words) => `dalan ${words.join(' ')}`,
+    });
+    return events;
+  };
+  const missing = '\nYour worker finished req_fixture, but the job asked for the exact phrase "bridge first report", and it is not in the report:\n  | ';
+  assert.deepEqual(await review('Hello, I am here.', ''), [`${missing}Hello, I am here.`, 'Accept this result? [y/N] ',
+    'Not recorded. Decide later while the bridge runs:\n  dalan decide req_fixture not_useful']);
+  assert.deepEqual(await review('', 'y'), [`${missing}(empty)`, 'Accept this result? [y/N] ', 'ACCEPTED', 'Recorded as accepted.'], 'the decision stays with the person');
+  const [notice, , later] = await review('Here it is: "bridge first report".', '');
+  assert.match(notice, /^\n✔ Your worker finished req_fixture\. Report:/);
+  assert.match(later, /dalan decide req_fixture accepted$/);
+});
+
 const cleanEnv = extra => ({ PATH: process.env.PATH, HOME: realHome, NODE_OPTIONS: '--disable-warning=ExperimentalWarning', ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), ...extra });
 function startTry(args, { cwd = runCwd, env = {} } = {}) {
   const child = spawn(process.execPath, [dalanBin, 'try', ...args], { env: cleanEnv(env), cwd, stdio: ['pipe', 'pipe', 'pipe'] });

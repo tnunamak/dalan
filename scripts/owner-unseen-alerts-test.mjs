@@ -38,7 +38,7 @@ test('a bridge with no owner thread counts every alert the owner has not seen, a
 
   const c=counts();
   assert.deepEqual(Object.keys(c),[...OWNER_UNSEEN_KINDS]);
-  for(const kind of OWNER_UNSEEN_KINDS) assert.equal(c[kind],['unresolved_alerts','parked_effects'].includes(kind)?0:1,kind);
+  for(const kind of OWNER_UNSEEN_KINDS) assert.equal(c[kind],['unresolved_alerts','parked_effects','failed_commands'].includes(kind)?0:1,kind);
   const unseen=status().unseen;
   assert.equal(unseen.total,5);
   assert.equal(unseen.reason,'no_owner_thread');
@@ -59,7 +59,7 @@ test('the counts drop once the owner answers, reads or settles each item',()=>{
   assert.equal(counts().held,0);
   now+=8*24*3600*1000;
   assert.equal(unseenAlerts(store.db,now).counts.refused_notes,0,'a refused note ages out of the window');
-  assert.deepEqual(unseenAlerts(store.db,now).counts,{blocked_notes:0,blocked_results:0,open_questions:0,held:0,unresolved_alerts:0,parked_effects:0,refused_notes:0});
+  assert.deepEqual(unseenAlerts(store.db,now).counts,{blocked_notes:0,blocked_results:0,open_questions:0,held:0,unresolved_alerts:0,parked_effects:0,refused_notes:0,failed_commands:0});
 });
 
 test('a deleted blocked result is not counted as unseen',()=>{

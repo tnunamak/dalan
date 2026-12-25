@@ -76,8 +76,8 @@ import path from 'node:path';
 import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
-import { startLine } from './worker-prompt.mjs';
+import { parseDeclaredMode, declareWorkerMode, runnerState } from './worker-mode.mjs';
+import { startLine, stoppedLine } from './worker-prompt.mjs';
 import { agentOf, agentStartLine, shownAgent, shownEarlierAgent, trialWorkerFor } from './trial-agent.mjs';
 import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { approvalAccess } from './client-approval.mjs';
@@ -826,6 +826,10 @@ if(signal)store.signalPollSubject=worker=>{
   const connection=as.store.activeConnection(worker);
   return connection?.resource===as.resource&&as.store.connectionIsLive(connection.connection_id)&&
     canonicalScopes(connection.scopes?.split(/\s+/)??[]).has('dalan.work')?builtinAccount:null;
+};
+if(as)store.runnerState=worker=>{
+  const connection=as.store.activeConnection(worker);
+  return connection?runnerState(path.join(dataDir,'worker-run',worker),connection.client_id):null;
 };
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
@@ -3817,7 +3821,7 @@ const adminServer=http.createServer(async(req,res)=>{
             unavailableCandidate=true;
             return null;
           }
-          const mode=url.pathname==='/submit-preview'?readOnlyWorkerMode(store.db,name,store.nowMs()):refreshWorkerMode(store.db,name,store.nowMs());
+          const mode=store.workerMode(name,{record:url.pathname!=='/submit-preview'});
           candidateModes.set(name,mode);
           const evidenced_mode=mode.evidenced_mode;
           if(!rank)return {worker:name,evidenced_mode};
@@ -3920,11 +3924,12 @@ const adminServer=http.createServer(async(req,res)=>{
       const effectiveTarget=target??'dot';
       if(!retry&&body.worker===undefined&&!routingBinding){
         try{
-          const mode=candidateModes.get(effectiveTarget)??(url.pathname==='/submit-preview'?readOnlyWorkerMode(store.db,effectiveTarget,store.nowMs()):refreshWorkerMode(store.db,effectiveTarget,store.nowMs()));
+          const mode=candidateModes.get(effectiveTarget)??store.workerMode(effectiveTarget,{record:url.pathname!=='/submit-preview'});
           if(mode.evidenced_mode!=='push'&&mode.evidenced_mode!=='poll')
             pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:mode.evidenced_mode,
               message:mode.declared_mode==='manual'||mode.evidenced_mode==='manual'
                 ?`Queued for ${effectiveTarget}, which is declared manual, so nothing shows it will pick this up unattended. Start that worker, or name it explicitly if a person will run it.`
+                :mode.runner==='stopped'?`Queued for ${effectiveTarget}, but nobody takes it now: its runner (dalan worker run) is not running. Start it again, or name another worker explicitly.`
                 :`Queued for ${effectiveTarget}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Tell your agent: "take the next Dalan job." Or start that worker so it subscribes or pulls, or name a worker explicitly.`};
         }catch{ pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:'unknown',
               message:`Queued for ${effectiveTarget}, but pickup evidence could not be read, so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`}; }
@@ -3933,8 +3938,8 @@ const adminServer=http.createServer(async(req,res)=>{
       let howItStarts=null;
       if(!retry&&!continuingSelection&&!routingBinding) {
         let mode=null;
-        try{ mode=(candidateModes.get(effectiveTarget)??(url.pathname==='/submit-preview'?readOnlyWorkerMode(store.db,effectiveTarget,store.nowMs()):refreshWorkerMode(store.db,effectiveTarget,store.nowMs()))).evidenced_mode; }catch{}
-        if(mode!=='push'&&mode!=='poll') howItStarts=agent?.worker===effectiveTarget?agentStartLine(agent):startLine(effectiveTarget);
+        try{ mode=candidateModes.get(effectiveTarget)??store.workerMode(effectiveTarget,{record:url.pathname!=='/submit-preview'}); }catch{}
+        if(!['push','poll'].includes(mode?.evidenced_mode)) howItStarts=mode?.runner==='stopped'?stoppedLine(effectiveTarget):agent?.worker===effectiveTarget?agentStartLine(agent):startLine(effectiveTarget);
       }
       if(!retry) { assertTarget(workers,target??'dot'); refuseStatedMinutes(target??'dot',statedMinutes,payload); }
       if(existingRequest) {
@@ -4736,7 +4741,7 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot')));
     }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
-    if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,readOnlyWorkerMode(store.db,name,store.nowMs())]))}); }
+    if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,store.workerMode(name)]))}); }
     // R-25c: the worker push setting as the push decision reads it now (the same currentRepoPolicy reload
     // the store's publication guidance uses), so `dalan worker push` can confirm a change took effect.
     if(url.pathname==='/workers/push'&&req.method==='GET') {
