@@ -19,14 +19,14 @@ dalan status --request REQUEST_ID --json
 ```sh
 dalan connect list          # is the worker connected at all?
 dalan worker list WORKER    # does the worker have the repositories the job needs?
-dalan breaks --json         # is a usage break holding re-wakes?
+dalan breaks --worker WORKER --json   # is a usage break holding re-wakes?
 ```
 
-A paused bridge holds dispatch until the pause ends, which `dalan status` shows, or until `dalan resume`. If the job must move now, cancel it and resubmit: `dalan cancel REQUEST_ID --reason "stuck"`.
+A paused bridge holds dispatch until the pause ends, which `dalan status` shows, or until `dalan resume`. If the job must move now, cancel it and submit it again under a new request ID: `dalan cancel REQUEST_ID --reason "stuck"`.
 
 ## A refused job
 
-A refused `submit` comes back as a typed verdict instead of a queued job: `clarify` or `reject` with reasons (exit 3, 2 or 4; local validation failures exit 1). Nothing is stored, so a corrected retry under the same request ID goes through. The refusal usually names the fix, for example `fix: add these to scope_paths: ...`.
+A refused `submit` comes back as a typed verdict instead of a queued job: `clarify` (exit 3), `reject` (exit 2) or a refused `defer` (exit 4), with reasons; local validation failures exit 1. Nothing is stored, so a corrected retry under the same request ID goes through. The refusal usually names the fix, for example `add FILE to scope_paths`. During a pause, a usage break or a full queue the job is stored and waits; it is refused only if you add `--refuse-defer`.
 
 Summarize refusals and preview before submitting:
 
@@ -39,7 +39,7 @@ With MCP, `dalan_submit` returns the verdict as an error result with its reasons
 
 ## A worker that stops
 
-`dalan wait` exit 5 means the worker is on a usage break: the request stays queued, and the notice is repeated when the worker returns. `dalan breaks --json` lists the break ledger; an owner-confirmed break is `dalan break --reason "..."`, cleared with `dalan break --clear` (usually not needed: the worker's next tool call ends it).
+`dalan wait` exit 5 means the worker is on a usage break: the request stays as it was, queued or claimed; run `dalan wait` again later. `dalan breaks --worker WORKER --json` lists the break ledger; an owner-confirmed break is `dalan break --worker WORKER --reason "..."`, cleared with `dalan break --worker WORKER --clear` (with only one worker you can leave `--worker` out; clearing is usually not needed: the worker's next tool call ends it).
 
 For a claim that looks stuck:
 

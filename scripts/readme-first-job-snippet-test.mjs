@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RETRY_NOTICE } from '../src/try-hosted.mjs';
-import { dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands, routeCheckNotes } from './stranger-walk.mjs';
+import { askedVersion, dalanTraces, firstLinePatch, main, ownsUnit, readmeJson, unitOf, hideSecrets, lastLines, readmeCommand, readmeCommandStarting, readmeCommands, routeCheckNotes } from './stranger-walk.mjs';
 
 const readme = fs.readFileSync(new URL('../docs/getting-started.md', import.meta.url), 'utf8');
 const heading = '## Give your connected agent a job';
@@ -221,6 +221,12 @@ else {
   });
 }
 `;
+
+test('the path of a package file is not taken for a version number', () => {
+  assert.equal(askedVersion('@tnunamak/dalan@9.9.9'), '9.9.9');
+  for (const before of ['/tmp/walk-', '/tmp/walk-public-', '/tmp/x/']) for (let digits = 1; digits < 20; digits++)
+    assert.equal(askedVersion(`${before}${'7'.repeat(digits)}/tnunamak-dalan-9.9.9.tgz`), null);
+});
 
 for (const [name, said, shows] of [['after a second try', RETRY_NOTICE, true], ['at the first try', 'all is well', false]]) {
   test(`a public step that passes ${name} ${shows ? 'prints' : 'does not print'} the route check notes`, { skip: spawnSync('python3', ['--version']).status !== 0 && 'python3 not installed' }, async () => {

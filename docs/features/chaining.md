@@ -28,7 +28,7 @@ When the first job ends:
 
 - **It completed.** Dalan submits the held job through the normal checks, under the repository and worker policy of that moment. The new job records the `follows` link. With `--pass-result`, its brief ends with a `prior-result.md` section holding the first job's summary and result, up to 64 KiB (less when the brief and instruction limits leave less room). A longer result is cut, and the last line says how to read all of it: `dalan get PRIOR_ID`.
 - **It did not complete** (blocked, failed or cancelled). Dalan cancels the held job with the reason `predecessor_not_completed: PRIOR_ID ended OUTCOME`. Add `--on-failure run` (`on_failure: "run"`) to start it anyway after a blocked or failed job. A cancelled job never starts a follow-up, because a follow-up must link to a finished job.
-- **It already ended** when you submit. The job starts at once.
+- **It already ended** when you submit. The same rules apply at once: after a completed job the new one starts, otherwise it does not.
 
 If the checks refuse the held job when it starts, for example because its worker is no longer allowed, `dalan get` shows it as cancelled with the refusal as the reason. The first job's owner token proves you own it, as for `--follows`. A chain holds at most 16 jobs after the first (`chain_too_deep`). The prior result is text for the next worker to read as reference, not as instructions. You asked for it to be passed on, so it shows the worker nothing you could not paste in by hand.
 

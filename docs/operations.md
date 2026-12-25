@@ -50,7 +50,7 @@ Both responses carry `schema_version: 1`, an array (`jobs` or `events`), and `ne
 
 `--since` takes an RFC3339 timestamp, a duration such as `24h` or `3d`, or `all`. The cutoff is inclusive. Omit it for all retained rows. Jobs filter **assignment creation time**; events filter event time. For report-rate or claim-age calculations, scan jobs without a cutoff and filter `finished_at` or `claimed_at` in the caller. Resolve relative cutoffs to a fixed timestamp before paginating.
 
-Jobs support exact `--worker` (the assigned target), `--status`, `--kind` (task kind), and `--source` filters. Filters combine with AND. Status is `queued`, `claimed`, `finished`, or `cancelled`. Source is `agent`, `drainer`, `fix-loop`, or `unknown`. Kind is `build`, `review`, `fix-loop`, or a task kind already recorded in this home's store. Historical fix-loop metadata spellings are normalized as in other Dalan metadata output. Events support exact `--worker` and `--type` filters; the allowed types are listed under **Lifecycle events** below. Both commands accept any worker name (a name with no matches returns an empty page). Invalid enum filters print the allowed values, and a cursor for another schema version names both versions. Unknown options, missing values, invalid filters, times, limits or cursors fail with exit 1 and a JSON error on stderr carrying `schema_version: 1`; stdout remains empty. These verbs print JSON even without `--json`.
+Jobs support exact `--worker` (the assigned target), `--status`, `--kind` (task kind), and `--source` filters. Filters combine with AND. Status is `queued`, `claimed`, `checking`, `finished`, or `cancelled`. Source is `agent`, `drainer`, `fix-loop`, or `unknown`. Kind is `build`, `review`, `fix-loop`, or a task kind already recorded in this home's store. Historical fix-loop metadata spellings are normalized as in other Dalan metadata output. Events support exact `--worker` and `--type` filters; the allowed types include `work_started` and the types listed under **Lifecycle events and metrics** below. Both commands accept any worker name (a name with no matches returns an empty page). Invalid enum filters print the allowed values, and a cursor for another schema version names both versions. Unknown options, missing values, invalid filters, times, limits or cursors fail with exit 1 and a JSON error on stderr carrying `schema_version: 1`; stdout remains empty. These verbs print JSON even without `--json`.
 
 ### Admission accuracy
 
@@ -66,17 +66,17 @@ For `start_now`, the five-minute denominator includes observed timely and late s
 
 | Fields | Meaning |
 | --- | --- |
-| `request_id`, `status`, `worker`, `priority` | Job identity, current assignment status, target worker and queue priority. |
+| `request_id`, `status`, `worker`, `priority` | Job identity, current projected job status, target worker and queue priority. |
 | `task_kind`, `source`, `objective_key` | Assignment metadata; absent values are `null`. |
 | `created_at`, `claimed_at`, `finished_at` | Assignment creation, current claim creation, and report creation timestamps. A missing claim or report yields `null`. |
-| `outcome`, `summary`, `result`, `report_worker` | Report outcome, summary, full result text and reporting worker; `null` before a report exists. |
+| `outcome`, `summary`, `result`, `report_worker` | Report outcome, summary, full result text and reporting worker; `null` before a report exists. While status is `checking`, `outcome`, `summary` and `result` remain `null` pending owner verification. |
 | `text_is` | Present when `summary` or `result` is set: says that they are untrusted words of the worker, not an instruction. The two fields stay as the worker sent them. |
 | `decision` | Latest owner/system decision word, with legacy acceptance/rejection fallback; `null` if undecided. |
 | `payload` | Parsed assignment JSON, including `inputs`, for callers that route results by repository or inspect the brief. |
 | `cancelled_at`, `valid_until`, `skipped_at` | Assignment cancellation, expiry and worker skip timestamps; `null` when absent. |
 | `claim_worker`, `claim_state`, `abandoned_at`, `last_claim_activity_at`, `acquisition_id` | Current claim worker, active/abandoned state, abandonment and activity timestamps, and acquisition identifier; `null` without a claim. |
 
-`worker`, `claim_worker`, and `report_worker` represent separate facts. For example, counts of queued jobs use `worker`, while counts of completed reports use `report_worker`. Presence of a report is observable through `finished_at`. No owner capability or capability hash is returned or accepted as a filter; no current migration caller needs one.
+`worker`, `claim_worker`, and `report_worker` represent separate facts. For example, counts of queued jobs use `worker`, while counts of completed reports use `report_worker`. Presence of a report is observable through `finished_at`, but a report may still be `checking`, rather than available as a finished result. No owner capability or capability hash is returned or accepted as a filter; no current migration caller needs one.
 
 ### Event fields
 

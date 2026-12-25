@@ -49,3 +49,20 @@ test('time-measuring tests run after the lanes, and their runner gets shorter la
   assert.deepEqual(runners.map(runner => runner.serial), [[1, 6], []]);
   assert.throws(() => planHostedTestRunners(JSON.stringify(list), seconds, {...classes, alone: ['a']}), /policy repeats a command/);
 });
+
+test('host sandbox timing segments run after the parallel lanes without changing loopback isolation', () => {
+  const groupedPlan = grouped(commands);
+  const serial = new Set(groupedPlan.alone);
+  const parallel = groupedPlan.lanes.flat();
+  for (const command of ['node scripts/sandbox-stop-test.mjs', 'node scripts/sandbox-probe-e2e.mjs']) {
+    assert(policy.alone.includes(command), command);
+    assert(serial.has(command), command);
+    assert(!parallel.some(([, names]) => names.includes(command)), command);
+  }
+  // The existing serial phase runs on the host network; a loopback-only
+  // command must not be reclassified into it merely for timing isolation.
+  const workerBreak = 'node scripts/worker-break-e2e.mjs';
+  assert(policy.loopback.includes(workerBreak));
+  assert(parallel.some(([network, names]) => network === 'loopback' && names.includes(workerBreak)));
+  assert(!serial.has(workerBreak));
+});

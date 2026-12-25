@@ -10,6 +10,8 @@
     "timeout --kill-after=5s 60s node scripts/wake-resource-test.mjs --isolated-resource",
     "timeout --kill-after=5s 110s node scripts/host-budget-reclaim-resource-test.mjs",
     "node --test src/worker-run.test.mjs",
+    "node scripts/sandbox-stop-test.mjs",
+    "node scripts/sandbox-probe-e2e.mjs",
     "node --test src/redaction-code.test.mjs"
   ],
   "host": [
@@ -39,7 +41,6 @@
     "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/check-scope-confinement-test.mjs",
     "node scripts/sandbox-source-exemption-test.mjs",
     "node scripts/capability-table-test.mjs",
-    "node scripts/sandbox-stop-test.mjs",
     "node --test scripts/claim-fence-await-race-e2e.mjs",
     "node scripts/worker-repo-cache-test.mjs",
     "node scripts/integrator-filter-safety-test.mjs",
@@ -48,7 +49,6 @@
     "node scripts/host-budget-receipts-test.mjs",
     "node scripts/protocol-delivery-driver-test.mjs",
     "node scripts/protocol-service-http-test.mjs",
-    "node scripts/sandbox-probe-e2e.mjs",
     "node --test scripts/artifact-durability-test.mjs",
     "node scripts/publication-proof-test.mjs",
     "node scripts/automatic-draft-test.mjs"
@@ -665,6 +665,7 @@
     "node --test src/g11-checked-reapplication.test.mjs",
     "node scripts/cancel-own-jobs-test.mjs",
     "node --test src/requester-defaults.test.mjs",
+    "node --test src/lender-record-diagnostics.test.mjs",
     "node --test src/paged-read-scope.test.mjs",
     "node --test scripts/test-segments-unreadable-report.test.mjs",
     "node --test src/worker-rewake.test.mjs src/worker-adoption-report.test.mjs src/worker-http-golden.test.mjs",

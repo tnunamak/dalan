@@ -15,7 +15,7 @@ OpenCode has no native MCP Tasks and no push channel, and it does not surface MC
 | Note to a job, message to a worker | `dalan_note`, `dalan_tell`, `dalan_untell` |
 | Host tools, chaining, apply or publish a patch | the `dalan` command in OpenCode's shell |
 
-With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
+With the [short list](../local-agent-mcp.md#the-short-list) that a new entry gets, `dalan_forecast`, `dalan_note` and `dalan_tell` are reached through `dalan_more` (a message then needs a `request_id`), and to take a message back you run `dalan untell`.
 
 Limits: no background push, so a finished job waits until the agent calls `dalan_wait` or `dalan_result`; no `dalan_delegate` (that tool needs MCP Tasks, which OpenCode does not declare, so the `opencode` profile leaves it out); each `dalan_wait` call holds at most 295 seconds (the 305-second client timeout less a 10-second margin; longer requests are lowered to it); human-only questions still need the bridge operator.
 
@@ -63,7 +63,7 @@ The agent should do what you would:
 1. Call `dalan_submit` with the worker name and the brief. Keep the returned `request_id`.
 2. Call `dalan_wait` with that ID. It returns when the job finishes, times out (call it again), or reports a question or blocker.
 3. On a question, call `dalan_questions` with the job's `id`, show you the question, send your reply with `dalan_answer`, and call `dalan_wait` again. A human-only question needs you at the bridge operator console instead.
-4. Call `dalan_result` and show you the report. Then optionally `dalan_accept` with your verdict.
+4. Call `dalan_result` and show you the report. Then optionally record your verdict yourself with `dalan accept REQUEST_ID` (or `dalan reject REQUEST_ID`): with the short list, `dalan_accept` is not shown and `dalan_more` does not run it.
 
 Closing the OpenCode session does not lose the job: the bridge owns it, and `dalan_jobs` or `dalan get REQUEST_ID` in any shell with the same bridge home recovers the report.
 

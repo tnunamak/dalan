@@ -33,7 +33,7 @@ If a hosted client stops each run after a fixed time, set its worker key and dur
 
 An unfinished claim loses authority at the deadline and returns to the queue on the next sweep, with its progress preserved. Existing checks for unsettled delivery or unverified host effects still apply. A lent command can continue under its own limits: reclaim the assignment in a new run and use `run_follow` rather than launching it again. Leave the setting absent for workers without a fixed cap. Set it before the next acquisition; it does not guess deadlines for work already claimed.
 
-This timer does not depend on a final call from the client. Leave it unset for Muse: Meta states no time limit for a run, and jobs that took longer than 10 minutes have finished there.
+This timer does not depend on a final call from the client. For Muse, runs that a wake hook starts were seen to end at about 10 minutes, which Meta does not document; a job that needs more continues in a later run. See [Muse](workers/muse.md#what-to-expect).
 
 
 ## Job format versions
@@ -97,7 +97,7 @@ Write `opencode.json` there, with the bridge as its only extra server. `URL` is 
 
 Keep the `dalan` line. `dalan setup --client opencode` puts the tools for *sending* jobs, under the name `dalan`, in your user-wide settings, and a worker that sees them calls them and does not take its own job. The line switches them off in this folder only. Do not use `opencode mcp add` for the worker: it writes to your user-wide settings.
 
-For `dalan try`, also load the guidance it writes for the model, by adding `"instructions": ["~/.local/share/dalan-trial/worker-instructions.md"]` to the same file.
+For `dalan try`, also load the guidance it writes for the model, by adding `"instructions": ["~/.local/share/dalan-trial/worker-instructions.md"]` to the same file. If the trial home is not the default, use the `worker-instructions.md` file in the selected trial home.
 
 Sign in from the worker folder, and approve the attempt: answer `y` in the `try` terminal, or run the `dalan connect approve` command that `dalan connect pending` shows. Wait for opencode to finish; running another `opencode mcp` command while it waits can break the sign-in.
 
