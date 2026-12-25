@@ -30,11 +30,11 @@ Contract: [W3 in v3](target-architecture-v3.md#w3-publish-the-verified-change-no
 
 ## 3. W3-C: Fenced one-effect ledger, clock and W2 projection
 
-**Files:** `src/store.mjs`, `src/publication-authority.mjs`, `src/publication-ledger.mjs` (**new**), `src/publication-egress.mjs` (**new**, journal + test-only transport initially), `scripts/publication-epoch-ledger-offline.test.mjs` (**new**). Integrate only with the W4 authority/deadline and W2 durable owner journal interfaces after those interfaces are resolved; no alternative inbox, alert transport, deadline or runtime-readiness rules. This slice starts with real isolated Store/fake remote and no non-fixture writer.
+**Files:** `src/store.mjs`, `src/publication-authority.mjs`, a new ledger module, a new egress module (journal + test-only transport initially) and their test (the models of 14 December were removed on 25 December: nothing used them). Integrate only with the W4 authority/deadline and W2 durable owner journal interfaces after those interfaces are resolved; no alternative inbox, alert transport, deadline or runtime-readiness rules. This slice starts with real isolated Store/fake remote and no non-fixture writer.
 
 **Invariant:** A write requires one positively acknowledged, live, current-epoch owned dispatch claim and the same authorized causal binding. Effects, locally definitive refusals, uncertainty, terminal result, later linked evidence, delivery and use are different facts. W2 late evidence does not reopen the work leg. No unconfirmed transaction or unauthorized recipient produces an outbound effect.
 
-**Proof:** `node --test scripts/publication-epoch-ledger-offline.test.mjs`.
+**Proof:** `node --test` on that test, which must run against the real Store.
 - `LostDispatchCommitAckDoesNotSend`: fault before commit, after commit/before egress ACK, and after fake provider accepts/before receipt commit. With two Store clients and restarted process, expectation is zero sends on the unacknowledged Store commit, at most one on the accepted-provider cut, original intent recoverable, no release from lookup absence.
 - `PausedOldEgressCannotSendAfterCredentialFence`: pause after current-epoch check; attempt rotation/takeover; before provider confirms old credential rejection don't enable successor. After confirmed simulated revocation, resumed old egress proves actual fake-provider denial (not merely no new local claim); earlier accepted old request may remain uncertain. Unknown revocation/unproved old egress ⇒ no hot takeover; draft off on otherwise qualified branch-only path. Fake duplicate namespace custody and cross-repo lineage race stop, even with same aliases.
 - `AuthorityWinsAtTheDispatchCut`: both orders of grant revocation, W4 scope/destination/namespace/visibility change, candidate supersession, qualification expiry and distinct fork head/base races. Isolate unrelated targets; retain earlier attributable branch when draft fails. Assert no draft or new grant can be inferred from watcher/worker state.
@@ -43,7 +43,7 @@ Contract: [W3 in v3](target-architecture-v3.md#w3-publish-the-verified-change-no
 
 ## 4. W3-D: Branch and optional immutable-intent draft simulation
 
-**Files:** `src/publication-github.mjs` (**new**, typed fixtureable adapter), `src/publication-egress.mjs`, `src/patch-apply.mjs` (consumer migration behind disabled-by-default gate), `scripts/publication-branch-draft-offline.test.mjs` (**new**). Test only throw-on-network fake forge and an isolated temporary bare Git repository that receives local file-only test operations; no real provider identity, credentials, repo or PR.
+**Files:** `src/publication-github.mjs` (**new**, typed fixtureable adapter), `src/publication-egress.mjs` (**new**; the earlier test model of that name is gone), `src/patch-apply.mjs` (consumer migration behind disabled-by-default gate), `scripts/publication-branch-draft-offline.test.mjs` (**new**). Test only throw-on-network fake forge and an isolated temporary bare Git repository that receives local file-only test operations; no real provider identity, credentials, repo or PR.
 
 **Invariant:** One deterministic create-if-absent branch, exact OID/actor attribution, and at most one separately authorized optional draft attempt. There is no automatic retarget, rebase, overwrite, suffix retry, rewrite, removal, merge or cross-repo misdelivery. Lease does not control future head/base reads; draft is simulated, never enabled in this slice.
 

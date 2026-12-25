@@ -31,6 +31,15 @@ assert.equal(prereq.status, 1);
 assert.match(prereq.stderr, /Install Python 3.*bridge service PATH/);
 for (const suffix of ['', '.fetch-mutex', '.fetch-owner.json', '.fetch-lock', '.fetch-writers']) assert(!fs.existsSync(prerequisiteMirror+suffix));
 console.log('PASS missing Python diagnostic before disposable state');
+// An unguarded inner step must refuse before even parsing a request.
+// Empty input makes a regression check safe: no mirror can be touched.
+const missingGuard = spawnSync(process.execPath, [new URL('../src/mirror-fetch.mjs', import.meta.url).pathname, '--owned-fetch'], {
+  input: '', encoding: 'utf8',
+});
+assert.equal(missingGuard.status, 1);
+assert.match(missingGuard.stderr, /mirror fetch worker has no verified guardian/);
+assert.deepEqual(fs.readdirSync(home), []);
+console.log('PASS missing guardian diagnostic before request or disposable state');
 const packs = dir => fs.readdirSync(path.join(dir, 'objects/pack')).filter(n => n.startsWith('tmp_pack_'));
 try {
   const src = path.join(home, 'src');

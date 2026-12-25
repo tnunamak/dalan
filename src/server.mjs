@@ -117,7 +117,7 @@ import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import {openResultsNote} from './open-results.mjs';
-import {movedFinishReplay,lateRefusalReply,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord,takeWaiting,handOverNote} from './same-job-attempts.mjs';
+import {movedFinishReplay,allowedNow,finishEnds,preferredWorkers,workerRecord as sameJobWorkerRecord,takeWaiting,handOverNote} from './same-job-attempts.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -154,6 +154,7 @@ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResourc
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
+import { createHomeSize } from './home-size.mjs';
 import { createHistoryThread } from './history-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
@@ -425,6 +426,9 @@ const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   onState:state=>log({kind:'managed_recovery_point',...state}),
 });
 
+// An installed service has its home for itself. Where the home is the owner's own, only Dalan's folders in it count.
+const homeSize=createHomeSize({folders:[...(managedInstall&&home!==os.userInfo().homedir?[home]:[]),dataDir,configDir,stateDir,workspaceRoot(home)],database:bridgeDb,
+  parts:[[path.join(workspaceRoot(home),'mirrors'),'repository copies'],[path.join(workspaceRoot(home),'worktrees'),'job folders'],[path.join(home,'.dalan'),'prepared packages']]});
 const metricsThread=createMetricsThread({file:bridgeDb,clock:{
   offsetMs:store.nowMs()-Number(process.hrtime.bigint())/1e6,bootId:store.leaseBootId,
 }});
@@ -2516,7 +2520,7 @@ function lateRefusalCall(name,a,{worker,subject}) {
   let reply=null;
   if(call==='release'&&sent.end_context?.detail==='refused') {
     if(store.lateSafetyRefusal(sent.request_id,sent.claim_id,actor,'safety',{release:true,words:sent.note}))
-      reply={...lateRefusalReply(sent.request_id,sent.claim_id),released:true,epoch:sent.epoch};
+      reply=store.lateReleaseReply(sent.request_id,sent.claim_id,sent.epoch);
   } else if(call==='finish') {
     reply=store.lateRefusedFinish(sent.request_id,sent.claim_id,
       {outcome:sent.outcome,summary:sent.summary,result:sent.result,failureType:sent.failure_type},actor);
@@ -4627,7 +4631,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...store.statusUnreadStatus(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { await store.refreshStatusReads(); const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); const agent=trialAgent(); return json(res,200,{...(agent?{trial_agent:shownAgent(agent)}:{}),...store.statusUnreadStatus(),...ownerWorkerDestinations(),workspace_host:workspaceHost,...artifactHostProjection,configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:projectOwnerStatusAttention(attention,operation),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : ownWorkers(workers).length === 1 ? ownWorkers(workers)[0] : null,...storeStatus,recovery_point:recoveryPoint.status(),folder_size:homeSize.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -4962,7 +4966,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const action=url.pathname.slice('/w2/wake/'.length);
       if(action==='status'&&req.method==='GET') return json(res,200,w2Wake.status());
-      if(action==='threads'&&req.method==='GET') return json(res,200,threadMessages.status());
+      if(action==='threads'&&req.method==='GET') return json(res,200,await threadMessages.overview());
       if(action==='w24'&&req.method==='GET') return json(res,200,w2Wake.w24Status());
       if(req.method!=='POST') return json(res,405,{error:'method not allowed'});
       if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref,route:body.route}));
@@ -4977,8 +4981,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const rule=body.rule??{...body.never,list:'never'}, kept=threadMessages.setRule(rule);
         return json(res,200,kept.ok&&rule.add!==false?{...kept,in_t3:await threadMessages.inT3(rule)}:kept);
       }
+      if(action==='threads'&&body.limit) return json(res,200,threadMessages.setLimit(body.limit));
       if(action==='threads'&&typeof body.on!=='boolean') return json(res,400,{error:'on must be true or false'}); // never read an unknown request as "off"
-      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true}):threadMessages.off());
+      if(action==='threads') return json(res,200,body.on===true?threadMessages.on({questions:body.questions===true,helpers:body.helpers===true}):threadMessages.off());
       return json(res,404,{error:'unknown wake action'});
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }

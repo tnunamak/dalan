@@ -31,6 +31,7 @@ import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
+import {ensureWorkerPausesTable,pruneWorkerPauses,recordPause} from './worker-rhythm.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
@@ -271,6 +272,7 @@ import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 import { NO_WORK_YET } from './worker-signs.mjs';
+import {currentWaitNotice,isOwnerActionNote} from './owner-notice-truth.mjs';
 import { assertCurrentTransportSession, currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
 import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations, readPublicationSealedPatch } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
@@ -775,6 +777,11 @@ export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM 
     AND n.wake_kind IN ('submit','rewake','owner_note')
     AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
 const STOP_UNPROVED_PLACE='until the stop of its run is proved';
+// Every claim row with the facts that sort it (Store.chargeBucket). ?1: one worker, or null for all.
+const CHARGE_ROWS=`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
+  FROM claims c JOIN assignments a USING(request_id) LEFT JOIN stop_unproved_holds h ON h.request_id=c.request_id AND h.claim_id=c.claim_id
+  WHERE (?1 IS NULL OR c.worker=?1)`;
+
 export class Store {
   // Workers whose questions stay inside their claim instead of parking the job (v3 W2.3): a relay adapter bound to a remote
   // task registers itself here, because the remote task, not a new claim, continues after the answer.
@@ -2093,6 +2100,8 @@ export class Store {
       }
       // The owner's declared and the evidenced wake mode per worker. Additive: older readers ignore it.
       ensureWorkerModeTable(this.db);
+      // The pauses between a worker's calls, from which its usual silence is learned. Additive: older readers ignore it.
+      ensureWorkerPausesTable(this.db);
       // Ordinary owner answer receipts carry digests only and have no delivery obligation.
       // Older readers ignore this additive table; no schema-version bump is needed.
       this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_question_answer_receipts(
@@ -4025,6 +4034,7 @@ export class Store {
   }
   recordWorkerCall(subject,tool,worker='dot',{completedPoll=true}={}) { return this.transaction(() => {
     const at=this.stamp();
+    recordPause(this.db,worker,tool,this.nowMs());
     this.db.prepare(`INSERT INTO worker_activity(worker,subject,last_call_at,last_list_pending_at) VALUES(?,?,?,?)
       ON CONFLICT(worker,subject) DO UPDATE SET last_call_at=excluded.last_call_at,last_list_pending_at=COALESCE(excluded.last_list_pending_at,last_list_pending_at)`).run(worker,subject,at,tool==='list_pending'&&completedPoll?at:null);
     this.db.prepare('INSERT INTO worker_calls(worker,subject,minute,tool,count,bytes) VALUES(?,?,?,?,1,0) ON CONFLICT(worker,subject,minute,tool) DO UPDATE SET count=count+1').run(worker,subject,Math.floor(this.nowMs()/60000),tool);
@@ -4090,6 +4100,7 @@ export class Store {
   pruneWorkerCalls() {return this.inTransaction(()=>{
     const before=Math.floor((this.nowMs()-48*HOUR)/60000);
     this.db.prepare('DELETE FROM worker_response_meters WHERE minute<?').run(before);
+    pruneWorkerPauses(this.db,this.nowMs());
     return this.db.prepare('DELETE FROM worker_calls WHERE minute<?').run(before).changes;
   });}
   // Rolling-hour usage and the throttle verdicts. Claims are new claim epochs (lifecycle 'claimed', not 'resume').
@@ -5160,25 +5171,39 @@ export class Store {
   //     the fence basis or holds the lane (abandonInTransaction), so only rows from before that change land here.
   //   unaccounted: none of these, which the claim says cannot occur. Read-only; it releases nothing. worker narrows it to one pool.
   chargeAccounting(worker=null) {
-    const buckets={unmarked:[],actively_counted:[],exposed_fenced:[],safely_released:[],job_finished:[],released_by_holder:[],owner_abandoned:[],unaccounted:[]};
-    const BASES=new Set(['epoch_fenced_no_outside_effect','stop_proved','owner_released']);
-    const rows=this.db.prepare(`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
-      FROM claims c JOIN assignments a USING(request_id) LEFT JOIN stop_unproved_holds h ON h.request_id=c.request_id AND h.claim_id=c.claim_id
-      WHERE ?1 IS NULL OR c.worker=?1 ORDER BY c.request_id`).all(worker);
-    for(const c of rows) {
-      const hold=c.hold_id!==null, open=hold&&!c.hold_resolved_at;
-      let bucket;
-      if(!c.exposed_at) bucket='unmarked';
-      else if(open) bucket='exposed_fenced';
-      else if(c.state==='active'&&c.job_status==='claimed') bucket=!this.leaseExpired(c)?'actively_counted':this.expiredEpochReleasable(c)?'safely_released':'exposed_fenced';
-      else if(BASES.has(c.hold_resolution)) bucket='safely_released';
-      else if(c.job_status==='finished') bucket='job_finished';
-      else if(c.hold_resolution==='worker_released'||c.hold_resolution==='holder_returned'||(!hold&&c.abandon_reason==='worker_released')) bucket='released_by_holder';
-      else if(!hold&&c.state==='abandoned') bucket='owner_abandoned';
-      else bucket='unaccounted';
-      buckets[bucket].push(`${c.request_id}@${c.epoch}`);
-    }
+    const buckets=Store.chargeBuckets(()=>[]);
+    for(const c of this.db.prepare(`${CHARGE_ROWS} ORDER BY c.request_id`).all(worker)) buckets[this.chargeBucket(c)].push(`${c.request_id}@${c.epoch}`);
     return buckets;
+  }
+  static chargeBuckets(empty) {
+    return Object.fromEntries(['unmarked','actively_counted','exposed_fenced','safely_released','job_finished','released_by_holder','owner_abandoned','unaccounted'].map(name=>[name,empty()]));
+  }
+  // The one rule that sorts a claim row. Only an active claim of a claimed job without an open hold depends on the time.
+  chargeBucket(c) {
+    const hold=c.hold_id!==null, open=hold&&!c.hold_resolved_at;
+    if(!c.exposed_at) return 'unmarked';
+    if(open) return 'exposed_fenced';
+    if(c.state==='active'&&c.job_status==='claimed') return !this.leaseExpired(c)?'actively_counted':this.expiredEpochReleasable(c)?'safely_released':'exposed_fenced';
+    if(['epoch_fenced_no_outside_effect','stop_proved','owner_released'].includes(c.hold_resolution)) return 'safely_released';
+    if(c.job_status==='finished') return 'job_finished';
+    if(c.hold_resolution==='worker_released'||c.hold_resolution==='holder_returned'||(!hold&&c.abandon_reason==='worker_released')) return 'released_by_holder';
+    if(!hold&&c.state==='abandoned') return 'owner_abandoned';
+    return 'unaccounted';
+  }
+  // The same sorting for a reader that needs only how many there are, and the names of what no rule covers. A finished job keeps
+  // its claim row, so the database counts them: one group for each set of facts that chargeBucket reads, and any row of a group
+  // stands for it. Rows that depend on the time, or whose name is wanted, are groups of their own.
+  chargeAccountingSummary(worker=null) {
+    const counts=Store.chargeBuckets(()=>0), unmarked=[];
+    for(const c of this.db.prepare(`${CHARGE_ROWS.replace('SELECT ','SELECT count(*) AS alike,')}
+      GROUP BY CASE WHEN c.exposed_at IS NULL OR (c.state='active' AND a.status='claimed') THEN c.claim_id END,
+        c.state,a.status,h.request_id IS NULL,h.resolved_at IS NULL,h.resolution,c.abandon_reason IS 'worker_released'
+      ORDER BY c.request_id`).all(worker)) {
+      const bucket=this.chargeBucket(c);
+      counts[bucket]+=c.alike;
+      if(bucket==='unmarked') unmarked.push(`${c.request_id}@${c.epoch}`);
+    }
+    return {counts,unmarked,unaccounted:counts.unaccounted?this.chargeAccounting(worker).unaccounted:[]};
   }
   fenceReleases(c) { return this.fenceRefusal(c)===null; }
   // v3 line 120 retirement of a held run: the W1 retirement policy (src/w1-retirement.mjs, v3 W1.2 explicit retirement).
@@ -6762,12 +6787,19 @@ export class Store {
   }
   // Owner messages first (oldest first), then assignments in queue order: waiting normal before other normal, then background; skipped items last in each class.
   // One bit for the public wake signal: eligible queued work targets one of these workers.
-  hasQueuedFor(workerNames) {
-    if(!workerNames.length) return false;
+  hasQueuedFor(workerNames) { return this.waitingFor(workerNames).some(()=>true); }
+  // Since when the oldest job that this worker could take waits, or null.
+  waitingSince(worker) {
+    let oldest=null;
+    for(const {created_at} of this.waitingFor([worker])) if(oldest===null||created_at<oldest) oldest=created_at;
+    return oldest;
+  }
+  waitingFor(workerNames) {
+    if(!workerNames.length) return [].values();
     const blocked=this.destinationBlockRecheck(), legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     // W1-19: after the legacy cutover a queued legacy job is never granted, so it never wakes a worker (as listPending).
-    return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
-      .iterate(...workerNames).some(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.inputAuthority.isBlocked(row.request_id)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+    return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery,created_at FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
+      .iterate(...workerNames).filter(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.inputAuthority.isBlocked(row.request_id)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) {
@@ -7310,8 +7342,11 @@ export class Store {
   // (within one discovery window) stands in for it, because any of its orders' claims continues the pass.
   w1PullHeads(worker,admit) {
     const heads=[], {m}=this.w1DiscoveryLimits();
+    // A worker without an order of its own has no head: most pages end here, without asking for the write lock.
+    const waiting=EXECUTIONS.filter(execution=>this.pullQueue.w1OrderHighWater(worker,execution)>0);
+    if(!waiting.length)return heads;
     this.takenBack(()=>{
-      for(const execution of EXECUTIONS) {
+      for(const execution of waiting) {
         const key=this.w1PullDomain(worker,execution), pointer=this.w1Pointer(key);
         const one=id=>{ const c=this.pullQueue.w1Order(id,worker); return c&&c.execution===execution?c:null; };
         const selectable=c=>this.pullQueue.w1OrderSelectable(c,worker,admit);
@@ -8419,6 +8454,12 @@ export class Store {
     else this.assertLiveConnection(id,worker,connectionId);
     return true;
   }
+  // The answer to a release that says no for safety after its run had ended. Its place can still be taken then, until Dalan's own
+  // next check or longer; the answer says so for this run's place only, and frees nothing.
+  lateReleaseReply(id,claimId,epoch) {
+    const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=? AND claim_id=? AND epoch=?').get(id,claimId,epoch);
+    return sameJobAttempts.lateReleaseReply(id,claimId,epoch,claim?this.cancelledPlaceUntil(claim):null);
+  }
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
     const disposition=normalizeReleaseEndContext(endContext);
     if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
@@ -8428,7 +8469,7 @@ export class Store {
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     if(disposition?.detail!=='refused') sameJobAttempts.copyForMove(this,id);
     if(disposition?.detail==='refused'&&this.lateSafetyRefusal(id,claimId,{subject,worker},'safety',{release:true,words:note}))
-      return {request_id:id,claim_id:claimId,epoch,released:true,end_context:disposition,...sameJobAttempts.lateRefusalReply(id,claimId)};
+      return {...this.lateReleaseReply(id,claimId,epoch),end_context:disposition};
     const done=this.transaction(()=>{
       const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind,end_context_json FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
@@ -10210,7 +10251,15 @@ export class Store {
   // Only a completed response settles the attached waiter's delivery.
   claimWaiterDelivery(requestId, cursor) { return this.transaction(() => {
     this.settleDelegatedLanding(requestId);
-    const row=this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid LIMIT 1`).get(requestId,cursor);
+    // An obsolete informational notice remains in the event history. Skip it
+    // on this read and keep scanning, even for a reader with an old cursor.
+    const current=()=>this.db.prepare(`SELECT a.status,c.epoch,c.claimed_at,c.last_successful_work_at
+      FROM assignments a LEFT JOIN claims c ON c.request_id=a.request_id WHERE a.request_id=?`).get(requestId);
+    let row;
+    for(const candidate of this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid`).iterate(requestId,cursor)) {
+      if(!currentWaitNotice(candidate,current))continue;
+      row=candidate;break;
+    }
     if(!row||this.suppressStaleQuestion(row)) return null;
     const attemptId='wait:'+JSON.stringify({...waiterProcessIdentity(),nonce:randomUUID()});
     const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,row.id);
@@ -10267,7 +10316,7 @@ export class Store {
     const openNotes=new Set(structured.filter(q=>this.w2QuestionCurrent(id,q.question_id,q.epoch)).map(q=>'QUESTION: '+q.text));
     let lastBlocker=null;
     if(!pending)for(const p of this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id DESC').iterate(id)) {
-      if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
+      if(isOwnerActionNote(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
     }
     const requesterPickup=a.status==='finished'?this.requesterPickup(id):null;
     const moved=sameJobAttempts.movedNotice(this.db,id), failedCommand=sameJobAttempts.commandFailure(this.db,id,a);

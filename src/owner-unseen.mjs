@@ -4,7 +4,7 @@ import { decidedSql } from './consumption.mjs';
 import { correctedSql } from './open-results.mjs';
 import { FAILED_COMMANDS_SQL } from './same-job-attempts.mjs';
 import { progressType } from './lifecycle.mjs';
-import { NO_WORK_YET } from './worker-signs.mjs';
+import { OWNER_ACTION_NOTE_FILTER_SQL, isOwnerActionNote } from './owner-notice-truth.mjs';
 import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
@@ -43,7 +43,7 @@ export const UNSEEN_SQL=Object.freeze({
   // The runner's notice that no work is visible yet asks the owner nothing, so it is not one of them.
   blocked_notes:`SELECT p.request_id,p.note,p.created_at at
     FROM assignments a CROSS JOIN progress p ON p.request_id=a.request_id
-    WHERE a.status NOT IN ('finished','cancelled') AND p.note LIKE '%BLOCKED:%' AND p.note<>'${NO_WORK_YET}'
+    WHERE a.status NOT IN ('finished','cancelled') AND p.note LIKE '%BLOCKED:%' AND ${OWNER_ACTION_NOTE_FILTER_SQL}
       AND NOT EXISTS(SELECT 1 FROM owner_notes o WHERE o.request_id=p.request_id AND o.at>=p.created_at)
       AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.request_id=p.request_id AND n.kind IN ('blocker','t3') AND n.state='delivered' AND n.created_at>=p.created_at)`,
   // Finished with outcome blocked that the asker has not taken in (the unreceiptedResults pattern). Starts from the blocked
@@ -100,7 +100,7 @@ function activeInboxScopes(db) {
 // One {n, oldest} row per job with a blocked note: the job counts once, at its newest blocked note.
 function blockedNoteRows(rows) {
   const newest=new Map();
-  for(const row of rows) if(progressType(String(row.note??''))==='blocked') {
+  for(const row of rows) if(isOwnerActionNote(row.note)&&progressType(String(row.note??''))==='blocked') {
     const at=ms(row.at);
     if(!newest.has(row.request_id)||at>newest.get(row.request_id)) newest.set(row.request_id,at);
   }

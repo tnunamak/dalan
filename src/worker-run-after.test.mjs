@@ -44,6 +44,27 @@ test('a quick failure keeps the changed files and names them again at the next s
   for (const name of jobFolders(w)) fs.rmSync(path.join(path.dirname(folder), name), { recursive: true });
 });
 
+test('a folder that Dalan could not look at is looked at again at the next start', async t => {
+  const w = await world(), broken = path.join(w.runnerFiles, 'ignored-kept.json');
+  const brief = 'mode:script\nBEGIN\nmkdir -p .git/info out\necho out/ >> .git/info/exclude\necho K > out/x\necho K >> README.md\necho Done.\nEND';
+  await w.send(t, 'script', { brief, inputs: [{ github_repo: 'ex/repo', base_sha: w.sha }], scope_paths: ['.'], execution_scope: 'implementation' });
+  fs.mkdirSync(path.join(broken, 'x'), { recursive: true }); // it cannot be written
+  const first = runner(t, w);
+  await first.exited;
+  const [name] = jobFolders(w), folder = path.join(w.runnerFiles, 'jobs', name);
+  const start = async () => { const run = runner(t, w); await run.says(/Waiting for jobs/); run.child.kill('SIGINT'); await run.exited; return run.out(); };
+  const could = `Dalan could not look at ${folder}: `, looks = `Looking at a folder that an earlier job left: ${folder}\n`;
+  const second = await start(); // the last job's folder, from the record of the job
+  assert.ok(second.includes(could) && second.includes('The folder stays. The next start looks at it again.') && !second.includes(looks), second);
+  const third = await start(); // from the list, and still broken
+  assert.ok(third.includes(looks) && third.includes(could), third);
+  fs.rmSync(broken, { recursive: true });
+  const fourth = await start();
+  assert.ok(fourth.includes(looks) && fourth.includes(`They stay in ${folder}`) && !fourth.includes(could), fourth);
+  assert.ok(!(await start()).includes(looks), 'done');
+  fs.rmSync(folder, { recursive: true }); fs.rmSync(broken);
+});
+
 test('three jobs in a row that fail at once, without an error, stop the runner, which shows the last words', async t => {
   const w = await world(), ids = [];
   for (let i = 0; i < 4; i++) ids.push(await w.send(t, 'nothing'));

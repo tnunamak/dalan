@@ -316,6 +316,7 @@ Replace `REQUEST_ID` with a job's ID.
 | --- | --- |
 | Command help | `dalan help --all` |
 | Bridge and queue state | `dalan status --json` |
+| Disk space that Dalan uses, with its three largest parts (measured every hour) | `dalan status` |
 | Jobs and messages that need you, across all requesters (last 72 hours) | `dalan inbox --all` |
 | A full job record | `dalan get REQUEST_ID --json` |
 | Cancel a job | `dalan cancel REQUEST_ID` |

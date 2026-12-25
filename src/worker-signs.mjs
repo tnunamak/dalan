@@ -13,10 +13,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// The agents that Dalan prints a command for, best known first. `run` is the README's command for the agent that does the jobs.
+// The agents that Dalan prints a command for, in the order of the README: opencode does the jobs, and Claude Code is the way on
+// when opencode has met its limit.
 export const AGENTS = [
-  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits', instead: 'If you are signed in to it, it can do this job instead; it then uses your own plan.' },
-  { program: 'opencode', name: 'opencode', run: 'opencode run --standalone --auto', instead: 'It can do this job instead; its free model has a usage limit of its own.', older: { name: 'opencode 1', run: 'opencode run --auto' } },
+  { program: 'opencode', name: 'opencode', run: 'opencode run --standalone --auto', instead: 'It can do the job instead; its free model has a usage limit of its own.', older: { name: 'opencode 1', run: 'opencode run --auto' } },
+  { program: 'claude', name: 'Claude Code', run: 'claude -p --permission-mode acceptEdits', instead: 'If you are signed in to it, it can do the job instead; it then uses your own plan.' },
 ];
 
 // The sender's wait ends with this text. It is fixed, so that the bridge knows it from anything that a worker wrote itself.
@@ -33,15 +34,19 @@ const PIECE = 64 << 10, LOG_START = 'timestamp=';
 const LOG_LINE = /timestamp=\d{4}-\S+ level=[A-Za-z]+ run=(\S+) /;
 // `small=true` is the helper that names the session: its limit is not the job's.
 const LOG_LIMIT = / message="stream error" .*\bsmall=false .*\berror\.error="(?:AI_\w+: )?(?:Failed after \d+ attempts\. Last error: (?:AI_\w+: )?)?(?:Free usage limit reached\.|(?:OpenCode Go (?:\S+ )?|Workspace )usage limit reached\.)/;
+// OpenCode's makers count the use of their free models for each internet address (their public code of September 2026; seen on
+// 2026-12-25: at the same minute the same models refused one address and answered another).
+export const isFreeLimit = text => /\bFree usage limit reached\./.test(text);
+export const FREE_LIMIT_SHARED = "This free limit is counted for each internet address, so everyone behind yours shares it.";
 const LOG_STEP = / message=loop .*\bstep=[1-9]/;
 
 // Takes OpenCode's log lines out of its error output. `rest` is what remains, for the report and the terminal: of a log line
 // nothing does, whichever run wrote it, because it can hold private words. As a sign only the run's own lines count. Its ID is in
 // the first line, written before the agent has read the job; a line with another ID comes from a file or a tool.
 export function logReader(command) {
-  if (programOf(command) !== 'opencode') return { limit: false, worked: false, take: chunk => chunk, end: () => Buffer.alloc(0) };
+  if (programOf(command) !== 'opencode') return { limit: false, free: false, worked: false, take: chunk => chunk, end: () => Buffer.alloc(0) };
   let part = Buffer.alloc(0), run = null;
-  const reader = { limit: false, worked: false,
+  const reader = { limit: false, free: false, worked: false,
     take: chunk => {
       const all = Buffer.concat([part, chunk]), cut = all.lastIndexOf(10) + 1, rest = [];
       part = all.subarray(cut);
@@ -54,7 +59,7 @@ export function logReader(command) {
         if (log.index) rest.push(line.subarray(0, log.index), Buffer.from('\n'));
         run ??= log[1];
         if (log[1] !== run) continue;
-        if (LOG_LIMIT.test(text)) reader.limit = true;
+        if (LOG_LIMIT.test(text)) { reader.limit = true; reader.free = isFreeLimit(LOG_LIMIT.exec(text)[0]); }
         // An answer of the model after a limit message: it goes on, for example with another model.
         else if (LOG_STEP.test(text)) { reader.worked = true; reader.limit = false; }
       }

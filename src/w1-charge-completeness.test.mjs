@@ -123,3 +123,51 @@ test('the owner reads the accounting through the pool view: counts for every buc
   assert.deepEqual(Object.fromEntries(Object.entries(view.charge_accounting.counts)), Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, v.length])));
   s.db.close();
 });
+
+test('the pool view counts a long history without reading each finished job, and gives the same answer as the full list', () => {
+  const { s, clock, claim, expose } = fixture('long-history');
+  const fin = claim('fin');
+  for (const id of ['cancel-held', 'lapsed', 'unexposed-lapsed']) claim(id);
+  expose('cancel-held'); expose('lapsed');
+  s.finish('fin', fin.claim_id, 'completed', 'done', 'result', 'local-principal', null, 'dot');
+  s.cancel('cancel-held', 'owner stop');
+  clock.now += HOUR + MIN;
+  claim('live');
+  // Copies of the finished job in each combination of facts that the rule reads, also those that only an old row can have.
+  const columns = table => s.db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
+  const copy = (table, set) => {
+    const names = columns(table).filter(name => name !== 'seq');
+    return s.db.prepare(`INSERT INTO ${table}(${names.join(',')}) SELECT ${names.map(name => name in set ? '?' : name).join(',')} FROM ${table} WHERE request_id='fin'`)
+      .run(...names.filter(name => name in set).map(name => set[name]));
+  };
+  const hold = s.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at,resolved_at,resolution) VALUES(?,?,1,'dot','local-principal','old','x',?,?)`);
+  let n = 0;
+  const add = (state, reason, exposed, resolution, status = state === 'active' ? 'finished' : 'cancelled') => {
+    const id = `old-${String(n++).padStart(5, '0')}`;
+    copy('assignments', { request_id: id, status });
+    copy('claims', { request_id: id, claim_id: `claim-${id}`, state, abandon_reason: reason, exposed_at: exposed });
+    if (resolution !== undefined) hold.run(id, `claim-${id}`, resolution && 'x', resolution);
+  };
+  s.transaction(() => {
+    for (const state of ['active', 'abandoned']) for (const reason of [null, 'worker_released', 'operator_abandon']) for (const exposed of ['x', null])
+      for (const resolution of [undefined, null, 'worker_released', 'holder_returned', 'owner_released', 'epoch_fenced_no_outside_effect', 'stop_proved'])
+        add(state, reason, exposed, resolution);
+    for (let i = 0; i < 3000; i++) add('active', null, 'x');
+  });
+  let sorted = 0;
+  const bucket = s.chargeBucket.bind(s);
+  s.chargeBucket = c => { sorted++; return bucket(c); };
+  const same = () => {
+    const all = s.chargeAccounting('dot');
+    sorted = 0;
+    const view = s.pools().pools.find(p => p.pool === 'dot').charge_accounting;
+    assert.deepEqual(view, { counts: Object.fromEntries(Object.entries(all).map(([k, v]) => [k, v.length])), unmarked: all.unmarked, unaccounted: all.unaccounted });
+    return Object.keys(all).filter(name => !all[name].length);
+  };
+  assert.deepEqual(same(), ['unaccounted'], 'every state that can occur has a row');
+  assert.ok(sorted > 0 && sorted < 200, `${sorted} rows were read one by one`);
+  // A row that no rule covers is named, too.
+  add('active', null, 'x', undefined, 'cancelled');
+  assert.deepEqual(same(), []);
+  s.db.close();
+});

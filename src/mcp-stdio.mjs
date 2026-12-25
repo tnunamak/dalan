@@ -700,7 +700,8 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   // stands. The same call sent again finds the job under that reader ('consumer_changed').
   // The bridge names some refusals only at the start of their text.
   const answer = sent.value ?? sent.error.value, refusedAs = code => answer?.code === code || String(answer?.error ?? '').startsWith(`${code}: `);
-  if (!forecast && rawArgs.consumer === undefined && rawArgs.return_to === undefined &&
+  // A forecast asks the same way, so that it gives the answer that the send gets; it is a dry run and stores nothing.
+  if (rawArgs.consumer === undefined && rawArgs.return_to === undefined &&
       (refusedAs('consumer_unreachable') || refusedAs('consumer_changed') && (repeated || named !== undefined))) {
     flags.push('--consumer', 'owner-digest');
     sent = await send(assignment);
@@ -715,7 +716,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   }
   const { run, value, error } = sent;
   // Only of a job that is there: a refusal can come as a value too, and then the command does not end with 0.
-  if (unwoken && run.code === 0 && !args.dry_run) instead.result_return = `Nobody is woken when the result is there. Call dalan_wait with request_id ${assignment.request_id} now, or read it later with dalan_result.`;
+  if (unwoken && run.code === 0 && !args.dry_run && !forecast) instead.result_return = `Nobody is woken when the result is there. Call dalan_wait with request_id ${assignment.request_id} now, or read it later with dalan_result.`;
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
   if (value !== undefined) return { value: { ...(repeated && value.duplicate === true ? { already_sent: alreadySentNote(assignment.request_id) } : {}), ...instead, ...(forecast ? {} : await noWorkerWarning(value, value.sent_to?.worker ?? args.worker)), ...(!forecast && !args.dry_run && run.code === 0 ? readingJobNote(rawArgs, assignment) : {}), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: run.code === 0 ? filled : filled.map(line => line.replace('the job carries your changes', value.request_certainty === 'unconfirmed' ? 'the job MAY carry your changes' : 'the job would carry your changes')) } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);

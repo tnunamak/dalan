@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.128
+
+You hear when a worker stops coming for jobs, and a first trial can go on with another agent when the free model has reached its limit.
+
+- **A worker that stops asking for jobs is noticed.** You get one message with what to do, and one when it is back. This also works for a worker that comes only once an hour and for one that Dalan wakes. Before, only a worker that asked every few minutes was covered. A worker that you switched off causes no message, and neither does one that Dalan wakes while there is nothing to do.
+- **The first trial goes on when the free model's limit is reached.** You are told that everyone behind the same internet address shares this limit, and you see the line that lets another agent on your computer do the job. The trial also goes on when its test job was cancelled. When both opencode and Claude Code are there, the trial now names opencode first for the jobs.
+- **A kept job folder is safer.** A folder that stayed only for its ignored files is removed by a later job, as before, but no longer when you have changed one of its other files. A file that was sent is no longer called "Not sent" on a second look.
+- **You set how often Dalan may start your T3 threads.** `dalan wake threads limit --per-thread N --total N` replaces the fixed 20 and 100 in 24 hours. With `dalan wake threads on --questions --helpers`, the thread above a helper that is gone is told in its place. That is off until you turn it on, and has not been tried with a real T3 yet.
+- **`dalan status` shows how much disk space Dalan takes,** and what takes most of it.
+- **The page with the limits of each worker stays quick,** however many jobs were ever done.
+- **`dalan try --local` waits up to 60 seconds on a slow computer,** and says that it is still starting. Before, it gave up after 20.
+- **Asking whether a job would be taken gives the same answer as sending it,** also in a new trial.
+- **No late "no work is visible yet"** when work has been visible since.
+- **About 420 lines that Dalan never ran are gone.**
+
 ## 0.9.127
 
 When you try Dalan, the agent that does the jobs stays inside the folder of its job, and you are told when that agent has used up its limit.

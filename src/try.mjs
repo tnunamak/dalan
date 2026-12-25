@@ -431,11 +431,14 @@ export async function reviewFinishedJob(jobId, job, { say, ask, accept, exited, 
   return true;
 }
 
-// The first of them on the person's own PATH, or null. The program is only looked up: starting somebody's agent to ask its
+// The agent for the jobs: the first of them on the person's own PATH, or null. The program is only looked up: starting somebody's agent to ask its
 // version can update it, sign it in or take seconds, so the lines for both versions of opencode are printed.
-export function installedAgent(env) {
+export const installedAgent = env => agentsHere(env)[0] ?? null;
+// The agent that the person works in and that sends the jobs: Claude Code when it is there, as in the README.
+export const sendingAgent = env => agentsHere(env).find(({ program }) => program === 'claude') ?? installedAgent(env);
+function agentsHere(env) {
   const executable = file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
-  return AGENTS.find(({ program }) => ownPathFolders(env).some(dir => executable(path.join(dir, program)))) ?? null;
+  return AGENTS.filter(({ program }) => ownPathFolders(env).some(dir => executable(path.join(dir, program))));
 }
 
 // How the agent that a person works in gets Dalan's tools, with this trial's home.
@@ -483,6 +486,28 @@ export async function runTry({ argv = [], env = process.env, out = process.stdou
   const release = acquireTrialHome(home);
   try { return await runLocalTrial({ home, options, env, out, input, signal, pickPort, errorContext, clock, beforeCommand, spawnServer }); }
   finally { release(); }
+}
+
+// Clock-driven seam for testing the startup wait without starting a bridge.
+export async function waitForListening({ clock, signal, isListening, isExited, exitStatus, say, startedAt = clock.now() }) {
+  const limitMs = 60_000;
+  let told = false;
+  for (;;) {
+    signal?.throwIfAborted();
+    const waitedMs = clock.now() - startedAt;
+    if (isExited()) {
+      const { exitCode, signalCode } = exitStatus();
+      const status = signalCode ? `signal ${signalCode}` : Number.isInteger(exitCode) ? `exit code ${exitCode}` : 'exit status unavailable';
+      return { ready: false, waitedMs, detail: `the server process ended (${status})` };
+    }
+    if (isListening()) return { ready: true, waitedMs };
+    if (waitedMs >= limitMs) return { ready: false, waitedMs, detail: 'the server did not start listening within 60 seconds' };
+    if (waitedMs >= 5_000 && !told) {
+      say('The bridge is still starting. A slow computer may need up to 60 seconds.');
+      told = true;
+    }
+    await clock.sleep(Math.min(100, limitMs - waitedMs));
+  }
 }
 
 async function runLocalTrial({ home, options, env, out, input, signal, pickPort, errorContext, clock, beforeCommand, spawnServer }) {
@@ -624,14 +649,6 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     await Promise.race([stopped, sleep(5000)]);
     if (!exited) { killed = true; server.kill('SIGKILL'); await stopped; }
   };
-  const waitForListening = async () => {
-    for (let waited = 0; !listening; waited += 100) {
-      if (exited || waited > 20_000) return false;
-      signal?.throwIfAborted();
-      await sleep(100);
-    }
-    return true;
-  };
 
   let cleanupOnExit = false, failure, claudeShown = false;
   // What the bridge says about the sign-in it ends as it stops.
@@ -648,21 +665,35 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     // The probe for a free port can lose a race with another process, so a bind failure on a port this command chose
     // retries on the next free one. A port the user named, or one a reused home already points at, is not changed.
     const tried = new Set();
+    const seconds = ms => `${(ms / 1000).toFixed(1)}s`;
+    const startupTimings = [`preparation ${seconds(clock.now() - started)}`];
+    const timing = () => `Startup timing: ${startupTimings.join('; ')}; total ${seconds(clock.now() - started)}.`;
     for (let attempt = 1; ; attempt++) {
+      const attemptAt = clock.now();
       port = await pickPort({ requested: options.port, stored: storedPort, skip: tried });
       tried.add(port);
       if (freshHome) await dalan(['init', '--worker', WORKER, '--enable-workspace', '--public-url', `http://127.0.0.1:${port}`]);
+      const serverAt = clock.now();
       startServer();
-      if (await waitForListening()) break;
+      const result = await waitForListening({
+        // Real time, also when a test makes up the trial's: the server is a real process.
+        clock: { now: () => performance.now(), sleep }, signal, say,
+        isListening: () => listening, isExited: () => exited,
+        exitStatus: () => ({ exitCode: server.exitCode, signalCode: server.signalCode }),
+      });
+      startupTimings.push(`attempt ${attempt}: setup ${seconds(serverAt - attemptAt)}, server ${seconds(result.waitedMs)}`);
+      if (result.ready) break;
       const logged = fs.readFileSync(logFile, 'utf8').trim();
       const tail = logged.split('\n').slice(-5).join('\n');
+      const stopAt = clock.now();
       await stop();
+      startupTimings[startupTimings.length - 1] += `, stop ${seconds(clock.now() - stopAt)}`;
       if (attempt < 3 && freshHome && !options.port && addressInUse) {
         fs.rmSync(configDir, { recursive: true, force: true });
         storedPort = null;
         continue;
       }
-      const error = new Error(`the bridge did not start; last log lines:\n${tail}`);
+      const error = new Error(`the bridge did not start: ${result.detail}. ${timing()} Last log lines:\n${tail}`);
       error.tryKind = 'startup';
       throw error;
     }
@@ -771,6 +802,8 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       let earlier = null;
       try { earlier = /^req_[0-9a-f-]{36}$/.exec(fs.readFileSync(firstJobFile, 'utf8'))?.[0]; } catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (earlier) await dalan(['cancel-if-queued', earlier]).catch(error => { if (signal?.aborted) throw error; }); // a worker may have it, or have finished it
+      // Before the first job, which a usage limit can stop: the example can then still be done with another agent.
+      const example = placeExample(home);
       const jobId = `req_${randomUUID()}`;
       fs.writeFileSync(firstJobFile, jobId, { mode: 0o600 });
       await submit(jobId);
@@ -782,7 +815,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const runLine = command => commandLine(`${ownCommand('worker', 'run', WORKER)} -- ${command}`);
       say(runLine((agent ?? AGENTS[0]).run));
       if (agent?.older) say(`With ${agent.older.name}, run this instead:\n${runLine(agent.older.run)}`);
-      if (!agent) say('This line starts Claude Code, but Dalan did not find Claude Code or opencode on your PATH.');
+      if (!agent) say(`This line starts ${AGENTS[0].name}, but Dalan did not find opencode or Claude Code on your PATH.`);
       say(`For another agent, put its command after the two dashes. More: ${docsUrl('docs/worker-run.md')}`);
       say('');
       say(`To connect an agent by hand instead: ${docsUrl('docs/worker-clients.md')}`);
@@ -799,7 +832,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 
       const seen = new Set();
       const tellWhenFull = fullWindowNotice(say, ownCommand('connect', 'reset'));
-      let approved = false, reminded = 0, retryNow = false;
+      let approved = false, dropped = false, reminded = 0, retryNow = false;
       let remindAt = clock.now() + DIAGNOSE_AFTER_MS;
       const remind = current => {
         // A job that was taken and is queued again was given back: the worker's own terminal knows why.
@@ -815,20 +848,27 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       const keepTrying = patience({ clock, pause: () => Promise.race([clock.sleep(POLL_MS), untilStopRequested()]), endIfOver, say, logFile });
       const pendingSoon = () => keepTrying(pendingNow);
       const deadlines = new Map();
+      const showNext = () => { const sender = sendingAgent(env); claudeShown = sender?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent: sender, home, cli, ownCommand, example })}`); };
+      const firstJob = () => job(jobId).catch(orDeleted);
       while (!exited && !stopRequested()) {
-        const current = await keepTrying(() => job(jobId));
+        const current = await keepTrying(firstJob);
         if (current.status === 'finished') {
           const reviewed = await reviewFinishedJob(jobId, current, {
             say, ask, accept: () => keepTrying(() => dalan(['decide', jobId, 'accepted'])), // the same decision again records nothing new
             exited: () => exited, stopRequested, ownCommand,
           });
           if (!reviewed) break;
-          if (!stopRequested()) { claudeShown = agent?.program !== 'opencode'; say(`The bridge stays up. Ctrl-C stops it.\n${nextSteps({ agent, home, cli, ownCommand, example: placeExample(home) })}`); await untilStopRequested(); }
+          if (!stopRequested()) { showNext(); await untilStopRequested(); }
           break;
+        }
+        // Nobody does this job any more. The trial goes on without it, and a worker that is not let in yet still can be.
+        if (current.status === 'cancelled' || current.status === 'deleted') {
+          if (!dropped) { dropped = true; say(`\nThe test job ${jobId} was ${current.status}, so no worker does it. The trial goes on without it.${approved ? '' : ' Your worker can still ask to be let in.'}`); showNext(); } // at once: a worker can also be let in from another terminal
+          if (approved) { await untilStopRequested(); break; }
         }
         // Until the worker claims the job, a client can still retry (its sign-in can fail after the owner approved), and
         // a retry is a new attempt that needs its own approval.
-        if (current.status === 'queued') {
+        if (current.status === 'queued' || dropped) {
           const view = await keepTrying(async () => {
             const found = await pendingNow();
             if (found.window) return found;
@@ -856,9 +896,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
               if (result === 'changed') { say(APPROVAL_CHANGED); seen.delete(attempt.code); retryNow = true; break; }
               if (result !== 'gone') {
                 if (result.replaced) say(`Replaced connection ${result.replaced}, your worker's earlier sign-in.`);
-                approved = true; say('Approved. Waiting for the worker to finish the job.');
+                approved = true; say(dropped ? 'Approved.' : 'Approved. Waiting for the worker to finish the job.');
                 // `dalan worker run` fetches the job itself. The name is the program's own claim; here it only leaves out a hint.
-                if (!promptShown && attempt.client_name !== RUNNER_NAME) sayPrompt('If you connected your agent by hand, send it:');
+                if (!dropped && !promptShown && attempt.client_name !== RUNNER_NAME) sayPrompt('If you connected your agent by hand, send it:');
               } else {
                 if (deadlines.has(attempt.code) && clock.now() >= deadlines.get(attempt.code)) say(`That attempt expired after ${PAIRING_MINUTES} minutes. Start the sign-in again in your worker. If the pairing window closed, reopen it with:\n${commandLine(ownCommand('connect', 'start', '--worker', WORKER))}`);
                 else say('That attempt is no longer waiting.');
@@ -873,7 +913,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
             if ((await pendingSoon()).pending.some(p => !seen.has(p.code))) say('Not approved.');
             else say(`Not approved. Approve later with:\n${commandLine(ownCommand('connect', 'approve', attempt.code, '--worker', WORKER, ...(attempt.native ? ['--confirm-redirect', attempt.redirect_uri] : [])))}${attempt.approval?.replaces ? '\nadd --replace to end the current sign-in' : ''}`);
           }
-          if (reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
+          if (!dropped && reminded < DIAGNOSE_LIMIT && !exited && !stopRequested() && clock.now() >= remindAt) {
             remind(current);
             reminded++;
             remindAt = clock.now() + DIAGNOSE_EVERY_MS;
@@ -914,8 +954,11 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
 
 export { cliCommand };
 
+// A job is queued, claimed, finished or cancelled. Only a job that has ended can be deleted, and then there is nothing to read.
+function orDeleted(error) { if (/"code":"deleted"/.test(error.message)) return { status: 'deleted' }; throw error; }
+
 // What the hosted flow shares with this one: the same home, port, quoting, approval and error rules.
-export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, installedAgent, connectAgent, firstQuestion, removeFromClaude };
+export const tryInternals = { openSignIn, patience, approveCode, COMMAND_MS, prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, commandBlock, MARKER, WORKER, parsePending, SEVERAL_SIGN_INS, fullWindowNotice, describeAttempt, trialEnding, sameApproval, APPROVAL_CHANGED, formatTryError, alternateTrial, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo, sendingAgent, connectAgent, firstQuestion, removeFromClaude, orDeleted };
 
 export async function main() {
   const controller = new AbortController();

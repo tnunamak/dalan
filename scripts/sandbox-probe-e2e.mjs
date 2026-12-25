@@ -380,8 +380,10 @@ try {
     const root1 = spawn(process.execPath, ['probe.mjs', 'hb', 'root-stays', m1], { cwd: cdir1, detached: true, stdio: 'ignore' });
     const ok1 = await waitBeats(path.join(cdir1, 'hb.txt'), 3);
     try { process.kill(-root1.pid, 'SIGKILL'); } catch {}
-    const nAtKill = hbRead(path.join(cdir1, 'hb.txt'))?.n ?? 0; await sleep(1000);
-    const survived1 = (hbRead(path.join(cdir1, 'hb.txt'))?.n ?? 0) > nAtKill + 2;
+    // The file is empty for a moment at each beat, so it is read again until it holds a number.
+    let nAtKill; for (let i = 0; i < 200 && nAtKill === undefined; i++) { nAtKill = hbRead(path.join(cdir1, 'hb.txt'))?.n; if (nAtKill === undefined) await sleep(5); }
+    // A busy machine can hold up the beats for more than a second, so this waits for them, not for a time.
+    const survived1 = nAtKill !== undefined && await waitBeats(path.join(cdir1, 'hb.txt'), nAtKill + 3);
     const pidsControl1 = markerPids(m1).length; killMarkers();
     const m2 = newMarker(), cdir2 = path.join(home, 'ctl-hb2'); fs.mkdirSync(cdir2); fs.copyFileSync(payloadSrc, path.join(cdir2, 'probe.mjs')); fs.writeFileSync(path.join(cdir2, 'manifest.json'), '{}');
     await new Promise(r => spawn(process.execPath, ['probe.mjs', 'hb', 'root-exits', m2], { cwd: cdir2, stdio: 'ignore' }).on('exit', r));
