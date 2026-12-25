@@ -62,7 +62,7 @@ An assignment (the job you submit) carries `schema_version`. This bridge accepts
 - the `dalan_status` tool, or `dalan status --json`, or `GET /status` on the admin socket: `supported_assignment_versions` and `version` (the Dalan release);
 - `dalan --version --json`: `{"supported_assignment_versions":[1,2],"version":"..."}`.
 
-If you send another version, the bridge refuses the job, queues nothing and returns code `assignment_version_unsupported` with `supported_versions`, `sent_version`, `dalan_version` and a `fix`. For a version older than the bridge accepts, or a missing one, the fix is to send a supported version. For a newer version, the fix is to update the bridge with `dalan update`, or to send a supported version. The refusal is HTTP 400 on `/submit` and the policy submit route, and an error result on `dalan_work_offer`, `dalan_work_follow`, `dalan_work_correct` and `dalan_submit`. A client should branch on `code`, not on the message text.
+If you send another version, the bridge refuses the job, queues nothing and returns code `assignment_version_unsupported` with `supported_versions`, `sent_version`, `dalan_version` and a `fix`. For a version older than the bridge accepts, or a missing one, the fix is to send a supported version. For a newer version, the fix is to update the bridge with `dalan service update`, or to send a supported version. The refusal is HTTP 400 on `/submit` and the policy submit route, and an error result on `dalan_work_offer`, `dalan_work_follow`, `dalan_work_correct` and `dalan_submit`. A client should branch on `code`, not on the message text.
 
 This version is Dalan's job format. It is not the MCP protocol version, which the MCP `initialize` handshake negotiates on its own.
 

@@ -643,7 +643,7 @@ try {
     assert.equal(body.code, 'assignment_version_unsupported', JSON.stringify(body));
     assert.deepEqual(body.supported_versions, [1, 2]);
     assert.equal(body.sent_version, sent);
-    assert.match(body.fix[0], sent === 3 ? /dalan update/ : /send schema_version 2/i);
+    assert.match(body.fix[0], sent === 3 ? /dalan service update/ : /send schema_version 2/i);
   }
 
   // Use the real private route over one disposable bridge, with independent receipt homes.

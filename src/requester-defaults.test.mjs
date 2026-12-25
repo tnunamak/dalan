@@ -427,7 +427,7 @@ test('recovering a job the bridge never stored says so and that resubmitting is 
 for (const operation of ['offer', 'follow', 'correct']) {
   for (const [kind, sentVersion, echoed, remedy] of [
     ['missing', undefined, null, /Send schema_version 2/],
-    ['newer', 9, 9, /dalan update/],
+    ['newer', 9, 9, /dalan service update/],
     ['older', 0, 0, /Send schema_version 2/],
     ['noninteger', 1.5, null, /Send schema_version 2/],
     ['string', 'unexpected format text', null, /Send schema_version 2/],

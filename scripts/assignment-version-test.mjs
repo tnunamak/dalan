@@ -18,7 +18,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'))
 assert.deepEqual([...SUPPORTED_ASSIGNMENT_VERSIONS], [1, 2]);
 assert.equal(DALAN_VERSION, pkg.version);
 const newer = assignmentVersionRefusal(3), older = assignmentVersionRefusal(0), odd = assignmentVersionRefusal('<script>');
-assert.match(newer.fix, /dalan update/);
+assert.match(newer.fix, /dalan service update/);
 assert.match(older.fix, /^Send schema_version 2\./);
 assert.equal(odd.sent_version, null, 'a hostile value is never echoed');
 assert(!JSON.stringify(odd).includes('script'));
@@ -60,7 +60,7 @@ try {
     assert.equal(reply.body.sent_version, expected);
     assert.equal(reply.body.dalan_version, pkg.version);
     assert.equal(reply.body.request_certainty, 'declined');
-    assert.match(reply.body.fix, expected > 2 ? /dalan update/ : /^Send schema_version 2\./);
+    assert.match(reply.body.fix, expected > 2 ? /dalan service update/ : /^Send schema_version 2\./);
   }
   const ok = await submit(job(1));
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
@@ -89,7 +89,7 @@ try {
     assert.equal(body.sent_version, expected);
     assert.equal(body.dalan_version, pkg.version);
     assert.equal(body.request_certainty, 'not_sent');
-    assert.match(`${body.error} ${body.fix}`, expected > 2 ? /dalan update/ : /Send schema_version 2/);
+    assert.match(`${body.error} ${body.fix}`, expected > 2 ? /dalan service update/ : /Send schema_version 2/);
   }
   assert.equal(sent, 0, 'no credential read and no request sent');
   const accepted = await stdio([offer(3, 1)]);
